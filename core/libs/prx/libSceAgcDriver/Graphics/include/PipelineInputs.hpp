@@ -202,6 +202,8 @@ struct PipelineInputsContents {
 [[nodiscard]] PortableGraphicsRecipe MakePortableGraphicsRecipe(GraphicsPipelineRecipe recipe,
     std::span<const PortableGraphicsStageRef> stages);
 [[nodiscard]] std::optional<GraphicsPipelineRecipe> ResolvePortableGraphicsRecipe(const PortableGraphicsRecipe& input);
+[[nodiscard]] PipelineInputId PortableComputeInputId(const PortableComputeInput& input);
+[[nodiscard]] PipelineInputId PortableStageInputId(const PortableStageInput& input);
 [[nodiscard]] PipelineInputId PortableGraphicsRecipeId(const PortableGraphicsRecipe& input);
 [[nodiscard]] std::vector<std::byte> EncodePortableGraphicsRecipe(const PortableGraphicsRecipe& input);
 [[nodiscard]] bool AppendPortableGraphicsRecipe(const std::filesystem::path& path, const PortableGraphicsRecipe& input);

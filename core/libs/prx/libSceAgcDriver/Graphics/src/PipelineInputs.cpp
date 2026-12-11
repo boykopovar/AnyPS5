@@ -1005,6 +1005,14 @@ std::optional<GraphicsPipelineRecipe> ResolvePortableGraphicsRecipe(const Portab
     return recipe;
 }
 
+PipelineInputId PortableComputeInputId(const PortableComputeInput& input) {
+    return portableId(input);
+}
+
+PipelineInputId PortableStageInputId(const PortableStageInput& input) {
+    return portableId(input);
+}
+
 PipelineInputId PortableGraphicsRecipeId(const PortableGraphicsRecipe& input) {
     return portableId(input);
 }
@@ -1158,12 +1166,15 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
                     const auto displaced = portableOrder.back();
                     portableOrder.pop_back();
                     if (displaced == PipelineInputKind::PortableCompute) {
+                        seenPortable.erase(contents.portableCompute.back().id);
                         retainedPortableBytes -= contents.portableCompute.back().request.size();
                         contents.portableCompute.pop_back();
                     } else if (displaced == PipelineInputKind::PortableStage) {
+                        seenPortable.erase(contents.portableStages.back().id);
                         retainedPortableBytes -= contents.portableStages.back().request.size();
                         contents.portableStages.pop_back();
                     } else {
+                        seenPortable.erase(contents.portableGraphics.back().id);
                         retainedPortableBytes -= contents.portableGraphics.back().recipeBytes.size();
                         contents.portableGraphics.pop_back();
                     }
@@ -1185,18 +1196,27 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
             } else if (kind == PipelineInputKind::PortableCompute) {
                 PortableComputeInput input;
                 if (const auto problem = decodePortableCompute(id, fields, input); !problem.empty()) return skipped(problem);
-                if (!seenPortable.insert(id).second) return skipped("duplicate: record held twice");
-                if (retainPortable(kind, input.request.size())) contents.portableCompute.push_back(std::move(input));
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.request.size())) {
+                    seenPortable.insert(id);
+                    contents.portableCompute.push_back(std::move(input));
+                }
             } else if (kind == PipelineInputKind::PortableStage) {
                 PortableStageInput input;
                 if (const auto problem = decodePortableStage(id, fields, input); !problem.empty()) return skipped(problem);
-                if (!seenPortable.insert(id).second) return skipped("duplicate: record held twice");
-                if (retainPortable(kind, input.request.size())) contents.portableStages.push_back(std::move(input));
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.request.size())) {
+                    seenPortable.insert(id);
+                    contents.portableStages.push_back(std::move(input));
+                }
             } else if (kind == PipelineInputKind::PortableGraphics) {
                 PortableGraphicsRecipe input;
                 if (const auto problem = decodePortableGraphics(id, fields, input); !problem.empty()) return skipped(problem);
-                if (!seenPortable.insert(id).second) return skipped("duplicate: record held twice");
-                if (retainPortable(kind, input.recipeBytes.size())) contents.portableGraphics.push_back(std::move(input));
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.recipeBytes.size())) {
+                    seenPortable.insert(id);
+                    contents.portableGraphics.push_back(std::move(input));
+                }
             }
         });
     } catch (const std::exception& error) {

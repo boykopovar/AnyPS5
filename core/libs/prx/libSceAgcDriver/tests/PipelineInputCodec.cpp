@@ -127,8 +127,24 @@ void CheckPortableCompute(const std::filesystem::path& path) {
     overlappingRequest.context.memory = localOverlap;
     auto overlappingInput = portable;
     overlappingInput.request = RequestSerializer{}.Serialize(overlappingRequest);
+    overlappingInput.id = PortableComputeInputId(overlappingInput);
     Require(ResolvePortableComputeInput(overlappingInput, &localShader, destination, false).status == PortableResolveStatus::InvalidRecord,
         "relocated compute memory overlap did not report InvalidRecord");
+
+    auto embeddedRequest = stripped.request;
+    embeddedRequest.shader = origin;
+    auto embeddedInput = portable;
+    embeddedInput.request = RequestSerializer{}.Serialize(embeddedRequest);
+    embeddedInput.id = PortableComputeInputId(embeddedInput);
+    Require(ResolvePortableComputeInput(embeddedInput, &localShader, destination, false).status == PortableResolveStatus::InvalidRecord,
+        "compute request with embedded shader code did not report InvalidRecord");
+
+    auto staleRequestInput = portable;
+    auto staleRequest = stripped.request;
+    staleRequest.context.waveSize = 32;
+    staleRequestInput.request = RequestSerializer{}.Serialize(staleRequest);
+    Require(ResolvePortableComputeInput(staleRequestInput, &localShader, destination, false).status == PortableResolveStatus::InvalidRecord,
+        "mutated compute request resolved under old ID");
 
     const std::array overlapping{MemoryRegion{origin.codeAddress + 4u, std::as_bytes(std::span(code).subspan(1))}};
     request.context.memory = overlapping;
@@ -380,6 +396,7 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     withIndexAddress.graphics->draw.indexAddress = 0x2468ace000ull;
     auto dirtyDraw = readStage;
     dirtyDraw.request = RequestSerializer{}.Serialize(withIndexAddress);
+    dirtyDraw.id = PortableStageInputId(dirtyDraw);
     Require(resolve(dirtyDraw).status == PortableResolveStatus::InvalidRecord,
         "portable stage with non-zero draw indexAddress resolved");
 
@@ -387,6 +404,7 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     withCode.graphics->linkedPrograms = programs;
     auto wrongEmbedded = readStage;
     wrongEmbedded.request = RequestSerializer{}.Serialize(withCode);
+    wrongEmbedded.id = PortableStageInputId(wrongEmbedded);
     Require(resolve(wrongEmbedded).status == PortableResolveStatus::InvalidRecord,
         "linked shader with embedded code or addresses did not report InvalidRecord");
 
@@ -394,8 +412,16 @@ void CheckPortableGraphics(const std::filesystem::path& path) {
     withCode = decoded.request;
     withCode.context.memory = localOverlap;
     wrongEmbedded.request = RequestSerializer{}.Serialize(withCode);
+    wrongEmbedded.id = PortableStageInputId(wrongEmbedded);
     Require(resolve(wrongEmbedded).status == PortableResolveStatus::InvalidRecord,
         "memory overlap with relocated linked header did not report InvalidRecord");
+
+    auto staleRequestStage = readStage;
+    auto withInstances = decoded.request;
+    withInstances.graphics->draw.instanceCount = 4;
+    staleRequestStage.request = RequestSerializer{}.Serialize(withInstances);
+    Require(resolve(staleRequestStage).status == PortableResolveStatus::InvalidRecord,
+        "mutated stage request resolved under old ID");
 
     auto corruptedStage = readStage;
     corruptedStage.request = "corrupted-stage-payload";
@@ -711,6 +737,71 @@ void CheckPortableBatchAndBudget(const std::filesystem::path& directory) {
         budgeted.skipped.contains("unreadable: decoded pipeline input requests exceed 512 MiB") &&
         budgeted.skipped.at("unreadable: decoded pipeline input requests exceed 512 MiB") == 1,
         "portable records displaced a legacy request under the 512 MiB budget");
+
+    const auto sizedCompute = [&](char tag, std::size_t bytes) {
+        auto input = computeA;
+        input.request.assign(bytes, tag);
+        input.id = PortableComputeInputId(input);
+        return input;
+    };
+    const auto legacyChunk = [](char tag, std::size_t bytes) {
+        PipelineInputRequest request{};
+        request.request.assign(bytes, tag);
+        request.id = PipelineRequestInputId(request);
+        return request;
+    };
+    constexpr std::size_t chunk = std::size_t{64} << 20u;
+    constexpr auto budgetSkip = "unreadable: decoded pipeline input requests exceed 512 MiB";
+
+    {
+        std::vector<std::vector<std::byte>> records;
+        for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
+        const auto displaced = sizedCompute('C', std::size_t{40} << 20u);
+        const auto retained = sizedCompute('A', std::size_t{10} << 20u);
+        records.push_back(EncodePortableComputeInput(displaced));
+        records.push_back(EncodePortableComputeInput(retained));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{30} << 20u)));
+        records.push_back(EncodePortableComputeInput(retained));
+        const auto path = directory / "portable-displaced-retained";
+        WriteRecords(path, records);
+        const auto loaded = ReadPipelineInputs(path);
+        Require(loaded.headerValid && loaded.requests.size() == 8 && loaded.portableCompute.size() == 1 &&
+            loaded.portableCompute.front().id == retained.id && !loaded.skipped.contains("duplicate: record held twice") &&
+            loaded.skipped.contains(budgetSkip) && loaded.skipped.at(budgetSkip) == 2,
+            "a portable record displaced by a legacy request was not retained again when space returned");
+    }
+
+    {
+        std::vector<std::vector<std::byte>> records;
+        for (char tag = 'a'; tag < 'h'; ++tag) records.push_back(EncodePipelineInputRequest(legacyChunk(tag, chunk)));
+        const auto displaced = sizedCompute('D', std::size_t{50} << 20u);
+        const auto deferred = sizedCompute('R', std::size_t{30} << 20u);
+        records.push_back(EncodePortableComputeInput(displaced));
+        records.push_back(EncodePortableComputeInput(deferred));
+        records.push_back(EncodePipelineInputRequest(legacyChunk('z', std::size_t{15} << 20u)));
+        records.push_back(EncodePortableComputeInput(deferred));
+        const auto path = directory / "portable-budget-rejected-retained";
+        WriteRecords(path, records);
+        const auto loaded = ReadPipelineInputs(path);
+        Require(loaded.headerValid && loaded.requests.size() == 8 && loaded.portableCompute.size() == 1 &&
+            loaded.portableCompute.front().id == deferred.id && !loaded.skipped.contains("duplicate: record held twice") &&
+            loaded.skipped.contains(budgetSkip) && loaded.skipped.at(budgetSkip) == 2,
+            "a portable record rejected by the budget was not retained after space returned");
+    }
+
+    {
+        const auto retained = sizedCompute('K', std::size_t{1} << 20u);
+        std::vector<std::vector<std::byte>> records;
+        records.push_back(EncodePortableComputeInput(retained));
+        records.push_back(EncodePortableComputeInput(retained));
+        const auto path = directory / "portable-held-twice";
+        WriteRecords(path, records);
+        const auto loaded = ReadPipelineInputs(path);
+        Require(loaded.headerValid && loaded.portableCompute.size() == 1 && loaded.portableCompute.front().id == retained.id &&
+            loaded.skipped.contains("duplicate: record held twice") && loaded.skipped.at("duplicate: record held twice") == 1 &&
+            !loaded.skipped.contains(budgetSkip),
+            "a retained portable record repeated in the store was not skipped as a duplicate");
+    }
 }
 
 }
