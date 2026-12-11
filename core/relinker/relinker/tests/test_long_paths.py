@@ -36,6 +36,13 @@ def main():
             result = subprocess.run([str(relinker), "--skip-sce-module", *options, str(source), str(output)],
                                     capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
             assert result.returncode == 0 and output.is_file(), (options, result)
+        if os.name == "nt":
+            output = work / "autorun.exe"
+            assert len(str(work)) > 260, work
+            result = subprocess.run([str(relinker), "--skip-sce-module", "--windows", "--autorun", str(source), str(output)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                                    env=dict(os.environ, ANYPS5_AUTORUN_NO_PAUSE="1"))
+            assert result.returncode == 42 and "Exit code: 42" in result.stdout, result
     print("Long path tests passed")
 
 

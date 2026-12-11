@@ -1336,6 +1336,9 @@ int main(int argc, char** argv) {
             watched.emplace(true);
             return RunKeyWriteAfterMemo(*device, watched->Data(), mode->write, mode->lookupsBefore);
         }
+        const auto releasesBefore = AgcDriver::Graphics::ThreadLookupOutcomes().counts[LookupOutcomes::Release];
+        AgcDriver::Graphics::ReleaseTextureCaches(0);
+        Require(AgcDriver::Graphics::ThreadLookupOutcomes().counts[LookupOutcomes::Release] == releasesBefore + 1, "a texture cache release was not counted in its lookup outcome row under APS5_PROFILE_DRAW");
         block.emplace(false);
         Run(*device, block->Data());
         untracked.emplace(false);

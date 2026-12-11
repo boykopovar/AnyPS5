@@ -133,7 +133,43 @@ void InstallHandler(bool info, int flags = 0) {
     Check(sigaction(SIGILL, &action, nullptr) == 0, "cannot install fixture handler\n");
 }
 
+[[gnu::noinline]] void SpinForDump() {
+    for (volatile std::uint64_t turns = 0;; turns = turns + 1) {}
+}
+
+void HangScenario(const std::string& name) {
+    if (name == "hang-signal-taken") {
+        struct sigaction action{};
+        action.sa_handler = [](int) {};
+        Check(sigaction(SIGRTMAX - 1, &action, nullptr) == 0, "cannot take the dump signal\n");
+    }
+    Check(setenv("APS5_HANG_DUMP_SECS", name == "hang-not-a-number" ? "1s" : "1", 1) == 0, "cannot set the dump time\n");
+    Load();
+    if (name != "hang-dump") {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        Text("no dump was made\n");
+        return;
+    }
+    std::thread sleeper([] {
+        prctl(PR_SET_NAME, "hang-sleeper");
+        for (;;) pause();
+    });
+    std::thread spinner([] {
+        prctl(PR_SET_NAME, "hang-spinner");
+        SpinForDump();
+    });
+    std::thread blocked([] {
+        prctl(PR_SET_NAME, "hang-blocked");
+        sigset_t all;
+        sigfillset(&all);
+        pthread_sigmask(SIG_BLOCK, &all, nullptr);
+        for (;;) pause();
+    });
+    for (;;) pause();
+}
+
 void Scenario(const std::string& name) {
+    if (name.rfind("hang-", 0) == 0) return HangScenario(name);
     if (name == "simple" || name == "siginfo" || name == "nodefer" || name == "oneshot" || name == "recover" || name == "caller-stack") {
         expectNodefer = name == "nodefer";
         expectReset = name == "oneshot";
@@ -206,6 +242,14 @@ void Scenario(const std::string& name) {
     }
     if (name == "near-null" || name == "logged" || name == "redirected") WriteNearNull();
     if (name == "trap") Trap();
+    if (name == "hint") {
+        void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+        Check(handle != nullptr, "cannot reopen the library for the crash hint\n");
+        auto set = reinterpret_cast<void (*)(const char*)>(dlsym(handle, "LibcSetCrashHint_nid_no_patch"));
+        Check(set != nullptr, "crash hint setter missing\n");
+        set("fixture crash hint");
+        WriteNearNull();
+    }
     if (name == "locked-monitorx") asm volatile(".byte 0xf0, 0x0f, 0x01, 0xfa");
     if (name == "guest-abort") asm volatile("int $0x45");
     if (name == "guest-assert") asm volatile("int $0x41");
@@ -414,6 +458,7 @@ int main(int argc, char** argv) {
         const auto redirected = run("redirected", SIGSEGV);
         Expect(Has(redirected, "[libc] fatal SIGSEGV (code 1) at address 0x0000000000000018") && Has(redirected, "  stack words that point at code, from rsp:"), "report did not reach the kept host standard error after a redirect");
         Expect(Has(run("divide", SIGFPE), "[libc] fatal SIGFPE"), "divide report missing");
+        Expect(Has(run("hint", SIGSEGV), "  note: fixture crash hint"), "crash hint missing from the report");
         Expect(Has(run("bus", SIGBUS), "[libc] fatal SIGBUS"), "bus report missing");
         Expect(Has(run("sent", SIGSEGV), "[libc] fatal SIGSEGV (code 0)"), "sent signal report missing");
         Expect(Has(run("overflow", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing");
@@ -444,6 +489,28 @@ int main(int argc, char** argv) {
             Expect(result.logged.find("[libc] fatal") != std::string::npos && result.logged.find("  stack words that point at code, from rsp:") != std::string::npos, std::string(name) + ": file report incomplete");
             if (std::strcmp(name, "concurrent") == 0) Expect(Has(result, "both concurrent handlers reached"), "concurrent callbacks not both reached");
         }
+    } else if (group == "hang") {
+        const std::string program = std::filesystem::path(argv[0]).filename().string() + "+0x";
+        const auto dump = run("hang-dump", SIGABRT);
+        Expect(Has(dump, "[libc] timed dump after 1 s (APS5_HANG_DUMP_SECS): every thread"), "dump header missing");
+        for (const char* name : {"hang-sleeper", "hang-spinner"}) {
+            const auto at = dump.output.find(std::string("'") + name + "'\n  rip 0x");
+            Expect(at != std::string::npos, std::string(name) + ": thread report missing");
+        }
+        const auto spinner = dump.output.find("'hang-spinner'\n  rip 0x");
+        if (spinner != std::string::npos) {
+            const auto line = dump.output.substr(spinner, dump.output.find('\n', spinner + 16) - spinner);
+            Expect(line.find(program) != std::string::npos, "spinning thread not reported inside the test program");
+        }
+        Expect(Count(dump.output, "  frame chain from rbp:") >= 3 && Count(dump.output, "  stack words that point at code, from rsp:") >= 3, "answering threads lack registers and stack");
+        Expect(Count(dump.output, "did not answer the dump signal within 200 ms") == 1 && Has(dump, "'hang-blocked' did not answer"), "blocked thread not named as silent");
+        Expect(Has(dump, "\n  state S"), "silent thread's kernel state missing");
+        Expect(Has(dump, " threads, 1 did not answer"), "dump summary missing");
+        Expect(Has(dump, "[libc] FATAL: timed dump after 1 s (APS5_HANG_DUMP_SECS); aborting"), "abort line missing");
+        const auto taken = run("hang-signal-taken", 0);
+        Expect(Has(taken, "[libc] APS5_HANG_DUMP_SECS unavailable: host signal ") && Has(taken, "no dump was made") && !Has(taken, "timed dump"), "a taken dump signal was not refused");
+        const auto ignored = run("hang-not-a-number", 0);
+        Expect(Has(ignored, "no dump was made") && !Has(ignored, "APS5_HANG_DUMP_SECS"), "a value that is not a number was not ignored");
     } else return 2;
     std::filesystem::remove_all(root);
     if (failures != 0) return 1;

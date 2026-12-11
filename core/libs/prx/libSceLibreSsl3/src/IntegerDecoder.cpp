@@ -63,6 +63,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/libc.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -104,10 +105,18 @@ T GuestLoad(const T* source, const char* function) {
     return value;
 }
 
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
 void RequireWritable(void* destination, std::size_t bytes, const char* function) {
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
+    bool writable = false;
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(destination, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable guest pointer");
 }
 
@@ -255,20 +264,46 @@ Asn1String ValidateInteger(void* value) {
     Asn1String integer{};
     if (!value) return integer;
     integer = GuestLoad(static_cast<const Asn1String*>(value), "ASN1_STRING");
-    if (!GuestWritable_nid_no_patch(value, sizeof(Asn1String))) throw std::invalid_argument("ASN1_STRING: unwritable object");
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(value, sizeof(Asn1String));
+        if (!write.Open() || !GuestWritable_nid_no_patch(value, sizeof(Asn1String)))
+            throw std::invalid_argument("ASN1_STRING: unwritable object");
+    }
     if ((integer.flags & 0x10) || !integer.data) return integer;
     if (integer.length < 0) throw std::invalid_argument("ASN1_STRING: negative length");
-    if (!GuestWritable_nid_no_patch(integer.data, static_cast<std::size_t>(integer.length))) throw std::invalid_argument("ASN1_STRING: unwritable data");
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(integer.data, static_cast<std::size_t>(integer.length));
+        if (!write.Open() || !GuestWritable_nid_no_patch(integer.data, static_cast<std::size_t>(integer.length)))
+            throw std::invalid_argument("ASN1_STRING: unwritable data");
+    }
     return integer;
 }
 
 void ReleaseInteger(void* value, const Asn1String& snapshot) {
     if (!value) return;
-    if (!(snapshot.flags & 0x10) && snapshot.data) ClearAndFree(snapshot.data, static_cast<std::size_t>(snapshot.length));
-    auto& integer = *static_cast<Asn1String*>(value);
-    integer.flags = snapshot.flags & ~std::int64_t{0x10};
-    integer.data = nullptr;
-    integer.length = 0;
+    if (!(snapshot.flags & 0x10) && snapshot.data) {
+        {
+            SavedErrno savedErrno;
+            const GuestArena::HostWrite write(snapshot.data, static_cast<std::size_t>(snapshot.length));
+            if (write.Open()) {
+                auto* bytes = static_cast<volatile unsigned char*>(snapshot.data);
+                for (std::size_t index = 0; index < static_cast<std::size_t>(snapshot.length); ++index) bytes[index] = 0;
+            }
+        }
+        free_nid_postfix(snapshot.data);
+    }
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(value, sizeof(Asn1String));
+        if (write.Open()) {
+            auto& integer = *static_cast<Asn1String*>(value);
+            integer.flags = snapshot.flags & ~std::int64_t{0x10};
+            integer.data = nullptr;
+            integer.length = 0;
+        }
+    }
     free_nid_postfix(value);
 }
 
