@@ -258,8 +258,9 @@ int main(int argc, char** argv) {
         } unregisterOutput;
         const int refreshRuns = mode == Mode::Enabled ? 64 : 2;
         StorageTexture::OrderedSkipCounts refreshCounts{};
+        Surface surface;
         for (int run = 0; run < refreshRuns; ++run) {
-            Surface surface;
+            std::fill(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Untouched);
             RefreshAfterStore(surface);
             const auto counts = StorageTexture::TakeOrderedSkipCounts();
             refreshCounts.refreshes += counts.refreshes;
