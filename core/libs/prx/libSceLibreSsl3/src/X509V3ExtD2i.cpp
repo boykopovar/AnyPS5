@@ -74,6 +74,8 @@ enum class Decoder {
     OcspNonce,
     AuthorityKeyId,
     GeneralNames,
+    PrecertSctList,
+    CertSctList,
     Null,
 };
 
@@ -122,9 +124,9 @@ constexpr Method Methods[] = {
     {770, Decoder::Unsupported},
     {771, Decoder::Unsupported},
     {857, Decoder::Unsupported},
-    {1018, Decoder::Unsupported},
+    {1018, Decoder::PrecertSctList},
     {1019, Decoder::Null},
-    {1021, Decoder::Unsupported},
+    {1021, Decoder::CertSctList},
 };
 
 static_assert(sizeof(Methods) / sizeof(Methods[0]) == 42);
@@ -964,6 +966,175 @@ void* NewUsagePeriod(std::span<const unsigned char> value) {
     return period.release();
 }
 
+constexpr int CtLibrary = 51;
+constexpr int CtSctInvalid = 104;
+constexpr int CtSctListInvalid = 105;
+constexpr int CtSctInvalidSignature = 107;
+constexpr std::size_t MaxSctSize = 65535;
+constexpr std::size_t SctLogIdSize = 32;
+constexpr std::int32_t SctVersionV1 = 0;
+constexpr std::int32_t SctEntryTypeNotSet = -1;
+constexpr std::int32_t SctEntryTypeX509 = 0;
+constexpr std::int32_t SctEntryTypePrecert = 1;
+constexpr std::int32_t SctSourceX509V3Extension = 2;
+constexpr std::int32_t SctSourceOcspStapledResponse = 3;
+
+struct SctValue {
+    std::int32_t version;
+    unsigned char* sct;
+    std::size_t sctLength;
+    unsigned char* logId;
+    std::size_t logIdLength;
+    std::uint64_t timestamp;
+    unsigned char* extensions;
+    std::size_t extensionsLength;
+    unsigned char hashAlgorithm;
+    unsigned char signatureAlgorithm;
+    unsigned char* signature;
+    std::size_t signatureLength;
+    std::int32_t entryType;
+    std::int32_t source;
+    std::int32_t validationStatus;
+};
+
+static_assert(sizeof(SctValue) == 104 && offsetof(SctValue, hashAlgorithm) == 64 && offsetof(SctValue, entryType) == 88);
+
+void PutCtError(int reason) {
+    LibreSslPutError_nid_no_patch(CtLibrary, AnyFunction, reason);
+}
+
+void FreeSct(SctValue* sct) {
+    free_nid_postfix(sct->logId);
+    free_nid_postfix(sct->extensions);
+    free_nid_postfix(sct->signature);
+    free_nid_postfix(sct->sct);
+    free_nid_postfix(sct);
+}
+
+void FreeSctList(LibreSslStack* scts) {
+    for (int index = 0; index < scts->num; ++index) FreeSct(reinterpret_cast<SctValue*>(scts->data[index]));
+    sk_free_nid_postfix(scts);
+}
+
+bool ReadU8(std::span<const unsigned char>& input, unsigned char& value) {
+    if (input.empty()) return false;
+    value = input.front();
+    input = input.subspan(1);
+    return true;
+}
+
+bool ReadU16Prefixed(std::span<const unsigned char>& input, std::span<const unsigned char>& content) {
+    if (input.size() < 2) return false;
+    const std::size_t length = (std::size_t{input[0]} << 8) | input[1];
+    if (input.size() - 2 < length) return false;
+    content = input.subspan(2, length);
+    input = input.subspan(2 + length);
+    return true;
+}
+
+bool Stow(std::span<const unsigned char> bytes, unsigned char*& data, std::size_t& length) {
+    data = nullptr;
+    length = 0;
+    if (bytes.empty()) return true;
+    data = static_cast<unsigned char*>(malloc_nid_postfix(bytes.size()));
+    if (!data) return false;
+    std::memcpy(data, bytes.data(), bytes.size());
+    length = bytes.size();
+    return true;
+}
+
+bool ReadSctSignature(SctValue& sct, std::span<const unsigned char> input) {
+    unsigned char hashAlgorithm = 0;
+    unsigned char signatureAlgorithm = 0;
+    std::span<const unsigned char> signature;
+    if (!ReadU8(input, hashAlgorithm) || !ReadU8(input, signatureAlgorithm) || !ReadU16Prefixed(input, signature) ||
+        !input.empty() || signature.empty() || hashAlgorithm != 4 || (signatureAlgorithm != 1 && signatureAlgorithm != 3)) {
+        PutCtError(CtSctInvalidSignature);
+        return false;
+    }
+    sct.hashAlgorithm = hashAlgorithm;
+    sct.signatureAlgorithm = signatureAlgorithm;
+    if (!Stow(signature, sct.signature, sct.signatureLength)) {
+        PutCtError(MallocFailure);
+        return false;
+    }
+    return true;
+}
+
+SctValue* NewSct(std::span<const unsigned char> input) {
+    auto* allocated = static_cast<SctValue*>(calloc_nid_postfix(1, sizeof(SctValue)));
+    if (!allocated) {
+        PutCtError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<SctValue, void (*)(SctValue*)> sct(allocated, FreeSct);
+    sct->entryType = SctEntryTypeNotSet;
+    sct->version = -1;
+    if (input.empty()) {
+        PutCtError(CtSctInvalid);
+        return nullptr;
+    }
+    sct->version = input.front();
+    if (sct->version != SctVersionV1) {
+        if (!Stow(input, sct->sct, sct->sctLength)) return nullptr;
+        return sct.release();
+    }
+    input = input.subspan(1);
+    std::span<const unsigned char> extensions;
+    if (input.size() < SctLogIdSize + 8) {
+        PutCtError(CtSctInvalid);
+        return nullptr;
+    }
+    const std::span<const unsigned char> logId = input.first(SctLogIdSize);
+    std::uint64_t timestamp = 0;
+    for (std::size_t index = 0; index < 8; ++index) timestamp = (timestamp << 8) | input[SctLogIdSize + index];
+    input = input.subspan(SctLogIdSize + 8);
+    if (!ReadU16Prefixed(input, extensions)) {
+        PutCtError(CtSctInvalid);
+        return nullptr;
+    }
+    if (!Stow(logId, sct->logId, sct->logIdLength)) return nullptr;
+    sct->timestamp = timestamp;
+    if (!Stow(extensions, sct->extensions, sct->extensionsLength)) return nullptr;
+    if (!ReadSctSignature(*sct, input)) return nullptr;
+    return sct.release();
+}
+
+void* NewSctList(std::span<const unsigned char> value, std::int32_t source) {
+    std::vector<unsigned char> collected;
+    const auto octets = Content(value, OctetStringTag, &collected);
+    if (!octets) return nullptr;
+    std::span<const unsigned char> input = *octets;
+    std::span<const unsigned char> list;
+    if (input.size() > MaxSctSize || !ReadU16Prefixed(input, list) || !input.empty()) {
+        PutCtError(CtSctListInvalid);
+        return nullptr;
+    }
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) return nullptr;
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> scts(allocated, FreeSctList);
+    while (!list.empty()) {
+        std::span<const unsigned char> encoded;
+        if (!ReadU16Prefixed(list, encoded)) {
+            PutCtError(CtSctListInvalid);
+            return nullptr;
+        }
+        std::unique_ptr<SctValue, void (*)(SctValue*)> sct(NewSct(encoded), FreeSct);
+        if (!sct) return nullptr;
+        if (sk_push_nid_postfix(scts.get(), sct.get()) == 0) {
+            return nullptr;
+        }
+        sct.release();
+    }
+    for (int index = 0; index < scts->num; ++index) {
+        auto* sct = reinterpret_cast<SctValue*>(scts->data[index]);
+        sct->source = source;
+        sct->validationStatus = 0;
+        sct->entryType = source == SctSourceX509V3Extension ? SctEntryTypePrecert : SctEntryTypeX509;
+    }
+    return scts.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -1005,6 +1176,10 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityKeyId(value);
     case Decoder::GeneralNames:
         return NewGeneralNamesExtension(value);
+    case Decoder::PrecertSctList:
+        return NewSctList(value, SctSourceX509V3Extension);
+    case Decoder::CertSctList:
+        return NewSctList(value, SctSourceOcspStapledResponse);
     case Decoder::Null:
         return NewNull(value);
     case Decoder::Unsupported:
