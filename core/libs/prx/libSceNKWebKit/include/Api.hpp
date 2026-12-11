@@ -30,7 +30,6 @@ int APS5_VABI _ZN7WebCore9GLContextD0Ev();
 int APS5_VABI _ZN7WebCore7Element26scrollIntoViewIfNotVisibleEb();
 int APS5_VABI _ZN9Inspector18InjectedScriptHost7subtypeEPN3JSC14JSGlobalObjectENS1_7JSValueE();
 int APS5_VABI _ZN7WebCore28InspectorFrontendClientLocalC2EPNS_19InspectorControllerEPNS_4PageESt10unique_ptrINS0_8SettingsESt14default_deleteIS6_EE();
-int APS5_VABI _ZN7WebCore23ScaleTransformOperation5blendEPKNS_18TransformOperationEdb();
 int APS5_VABI _ZN7WebCore14XMLHttpRequestD1Ev();
 int APS5_VABI _ZN3JSC20TypedArrayControllerC2Ev();
 int APS5_VABI _ZN9Inspector26LayerTreeBackendDispatcherD0Ev();

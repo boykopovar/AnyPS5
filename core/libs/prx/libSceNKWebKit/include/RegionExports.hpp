@@ -521,6 +521,12 @@ struct TranslateTransformOperation : TransformOperation {
     Length m_z;
 };
 
+struct ScaleTransformOperation : TransformOperation {
+    double m_x;
+    double m_y;
+    double m_z;
+};
+
 struct TransformOperationRef {
     TransformOperation* m_ptr{nullptr};
 
@@ -532,6 +538,8 @@ static_assert(sizeof(TransformOperation) == 16);
 static_assert(offsetof(TransformOperation, m_refCount) == 8);
 static_assert(offsetof(TransformOperation, m_type) == 12);
 static_assert(sizeof(TranslateTransformOperation) == 40);
+static_assert(sizeof(ScaleTransformOperation) == 40);
+static_assert(offsetof(ScaleTransformOperation, m_x) == 16);
 static_assert(sizeof(TransformOperationRef) == 8);
 static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
 

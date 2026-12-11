@@ -1,0 +1,5 @@
+# libSceNKWebKit
+
+## add Functional
+
+- [ScaleTransformOperation](../../../core/libs/prx/libSceNKWebKit/src/ScaleTransformOperation.cpp) (libSceNKWebKit) - not compared with a console module: its WebKit revision is unverified. It follows the pinned [ScaleTransformOperation.cpp](https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WebCore/platform/graphics/transforms/ScaleTransformOperation.cpp) with the 12-slot vtable and release `RefCounted` base of `TranslateTransformOperation`. The firmware `blend` takes a `double` where the pinned one takes a `BlendingContext`; it is read as the progress with Replace semantics. A non-scale operation type throws `std::invalid_argument` where the pinned constructor release-asserts. `blend` picks the shared primitive from the type field of `from` instead of calling its `primitiveType`. An unreadable or unwritable object, `other`, `from` or result pointer calls `GuestFault_nid_no_patch`, as the pinned code dereferences them unchecked.

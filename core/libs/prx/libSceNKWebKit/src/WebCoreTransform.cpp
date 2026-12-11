@@ -538,6 +538,18 @@ WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix15scal
     return *self;
 }
 
+WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix7scale3dEddd(
+    WebCore::TransformationMatrix* self, double sx, double sy, double sz) {
+    _ZN7WebCore20TransformationMatrix15scaleNonUniformEdd(self, sx, sy);
+    auto m = WebCore::LoadGuest(self, __func__);
+    m.m_matrix[2][0] *= sz;
+    m.m_matrix[2][1] *= sz;
+    m.m_matrix[2][2] *= sz;
+    m.m_matrix[2][3] *= sz;
+    WebCore::StoreGuest(self, m, __func__);
+    return *self;
+}
+
 WebCore::TransformationMatrix& APS5_VABI _ZN7WebCore20TransformationMatrix4skewEdd(
     WebCore::TransformationMatrix* self, double sx, double sy) {
     double radX = WebCore::Deg2Rad(sx);
