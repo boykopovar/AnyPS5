@@ -2046,18 +2046,34 @@ private:
     std::size_t guard = 0;
 };
 
+template <class Call>
+bool FaultsLikeTheConsole(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void RequireAtomicFaults(std::int32_t* counter, const char* what) {
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicInc32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicDec32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 0, 1); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 7, 1); }), what);
+}
+
 void TestAtomicGuestPointers() {
-    auto* unmapped = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
-    Require(sceNpAtomicInc32(unmapped) == 0, "an unmapped counter is refused by the increment");
-    Require(sceNpAtomicDec32(unmapped) == 0, "an unmapped counter is refused by the decrement");
-    Require(sceNpAtomicCas32(unmapped, 1, 2) == 0, "an unmapped counter is refused by the compare-and-swap");
-    Require(sceNpAtomicInc32(nullptr) == 0, "a null counter is refused by the increment");
+    RequireAtomicFaults(nullptr, "a null counter faults like the console");
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), "an unmapped counter faults like the console");
+
+    GuardedPage noAccess;
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(noAccess.End()), "a counter on a no-access page faults like the console");
 
     GuardedPage readOnly;
     readOnly.ReadOnly();
     auto* locked = reinterpret_cast<std::int32_t*>(readOnly.End() - sizeof(std::int32_t));
-    Require(sceNpAtomicInc32(locked) == 0 && sceNpAtomicDec32(locked) == 0 && sceNpAtomicCas32(locked, 0, 1) == 0,
-        "a read-only counter is refused");
+    RequireAtomicFaults(locked, "a counter on a read-only page faults like the console, also for a compare-and-swap that would not store");
     Require(*locked == 0, "a read-only counter is left unchanged");
 
     std::int32_t value = 5;
