@@ -388,7 +388,7 @@ int APS5_VABI sceNgs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, size
     for (const auto& voice : rack->voices) {
         if (!voice.pendingPlay && (voice.stateFlags & SCE_NGS2_VOICE_STATE_FLAG_INUSE) == 0) continue;
         ++local.active_voice_count;
-        local.active_channel_work_count += voice.channels;
+        local.active_channel_work_count += Ngs2PendingChannels(voice);
     }
     if (!WriteGuestBytes(info, &local, sizeof(local))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     struct TailWrite {

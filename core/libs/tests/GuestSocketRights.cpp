@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -11,7 +12,9 @@
 #include <initializer_list>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -168,6 +171,53 @@ static void CheckPassedFreshStream(const int (&pair)[2]) {
     Require(close_nid_postfix(stream) == 0);
 }
 
+#ifdef __linux__
+static void CheckPassedConnectingStreamPolls(const int (&pair)[2]) {
+    const int listener = socket_nid_postfix(2, Stream, 0);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 0) == 0);
+    std::uint32_t size = address.size();
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    std::vector<int> queued;
+    int pending = -1;
+    for (int attempt = 0; attempt < 8 && pending < 0; ++attempt) {
+        const int client = socket_nid_postfix(2, Stream | 0x20000000, 0);
+        Require(client >= 0);
+        if (connect_nid_postfix(client, address.data(), address.size()) == 0) {
+            queued.push_back(client);
+            continue;
+        }
+        Require(*__error_nid_postfix() == 36);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::array<std::uint8_t, 16> peer{};
+        std::uint32_t peerSize = peer.size();
+        if (getpeername_nid_postfix(client, peer.data(), &peerSize) != 0) pending = client;
+        else queued.push_back(client);
+    }
+    Require(pending >= 0);
+    std::size_t length = 0;
+    auto control = RightsControl({pending}, length);
+    Require(SendWith(pair[0], "syn", control.data(), length) == 3);
+    Require(close_nid_postfix(pending) == 0);
+    const auto received = ReceiveWith(pair[1], Space(sizeof(int)));
+    Require(received.bytes == 3);
+    RequireRecord(received, 1);
+    const int stream = ReceivedDescriptor(received, 0);
+    GuestPollDescriptor wait{stream, 0x4, 0};
+    Require(poll_nid_postfix(&wait, 1, 0) == 0 && wait.revents == 0);
+    for (const int client : queued) {
+        const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+        Require(accepted >= 0 && close_nid_postfix(accepted) == 0 && close_nid_postfix(client) == 0);
+    }
+    wait = {stream, 0x4, 0};
+    Require(poll_nid_postfix(&wait, 1, 10000) == 1 && wait.revents == 0x4);
+    const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(accepted >= 0 && close_nid_postfix(accepted) == 0);
+    Require(close_nid_postfix(stream) == 0 && close_nid_postfix(listener) == 0);
+}
+#endif
+
 static std::size_t OpenHostDescriptors() {
     std::size_t open = 0;
     for (int descriptor = 0; descriptor < 4096; ++descriptor) {
@@ -311,6 +361,9 @@ int main() {
     CheckPassedPipe(pair);
     CheckPassedSockets(pair);
     CheckPassedFreshStream(pair);
+#ifdef __linux__
+    CheckPassedConnectingStreamPolls(pair);
+#endif
     CheckTruncatedControl(pair);
     CheckFaultedReceive(pair);
     CheckFaultedHeader(pair);

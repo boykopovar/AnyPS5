@@ -255,6 +255,22 @@ class PreflightTests(ReplayFixture):
         self.assertIn("capture warning: unverified host memory", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_accepts_a_recipe_saved_with_a_utf8_bom(self):
+        self.recipe_path.write_text(json.dumps(self.recipe), encoding="utf-8-sig")
+        result = self.preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Input preflight passed.", result.stdout)
+
+    def test_rejects_an_oversized_recipe_with_a_utf8_bom(self):
+        text = json.dumps(self.recipe)
+        self.recipe_path.write_bytes("\ufeff".encode("utf-8") + text.encode("utf-8") + b" !")
+        with mock.patch.object(runner.evidence, "MAX_JSON_BYTES", len(text) + 2):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                runner._read_json(self.recipe_path, strip_bom=True)
+        with mock.patch.object(runner.evidence, "MAX_JSON_BYTES", len(text) + 5):
+            with self.assertRaises(ValueError):
+                runner._read_json(self.recipe_path, strip_bom=True)
+
     @unittest.skipUnless(os.name == "nt", "Windows case-insensitive path matching")
     def test_accepts_recipe_tool_paths_with_different_file_case(self):
         if not (self.root / "candidate" / "REPLAY.EXE").is_file():
@@ -287,6 +303,8 @@ class RunnerTests(ReplayFixture):
         self.bad_inspection = False
         self.interrupt_trial = False
         self.loader_logs = {}
+        self.passes = 1
+        self.warm_s = {"baseline": 0.03, "candidate": 0.024}
 
     def execute(self, command, directory, environment, timeout, log_bytes):
         self.commands.append(command)
@@ -308,6 +326,10 @@ class RunnerTests(ReplayFixture):
                                "cache": cache, "before": before, "environment": dict(environment)})
             memo.write_bytes(directory.name.encode())
             native = native_result()
+            if self.passes > 1:
+                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm], "frames": 3, "p50": 10.0,
+                                     "pace_timeouts": 0, "synthesized": 0, "draws": 30, "dispatches": 6,
+                                     "gpu_busy_ms": 12.0, "timed_batches": 3} for index in range(self.passes)]
             if self.workload_mismatch and arm == "candidate":
                 native["submits"] = 2
             if self.failure == (arm, directory.name.split("-", 1)[0]):
@@ -359,6 +381,44 @@ class RunnerTests(ReplayFixture):
         offline = runner._offline_report(self.root / "evidence")
         self.assertEqual(offline["observations"]["baseline"]["healthy_trials"], 2)
 
+    def test_warm_trials_repeat_in_one_process_and_compare_the_later_passes(self):
+        self.recipe["warmups"] = 0
+        self.recipe["repeat"] = self.passes = 4
+        report = self.run_comparison()
+        self.assertTrue(report["complete"], report["issues"])
+        self.assertEqual([run["assessment"]["issues"] for run in report["runs"]], [[]] * 4)
+        for call in self.calls:
+            self.assertEqual(call["command"][-4:], ["--strict", "--no-synthesize", "--repeat", "4"])
+        self.assertTrue(any("median of passes 2 to 4" in note for note in report["unknowns"]))
+        self.assertFalse(any("--repeat 1" in note for note in report["unknowns"]))
+        for result in (report, runner._offline_report(self.root / "evidence")):
+            observations = result["observations"]
+            self.assertEqual(observations["baseline"]["metrics"]["warm_ms_per_frame"],
+                             {"n": 2, "median": 10.0, "min": 10.0, "max": 10.0})
+            self.assertAlmostEqual(observations["candidate"]["metrics"]["warm_ms_per_frame"]["median"], 8.0)
+            self.assertEqual(observations["candidate"]["metrics"]["warm_gpu_ms_per_frame"]["median"], 4.0)
+            self.assertAlmostEqual(result["pairs"][0]["metrics"]["warm_ms_per_frame"]["change_pct"], -20.0)
+            self.assertAlmostEqual(result["paired_observations"]["warm_ms_per_frame"]["median_change_pct"], -20.0)
+        markdown = runner.evidence.replay_comparison_report(report, markdown=True)
+        self.assertIn("Warm ms per frame median [min, max]", markdown)
+        self.assertIn("| 1 | +0% | +0% | +0% | -20% | +0% |", markdown)
+
+    def test_warm_trial_with_missing_passes_is_not_healthy(self):
+        self.recipe["warmups"] = 0
+        self.recipe["repeat"] = 4
+        self.passes = 3
+        report = self.run_comparison()
+        self.assertIn("native replay completed 3 of 4 requested passes", report["runs"][0]["assessment"]["issues"])
+        self.assertEqual(report["observations"]["baseline"]["healthy_trials"], 0)
+
+    def test_repeat_must_stay_within_its_bounds(self):
+        for value in (0, 101, 2.0, "4"):
+            with self.subTest(value=value):
+                recipe = copy.deepcopy(self.recipe)
+                recipe["repeat"] = value
+                with self.assertRaisesRegex(ValueError, "repeat must be between 1 and 100"):
+                    self.validate(recipe)
+
     def test_failed_and_build_mismatched_trials_remain_in_report(self):
         self.recipe["warmups"] = 0
         self.failure = ("baseline", "trial")
@@ -401,11 +461,51 @@ class RunnerTests(ReplayFixture):
         report = self.run_comparison(self.root / "devices")
         self.assertEqual(len(report["runs"]), 4)
         self.assertTrue(any("context differs" in issue for issue in report["issues"]))
+        self.assertEqual(runner._offline_report(self.root / "devices")["issues"], report["issues"])
         self.device_mismatch = False
         self.workload_mismatch = True
         report = self.run_comparison(self.root / "workloads")
         self.assertEqual(len(report["runs"]), 4)
         self.assertTrue(any("counts differ" in issue for issue in report["issues"]))
+        self.assertEqual(runner._offline_report(self.root / "workloads")["issues"], report["issues"])
+
+    def test_memory_drift_between_trial_pairs_suppresses_paired_changes(self):
+        self.recipe["warmups"] = 0
+        original_host_report = host_report
+
+        def drifting_host_report(commit):
+            text = original_host_report(commit)
+            if self.calls[-1]["path"].name.startswith("trial-02-"):
+                return text.replace("memory_mib: 8192", "memory_mib: 16384")
+            return text
+
+        bundle = self.root / "evidence"
+        with mock.patch.object(sys.modules[__name__], "host_report", side_effect=drifting_host_report):
+            live = self.run_comparison(bundle)
+        comparison_path = bundle / "comparison.json"
+        report_path = bundle / "report.json"
+        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        saved = json.loads(report_path.read_text(encoding="utf-8"))
+        runner._write_json(comparison_path, {**original, "issues": []})
+        artifacts = runner.evidence.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))
+        runner._write_json(report_path, {**saved, "artifacts": artifacts, "issues": []})
+        with mock.patch.object(runner, "execute_replay_trial", side_effect=AssertionError("offline launched a process")):
+            offline = runner._offline_report(bundle)
+        for result in (live, saved, offline):
+            self.assertTrue(result["complete"])
+            self.assertEqual(result["issues"], ["observed host/GPU/driver context differs between trials"])
+            self.assertEqual([run["assessment"]["issues"] for run in result["runs"]], [[]] * 4)
+            self.assertEqual([run["assessment"]["host"]["system"]["memory_mib"] for run in result["runs"]],
+                             ["8192", "8192", "16384", "16384"])
+            for arm in runner.ARMS:
+                self.assertEqual(result["observations"][arm]["healthy_trials"], 2)
+                self.assertEqual(result["observations"][arm]["metrics"]["fps"],
+                                 {"n": 2, "median": 100.0, "min": 100.0, "max": 100.0})
+            self.assertEqual(len(result["pairs"]), 2)
+            for pair in result["pairs"]:
+                self.assertIn("comparison is incomplete or has global evidence issues", pair["issues"])
+                self.assertIsNone(pair["metrics"]["fps"]["change_pct"])
+            self.assertEqual(result["paired_observations"]["fps"]["n"], 0)
 
     def test_incomplete_capture_metadata_and_low_disk_stop_before_native_launch(self):
         path = self.root / "capture" / "capture.json"
@@ -425,6 +525,10 @@ class RunnerTests(ReplayFixture):
                 self.assertEqual(self.commands, [])
                 self.assertEqual(json.loads((output / "capture" / "capture.json").read_text()), metadata)
                 self.assertTrue((output / "report.json").is_file())
+        path.write_text(json.dumps({**original, "warnings": ["unverified host memory"] * 2}), encoding="utf-8")
+        report = self.run_comparison(self.root / "repeated-warning")
+        self.assertEqual(report["issues"].count("capture warning: unverified host memory"), 1)
+        self.assertEqual(runner._offline_report(self.root / "repeated-warning")["issues"], report["issues"])
         path.write_text(json.dumps(original), encoding="utf-8")
         with mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=1)):
             report = self.run_comparison(self.root / "disk")
@@ -477,6 +581,43 @@ class RunnerTests(ReplayFixture):
         report = runner._offline_report(path.parent)
         self.assertEqual(report["runs"][0]["assessment"]["issues"], [])
         self.assertEqual(report["observations"]["baseline"]["healthy_trials"], 2)
+
+    def test_offline_complete_report_requires_all_planned_runs(self):
+        bundle = self.root / "evidence"
+        self.assertTrue(self.run_comparison(bundle)["complete"])
+        comparison_path = bundle / "comparison.json"
+        report_path = bundle / "report.json"
+        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        metadata = json.loads(report_path.read_text(encoding="utf-8"))
+
+        for prefix in ("runs/trial-02-", "runs/warmup-01-candidate"):
+            with self.subTest(missing=prefix):
+                runs = [run for run in original["runs"] if not run["path"].startswith(prefix)]
+                runner._write_json(comparison_path, {**original, "runs": runs})
+                metadata["artifacts"] = runner.evidence.replay_tree_manifest(
+                    bundle, exclude=("report.json", "report.md"))
+                runner._write_json(report_path, metadata)
+
+                with self.assertRaisesRegex(ValueError, "missing planned runs: " + prefix):
+                    runner._offline_report(bundle)
+
+    def test_offline_complete_report_rejects_unplanned_trial_pair(self):
+        bundle = self.root / "evidence"
+        self.assertTrue(self.run_comparison(bundle)["complete"])
+        comparison_path = bundle / "comparison.json"
+        original = json.loads(comparison_path.read_text(encoding="utf-8"))
+        original["recipe"]["trials"] = 1
+        runner._write_json(comparison_path, original)
+        report_path = bundle / "report.json"
+        metadata = json.loads(report_path.read_text(encoding="utf-8"))
+        metadata["artifacts"] = runner.evidence.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))
+        runner._write_json(report_path, metadata)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertEqual(runner.main(["report", str(bundle), "--json"]), 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("unexpected runs: runs/trial-02-baseline, runs/trial-02-candidate", stderr.getvalue())
 
     def test_requested_validation_requires_loader_evidence_live_and_offline(self):
         self.recipe["warmups"] = 0
@@ -543,6 +684,16 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNone(missing["returncode"])
         self.assertTrue(missing["io_errors"])
         self.assertTrue((self.root / "missing" / "process.json").is_file())
+
+    def test_assessment_reads_a_log_up_to_the_largest_recipe_bound(self):
+        commit = "a" * 40
+        limit = runner.LIMITS["log_mib"][1] * 1024 * 1024
+        report = host_report(commit).encode("utf-8")
+        filler = b"validation layer output\n"
+        (self.root / "stdout.txt").write_text(json.dumps(native_result()), encoding="utf-8")
+        (self.root / "stderr.txt").write_bytes(report + filler * ((limit - len(report)) // len(filler)))
+        self.assertGreater((self.root / "stderr.txt").stat().st_size, limit - len(filler))
+        self.assertEqual(runner._assess_replay(self.root, commit, False)["issues"], [])
 
     def test_log_limit_stops_running_child_after_partial_block(self):
         limit = 1024 * 1024

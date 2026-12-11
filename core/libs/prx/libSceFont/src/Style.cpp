@@ -2,17 +2,57 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <cerrno>
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <stdexcept>
 
 #include "prx/libSceFont/include/FontInternal.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
 using namespace Font;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+std::uintptr_t FieldAddress(const void* base, std::size_t offset, std::size_t bytes) {
+    if (!base) return 0;
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - baseAddress) return 0;
+    const auto address = baseAddress + offset;
+    if (address == 0) return 0;
+    if (bytes != 0 && bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return 0;
+    return address;
+}
+
+struct CheckedField {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    std::optional<GuestArena::HostWrite> writeGuard;
+
+    bool Open(void* base, std::size_t offset, std::size_t size) {
+        address = FieldAddress(base, offset, size);
+        if (address == 0) return false;
+        bytes = size;
+        const ErrnoGuard savedErrno;
+        writeGuard.emplace(reinterpret_cast<void*>(address), bytes);
+        return writeGuard->Open() && GuestWritable_nid_no_patch(reinterpret_cast<void*>(address), bytes);
+    }
+
+    template<typename TValue>
+    bool Write(const TValue& value) const {
+        if (address == 0 || bytes != sizeof(TValue) || !writeGuard || !writeGuard->Open()) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), &value, sizeof(TValue));
+    }
+};
 
 template<typename Setter>
 int UpdateFontStyle(FontHandle fontHandle, Setter&& setter) {
@@ -406,67 +446,104 @@ int APS5_VABI sceFontStyleFrameInit(FontStyleFrame* styleFrame) {
     frame.magic = STYLE_FRAME_MAGIC;
     frame.hDpi = 0x48;
     frame.vDpi = 0x48;
-    if (!CopyOutGuest(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField frameField;
+    if (!frameField.Open(styleFrame, 0, sizeof(frame)) || !frameField.Write(frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameSetScalePixel(FontStyleFrame* styleFrame, float w, float h) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->scaleUnit, std::uint32_t{0}) || !CopyOutGuest(&styleFrame->scalePixelW, w) || !CopyOutGuest(&styleFrame->scalePixelH, h)
-        || !CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField unitField;
+    CheckedField wField;
+    CheckedField hField;
+    CheckedField flagsField;
+    if (!unitField.Open(styleFrame, offsetof(FontStyleFrame, scaleUnit), sizeof(frame.scaleUnit))
+        || !wField.Open(styleFrame, offsetof(FontStyleFrame, scalePixelW), sizeof(frame.scalePixelW))
+        || !hField.Open(styleFrame, offsetof(FontStyleFrame, scalePixelH), sizeof(frame.scalePixelH))
+        || !flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!unitField.Write(std::uint32_t{0}) || !wField.Write(w) || !hField.Write(h)
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameSetScalePoint(FontStyleFrame* styleFrame, float w, float h) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->scaleUnit, std::uint32_t{1}) || !CopyOutGuest(&styleFrame->scalePixelW, w) || !CopyOutGuest(&styleFrame->scalePixelH, h)
-        || !CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField unitField;
+    CheckedField wField;
+    CheckedField hField;
+    CheckedField flagsField;
+    if (!unitField.Open(styleFrame, offsetof(FontStyleFrame, scaleUnit), sizeof(frame.scaleUnit))
+        || !wField.Open(styleFrame, offsetof(FontStyleFrame, scalePixelW), sizeof(frame.scalePixelW))
+        || !hField.Open(styleFrame, offsetof(FontStyleFrame, scalePixelH), sizeof(frame.scalePixelH))
+        || !flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!unitField.Write(std::uint32_t{1}) || !wField.Write(w) || !hField.Write(h)
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameSetResolutionDpi(FontStyleFrame* styleFrame, std::uint32_t hDpi, std::uint32_t vDpi) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->hDpi, hDpi == 0 ? 0x48u : hDpi) || !CopyOutGuest(&styleFrame->vDpi, vDpi == 0 ? 0x48u : vDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField hField;
+    CheckedField vField;
+    if (!hField.Open(styleFrame, offsetof(FontStyleFrame, hDpi), sizeof(frame.hDpi))
+        || !vField.Open(styleFrame, offsetof(FontStyleFrame, vDpi), sizeof(frame.vDpi))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!hField.Write(hDpi == 0 ? 0x48u : hDpi) || !vField.Write(vDpi == 0 ? 0x48u : vDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameSetEffectSlant(FontStyleFrame* styleFrame, float slantRatio) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->slantRatio, std::clamp(slantRatio, -1.0f, 1.0f))
-        || !CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SLANT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField slantField;
+    CheckedField flagsField;
+    if (!slantField.Open(styleFrame, offsetof(FontStyleFrame, slantRatio), sizeof(frame.slantRatio))
+        || !flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!slantField.Write(std::clamp(slantRatio, -1.0f, 1.0f))
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_SLANT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameSetEffectWeight(FontStyleFrame* styleFrame, float weightXScale, float weightYScale, std::uint32_t mode) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame) || mode != 0) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->effectWeightX, ClampWeightDelta(weightXScale)) || !CopyOutGuest(&styleFrame->effectWeightY, ClampWeightDelta(weightYScale))
-        || !CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_WEIGHT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField xField;
+    CheckedField yField;
+    CheckedField flagsField;
+    if (!xField.Open(styleFrame, offsetof(FontStyleFrame, effectWeightX), sizeof(frame.effectWeightX))
+        || !yField.Open(styleFrame, offsetof(FontStyleFrame, effectWeightY), sizeof(frame.effectWeightY))
+        || !flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!xField.Write(ClampWeightDelta(weightXScale)) || !yField.Write(ClampWeightDelta(weightYScale))
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 | STYLE_FRAME_FLAG_WEIGHT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameUnsetScale(FontStyleFrame* styleFrame) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField flagsField;
+    if (!flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_SCALE))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameUnsetEffectSlant(FontStyleFrame* styleFrame) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_SLANT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField flagsField;
+    if (!flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_SLANT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameUnsetEffectWeight(FontStyleFrame* styleFrame) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (!CopyOutGuest(&styleFrame->flags1, static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_WEIGHT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField flagsField;
+    if (!flagsField.Open(styleFrame, offsetof(FontStyleFrame, flags1), sizeof(frame.flags1))
+        || !flagsField.Write(static_cast<std::uint8_t>(frame.flags1 & ~STYLE_FRAME_FLAG_WEIGHT))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -475,11 +552,14 @@ int APS5_VABI sceFontStyleFrameGetScalePixel(const FontStyleFrame* styleFrame, f
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if ((frame.flags1 & STYLE_FRAME_FLAG_SCALE) == 0) return SCE_FONT_ERROR_UNSET_PARAMETER;
     if (!w && !h) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField wField;
+    CheckedField hField;
+    if ((w && !wField.Open(w, 0, sizeof(*w))) || (h && !hField.Open(h, 0, sizeof(*h)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const bool points = frame.scaleUnit != 0;
     const float outW = points && frame.hDpi != 0 ? frame.scalePixelW * (static_cast<float>(frame.hDpi) / POINTS_PER_INCH) : frame.scalePixelW;
     const float outH = points && frame.vDpi != 0 ? frame.scalePixelH * (static_cast<float>(frame.vDpi) / POINTS_PER_INCH) : frame.scalePixelH;
-    if (w && !CopyOutGuest(w, outW)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (h && !CopyOutGuest(h, outH)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (w && !wField.Write(outW)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (h && !hField.Write(outH)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -488,19 +568,25 @@ int APS5_VABI sceFontStyleFrameGetScalePoint(const FontStyleFrame* styleFrame, f
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if ((frame.flags1 & STYLE_FRAME_FLAG_SCALE) == 0) return SCE_FONT_ERROR_UNSET_PARAMETER;
     if (!w && !h) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField wField;
+    CheckedField hField;
+    if ((w && !wField.Open(w, 0, sizeof(*w))) || (h && !hField.Open(h, 0, sizeof(*h)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
     const bool pixels = frame.scaleUnit == 0;
     const float outW = pixels && frame.hDpi != 0 ? frame.scalePixelW * (POINTS_PER_INCH / static_cast<float>(frame.hDpi)) : frame.scalePixelW;
     const float outH = pixels && frame.vDpi != 0 ? frame.scalePixelH * (POINTS_PER_INCH / static_cast<float>(frame.vDpi)) : frame.scalePixelH;
-    if (w && !CopyOutGuest(w, outW)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (h && !CopyOutGuest(h, outH)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (w && !wField.Write(outW)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (h && !hField.Write(outH)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
 int APS5_VABI sceFontStyleFrameGetResolutionDpi(const FontStyleFrame* styleFrame, std::uint32_t* hDpi, std::uint32_t* vDpi) {
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame) || (!hDpi && !vDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (hDpi && !CopyOutGuest(hDpi, frame.hDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (vDpi && !CopyOutGuest(vDpi, frame.vDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField hField;
+    CheckedField vField;
+    if ((hDpi && !hField.Open(hDpi, 0, sizeof(*hDpi))) || (vDpi && !vField.Open(vDpi, 0, sizeof(*vDpi)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (hDpi && !hField.Write(frame.hDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (vDpi && !vField.Write(frame.vDpi)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -508,7 +594,8 @@ int APS5_VABI sceFontStyleFrameGetEffectSlant(const FontStyleFrame* styleFrame, 
     FontStyleFrame frame;
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if ((frame.flags1 & STYLE_FRAME_FLAG_SLANT) == 0) return SCE_FONT_ERROR_UNSET_PARAMETER;
-    if (!slantRatio || !CopyOutGuest(slantRatio, frame.slantRatio)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField slantField;
+    if (!slantRatio || !slantField.Open(slantRatio, 0, sizeof(*slantRatio)) || !slantField.Write(frame.slantRatio)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
@@ -517,9 +604,15 @@ int APS5_VABI sceFontStyleFrameGetEffectWeight(const FontStyleFrame* styleFrame,
     if (!LoadStyleFrame(styleFrame, frame)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if ((frame.flags1 & STYLE_FRAME_FLAG_WEIGHT) == 0) return SCE_FONT_ERROR_UNSET_PARAMETER;
     if (!weightXScale && !weightYScale && !mode) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (weightXScale && !CopyOutGuest(weightXScale, frame.effectWeightX + 1.0f)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (weightYScale && !CopyOutGuest(weightYScale, frame.effectWeightY + 1.0f)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    if (mode && !CopyOutGuest(mode, std::uint32_t{0})) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField xField;
+    CheckedField yField;
+    CheckedField modeField;
+    if ((weightXScale && !xField.Open(weightXScale, 0, sizeof(*weightXScale)))
+        || (weightYScale && !yField.Open(weightYScale, 0, sizeof(*weightYScale)))
+        || (mode && !modeField.Open(mode, 0, sizeof(*mode)))) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (weightXScale && !xField.Write(frame.effectWeightX + 1.0f)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (weightYScale && !yField.Write(frame.effectWeightY + 1.0f)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (mode && !modeField.Write(std::uint32_t{0})) return SCE_FONT_ERROR_INVALID_PARAMETER;
     return SCE_FONT_OK;
 }
 
