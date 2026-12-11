@@ -4211,12 +4211,18 @@ struct HiZPatchCounters {
     std::vector<Range> ranges;
 };
 
+bool profileHtile() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
 HiZPatchCounters& hiZPatchCounters() {
     static HiZPatchCounters counters;
     return counters;
 }
 
 void reportHiZPatches() {
+    if (!profileHtile()) return;
     auto& counters = hiZPatchCounters();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     auto last = counters.lastReport.load(std::memory_order_relaxed);
@@ -4246,7 +4252,7 @@ void noteHiZPatchRange(const HtileClearedHiZPatch& patch) {
     constexpr std::size_t KeptRanges = 16;
     if (counters.ranges.size() >= KeptRanges) return;
     counters.ranges.push_back({patch.address, patch.bytes, 1u});
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patch range %zu: 0x%llx+0x%zx (%s, value 0x%08x)\n", counters.ranges.size(), static_cast<unsigned long long>(patch.address), patch.bytes, patch.keepLow12 ? "keep-low-12" : "whole-word", patch.value);
+    if (profileHtile()) AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patch range %zu: 0x%llx+0x%zx (%s, value 0x%08x)\n", counters.ranges.size(), static_cast<unsigned long long>(patch.address), patch.bytes, patch.keepLow12 ? "keep-low-12" : "whole-word", patch.value);
 }
 
 std::optional<HtileMaskWrite> hiZMaskOver(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
@@ -4259,7 +4265,7 @@ std::optional<HtileMaskWrite> hiZMaskOver(const Recorder& recorder, std::uint64_
 }
 
 void exampleHiZBind(const char* reason, const DepthTarget& target, std::size_t bytes, const HtileMaskWrite& write, std::uint64_t newest) {
-    if (hiZPatchCounters().bindExamples.fetch_add(1u, std::memory_order_relaxed) >= 8u) return;
+    if (!profileHtile() || hiZPatchCounters().bindExamples.fetch_add(1u, std::memory_order_relaxed) >= 8u) return;
     const auto& clear = write.clear;
     AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-state not taken at a depth bind: %s; bind HTILE 0x%llx+0x%zx (stencil %d, first slice %u, samples %u), registered 0x%llx+0x%zx on note %llu (mask 0x%08x value 0x%08x, from %s), newest note over the bind's HTILE %llu\n", reason, static_cast<unsigned long long>(target.htileAddress), bytes, target.htileStencil ? 1 : 0, static_cast<unsigned>(target.firstSlice), static_cast<unsigned>(target.samples), static_cast<unsigned long long>(clear.address), clear.bytes, static_cast<unsigned long long>(write.note), clear.mask, clear.value, clear.fromCurrent ? "current memory" : "a pending fill or mask clear", static_cast<unsigned long long>(newest));
 }
