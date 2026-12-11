@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameCapture.hpp"
+#include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
@@ -282,14 +283,15 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}, std::uint32_t infoBits = 0u, std::uint32_t lastArraySlice = 0u) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Float16x4Info;
+    cx[0x31c] = Float16x4Info | infoBits;
+    cx[0x31f] = 0u;
     cx[0x31d] = (sampleShift << 12u) | (sampleShift << 15u);
     cx[0x3b0] = ((extent.width - 1u) << 14u) | (extent.height - 1u);
-    cx[0x3b8] = TiledAttrib3;
+    cx[0x3b8] = TiledAttrib3 | lastArraySlice;
     cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.samples == 1u << sampleShift && color.extent.width == extent.width && color.extent.height == extent.height, "the target did not decode as an RGBA16F surface of " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " and " + std::to_string(1u << sampleShift) + " samples");
@@ -855,12 +857,13 @@ void CheckClaimedTargets(AgcDriver::VulkanDevice& device) {
         Require(AgcDriver::Graphics::MultisampledColorBytes(wide.color) == 2u * BlockBytes && AgcDriver::Graphics::MultisampledColorBytes(narrow.color) == BlockBytes, "the 2x target does not span the 4x target and one more block");
         Draw(device, wide);
         device.WaitIdle();
-        std::string refusal;
-        try { Draw(device, narrow); }
-        catch (const std::runtime_error& error) { refusal = error.what(); }
-        Require(refusal.find("overlap another native owner") != std::string::npos, "an incompatible target shape did not refuse unpublished native samples");
-        Require(Refused(reused.Address() + BlockBytes, 0x1000u, "a read after a refused narrower target"), "a refused narrower target retired the original owner's tail");
-        Require(Refused(reused.Address(), 0x1000u, "a read of the original target after a refused replacement"), "a refused narrower target retired the original owner");
+        const auto previous = AgcDriver::Graphics::ReadMultisampleTargetColorSnapshot_nid_no_patch(context, wide.color);
+        Draw(device, narrow);
+        const auto replacement = AgcDriver::Graphics::ReadMultisampleTargetColorSnapshot_nid_no_patch(context, narrow.color);
+        Require(std::equal(replacement.original.begin(), replacement.original.end(), previous.current.begin()), "a different-sample replacement imported stale guest samples");
+        Require(std::equal(previous.current.begin(), previous.current.end(), reinterpret_cast<const std::byte*>(reused.data)), "a narrower replacement lost the old owner's complete footprint");
+        Require(!Refused(reused.Address() + BlockBytes, 0x1000u, "a read after a narrower target"), "the published original owner's tail is still guarded");
+        Require(Refused(reused.Address(), 0x1000u, "a read of the replacement target"), "a narrower replacement did not guard its own native samples");
     }
     if (context.storageImageMultisample) {
         Block color(BlockBytes);
@@ -1052,6 +1055,28 @@ std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t
     return expected;
 }
 
+void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::vector<std::array<float, 4>>& loaded, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    const auto locations = AgcDriver::Graphics::SampleLocations(state);
+    std::uint32_t drawn = 0u, untouched = 0u;
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            for (std::uint32_t sample = 0u; sample < fragments; ++sample) {
+                const auto index = (y * Side + x) * fragments + sample;
+                const auto& texel = loaded[index];
+                Require(texel == Drawn || texel == expected[index], "a first partial draw lost a nonuniform initial sample");
+                const auto px = x + static_cast<double>(locations[sample].x);
+                const auto py = y + static_cast<double>(locations[sample].y);
+                const auto distance = std::min({EdgeDistance(px, py, 0u), EdgeDistance(px, py, 1u), EdgeDistance(px, py, 2u)});
+                if (std::fabs(distance) < EdgeMargin) continue;
+                Require(texel == (distance > 0.0 ? Drawn : expected[index]), "nonuniform initial contents and raster coverage disagree");
+                drawn += distance > 0.0;
+                untouched += distance < 0.0;
+            }
+        }
+    }
+    Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1073,26 +1098,7 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
             descriptor[0] ^= pipeBankXor >> 8u;
-            const auto loaded = LoadSamples(device, descriptor, fragments);
-            const auto locations = SampleLocations(state);
-            std::uint32_t drawn = 0u, untouched = 0u;
-            for (std::uint32_t y = 0u; y < Side; ++y) {
-                for (std::uint32_t x = 0u; x < Side; ++x) {
-                    for (std::uint32_t sample = 0u; sample < fragments; ++sample) {
-                        const auto index = (y * Side + x) * fragments + sample;
-                        const auto& texel = loaded[index];
-                        Require(texel == Drawn || texel == expected[index], "a first partial draw lost a nonuniform initial sample");
-                        const auto px = x + static_cast<double>(locations[sample].x);
-                        const auto py = y + static_cast<double>(locations[sample].y);
-                        const auto distance = std::min({EdgeDistance(px, py, 0u), EdgeDistance(px, py, 1u), EdgeDistance(px, py, 2u)});
-                        if (std::fabs(distance) < EdgeMargin) continue;
-                        Require(texel == (distance > 0.0 ? Drawn : expected[index]), "nonuniform initial contents and raster coverage disagree");
-                        drawn += distance > 0.0;
-                        untouched += distance < 0.0;
-                    }
-                }
-            }
-            Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
+            CheckDrawOverInitial(state, LoadSamples(device, descriptor, fragments), expected, fragments);
             Require(std::equal(before.begin(), before.end(), block.data), "nonuniform initialization changed guest bytes or padding");
             device.SubmitRecorded(true);
             device.WaitIdle();
@@ -1330,6 +1336,31 @@ std::vector<std::array<float, 4>> ReadHalfSamples(const AgcDriver::Graphics::Con
     return result;
 }
 
+int NonuniformInitialArraySlice(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialColorUploadSupported(context)) {
+        std::puts("nonuniform initial array slice skipped, the device lacks multisampled storage writes and sample rate shading");
+        return VulkanTestSkipped;
+    }
+    Block block(4u * BlockBytes);
+    const auto expected = StoreInitial(block, Samples, 0u, false);
+    const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    const auto color = DecodeTarget(block.Address(), SampleShift, {Side, Side}, 0u, 1u);
+    Require(color.arrayLastSlice == 1u && color.arraySlice == 0u && color.layers == 1u, "the target did not decode as slice 0 of a two-slice array surface");
+    const auto state = TargetState(color);
+    Draw(device, state);
+    CheckDrawOverInitial(state, LoadSamples(device, TargetDescriptor(block, SampleShift), Samples), expected, Samples);
+    CheckDrawOverInitial(state, ReadHalfSamples(context, color), expected, Samples);
+    Require(std::equal(before.begin(), before.end(), block.data), "the array slice initialization changed guest bytes or padding");
+    device.SubmitRecorded(true);
+    device.WaitIdle();
+    ClearCachedTextures(context.device);
+    ClearMultisampleTargets(context.device);
+    std::puts("nonuniform initial contents of slice 0 of a two-slice array surface: untouched samples keep their initial values");
+    return 0;
+}
+
 void RequireReadbackRefused(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::ColorTarget& color, const std::string& expected) {
     std::string refusal;
     try {
@@ -1493,9 +1524,13 @@ void Readback(AgcDriver::VulkanDevice& device) {
         CheckUniform(ReadHalfSamples(context, color), Ones, "after a native color fill");
         if (fragments == Samples) {
             CheckUniform(LoadSamples(device, block), Ones, "before storage migration");
-            const auto selected = [](std::uint32_t x, std::uint32_t, std::uint32_t sample) { return x < Side / 2u && sample == StoredSample; };
-            StoreSamples(device, TargetDescriptor(block, SampleShift), SampleWrites(selected));
-            CheckWritten(std::vector<std::array<float, 4>>(Side * Side * Samples, Ones), ReadHalfSamples(context, color), selected, "after storage migration and per-sample writes");
+            if (context.storageImageMultisample) {
+                const auto selected = [](std::uint32_t x, std::uint32_t, std::uint32_t sample) { return x < Side / 2u && sample == StoredSample; };
+                StoreSamples(device, TargetDescriptor(block, SampleShift), SampleWrites(selected));
+                CheckWritten(std::vector<std::array<float, 4>>(Side * Side * Samples, Ones), ReadHalfSamples(context, color), selected, "after storage migration and per-sample writes");
+            } else {
+                std::puts("native color readback: storage migration skipped, the device lacks multisampled storage images");
+            }
         }
         std::printf("native color readback: RGBA16F samples=%u coverage/fill/refusals/chunks passed\n", fragments);
         ++exercised;
@@ -1808,12 +1843,14 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     Require(original && original->active->load(std::memory_order_acquire), "uniform initialization did not retain its owner");
     auto alias = color;
     alias.format = VK_FORMAT_R32G32_SFLOAT;
-    refuses(alias, "overlap another native owner");
+    PrepareMultisampleTargetForDraw_nid_no_patch(context, alias);
     const auto current = MultisampleColorTargetOver(color.address, static_cast<std::size_t>(MultisampledColorBytes(color)));
-    Require(current && current->active == original->active && original->active->load(std::memory_order_acquire), "refused replacement retired the original owner");
-    CheckUniform(LoadSamples(device, block), Ones, "after refused owner replacement");
+    Require(current && current->active != original->active && !original->active->load(std::memory_order_acquire), "a prepared format replacement did not publish and replace its owner");
+    const auto replacement = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, alias);
+    Require(replacement.original == replacement.current, "a uniform format replacement changed the published samples or padding");
+    Require(std::equal(replacement.original.begin(), replacement.original.end(), reinterpret_cast<const std::byte*>(block.data)), "the uniform format replacement imported different guest bytes");
     Block depthMemory(4u * BlockBytes, true), htile(BlockBytes, true);
-    DepthTarget depth{depthMemory.Address(), 0u, {Side, Side}, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, htile.Address(), false, Samples};
+    DepthTarget depth{depthMemory.Address(), 0u, {Side, Side}, VK_FORMAT_D16_UNORM, 0.0f, 0u, htile.Address(), false, Samples};
     depth.depthSwizzle = 24u;
     depth.iterate256 = depth.htilePipeAligned = depth.htileDepthOnly = true;
     {
@@ -1834,6 +1871,68 @@ void UniformInitialRefusals(AgcDriver::VulkanDevice& device) {
     ClearDepthSurfaces(context.device);
     ClearMultisampleTargets(context.device);
     std::puts("uniform initial refusal checks passed: unreadable memory, differing padding, no storage features, retained owner");
+}
+
+AgcDriver::Graphics::ColorTarget DecodeCompressedCmaskTarget(const Block& colorMemory, const Block& cmask, const Block& fmask) {
+    constexpr std::uint32_t shift = 1u;
+    AgcDriver::Registers cx{{0x318, static_cast<std::uint32_t>(colorMemory.Address() >> 8u)}, {0x31b, 0u}, {0x31c, Float16x4Info | 0x4000u}, {0x31d, (shift << 12u) | (shift << 15u)}, {0x31e, 0u}, {0x31f, static_cast<std::uint32_t>(cmask.Address() >> 8u)}, {0x321, static_cast<std::uint32_t>(fmask.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(colorMemory.Address() >> 40u)}, {0x398, static_cast<std::uint32_t>(cmask.Address() >> 40u)}, {0x3a0, static_cast<std::uint32_t>(fmask.Address() >> 40u)}, {0x3b0, ((Side - 1u) << 14u) | (Side - 1u)}, {0x3b8, TiledAttrib3}};
+    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.samples == 2u && color.elementBytes == 8u && color.cmaskAddress == cmask.Address() && !color.cmaskFastClear && color.dccAddress == 0u, "the CMASK fixture did not decode as a compressed two-sample target without fast clear or DCC");
+    return color;
+}
+
+void FillCompressedCmaskMetadata(Block& cmask, Block& fmask, bool mixed) {
+    for (std::size_t index = 0u; index < cmask.bytes; ++index) cmask.data[index] = mixed ? static_cast<std::uint8_t>(index * 37u) : 0u;
+    for (std::size_t index = 0u; index < fmask.bytes; ++index) fmask.data[index] = static_cast<std::uint8_t>(index * 11u);
+}
+
+int UniformInitialCmask(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if ((context.limits.framebufferColorSampleCounts & 2u) == 0u || (context.limits.sampledImageColorSampleCounts & 2u) == 0u) {
+        std::puts("uniform initial contents under a compressed CMASK skipped, the device has no two-sample color images");
+        return VulkanTestSkipped;
+    }
+    for (const bool mixed : {false, true}) {
+        Block colorMemory(4u * BlockBytes), cmask(BlockBytes), fmask(BlockBytes);
+        FillCompressedCmaskMetadata(cmask, fmask, mixed);
+        StoreWords(colorMemory, colorMemory.bytes, FillOnes);
+        const std::vector<std::uint8_t> before(colorMemory.data, colorMemory.data + colorMemory.bytes), metadata(cmask.data, cmask.data + cmask.bytes);
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PrepareMultisampleTargetForDraw_nid_no_patch(context, DecodeCompressedCmaskTarget(colorMemory, cmask, fmask));
+        }
+        CheckUniform(LoadSamples(device, TargetDescriptor(colorMemory, 1u), 2u), Ones, mixed ? "uniform initialization under a mixed compressed CMASK" : "uniform initialization under a zero compressed CMASK");
+        Require(std::equal(before.begin(), before.end(), colorMemory.data) && std::equal(metadata.begin(), metadata.end(), cmask.data), "uniform initialization under a compressed CMASK changed guest bytes");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+        std::printf("uniform initial contents under a %s compressed CMASK import as their texel\n", mixed ? "mixed" : "zero");
+    }
+    return 0;
+}
+
+void UniformInitialCmaskRefusal(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const bool mixed : {false, true}) {
+        Block colorMemory(4u * BlockBytes), cmask(BlockBytes), fmask(BlockBytes);
+        FillCompressedCmaskMetadata(cmask, fmask, mixed);
+        StoreWords(colorMemory, colorMemory.bytes, FillOnes);
+        colorMemory.data[BlockBytes - 1u] ^= 1u;
+        const std::vector<std::uint8_t> before(colorMemory.data, colorMemory.data + colorMemory.bytes);
+        const auto color = DecodeCompressedCmaskTarget(colorMemory, cmask, fmask);
+        std::string refusal;
+        try {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            PrepareMultisampleTargetForDraw_nid_no_patch(context, color);
+        } catch (const std::runtime_error& error) { refusal = error.what(); }
+        Require(refusal.find("with CMASK require a modeled metadata import") != std::string::npos, "differing fragments under a compressed CMASK were not refused: " + refusal);
+        Require(std::equal(before.begin(), before.end(), colorMemory.data), "a refused CMASK import changed guest contents");
+        Require(!MultisampleColorTargetOver(color.address, static_cast<std::size_t>(MultisampledColorBytes(color))), "a refused CMASK import left a resident owner");
+    }
+    std::puts("differing fragments under a zero or mixed compressed CMASK refuse without an owner or byte changes");
 }
 
 void UniformInitialFlushHook(AgcDriver::VulkanDevice& device) {
@@ -2020,6 +2119,332 @@ int NativeVertexInput(std::unique_ptr<AgcDriver::VulkanDevice>& device) {
     return 0;
 }
 
+void RequirePublicationRefused(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::ColorTarget& color, const std::string& expected) {
+    std::string refusal;
+    try {
+        AgcDriver::Graphics::PublishMultisampleTargetColor_nid_no_patch(context, color);
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find(expected) != std::string::npos, "native color publication was not refused: " + refusal);
+}
+
+void CompressionPublication(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const bool existing : {false, true}) {
+        Block block(2u * BlockBytes);
+        const auto plain = DecodeTarget(block);
+        const auto compressed = DecodeTarget(block.Address(), SampleShift, {Side, Side}, 0x4000u);
+        Require(compressed.cmaskAddress == 0u, "the compression-only control acquired CMASK");
+        if (existing) {
+            StoreInitial(block, Samples, 0u, false);
+            Draw(device, TargetState(plain));
+        }
+        const auto* begin = reinterpret_cast<const std::byte*>(block.data);
+        const std::vector<std::byte> before(begin, begin + block.bytes);
+        Draw(device, TargetState(compressed));
+        device.WaitIdle();
+        RequireColorSnapshotRefused(context, compressed, "unsupported tiling or multisample metadata");
+        RequirePublicationRefused(context, compressed, "unsupported tiling or multisample metadata");
+        if (existing) RequirePublicationRefused(context, plain, "unsupported tiling or multisample metadata");
+        Require(std::equal(before.begin(), before.end(), begin), "compressed publication or draw changed guest bytes");
+        Require(Refused(block.Address(), 1u, "a compressed publication control"), "refused compressed publication lost its owner guard");
+        ClearMultisampleTargets(context.device);
+    }
+    Block block(2u * BlockBytes);
+    const auto compressed = DecodeTarget(block.Address(), SampleShift, {Side, Side}, 0x4000u);
+    StoreInitial(block, Samples, 0u, false);
+    const auto* begin = reinterpret_cast<const std::byte*>(block.data);
+    const std::vector<std::byte> before(begin, begin + block.bytes);
+    RequireInitialRefused(context, compressed, "nonuniform compressed multisample color import");
+    Require(std::equal(before.begin(), before.end(), begin), "refused compressed import changed guest bytes");
+    std::printf("compressed color: uniform rendering, snapshot/publication refusal, resident transition and nonuniform import refusal passed\n");
+}
+
+int InitialReuse(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
+    Block reused(2u * BlockBytes);
+    StoreInitial(reused, Samples, 0u, false);
+    const auto wide = TargetState(DecodeTarget(reused.Address(), SampleShift, {4u * Side, 4u * Side}));
+    const auto narrow = DecodeTarget(reused);
+    Require(MultisampledColorBytes(wide.color) == reused.bytes && MultisampledColorBytes(narrow) == BlockBytes, "the reused initial color footprints differ from two blocks and one block");
+    Draw(device, wide);
+    device.WaitIdle();
+    const auto previous = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, wide.color);
+    const auto* begin = reinterpret_cast<const std::byte*>(reused.data);
+    Require(previous.current != previous.original, "the reuse control has no newer GPU samples");
+    Require(std::equal(previous.original.begin(), previous.original.end(), begin), "the reuse control published before replacement");
+    PrepareMultisampleTargetForDraw_nid_no_patch(context, narrow);
+    const auto replacement = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, narrow);
+    Require(std::equal(replacement.original.begin(), replacement.original.end(), previous.current.begin()), "replacement imported stale guest bytes instead of the old owner's GPU samples");
+    Require(replacement.current == replacement.original, "replacement initialization changed the published samples or padding");
+    Require(std::equal(previous.current.begin(), previous.current.end(), begin), "replacement lost the old owner's samples outside its own footprint");
+    RequireReadbackRefused(context, wide.color, "requires an existing resident target");
+    std::puts("native color initial reuse: a 4x replacement imports the old owner's actual GPU samples and preserves its complete footprint");
+    return 0;
+}
+
+int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, std::string_view route) {
+    using namespace AgcDriver::Graphics;
+    const bool automatic = route != "explicit";
+    Require(route == "explicit" || route == "cpu" || route == "display" || route == "display_texels", "unknown publication read route");
+    Require(cause == "live" || cause == "claimed" || cause == "written" || cause == "same_cpu" || cause == "same_driver" || cause == "same_gpu" || cause == "adjacent_driver", "unknown publication reuse case");
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
+    Block block(2u * BlockBytes, true);
+    if ((cause == "written" || cause.starts_with("same_") || cause == "adjacent_driver") && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return VulkanTestSkipped;
+    const auto color = DecodeTarget(block);
+    StoreInitial(block, Samples, 0u, false);
+    Draw(device, TargetState(color));
+    const auto loaded = LoadSamples(device, block);
+    device.WaitIdle();
+    const auto colorBytes = static_cast<std::size_t>(MultisampledColorBytes(color));
+    Require(colorBytes >= 256u && colorBytes <= block.bytes, "the publication reuse footprint does not fit its block");
+    if (cause == "written") Require(AgcDriver::GuestMemory::Watched(block.Address(), colorBytes), "the publication reuse target lost write watching");
+    if (cause == "claimed") ClaimMultisampleTargetMemory(color.address, colorBytes);
+    if (cause == "written") std::memset(block.data + colorBytes - 256u, 0x5a, 256u);
+    const auto tail = block.Address() + colorBytes - 16u;
+    if (cause == "same_cpu") {
+        auto* destination = reinterpret_cast<volatile std::uint8_t*>(tail);
+        *destination = *destination;
+    }
+    if (cause == "same_driver") {
+        const auto* data = reinterpret_cast<const std::byte*>(tail);
+        const std::vector<std::byte> current(data, data + 16u);
+        auto original = current;
+        original.front() ^= std::byte{1u};
+        AgcDriver::GuestMemory::WriteChanged(tail, current, original);
+    }
+    if (cause == "same_gpu") AgcDriver::GuestMemory::MarkWritten(tail, 16u);
+    if (cause == "adjacent_driver") AgcDriver::GuestMemory::MarkWritten(block.Address() + colorBytes, 16u);
+    const auto* begin = reinterpret_cast<const std::byte*>(block.data);
+    const std::vector<std::byte> before(begin, begin + block.bytes);
+    auto expected = before;
+    if (cause == "live" || cause == "adjacent_driver") {
+        const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, color.elementBytes, Samples, Side, Side, 1u, 0u);
+        layout.Tile(HalfSamples(loaded), std::span(expected).first(colorBytes));
+        Require(expected != before, "the live publication control has no changed native samples");
+    }
+    if (automatic) {
+        std::array<std::byte, 16> read{};
+        if (route == "cpu") {
+            AgcDriver::GuestMemory::Read(block.Address(), read);
+            Require(std::equal(read.begin(), read.end(), expected.begin()), "the synchronized read changed the reused or live owner's bytes");
+        } else {
+            const AgcDriver::DisplayBuffer display{block.Address(), 0x8000000022000000ull, Side, Side, 1u};
+            const auto image = route == "display" ? AgcDriver::ReadDisplayBuffer(display) : AgcDriver::ReadDisplayBufferTexels(display);
+            const auto footprint = std::span(expected).first(AgcDriver::DisplayBufferSize(display));
+            const auto expectedImage = route == "display" ? AgcDriver::DecodeDisplayBuffer(display, footprint) : AgcDriver::DisplayBufferTexels(display, footprint);
+            Require(image == expectedImage, "the display read observed stale bytes of a native color owner");
+        }
+    } else PublishMultisampleTargetColor_nid_no_patch(context, color);
+    Require(std::equal(expected.begin(), expected.end(), begin), "publication overwrote reused guest data or lost live native samples");
+    RequireReadbackRefused(context, color, "requires an existing resident target");
+    RequireNoMultisampleTarget(block.Address(), colorBytes, "after publication of a reused or live owner");
+    std::printf("native color publication reuse: %.*s, %s, complete bytes and retirement passed\n", static_cast<int>(cause.size()), cause.data(), automatic ? "CPU read" : "explicit");
+    return 0;
+}
+
+void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::uint32_t exercised = 0;
+    for (const auto fragments : {2u, 4u, 8u}) {
+        if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, fragments)) continue;
+        for (const auto pipeBankXor : {0u, 0x8100u}) {
+            for (const auto profile : {0u, 1u, 2u}) {
+                Block block(2u * BlockBytes);
+                auto color = DecodeTarget(block.Address(), std::countr_zero(fragments));
+                color.pipeBankXor = pipeBankXor;
+                const auto initial = StoreInitial(block, fragments, pipeBankXor, false);
+                RequirePublicationRefused(context, color, "requires an existing resident target");
+                const auto state = TargetState(color);
+                Draw(device, state);
+                const auto colorBytes = static_cast<std::size_t>(MultisampledColorBytes(color));
+                if (profile != 0u) {
+                    NoteColorMetadataFill(block.Address(), colorBytes, profile == 1u ? FillOnes : 0u);
+                    Draw(device, state);
+                }
+                const auto loaded = LoadColorSamples(device, block, color);
+                if (profile == 0u) CheckReadbackSamples(state, loaded, {}, initial);
+                else CheckReadbackSamples(state, loaded, profile == 1u ? Ones : std::array<float, 4>{});
+                const auto* begin = reinterpret_cast<const std::byte*>(block.data);
+                const std::vector<std::byte> before(begin, begin + block.bytes);
+                auto expected = before;
+                if (profile != 0u) {
+                    const auto fill = profile == 1u ? FillOnes : 0u;
+                    for (std::size_t offset = 0u; offset < colorBytes; offset += sizeof(fill)) std::memcpy(expected.data() + offset, &fill, sizeof(fill));
+                }
+                if (profile != 0u) {
+                    const auto pattern = profile == 1u ? FillOnes : 0u;
+                    for (std::size_t offset = 0; offset < colorBytes; offset += sizeof(pattern)) std::memcpy(expected.data() + offset, &pattern, sizeof(pattern));
+                }
+                const MultisampleTextureLayout layout(TextureTileMode::kR64KBX, color.elementBytes, fragments, Side, Side, 1u, pipeBankXor);
+                layout.Tile(HalfSamples(loaded), std::span(expected).first(colorBytes));
+                if (fragments == Samples && pipeBankXor == 0u && profile == 0u) {
+                    {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        auto* recording = Recorder::Active();
+                        Require(recording != nullptr && context.recorder != nullptr, "the publication fixture has no owning recorder");
+                        Recorder other(context);
+                        other.Activate();
+                        RequireReadbackRefused(context, color, "another active recorder on the same device");
+                        RequirePublicationRefused(context, color, "another active recorder on the same device");
+                        recording->Activate();
+                    }
+                    auto wrong = color;
+                    wrong.pipeBankXor = 0x8100u;
+                    RequirePublicationRefused(context, wrong, "subresource does not match");
+                    {
+                        GuestAllocations::Mutation mutation;
+                        mutation.Protect(block.data + 4096u, 4096u, true, false, true, [] {});
+                    }
+                    RequirePublicationRefused(context, color, "requires writable registered guest memory");
+                    {
+                        GuestAllocations::Mutation mutation;
+                        mutation.Protect(block.data + 4096u, 4096u, true, true, true, [] {});
+                    }
+                    block.data[colorBytes - 1u] ^= 0x5au;
+                    RequirePublicationRefused(context, color, "no longer matches its initial contents or a known full fill");
+                    block.data[colorBytes - 1u] ^= 0x5au;
+                    Require(std::equal(before.begin(), before.end(), begin), "refused publication changed guest bytes");
+                    std::string guard;
+                    try {
+                        RequireNoMultisampleTarget(block.Address(), 1u, "publication refusal validation");
+                    } catch (const std::exception& error) {
+                        guard = error.what();
+                    }
+                    Require(guard.find("overlaps multisampled color target") != std::string::npos, "refused publication lost its resident guard");
+                }
+                std::shared_ptr<void> retained;
+                VkImage oldImage = VK_NULL_HANDLE;
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    MultisampleTargetView(context, color, retained, &oldImage);
+                }
+                std::vector<std::byte> read(block.bytes);
+                if (automatic) {
+                    std::array<std::byte, 128> adjacent{};
+                    AgcDriver::GuestMemory::Read(block.Address() + colorBytes, adjacent);
+                    Require(ReadMultisampleTargetSamples_nid_no_patch(context, color).size() == Side * Side * fragments * 8u, "an adjacent CPU read retired the color owner");
+                    if (profile == 0u) AgcDriver::GuestMemory::Read(block.Address(), read);
+                    else if (profile == 1u) AgcDriver::GuestMemory::ReadCommitted(block.Address(), read);
+                    else AgcDriver::GuestMemory::ReadCommittedUnsynced(block.Address(), read);
+                } else {
+                    PublishMultisampleTargetColor_nid_no_patch(context, color);
+                    AgcDriver::GuestMemory::Read(block.Address(), read);
+                }
+                RequireNoMultisampleTarget(block.Address(), colorBytes, "after explicit publication");
+                RequireReadbackRefused(context, color, "requires an existing resident target");
+                Require(read == expected, "published guest color differs from MIMG samples, padding or neighboring bytes");
+                Draw(device, state);
+                Require(LoadColorSamples(device, block, color) == loaded, "a fresh target did not import the published samples");
+                VkImage newImage = VK_NULL_HANDLE;
+                {
+                    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                    MultisampleTargetView(context, color, &newImage);
+                }
+                Require(newImage != oldImage, "publication reused the retired native image");
+                std::printf("native color publication: fragments=%u xor=0x%x profile=%u complete bytes, bounds, retirement and reimport passed\n", fragments, pipeBankXor, profile);
+                ++exercised;
+            }
+        }
+    }
+    Require(exercised != 0u, "no supported native color publication case was exercised");
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return;
+    auto completed = std::make_shared<Block>(BlockBytes);
+    auto color = DecodeTarget(*completed);
+    StoreInitial(*completed, Samples, 0u, false);
+    Draw(device, TargetState(color));
+    const auto completionRefusal = std::make_shared<std::string>();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
+        Require(recorder != nullptr, "the publication fixture has no owning recorder");
+        recorder->OnComplete([completed, color, context, automatic, completionRefusal] {
+            try {
+                if (automatic) {
+                    std::array<std::byte, 4> word{};
+                    AgcDriver::GuestMemory::Read(completed->Address(), word);
+                } else PublishMultisampleTargetColor_nid_no_patch(context, color);
+            } catch (const std::exception& error) {
+                *completionRefusal = error.what();
+            }
+            StoreWords(*completed, completed->bytes, FillOnes);
+            NoteColorMetadataFill(completed->Address(), completed->bytes, FillOnes);
+        });
+    }
+    if (!automatic) PublishMultisampleTargetColor_nid_no_patch(context, color);
+    std::vector<std::uint32_t> read(completed->bytes / sizeof(std::uint32_t));
+    AgcDriver::GuestMemory::Read(completed->Address(), std::as_writable_bytes(std::span(read)));
+    Require(completionRefusal->find("during a recorder completion") != std::string::npos, "recursive publication from a completion was not refused: " + *completionRefusal);
+    Require(std::all_of(read.begin(), read.end(), [](const auto word) { return word == FillOnes; }), "publication captured its guest baseline before producer completions");
+    std::puts("native color publication: known full fill from a producer completion precedes the publication baseline; recursive publication stays refused");
+}
+
+int PublicationMappings(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialCountSupported(context, VK_FORMAT_R16G16B16A16_SFLOAT, Samples)) return VulkanTestSkipped;
+    for (const bool duringCompletion : {false, true}) {
+        auto block = std::make_shared<Block>(2u * BlockBytes);
+        const auto color = DecodeTarget(*block);
+        StoreInitial(*block, Samples, 0u, false);
+        Draw(device, TargetState(color));
+        const auto* begin = reinterpret_cast<const std::byte*>(block->data);
+        const std::vector<std::byte> before(begin, begin + block->bytes);
+        auto applied = std::make_shared<bool>(false);
+        const auto protect = [block, applied, duringCompletion] {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(block->data + 4096u, 4096u, duringCompletion, false, duringCompletion, [] {});
+            *applied = true;
+        };
+        if (duringCompletion) {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = context.recorder != nullptr ? context.recorder : Recorder::Active();
+            Require(recorder != nullptr, "the publication mapping fixture has no owning recorder");
+            recorder->OnComplete(protect);
+        } else protect();
+        RequirePublicationRefused(context, color, duringCompletion ? "requires writable registered guest memory" : "requires readable registered guest memory");
+        Require(*applied, "the publication mapping mutation did not complete");
+        Require(std::equal(before.begin(), before.end(), begin), "refused mapping publication changed guest bytes");
+        std::string guard;
+        try { RequireNoMultisampleTarget(block->Address(), 1u, "a refused publication mapping"); }
+        catch (const std::exception& error) { guard = error.what(); }
+        Require(guard.find("overlaps multisampled color target") != std::string::npos, "refused mapping publication lost its resident guard");
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(block->data + 4096u, 4096u, true, true, true, [] {});
+        }
+        const auto expected = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, color).current;
+        PublishMultisampleTargetColor_nid_no_patch(context, color);
+        Require(std::equal(expected.begin(), expected.end(), begin), "restored mappings lost the published samples or padding");
+        RequireNoMultisampleTarget(block->Address(), expected.size(), "after restored mapping publication");
+        std::printf("native color publication mappings: completion=%u refusal preserved bytes/owner, restoration published samples\n", static_cast<unsigned>(duringCompletion));
+    }
+    {
+        Block block(2u * BlockBytes);
+        const auto color = DecodeTarget(block);
+        StoreInitial(block, Samples, 0u, false);
+        Draw(device, TargetState(color));
+        const auto expected = ReadMultisampleTargetColorSnapshot_nid_no_patch(context, color).current;
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Protect(block.data + 4096u, 4096u, false, false, true, true, [] {});
+        }
+        PublishMultisampleTargetColor_nid_no_patch(context, color);
+        const auto* begin = reinterpret_cast<const std::byte*>(block.data);
+        Require(std::equal(expected.begin(), expected.end(), begin), "GPU-only writable mapping lost published samples or padding");
+        RequireNoMultisampleTarget(block.Address(), expected.size(), "after GPU-only mapping publication");
+        std::printf("native color publication mappings: GPU-only readable/writable mapping published samples and retired the owner\n");
+    }
+
+    return 0;
+}
+
 alignas(256) constexpr std::array<std::uint32_t, 10> NativeFmaskCode{0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xf0001f08u, 0x00020602u, 0xbf8c3f70u, 0xe0781000u, 0x80010601u, 0xbf810000u};
 alignas(256) std::array<std::uint32_t, Threads * 4u> NativeFmaskInput{};
 alignas(256) std::array<std::uint32_t, Threads * 4u + 4u> NativeFmaskOutput{};
@@ -2085,6 +2510,178 @@ ShaderRecompiler::RecompileResult CompileNativeFmask(AgcDriver::VulkanDevice& de
 void DispatchNativeFmask(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& image, bool registration) {
     device.Dispatch(CompileNativeFmask(device, image, registration), 1u, 1u, 1u);
     device.WaitIdle();
+}
+
+void ColdTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    for (const std::uint8_t stored : {0u, 1u}) {
+        Block color(8u * BlockBytes, true, false), metadata(BlockBytes, true);
+        std::memset(metadata.data, 0x40, metadata.bytes);
+        auto target = DecodeTarget(color.Address(), static_cast<std::uint32_t>(std::countr_zero(samples)));
+        target.dccAddress = metadata.Address();
+        target.dccPipeAligned = true;
+        target.dccAlphaOnMsb = true;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            MaterializeMultisampleTargetClear(context, target);
+        }
+        auto words = TargetDescriptor(color, static_cast<std::uint32_t>(std::countr_zero(samples)));
+        words[6] = (1u << 19u) | (1u << 21u) | (1u << 22u) | (static_cast<std::uint32_t>(metadata.Address() >> 8u) << 24u);
+        words[7] = static_cast<std::uint32_t>(metadata.Address() >> 16u);
+        const std::array<float, 4> expected{0.0f, 0.0f, 0.0f, 1.0f};
+        CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture over untouched color pages");
+        Require(AgcDriver::GuestMemory::ImportWatched(color.Address(), color.bytes, [] { return true; }), "the overlapping watched import failed");
+        CheckUniform(LoadSamples(device, words, samples), expected, "a cold DCC texture after an overlapping import");
+        static_cast<volatile std::uint8_t*>(color.data)[color.bytes - 1u] = 7u;
+        CheckUniform(LoadSamples(device, words, samples), expected, "a cold DCC texture after an adjacent store");
+        *static_cast<volatile std::uint8_t*>(color.data) = stored;
+        RequireRefused(device, words, "writes to a resident multisampled DCC", stored == 0u ? "a real zero store over cold DCC color" : "a real nonzero store over cold DCC color");
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+    }
+    std::printf("Cold DCC color: %u samples preserve clears across overlapping imports and adjacent stores, and refuse real zero and nonzero stores\n", samples);
+}
+
+void TextureDccTarget(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto shift = static_cast<std::uint32_t>(std::countr_zero(samples));
+    const auto clear = [&] {
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+    };
+    struct Cleanup {
+        decltype(clear)& action;
+        ~Cleanup() { action(); }
+    } cleanup{clear};
+    const auto bind = [&](const ColorTarget& target) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        MaterializeMultisampleTargetClear(context, target);
+    };
+    const auto refused = [&](const ColorTarget& target, const std::string& expected, const std::string& what) {
+        std::string refusal;
+        try {
+            bind(target);
+        } catch (const std::exception& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
+    };
+    for (std::uint32_t mode = 0u; mode < 5u; ++mode) {
+        Block color(8u * BlockBytes, true), dcc(BlockBytes, true), cmask(BlockBytes, true), fmask(BlockBytes, true);
+        std::memset(color.data, 0xa5, color.bytes);
+        std::memset(dcc.data, 0x40, dcc.bytes);
+        std::memset(cmask.data, 0xcc, cmask.bytes);
+        std::memset(fmask.data, 0x11, fmask.bytes);
+        AgcDriver::Registers cx{{0x318, static_cast<std::uint32_t>(color.Address() >> 8u)}, {0x31b, 0u}, {0x31c, Float16x4Info | 0x10006000u}, {0x31d, (shift << 12u) | (shift << 15u)}, {0x31e, 0x28u}, {0x31f, static_cast<std::uint32_t>(cmask.Address() >> 8u)}, {0x321, static_cast<std::uint32_t>(fmask.Address() >> 8u)}, {0x325, static_cast<std::uint32_t>(dcc.Address() >> 8u)}, {0x390, static_cast<std::uint32_t>(color.Address() >> 40u)}, {0x398, static_cast<std::uint32_t>(cmask.Address() >> 40u)}, {0x3a0, static_cast<std::uint32_t>(fmask.Address() >> 40u)}, {0x3a8, static_cast<std::uint32_t>(dcc.Address() >> 40u)}, {0x3b0, ((Side - 1u) << 14u) | (Side - 1u)}, {0x3b8, TiledAttrib3}};
+        const auto target = DecodeColorBuffer(cx, 0u);
+        Require(target.samples == samples && target.dccAddress == dcc.Address() && target.dccControl == 0x28u && target.cmaskAddress == cmask.Address() && target.fmaskAddress == fmask.Address(), "the register-state fixture lost its decoded target");
+        auto words = TargetDescriptor(color, shift);
+        words[6] = (1u << 19u) | (1u << 21u) | (target.dccAlphaOnMsb ? 1u << 22u : 0u) | (static_cast<std::uint32_t>(dcc.Address() >> 8u) << 24u);
+        words[7] = static_cast<std::uint32_t>(dcc.Address() >> 16u);
+        std::array<float, 4> expected{};
+        expected[target.dccAlphaOnMsb ? 3u : 0u] = 1.0f;
+        CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture before its first color-target use");
+        if (mode == 0u) {
+            bind(target);
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture whose owner took CMASK, FMASK and DCC control");
+            bind(target);
+            CheckUniform(LoadSamples(device, words, samples), expected, "a DCC texture after its color target was reused");
+            auto control = target;
+            control.dccControl = 0x8u;
+            refused(control, "layout or metadata changed", "another DCC control on a color-target owner");
+            Require(std::all_of(color.data, color.data + color.bytes, [](auto byte) { return byte == 0xa5u; }) && std::all_of(dcc.data, dcc.data + dcc.bytes, [](auto byte) { return byte == 0x40u; }) && std::all_of(cmask.data, cmask.data + cmask.bytes, [](auto byte) { return byte == 0xccu; }) && std::all_of(fmask.data, fmask.data + fmask.bytes, [](auto byte) { return byte == 0x11u; }), "taking register state changed guest memory");
+        } else if (mode == 1u) {
+            auto alpha = target;
+            alpha.dccAlphaOnMsb = !alpha.dccAlphaOnMsb;
+            refused(alpha, "layout or metadata changed", "another alpha placement on a texture DCC owner");
+        } else if (mode == 2u) {
+            *static_cast<volatile std::uint8_t*>(color.data) = 1u;
+            refused(target, "writes to a resident multisampled DCC", "a color store before a texture DCC owner took register state");
+        } else if (mode == 3u) {
+            *static_cast<volatile std::uint8_t*>(dcc.data) = 0x40u;
+            refused(target, "writes to a resident multisampled DCC", "a metadata store before a texture DCC owner took register state");
+        } else {
+            auto plain = target;
+            plain.dccControl = 0u;
+            plain.cmaskAddress = 0u;
+            plain.cmaskBytes = 0u;
+            plain.cmaskFastClear = false;
+            plain.fmaskAddress = 0u;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(MultisampleTargetView(context, plain, nullptr) != VK_NULL_HANDLE, "the texture DCC owner did not serve its own layout as a color target");
+            }
+            refused(target, "layout or metadata changed", "register state on a drawn texture DCC owner");
+        }
+        clear();
+    }
+    std::printf("Texture DCC owner as color target: samples=%u, CMASK, FMASK and DCC control taken; alpha placement, stores, drawn owners and later changes refused\n", samples);
+}
+
+void InitialTextureDcc(AgcDriver::VulkanDevice& device, std::uint32_t samples) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto clear = [&] {
+        device.SubmitRecorded(true);
+        device.WaitIdle();
+        ClearCachedTextures(context.device);
+        ClearMultisampleTargets(context.device);
+    };
+    struct Cleanup {
+        decltype(clear)& action;
+        ~Cleanup() { action(); }
+    } cleanup{clear};
+    const auto descriptor = [&](const Block& color, const Block& metadata, bool alphaOnMsb) {
+        auto words = TargetDescriptor(color, static_cast<std::uint32_t>(std::countr_zero(samples)));
+        words[6] = (1u << 19u) | (1u << 21u) | (alphaOnMsb ? 1u << 22u : 0u) | (static_cast<std::uint32_t>(metadata.Address() >> 8u) << 24u);
+        words[7] = static_cast<std::uint32_t>(metadata.Address() >> 16u);
+        return words;
+    };
+    for (const auto key : {0x00u, 0x40u, 0x80u, 0xc0u}) {
+        for (const bool alphaOnMsb : {false, true}) {
+            Block color(8u * BlockBytes, true);
+            const bool untouched = key == 0u && !alphaOnMsb;
+            Block metadata(BlockBytes, true, !untouched);
+            std::memset(color.data, 0xa5, color.bytes);
+            if (!untouched) std::memset(metadata.data, key, metadata.bytes);
+            std::array<float, 4> expected{};
+            for (std::uint32_t channel = 0u; channel < 4u; ++channel) expected[channel] = channel == (alphaOnMsb ? 3u : 0u) ? static_cast<float>(key == 0x40u || key == 0xc0u) : static_cast<float>(key == 0x80u || key == 0xc0u);
+            const auto words = descriptor(color, metadata, alphaOnMsb);
+            CheckUniform(LoadSamples(device, words, samples), expected, "an initial R_X DCC texture before any draw");
+            CheckUniform(LoadSamples(device, words, samples), expected, "a reused initial R_X DCC texture");
+            Require(std::all_of(color.data, color.data + color.bytes, [](auto byte) { return byte == 0xa5u; }), "initial DCC sampling changed guest color bytes");
+            Require(std::all_of(metadata.data, metadata.data + metadata.bytes, [&](auto byte) { return byte == key; }), "initial DCC sampling changed guest metadata");
+            clear();
+        }
+    }
+    for (std::uint32_t mode = 0u; mode < 4u; ++mode) {
+        Block color(8u * BlockBytes, true), metadata(BlockBytes, true);
+        auto words = descriptor(color, metadata, true);
+        std::string expected;
+        if (mode == 0u) {
+            std::memset(metadata.data, 0x20, metadata.bytes);
+            expected = "register clear";
+        } else if (mode == 1u) {
+            metadata.data[0] = 0x40u;
+            expected = "mixed multisampled DCC";
+        } else if (mode == 2u) {
+            words[6] &= ~(1u << 19u);
+            expected = "pipe-aligned";
+        } else {
+            CheckUniform(LoadSamples(device, words, samples), std::array<float, 4>{}, "an initial DCC texture before a metadata store");
+            *static_cast<volatile std::uint8_t*>(metadata.data) = 0u;
+            expected = "writes to a resident multisampled DCC";
+        }
+        RequireRefused(device, words, expected, "an unsupported initial R_X DCC texture");
+        clear();
+    }
+    std::printf("Initial R_X DCC texture: samples=%u, four clear codes, both alpha positions, untouched zero metadata and unsupported-state refusals passed\n", samples);
 }
 
 void NativeFmask(std::unique_ptr<AgcDriver::VulkanDevice>& device, std::uint32_t samples) {
@@ -2292,6 +2889,29 @@ int main(int argc, char** argv) {
     try {
         auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 3 && std::string_view(argv[1]) == "--cold-texture-dcc") {
+            const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            Require(samples == 2u || samples == 4u || samples == 8u, "the cold DCC probe requires two, four or eight samples");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) {
+                std::printf("cold texture DCC skipped, the device does not render or sample %u-sample color\n", samples);
+                return VulkanTestSkipped;
+            }
+            ColdTextureDcc(*device, samples);
+            return 0;
+        }
+        if (argc == 3 && (std::string_view(argv[1]) == "--initial-texture-dcc" || std::string_view(argv[1]) == "--texture-dcc-target")) {
+            const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
+            Require(samples == 2u || samples == 4u || samples == 8u, "unsupported initial texture sample count");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.sampledImageColorSampleCounts & samples) == 0u) {
+                std::printf("%s skipped, the device does not render or sample %u-sample color\n", argv[1] + 2, samples);
+                return VulkanTestSkipped;
+            }
+            if (std::string_view(argv[1]) == "--texture-dcc-target") TextureDccTarget(*device, samples);
+            else InitialTextureDcc(*device, samples);
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[1]) == "--native-fmask") {
             const auto samples = static_cast<std::uint32_t>(std::stoul(argv[2]));
             {
@@ -2319,6 +2939,14 @@ int main(int argc, char** argv) {
             return ColdNativeFmask(*device, samples);
         }
         if (argc == 2 && std::string_view(argv[1]) == "--native-vertex-input") return NativeVertexInput(device);
+        if (argc == 4 && std::string_view(argv[1]) == "--reused-publication") {
+            return ReusedPublication(*device, argv[2], argv[3]);
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--compression-publication") { CompressionPublication(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--publication") { Publication(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--cpu-publication") { Publication(*device, true); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-reuse") return InitialReuse(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--publication-mappings") return PublicationMappings(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--readback") { Readback(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--snapshot") { ColorSnapshots(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--snapshot_refusals") { ColorSnapshotRefusals(*device); return 0; }
@@ -2332,9 +2960,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_capabilities") return NonuniformInitialCapabilities(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_hook") return NonuniformInitialHook(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform") return NonuniformInitialContents(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_array_slice") return NonuniformInitialArraySlice(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform") { UniformInitialContents(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_refusals") { UniformInitialRefusals(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_hook") { UniformInitialFlushHook(*device); return 0; }
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask") return UniformInitialCmask(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_cmask_refusal") { UniformInitialCmaskRefusal(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--htile-hiz-patch") { HtileHiZPatch(*device); return 0; }
         Block block(4u * BlockBytes);
         Block other(BlockBytes);
@@ -2365,12 +2996,11 @@ int main(int argc, char** argv) {
         CheckFirstSampleReads(*device, TargetDescriptor(zeroed, SampleShift), std::vector<std::array<float, 4>>(Side * Side * Samples), false, "from zeroed color memory no draw rendered to");
         Block aliased(4u * BlockBytes);
         Draw(*device, TargetState(DecodeSwappedTarget(aliased)), 0, 2u, Unorm8PixelCode);
-        const auto originalAliasSamples = LoadSamples(*device, aliased, Format8888Unorm);
-        std::string aliasRefusal;
-        try { Draw(*device, TargetState(DecodeTarget(aliased))); }
-        catch (const std::runtime_error& error) { aliasRefusal = error.what(); }
-        Require(aliasRefusal.find("overlap another native owner") != std::string::npos, "an unrelated-format draw did not refuse unpublished native samples");
-        Require(LoadSamples(*device, aliased, Format8888Unorm) == originalAliasSamples, "a refused unrelated-format draw changed the original native samples");
+        AgcDriver::Graphics::NoteColorMetadataFill(aliased.Address(), static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(DecodeTarget(aliased))), 0u);
+        Draw(*device, TargetState(DecodeTarget(aliased)));
+        const auto aliasedSamples = LoadSamples(*device, aliased);
+        CheckSamples(state, aliasedSamples, {});
+        CheckFirstSampleReads(*device, TargetDescriptor(aliased, SampleShift), aliasedSamples, true, "from a 4x RGBA16F target drawn after a BGRA8 target and a full color fill at the same address");
         std::puts("DIM 2D image_load, image_sample_lz and image_sample_l reads of a 4x color target return each pixel's sample 0");
         Block swapped(4u * BlockBytes);
         Draw(*device, TargetState(DecodeSwappedTarget(swapped)), 0, 2u, Unorm8PixelCode);

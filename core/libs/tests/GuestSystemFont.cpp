@@ -1,6 +1,7 @@
 #include "prx/libSceFontFt/include/Api.hpp"
 #include "prx/libSceFont/include/Api.hpp"
 #include "prx/libSceFont/include/FontTypes.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -392,6 +393,8 @@ int main() {
     });
     Require(Occurrences(warnings, "[libSceFont] no file for system font set") == 1);
     Require(Occurrences(warnings, "0x180700C7 in " + empty.string()) == 1 && Occurrences(warnings, "ANYPS5_SYSTEM_FONTS") == 1);
+    const char* const crashHint = LibcCrashHint_nid_no_patch();
+    Require(crashHint != nullptr && std::string(crashHint).find("ANYPS5_SYSTEM_FONTS") != std::string::npos && std::string(crashHint).find("system font") != std::string::npos);
     SetFontDirectory(root / "missing");
     bool threw = false;
     try {
@@ -577,6 +580,12 @@ int main() {
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
 
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
+#ifdef _WIN32
+    Require(_wputenv_s(L"ANYPS5_SYSTEM_FONTS", L"") == 0);
+    Require(SetAdvanceOf(library, European, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
+#endif
+
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(allocations == 0);
     std::filesystem::remove_all(root);

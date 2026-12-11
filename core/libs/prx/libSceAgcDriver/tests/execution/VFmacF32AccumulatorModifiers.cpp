@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ExecutionHelpers.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -121,29 +122,19 @@ constexpr Variant Variants[] = {
     {"|acc|", 4u, 0u, ExpectedM1Abs2, ExpectedM2Abs2},
 };
 
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
-    const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
-}
-
-std::string Hex(std::uint32_t value) {
-    char text[16];
-    std::snprintf(text, sizeof(text), "0x%08x", value);
-    return text;
-}
-
 bool IsDenormal32(std::uint32_t bits) {
     return (bits & 0x7f800000u) == 0u && (bits & 0x007fffffu) != 0u;
 }
 
-void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::ShaderFloatMode& floatMode, const Variant& variant) {
-    Code[6] = 0xd52b000au | variant.abs << 8u;
-    Code[7] = 0x042a0b04u | variant.neg << 29u;
+void Run(AgcDriver::VulkanDevice& device, const ShaderRecompiler::ShaderFloatMode& floatMode, const Variant& variant, std::uint32_t opcode = 0x12bu, std::span<const Row> rows = Rows) {
+    Code[6] = 0xd400000au | opcode << 16u | variant.abs << 8u;
+    const std::uint32_t encodedSrc2 = opcode == 0x12bu ? 10u : 7u;
+    Code[7] = 0x04020b04u | encodedSrc2 << 18u | variant.neg << 29u;
     Input.fill(0u);
-    for (std::uint32_t tid = 0; tid < RowCount; ++tid) {
-        Input[tid * Inputs] = Rows[tid].a;
-        Input[tid * Inputs + 1u] = Rows[tid].b;
-        Input[tid * Inputs + 2u] = Rows[tid].accumulator;
+    for (std::uint32_t tid = 0; tid < rows.size(); ++tid) {
+        Input[tid * Inputs] = rows[tid].a;
+        Input[tid * Inputs + 1u] = rows[tid].b;
+        Input[tid * Inputs + 2u] = rows[tid].accumulator;
     }
     Output.fill(0xdeadbeefu);
     std::vector<std::uint32_t> userData(8, 0u);
@@ -182,7 +173,7 @@ std::uint32_t Check(const char* mode, const Variant& variant, const std::uint32_
             }
         }
         const std::uint32_t actual = Output[tid * Results];
-        Require(actual == wanted, std::string("v_fmac_f32 ") + variant.name + " " + mode + ": lane " + std::to_string(tid) + " of " +
+        Require(actual == wanted, std::string(variant.name) + " " + mode + ": lane " + std::to_string(tid) + " of " +
                                       Hex(Rows[tid].a) + " * " + Hex(Rows[tid].b) + " + " + Hex(Rows[tid].accumulator) + " is " + Hex(actual) +
                                       ", expected " + Hex(wanted));
     }
@@ -207,6 +198,35 @@ int main() {
             skipped += Check("M1", variant, variant.expectedM1, !keepsDenormals, *hostFuses);
             Run(*device, ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false}, variant);
             Check("M2", variant, variant.expectedM2, false, *hostFuses);
+        }
+        constexpr Row macRows[] = {Rows[0], Rows[1], Rows[2], Rows[3], Rows[4], Rows[5], Rows[6], Rows[7], Rows[10], Rows[13], Rows[14], Rows[15],
+                                   {0x7f800000u, 1u, 0xff800333u}, {0x7fc00111u, 0xff800222u, 0xff800333u}};
+        struct MacCase {
+            std::uint32_t opcode;
+            Variant variant;
+            std::array<std::uint32_t, sizeof(macRows) / sizeof(macRows[0])> expected;
+        };
+        constexpr MacCase macCases[] = {
+            {0x11fu, {"v_mac_f32 abs", 4u, 0u, nullptr, nullptr},
+             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0x00000000u, 0xffc00000u, 0x7fc00111u}},
+            {0x11fu, {"v_mac_f32 neg", 0u, 4u, nullptr, nullptr},
+             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x80000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0xc0800000u, 0xffc00000u, 0x7fc00111u}},
+            {0x11fu, {"v_mac_f32 neg(abs)", 4u, 4u, nullptr, nullptr},
+             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x80000000u, 0x80000000u, 0xff800000u, 0xff800000u, 0xffe00000u, 0x00000000u, 0x7f800000u, 0xc0800000u, 0xffc00000u, 0x7fc00111u}},
+            {0x106u, {"v_mac_legacy_f32 abs", 4u, 0u, nullptr, nullptr},
+             {0x40400000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x7f800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0x00000000u, 0x7fc00333u, 0x7fc00111u}},
+            {0x106u, {"v_mac_legacy_f32 neg", 0u, 4u, nullptr, nullptr},
+             {0x3f800000u, 0x40400000u, 0x41400000u, 0x00000000u, 0x00000000u, 0x00000000u, 0xff800000u, 0x7f800000u, 0x7fe00000u, 0x40000000u, 0x7f800000u, 0xc0800000u, 0x7fc00333u, 0x7fc00111u}},
+            {0x106u, {"v_mac_legacy_f32 neg(abs)", 4u, 4u, nullptr, nullptr},
+             {0x3f800000u, 0x3f800000u, 0x00000000u, 0xc1400000u, 0x00000000u, 0x00000000u, 0xff800000u, 0xff800000u, 0xffe00000u, 0x00000000u, 0x7f800000u, 0xc0800000u, 0xffc00333u, 0x7fc00111u}},
+        };
+        for (const auto& test : macCases) {
+            Run(*device, ShaderRecompiler::ShaderFloatMode{0xf0u, false, true, false}, test.variant, test.opcode, macRows);
+            for (std::size_t lane = 0; lane < test.expected.size(); ++lane) {
+                const auto actual = Output[lane * Results];
+                Require(actual == test.expected[lane], std::string(test.variant.name) + " lane " + std::to_string(lane) +
+                        " produced " + Hex(actual) + ", expected " + Hex(test.expected[lane]));
+            }
         }
         std::printf("v_fmac_f32 accumulator modifiers tests passed (%u M1 lanes with an f32 denormal not checked; they need DenormPreserve 32)\n", skipped);
         return 0;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/GuestUuid.hpp"
 #include "SceTypes.hpp"
 
 struct GuestAiocb {
@@ -40,15 +41,6 @@ struct KernelAuthInfo {
 };
 static_assert(sizeof(KernelAuthInfo) == 0x88);
 
-struct GuestUuid {
-    std::uint32_t timeLow;
-    std::uint16_t timeMid;
-    std::uint16_t timeHiAndVersion;
-    std::uint8_t clockSeqHiAndReserved;
-    std::uint8_t clockSeqLow;
-    std::uint8_t node[6];
-};
-
 extern "C" {
 
 int APS5_VABI aio_read_nid_postfix(GuestAiocb* aiocb);
@@ -79,6 +71,7 @@ int APS5_VABI chroot_nid_postfix(const char* path);
 int APS5_VABI symlink_nid_postfix(const char* target, const char* created);
 int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode);
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode);
 int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag);
 int APS5_VABI lchmod_nid_postfix(const char* path, std::uint16_t mode);
 int APS5_VABI lchflags_nid_postfix(const char* path, std::uint64_t flags);
@@ -127,13 +120,10 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
 std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer, std::size_t length, unsigned int* priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std::size_t length, unsigned int priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_unlink_nid_postfix(const char* path);
-int APS5_VABI ksem_close_nid_postfix(void);
-int APS5_VABI ksem_open_nid_postfix(void);
-int APS5_VABI ksem_unlink_nid_postfix(void);
 int APS5_VABI ktrace_nid_postfix(void);
 int APS5_VABI mdbg_call_nid_postfix(void);
 int APS5_VABI mdbg_service_nid_postfix(void);
-int APS5_VABI mount_nid_postfix(void);
+int APS5_VABI mount_nid_postfix(const char* type, const char* path, int flags, void* data);
 int APS5_VABI openintr_nid_postfix(void);
 int APS5_VABI profil_nid_postfix(void* samples, std::size_t size, std::size_t offset, unsigned int scale);
 int APS5_VABI pthread_attr_getaffinity_np_nid_postfix(const PthreadAttr* attr, std::size_t cpusetSize, void* cpuset);
@@ -498,7 +488,7 @@ int APS5_VABI sysc_e00_nid_postfix(void);
 int APS5_VABI sysc_m00_nid_postfix(void);
 int APS5_VABI sysc_s00_nid_postfix(void);
 int APS5_VABI tcsetsid_nid_postfix(int fd, int pid);
-int APS5_VABI unmount_nid_postfix(void);
+int APS5_VABI unmount_nid_postfix(const char* path, int flags);
 int APS5_VABI utrace_nid_postfix(const void* address, std::size_t length);
 int APS5_VABI uuidgen_nid_postfix(GuestUuid* store, int count);
 int APS5_VABI vfork_nid_postfix(void);

@@ -220,10 +220,24 @@ static void CheckReallocalignInPlace() {
     Require(sceLibcMspaceDestroy_nid_postfix(handle) == 0);
 }
 
+static void CheckAcceptedFlags() {
+    alignas(64) static std::array<unsigned char, 65536> storage{};
+    void* diagnostics = sceLibcMspaceCreate_nid_postfix("diagnostics", storage.data(), storage.size(), 4);
+    Require(diagnostics == storage.data());
+    Require(sceLibcMspaceDestroy_nid_postfix(diagnostics) == 0);
+    void* both = sceLibcMspaceCreate_nid_postfix("both", storage.data(), storage.size(), 5);
+    Require(both == storage.data());
+    Require(sceLibcMspaceDestroy_nid_postfix(both) == 0);
+    *__error_nid_postfix() = 0;
+    Require(sceLibcMspaceCreate_nid_postfix("unknown", storage.data(), storage.size(), 8) == nullptr);
+    Require(*__error_nid_postfix() == 22);
+}
+
 int main() {
     CheckUnwritableResult();
     CheckPaf();
     CheckAlignment();
+    CheckAcceptedFlags();
     CheckAdjacentBlocks();
     CheckMovedBlockKeepsUsableBytes();
     CheckReallocalignInPlace();
