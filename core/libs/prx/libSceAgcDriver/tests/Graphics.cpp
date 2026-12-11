@@ -17120,6 +17120,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--depth-surface-refresh") {
+            RunDepthSurfaceReuseTests(argv[2]);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;

@@ -2096,6 +2096,10 @@ public:
                     if (unitGeneration[unit] != 0u && GuestMemory::WrittenSince(address, length, unitGeneration[unit])) mark(unit);
                     continue;
                 }
+                if (unitGeneration[unit] != 0u && GuestMemory::OverwrittenAllSince_nid_no_patch(address, length, unitGeneration[unit])) {
+                    mark(unit);
+                    continue;
+                }
                 constexpr std::uint64_t pageBytes = 4096u;
                 for (std::size_t page = 0; page < length;) {
                     const auto pageAddress = address + page;
@@ -2209,9 +2213,9 @@ public:
         auto previousBaseline = std::move(stencilBaseline);
         const bool previousStale = stencilStale;
         try {
+            stencilStale = false;
             TakeStencilBaseline();
             StorageTexture::NoteRefreshWork();
-            stencilStale = false;
             {
                 struct Syncing {
                     bool& flag;
@@ -2223,6 +2227,7 @@ public:
             }
             copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
         } catch (...) {
+            stencilMirror = {};
             stencilBaseline = std::move(previousBaseline);
             stencilGeneration = previousGeneration;
             stencilStale = previousStale;
