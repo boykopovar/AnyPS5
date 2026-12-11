@@ -947,6 +947,27 @@ void testTagMarkers() {
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x79, {0x343u, 0xc6000005u}), 0x20u); }, "graphics packet in compute queue");
 }
 
+void testRegisterWriteDataDoesNotDrain() {
+    const auto bumps = [](std::initializer_list<std::vector<std::uint32_t>> packets) {
+        std::vector<std::uint32_t> commands;
+        for (const auto& packet : packets) commands.insert(commands.end(), packet.begin(), packet.end());
+        std::uint64_t fewest = std::numeric_limits<std::uint64_t>::max();
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            AgcDriverWaitIdle_nid_postfix();
+            const auto before = AgcDriver::GuestMemory::CollectEpochBumps();
+            Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+            check(sceAgcDriverSubmitDcb(&packet) == 0, "WRITE_DATA submission failed");
+            AgcDriverWaitIdle_nid_postfix();
+            fewest = std::min(fewest, AgcDriver::GuestMemory::CollectEpochBumps() - before);
+        }
+        return fewest;
+    };
+    const auto marker = makePacket(0x79, {0x342u, 0xc1011882u, 0x6d617266u}, 4);
+    const auto baseline = bumps({marker, makePacket(0x10, {0u, 0u, 0u})});
+    check(bumps({marker, makePacket(0x37, {0x06010000u, 0xc343u, 0u, 0x00000065u}, 4)}) == baseline, "a tag marker followed by a register WRITE_DATA drained the device");
+    check(bumps({makePacket(0x37, {0x06000000u, 0xc340u, 0u, 1u}, 4), makePacket(0x37, {0x06000000u, 0xc341u, 0u, 2u}, 4)}) == bumps({makePacket(0x10, {0u, 0u, 0u}), makePacket(0x10, {0u, 0u, 0u})}), "register WRITE_DATA packets drained the device");
+}
+
 void testUserDataWriters() {
     constexpr std::uint32_t untouched = 0xa5a5a5a5u;
     const std::uint8_t bytes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -3551,6 +3572,7 @@ int main(int argc, char** argv) {
         testMemory();
         testTraceRegisterWrites();
         testTagMarkers();
+        testRegisterWriteDataDoesNotDrain();
         testUserDataWriters();
         testCopies();
         testDmaGdsAddressControls();
