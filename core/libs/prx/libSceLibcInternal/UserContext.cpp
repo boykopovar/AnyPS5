@@ -100,36 +100,61 @@ Aps5MakecontextStart_nid_no_patch:
 #endif
 
 void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* start)(), int count, ...) {
-    if (context == nullptr || context->mcontext.len != sizeof(UserMcontext)) return;
-    if (count < 0 || count > MaximumArguments || context->stackPointer == nullptr || context->stackSize < MinimumStackSize) {
-        context->mcontext.len = 0;
+    if (context == nullptr) return;
+    const auto registers = reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, mcontext);
+    const auto load = [&](void* destination, std::uintptr_t source, std::size_t bytes) {
+        if (!GuestCopyIn_nid_no_patch(destination, reinterpret_cast<const void*>(source), bytes)) GuestFault_nid_no_patch(__func__);
+    };
+    std::uint64_t length = 0;
+    load(&length, registers + offsetof(UserMcontext, len), sizeof(length));
+    if (length != sizeof(UserMcontext)) return;
+    const auto invalidate = [&] {
+        const std::uint64_t invalid = 0;
+        if (!GuestCopyOut_nid_no_patch(&context->mcontext.len, &invalid, sizeof(invalid))) GuestFault_nid_no_patch(__func__);
+    };
+    if (count < 0 || count > MaximumArguments) {
+        invalidate();
         return;
     }
-    const auto top = (reinterpret_cast<std::uintptr_t>(context->stackPointer) + context->stackSize) & ~static_cast<std::uintptr_t>(15);
+    void* stackPointer = nullptr;
+    load(&stackPointer, reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, stackPointer), sizeof(stackPointer));
+    if (stackPointer == nullptr) {
+        invalidate();
+        return;
+    }
+    std::uint64_t stackSize = 0;
+    load(&stackSize, reinterpret_cast<std::uintptr_t>(context) + offsetof(UserUcontext, stackSize), sizeof(stackSize));
+    if (stackSize < MinimumStackSize) {
+        invalidate();
+        return;
+    }
+    const auto store = [&](std::uint64_t* destination, std::uint64_t value) {
+        if (!GuestCopyOut_nid_no_patch(destination, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    };
+    const auto top = (reinterpret_cast<std::uintptr_t>(stackPointer) + stackSize) & ~static_cast<std::uintptr_t>(15);
     auto* arguments = reinterpret_cast<std::uint64_t*>(top) - MaximumArguments;
     auto* stack = arguments - 1;
+    std::uint64_t frame[MaximumArguments + 1]{};
 #ifdef _WIN32
     __builtin_sysv_va_list list;
     __builtin_sysv_va_start(list, count);
-    for (int index = 0; index < count; ++index) arguments[index] = __builtin_va_arg(list, std::uint64_t);
+    for (int index = 0; index < count; ++index) frame[index + 1] = __builtin_va_arg(list, std::uint64_t);
     __builtin_sysv_va_end(list);
 #else
     std::va_list list;
     va_start(list, count);
-    for (int index = 0; index < count; ++index) arguments[index] = va_arg(list, std::uint64_t);
+    for (int index = 0; index < count; ++index) frame[index + 1] = va_arg(list, std::uint64_t);
     va_end(list);
 #endif
-    for (int index = count; index < MaximumArguments; ++index) arguments[index] = 0;
-    *stack = 0;
-    auto& machine = context->mcontext;
-    machine.rdi = reinterpret_cast<std::uint64_t>(context);
-    machine.rsi = reinterpret_cast<std::uint64_t>(start);
-    machine.rdx = reinterpret_cast<std::uint64_t>(arguments);
-    machine.rbp = 0;
-    machine.rbx = reinterpret_cast<std::uint64_t>(stack);
-    machine.rsp = reinterpret_cast<std::uint64_t>(stack);
-    machine.rip = reinterpret_cast<std::uint64_t>(&Aps5MakecontextStart_nid_no_patch);
-    GuestStacks::GuestStackRegister_nid_no_patch(context->stackPointer, context->stackSize);
+    if (!GuestCopyOut_nid_no_patch(stack, frame, sizeof(frame))) GuestFault_nid_no_patch(__func__);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rdi)), reinterpret_cast<std::uint64_t>(context));
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rsi)), reinterpret_cast<std::uint64_t>(start));
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rdx)), reinterpret_cast<std::uint64_t>(arguments));
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rbp)), 0);
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rbx)), reinterpret_cast<std::uint64_t>(stack));
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rsp)), reinterpret_cast<std::uint64_t>(stack));
+    store(reinterpret_cast<std::uint64_t*>(registers + offsetof(UserMcontext, rip)), reinterpret_cast<std::uint64_t>(&Aps5MakecontextStart_nid_no_patch));
+    GuestStacks::GuestStackRegister_nid_no_patch(stackPointer, stackSize);
 }
 
 int APS5_VABI signalcontext_nid_postfix(UserUcontext* context, int signal, ContextFunction handler) {
