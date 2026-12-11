@@ -1297,6 +1297,152 @@ void HostRefusalAfterPooledCacheRelease() {
     cachedHostBuffer.reset();
 }
 
+void RecoveryPauseAfterRefusal() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer first(context, 4 * MiB, usage);
+    Expect(mock.memoryTypes.at(MemoryOf(first.Handle())) == 1 && reclaimMock.requests == 1, "a device buffer refused after a trim and a cache release that freed nothing was not placed in host memory");
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    const auto attempts = mock.attempts;
+    DeviceBuffer second(context, 8 * MiB, usage);
+    Expect(mock.memoryTypes.at(MemoryOf(second.Handle())) == 1, "a device buffer refused right after a recovery that freed nothing was not placed in host memory");
+    Expect(reclaimMock.requests == 1 && mock.attempts - attempts == 2, "a device buffer refused right after a recovery that freed nothing asked the caches again instead of one device attempt and its host placement");
+    const char* pause = std::getenv("APS5_DEVICE_RECOVERY_PAUSE_MS");
+    std::this_thread::sleep_for(std::chrono::milliseconds(pause != nullptr ? std::strtoll(pause, nullptr, 10) : 100) + std::chrono::milliseconds(50));
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer third(context, 16 * MiB, usage);
+    Expect(reclaimMock.requests == 2, "a device buffer refused after the recovery pause did not ask the caches again");
+    mock.results.clear();
+    DeviceBuffer fits(context, 32 * MiB, usage);
+    Expect(mock.memoryTypes.at(MemoryOf(fits.Handle())) == 0, "a device buffer that fits was not placed in device-local memory after a refusal");
+}
+
+void HostRefusalDuringRecoveryPause() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer first(context, 4 * MiB, usage);
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer second(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(second.Handle())) == 1 && reclaimMock.requests == 1, "a device buffer whose host fallback was refused during the recovery pause was not placed in host memory after every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a host fallback refused during the recovery pause was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "a host fallback refused during the recovery pause kept the pooled host buffer");
+}
+
+void HostSideFailureDuringRecoveryPause() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer first(context, 4 * MiB, usage);
+    { Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible); }
+    ExternalAllocation(4 * MiB);
+    mock.results = {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    try {
+        DeviceBuffer second(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(second.Handle())) == 0 && reclaimMock.requests == 2, "a device buffer that ran out of host memory during the recovery pause was not allocated in device-local memory after the texture caches released memory");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a device buffer that ran out of host memory during the recovery pause did not ask the texture caches to release memory: ") + error.what());
+    }
+}
+
+void CacheReclaimAfterHostRefusalDuringRecoveryPause() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer first(context, 4 * MiB, usage);
+    Expect(reclaimMock.requests == 1, "the first refusal did not establish a recovery pause");
+
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    auto attempts = mock.attempts;
+    std::string failure;
+    try {
+        DeviceBuffer refused(context, 8 * MiB, usage);
+    } catch (const std::exception& error) {
+        failure = error.what();
+    }
+    Expect(failure.find("Vulkan result " + std::to_string(VK_ERROR_OUT_OF_HOST_MEMORY)) != std::string::npos &&
+               reclaimMock.requests == 2 && mock.attempts == attempts + 2,
+           "a failed host fallback that reclaimed nothing did not preserve the failure and stop retrying");
+
+    ExternalAllocation(4 * MiB);
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    mock.limit = 12 * MiB;
+    attempts = mock.attempts;
+    std::optional<DeviceBuffer> deviceRecovery;
+    try {
+        deviceRecovery.emplace(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(deviceRecovery->Handle())) == 0 &&
+                   reclaimMock.requests == 3 && mock.attempts == attempts + 3,
+               "a failed host fallback did not reclaim the cache and retry device-local memory once");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a failed host fallback did not recover after freeing cache memory: ") + error.what());
+    }
+    mock.limit = 0;
+    ExternalAllocation(4 * MiB);
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    attempts = mock.attempts;
+    try {
+        DeviceBuffer recovered(context, 16 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(recovered.Handle())) == 1 &&
+                   reclaimMock.requests == 4 && mock.attempts == attempts + 4,
+               "cache recovery followed by another device-local refusal did not retry host memory once");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a host fallback did not recover after the cache release: ") + error.what());
+    }
+}
+
+void NoHostTypeDuringRecoveryPause() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    DeviceBuffer first(context, 4 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    ExternalAllocation(4 * MiB);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = 8 * MiB;
+    allocation.memoryTypeIndex = 0;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    try {
+        const auto memory = AllocateImageMemory(context, allocation, 1, "vkAllocateMemory texture");
+        Expect(mock.memoryTypes.at(memory) == 0 && reclaimMock.requests == 2, "device-local memory without a host memory type refused during the recovery pause was not allocated after the texture caches released memory");
+        ReleaseImageMemory(context, memory, allocation.allocationSize, 0);
+    } catch (const std::exception& error) {
+        Expect(false, std::string("device-local memory without a host memory type refused during the recovery pause did not ask the texture caches to release memory: ") + error.what());
+    }
+}
+
 void ImageCacheReclaim() {
     mock = MockDevice{};
     reclaimMock = ReclaimMock{};
@@ -2105,6 +2251,11 @@ int main(int argc, char** argv) {
         IdleReclaimPreservesImages();
         PartialSlabDoesNotRetry();
         CacheReclaimRecovery();
+        RecoveryPauseAfterRefusal();
+        HostRefusalDuringRecoveryPause();
+        HostSideFailureDuringRecoveryPause();
+        CacheReclaimAfterHostRefusalDuringRecoveryPause();
+        NoHostTypeDuringRecoveryPause();
         ImageCacheReclaim();
         ImageMemoryReuse();
         RetainedImageRelease();
