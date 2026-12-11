@@ -95,6 +95,7 @@ struct SparseLevelBinds {
 
 std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
+bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
 
 // A sampled texture's own VkImage with its memory, shared with the recorder while a recorded upload
@@ -534,6 +535,7 @@ public:
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
+    static void SetStoreFailureForTest(bool fail);
     static bool OrderedFlushArmedForTest();
     struct DrawnStoreCounts {
         std::uint64_t stores;

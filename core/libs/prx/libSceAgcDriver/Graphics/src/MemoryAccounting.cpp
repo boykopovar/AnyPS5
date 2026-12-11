@@ -68,6 +68,7 @@ void MemoryAccounting::Free(PFN_vkFreeMemory freeMemory, VkDevice device, VkDevi
         }
     }
     freeMemory(device, memory, allocator);
+    if (memory != VK_NULL_HANDLE && !IsDeferredMemoryFree(freeMemory)) OverBudgetReclaimScope::Invalidate();
 }
 
 void MemoryAccounting::Free(const Context& context, VkDeviceMemory memory) {

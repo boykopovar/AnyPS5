@@ -22,6 +22,7 @@ public:
     std::size_t Nodes() const { return nodes.size(); }
 
 private:
+    template<typename TNode>
     friend class SrtTapeCompiler;
     static std::shared_ptr<const SrtTape> Compile(const IrResourcePlan& plan);
     enum class Op : std::uint8_t {
@@ -42,7 +43,7 @@ private:
         std::int32_t baseWord = -1;
         std::array<std::uint32_t, 5> arguments{};
         std::uint64_t immediate = 0;
-        const IrValue* source = nullptr;
+        const void* source = nullptr;
     };
     struct Frame;
     bool evaluate(Frame& frame, std::uint32_t index, std::uint64_t& result) const;

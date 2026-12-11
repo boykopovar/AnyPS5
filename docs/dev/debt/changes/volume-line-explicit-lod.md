@@ -1,0 +1,5 @@
+# shader
+
+## change [3D image accesses bound to a 1D T#]
+
+- [3D image accesses bound to a 1D T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) follow [hardware oracle](../HW_ORACLE.md) measurements on RX 5700 XT (gfx1010), unverified on gfx1013. On a linear RGBA8 1D T#, `image_sample_lz` samples u alone with wrap, clamp or border. Mip-less `image_load` reads x at z = 0 for any tested y and returns zero for nonzero z or out-of-bounds x, including with HEIGHT and DEPTH set to 3. Implicit samples select the texel and mip from u alone (steps of 1, 4 and 16 texels selected mips 0, 2 and 4). Outside pixel shaders they use LOD 0. With point mip filtering and wrap, `image_sample_l` matched DIM 1D at LODs 0, 1 and 2 for all 25 pairs of v and r in {-0.25, 0, 0.5, 1, 1.5}, in wave32 and wave64. Fractional LODs and other sampler settings for this opcode are unmeasured. Mip loads, stores, bias, gradients, offsets, comparison, gathers and queries remain unsupported for this binding.
