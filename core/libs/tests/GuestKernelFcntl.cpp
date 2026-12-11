@@ -791,6 +791,30 @@ static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
 }
 
+static void HostPipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    constexpr std::uint64_t GetOwnerRequest = 0x4004667b;
+    int host[2];
+#ifdef _WIN32
+    Require(::_pipe(host, 4096, _O_BINARY) == 0);
+#else
+    Require(::pipe(host) == 0);
+#endif
+    const int copy = dup_nid_postfix(host[0]);
+    const int second = dup_nid_postfix(host[0]);
+    Require(copy > 2 && second > 2);
+    Require(fcntl_nid_postfix(copy, SetOwnerCommand, 4242) == 0);
+    Require(fcntl_nid_postfix(second, GetOwnerCommand) == 4242);
+    Require(fcntl_nid_postfix(host[0], GetOwnerCommand) == 4242);
+    int owner = -1;
+    Require(ioctl_nid_postfix(second, GetOwnerRequest, &owner) == 0 && owner == 4242);
+    Require(fcntl_nid_postfix(host[0], SetOwnerCommand, 77) == 0);
+    Require(fcntl_nid_postfix(copy, GetOwnerCommand) == 77 && fcntl_nid_postfix(second, GetOwnerCommand) == 77);
+    Require(close_nid_postfix(copy) == 0 && close_nid_postfix(second) == 0);
+    Require(close_nid_postfix(host[0]) == 0 && close_nid_postfix(host[1]) == 0);
+}
+
 static void RequireNoDeviceType(int device) {
     for (const auto call : {ioctl_nid_postfix, _ioctl_nid_postfix}) {
         int type = 0x5a5a5a5a;
@@ -828,6 +852,7 @@ int main() {
     FileAndDirectoryOwnerFailsWithEnotty();
     PipeOwnerIoctlSharesTheFcntlOwner();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
+    HostPipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32
     HostSocketFlags();
