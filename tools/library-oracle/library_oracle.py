@@ -50,7 +50,7 @@ def load_known(path):
     known = {}
     if not path.is_file():
         return known
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         if not line.strip() or line.startswith("#"):
             continue
         fields = line.split("\t")
@@ -65,13 +65,24 @@ def write_known(path, known, findings, ran_cases):
     for case, (kind, _) in findings.items():
         rows[case] = (kind, known.get(case, (kind, ""))[1])
     lines = [f"{case}\t{kind}\t{reason}".rstrip("\t") for case, (kind, reason) in sorted(rows.items())]
-    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8", newline="\n")
+    with path.open("w", encoding="utf-8", newline="\n") as output:
+        output.write("".join(line + "\n" for line in lines))
 
 
 def text(value):
     if value is None:
         return ""
     return value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+
+
+def positive_seconds(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive number of seconds") from None
+    if not 0 < seconds < float("inf"):
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return seconds
 
 
 def environment(modules):
@@ -144,14 +155,16 @@ def default_replay(build):
     raise SystemExit(f"no library_oracle_replay under {build}; build it with: cmake --build {build} --target library_oracle_replay")
 
 
-def required_modules(binary, run=subprocess.run):
+def required_modules(binary, modules, run=subprocess.run):
     try:
-        done = run([str(binary), "--required-modules"], capture_output=True, timeout=60)
+        done = run([str(binary), "--required-modules", str(modules)], capture_output=True, timeout=60, env=environment(modules))
     except (OSError, subprocess.SubprocessError):
         return None
     if done.returncode != 0:
         return None
-    names = [line.split("\t", 1)[1].strip() for line in text(done.stdout).splitlines() if line.startswith("MODULE\t")]
+    rows = [line.split("\t") for line in text(done.stdout).splitlines()]
+    names = {row[1].strip(): "" for row in rows if row[0] == "MODULE" and len(row) > 1}
+    names.update({row[1]: row[2].strip() for row in rows if row[0] == "UNLOADABLE" and len(row) > 2 and row[1] in names})
     return names or None
 
 
@@ -165,21 +178,32 @@ def module_warning(absent, modules):
     return f"warning: {', '.join(absent)} is not in {modules}; a MISSING case that needs one of them is a build gap, not a missing export"
 
 
+def load_warning(names, absent, modules):
+    failures = [f"{name} ({reason})" for name, reason in names.items() if reason and name not in absent]
+    if not failures:
+        return None
+    return f"warning: {', '.join(failures)} in {modules} does not load; a MISSING case that needs one of them is a load failure, not a missing export"
+
+
 def missing_warning(binary, modules, findings, run=subprocess.run):
     if not any(kind == "missing" for kind, _ in findings.values()):
         return None
-    names = required_modules(binary, run=run)
-    return module_warning(absent_modules(modules, names) if names else [], modules)
+    names = required_modules(binary, modules, run=run) or {}
+    absent = absent_modules(modules, names)
+    return "\n".join(note for note in (module_warning(absent, modules), load_warning(names, absent, modules)) if note) or None
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="replay prosper's PS5 console measurements against the built AnyPS5 modules")
     parser.add_argument("families", nargs="*", metavar="FAMILY", help=f"measurement families to replay (default: all of {', '.join(sorted(FAMILIES))})")
     parser.add_argument("--build", type=Path, default=ROOT / "build")
     parser.add_argument("--modules", type=Path, help="directory of the unpatched modules (default: BUILD/core/libs/libs/unpatched)")
     parser.add_argument("--replay", type=Path, help="the library_oracle_replay executable (default: found under BUILD)")
     parser.add_argument("--known", type=Path, default=HERE / "known.tsv")
-    parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--timeout", type=positive_seconds, default=60)
     parser.add_argument("--write-known", action="store_true", help="record every current finding in the known file, keeping existing reasons")
     args = parser.parse_args(argv)
     unknown = sorted(set(args.families) - set(FAMILIES))

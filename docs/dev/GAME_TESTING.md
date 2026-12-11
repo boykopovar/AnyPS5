@@ -4,20 +4,38 @@ Running a game is a big effort for the community: a legally dumped title, a suit
 
 For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE](ARCHITECTURE.md).
 
+Before rebasing a branch used for testing, save its tip as a local ref or record its hash. Run
+`python3 tools/rebase_verify.py <old> <new>` before collecting results on the rebased tip. The verifier defaults
+to the first available ref among `upstream/main`, `origin/main` and `main`. Pass `--onto <ref>` if you rebased
+onto a different target. Exit status 1 lists differences to review. Status 2 means the comparison could not run.
+
 ## Before a run
 
-- Build `main` or the PR head in a clean worktree, including the `libs` target (it is not in the default build). If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
-- `tools/check_main_sync.py --fetch` in the worktree reports whether the branch is in step with upstream `main`, so a result isn't taken on an old base by mistake.
+- Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
+- In the worktree, run `python3 tools/check_main_sync.py --fetch` on Linux or `py -3 tools/check_main_sync.py --fetch` on Windows. The command reports whether the branch is in step with upstream `main`.
+  With `--fetch`, the tool fetches from `upstream` if it exists, then falls back to `origin` if there is no
+  `upstream` remote. With neither remote configured, it fetches nothing and can use a stale local `main`.
+  If `origin` is your fork or the project remote has another name, pass `--base <project-remote>/main`
+  with `--fetch` to update and check that remote's main branch.
+  Add `--strict` to reject a branch that is behind the base even when the test merge is clean.
+  A conflict or a strict-mode rejection exits with status 1. Use `--json` to inspect the counts in scripts.
 - Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
   - Linux: `relinker --registry src/eboot.elf app.elf`
   - Windows: `relinker --windows --registry src/eboot.elf app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
+  - macOS: `relinker --macos --registry --to-rosetta src/eboot.elf app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
+  - `tools/unwrap_self.py --verbose <input> <output>` also prints the container size, the offset of the inner ELF and the numbers of program headers and SELF records, then one line per program header with its type, virtual address, file size and new file offset, adding the old offset when the segment moved. A refused container, or an error reading the input or writing the output, exits with status 2.
 - A dump whose `app0` holds `ampr_assets.index` and `ampr_assets-*.pak` was repacked for [ampr_emu](https://github.com/drakmor/ampr_emu): the packed files were removed from `app0`, and only ampr_emu reads the packs. Restore them first with ampr_emu's `tools/ampr_pack.py unpack --index app0/ampr_assets.index --output <dir>` and copy the files missing from `app0`. Without them a Unity title stops at start-up on the missing `Media/Resources/unity default resources`.
 - Convert every module the title loads from its own folders (`sce_module/`, `Media/Modules/`, `Media/Plugins/`). Unity titles need `--module-dir Media/Modules --module-dir Media/Plugins`. The relinker writes each converted module as `<name>.guest.prx` into `app0/` beside the output, in the module's own folder, and lists it in the `Arrange the files like this` tree it prints. Keep the original `.prx` next to it.
 - `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). A game module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
 - Run `tools/import_audit.py` on the registries. Exit code 1 means an import or a needed library is missing; the report also lists `stub` imports, which throw when called, and `--strict-stubs` makes them fail the audit too.
-  `tools/audit_dump.py <app0> --relinker <relinker> --libs build/core/libs/libs` (`--windows` on Windows) does the
+  `tools/audit_dump.py <app0> --relinker <relinker> --libs build/core/libs/libs` (`--windows` on Windows, `--to-intel` on an Intel host) does the
   unwrapping, the conversion with `--registry` and the audit in one step, from every module folder above and `.prx`
-  files beside `eboot.bin`, into a temporary directory (or `--work <dir>`), reading the dump only.
+  files beside `eboot.bin`, into a temporary directory (or `--work <dir>`), reading the dump only. `--trap-sdk-syscall-stubs`
+  and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
+  Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
+  Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
+  Exit status 1 means the audit found unresolved imports, symbol mismatches or missing dependencies. Exit status 2 means it
+  could not complete an input, staging, conversion or audit operation. Check stderr before using a saved report.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -54,6 +72,11 @@ cmd /c '.\app.exe > run.log 2>&1'
   - AnyPS5's `shader_cache/` beside the executable, or `ANYPS5_SHADER_CACHE_DIR`. `ANYPS5_NO_SHADER_CACHE=1` disables it.
   - The driver's own: Mesa (`MESA_SHADER_CACHE_DIR`, or `MESA_SHADER_CACHE_DISABLE=true`), AMD on Windows (`%LOCALAPPDATA%\AMD\VkCache`). Back a driver cache up instead of deleting it; it isn't AnyPS5's.
 
+  With a multi-configuration build such as Ninja Multi-Config, Debug and Release use different
+  AnyPS5 shader cache versions under the same cache root. When checking that a run reuses a warm
+  cache, launch the same build configuration that warmed it. Record the build configuration with
+  the cache state so other testers can reproduce the result.
+
   Say in the report whether the caches were empty or warm. A first run that ends in device lost (`VK_ERROR_DEVICE_LOST`) or a GPU wait timeout while large pipelines are still being built, seen on AMD, often is the cache and not a regression: run again with the caches warm and report both runs.
 - **Power and display:** on a laptop, run on AC power; a run on battery can make a neutral change look like a regression. Note the display's refresh rate: a title that asks for 120 Hz output can stop at start on a 60 Hz display. Keep the display awake for long or unattended runs: a title started while it sleeps stops with `SDL_GetWindowDisplayIndex failed: Couldn't find any displays`.
 - **Memory budgets:** two budgets come from the machine's memory and can change the frame rate several times over, so check them before comparing results from different machines.
@@ -62,13 +85,21 @@ cmd /c '.\app.exe > run.log 2>&1'
 
   Report these lines. Set either variable only for a comparison, and say so.
 
+## Verify captured frames
+
+A compositor or window capture can lag behind the title's rendered frames. An unchanged capture alone does not establish a hang, and an advancing present counter does not establish that the captured scene is current. Record the capture method and request/file times; compare visible animation or a scene transition before treating an image as evidence of progress or a stall.
+
+For a native frame, use the [screenshot key](../user/USAGE.md#screenshots) or set `APS5_SCREENSHOT_TRIGGER` before launch and create a regular file at that path to request the next presented frame. The process consumes the file; recreate it for another request and use a separate path per process. `ANYPS5_SCREENSHOTS` selects the PNG directory. The trigger works with `APS5_NO_PAD_INPUT=1`, so a capture need not change the input or focus the window. A native PNG records the game's display buffer, not physical monitor scan-out.
+
+Keep screenshot requests outside a timed comparison window: readback and PNG encoding add work. If a window capture and a native frame disagree, retain both with their times and report the uncertainty rather than using either alone to diagnose a freeze.
+
 ## What to read
 
 | Check | Where | Meaning |
 |---|---|---|
 | Exit code | shell | Linux: 124 time cap, 134 uncaught exception, 139 segfault, 137 killed. Windows: the exception code, `0xc0000005` access violation, `0xc0000409` uncaught exception or `abort()` (the log ends with `FATAL: abort() (SIGABRT) on thread N`) (PowerShell shows it signed, -1073740791) |
 | Last lines | `run.log` or `anyps5.log` | `terminate called`, `what()`, `presentation failed`, `ASSERT`, `FATAL:` crash report |
-| Frames | `[present] N presents over 10 s` | Steady N above 0 means frames are moving |
+| Presents | `[present] N presents over 10 s` | A positive count records presents; verify visible animation or a scene transition before claiming gameplay progress |
 | Memory | `[texture] N storage images (X MiB)` | Growth before a `vkAllocateMemory ... -2` error |
 | Queue waits | `[packets] ... WAIT_REG_MEM_64 ...` | A queue spending the window waiting on the GPU |
 | Milestones | `Level has started: <name>` | How far the title got |
@@ -80,8 +111,14 @@ cmd /c '.\app.exe > run.log 2>&1'
 - **Stall:** no `[present]` lines for a long time while other periodic lines keep coming. Some titles present only when the view changes, so first send one input (`tools/pad_input.py`) and check whether presents resume.
 - **Slowdown:** presents per 10 s far below earlier runs of the same scene. Record the scene (save file or level), since it changes the numbers, and check power and caches first.
 - **Crash on Linux:** take the `ip` from `dmesg` and its offset in the image. Repeat the run under `gdb` (launched by gdb, not attached) for registers, the faulting instructions and all thread stacks.
-- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. `APS5_TRACE_EXIT=1` reports the process exit point.
-- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with a bar per traced slice on a time axis, one row per thread; `--from-ms`, `--to-ms`, `--thread` and `--max-slices` narrow it. Traces slow the title and can move the crash; say so when reporting.
+- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows and Linux) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. On Linux a thread that blocks the dump signal is listed with its kernel state and wait channel instead of a stack. `APS5_TRACE_EXIT=1` reports the process exit point.
+- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Without `-o`, `capture.json.gz` writes `capture.json.html` beside the input. Choose separate output paths to retain both timelines. An existing output at the chosen path is replaced. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. The cap keeps the longest visible slices, measured after clipping to the window. Present markers remain visible when filtering threads. Event-loss warnings cover the selected threads over the whole capture, including losses outside the window. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
+  Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
+  The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
+  A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
+  none were recorded, collect a longer window with at least two presents before retrying.
+  `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
+  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
 
@@ -106,6 +143,8 @@ cmd /c '.\app.exe > run.log 2>&1'
 
 Save data is kept under the runtime's `_sd/` folder, and save-data memory under `_sd_mem/`. Copy them into a new runtime to continue from the same point.
 
+Make the copy after all processes of the source run have exited. Keep the source save files unchanged and use a separate writable copy for each runtime. Confirm in-game that the copied save loads and reaches the intended scene before starting a comparison.
+
 ## Reporting a result
 
 Include, in this order:
@@ -120,3 +159,87 @@ Include, in this order:
 8. The date of the test. Leave unknown fields empty rather than filling them from another report.
 
 Keep AI-generated analysis separate from measured data, and say which is which.
+
+## Comparing saved smoke runs
+
+Compare two saved smoke-run summaries without a build or extracted titles. For a performance-profile run, compare the
+original native artifacts described under [Clean window captures](#clean-window-captures).
+
+```sh
+python tools/title_run.py compare baseline/summary.json candidate/summary.json
+```
+
+The table groups saved outcomes by title and by cold or warm run label. A run with no recognized label appears under `unknown`. FPS samples, medians and ranges use only rendering runs with a recorded FPS. Missing titles are listed on the side where they were absent. Use `--json` to retain the outcome order in each group. Compare runs made on the same machine with matched content, settings and scenes.
+
+A run of `tools/title_run.py` that writes these summaries also takes two options that `compare` does not accept. `--titles <file>` reads another title catalog in place of `tools/titles.json`, also for `--smoke`. `--note <text>` is stored as `build.note` in `summary.json`, and a smoke run also prints it on the first line of `summary.md` after the commit ID (and `(dirty)` for a modified tree), for example `--note "main + #6814"`.
+
+## Clean window captures
+
+Use the opt-in performance profile from an interactive terminal to produce the native evidence required by the [performance report](../../.github/ISSUE_TEMPLATE/performance.yml):
+
+```sh
+python tools/title_run.py PPSA00001 --games games --build build --profile performance --trace-seconds 30:10 --warmup-seconds 60 --seconds 120 --runs 1 --scene "Level and position, fixed camera, default settings"
+```
+
+Supply exactly one title ID and either `--trace-frames START:COUNT` or `--trace-seconds START:LENGTH`. The native window starts at presents, as described under [Performance trace](BUILD.md#performance-trace); `--seconds` is the process deadline, so allow time to reach and finish the window. Performance defaults to one capture; `--runs` requests more. Each capture has a bounded warm-up followed by a restart from the same staged work and caches, using one console for the invocation. A warm-up that crashes or requires forced termination prevents the capture. Cache-disabling settings are rejected. `--scene` records the operator's description; a restart does not prove the intended scene was reached or its shaders were warmed. Keep the scene, settings and inputs matched yourself.
+
+This profile removes inherited and recipe tracing, profiling, dumps, sampling, capture diagnostics, pipeline statistics and `ANYPS5_LOG_FILE` from the child environment. It retains runtime options and input recipes, enables one native window, and writes to a fresh per-attempt trace directory. Smoke runs retain their existing settings, logs and screenshot classification. Performance runs default to `build/performance-runs` and are classified from the native trace and summary, independently of screenshots. `--compare`, `--json` and `--smoke` are not combined with this profile; use the existing trace digest and performance comparison tools on its original artifacts.
+
+The launcher verifies output console handles and never tees the native output to files. Windows can allocate an owned visible console when the process has no console association; it never detaches an existing console. An inherited hidden console can prevent allocation, in which case launch the printed command in a normal interactive terminal. POSIX requires terminal file descriptors for both output streams. Titles that redirect their own output internally still need their logging checked separately. The Windows native handle test can be enabled with `ANYPS5_TEST_INTERACTIVE_CONSOLE=1` when running `tools/tests/test_performance_console.py`; it opens and releases its own console.
+
+Each `runN/capture.json` records the capture state, original native summary, report sizes and SHA-256 hashes, operator scene description, removed instrumentation, console provenance, exit code and cleanup. Native commit and dirty state describe the loaded runtime; they are not replaced with the tool checkout's identity. The referenced native process must belong to the owned session. After metadata signals completion, the launcher closes the session and validates the original gzip and summary once. Limits are 1 MiB for the summary, 64 MiB compressed and 256 MiB decoded trace data, and two million events. Missing, malformed, duplicate, mismatched or oversized artifacts fail qualification and remain available for investigation. Original bytes are retained.
+
+Dropped events make slice-based evidence incomplete; lost phase totals are reported separately. A complete artifact pair can therefore carry warnings and incomplete metrics. The tool does not increase trace buffers or choose a faster retry automatically. Review these states before comparing captures, and run the base and change on the same machine and scene.
+
+When reporting a capture, distinguish the [summary's measurements](BUILD.md#performance-trace):
+
+- Check `trace_dropped_threads` when `trace_dropped` is true. `events_lost` makes retained slice and wait inventories incomplete; `totals_full` makes that thread's phase totals incomplete. Event loss alone does not invalidate the separately accumulated phase totals. Report both states rather than treating a readable trace as complete.
+- Phase totals include nested scopes and aggregate threads that can run at the same time. Do not add them to derive exclusive frame cost. `worker_busy_pct` includes waits inside its measured scopes, so it does not establish OS thread CPU utilization. Preserve these limits when naming a suspected bottleneck.
+
+If a performance summary file holds several captures, pass `--baseline-trace` and `--candidate-trace` to
+`tools/performance_compare.py` where needed. Use the exact `trace` value from each selected JSONL row.
+Each trace selector must match exactly one row. For periodic summaries with an empty `trace`, select the
+row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
+selector per input.
+
+## External PresentMon comparisons
+
+Use this offline comparison when builds use different renderers or cannot both emit AnyPS5 performance traces. On Windows, record the same gameplay scene for each attempt with the same PresentMon console version. With a console release that supports `--v1_metrics`, use a command such as the following, replacing `1234` with the title process ID and changing the output file for each attempt.
+
+```powershell
+.\PresentMon.exe --v1_metrics --process_id 1234 --timed 30 --terminate_after_timed --output_file baseline-1.csv
+```
+
+Keep the original UTF-8 CSVs with the capture-relative `TimeInSeconds` column and dropped rows. Choose one application, PID and swapchain per capture. `0x0` is valid for some Vulkan and OpenGL captures, where PresentMon may use a kernel event as the timestamp. Record enough data on both sides of the selected window. If the collector reports lost ETW events, buffers or presents, exclude the affected attempt. Check the scene, camera and settings yourself before counting an attempt as captured. See the [PresentMon console options](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md).
+
+Create an `aps5-presentmon-series/1` JSON manifest. Replace the example SHA-256 strings with hashes of the original bytes (`Get-FileHash -Algorithm SHA256` on Windows). Record the build revisions and executable hashes for both arms. The common `context` describes the workload and host. Include display mode, refresh rate and power state in `settings`. Record `save` and `input` as SHA-256 hashes or `none` when unused.
+
+```json
+{
+  "format": "aps5-presentmon-series/1",
+  "presentmon_version": "<console version>",
+  "duration_s": 10,
+  "context": {
+    "title_id": "PPSA00001", "content_version": "1.0", "scene": "Fixed camera at the save point",
+    "cpu": "CPU model", "gpu": "GPU model", "driver": "Driver version", "os": "Windows build",
+    "resolution": "1920x1080", "settings": "Defaults, windowed at 60 Hz, AC power", "cache_state": "warm",
+    "save": "<save SHA-256>", "input": "none"
+  },
+  "baseline": {"renderer": "AnyPS5", "revision": "<build revision>", "executable_sha256": "<baseline SHA-256>"},
+  "candidate": {"renderer": "Alternative renderer", "revision": "<build revision>", "executable_sha256": "<candidate SHA-256>"},
+  "runs": [
+    {"id": "a1", "arm": "baseline", "status": "captured", "capture": "baseline-1.csv", "sha256": "<CSV SHA-256>",
+     "application": "title.exe", "pid": 1234, "swapchain": "0x0", "start_s": 5},
+    {"id": "b1", "arm": "candidate", "status": "captured", "capture": "candidate-1.csv", "sha256": "<CSV SHA-256>",
+     "application": "title.exe", "pid": 5678, "swapchain": "0x0", "start_s": 6}
+  ]
+}
+```
+
+Use paths relative to the manifest and list attempts in alternating arm order. For repeated measurements, add more pairs with different CSVs and IDs. For an unsuccessful or disturbed attempt, keep its `id` and `arm` with `status` set to `failed` or `excluded` and a `reason`. An incomplete pair stays in the report. To measure repeatability, use the same build identity for both arms and record independent attempts.
+
+```sh
+python tools/benchmark_compare.py compare-presentmon series.json --sha256 MANIFEST_SHA256
+```
+
+Add `--json` for a machine-readable report. Each run counts application presents in `[start_s, start_s + duration_s)`, including rows marked dropped. The report counts those rows separately and gives median and nearest-rank p99 for intervals with both presents inside the window. Check the attempt results and paired changes together. The hashes verify the manifest and CSV bytes. Build identity, host, save, input and scene are operator declarations. Use the native trace workflow above for the project's performance report requirements.

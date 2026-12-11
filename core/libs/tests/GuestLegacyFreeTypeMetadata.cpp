@@ -1,6 +1,7 @@
 #include "prx/libfreetype/libfreetype.hpp"
 #include "prx/libSceFreeType/libSceFreeType.hpp"
 #include "FontFixture.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -11,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,12 +37,12 @@ static void Require(bool condition, std::source_location location = std::source_
     }
 }
 
-static auto Load(const char* path) {
+static auto Load(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto module = LoadLibraryW(std::filesystem::path(path).c_str());
+    auto module = LoadLibraryW(path.c_str());
     if (!module) std::fprintf(stderr, "LoadLibraryW failed: %lu\n", GetLastError());
 #else
-    auto module = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    auto module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!module) std::fprintf(stderr, "%s\n", dlerror());
 #endif
     Require(module != nullptr);
@@ -67,6 +70,7 @@ struct Api {
     decltype(&freetypeLegacyGetBDFCharsetID_nid_no_patch) charset;
     decltype(&freetypeLegacyGetSfntLangTag_nid_no_patch) tag;
     decltype(&freetypeLegacyGetWinFNTHeader_nid_no_patch) header;
+    decltype(&FT_Error_String_nid_postfix) errorString;
 };
 
 static void CheckText(const char* actual, const char* expected) {
@@ -318,14 +322,34 @@ static void CheckHeader(const Api& api, FreeType::GuestFaceRec* face, FT_Face na
     Require(api.header(face, nullptr) == FT_Get_WinFNT_Header(native, nullptr));
 }
 
+static void CheckUnwritableOutputs(const Api& api, FreeType::GuestFaceRec* face, std::size_t font) {
+    const auto unmapped = std::uintptr_t{0x10};
+    static const BdfProperty readOnlyProperty{};
+    static const SfntLangTag readOnlyTag{};
+    static const WinFntHeader readOnlyHeader{};
+    if (font == 0) {
+        Require(api.property(face, "FONT_NAME", reinterpret_cast<BdfProperty*>(unmapped)) == FT_Err_Invalid_Argument);
+        Require(api.property(face, "MISSING_PROPERTY", reinterpret_cast<BdfProperty*>(unmapped)) == FT_Err_Invalid_Argument);
+        Require(api.property(face, "FONT_NAME", const_cast<BdfProperty*>(&readOnlyProperty)) == FT_Err_Invalid_Argument);
+    }
+    if (font == 1) {
+        Require(api.tag(face, 0x8001, reinterpret_cast<SfntLangTag*>(unmapped)) == FT_Err_Invalid_Argument);
+        Require(api.tag(face, 0x8001, const_cast<SfntLangTag*>(&readOnlyTag)) == FT_Err_Invalid_Argument);
+    }
+    if (font == 5) {
+        Require(api.header(face, reinterpret_cast<WinFntHeader*>(unmapped)) == FT_Err_Invalid_Argument);
+        Require(api.header(face, const_cast<WinFntHeader*>(&readOnlyHeader)) == FT_Err_Invalid_Argument);
+    }
+}
+
 int main(int argc, char** argv) {
     Require(argc == 4);
     const bool patched = std::strcmp(argv[3], "patched") == 0;
     Require(patched || std::strcmp(argv[3], "unpatched") == 0);
-    auto module = Load(argv[1]);
-    auto base = Load(argv[2]);
+    auto module = Load(ArgumentPath(argv, 1));
+    auto base = Load(ArgumentPath(argv, 2));
 #ifdef _WIN32
-    auto kernel = Load((std::filesystem::path(argv[2]).parent_path() / "libkernel.prx").string().c_str());
+    auto kernel = Load(ArgumentPath(argv, 2).parent_path() / "libkernel.prx");
     const KernelApi kernelApi{
         Import<decltype(KernelApi::allocate)>(kernel, patched ? "rTXw65xmLIA" : "sceKernelAllocateDirectMemory"),
         Import<decltype(KernelApi::map)>(kernel, patched ? "L-Q3LEjIbgA" : "sceKernelMapDirectMemory"),
@@ -343,6 +367,13 @@ int main(int argc, char** argv) {
     api.charset = Import<decltype(api.charset)>(module, patched ? "KVRW5HPnbgU" : "KVRW5HPnbgU_nid_no_patch_cut");
     api.tag = Import<decltype(api.tag)>(module, patched ? "MDsMjUGulyY" : "MDsMjUGulyY_nid_no_patch_cut");
     api.header = Import<decltype(api.header)>(module, patched ? "suWwpZzQl00" : "suWwpZzQl00_nid_no_patch_cut");
+    api.errorString = Import<decltype(api.errorString)>(module, patched ? "boXwTAWsas0" : "FT_Error_String_nid_postfix");
+    for (int code : std::array<int, 5>{FT_Err_Ok, FT_Err_Invalid_Argument, FT_Err_Unknown_File_Format, -1, 0x7fff}) {
+        CheckText(api.errorString(code), FT_Error_String(code));
+    }
+#ifdef ANYPS5_BUNDLED_FREETYPE
+    Require(api.errorString(FT_Err_Invalid_Argument) != nullptr);
+#endif
     CheckProperty(api, nullptr, nullptr, "FONT_ASCENT");
     CheckCharset(api, nullptr, nullptr);
     CheckTag(api, nullptr, nullptr, 0x8001);
@@ -375,6 +406,7 @@ int main(int argc, char** argv) {
         CheckCharset(api, face, native);
         for (std::uint32_t language : {0u, 0x7FFFu, 0x8000u, 0x8001u, 0x8002u, 0xFFFFFFFFu}) CheckTag(api, face, native, language);
         CheckHeader(api, face, native);
+        CheckUnwritableOutputs(api, face, static_cast<std::size_t>(&bytes - fonts.data()));
 #ifdef _WIN32
         if (&bytes == &fonts[0] || &bytes == &fonts[1] || &bytes == &fonts[5])
             CheckGuestOutputs(api, kernelApi, face, static_cast<unsigned>(&bytes - fonts.data()));

@@ -358,6 +358,8 @@
 #include <type_traits>
 #include <vector>
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -803,19 +805,41 @@ bool DecodeResponseFields(LibreSslOcspResponse*& response, const unsigned char*&
     return true;
 }
 
+bool ResponseSlotWritable(LibreSslOcspResponse** response) {
+    const GuestArena::HostWrite write(response, sizeof(*response));
+    return write.Open() && GuestWritable_nid_no_patch(response, sizeof(*response));
+}
+
 }
 
 extern "C" {
 
 LibreSslOcspResponse* APS5_VABI d2i_OCSP_RESPONSE_nid_postfix(LibreSslOcspResponse** response, const unsigned char** input, std::int64_t length) {
     if (!input) throw std::invalid_argument(std::string(__func__) + ": null input pointer");
-    if (!*input && length) throw std::invalid_argument(std::string(__func__) + ": null input");
-    LibreSslOcspResponse* decoded = nullptr;
-    LibreSslOcspResponse*& target = response ? *response : decoded;
-    if (DecodeResponseFields(target, *input, length)) return target;
-    OCSP_RESPONSE_free_nid_postfix(target);
-    target = nullptr;
-    return nullptr;
+    const unsigned char* cursor = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&cursor, input, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+    if (!cursor && length) throw std::invalid_argument(std::string(__func__) + ": null input");
+    LibreSslOcspResponse* target = nullptr;
+    if (response && !GuestCopyIn_nid_no_patch(&target, response, sizeof(target))) GuestFault_nid_no_patch(__func__);
+    LibreSslOcspResponse* const original = target;
+    const bool decodedOk = DecodeResponseFields(target, cursor, length);
+    const bool replaced = decodedOk ? !original : target != nullptr;
+    if (!decodedOk) {
+        OCSP_RESPONSE_free_nid_postfix(target);
+        target = nullptr;
+    }
+    if (response && replaced) {
+        if (!ResponseSlotWritable(response)) {
+            OCSP_RESPONSE_free_nid_postfix(target);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (!GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) GuestFault_nid_no_patch(__func__);
+    }
+    if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) {
+        if (!response) OCSP_RESPONSE_free_nid_postfix(target);
+        GuestFault_nid_no_patch(__func__);
+    }
+    return target;
 }
 
 }

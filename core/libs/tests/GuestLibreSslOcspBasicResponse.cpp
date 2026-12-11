@@ -3,6 +3,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <stdexcept>
 
 struct alignas(8) Guest {
     std::array<std::byte, 32> basic;
@@ -37,6 +39,11 @@ static void Require(bool value, const char* message) {
 
 template<typename TAction> static void RequireThrows(TAction action, const char* message) {
     try { action(); } catch (const std::exception&) { return; }
+    Require(false, message);
+}
+
+template<typename TAction> static void RequireInvalidArgument(TAction action, const char* message) {
+    try { action(); } catch (const std::invalid_argument&) { return; }
     Require(false, message);
 }
 
@@ -188,6 +195,17 @@ static void AddCertificates() {
     }
     free_nid_postfix(response.certs->data);
     free_nid_postfix(response.certs);
+
+    RequireInvalidArgument([&] { OCSP_basic_add1_cert_nid_postfix(nullptr, &certificates[0]); }, "a null response throws");
+    std::array<char*, 4> elements{};
+    LibreSslStack negative{-1, elements.data(), 0, 4, nullptr};
+    LibreSslOcspBasicResponse negativeResponse{};
+    negativeResponse.certs = &negative;
+    RequireInvalidArgument([&] { OCSP_basic_add1_cert_nid_postfix(&negativeResponse, &certificates[0]); }, "a negative stack count throws");
+    LibreSslStack empty{0, elements.data(), 0, 0, nullptr};
+    negativeResponse.certs = &empty;
+    RequireInvalidArgument([&] { OCSP_basic_add1_cert_nid_postfix(&negativeResponse, &certificates[0]); }, "a zero stack capacity throws");
+    Require(negative.num == -1 && empty.num == 0 && certificates[0].references == 8, "corrupt stacks are left unchanged");
 }
 
 static void AllocationFailures() {
@@ -238,7 +256,7 @@ static void AllocationFailures() {
     bool threw = false;
     try {
         OCSP_basic_add1_cert_nid_postfix(&pushedNull, nullptr);
-    } catch (const std::exception&) {
+    } catch (const std::invalid_argument&) {
         threw = true;
     }
     Require(threw && pushedNull.certs && pushedNull.certs->num == 1 && pushedNull.certs->data[0] == nullptr,
@@ -253,7 +271,7 @@ static void AllocationFailures() {
     bool malformedThrew = false;
     try {
         OCSP_basic_add1_cert_nid_postfix(&malformedResponse, &certificate);
-    } catch (const std::exception&) {
+    } catch (const std::invalid_argument&) {
         malformedThrew = true;
     }
     Require(malformedThrew && malformedStack.num == std::numeric_limits<std::int32_t>::max() && certificate.references == beforeReferences,
@@ -272,6 +290,37 @@ static void AllocationFailures() {
         "a failed huge growth preserves its pointer, count, capacity and certificate reference");
 }
 
+template<typename TAction> static void RequireRejected(TAction action, const char* message) {
+    errno = 71;
+    bool rejected = false;
+    try { action(); } catch (const std::runtime_error&) { rejected = errno == 71; }
+    Require(rejected, message);
+}
+
+static const LibreSslX509 readOnlyCertificate{nullptr, nullptr, nullptr, 0, 5};
+
+static void UnreadablePointers() {
+    auto* const unmapped = reinterpret_cast<void*>(0x10);
+    LibreSslX509 certificate{};
+    certificate.references = 3;
+    RequireRejected([&] { OCSP_basic_add1_cert_nid_postfix(static_cast<LibreSslOcspBasicResponse*>(unmapped), &certificate); },
+        "an unreadable response is rejected");
+    LibreSslOcspBasicResponse response{};
+    RequireRejected([&] { OCSP_basic_add1_cert_nid_postfix(&response, static_cast<LibreSslX509*>(unmapped)); },
+        "an unreadable certificate is rejected");
+    Require(!response.certs, "an unreadable certificate is rejected before a stack is created");
+    RequireRejected([&] { OCSP_basic_add1_cert_nid_postfix(&response, const_cast<LibreSslX509*>(&readOnlyCertificate)); },
+        "a read-only certificate is rejected");
+    Require(!response.certs && readOnlyCertificate.references == 5, "a read-only certificate leaves the response and reference unchanged");
+    response.certs = static_cast<LibreSslStack*>(unmapped);
+    RequireRejected([&] { OCSP_basic_add1_cert_nid_postfix(&response, &certificate); }, "an unreadable certificate stack is rejected");
+    LibreSslStack stack{0, static_cast<char**>(unmapped), 0, 4, nullptr};
+    response.certs = &stack;
+    RequireRejected([&] { OCSP_basic_add1_cert_nid_postfix(&response, &certificate); }, "an unwritable element array is rejected");
+    Require(stack.num == 0 && stack.data == static_cast<char**>(unmapped) && certificate.references == 3,
+        "an unwritable element array leaves the stack and reference unchanged");
+}
+
 static int Count(Guest& guest) {
     return OCSP_resp_count_nid_postfix(guest.basic.data());
 }
@@ -284,6 +333,7 @@ int main() {
     RegisterAllocator();
     AddCertificates();
     AllocationFailures();
+    UnreadablePointers();
     Require(OCSP_resp_count_nid_postfix(nullptr) == -1, "a null basic response counts -1");
     for (const auto index : Indices)
         Require(OCSP_resp_get0_nid_postfix(nullptr, index) == nullptr, "a null basic response has no entries");
@@ -326,14 +376,14 @@ int main() {
     Require(Count(guest) == 3, "the count does not read the entry array");
     Require(Get(guest, 3) == nullptr, "an index equal to the count returns null before the entry array is read");
     Require(Get(guest, -1) == nullptr, "a negative index returns null before the entry array is read");
-    RequireThrows([&] { Get(guest, 0); }, "a null entry array with index 0 throws");
-    RequireThrows([&] { Get(guest, 2); }, "a null entry array with the last index throws");
+    RequireInvalidArgument([&] { Get(guest, 0); }, "a null entry array with index 0 throws");
+    RequireInvalidArgument([&] { Get(guest, 2); }, "a null entry array with the last index throws");
 
     Build(guest, 3);
     Store(guest.basic, 0, static_cast<const void*>(nullptr));
-    RequireThrows([&] { Count(guest); }, "a null response data pointer throws in the count");
+    RequireInvalidArgument([&] { Count(guest); }, "a null response data pointer throws in the count");
     for (const auto index : Indices)
-        RequireThrows([&] { Get(guest, index); }, "a null response data pointer throws for every index");
+        RequireInvalidArgument([&] { Get(guest, index); }, "a null response data pointer throws for every index");
     VerifyMissingSigner();
     return 0;
 }

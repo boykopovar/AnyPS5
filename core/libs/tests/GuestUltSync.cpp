@@ -13,11 +13,19 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
 constexpr int Ok = 0;
 constexpr int Null = -2139029503;
+constexpr int Alignment = -2139029502;
+constexpr int Range = -2139029501;
 constexpr int Invalid = -2139029500;
 constexpr int Permission = -2139029499;
 constexpr int Again = -2139029496;
@@ -98,6 +106,26 @@ void MutexAndRuntimeOptParams() {
     for (std::size_t i = sizeof(console); i < sizeof(runtimeOptions.bytes); i++) CHECK(runtimeOptions.bytes[i] == 0);
 }
 
+void UnreadableOptParams() {
+    const auto* unreadable = reinterpret_cast<const UltMutexOptParam*>(0x10);
+    Object mutex{};
+    Object pool{};
+    Object object{};
+    alignas(8) std::uint8_t runtime[4096]{};
+    std::uint8_t workArea[2048];
+    errno = 71;
+    CHECK(sceUltUlthreadRuntimeOptParamInitialize(reinterpret_cast<UltUlthreadRuntimeOptParam*>(0x10), 0) == Null);
+    CHECK(sceUltMutexCreate(&mutex, "unreadable", nullptr, unreadable, 0) == Null);
+    CHECK(_sceUltMutexCreate(&mutex, "unreadable", &pool, unreadable) == Null);
+    CHECK(sceUltUlthreadRuntimeCreate(runtime, "unreadable", 2, 1, nullptr, unreadable, 0) == Null);
+    CHECK(_sceUltWaitingQueueResourcePoolCreate(&pool, "unreadable", 2, 2, workArea, unreadable) == Null);
+    CHECK(_sceUltSemaphoreCreate(&object, "unreadable", 1, nullptr, unreadable) == Null);
+    CHECK(_sceUltQueueDataResourcePoolCreate(&object, "unreadable", 8, 64, 2, nullptr, workArea, unreadable) == Null);
+    CHECK(errno == 71);
+    CHECK(sceUltMutexCreate(&mutex, "plain", nullptr, nullptr, 0) == Ok);
+    CHECK(sceUltMutexDestroy(&mutex) == Ok);
+}
+
 void OptParams() {
     using Initializer = decltype(&sceUltSemaphoreOptParamInitialize);
     for (const Initializer initialize : {sceUltSemaphoreOptParamInitialize, sceUltQueueOptParamInitialize, sceUltQueueDataResourcePoolOptParamInitialize,
@@ -108,6 +136,9 @@ void OptParams() {
         alignas(UltOptParam) std::uint8_t bytes[136];
         std::memset(bytes, 0xa5, sizeof(bytes));
         CHECK(initialize(nullptr, 0) == Null);
+        errno = 71;
+        CHECK(initialize(reinterpret_cast<UltOptParam*>(0x10), 0) == Null);
+        CHECK(errno == 71);
         CHECK(initialize(reinterpret_cast<UltOptParam*>(bytes), 0) == Ok);
         for (std::size_t index = 0; index < 128; ++index) CHECK(bytes[index] == 0);
         for (std::size_t index = 128; index < sizeof(bytes); ++index) CHECK(bytes[index] == 0xa5);
@@ -360,6 +391,179 @@ void Ulthreads() {
     gRelease = true;
     CHECK(sceUltUlthreadJoin(&waiting, &status) == Ok && status == 0);
     CHECK(sceUltUlthreadRuntimeDestroy(&runtime) == Ok);
+
+    struct GuardedBuffer {
+        void* base = nullptr;
+        std::size_t pageSize = 4096u;
+        std::size_t totalBytes = 0;
+
+        explicit GuardedBuffer(const void* firstPageBytes, std::size_t size, bool twoPages, bool readOnlyFirstPage) {
+#ifdef _WIN32
+            SYSTEM_INFO sysInfo{};
+            GetSystemInfo(&sysInfo);
+            if (sysInfo.dwPageSize != 0) pageSize = sysInfo.dwPageSize;
+            totalBytes = twoPages ? pageSize * 2 : pageSize;
+            base = VirtualAlloc(nullptr, totalBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(base != nullptr);
+#else
+            const long sysPage = sysconf(_SC_PAGESIZE);
+            if (sysPage > 0) pageSize = static_cast<std::size_t>(sysPage);
+            totalBytes = twoPages ? pageSize * 2 : pageSize;
+            base = mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(base != MAP_FAILED);
+#endif
+            if (firstPageBytes != nullptr && size != 0) std::memcpy(base, firstPageBytes, size);
+            if (readOnlyFirstPage) ProtectReadOnly(0);
+        }
+
+        void ProtectReadOnly(std::size_t pageIndex) {
+            void* target = static_cast<std::uint8_t*>(base) + pageIndex * pageSize;
+#ifdef _WIN32
+            DWORD oldProtect = 0;
+            CHECK(VirtualProtect(target, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+            CHECK(mprotect(target, pageSize, PROT_READ) == 0);
+#endif
+        }
+
+        ~GuardedBuffer() {
+            if (base == nullptr) return;
+#ifdef _WIN32
+            VirtualFree(base, 0, MEM_RELEASE);
+#else
+            munmap(base, totalBytes);
+#endif
+        }
+    };
+
+    gRelease = false;
+    UlthreadRuntimeObject zeroWorkerRt{};
+    CHECK(sceUltUlthreadRuntimeCreate(&zeroWorkerRt, "zero-workers", 2, 0, nullptr, nullptr, 0) == Ok);
+    UlthreadObject activeOne{};
+    UlthreadObject activeTwo{};
+    CHECK(sceUltUlthreadCreate(&activeOne, "active-one", WaitingEntry, 0, context, sizeof(context), &zeroWorkerRt, nullptr, 0) == Ok);
+    CHECK(sceUltUlthreadCreate(&activeTwo, "active-two", WaitingEntry, 0, context, sizeof(context), &zeroWorkerRt, nullptr, 0) == Ok);
+
+    Pthread workerHandles[2]{};
+    std::memset(workerHandles, 0xCC, sizeof(workerHandles));
+    Pthread savedWorkers[2]{};
+    std::memcpy(savedWorkers, workerHandles, sizeof(savedWorkers));
+    void* activePair[2]{};
+    std::memset(activePair, 0xAA, sizeof(activePair));
+    void* savedPair[2]{};
+    std::memcpy(savedPair, activePair, sizeof(savedPair));
+    UltUlthreadRuntimeInfo probeInfo{};
+    std::memset(&probeInfo, 0x55, sizeof(probeInfo));
+    const UltUlthreadRuntimeInfo expectedProbe = probeInfo;
+
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, &probeInfo, activePair, 2, workerHandles, 2) == Ok && errno == 71);
+    CHECK(probeInfo.workerThreads == 0 && probeInfo.activeUlthreads == 2);
+    CHECK(std::memcmp(workerHandles, savedWorkers, sizeof(savedWorkers)) == 0);
+    CHECK((activePair[0] == &activeOne && activePair[1] == &activeTwo) || (activePair[0] == &activeTwo && activePair[1] == &activeOne));
+
+    std::memcpy(activePair, savedPair, sizeof(savedPair));
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, reinterpret_cast<UltUlthreadRuntimeInfo*>(0x10), activePair, 2, nullptr, 0) == Null && errno == 71);
+    CHECK(std::memcmp(activePair, savedPair, sizeof(savedPair)) == 0);
+
+    UltUlthreadRuntimeInfo sentinelInfo{};
+    std::memset(&sentinelInfo, 0x77, sizeof(sentinelInfo));
+    GuardedBuffer roInfo(&sentinelInfo, sizeof(sentinelInfo), false, true);
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, static_cast<UltUlthreadRuntimeInfo*>(roInfo.base), activePair, 2, nullptr, 0) == Null && errno == 71);
+    CHECK(std::memcmp(roInfo.base, &sentinelInfo, sizeof(sentinelInfo)) == 0);
+    CHECK(std::memcmp(activePair, savedPair, sizeof(savedPair)) == 0);
+
+    std::memcpy(&probeInfo, &expectedProbe, sizeof(probeInfo));
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, &probeInfo, reinterpret_cast<void**>(0x10), 2, nullptr, 0) == Null && errno == 71);
+    CHECK(std::memcmp(&probeInfo, &expectedProbe, sizeof(probeInfo)) == 0);
+
+    void* sentinelSlot[2]{reinterpret_cast<void*>(std::uintptr_t{0x12345678u}), reinterpret_cast<void*>(std::uintptr_t{0x9abcdef0u})};
+    GuardedBuffer roArray(sentinelSlot, sizeof(sentinelSlot), false, true);
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, &probeInfo, static_cast<void**>(roArray.base), 2, nullptr, 0) == Null && errno == 71);
+    CHECK(std::memcmp(&probeInfo, &expectedProbe, sizeof(probeInfo)) == 0);
+    CHECK(std::memcmp(roArray.base, sentinelSlot, sizeof(sentinelSlot)) == 0);
+
+    GuardedBuffer straddlingArray(nullptr, 0, true, false);
+    auto** straddling = reinterpret_cast<void**>(static_cast<std::uint8_t*>(straddlingArray.base) + straddlingArray.pageSize - sizeof(void*));
+    straddling[0] = sentinelSlot[0];
+    std::memcpy(static_cast<std::uint8_t*>(straddlingArray.base) + straddlingArray.pageSize, &sentinelSlot[1], sizeof(void*));
+    straddlingArray.ProtectReadOnly(1);
+    std::memcpy(&probeInfo, &expectedProbe, sizeof(probeInfo));
+    errno = 71;
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, &probeInfo, straddling, 2, nullptr, 0) == Null && errno == 71);
+    CHECK(std::memcmp(&probeInfo, &expectedProbe, sizeof(probeInfo)) == 0);
+
+    std::memcpy(activePair, savedPair, sizeof(savedPair));
+    CHECK(sceUltGetUlthreadRuntimeInfo(&zeroWorkerRt, &probeInfo, activePair, 1, nullptr, 0) == Ok);
+    CHECK(probeInfo.activeUlthreads == 2);
+    CHECK(activePair[0] == &activeOne || activePair[0] == &activeTwo);
+    CHECK(activePair[1] == savedPair[1]);
+
+    gRelease = true;
+    CHECK(sceUltUlthreadJoin(&activeOne, &status) == Ok && status == 0);
+    CHECK(sceUltUlthreadJoin(&activeTwo, &status) == Ok && status == 0);
+    CHECK(sceUltUlthreadRuntimeDestroy(&zeroWorkerRt) == Ok);
+}
+
+std::atomic<bool> gOwnerStage{false};
+std::atomic<bool> gOwnerRelease{false};
+void* gOwnerMutex = nullptr;
+void* gOwnerLock = nullptr;
+
+std::int32_t APS5_VABI OwningEntry(std::uint64_t) {
+    if (sceUltMutexLock(gOwnerMutex) != Ok) return 1;
+    if (sceUltReaderWriterLockLockWrite(gOwnerLock) != Ok) return 2;
+    gOwnerStage = true;
+    WaitUntil(gOwnerRelease);
+    if (sceUltReaderWriterLockUnlockWrite(gOwnerLock) != Ok) return 3;
+    if (sceUltMutexUnlock(gOwnerMutex) != Ok) return 4;
+    return 0;
+}
+
+void LockOwners() {
+    Object mutex{};
+    Object rwlock{};
+    CHECK(sceUltMutexCreate(&mutex, "owned-mutex", nullptr, nullptr, 0) == Ok);
+    CHECK(sceUltReaderWriterLockCreate(&rwlock, "owned-rwlock", nullptr, nullptr, 0) == Ok);
+    gOwnerMutex = &mutex;
+    gOwnerLock = &rwlock;
+    std::vector<std::uint8_t> workArea(sceUltUlthreadRuntimeGetWorkAreaSize(2, 1));
+    UlthreadRuntimeObject runtime{};
+    CHECK(sceUltUlthreadRuntimeCreate(&runtime, "owner-runtime", 2, 1, workArea.data(), nullptr, 0) == Ok);
+    UlthreadObject thread{};
+    std::uint8_t context[4096];
+    CHECK(sceUltUlthreadCreate(&thread, "owner-ulthread", OwningEntry, 0, context, sizeof(context), &runtime, nullptr, 0) == Ok);
+    WaitUntil(gOwnerStage);
+    void* nameWord = nullptr;
+    std::memcpy(&nameWord, "owner-ul", sizeof(nameWord));
+    UltMutexInfo mutexInfo{};
+    CHECK(sceUltGetMutexInfo(&mutex, &mutexInfo, nullptr, 0) == Ok);
+    CHECK(mutexInfo.ownerType == 2 && mutexInfo.owner == nameWord && mutexInfo.lockCount == 0);
+    UltReaderWriterLockInfo lockInfo{};
+    CHECK(sceUltGetReaderWriterLockInfo(&rwlock, &lockInfo, nullptr, 0) == Ok);
+    CHECK(lockInfo.lockType == 2 && lockInfo.ownerType == 2 && lockInfo.owner == nameWord);
+    gOwnerRelease = true;
+    std::int32_t status = -1;
+    CHECK(sceUltUlthreadJoin(&thread, &status) == Ok && status == 0);
+    CHECK(sceUltGetMutexInfo(&mutex, &mutexInfo, nullptr, 0) == Ok && mutexInfo.ownerType == 0 && mutexInfo.owner == nullptr);
+
+    UlthreadObject shortName{};
+    gOwnerStage = false;
+    gOwnerRelease = false;
+    CHECK(sceUltUlthreadCreate(&shortName, "ab", OwningEntry, 0, context, sizeof(context), &runtime, nullptr, 0) == Ok);
+    WaitUntil(gOwnerStage);
+    const char padded[8] = {'a', 'b'};
+    std::memcpy(&nameWord, padded, sizeof(nameWord));
+    CHECK(sceUltGetMutexInfo(&mutex, &mutexInfo, nullptr, 0) == Ok && mutexInfo.ownerType == 2 && mutexInfo.owner == nameWord);
+    gOwnerRelease = true;
+    CHECK(sceUltUlthreadJoin(&shortName, &status) == Ok && status == 0);
+    CHECK(sceUltUlthreadRuntimeDestroy(&runtime) == Ok);
+    CHECK(sceUltReaderWriterLockDestroy(&rwlock) == Ok);
+    CHECK(sceUltMutexDestroy(&mutex) == Ok);
 }
 
 void* CurrentThreadId() {
@@ -476,6 +680,8 @@ void GetInfoTests() {
     CHECK(sceUltGetQueueInfo(dummy, &queueInfo, nullptr, 0) == State);
     CHECK(sceUltGetUlthreadInfo(dummy, &threadInfo) == State);
     CHECK(sceUltGetUlthreadRuntimeInfo(dummy, &rtInfo, nullptr, 0, nullptr, 0) == State);
+    Pthread dummyWorkers[2]{};
+    CHECK(sceUltGetUlthreadRuntimeInfo(dummy, &rtInfo, nullptr, 0, dummyWorkers, 2) == State);
 
     CHECK(sceUltWaitingQueueResourcePoolCreate(poolObj, "test-pool", 4, 4, nullptr, nullptr, 0) == Ok);
     CHECK(sceUltGetWaitingQueueResourcePoolInfo(poolObj, &poolInfo) == Ok);
@@ -524,9 +730,28 @@ void GetInfoTests() {
     recursiveOptions.attribute = 1;
     CHECK(sceUltMutexCreate(&recursiveMutex, "recursive-info", poolObj, &recursiveOptions, 0) == Ok);
     CHECK(sceUltMutexLock(&recursiveMutex) == Ok);
-    CheckUnsupportedInfo<UltMutexInfo>(sceUltGetMutexInfo, &recursiveMutex, 0);
+    UltMutexInfo recursiveInfo{};
+    CHECK(sceUltGetMutexInfo(&recursiveMutex, &recursiveInfo, nullptr, 0) == Ok);
+    CHECK(recursiveInfo.lockCount == 1 && recursiveInfo.attributes == 1 && recursiveInfo.owner == owner && recursiveInfo.ownerType == 1);
+    CHECK(sceUltMutexLock(&recursiveMutex) == Ok && sceUltMutexTryLock(&recursiveMutex) == Ok);
+    CHECK(sceUltGetMutexInfo(&recursiveMutex, &recursiveInfo, nullptr, 0) == Ok && recursiveInfo.lockCount == 3);
+    CHECK(sceUltMutexUnlock(&recursiveMutex) == Ok && sceUltMutexUnlock(&recursiveMutex) == Ok);
+    CHECK(sceUltGetMutexInfo(&recursiveMutex, &recursiveInfo, nullptr, 0) == Ok && recursiveInfo.lockCount == 1);
     CHECK(sceUltMutexUnlock(&recursiveMutex) == Ok);
+    CHECK(sceUltGetMutexInfo(&recursiveMutex, &recursiveInfo, nullptr, 0) == Ok);
+    CHECK(recursiveInfo.lockCount == 0 && recursiveInfo.owner == nullptr && recursiveInfo.ownerType == 0);
     CHECK(sceUltMutexDestroy(&recursiveMutex) == Ok);
+
+    Object highBitMutex{};
+    UltMutexOptParam highBitOptions{};
+    highBitOptions.attribute = 2;
+    CHECK(sceUltMutexCreate(&highBitMutex, "high-bit", poolObj, &highBitOptions, 0) == Ok);
+    CHECK(sceUltMutexLock(&highBitMutex) == Ok);
+    CHECK(sceUltMutexLock(&highBitMutex) == State && sceUltMutexTryLock(&highBitMutex) == State);
+    CHECK(sceUltGetMutexInfo(&highBitMutex, &recursiveInfo, nullptr, 0) == Ok);
+    CHECK(recursiveInfo.lockCount == 0 && recursiveInfo.attributes == 2 && recursiveInfo.ownerType == 1);
+    CHECK(sceUltMutexUnlock(&highBitMutex) == Ok && sceUltMutexUnlock(&highBitMutex) == Permission);
+    CHECK(sceUltMutexDestroy(&highBitMutex) == Ok);
 
     CHECK(sceUltConditionVariableCreate(condObj, "test-cnd", mutexObj, nullptr, 0) == Ok);
     CHECK(sceUltGetConditionVariableInfo(condObj, &condInfo, waitThreads, 4) == Ok);
@@ -639,13 +864,26 @@ void GetInfoTests() {
     CHECK(rtInfo.activeUlthreads == 0);
 
     Pthread workerHandles[2]{};
+    std::memset(workerHandles, 0xCC, sizeof(workerHandles));
+    Pthread savedWorkerHandles[2]{};
+    std::memcpy(savedWorkerHandles, workerHandles, sizeof(savedWorkerHandles));
+    UltUlthreadRuntimeInfo unsupportedInfo{};
+    std::memset(&unsupportedInfo, 0xEE, sizeof(unsupportedInfo));
+    const UltUlthreadRuntimeInfo savedUnsupportedInfo = unsupportedInfo;
+    void* unsupportedActive[2]{};
+    std::memset(unsupportedActive, 0xAA, sizeof(unsupportedActive));
+    void* savedUnsupportedActive[2]{};
+    std::memcpy(savedUnsupportedActive, unsupportedActive, sizeof(savedUnsupportedActive));
     bool workerQueryThrew = false;
     try {
-        sceUltGetUlthreadRuntimeInfo(rtObj, &rtInfo, nullptr, 0, workerHandles, 2);
+        sceUltGetUlthreadRuntimeInfo(rtObj, &unsupportedInfo, unsupportedActive, 2, workerHandles, 2);
     } catch (const std::runtime_error&) {
         workerQueryThrew = true;
     }
     CHECK(workerQueryThrew);
+    CHECK(std::memcmp(&unsupportedInfo, &savedUnsupportedInfo, sizeof(unsupportedInfo)) == 0);
+    CHECK(std::memcmp(unsupportedActive, savedUnsupportedActive, sizeof(unsupportedActive)) == 0);
+    CHECK(std::memcmp(workerHandles, savedWorkerHandles, sizeof(savedWorkerHandles)) == 0);
 
     UltUlthreadRuntimeInfo untouchedInfo{};
     std::memset(&untouchedInfo, 0xEE, sizeof(untouchedInfo));
@@ -737,6 +975,26 @@ void WaitForInfoWaiters(TQuery query, void* object) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     CHECK(false);
+}
+
+void SemaphoreValidation() {
+    Object pool{};
+    Object semaphore{};
+    Object unknown{};
+    CHECK(sceUltWaitingQueueResourcePoolCreate(&pool, "validation-pool", 4, 4, nullptr, nullptr, 0) == Ok);
+    CHECK(sceUltSemaphoreCreate(&semaphore, "validation-semaphore", 1, &pool, nullptr, 0) == Ok);
+    using Call = decltype(&sceUltSemaphoreAcquire);
+    for (const Call call : {sceUltSemaphoreAcquire, sceUltSemaphoreTryAcquire, sceUltSemaphoreRelease}) {
+        CHECK(call(nullptr, 0) == Null);
+        CHECK(call(semaphore.bytes + 1, 0) == Alignment);
+        CHECK(call(&semaphore, 0) == Range);
+        CHECK(call(&semaphore, -1) == Range);
+        CHECK(call(&unknown, 1) == State);
+    }
+    CHECK(sceUltSemaphoreTryAcquire(&semaphore, 1) == Ok);
+    CHECK(sceUltSemaphoreRelease(&semaphore, 1) == Ok);
+    CHECK(sceUltSemaphoreDestroy(&semaphore) == Ok);
+    CHECK(sceUltWaitingQueueResourcePoolDestroy(&pool) == Ok);
 }
 
 void InfoWaiters() {
@@ -904,6 +1162,7 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "opt-params") == 0) {
         OptParams();
         MutexAndRuntimeOptParams();
+        UnreadableOptParams();
     }
     else if (std::strcmp(argv[1], "rwlock-validation") == 0) ReaderWriterValidation();
     else if (std::strcmp(argv[1], "rwlock-readers") == 0) ReaderWriterReaders();
@@ -913,8 +1172,10 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[1], "rwlock-underscored") == 0) ReaderWriterUnderscored();
     else if (std::strcmp(argv[1], "ulthreads") == 0) Ulthreads();
     else if (std::strcmp(argv[1], "get-info") == 0) GetInfoTests();
+    else if (std::strcmp(argv[1], "lock-owners") == 0) LockOwners();
     else if (std::strcmp(argv[1], "queue-waiters") == 0) QueueWaiters();
     else if (std::strcmp(argv[1], "info-waiters") == 0) InfoWaiters();
+    else if (std::strcmp(argv[1], "semaphore-validation") == 0) SemaphoreValidation();
     else if (std::strcmp(argv[1], "guest-pointers") == 0) UnreadableNamesAndObjects();
     else return 2;
     CHECK(sceUltFinalize() == Ok);

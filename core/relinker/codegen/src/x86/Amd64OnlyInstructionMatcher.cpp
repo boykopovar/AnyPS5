@@ -27,8 +27,10 @@
 #include <codegen/x86/MovbeLowering.hpp>
 #include <codegen/x86/Avx2TwinLowering.hpp>
 #include <codegen/x86/LaneSplitLowering.hpp>
+#include <codegen/x86/FmaLowering.hpp>
 #include <codegen/x86/PermuteLowering.hpp>
 #include <codegen/x86/WidenBroadcastLowering.hpp>
+#include <codegen/x86/F16cLowering.hpp>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <cstring>
@@ -166,6 +168,88 @@ std::vector<std::uint8_t> _rdtscpReplacement(const DecodedInstruction& instr) {
     return bytes;
 }
 
+bool _isCpuid(const DecodedInstruction& instr) {
+    const auto opcode = instr.OpcodeOffset();
+    if (opcode + 1 >= instr.Length || instr.Data[opcode] != 0x0F || instr.Data[opcode + 1] != 0xA2)
+        return false;
+    for (std::size_t index = 0; index < opcode; ++index) {
+        const auto prefix = instr.Data[index];
+        if (prefix != X64OpcodeConstants::PrefixOperandSize && (prefix < X64OpcodeConstants::RexMin || prefix > X64OpcodeConstants::RexMax))
+            return false;
+    }
+    return true;
+}
+
+void _emitCpuidFeatures(StubBodyBuilder& body) {
+    constexpr std::uint32_t kLeaf1Ecx = 0x7C401000u;
+    constexpr std::uint32_t kLeaf7Ebx = 0x128u;
+    constexpr std::uint32_t kExtendedEcx = 0x20u;
+    std::vector<std::uint8_t> bytes;
+    const auto byte = [&](const std::uint8_t value) { bytes.push_back(value); };
+    const auto dword = [&](const std::uint32_t value) {
+        for (std::uint32_t index = 0; index < 4; ++index) byte(static_cast<std::uint8_t>(value >> (8u * index)));
+    };
+    const auto jump = [&](const std::uint8_t opcode) {
+        byte(opcode);
+        const auto location = bytes.size();
+        byte(0);
+        return location;
+    };
+    const auto patch = [&](const std::size_t location, const std::size_t target) {
+        bytes[location] = static_cast<std::uint8_t>(static_cast<std::int64_t>(target) - static_cast<std::int64_t>(location) - 1);
+    };
+    body.Raw(std::span<const std::uint8_t>(Amd64OnlySubstitutionTable::kLeaRspBelowRedZone.Bytes, Amd64OnlySubstitutionTable::kLeaRspBelowRedZone.Size));
+    byte(0x9C);
+    byte(0x56);
+    byte(0x57);
+    byte(0x89);
+    byte(0xC6);
+    byte(0x89);
+    byte(0xCF);
+    byte(0x0F);
+    byte(0xA2);
+    byte(0x83);
+    byte(0xFE);
+    byte(0x01);
+    const auto leaf1Miss = jump(0x75);
+    byte(0x81);
+    byte(0xC9);
+    dword(kLeaf1Ecx);
+    const auto leaf1Done = jump(0xEB);
+    const auto leaf7 = bytes.size();
+    patch(leaf1Miss, leaf7);
+    byte(0x83);
+    byte(0xFE);
+    byte(0x07);
+    const auto leaf7Miss = jump(0x75);
+    byte(0x85);
+    byte(0xFF);
+    const auto subleafMiss = jump(0x75);
+    byte(0x81);
+    byte(0xCB);
+    dword(kLeaf7Ebx);
+    const auto leaf7Done = jump(0xEB);
+    const auto extended = bytes.size();
+    patch(leaf7Miss, extended);
+    byte(0x81);
+    byte(0xFE);
+    dword(0x80000001u);
+    const auto extendedMiss = jump(0x75);
+    byte(0x83);
+    byte(0xC9);
+    byte(static_cast<std::uint8_t>(kExtendedEcx));
+    const auto done = bytes.size();
+    patch(leaf1Done, done);
+    patch(subleafMiss, done);
+    patch(leaf7Done, done);
+    patch(extendedMiss, done);
+    byte(0x5F);
+    byte(0x5E);
+    byte(0x9D);
+    body.Raw(bytes);
+    body.Raw(std::span<const std::uint8_t>(Amd64OnlySubstitutionTable::kLeaRspRestore.Bytes, Amd64OnlySubstitutionTable::kLeaRspRestore.Size));
+}
+
 bool _validWait(const DecodedInstruction& instr) {
     const auto opcode = instr.Data + instr.OpcodeOffset();
     return instr.Length <= kMaxInstructionLength && std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) == opcode;
@@ -173,12 +257,13 @@ bool _validWait(const DecodedInstruction& instr) {
 
 class Amd64OnlyInstructionMatcher : public IAmd64OnlyInstructionMatcher {
 public:
-    explicit Amd64OnlyInstructionMatcher(const Amd64OnlyTarget target) : _target(target) {}
+    explicit Amd64OnlyInstructionMatcher(const Amd64OnlyTarget target, const bool reportRosettaHostFeatures) : _target(target), _reportRosettaHostFeatures(reportRosettaHostFeatures) {}
 
     [[nodiscard]] std::optional<Amd64OnlyMatch> Match(
         const std::uint8_t* data,
         std::size_t length,
-        std::span<const std::uint8_t> trailing = {}
+        std::span<const std::uint8_t> trailing = {},
+        std::span<const std::uint8_t> following = {}
     ) const override;
 
     [[nodiscard]] std::optional<Amd64OnlyMatch> MatchSequence(
@@ -194,6 +279,7 @@ public:
 
 private:
     Amd64OnlyTarget _target;
+    bool _reportRosettaHostFeatures;
 
     [[nodiscard]] bool _lowersBmi() const { return _target == Amd64OnlyTarget::Rosetta || _target == Amd64OnlyTarget::Avx; }
     Sse4aLowering _lowering;
@@ -210,7 +296,7 @@ private:
     [[nodiscard]] Amd64OnlyMatch _matchClzero(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchRdpru(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
     [[nodiscard]] Amd64OnlyMatch _matchMcommit(const DecodedInstruction& instr) const;
-    [[nodiscard]] std::optional<Amd64OnlyMatch> _matchRosetta(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const;
+    [[nodiscard]] std::optional<Amd64OnlyMatch> _matchRosetta(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing, std::span<const std::uint8_t> following) const;
     [[nodiscard]] const char* _emitOutOfLine(StubBodyBuilder& body, const DecodedInstruction& instr) const;
     [[nodiscard]] const char* _emitInPlace(StubBodyBuilder& body, const DecodedInstruction& instr) const;
 };
@@ -242,17 +328,17 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSse4a(const DecodedInstruction
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSha256(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeSha256(instr.Data, instr.Length);
-    return _trampoline(_sha256Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha256Lowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(_sha256Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha256Lowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchSha1(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeSha1(instr.Data, instr.Length);
-    return _trampoline(_sha1Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha1Lowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(_sha1Entry(operands).Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _sha1Lowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchClzero(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
     const auto operands = DecodeClzero(instr.Data, instr.Length);
-    return _trampoline(kClzero.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _clzeroLowering.EmitOutOfLine(body, operands); }));
+    return _trampoline(kClzero.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _clzeroLowering.EmitOutOfLine(body, operands); }), false, true);
 }
 
 Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchRdpru(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
@@ -267,15 +353,19 @@ Amd64OnlyMatch Amd64OnlyInstructionMatcher::_matchMcommit(const DecodedInstructi
     return _inPlace(kMcommit, instr.Length, {kMcommitStc});
 }
 
-std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing) const {
+std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const DecodedInstruction& instr, std::span<const std::uint8_t> trailing, const std::span<const std::uint8_t> following) const {
     if (!_lowersBmi())
         return std::nullopt;
+    if (_reportRosettaHostFeatures && _isCpuid(instr))
+        return _trampoline(kCpuidFeatures.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { _emitCpuidFeatures(body); }), true);
     if (const auto andn = DecodeAndn(instr.Data, instr.Length))
         return _trampoline("ANDN", instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitAndn(body, *andn); }));
     if (const auto bls = DecodeBls(instr.Data, instr.Length))
         return _trampoline(BlsName(bls->Operation), instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitBls(body, *bls); }));
-    if (const auto shift = DecodeShift(instr.Data, instr.Length))
-        return _trampoline(ShiftName(shift->Operation), instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitShift(body, *shift); }));
+    if (const auto shift = DecodeShift(instr.Data, instr.Length)) {
+        const bool preserveFlags = !trailing.empty() || !FlagsDeadAfter(following);
+        return _trampoline(ShiftName(shift->Operation), instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitShift(body, *shift, preserveFlags); }));
+    }
     if (const auto bitfield = DecodeBitfield(instr.Data, instr.Length))
         return _trampoline(BitfieldName(bitfield->Operation), instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitBitfield(body, *bitfield); }));
     if (const auto count = _target == Amd64OnlyTarget::Avx ? DecodeCount(instr.Data, instr.Length) : std::nullopt)
@@ -287,8 +377,6 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
         replacement[instr.OpcodeOffset() + 2] &= static_cast<std::uint8_t>(~(1u << X64OpcodeConstants::ModRmRegShift));
         return Amd64OnlyMatch{kRdseed.Name, instr.Length, Amd64OnlyLowering::InPlace, std::move(replacement), {}, 0};
     }
-    if (instr.IsClwb())
-        return _inPlace(kClwb, instr.Length, {});
     if (_target == Amd64OnlyTarget::Rosetta && instr.IsXsaveopt()) {
         std::vector<std::uint8_t> replacement(instr.Data, instr.Data + instr.Length);
         replacement[instr.OpcodeOffset() + 2] &= static_cast<std::uint8_t>(~(2u << X64OpcodeConstants::ModRmRegShift));
@@ -310,6 +398,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
 }
 
 const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, const DecodedInstruction& instr) const {
+    if (_reportRosettaHostFeatures && _isCpuid(instr)) {
+        _emitCpuidFeatures(body);
+        return kCpuidFeatures.Name;
+    }
     if (const auto twin = _target == Amd64OnlyTarget::Avx ? DecodeAvx2Twin(instr.Data, instr.Length) : std::nullopt) {
         EmitAvx2Twin(body, *twin);
         return twin->Name;
@@ -318,6 +410,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
         EmitLaneSplit(body, *split);
         return "256-bit integer";
     }
+    if (const auto fused = _target == Amd64OnlyTarget::Avx ? DecodeFma(instr.Data, instr.Length) : std::nullopt) {
+        EmitFma(body, *fused);
+        return fused->Name;
+    }
     if (const auto permute = _target == Amd64OnlyTarget::Avx ? DecodePermute(instr.Data, instr.Length) : std::nullopt) {
         EmitPermute(body, *permute);
         return permute->Name;
@@ -325,6 +421,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
     if (const auto widen = _target == Amd64OnlyTarget::Avx ? DecodeWidenBroadcast(instr.Data, instr.Length) : std::nullopt) {
         EmitWidenBroadcast(body, *widen);
         return widen->Name;
+    }
+    if (const auto f16c = _target == Amd64OnlyTarget::Avx ? DecodeF16c(instr.Data, instr.Length) : std::nullopt) {
+        EmitF16c(body, *f16c);
+        return f16c->Name;
     }
     if (instr.IsExtrq() || instr.IsInsertq()) {
         const auto operands = DecodeSse4a(instr.Data, instr.Length);
@@ -414,7 +514,7 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
 
 const char* Amd64OnlyInstructionMatcher::_emitInPlace(StubBodyBuilder& body, const DecodedInstruction& instr) const {
     if (const auto inPlace = Match(instr.Data, instr.Length); inPlace && inPlace->Lowering == Amd64OnlyLowering::InPlace) {
-        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kClwb}) {
+        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kXsaveopt, &kClwb, &kClflush, &kClflushopt}) {
             if (inPlace->InstructionName != entry->Name)
                 continue;
             const X64InstructionDecoder decoder;
@@ -477,9 +577,24 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::MatchSequence(
 std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
     const std::uint8_t* data,
     std::size_t length,
-    std::span<const std::uint8_t> trailing
+    std::span<const std::uint8_t> trailing,
+    const std::span<const std::uint8_t> following
 ) const {
     const DecodedInstruction instr{data, length};
+
+    const Entry* flush = instr.IsClflush() ? &kClflush : instr.IsClflushopt() ? &kClflushopt : instr.IsClwb() ? &kClwb : nullptr;
+    if (flush != nullptr) {
+        const auto opcode = instr.Data + instr.OpcodeOffset();
+        if (std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) != opcode) {
+            if (_target == Amd64OnlyTarget::FlushOnly) return std::nullopt;
+            throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
+        }
+        auto match = _inPlace(*flush, length, {});
+        match.MovableNop = true;
+        return match;
+    }
+    if (_target == Amd64OnlyTarget::FlushOnly)
+        return std::nullopt;
 
     if (instr.IsMovntss())
         return _matchMovnts(instr, kMovntss);
@@ -527,19 +642,25 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
     if (const auto split = _target == Amd64OnlyTarget::Avx ? DecodeLaneSplit(data, length) : std::nullopt)
         return _trampoline("256-bit integer", length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitLaneSplit(body, *split); }), false, true);
 
+    if (const auto fused = _target == Amd64OnlyTarget::Avx ? DecodeFma(data, length) : std::nullopt)
+        return _trampoline(fused->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitFma(body, *fused); }), false, true);
+
     if (const auto permute = _target == Amd64OnlyTarget::Avx ? DecodePermute(data, length) : std::nullopt)
         return _trampoline(permute->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitPermute(body, *permute); }), false, true);
 
     if (const auto widen = _target == Amd64OnlyTarget::Avx ? DecodeWidenBroadcast(data, length) : std::nullopt)
         return _trampoline(widen->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitWidenBroadcast(body, *widen); }), false, true);
 
-    return _matchRosetta(instr, trailing);
+    if (const auto f16c = _target == Amd64OnlyTarget::Avx ? DecodeF16c(data, length) : std::nullopt)
+        return _trampoline(f16c->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitF16c(body, *f16c); }), false, true);
+
+    return _matchRosetta(instr, trailing, following);
 }
 
 }
 
-std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(const Amd64OnlyTarget target) {
-    return std::make_unique<Amd64OnlyInstructionMatcher>(target);
+std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(const Amd64OnlyTarget target, const bool reportRosettaHostFeatures) {
+    return std::make_unique<Amd64OnlyInstructionMatcher>(target, reportRosettaHostFeatures);
 }
 
 }
