@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCeAgcDriver_EXECUTION_INCLUDE_SUBMISSIONSNAPSHOTS_HPP
 
 #include "../../../../../shader/recompiler/BdaAbi.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -88,6 +89,7 @@ public:
         return store;
     }
     FaultTokenRing() = default;
+    explicit FaultTokenRing(FaultToken first) noexcept : next(first) {}
     FaultTokenRing(const FaultTokenRing&) = delete;
     FaultTokenRing& operator=(const FaultTokenRing&) = delete;
     FaultToken Claim() noexcept {
@@ -129,11 +131,11 @@ public:
         try {
             found.reserve(Capacity);
             std::lock_guard lock(mutex);
-            const std::size_t oldest = static_cast<std::size_t>(next) % Capacity;
-            for (std::size_t i = 0; i < Capacity; ++i) {
-                const FaultTokenEntry& slot = entries[(oldest + i) % Capacity];
+            for (const FaultTokenEntry& slot : entries) {
                 if (slot.token != 0) found.push_back(slot);
             }
+            const FaultToken newest = next;
+            std::sort(found.begin(), found.end(), [newest](const FaultTokenEntry& left, const FaultTokenEntry& right) { return static_cast<FaultToken>(newest - left.token) > static_cast<FaultToken>(newest - right.token); });
         } catch (...) {
             found.clear();
         }

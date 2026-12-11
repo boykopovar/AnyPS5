@@ -1152,6 +1152,24 @@ void LastWorkAfterRingWrap() {
     Require(lines.back() == expected, "a wrapped ring's full batch bound line changed");
 }
 
+void LastWorkAcrossTokenWrap() {
+    constexpr AgcDriver::FaultToken first = static_cast<AgcDriver::FaultToken>(0u - AgcDriver::FaultTokenRing::Capacity);
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>(first);
+    AgcDriver::StalledBatches stalled;
+    const std::size_t total = AgcDriver::FaultTokenRing::Capacity + 1;
+    std::vector<AgcDriver::FaultToken> tokens;
+    for (std::size_t i = 0; i < total; ++i) tokens.push_back(ClaimWork(*ring, 3, 0, 0x1000 + i, AgcDriver::FaultStage::compute, "dispatch 1x1x1", 0));
+    Require(tokens.front() == first && tokens[total - 2] == 0xffffffffu && tokens.back() == 1u, "the token counter did not wrap past zero to 1");
+    const auto recorded = ring->Recorded();
+    Require(recorded.size() == AgcDriver::FaultTokenRing::Capacity && recorded.front().token == first && recorded[recorded.size() - 2].token == 0xffffffffu && recorded.back().token == 1u, "the ring did not list the tokens kept across the counter wrap in claim order");
+    for (std::size_t i = 1; i + 1 < recorded.size(); ++i) Require(recorded[i].token == first + 1 + static_cast<AgcDriver::FaultToken>(i), "the ring listed a token kept across the counter wrap out of claim order");
+    stalled.NoteTimeout(3, 3);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled);
+    Require(lines.size() == 6 + 1 + BatchWorkLines + 1, "a ring wrapped past token zero does not report the header, the trim, four tokens and the bounded full batch");
+    for (std::size_t i = 0; i < 4; ++i) Require(lines[2 + i] == WorkLine(0, 3, tokens[total - 4 + i], 0x1000 + total - 4 + i, "compute", "dispatch 1x1x1"), "the newest four tokens of a ring wrapped past token zero are not its last four claims");
+    Require(lines[7] == WorkLine(0, 3, first, 0x1000, "compute", "dispatch 1x1x1", "batch work"), "the full batch of a ring wrapped past token zero does not start at its oldest kept token");
+}
+
 void LastWorkFullBatchBound() {
     const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
     AgcDriver::StalledBatches stalled;
@@ -1347,6 +1365,7 @@ int main() {
         LastWorkEmpty();
         LastWorkBoundsQueues();
         LastWorkAfterRingWrap();
+        LastWorkAcrossTokenWrap();
         StalledBatchLifecycle();
         LastWorkDiscardedBatch();
         LastWorkFirstBatchPending();
