@@ -352,6 +352,7 @@ struct Context {
     bool shaderImageMinLod = false;
     bool pipelineExecutableInfo = false;
     bool maintenance8 = false;
+    bool multisampleStencilDepthCopy = true;
     bool pushDescriptors = false;
     bool depthUploadImage = false;
     bool graphicsPipelineLibrary = false;

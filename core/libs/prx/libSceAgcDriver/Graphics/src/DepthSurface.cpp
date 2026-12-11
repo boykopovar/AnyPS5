@@ -532,7 +532,7 @@ bool importsDepthSamples(const Context& context, const DepthTarget& target) {
 }
 
 bool copiesDepthSamples(const Context& context, const DepthTarget& target) {
-    return context.depthRangeUnrestricted && DirectDepthCopy(context, target.format, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && detilesDepthSamples(context, target, copiedSampleUsage);
+    return context.depthRangeUnrestricted && DirectDepthCopy(context, target.format, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT, target.samples) && detilesDepthSamples(context, target, copiedSampleUsage);
 }
 
 bool importsStencilSamples(const Context& context, const DepthTarget& target) {
@@ -1880,7 +1880,7 @@ public:
             ForgetClear(VK_IMAGE_ASPECT_DEPTH_BIT);
             return;
         }
-        const bool direct = DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat());
+        const bool direct = DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat(), target.samples);
         if (!direct && depthPlane.staging == nullptr) depthPlane.staging = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(target.extent.width) * target.extent.height * (d16 ? 2u : 4u), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
@@ -2919,7 +2919,7 @@ private:
         const std::uint32_t texelBytes = stencil ? 1u : d16 ? 2u : 4u;
         const auto bytes = static_cast<std::size_t>(target.extent.width) * target.extent.height * texelBytes;
         const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-        const bool direct = !stencil && DirectDepthCopy(context, hostFormat, aspect, storage->ImageFormat());
+        const bool direct = !stencil && DirectDepthCopy(context, hostFormat, aspect, storage->ImageFormat(), target.samples);
         const bool passes = toStorage && !stencil && target.samples == 1 && depthToStoragePass(context, hostFormat, storage->ImageFormat());
         if (!direct && !passes && plane.staging == nullptr) plane.staging = std::make_shared<DeviceBuffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Copy) : batch->Handle();
@@ -3377,7 +3377,7 @@ public:
         const bool raw16 = d16 && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT);
         storage = raw16 ? StorageTexture::CreateRaw16Depth(context, *context.detiler, resource, 0) : StorageTexture::Create(context, *context.detiler, resource, 0);
         Require(storage->ImageLayers() == layers, "a layered depth storage view's image does not hold its layers");
-        if (!DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat())) {
+        if (!DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat(), base.samples)) {
             const auto stagingBytes = std::max<VkDeviceSize>(stagingSliceBytes(), paddedR16Bytes());
             staging = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(stagingBytes) * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
             if (fallbackDepthFormat(base.format, hostFormat)) conversion = std::make_shared<DeviceBuffer>(context, static_cast<std::size_t>(hostSliceBytes()) * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -3406,7 +3406,7 @@ public:
             return copy;
         };
         for (const auto& slice : slices) storageRegions.push_back(region(slice.layer, VK_IMAGE_ASPECT_COLOR_BIT, slice.layer, stagingSliceBytes() * slice.layer));
-        if (!fallbackDepthFormat(base.format, hostFormat) && DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat())) {
+        if (!fallbackDepthFormat(base.format, hostFormat) && DirectDepthCopy(context, hostFormat, VK_IMAGE_ASPECT_DEPTH_BIT, storage->ImageFormat(), base.samples)) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             for (const auto& slice : slices) {
                 const VkImageSubresourceLayers depthLayers{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1};
@@ -6428,8 +6428,9 @@ void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::
     }
 }
 
-bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat) {
+bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat, std::uint32_t samples) {
     if (!context.maintenance8 || !directDepthCopy.load(std::memory_order_relaxed)) return false;
+    if (samples > 1u && depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT && !context.multisampleStencilDepthCopy) return false;
     const auto bytes = aspectCopyBytes(depthFormat, aspect);
     return bytes != 0 && singleComponent(colorFormat, bytes);
 }

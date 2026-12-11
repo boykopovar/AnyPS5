@@ -1,0 +1,9 @@
+add_test_executable(agc_multisample_stencil_depth_copy_tests EXCLUDE_FROM_ALL tests/MultisampleStencilDepthCopy.cpp)
+target_include_directories(agc_multisample_stencil_depth_copy_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+set_target_properties(agc_multisample_stencil_depth_copy_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_multisample_stencil_depth_copy_tests)
+
+if(BUILD_TESTING)
+    set_target_properties(agc_multisample_stencil_depth_copy_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
+    add_test(NAME agc_multisample_stencil_depth_copy COMMAND agc_multisample_stencil_depth_copy_tests)
+endif()
