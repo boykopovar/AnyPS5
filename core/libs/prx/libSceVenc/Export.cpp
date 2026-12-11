@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -61,6 +63,10 @@ int CheckRegion(const void* encoder, const void* region) {
     return 0;
 }
 
+[[noreturn]] void ForeignEncoder(const char* name) {
+    throw std::invalid_argument(std::string(name) + ": an encoder handle sceVencCreateEncoder did not return, as it creates no encoder");
+}
+
 int SetEncoderConfig(void* encoder, const void* config, std::uint32_t nullConfigCode, const char* name) {
     if (encoder == nullptr) {
         return VencError(0x00);
@@ -68,14 +74,14 @@ int SetEncoderConfig(void* encoder, const void* config, std::uint32_t nullConfig
     if (config == nullptr) {
         return VencError(nullConfigCode);
     }
-    NotImplemented_nid_no_patch(name);
+    ForeignEncoder(name);
 }
 
 int RequireEncoder(const void* encoder, const char* name) {
     if (encoder == nullptr) {
         return VencError(0x00);
     }
-    NotImplemented_nid_no_patch(name);
+    ForeignEncoder(name);
 }
 
 }
@@ -122,7 +128,7 @@ int APS5_VABI sceVencMapMemory(void* encoder, const void* region) {
     if (status != 0) {
         return status;
     }
-    NotImplemented_nid_no_patch(__func__);
+    ForeignEncoder(__func__);
 }
 
 int APS5_VABI sceVencQueryHeader(const void* parameters, void* header) {
@@ -174,7 +180,7 @@ int APS5_VABI sceVencSetDecodedFrame(void* encoder, const void* frame) {
     if (frame != nullptr && PointerFieldIsNull(frame, 0x8)) {
         return VencError(0x11);
     }
-    NotImplemented_nid_no_patch(__func__);
+    ForeignEncoder(__func__);
 }
 
 int APS5_VABI sceVencSetPictureConfig(void* encoder, const void* config) {
@@ -258,7 +264,7 @@ int APS5_VABI sceVencUnmapMemory(void* encoder, const void* region) {
     if (status != 0) {
         return status;
     }
-    NotImplemented_nid_no_patch(__func__);
+    ForeignEncoder(__func__);
 }
 
 int APS5_VABI libSceVencUnknown_6nGfjRPqCUM_nid_no_patch(void* encoder, const void* config) {

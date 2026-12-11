@@ -1,0 +1,5 @@
+# libSceVenc
+
+## change [Encoder engine]
+
+- [Encoder engine](../../../core/libs/prx/libSceVenc/Export.cpp): the 13.42 module (`libSceVenc.sprx`, sha256 3730676e600d79b5a96891e58f60ab7842e21bbf6bb11d552cda42119b78bfb4) passes the checked arguments to its own encoder engine: parameter and preset conversion, memory sizing, header generation and the encoder object behind the handle. None of it is modelled, so `sceVencCreateEncoder`, `sceVencQueryHeader`, `sceVencQueryMemorySize`, `sceVencGetHeader`, `sceVencQueryPreset` and `sceVencQueryPreset2` throw through `NotImplemented_nid_no_patch` once their argument checks pass, and no encoder can be created. A non-null handle passed to the exports that take one therefore never came from `sceVencCreateEncoder`; they throw `std::invalid_argument` once their checks pass, and what the console does with such a handle is not measured. The checks and their `0x80C700xx` codes were read from disassembly up to the first engine call, not measured on a console.

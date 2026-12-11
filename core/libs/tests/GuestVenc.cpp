@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -37,6 +38,17 @@ struct PointerBlock {
     }
 };
 
+template <typename TCall>
+void RequireForeignEncoder(TCall call, const char* name) {
+    try {
+        call();
+    } catch (const std::invalid_argument& error) {
+        if (std::strstr(error.what(), "did not return") != nullptr) return;
+    }
+    std::fprintf(stderr, "VENC: %s: foreign encoder\n", name);
+    std::abort();
+}
+
 using SetConfigFunction = decltype(&sceVencSetConfig);
 
 void CheckSetConfig(SetConfigFunction function, std::uint32_t nullConfigCode, const char* name) {
@@ -47,6 +59,7 @@ void CheckSetConfig(SetConfigFunction function, std::uint32_t nullConfigCode, co
         std::fprintf(stderr, "VENC: %s\n", name);
         std::abort();
     }
+    RequireForeignEncoder([&] { function(encoder, config); }, name);
 }
 
 void CheckEncoderParameters() {
@@ -147,10 +160,18 @@ void CheckEncoderCalls() {
     Require(sceVencStartEncode(nullptr, argument) == VencError(0x00), "Start");
     Require(sceVencGetConfig(nullptr, argument) == VencError(0x00), "GetConfig");
     Require(libSceVencUnknown_2FTI1YJYNBw_nid_no_patch(nullptr, argument) == VencError(0x00), "2FTI1YJYNBw");
+    RequireForeignEncoder([&] { sceVencDeleteEncoder(encoder); }, "Delete");
+    RequireForeignEncoder([&] { sceVencStopEncode(encoder); }, "Stop");
+    RequireForeignEncoder([&] { sceVencStartEncode(encoder, argument); }, "Start");
+    RequireForeignEncoder([&] { sceVencGetConfig(encoder, argument); }, "GetConfig");
+    RequireForeignEncoder([&] { libSceVencUnknown_2FTI1YJYNBw_nid_no_patch(encoder, argument); }, "2FTI1YJYNBw");
 
     PointerBlock frame;
     Require(sceVencSetDecodedFrame(nullptr, &frame) == VencError(0x00), "SetDecodedFrame: null encoder");
     Require(sceVencSetDecodedFrame(encoder, &frame) == VencError(0x11), "SetDecodedFrame: frame +8");
+    RequireForeignEncoder([&] { sceVencSetDecodedFrame(encoder, nullptr); }, "SetDecodedFrame: null frame");
+    frame.Set(0x8, argument);
+    RequireForeignEncoder([&] { sceVencSetDecodedFrame(encoder, &frame); }, "SetDecodedFrame");
 
     PointerBlock region;
     for (const auto map : {sceVencMapMemory, sceVencUnmapMemory}) {
@@ -160,6 +181,8 @@ void CheckEncoderCalls() {
             region.SetWord(0, size);
             Require(map(encoder, &region) == VencError(0x10), "Map: region size");
         }
+        region.SetWord(0, 0x20);
+        RequireForeignEncoder([&] { map(encoder, &region); }, "Map");
     }
 
     CheckSetConfig(sceVencSetConfig, 0x03, "SetConfig");
