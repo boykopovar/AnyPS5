@@ -1424,7 +1424,34 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     const auto access = PrepareMemoryResourceAccess(state, mem);
     const auto index = EmitMemoryElementIndex(state, access, rawIndex);
     const auto exec = ctx.Arg(inst, 1);
-    const auto ballot = ctx.Ballot(inst.Argument(1));
+    const bool maskFaulted = state.bdaFaultMasksWrites && !state.endedWavesStay;
+    std::uint32_t ballot = 0;
+    if (!maskFaulted) {
+        ballot = ctx.Ballot(inst.Argument(1));
+    } else {
+        const auto healthy = [&](std::uint32_t predicate, std::uint32_t half) {
+            const auto savedHalf = state.laneHalf;
+            state.laneHalf = half;
+            const auto faulted = BdaInvocationFaulted(state);
+            state.laneHalf = savedHalf;
+            return Binary(state, spv::OpLogicalAnd, TypeBool(state), predicate, Unary(state, spv::OpLogicalNot, TypeBool(state), faulted));
+        };
+        const auto low = state.module.AllocateId();
+        EmitSubgroupBallot(state, low, healthy(ctx.Arg(inst, 1), 0u));
+        if (ctx.otherHalf == nullptr) {
+            ballot = EmitWaveBallot(state, low);
+        } else {
+            const auto ballotType = TypeU32Vector(state, 4u);
+            const auto high = state.module.AllocateId();
+            const auto lowWord = state.module.AllocateId();
+            const auto highWord = state.module.AllocateId();
+            state.module.AddSubgroupBallot(ballotType, high, ConstantU32(state, spv::ScopeSubgroup), healthy(ctx.otherHalf->Arg(inst, 1), 1u));
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), lowWord, low, 0u);
+            state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), highWord, high, 0u);
+            ballot = state.module.AllocateId();
+            state.module.AddFunction(spv::OpCompositeConstruct, ballotType, ballot, lowWord, highWord, ConstantU32(state, 0u), ConstantU32(state, 0u));
+        }
+    }
     const auto low = state.module.AllocateId();
     const auto high = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, ballot, 0u);
@@ -1436,7 +1463,7 @@ std::uint32_t AppendConsume(SpirvValueEmitContext& ctx, const IrValue& inst, boo
     const auto isFirst = Binary(state, spv::OpIEqual, TypeBool(state), EmitSubgroupLocalInvocationId(state), sourceLane);
     const auto storageBounds = EmitMemoryElementInBounds(state, access, index);
     const auto bounds = m0Address ? AndCondition(state, storageBounds, m0Bounds) : storageBounds;
-    const auto lanesActive = wave64 ? Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u)) : exec;
+    const auto lanesActive = (wave64 || maskFaulted) ? Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0u)) : exec;
     const auto condition = AndCondition(state, isFirst, AndCondition(state, lanesActive, bounds));
     const auto atomic = EmitValueOrZeroIfCondition(state, condition, [&]() {
         if (InFunctionStorage(state, mem.kind)) {
