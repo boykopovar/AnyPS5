@@ -1201,7 +1201,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[0] = 1;
             Keys[1] = 0;
             const auto activeFloatSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            Require(activeFloatSampler.bindlessHeap == BindlessHeap(), pair + ": the border table pair did not use the requested image path");
+            Require(activeFloatSampler.bindlessHeap == (tableImage && BindlessHeap()), pair + ": the border table pair did not use the requested image path");
             if (activeFloatSampler.bindlessHeap && border == 2u) {
                 requireFault(activeFloatSampler, "opaque white border needs texture-format-aware border conversion", pair + " single-channel float border");
                 continue;
