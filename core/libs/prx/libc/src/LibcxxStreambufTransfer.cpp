@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <algorithm>
@@ -56,13 +57,14 @@ int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_post
     const auto result = underflow(self);
     if (result == GuestEof)
         return result;
-    const auto stream = ReadGuest(self);
+    const auto cursor = GuestPtr<char*>(&self->getCurrent);
+    char* current = nullptr;
+    if (!cursor.CopyIn(current))
+        GuestFault_nid_no_patch(__func__);
+    const auto next = reinterpret_cast<char*>(reinterpret_cast<std::uintptr_t>(current) + 1);
     unsigned char value{};
-    if (BufferedBytes(stream.getCurrent, stream.getEnd, 1) == 0)
-        return result;
-    if (!GuestPtr<const unsigned char>(stream.getCurrent).CopyIn(value) ||
-        !GuestPtr<char*>(&self->getCurrent).CopyOut(stream.getCurrent + 1))
-        return GuestEof;
+    if (!cursor.CopyOut(next) || !GuestPtr<const unsigned char>(current).CopyIn(value))
+        GuestFault_nid_no_patch(__func__);
     return value;
 }
 
