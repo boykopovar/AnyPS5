@@ -7,6 +7,7 @@
 #include <string>
 
 #include "prx/libSceNpTrophy2/include/NpTrophy2.hpp"
+#include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
 #include "prx/libSceNpTrophy2/include/TrophyStore.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -72,9 +73,11 @@ int APS5_VABI sceNpTrophy2DestroyContext(int context) {
 }
 
 int APS5_VABI sceNpTrophy2RegisterContext(int context, int handle, uint64_t options) {
-    (void)context;
     (void)handle;
     (void)options;
+    if (const auto owner = NpTrophy2::FindContext(context)) {
+        NpTrophy2::Title(owner->serviceLabel);
+    }
     return SCE_NP_TROPHY2_OK;
 }
 

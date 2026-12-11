@@ -163,10 +163,14 @@ int main(int argc, char** argv) try {
     const auto trigger = root / std::filesystem::path(u8"capture-a\u00e7\u00e3o-\u65e5\u672c.request");
     setScreenshotTrigger(argc == 2 ? trigger : std::filesystem::path{});
     requestsMerge();
-    writesRgbPng(directory);
-    concurrentWritesClaimUniquePaths();
-    rejectsInvalidFrames();
-    if (argc == 2) triggerRequests(trigger);
+    if (argc == 2) {
+        std::filesystem::create_directories(root);
+        triggerRequests(trigger);
+    } else {
+        writesRgbPng(directory);
+        concurrentWritesClaimUniquePaths();
+        rejectsInvalidFrames();
+    }
     std::filesystem::remove_all(root);
     std::cout << "agc screenshot tests passed\n";
     return 0;

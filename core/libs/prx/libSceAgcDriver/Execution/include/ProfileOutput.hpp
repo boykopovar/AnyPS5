@@ -1,5 +1,6 @@
 #pragma once
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/LogFile.hpp"
 
 #include <array>
 #include <atomic>
@@ -144,8 +145,7 @@ inline std::atomic<ProfileOutput*> createdProfileOutput{nullptr};
 
 inline ProfileOutput& ProfileOutput_nid_no_patch() {
     static ProfileOutput output([](std::string_view text) {
-        if (std::fwrite(text.data(), 1, text.size(), stderr) != text.size() || std::fflush(stderr) != 0)
-            throw std::runtime_error("profile output write failed");
+        if (!log_file::LogFileWriteStreamWhole_nid_no_patch(stderr, text.data(), text.size())) throw std::runtime_error("profile output write failed");
     });
     createdProfileOutput.store(&output, std::memory_order_release);
     return output;
