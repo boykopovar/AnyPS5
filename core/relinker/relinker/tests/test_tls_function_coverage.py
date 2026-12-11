@@ -446,7 +446,7 @@ def register_alu_stub(instruction, opcode, register, wide):
 
 
 def make_image(transfer, metadata, extent=None, body=None):
-    image = fixture()
+    image = name_exports(fixture())
     image.extend(b"\x90" * 0x1000)
     struct.pack_into("<Q", image, 24, 0x1200)
     struct.pack_into("<I", image, 68, 6)
@@ -482,7 +482,7 @@ def make_image(transfer, metadata, extent=None, body=None):
         struct.pack_into("<IIQQ", image, 0x910, 20, 0x14, 0x1200, function_size)
         struct.pack_into("<BBBBQIQQ", image, 0x980, 1, 0, 3, 0, 0x900, 1, 0x1200, 0x910)
     elif metadata == "symbol":
-        struct.pack_into("<IBBHQQ", image, 0x638, 0, 0x12, 0, 1, 0x1200, function_size)
+        struct.pack_into("<IBBHQQ", image, 0x638, 1, 0x12, 0, 1, 0x1200, function_size)
         struct.pack_into("<IIII", image, 0x680, 1, 2, 1, 0)
         struct.pack_into("<qQqQ", image, 0x470, 4, 0x680, 0, 0)
         struct.pack_into("<QQ", image, 160, 0x90, 8)
@@ -523,8 +523,24 @@ def pe_bytes_at(pe, rva, size):
     raise AssertionError(f"Unmapped PE RVA {rva:#x}")
 
 
+EXPORT_STRINGS = b"\0export\0alias\0"
+
+
+def name_exports(image, alias_name=None, alias_begin=None):
+    # The dynamic symbol table is bounded by DT_HASH, so every defined symbol is
+    # validated as an export. Keep the entries valid ELF: symbol 0 stays unnamed
+    # and the defined symbols carry distinct names.
+    image[0x600:0x600 + len(EXPORT_STRINGS)] = EXPORT_STRINGS
+    struct.pack_into("<Q", image, 0x410 + 8, len(EXPORT_STRINGS))
+    struct.pack_into("<I", image, 0x638, 1)
+    if alias_name is not None:
+        struct.pack_into("<IBBHQQ", image, 0x650, alias_name, 0x12, 0, 1, alias_begin, 0x55)
+    return image
+
+
 def add_alias(image, size, begin=0x1200):
-    struct.pack_into("<IBBHQQ", image, 0x650, 0, 0x12, 0, 1, begin, size)
+    name_exports(image, alias_name=8, alias_begin=begin)
+    struct.pack_into("<IBBHQQ", image, 0x650, 8, 0x12, 0, 1, begin, size)
     struct.pack_into("<IIIII", image, 0x680, 1, 3, 1, 0, 0)
     return image
 
@@ -577,14 +593,20 @@ def main():
                 for transfer in ("table", "register", "memory"):
                     convert(metadata + "-" + transfer, make_image(transfer, metadata))
                 convert(metadata + "-truncated", make_image("register", metadata, 0x46), "Code analysis:")
-                convert(metadata + "-outside", make_image("register", metadata, 0x1000), "Code analysis: function exceeds executable segment")
+                # The symbol table is bounded by DT_HASH, so a symbol-sized
+                # oversized function is rejected while the exports are validated.
+                convert(metadata + "-outside", make_image("register", metadata, 0x1000),
+                        "does not fit inside an executable PT_LOAD segment" if metadata == "symbol"
+                        else "Code analysis: function exceeds executable segment")
             for first, second in ((0x47, 0x51), (0x51, 0x47), (0, 0x51), (0x51, 0)):
                 convert(f"symbol-alias-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second))
             for first, second in ((0x47, 0x1000), (0x1000, 0x47)):
+                # The alias is a named export, so the oversized extent is rejected
+                # while the exports are validated.
                 convert(f"symbol-alias-outside-{first:x}-{second:x}",
                         add_alias(make_image("register", "symbol", first), second),
-                        "Code analysis: function exceeds executable segment")
+                        "does not fit inside an executable PT_LOAD segment")
             alias_tail = add_alias(make_image("register", "symbol", 0x51), 0x60)
             alias_tail[0x1258:0x1260] = bytes.fromhex("64 8b 04 25 28 00 00 00")
             convert("symbol-alias-unreachable-tls-tail", alias_tail,

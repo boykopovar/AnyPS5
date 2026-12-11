@@ -96,29 +96,31 @@ def main():
 
         elf = image()
         struct.pack_into("<I", elf, HASH + 8, 0xFFFFFFFF)
-        run(relinker, work, "bloom-out-of-bounds", elf, "unmapped address")
+        run(relinker, work, "bloom-out-of-bounds", elf, "GNU hash bloom filter")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x400 + 5 * 16 + 8, 0xFF8)
-        run(relinker, work, "header-out-of-bounds", elf, "unmapped address")
+        run(relinker, work, "header-out-of-bounds", elf, "GNU hash header is not inside the mapped, file-backed range")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x400 + 5 * 16 + 8, 0xFDC)
         struct.pack_into("<IIIIQIII", elf, 0xFDC, 1, 2, 1, 5, 0, 2, 2, 2)
-        run(relinker, work, "unterminated-chain", elf, "unmapped address")
+        run(relinker, work, "unterminated-chain", elf, "GNU hash chain is not terminated inside the mapped, file-backed range")
 
         elf = image(names=())
         struct.pack_into("<I", elf, HASH + 4, 0xFFFFFFFF)
-        run(relinker, work, "symbols-out-of-bounds", elf, "unmapped address")
+        run(relinker, work, "symbols-out-of-bounds", elf, "Invalid executable dynamic symbol table size")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x708, (5 << 32) | 7)
         struct.pack_into("<I", elf, SYMBOLS + 5 * 24, 8)
         run(relinker, work, "relocation-past-symbols", elf, "Symbol table entry out of bounds")
 
+        # The export table is bounded by the GNU hash chain, so the last hashed
+        # symbol is enumerated by name even though it sits outside any PT_LOAD.
         elf = image(bucket_count=1)
         struct.pack_into("<Q", elf, SYMBOLS + 4 * 24 + 8, 0x2000)
-        run(relinker, work, "last-export-is-analyzed", elf, "invalid function range")
+        run(relinker, work, "last-export-is-analyzed", elf, "Executable export charlie at 0x2000")
     print("GNU hash code analysis tests passed")
 
 
