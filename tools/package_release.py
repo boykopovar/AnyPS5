@@ -172,6 +172,8 @@ def package(platform, build, output, version):
         licenses.append((ROOT / "3rdparty/curl/COPYING", "libs/licenses/curl.txt"))
     if expected & {"libcurl.prx", "libSceHttp2.prx"}:
         licenses.append((ROOT / "3rdparty/nghttp2/COPYING", "libs/licenses/nghttp2.txt"))
+    if expected & {"libcurl.prx", "libSceSsl.prx"}:
+        licenses.append((ROOT / "3rdparty/mbedtls/LICENSE", "libs/licenses/mbedtls.txt"))
     if "libharfbuzz.prx" in expected:
         licenses.append((ROOT / "3rdparty/harfbuzz/COPYING", "libs/licenses/harfbuzz.txt"))
         licenses.append((ROOT / "3rdparty/harfbuzz/src/ms-use/COPYING", "libs/licenses/harfbuzz-ms-use.txt"))

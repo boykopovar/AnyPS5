@@ -796,10 +796,11 @@ class ReleasePackageTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [published])
         self.assertEqual(published.read_bytes(), b"previous release")
 
-    def test_curl_and_http2_archives_keep_the_installed_notices(self):
+    def test_curl_http2_and_ssl_archives_keep_their_notices(self):
         for module, notices in (
-            ("libcurl", ("curl", "nghttp2")),
-            ("libSceHttp2", ("nghttp2",)),
+            ("libcurl", (("curl", "COPYING"), ("nghttp2", "COPYING"), ("mbedtls", "LICENSE"))),
+            ("libSceHttp2", (("nghttp2", "COPYING"),)),
+            ("libSceSsl", (("mbedtls", "LICENSE"),)),
         ):
             with self.subTest(module=module):
                 source = self.source / "core/libs/prx" / module
@@ -807,8 +808,8 @@ class ReleasePackageTests(unittest.TestCase):
                 (self.library.parent / (module + ".prx")).write_bytes(b"patched library")
                 (self.unpatched.parent / (module + ".prx")).write_bytes(b"original library")
                 expected = {}
-                for name in notices:
-                    notice = self.source / "3rdparty" / name / "COPYING"
+                for name, file in notices:
+                    notice = self.source / "3rdparty" / name / file
                     notice.parent.mkdir(parents=True, exist_ok=True)
                     content = (name + " copyright notice\n").encode("utf-8")
                     notice.write_bytes(content)
