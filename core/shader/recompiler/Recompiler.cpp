@@ -2995,6 +2995,10 @@ std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const S
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
+    {
+        std::lock_guard lock(handle->source->mutex);
+        validateCompressedSIntExports(*handle->source, request);
+    }
     requireCaptureLowering(request, capture);
     if (request.useCache && ResultMemo()) return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr);
     auto result = std::make_shared<RecompileResult>(materializeResult(*handle->artifact, request, capture.snapshot));
@@ -3006,6 +3010,10 @@ std::shared_ptr<const RecompileResult> PreparedShaderInvocation::MaterializeIfMe
     if (capture.source != handle->source) throw std::runtime_error("ShaderRecompiler: resource capture belongs to another prepared shader");
     requireCaptureLowering(request, capture);
     if (!request.useCache || !ResultMemo()) return nullptr;
+    {
+        std::lock_guard lock(handle->source->mutex);
+        validateCompressedSIntExports(*handle->source, request);
+    }
     return materializePreparedMemoized(*handle->source, handle->artifact, request, capture.snapshot, true, nullptr, true, contended);
 }
 
@@ -3033,6 +3041,10 @@ std::shared_ptr<const RecompileResult> RegistrationResult(const RecompileRequest
     if (!request.target.registrationModules || !handle.artifact->artifact.registrationModule) return nullptr;
     const auto& info = handle.artifact->info.info;
     if (std::ranges::any_of(info.buffers, [](const BufferResource& buffer) { return buffer.descriptorFormatted; }) || std::ranges::any_of(info.samplers, [](const SamplerResource& sampler) { return FoldsTexelOffsets(sampler) || (sampler.uses & SamplerUseGatherLod) != 0u; })) return nullptr;
+    {
+        std::lock_guard lock(handle.source->mutex);
+        validateCompressedSIntExports(*handle.source, request);
+    }
     ResourceSnapshot snapshot;
     snapshot.buffers.assign(info.buffers.size(), {{}, 4u});
     snapshot.images.assign(info.images.size(), {{}, 8u});
