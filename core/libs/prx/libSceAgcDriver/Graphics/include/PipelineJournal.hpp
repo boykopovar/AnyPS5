@@ -112,8 +112,6 @@ struct PipelineJournalHooks {
     bool computeOnly = false;
 };
 
-// The journal belongs to the device that wrote it, named by the same properties as the driver's
-// pipeline cache file; a replay for another device starts the file over.
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 

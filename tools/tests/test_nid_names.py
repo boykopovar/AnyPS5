@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import http.server
 import importlib.util
 import io
@@ -356,6 +357,15 @@ class DatabaseCacheTests(unittest.TestCase):
             state["extra"] = 0
             state["payload"] = b"AAAAAAAAAAA sceComplete\n"
             self.assertEqual(nid_names.load_db(cache), {"AAAAAAAAAAA": "sceComplete"})
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        class ClosedOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with contextlib.redirect_stdout(ClosedOutput()), contextlib.redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(nid_names.main(["--name", "--db", directory]), 0)
+            self.assertEqual(error.getvalue(), "")
 
 class NidArgumentTests(unittest.TestCase):
     def test_invalid_utf8_in_symbol_file_names_the_source(self):
