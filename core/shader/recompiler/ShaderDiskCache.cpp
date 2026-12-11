@@ -1,9 +1,11 @@
 #include "ShaderDiskCache.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "RdnaDecoder/DiagnosticSink.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "CacheKey.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "SpirvBackend/src/SpirvInstructionOperands.hpp"
 #include "ThreadOwned.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #ifdef _WIN32
@@ -87,10 +89,10 @@ std::filesystem::path ShaderCacheDirectory() {
 namespace ShaderRecompiler::ShaderDiskCache {
 
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(CompiledShaderArtifact) == 296, "CompiledShaderArtifact changed: update the artifact encoder");
-static_assert(sizeof(ShaderInvocation) == 216, "ShaderInvocation changed: update the invocation encoder");
+static_assert(sizeof(CompiledShaderArtifact) == 312, "CompiledShaderArtifact changed: update the artifact encoder");
+static_assert(sizeof(ShaderInvocation) == 240, "ShaderInvocation changed: update the invocation encoder");
 #if defined(__cpp_lib_atomic_shared_ptr)
-static_assert(sizeof(RecompileResult) == 560, "RecompileResult changed: update EncodeResult and DecodeResult");
+static_assert(sizeof(RecompileResult) == 608, "RecompileResult changed: update EncodeResult and DecodeResult");
 #endif
 static_assert(sizeof(DescriptorBinding) == 944, "DescriptorBinding changed: update the binding encoder");
 static_assert(sizeof(VertexAttribute) == 32, "VertexAttribute changed: update the attribute encoder");
@@ -99,7 +101,7 @@ static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: updat
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
 static_assert(sizeof(BufferResource) == 32, "BufferResource changed: update the info encoder");
-static_assert(sizeof(ImageResource) == 244, "ImageResource changed: update the info encoder");
+static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
 static_assert(sizeof(StageInput) == 56, "StageInput changed: update the info encoder");
@@ -109,12 +111,12 @@ static_assert(sizeof(IrDescriptorBinding) == 32, "IrDescriptorBinding changed: u
 static_assert(sizeof(BindingAllocationResult) == 184, "BindingAllocationResult changed: update the allocation encoder");
 static_assert(sizeof(CompiledBindingLayout) == 88, "CompiledBindingLayout changed: update the allocation encoder");
 static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildKey");
-static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update EncodePlan and DecodePlan");
+static_assert(sizeof(IrResourcePlan) == 792, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
 static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
-static_assert(sizeof(DescriptorSource) == 224, "DescriptorSource changed: update the plan encoder");
-static_assert(sizeof(TableColumn) == 120, "TableColumn changed: update the plan encoder");
+static_assert(sizeof(DescriptorSource) == 248, "DescriptorSource changed: update the plan encoder");
+static_assert(sizeof(TableColumn) == 144, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
 static_assert(sizeof(ResourceBlock) == 104, "ResourceBlock changed: update the plan encoder");
 static_assert(sizeof(SrtRead) == 16, "SrtRead changed: update the plan encoder");
@@ -145,8 +147,8 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 12, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 52, "ImageResource changed: update the info encoder");
-static_assert(fieldCount<SamplerResource>() == 8, "SamplerResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 55, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
@@ -154,7 +156,7 @@ static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: updat
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
 static_assert(fieldCount<MemoryInfo>() == 32, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
-static_assert(fieldCount<TableColumn>() == 20, "TableColumn changed: update the plan encoder");
+static_assert(fieldCount<TableColumn>() == 23, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
 static_assert(fieldCount<ResourceBlock>() == 5, "ResourceBlock changed: update the plan encoder");
 static_assert(fieldCount<SrtRead>() == 2, "SrtRead changed: update the plan encoder");
@@ -222,9 +224,11 @@ SharedPlanTable& sharedPlans() {
     return table;
 }
 
+std::atomic<std::uint64_t> mappedFileBytes{0};
+
 class MappedFile {
 public:
-    MappedFile(const void* data, std::size_t size) : data(data), size(size) {}
+    MappedFile(const void* data, std::size_t size) : data(data), size(size) { mappedFileBytes.fetch_add(size, std::memory_order_relaxed); }
     MappedFile(const MappedFile&) = delete;
     MappedFile& operator=(const MappedFile&) = delete;
     ~MappedFile() {
@@ -233,6 +237,7 @@ public:
 #else
         munmap(const_cast<void*>(data), size);
 #endif
+        mappedFileBytes.fetch_sub(size, std::memory_order_relaxed);
     }
 
     [[nodiscard]] std::span<const std::byte> Bytes() const { return {static_cast<const std::byte*>(data), size}; }
@@ -589,6 +594,8 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.instanceOffsetConflict);
     writer.Value(result.hostSubgroupSize);
     writer.Value(result.fullSubgroups);
+    writer.Value(result.windowSelects);
+    writer.Value(result.groupMultiplier);
     writer.Value(result.functionLdsBuffer);
     writer.Value(result.meshWindowBuffer);
     writer.Value(result.dispatchThreadLimit);
@@ -625,6 +632,7 @@ void encodeArtifact(Writer& writer, const CompiledShaderArtifact& result) {
     writer.Value(result.bdaWrites);
     writer.Value(result.layerReplaySafe);
     writer.Value(result.stencilReferenceDword);
+    writer.Value(result.bindlessHeap);
 }
 
 void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
@@ -658,6 +666,8 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.instanceOffsetConflict);
     reader.Value(result.hostSubgroupSize);
     reader.Value(result.fullSubgroups);
+    reader.Value(result.windowSelects);
+    reader.Value(result.groupMultiplier);
     reader.Value(result.functionLdsBuffer);
     reader.Value(result.meshWindowBuffer);
     reader.Value(result.dispatchThreadLimit);
@@ -698,6 +708,7 @@ void decodeArtifact(Reader& reader, CompiledShaderArtifact& result) {
     reader.Value(result.bdaWrites);
     reader.Value(result.layerReplaySafe);
     reader.Value(result.stencilReferenceDword);
+    reader.Value(result.bindlessHeap);
     result.variantId = 0;
 }
 
@@ -737,6 +748,17 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
     });
     writer.Value(invocation.imageTableShader);
     writer.Value(invocation.imageTableFaults);
+    writer.List(invocation.bindlessTables, [](Writer& out, const BindlessImageAbi::TableRegistration& table) {
+        out.Value(table.base);
+        out.Value(table.records);
+        out.Value(table.stride);
+        out.List(table.uses, [](Writer& use, const BindlessImageAbi::TableUse& entry) {
+            use.Value(entry.interfaceId);
+            use.Value(entry.samplerClass);
+            for (const auto word : entry.sampler) use.Value(word);
+        });
+        out.Value(table.dwords);
+    });
 }
 
 void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
@@ -778,6 +800,17 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
+    reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
+        in.Value(table.base);
+        in.Value(table.records);
+        in.Value(table.stride);
+        in.List(table.uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
+            use.Value(entry.interfaceId);
+            use.Value(entry.samplerClass);
+            for (auto& word : entry.sampler) use.Value(word);
+        });
+        in.Value(table.dwords);
+    });
 }
 
 void encodeLayout(Writer& writer, const IrBindingLayout& layout) {
@@ -841,6 +874,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.written);
         out.Value(image.atomic);
         out.Value(image.atomic64);
+        out.Value(image.narrowAtomicCompatible);
         out.Value(image.depthCompare);
         out.Value(image.cube);
         out.Value(image.r128);
@@ -874,10 +908,12 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.volumeGather);
         out.Value(image.byElements);
         out.Value(image.byComponents);
+        out.Value(image.byTexelBytes);
         out.Value(image.packedFormat);
         out.Value(image.emulatedCompare);
         out.Value(image.table);
         out.Value(image.tableOperation);
+        out.Value(image.nestedTable);
         out.Value(image.targetMerge);
         encodeOverwrite(out, image.overwrite);
     });
@@ -890,6 +926,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(sampler.depthCompare);
         out.Value(sampler.uses);
         out.Value(sampler.foldTexelOffsetsOnly);
+        out.Value(sampler.nestedTable);
         out.Value(sampler.table);
     });
     writer.List(info.sampledPairs, [](Writer& out, const SampledResourcePair& pair) {
@@ -945,7 +982,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.scalar);
         in.Value(buffer.typedAlignment);
     });
-    reader.List(info.images, 210, [](Reader& in, ImageResource& image) {
+    reader.List(info.images, 236, [](Reader& in, ImageResource& image) {
         in.Value(image.source);
         in.Value(image.firstUsePc);
         in.Value(image.resourceClass);
@@ -959,6 +996,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.written);
         in.Value(image.atomic);
         in.Value(image.atomic64);
+        in.Value(image.narrowAtomicCompatible);
         in.Value(image.depthCompare);
         in.Value(image.cube);
         in.Value(image.r128);
@@ -992,17 +1030,19 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.volumeGather);
         in.Value(image.byElements);
         in.Value(image.byComponents);
+        in.Value(image.byTexelBytes);
         in.Value(image.packedFormat);
         in.Value(image.emulatedCompare);
         in.Value(image.table);
         in.Value(image.tableOperation);
+        in.Value(image.nestedTable);
         in.Value(image.targetMerge);
         decodeOverwrite(in, image.overwrite);
     });
     bool preparedImageModes = false;
     reader.Value(preparedImageModes);
     if (preparedImageModes) ResourceMaterializer::PrepareImageModes(info);
-    reader.List(info.samplers, 21, [](Reader& in, SamplerResource& sampler) {
+    reader.List(info.samplers, 22, [](Reader& in, SamplerResource& sampler) {
         in.Value(sampler.source);
         in.Value(sampler.firstUsePc);
         in.Value(sampler.copyOf);
@@ -1010,6 +1050,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(sampler.depthCompare);
         in.Value(sampler.uses);
         in.Value(sampler.foldTexelOffsetsOnly);
+        in.Value(sampler.nestedTable);
         in.Value(sampler.table);
     });
     reader.List(info.sampledPairs, 13, [](Reader& in, SampledResourcePair& pair) {
@@ -1158,15 +1199,21 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
 }
 
 bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
-    if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
+    const bool fromCompact = plan.valueStorage.Size() == 0 && !plan.compact.values.empty();
+    const auto& compact = plan.compact;
     std::unordered_map<const IrValue*, std::uint32_t> values;
     std::unordered_map<const IrBlock*, std::uint32_t> blocks;
-    values.reserve(plan.valueStorage.Size());
-    blocks.reserve(plan.blockStorage.size());
-    for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
-    for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
-    bool owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
-    std::uint32_t current = 0;
+    bool owned = true;
+    if (fromCompact) {
+        if (compact.sourceDwords.size() != plan.descriptorSources.size() * 8u || compact.conditions.size() != plan.controlFlow.size() || compact.srtReads.size() != plan.srtReads.size()) return false;
+    } else {
+        if (std::ranges::any_of(plan.blockStorage, [](const auto& block) { return block == nullptr; })) return false;
+        values.reserve(plan.valueStorage.Size());
+        blocks.reserve(plan.blockStorage.size());
+        for (std::size_t index = 0; index < plan.valueStorage.Size(); ++index) values.emplace(&plan.valueStorage[index], static_cast<std::uint32_t>(index));
+        for (std::size_t index = 0; index < plan.blockStorage.size(); ++index) blocks.emplace(plan.blockStorage[index].get(), static_cast<std::uint32_t>(index));
+        owned = values.size() == plan.valueStorage.Size() && blocks.size() == plan.blockStorage.size();
+    }
     const auto valueIndex = [&](const IrValue* value) {
         if (value == nullptr) return NoPlanIndex;
         const auto found = values.find(value);
@@ -1182,35 +1229,76 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     writer.Value(plan.userDataCount);
     writer.Value(plan.srgbDecodeFormats);
     writer.Value(plan.maxImageArrayLayers);
-    writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
-    writer.Value<std::uint64_t>(plan.valueStorage.Size());
-    for (const auto& stored : plan.valueStorage) {
-        const auto* value = &stored;
-        const auto bank = static_cast<std::uint32_t>(value->Register().bank);
-        if (bank > 0xfu) owned = false;
-        writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
-        writer.Compact(static_cast<std::uint32_t>(value->Type()));
-        writer.Compact(value->Id());
-        writer.Compact(value->Flags<std::uint64_t>());
-        writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
-        writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
-        if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
-        for (const auto* argument : value->Arguments()) {
-            const auto index = valueIndex(argument);
-            const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
-            writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+    if (fromCompact) {
+        writer.Values(std::span<const std::uint32_t>(compact.phiBlockIds));
+        writer.Value<std::uint64_t>(compact.values.size());
+        for (std::size_t current = 0; current < compact.values.size(); ++current) {
+            const auto& value = compact.values[current];
+            if (value.registerBank > 0xfu) return false;
+            writer.Compact(static_cast<std::uint32_t>(value.opcode));
+            writer.Compact(static_cast<std::uint32_t>(value.type));
+            writer.Compact(static_cast<std::uint32_t>(current));
+            writer.Compact(value.flags);
+            writer.Compact((static_cast<std::uint64_t>(value.registerIndex) << 4u) | (static_cast<std::uint64_t>(value.registerBank) & 0xfu));
+            writer.Compact((static_cast<std::uint64_t>(value.argumentCount) << 1u) | (value.hasImmediate ? 1u : 0u));
+            if (value.hasImmediate) writer.Compact(value.immediate);
+            if (static_cast<std::size_t>(value.firstArgument) + value.argumentCount > compact.arguments.size()) return false;
+            for (std::size_t operand = 0; operand < value.argumentCount; ++operand) {
+                const auto index = compact.arguments[value.firstArgument + operand];
+                if (index == NoPlanIndex) {
+                    writer.Compact(0u);
+                    continue;
+                }
+                const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
+                writer.Compact(((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+            }
+            if (value.opcode == IrOpcode::Phi) {
+                if (value.firstPhiBlock == CompactResourcePlan::NoValue || static_cast<std::size_t>(value.firstPhiBlock) + value.argumentCount > compact.phiBlocks.size()) return false;
+                for (std::size_t operand = 0; operand < value.argumentCount; ++operand) {
+                    const auto block = compact.phiBlocks[value.firstPhiBlock + operand];
+                    if (block >= compact.phiBlockIds.size()) return false;
+                    writer.Compact(block);
+                }
+            }
         }
-        if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
-        for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
-            const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
-            if (found == blocks.end()) owned = false;
-            writer.Compact(found != blocks.end() ? found->second : 0u);
+    } else {
+        writer.List(plan.blockStorage, [](Writer& out, const std::unique_ptr<IrBlock>& block) { out.Value(block->Id()); });
+        writer.Value<std::uint64_t>(plan.valueStorage.Size());
+        std::uint32_t current = 0;
+        for (const auto& stored : plan.valueStorage) {
+            const auto* value = &stored;
+            const auto bank = static_cast<std::uint32_t>(value->Register().bank);
+            if (bank > 0xfu) owned = false;
+            writer.Compact(static_cast<std::uint32_t>(value->Opcode()));
+            writer.Compact(static_cast<std::uint32_t>(value->Type()));
+            writer.Compact(value->Id());
+            writer.Compact(value->Flags<std::uint64_t>());
+            writer.Compact((static_cast<std::uint64_t>(value->Register().index) << 4u) | (bank & 0xfu));
+            writer.Compact((static_cast<std::uint64_t>(value->ArgumentCount()) << 1u) | (value->HasImmediate() ? 1u : 0u));
+            if (value->HasImmediate()) writer.Compact(value->ImmediateU64());
+            for (const auto* argument : value->Arguments()) {
+                const auto index = valueIndex(argument);
+                const auto delta = static_cast<std::int64_t>(index) - static_cast<std::int64_t>(current);
+                writer.Compact(argument == nullptr ? 0u : ((static_cast<std::uint64_t>(delta) << 1u) ^ static_cast<std::uint64_t>(delta >> 63)) + 1u);
+            }
+            if (value->IsPhi() && value->PhiBlockCount() != value->ArgumentCount()) owned = false;
+            for (std::size_t operand = 0; value->IsPhi() && operand < value->ArgumentCount(); ++operand) {
+                const auto found = operand < value->PhiBlockCount() ? blocks.find(value->PhiBlock(operand)) : blocks.end();
+                if (found == blocks.end()) owned = false;
+                writer.Compact(found != blocks.end() ? found->second : 0u);
+            }
+            ++current;
         }
-        ++current;
     }
     writer.List(plan.memoryInfo, encodeMemoryInfo);
+    std::size_t sourceIndex = 0;
     writer.List(plan.descriptorSources, [&](Writer& out, const DescriptorSource& source) {
-        for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        if (fromCompact) {
+            for (std::size_t dword = 0; dword < source.dwords.size(); ++dword) out.Value(compact.sourceDwords[sourceIndex * 8u + dword]);
+            ++sourceIndex;
+        } else {
+            for (const auto* dword : source.dwords) out.Value(valueIndex(dword));
+        }
         out.Value(source.dwordCount);
         const auto column = source.tableColumn.value_or(TableColumn{});
         out.Value(source.tableColumn.has_value());
@@ -1237,23 +1325,40 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
             hops.Value(hop.offset);
             hops.Value(hop.immediate);
         });
+        out.List(column.pointerChases, [](Writer& chases, const PointerChase& chase) {
+            chases.Value(chase.offset);
+            chases.Value(chase.immediate);
+            chases.Value(chase.readOffset);
+            chases.Value(chase.readImmediate);
+            chases.Value(chase.readHighImmediate);
+            chases.Value(chase.direct);
+            for (const auto& edit : chase.edits) {
+                chases.Value(edit.shift);
+                chases.Value(edit.mask);
+                chases.Value(edit.bits);
+            }
+        });
+        out.Value(column.pointerChaseDepth);
         out.Value(column.foldedAddend);
         out.Value(column.foldedCarry);
         out.Value(column.selected);
         out.Value(column.selection);
         out.Value(column.pointerKeyed);
+        out.Value(column.dynamic);
         out.Values(std::span<const std::uint32_t>(source.requiredBlocks));
     });
+    std::size_t blockIndex = 0;
     writer.List(plan.controlFlow, [&](Writer& out, const ResourceBlock& block) {
-        out.Value(valueIndex(block.condition));
+        out.Value(fromCompact ? compact.conditions[blockIndex++] : valueIndex(block.condition));
         out.Values(std::span<const std::uint32_t>(block.successors));
         out.Values(std::span<const std::uint32_t>(block.sources));
         out.Values(std::span<const std::uint32_t>(block.images));
         out.Values(std::span<const std::uint32_t>(block.flatSlots));
     });
     writer.Values(std::span<const std::uint32_t>(plan.materializationSources));
+    std::size_t slotIndex = 0;
     writer.List(plan.srtReads, [&](Writer& out, const SrtRead& read) {
-        out.Value(valueIndex(read.value));
+        out.Value(fromCompact ? compact.srtReads[slotIndex++] : valueIndex(read.value));
         out.Value(read.flatOffset);
     });
     writer.Values(std::span<const std::uint32_t>(plan.guardedSrtSlots));
@@ -1271,7 +1376,11 @@ bool encodePlan(Writer& writer, const IrResourcePlan& plan) {
     for (const auto stride : fill.groupStride) writer.Value(stride);
     writer.Value(fill.words);
     writer.Value(fill.value);
-    for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    if (fromCompact) {
+        for (const auto index : compact.uniformFillValues) writer.Value(index);
+    } else {
+        for (const auto* value : plan.uniformFill.values) writer.Value(valueIndex(value));
+    }
     return owned;
 }
 
@@ -1345,39 +1454,21 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         ++current;
     });
     if (!reader.Ok()) return false;
-    plan.blockStorage.reserve(blockIds.size());
-    for (const auto id : blockIds) plan.blockStorage.push_back(std::make_unique<IrBlock>(id));
-    plan.valueStorage.Reserve(records.size());
-    for (const auto& record : records) {
-        auto* value = plan.valueStorage.Create(record.opcode, record.type, record.id);
-        value->SetFlags(record.flags);
-        if (record.hasImmediate) value->SetImmediateU64(record.immediate);
-        value->SetRegister(record.registerValue);
-    }
     bool valid = true;
-    const auto valueAt = [&](std::uint32_t index) -> IrValue* {
-        if (index == NoPlanIndex) return nullptr;
-        if (index >= plan.valueStorage.Size()) {
+    const auto checkIndex = [&](std::uint32_t index) -> std::uint32_t {
+        if (index == NoPlanIndex) return NoPlanIndex;
+        if (index >= records.size()) {
             valid = false;
-            return nullptr;
+            return NoPlanIndex;
         }
-        return &plan.valueStorage[index];
+        return index;
     };
-    for (std::size_t index = 0; index < records.size(); ++index) {
-        const auto& record = records[index];
-        auto& value = plan.valueStorage[index];
-        std::vector<IrValue*> arguments;
-        std::vector<IrBlock*> phiBlocks;
-        arguments.reserve(record.arguments.size());
-        for (std::size_t operand = 0; operand < record.arguments.size(); ++operand) {
-            arguments.push_back(valueAt(record.arguments[operand]));
-            if (value.IsPhi()) phiBlocks.push_back(plan.blockStorage[record.phiBlocks[operand]].get());
-        }
-        value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
-    }
     reader.List(plan.memoryInfo, 79, decodeMemoryInfo);
+    std::vector<std::array<std::uint32_t, 8>> sourceDwordIds;
     reader.List(plan.descriptorSources, 82, [&](Reader& in, DescriptorSource& source) {
-        for (auto& dword : source.dwords) dword = valueAt(in.Get<std::uint32_t>());
+        std::array<std::uint32_t, 8> dwords{};
+        for (auto& dword : dwords) dword = checkIndex(in.Get<std::uint32_t>());
+        sourceDwordIds.push_back(dwords);
         in.Value(source.dwordCount);
         const bool table = in.Get<bool>();
         TableColumn column;
@@ -1404,24 +1495,41 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
             hops.Value(hop.offset);
             hops.Value(hop.immediate);
         });
+        in.List(column.pointerChases, 64, [](Reader& chases, PointerChase& chase) {
+            chases.Value(chase.offset);
+            chases.Value(chase.immediate);
+            chases.Value(chase.readOffset);
+            chases.Value(chase.readImmediate);
+            chases.Value(chase.readHighImmediate);
+            chases.Value(chase.direct);
+            for (auto& edit : chase.edits) {
+                chases.Value(edit.shift);
+                chases.Value(edit.mask);
+                chases.Value(edit.bits);
+            }
+        });
+        in.Value(column.pointerChaseDepth);
         in.Value(column.foldedAddend);
         in.Value(column.foldedCarry);
         in.Value(column.selected);
         in.Value(column.selection);
         in.Value(column.pointerKeyed);
+        in.Value(column.dynamic);
         source.tableColumn = table ? std::optional(std::move(column)) : std::nullopt;
         in.Values(source.requiredBlocks);
     });
+    std::vector<std::uint32_t> conditionIds;
     reader.List(plan.controlFlow, 36, [&](Reader& in, ResourceBlock& block) {
-        block.condition = valueAt(in.Get<std::uint32_t>());
+        conditionIds.push_back(checkIndex(in.Get<std::uint32_t>()));
         in.Values(block.successors);
         in.Values(block.sources);
         in.Values(block.images);
         in.Values(block.flatSlots);
     });
     reader.Values(plan.materializationSources);
+    std::vector<std::uint32_t> srtReadIds;
     reader.List(plan.srtReads, 8, [&](Reader& in, SrtRead& read) {
-        read.value = valueAt(in.Get<std::uint32_t>());
+        srtReadIds.push_back(checkIndex(in.Get<std::uint32_t>()));
         in.Value(read.flatOffset);
     });
     reader.Values(plan.guardedSrtSlots);
@@ -1439,7 +1547,8 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
     for (auto& stride : fill.groupStride) reader.Value(stride);
     reader.Value(fill.words);
     reader.Value(fill.value);
-    for (auto& value : plan.uniformFill.values) value = valueAt(reader.Get<std::uint32_t>());
+    std::array<std::uint32_t, 4> uniformFillIds{};
+    for (auto& value : uniformFillIds) value = checkIndex(reader.Get<std::uint32_t>());
     if (!valid || !reader.Done() || fill.words > plan.uniformFill.values.size()) return false;
     const auto knownSource = [&](std::uint32_t source) { return source < plan.descriptorSources.size(); };
     if (!std::ranges::all_of(plan.descriptorSources, [&](const DescriptorSource& source) { return std::ranges::all_of(source.requiredBlocks, [&](std::uint32_t block) { return block < plan.controlFlow.size(); }); })) return false;
@@ -1452,25 +1561,136 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         const auto& parent = plan.descriptorSources[column.heapSource].tableColumn;
         if (parent.has_value() && (column.buffer || column.address || column.indirect || !parent->buffer || !parent->indirect || plan.descriptorSources[parent->heapSource].tableColumn.has_value())) return false;
         if (column.pointerKeyed && (!column.indirect || column.buffer || parent.has_value())) return false;
+        if (column.pointerChases.empty() != (column.pointerChaseDepth == 0u) || column.pointerChaseDepth > MaxPointerChaseDepth || (column.pointerChaseDepth != 0u && !column.pointerKeyed)) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return chase.readHighImmediate % sizeof(std::uint32_t) != 0u || chase.readHighImmediate == (chase.direct ? chase.immediate : chase.readImmediate); })) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return chase.direct && (chase.immediate % sizeof(std::uint32_t) != 0u || chase.readOffset != 0u || chase.readImmediate != 0u || chase.edits != std::array<DescriptorWordEdit, 4>{}); })) return false;
+        if (std::ranges::any_of(column.pointerChases, [](const PointerChase& chase) { return std::ranges::any_of(chase.edits, [](const DescriptorWordEdit& edit) { return edit.shift > 31u; }); })) return false;
     }
     if (!std::ranges::all_of(plan.info.buffers, [&](const BufferResource& buffer) { return knownSource(buffer.source); })) return false;
     if (!std::ranges::all_of(plan.info.images, [&](const ImageResource& image) { return knownSource(image.source); })) return false;
     if (!std::ranges::all_of(plan.info.samplers, [&](const SamplerResource& sampler) { return knownSource(sampler.source); })) return false;
-    const bool blocksValid = std::ranges::all_of(plan.controlFlow, [&](const ResourceBlock& block) {
-        return (block.condition == nullptr || block.successors.size() == 2u) &&
-               std::ranges::all_of(block.successors, [&](std::uint32_t successor) { return successor < plan.controlFlow.size(); }) &&
-               std::ranges::all_of(block.sources, knownSource) &&
-               std::ranges::all_of(block.images, [&](std::uint32_t image) { return image < plan.info.images.size(); }) &&
-               std::ranges::all_of(block.flatSlots, [&](std::uint32_t slot) { return slot < plan.srtReads.size(); });
-    });
+    bool blocksValid = true;
+    for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) {
+        const auto& block = plan.controlFlow[index];
+        if ((conditionIds[index] != NoPlanIndex && block.successors.size() != 2u) ||
+            !std::ranges::all_of(block.successors, [&](std::uint32_t successor) { return successor < plan.controlFlow.size(); }) ||
+            !std::ranges::all_of(block.sources, knownSource) ||
+            !std::ranges::all_of(block.images, [&](std::uint32_t image) { return image < plan.info.images.size(); }) ||
+            !std::ranges::all_of(block.flatSlots, [&](std::uint32_t slot) { return slot < plan.srtReads.size(); })) {
+            blocksValid = false;
+            break;
+        }
+    }
     if (!blocksValid) return false;
+    const bool keepIr = std::getenv("APS5_VERIFY_SRT_COMPACT") != nullptr;
+    bool recordsDense = true;
+    bool hasIdentity = false;
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        if (records[index].id != index) recordsDense = false;
+        if (records[index].opcode == IrOpcode::Identity) hasIdentity = true;
+    }
+    if (plan.denseValueIds && !recordsDense) plan.denseValueIds = false;
+    bool directCompact = !keepIr && plan.denseValueIds && !hasIdentity && !records.empty() && records.size() < CompactResourcePlan::NoValue;
+    if (directCompact) {
+        for (const auto& record : records) {
+            if (record.arguments.size() > 0xffu || std::ranges::any_of(record.arguments, [](std::uint32_t arg) { return arg == NoPlanIndex; })) {
+                directCompact = false;
+                break;
+            }
+        }
+    }
+    if (directCompact) {
+        for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+            for (std::uint32_t dword = 0; dword < plan.descriptorSources[source].dwordCount; ++dword) {
+                if (sourceDwordIds[source][dword] == NoPlanIndex) {
+                    directCompact = false;
+                    break;
+                }
+            }
+            if (!directCompact) break;
+        }
+    }
+    if (directCompact && std::ranges::any_of(srtReadIds, [](std::uint32_t id) { return id == NoPlanIndex; })) directCompact = false;
+    if (directCompact) {
+        CompactResourcePlan compact;
+        compact.phiBlockIds = std::move(blockIds);
+        compact.values.reserve(records.size());
+        std::size_t totalArgs = 0;
+        std::size_t totalPhiBlocks = 0;
+        for (const auto& record : records) {
+            totalArgs += record.arguments.size();
+            if (record.opcode == IrOpcode::Phi) totalPhiBlocks += record.phiBlocks.size();
+        }
+        compact.arguments.reserve(totalArgs);
+        compact.phiBlocks.reserve(totalPhiBlocks);
+        for (const auto& record : records) {
+            CompactPlanValue entry;
+            entry.immediate = record.immediate;
+            entry.flags = record.flags;
+            entry.firstArgument = static_cast<std::uint32_t>(compact.arguments.size());
+            entry.registerIndex = record.registerValue.index;
+            entry.type = record.type;
+            entry.opcode = record.opcode;
+            entry.argumentCount = static_cast<std::uint8_t>(record.arguments.size());
+            entry.registerBank = static_cast<std::uint8_t>(record.registerValue.bank);
+            entry.hasImmediate = record.hasImmediate;
+            compact.arguments.insert(compact.arguments.end(), record.arguments.begin(), record.arguments.end());
+            if (record.opcode == IrOpcode::Phi) {
+                entry.firstPhiBlock = static_cast<std::uint32_t>(compact.phiBlocks.size());
+                compact.phiBlocks.insert(compact.phiBlocks.end(), record.phiBlocks.begin(), record.phiBlocks.end());
+            }
+            compact.values.push_back(entry);
+        }
+        compact.sourceDwords.resize(plan.descriptorSources.size() * 8u, CompactResourcePlan::NoValue);
+        for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+            for (std::size_t dword = 0; dword < 8u; ++dword) compact.sourceDwords[source * 8u + dword] = sourceDwordIds[source][dword];
+        }
+        compact.srtReads = std::move(srtReadIds);
+        compact.conditions = std::move(conditionIds);
+        compact.uniformFillValues = uniformFillIds;
+        plan.compact = std::move(compact);
+        return true;
+    }
+    plan.blockStorage.reserve(blockIds.size());
+    for (const auto id : blockIds) plan.blockStorage.push_back(std::make_unique<IrBlock>(id));
+    plan.valueStorage.Reserve(records.size());
+    for (const auto& record : records) {
+        auto* value = plan.valueStorage.Create(record.opcode, record.type, record.id);
+        value->SetFlags(record.flags);
+        if (record.hasImmediate) value->SetImmediateU64(record.immediate);
+        value->SetRegister(record.registerValue);
+    }
+    const auto valueAt = [&](std::uint32_t index) -> IrValue* {
+        return index == NoPlanIndex ? nullptr : &plan.valueStorage[index];
+    };
+    for (std::size_t index = 0; index < records.size(); ++index) {
+        const auto& record = records[index];
+        auto& value = plan.valueStorage[index];
+        std::vector<IrValue*> arguments;
+        std::vector<IrBlock*> phiBlocks;
+        arguments.reserve(record.arguments.size());
+        for (std::size_t operand = 0; operand < record.arguments.size(); ++operand) {
+            arguments.push_back(valueAt(record.arguments[operand]));
+            if (value.IsPhi()) phiBlocks.push_back(plan.blockStorage[record.phiBlocks[operand]].get());
+        }
+        value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
+    }
+    for (std::size_t source = 0; source < plan.descriptorSources.size(); ++source) {
+        for (std::size_t dword = 0; dword < 8u; ++dword) plan.descriptorSources[source].dwords[dword] = valueAt(sourceDwordIds[source][dword]);
+    }
+    for (std::size_t index = 0; index < plan.controlFlow.size(); ++index) plan.controlFlow[index].condition = valueAt(conditionIds[index]);
+    for (std::size_t slot = 0; slot < plan.srtReads.size(); ++slot) plan.srtReads[slot].value = valueAt(srtReadIds[slot]);
+    for (std::size_t index = 0; index < plan.uniformFill.values.size(); ++index) plan.uniformFill.values[index] = valueAt(uniformFillIds[index]);
     ResourceMaterializer::CompactPlan(plan);
     return true;
 }
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_SHADER_CACHE_NO_PRUNE",
     "APS5_DUMP_IR",
+    "APS5_DUMP_SPIRV",
+    "APS5_KEEP_SPECIALIZED_MIB",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
     "APS5_NO_PERF_FRONTEND_PAIR",
@@ -1478,12 +1698,15 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_DOM_INTERSECTION",
     "APS5_NO_PERF_ITERATION_SELECTION",
     "APS5_NO_PERF_LAYOUT_PAIR",
-    "APS5_NO_BUFFER_SUBSTITUTES",
     "APS5_NO_RESULT_MEMO",
+    "APS5_NO_RESULT_MEMO_GROWTH",
+    "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
+    "APS5_TRACE_SPECIALIZATION_VARIANTS",
+    "APS5_VERIFY_TABLE_RESOLUTION_REUSE",
 };
 
 const std::vector<std::byte>& switchKey() {
@@ -1585,6 +1808,22 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
+    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+        return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
+            std::span<const std::byte> payload;
+            const auto status = unwrapEntry(file, key, payload);
+            if (status != LoadStatus::Loaded) return status;
+            if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
+            words.resize(payload.size() / sizeof(std::uint32_t));
+            std::memcpy(words.data(), payload.data(), payload.size());
+            return LoadStatus::Loaded;
+        }, specializedHits, specializedMisses, specializedLoadFailures);
+    }
+
+    void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
+        enqueue({std::move(key), nullptr, nullptr, std::move(words)});
+    }
+
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
         const auto path = directory / EntryName(key);
         const auto file = EncodeEntry(key, variant);
@@ -1599,7 +1838,6 @@ public:
         ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
-        persisted->substitutes = variant.substitutes;
         return persisted;
     }
 
@@ -1634,6 +1872,10 @@ public:
         counters.planMisses = planMisses.load(std::memory_order_relaxed);
         counters.planWrites = planWrites.load(std::memory_order_relaxed);
         counters.planLoadFailures = planLoadFailures.load(std::memory_order_relaxed);
+        counters.specializedHits = specializedHits.load(std::memory_order_relaxed);
+        counters.specializedMisses = specializedMisses.load(std::memory_order_relaxed);
+        counters.specializedWrites = specializedWrites.load(std::memory_order_relaxed);
+        counters.specializedLoadFailures = specializedLoadFailures.load(std::memory_order_relaxed);
         counters.prebuiltHits = prebuiltHits.load(std::memory_order_relaxed);
         counters.prebuiltMisses = prebuiltMisses.load(std::memory_order_relaxed);
         counters.prebuiltRejected = prebuiltRejected.load(std::memory_order_relaxed);
@@ -1677,16 +1919,7 @@ private:
                 if (extension == ".pack") packPaths.push_back(entry);
                 if (extension == ".bin" && entry.stem().string().size() == 32) loose = true;
             };
-#ifdef _WIN32
-            WIN32_FIND_DATAW data{};
-            const auto handle = FindFirstFileW((path / L"*").c_str(), &data);
-            if (handle != INVALID_HANDLE_VALUE) {
-                struct Search { HANDLE handle; ~Search() { FindClose(handle); } } search{handle};
-                do { collect(path / data.cFileName); } while (FindNextFileW(handle, &data));
-            }
-#else
-            for (std::filesystem::directory_iterator it(path, error), end; !error && it != end; it.increment(error)) collect(it->path());
-#endif
+            File::ForEachDirectoryEntry(path, error, collect);
             std::sort(packPaths.begin(), packPaths.end());
             for (const auto& item : packPaths) addPack(item);
             if (loose) looseDirectories.push_back(path);
@@ -1700,6 +1933,7 @@ private:
         std::vector<std::byte> key;
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
+        std::vector<std::uint32_t> words;
     };
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
@@ -1831,9 +2065,9 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
-            (job.plan != nullptr ? planWrites : writes).fetch_add(1, std::memory_order_relaxed);
+            (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
         } else {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
@@ -1872,35 +2106,45 @@ private:
 
     void housekeeping() {
         std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        const auto stamp = directory / "last-used";
+#ifdef _WIN32
+        const auto cacheRoot = NativeCachePath_nid_no_patch(root, error);
+        if (error) return;
+#else
+        const auto& cacheRoot = root;
+#endif
+        const auto active = cacheRoot / directory.filename();
+        std::filesystem::create_directories(active, error);
+#ifdef _WIN32
+        const auto attributes = GetFileAttributesW(active.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
+#endif
+        const auto stamp = active / "last-used";
         std::ofstream(stamp, std::ios::binary | std::ios::trunc).close();
         refreshWriteTime(stamp);
-#ifdef _WIN32
-        auto nativeRoot = root;
-        nativeRoot.make_preferred();
-        if (nativeRoot.native().starts_with(L"\\\\?\\") || nativeRoot.native().starts_with(L"\\\\.\\")) return;
-#endif
         const auto now = std::chrono::system_clock::now();
-        for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
-            const auto name = it->path().filename().string();
-            if (it->path() == directory || name.size() != 16 || name.find_first_not_of("0123456789abcdef") != std::string::npos || !it->is_directory(error)) continue;
-            auto used = lastWriteTime(it->path() / "last-used");
-            if (!used) used = lastWriteTime(it->path());
-            if (used && now - *used > std::chrono::hours(24 * 14)) {
-                std::error_code removeError;
-                RemoveTree(it->path(), removeError);
-            }
+        if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
+            const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
+                const auto name = entry.filename().native();
+                std::error_code entryError;
+                if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
+                    !std::filesystem::is_directory(entry, entryError)) return;
+                auto used = lastWriteTime(entry / "last-used");
+                if (!used) used = lastWriteTime(entry);
+                if (used && now - *used > std::chrono::hours(24 * 14)) {
+                    RemoveTree(entry, entryError);
+                }
+            });
         }
-        error.clear();
-        for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
-            if (it->path().filename().string().find(".tmp.") == std::string::npos) continue;
-            const auto written = lastWriteTime(it->path());
+        const auto temporaryMarker = std::filesystem::path(".tmp.").native();
+        File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
+            if (entry.filename().native().find(temporaryMarker) == std::filesystem::path::string_type::npos) return;
+            const auto written = lastWriteTime(entry);
             if (written && now - *written > std::chrono::hours(1)) {
                 std::error_code removeError;
-                std::filesystem::remove(it->path(), removeError);
+                std::filesystem::remove(entry, removeError);
             }
-        }
+        });
     }
 
     void report(bool force) {
@@ -1915,16 +2159,17 @@ private:
         const auto totals = Totals();
         const auto loadNs = loadNanoseconds.load(std::memory_order_relaxed);
         const auto delta = [](std::uint64_t after, std::uint64_t before) { return static_cast<unsigned long long>(after - before); };
-        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures;
+        const auto baseChanged = totals.hits != reported.hits || totals.misses != reported.misses || totals.writes != reported.writes || totals.loadFailures != reported.loadFailures || totals.writeFailures != reported.writeFailures || totals.planHits != reported.planHits || totals.planMisses != reported.planMisses || totals.planWrites != reported.planWrites || totals.planLoadFailures != reported.planLoadFailures || totals.specializedHits != reported.specializedHits || totals.specializedMisses != reported.specializedMisses || totals.specializedWrites != reported.specializedWrites || totals.specializedLoadFailures != reported.specializedLoadFailures;
         const auto prebuiltChanged = totals.prebuiltHits != reported.prebuiltHits || totals.prebuiltMisses != reported.prebuiltMisses || totals.prebuiltRejected != reported.prebuiltRejected;
         if (!baseChanged && !prebuiltChanged) return;
-        if (baseChanged) std::fprintf(stderr, "[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses)\n",
+        if (baseChanged) ShaderRecompiler::ProfileLine("[shader-disk-cache] (10 s): %llu hits, %llu misses, %llu writes (%.1f MiB), %llu load failures, %llu write failures; resource plans: %llu hits, %llu misses, %llu writes, %llu load failures; specialized modules: %llu hits, %llu misses, %llu writes, %llu load failures; %.1f MiB read in %.1f ms (totals: %llu hits, %llu misses, %llu writes; plans %llu hits, %llu misses)\n",
                      delta(totals.hits, reported.hits), delta(totals.misses, reported.misses), delta(totals.writes, reported.writes), static_cast<double>(totals.bytesWritten - reported.bytesWritten) / (1024.0 * 1024.0),
                      delta(totals.loadFailures, reported.loadFailures), delta(totals.writeFailures, reported.writeFailures),
                      delta(totals.planHits, reported.planHits), delta(totals.planMisses, reported.planMisses), delta(totals.planWrites, reported.planWrites), delta(totals.planLoadFailures, reported.planLoadFailures),
+                     delta(totals.specializedHits, reported.specializedHits), delta(totals.specializedMisses, reported.specializedMisses), delta(totals.specializedWrites, reported.specializedWrites), delta(totals.specializedLoadFailures, reported.specializedLoadFailures),
                      static_cast<double>(totals.bytesRead - reported.bytesRead) / (1024.0 * 1024.0), static_cast<double>(loadNs - reportedLoadNs) / 1e6,
                      static_cast<unsigned long long>(totals.hits), static_cast<unsigned long long>(totals.misses), static_cast<unsigned long long>(totals.writes), static_cast<unsigned long long>(totals.planHits), static_cast<unsigned long long>(totals.planMisses));
-        if (prebuiltChanged && (!packs.empty() || !looseDirectories.empty())) std::fprintf(stderr, "[shader-prebuilt] interval: %llu hits, %llu misses, %llu rejected; lookup %.3f ms, file read %.3f ms, decode %.3f ms; total load %.3f ms, max %.3f ms (lifetime hits %llu)\n",
+        if (prebuiltChanged && (!packs.empty() || !looseDirectories.empty())) ShaderRecompiler::ProfileLine("[shader-prebuilt] interval: %llu hits, %llu misses, %llu rejected; lookup %.3f ms, file read %.3f ms, decode %.3f ms; total load %.3f ms, max %.3f ms (lifetime hits %llu)\n",
                      delta(totals.prebuiltHits, reported.prebuiltHits), delta(totals.prebuiltMisses, reported.prebuiltMisses), delta(totals.prebuiltRejected, reported.prebuiltRejected),
                      (totals.lookupNanoseconds - reported.lookupNanoseconds) / 1e6, (totals.readNanoseconds - reported.readNanoseconds) / 1e6, (totals.decodeNanoseconds - reported.decodeNanoseconds) / 1e6,
                      (totals.prebuiltLoadNanoseconds - reported.prebuiltLoadNanoseconds) / 1e6, totals.maxLoadNanoseconds / 1e6, static_cast<unsigned long long>(totals.prebuiltHits));
@@ -1945,6 +2190,7 @@ private:
     std::thread writer;
     std::atomic<std::uint64_t> hits{0}, misses{0}, writes{0}, loadFailures{0}, writeFailures{0}, bytesRead{0}, bytesWritten{0}, loadNanoseconds{0};
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
+    std::atomic<std::uint64_t> specializedHits{0}, specializedMisses{0}, specializedWrites{0}, specializedLoadFailures{0};
     std::atomic<std::uint64_t> prebuiltHits{0}, prebuiltMisses{0}, prebuiltRejected{0}, lookupNanoseconds{0}, readNanoseconds{0}, decodeNanoseconds{0}, maxLoadNanoseconds{0}, prebuiltBytesRead{0}, prebuiltLoadNanoseconds{0};
     std::atomic<std::int64_t> lastReport{0};
     std::mutex reportMutex;
@@ -1976,7 +2222,23 @@ DiskStore& store() {
 }
 
 std::uint64_t SourceVersion() {
-    return ExactF32Arithmetic() ? Generated::SourceVersion : Generated::SourceVersion ^ 0x9e3779b97f4a7c15ull;
+    return SourceVersionFor(NanSpeculation(), ExactF32Arithmetic());
+}
+
+std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32) {
+    auto version = exactF32 ? Generated::SourceVersion : Generated::SourceVersion ^ 0x9e3779b97f4a7c15ull;
+    if (!speculation.enabled) return version;
+    const auto mix = [&](std::uint64_t value) {
+        version = (version ^ value) * 0x9e3779b97f4a7c15ull;
+        version ^= version >> 29u;
+    };
+    mix(0x6a09e667f3bcc909ull);
+    mix(speculation.minimumVectorInstructions);
+    mix(speculation.maximumVectorInstructions);
+    mix(speculation.stageMask);
+    for (std::size_t stage = 0; stage < speculation.stageMinimum.size(); ++stage) mix((static_cast<std::uint64_t>(stage) << 32u) | speculation.stageMinimum[stage]);
+    mix((static_cast<std::uint64_t>(speculation.minimumFastOps) << 32u) | speculation.minimumDensityPercent);
+    return version;
 }
 
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key) {
@@ -2037,6 +2299,7 @@ bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std
     decodeInvocation(reader, result);
     reader.Value(result.workgroupMemoryDwords);
     reader.Values(result.shaderDataUserWords);
+    result.drawKeyMemo = {};
     result.cacheHit = false;
     return reader.Done() && result.runtimeAbiVersion == RuntimeAbi::Version;
 }
@@ -2061,6 +2324,13 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    const auto words = decoded.artifact.spirv.Words();
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return LoadStatus::Rejected;
+    try {
+        for (std::size_t cursor = 5; cursor < words.size();) cursor += SpirvInstructions::InstructionWordCount(words, cursor);
+    } catch (const std::runtime_error&) {
+        return LoadStatus::Rejected;
+    }
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
@@ -2126,6 +2396,23 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+    auto& instance = store();
+    if (!instance.Enabled()) return false;
+    const auto& switches = switchKey();
+    std::vector<std::byte> full(key.begin(), key.end());
+    full.insert(full.end(), switches.begin(), switches.end());
+    return instance.LoadSpecialized(full, words);
+}
+
+void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
+    auto& instance = store();
+    if (!instance.Enabled() || words.empty()) return;
+    const auto& switches = switchKey();
+    key.insert(key.end(), switches.begin(), switches.end());
+    instance.StoreSpecialized(std::move(key), std::move(words));
+}
+
 std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
     auto& instance = store();
     return instance.Enabled() ? instance.Persist(key, variant) : nullptr;
@@ -2163,6 +2450,10 @@ void Shutdown() {
 
 unsigned Writers() {
     return runningWriters.load(std::memory_order_acquire);
+}
+
+std::uint64_t MappedBytes() {
+    return mappedFileBytes.load(std::memory_order_relaxed);
 }
 
 Counters Totals() {

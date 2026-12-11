@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #endif
 #include <filesystem>
+#include <io/NativePath.hpp>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -58,6 +59,13 @@ std::filesystem::path ExecutablePath(const char* argument) {
 int main(int, char* argv[]) {
     const auto executable = ExecutablePath(argv[0]);
     const auto name = executable.stem().string();
+#ifdef _WIN32
+    if (name.starts_with("anyps5-autorun-child-long-cwd-")) {
+        std::ifstream marker("anyps5-autorun-cwd-marker.txt");
+        std::string value;
+        return (marker >> value) && value == "expected-working-directory" ? 42 : 1;
+    }
+#endif
     if (name.starts_with("anyps5-autorun-child-")) {
         if (name.find("signal") != std::string::npos) std::raise(SIGILL);
         return 42;
@@ -83,11 +91,12 @@ int main(int, char* argv[]) {
     int result = 0;
     std::vector<std::filesystem::path> aliases;
     try {
-#ifdef _WIN32
         std::filesystem::copy_file(executable, child);
-#else
-        std::filesystem::create_symlink(executable, child);
+#ifndef _WIN32
         const auto changed = changeTime(executable);
+        constexpr auto executeBits = std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec;
+        std::filesystem::permissions(child, executeBits, std::filesystem::perm_options::add);
+        const auto fixtureChanged = changeTime(child);
 #endif
         for (const char* value : {"1", "0", "yes", "", "10", "1 "}) {
             SetNoPause(value);
@@ -141,6 +150,79 @@ int main(int, char* argv[]) {
             }
             throw std::runtime_error("Autorun accepted an unusable executable");
         };
+        const auto longChild = child.parent_path() / ("anyps5-autorun-child-long-cwd-" + child.filename().string());
+        const auto longRoot = child.parent_path() / ("anyps5-autorun-cwd-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const auto originalDirectory = std::filesystem::current_path();
+        std::vector<std::filesystem::path> directories;
+        auto extended = [](const std::filesystem::path& path) {
+            const auto native = path.native();
+            if (native.starts_with(L"\\\\?\\")) return native;
+            return native.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + native.substr(2) : L"\\\\?\\" + native;
+        };
+        bool childCopied = false;
+        bool markerWritten = false;
+        auto cleanup = [&] {
+            bool success = SetCurrentDirectoryW(originalDirectory.c_str()) != FALSE;
+            if (childCopied && !DeleteFileW(longChild.c_str())) success = false;
+            if (markerWritten && !DeleteFileW((extended(directories.back()) + L"\\anyps5-autorun-cwd-marker.txt").c_str()))
+                success = false;
+            for (auto directory = directories.rbegin(); directory != directories.rend(); ++directory)
+                if (!RemoveDirectoryW(extended(*directory).c_str())) success = false;
+            return success;
+        };
+        try {
+            std::filesystem::copy_file(executable, longChild);
+            childCopied = true;
+            auto deep = longRoot;
+            while (true) {
+                if (!CreateDirectoryW(extended(deep).c_str(), nullptr))
+                    throw std::runtime_error("Cannot create the long autorun working directory");
+                directories.push_back(deep);
+                if (deep.native().size() > MAX_PATH + 4) break;
+                deep /= L"autorun-long-directory-component-with-ordinary-name";
+            }
+            std::wstring shortDirectory(32768, L'\0');
+            const auto shortLength = GetShortPathNameW(extended(deep).c_str(), shortDirectory.data(),
+                static_cast<DWORD>(shortDirectory.size()));
+            if (shortLength == 0 || shortLength >= shortDirectory.size())
+                throw std::runtime_error("Cannot resolve the autorun working-directory short alias: " +
+                    std::to_string(GetLastError()));
+            shortDirectory.resize(shortLength);
+            if (shortDirectory.starts_with(L"\\\\?\\UNC\\")) shortDirectory = L"\\\\" + shortDirectory.substr(8);
+            else if (shortDirectory.starts_with(L"\\\\?\\")) shortDirectory.erase(0, 4);
+            if (shortDirectory.size() > MAX_PATH - 2) {
+                std::cout << "SKIP: no usable short alias for the long autorun working directory\n";
+            } else {
+                std::ofstream marker(std::filesystem::path(extended(deep)) / "anyps5-autorun-cwd-marker.txt");
+                markerWritten = static_cast<bool>(marker);
+                marker << "expected-working-directory";
+                marker.close();
+                if (!marker) throw std::runtime_error("Cannot write the autorun working-directory marker");
+                if (!SetCurrentDirectoryW(deep.c_str())) {
+                    if (GetLastError() == ERROR_FILENAME_EXCED_RANGE) {
+                        std::cout << "SKIP: Windows long paths are disabled\n";
+                    } else {
+                        throw std::runtime_error("Cannot enter the long autorun working directory");
+                    }
+                } else {
+                    std::wstring current(32768, L'\0');
+                    const auto length = GetCurrentDirectoryW(static_cast<DWORD>(current.size()), current.data());
+                    if (length <= MAX_PATH - 2 || length >= current.size())
+                        throw std::runtime_error("Autorun test did not enter a long working directory");
+                    SetNoPause("1");
+                    if (Cli::Autorun(Io::Utf8Path(longChild), true) != 42)
+                        throw std::runtime_error("Autorun did not launch in the long working directory");
+                    std::cout << "Long working-directory Autorun passed\n";
+                }
+            }
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+        if (!cleanup()) throw std::runtime_error("Cannot clean up the long autorun working directory");
+        SetNoPause(nullptr);
+
         std::filesystem::remove(child);
         expectLaunchFailure(ERROR_FILE_NOT_FOUND);
         {
@@ -179,6 +261,7 @@ int main(int, char* argv[]) {
         std::ofstream(script) << "#!/bin/sh\nexit 42\n";
         std::filesystem::permissions(script, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         if (Cli::Autorun(script.string(), false) != 42) throw std::runtime_error("Autorun did not make a non-executable output executable");
+        if (changeTime(child) != fixtureChanged) throw std::runtime_error("Autorun changed the ctime of the prepared child executable");
 #endif
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -7,13 +7,19 @@
 #include <cstring>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
 #include <csetjmp>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <cerrno>
+#include <sys/sysctl.h>
+#endif
 #define LOWERING_EXECUTION_AVAILABLE 1
 #elif defined(_WIN32) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <windows.h>
@@ -34,6 +40,7 @@ struct State {
     std::uint64_t Flags = 0;
     std::array<std::uint64_t, 16> RedZone{};
     std::uint64_t InputFlags = 0;
+    std::uint64_t StackSlot = 0;
 };
 
 inline constexpr std::uint64_t kSentinel = 0xBADC0FFEE0DDF00Dull;
@@ -212,6 +219,21 @@ inline bool HostExecutes(const Bytes& instruction) {
 }
 #endif
 
+inline bool HostTranslatedByRosetta() {
+#if defined(__APPLE__)
+    static const bool translated = [] {
+        int value = 0;
+        std::size_t size = sizeof(value);
+        if (sysctlbyname("sysctl.proc_translated", &value, &size, nullptr, 0) == 0) return value == 1;
+        if (errno == ENOENT) return false;
+        throw std::runtime_error("sysctl.proc_translated cannot be read");
+    }();
+    return translated;
+#else
+    return false;
+#endif
+}
+
 class Execution {
 public:
     using Emit = std::function<void(Codegen::StubBodyBuilder&, const Bytes& site)>;
@@ -266,6 +288,8 @@ public:
             memory(0x8B, 0, 4, 256 + 128 - 128 + slot * 8);
             memory(0x89, 0, 7, (33 + slot) * 8);
         }
+        memory(0x8B, 0, 4, 384 + 64);
+        memory(0x89, 0, 7, 50 * 8);
         rip({0x48, 0x8B, 0x25}, 8);
         memory(0x8D, 4, 4, 128);
         for (auto reg : {15, 14, 13, 12, 5, 3}) pop(static_cast<std::uint8_t>(reg));
@@ -316,6 +340,33 @@ private:
         append32(displacement);
     }
 };
+
+using Prepare = std::function<void(State& state, const void* memory)>;
+using Before = std::function<void(Codegen::StubBodyBuilder& body)>;
+
+inline std::unique_ptr<Execution> NativeExecution(const Bytes& site, std::uint64_t memoryValue, bool ripRelative, const Before& before = {}, std::size_t trailing = 0) {
+    if (ripRelative && before) throw std::logic_error("a RIP-relative site runs natively only at the start of its body");
+    return std::make_unique<Execution>(site, memoryValue, ripRelative, [&](Codegen::StubBodyBuilder& body, const Bytes& relocated) {
+        if (before) before(body);
+        body.Raw(relocated);
+    }, trailing);
+}
+
+inline State RunNative(const Bytes& site, std::uint64_t memoryValue, bool ripRelative, State state, const Prepare& prepare = {}, const Before& before = {}) {
+    const auto native = NativeExecution(site, memoryValue, ripRelative, before);
+    if (prepare) prepare(state, native->Memory());
+    native->Run(state);
+    return state;
+}
+
+inline std::string DifferenceFromNative(const State& lowered, const State& native, std::initializer_list<std::uint8_t> registers, std::uint64_t flagMask) {
+    for (const auto reg : registers)
+        if (lowered.Output[reg] != native.Output[reg])
+            return "register " + std::to_string(reg) + " is " + std::to_string(lowered.Output[reg]) + ", the native instruction gives " + std::to_string(native.Output[reg]);
+    if (((lowered.Flags ^ native.Flags) & flagMask) != 0)
+        return "flags are " + std::to_string(lowered.Flags & flagMask) + ", the native instruction gives " + std::to_string(native.Flags & flagMask);
+    return {};
+}
 
 #endif
 

@@ -1,9 +1,13 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libharfbuzz/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "IcuScriptNames.hpp"
 
 #include <hb-ft.h>
@@ -13,7 +17,8 @@ namespace {
 template <typename T>
 bool GuestCopyInPreservingErrno(T& out, const void* source) {
     const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    const bool ok = GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
     errno = savedErrno;
     return ok;
 }
@@ -26,17 +31,58 @@ bool GuestCopyOutPreservingErrno(void* destination, const T& value) {
     return ok;
 }
 
-bool GuestWritablePreservingErrno(void* destination, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
-    return ok;
+struct HostWriteGuard {
+    void* pointer{nullptr};
+    std::size_t bytes{0};
+    bool open{false};
+    bool writable{false};
+
+    HostWriteGuard(void* destination, std::size_t size) : pointer(destination), bytes(size) {
+        const int savedErrno = errno;
+        open = GuestArena::GuestArenaBeginHostWrite_nid_postfix(pointer, bytes);
+        writable = open && GuestWritable_nid_no_patch(pointer, bytes);
+        errno = savedErrno;
+    }
+
+    ~HostWriteGuard() {
+        if (!open) return;
+        const int savedErrno = errno;
+        GuestArena::GuestArenaEndHostWrite_nid_postfix(pointer, bytes);
+        errno = savedErrno;
+    }
+
+    HostWriteGuard(const HostWriteGuard&) = delete;
+    HostWriteGuard& operator=(const HostWriteGuard&) = delete;
+};
+
+bool CreatingFromStreamFaults(const void* stream) {
+    if (!stream) return true;
+    const auto* record = static_cast<const unsigned char*>(stream);
+    FreeType::GuestStreamIoFunc read = nullptr;
+    if (!GuestCopyInPreservingErrno(read, record + offsetof(FreeType::GuestStreamRec, read))) return true;
+    if (read) return false;
+    std::uint8_t* base = nullptr;
+    std::uint64_t size = 0;
+    if (!GuestCopyInPreservingErrno(base, record + offsetof(FreeType::GuestStreamRec, base)) ||
+        !GuestCopyInPreservingErrno(size, record + offsetof(FreeType::GuestStreamRec, size))) {
+        return true;
+    }
+    std::array<std::uint8_t, 4> tag{};
+    const auto length = static_cast<std::uint32_t>(size);
+    if (!base || length < tag.size() || length >= (1u << 31)) return false;
+    if (!GuestCopyInPreservingErrno(tag, base)) return true;
+    constexpr std::array<std::array<std::uint8_t, 4>, 4> SingleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
+    constexpr std::uint32_t OffsetTableBytes = 12;
+    std::uint16_t tableCount = 0;
+    return length >= OffsetTableBytes && std::ranges::find(SingleFontTags, tag) != SingleFontTags.end() &&
+           !GuestCopyInPreservingErrno(tableCount, base + tag.size());
 }
 
 void APS5_VABI FinalizeCachedFace(void* object) {
-    auto* face = static_cast<FreeType::GuestFaceRec*>(object);
-    std::remove_reference_t<decltype(face->generic)> generic{};
-    if (!GuestCopyInPreservingErrno(generic, &face->generic)) return;
+    if (!object) return;
+    std::remove_reference_t<decltype(FreeType::GuestFaceRec::generic)> generic{};
+    const auto* genericAddress = reinterpret_cast<const unsigned char*>(object) + offsetof(FreeType::GuestFaceRec, generic);
+    if (!GuestCopyInPreservingErrno(generic, genericAddress)) return;
     hb_face_destroy(static_cast<hb_face_t*>(generic.data));
 }
 
@@ -45,29 +91,34 @@ void APS5_VABI FinalizeCachedFace(void* object) {
 extern "C" {
 
 hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec* face) {
-    if (!face) NotImplemented_nid_no_patch(__func__);
+    if (!face) GuestFault_nid_no_patch(__func__);
     FreeType::GuestFaceRec guestFace{};
-    if (!GuestCopyInPreservingErrno(guestFace, face)) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
+    auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
-    if (!owner || &owner->rec != face) NotImplemented_nid_no_patch(__func__);
+    if (!owner || &owner->rec != face) {
+        if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
+            if (CreatingFromStreamFaults(guestFace.stream) || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
+        }
+        NotImplemented_nid_no_patch(__func__);
+    }
     FT_Face host = nullptr;
     bool finalized = true;
     if (!GuestCopyInPreservingErrno(host, &owner->host) ||
         !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
         !host || finalized) {
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
 
     auto generic = guestFace.generic;
     if (!generic.data || generic.finalizer != FinalizeCachedFace) {
-        if (!GuestWritablePreservingErrno(&face->generic, sizeof(face->generic))) {
-            NotImplemented_nid_no_patch(__func__);
-        }
+        const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
+        if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
         generic = {hb_ft_face_create(host, nullptr), FinalizeCachedFace};
-        if (!GuestCopyOutPreservingErrno(&face->generic, generic)) {
+        if (!GuestCopyOutPreservingErrno(genericAddress, generic)) {
             hb_face_destroy(static_cast<hb_face_t*>(generic.data));
-            NotImplemented_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(__func__);
         }
     }
     return hb_face_reference(static_cast<hb_face_t*>(generic.data));

@@ -1,8 +1,10 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -115,22 +117,22 @@ LibreSsl3EvpPkey* DecodeEncodedKey(LibreSsl3X509Pubkey* guestKey, const LibreSsl
     const unsigned char* cursor = bytes.data();
     auto* decoded = d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(bytes.size()));
     if (!decoded) return nullptr;
+    const auto release = [](LibreSsl3EvpPkey* key) { EVP_PKEY_free_nid_disambig1_nid_postfix(key); };
+    std::unique_ptr<LibreSsl3EvpPkey, decltype(release)> owner(decoded, release);
 
     auto* slot = reinterpret_cast<LibreSsl3EvpPkey**>(
         reinterpret_cast<unsigned char*>(guestKey) + offsetof(LibreSsl3X509Pubkey, pkey));
     const auto previous = CopyInPreservingErrno<LibreSsl3EvpPkey*>(slot, caller);
-    if (previous) {
-        EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
-        return previous;
-    }
+    if (previous) return previous;
+    bool writable = false;
     {
         PreservedErrno guard;
-        if (!GuestWritable_nid_no_patch(slot, sizeof(*slot))) {
-            EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
-            NotImplemented_nid_no_patch(caller);
-        }
+        const GuestArena::HostWrite write(slot, sizeof(*slot));
+        writable = write.Open() && GuestWritable_nid_no_patch(slot, sizeof(*slot));
     }
+    if (!writable) NotImplemented_nid_no_patch(caller);
     CopyOutPreservingErrno(slot, decoded, caller);
+    owner.release();
     return decoded;
 }
 
@@ -150,4 +152,10 @@ extern "C" void* APS5_VABI X509_get0_pubkey_nid_postfix(const LibreSsl3Certifica
         return DecodeEncodedKey(guestKey, key, "X509_get0_pubkey");
     }
     return key.pkey;
+}
+
+extern "C" LibreSsl3EvpPkey* APS5_VABI X509_get_pubkey_nid_disambig1_nid_postfix(const LibreSsl3Certificate* certificate) {
+    auto* key = static_cast<LibreSsl3EvpPkey*>(X509_get0_pubkey_nid_postfix(certificate));
+    if (key) EVP_PKEY_up_ref_nid_postfix(key);
+    return key;
 }
