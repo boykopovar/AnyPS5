@@ -5,7 +5,7 @@
 #include "jemalloc/internal/pages.h"
 
 extern void* JemspaceMapPages_nid_no_patch(void*, size_t, size_t, bool);
-extern void JemspaceUnmapPages_nid_no_patch(void*, size_t);
+extern bool JemspaceUnmapPages_nid_no_patch(void*, size_t);
 extern bool JemspaceSetPages_nid_no_patch(void*, size_t, bool);
 extern bool JemspacePurgePages_nid_no_patch(void*, size_t);
 
