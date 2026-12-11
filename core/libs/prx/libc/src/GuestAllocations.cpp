@@ -46,13 +46,21 @@
 namespace GuestAllocations {
 namespace {
 
+struct ListedBlock {
+    std::uint64_t firstKey = 0;
+    std::shared_ptr<const RangeList::Block> ranges;
+};
+
+constexpr std::size_t ListedBlockRanges = 64;
+
 struct Registry {
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<const Range>> ranges;
     bool mainImageRegistered = false;
     std::map<std::uintptr_t, std::uintptr_t> registeredImages;
-    std::shared_ptr<const Lease::Ranges> readableLease;
-    std::shared_ptr<const Lease::Ranges> allLease;
+    std::shared_ptr<const RangeList> readableLease;
+    std::shared_ptr<const RangeList> allLease;
+    std::vector<ListedBlock> listed;
     std::uint64_t backingSerials = 0;
     std::vector<std::pair<std::uintptr_t, std::uintptr_t>> retiring;
 };
@@ -66,6 +74,27 @@ std::uint64_t freshBacking() {
     return ++registry().backingSerials;
 }
 
+auto listedAfter(std::uint64_t key) {
+    auto& listed = registry().listed;
+    return std::upper_bound(listed.begin(), listed.end(), key, [](std::uint64_t value, const ListedBlock& block) { return value < block.firstKey; });
+}
+
+void dropListed(std::uint64_t key) {
+    const auto next = listedAfter(key);
+    if (next != registry().listed.begin()) std::prev(next)->ranges.reset();
+}
+
+void dropListedOverlapping(std::uint64_t address, std::size_t bytes) {
+    auto& listed = registry().listed;
+    if (listed.empty()) return;
+    const auto& ranges = registry().ranges;
+    const auto following = ranges.upper_bound(address);
+    const auto from = following != ranges.begin() ? std::prev(following)->first : address;
+    auto block = listedAfter(from);
+    if (block != listed.begin()) --block;
+    for (; block != listed.end() && block->firstKey <= address + bytes; ++block) block->ranges.reset();
+}
+
 void renewBacking(std::uintptr_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& extents) {
     auto& ranges = registry().ranges;
     auto it = ranges.upper_bound(address);
@@ -76,6 +105,7 @@ void renewBacking(std::uintptr_t address, std::size_t bytes, std::vector<std::pa
         renewed.backingSerial = freshBacking();
         extents.emplace_back(it->first, it->first + it->second->bytes);
         it->second = std::make_shared<const Range>(renewed);
+        dropListed(it->first);
     }
 }
 
@@ -99,6 +129,84 @@ bool isRetiring(const Range& range) {
         if (range.address < end && begin < range.address + range.bytes) return true;
     }
     return false;
+}
+
+bool listable(const Range& range) {
+    return range.HostReadable() && range.bytes != 0 && !isRetiring(range);
+}
+
+std::shared_ptr<const RangeList> walkReadable() {
+    RangeList::Block ranges;
+    ranges.reserve(registry().ranges.size());
+    for (const auto& [address, range] : registry().ranges) {
+        if (listable(*range)) ranges.push_back(range);
+    }
+    return std::make_shared<const RangeList>(std::move(ranges));
+}
+
+std::shared_ptr<const RangeList> assembleReadable() {
+    auto& listed = registry().listed;
+    const auto& ranges = registry().ranges;
+    if (listed.empty()) listed.emplace_back();
+    std::vector<ListedBlock> assembled;
+    assembled.reserve(listed.size() + 1);
+    std::size_t total = 0;
+    for (std::size_t index = 0; index < listed.size(); ++index) {
+        if (listed[index].ranges != nullptr) {
+            total += listed[index].ranges->size();
+            assembled.push_back(std::move(listed[index]));
+            continue;
+        }
+        auto key = listed[index].firstKey;
+        auto it = ranges.lower_bound(key);
+        while (index + 1 < listed.size() && listed[index + 1].ranges == nullptr) ++index;
+        const bool tail = index + 1 == listed.size();
+        const auto limit = tail ? 0 : listed[index + 1].firstKey;
+        RangeList::Block block;
+        const auto close = [&] {
+            total += block.size();
+            assembled.push_back({key, std::make_shared<const RangeList::Block>(std::move(block))});
+            block = {};
+        };
+        for (; it != ranges.end() && (tail || it->first < limit); ++it) {
+            if (!listable(*it->second)) continue;
+            if (block.size() == ListedBlockRanges) {
+                close();
+                key = it->first;
+            }
+            if (block.empty()) block.reserve(ListedBlockRanges);
+            block.push_back(it->second);
+        }
+        if (!block.empty()) close();
+    }
+    if (!assembled.empty()) assembled.front().firstKey = 0;
+    listed = std::move(assembled);
+    std::vector<std::shared_ptr<const RangeList::Block>> parts;
+    parts.reserve(listed.size());
+    for (const auto& block : listed) parts.push_back(block.ranges);
+    if (listed.size() > 16 + total / (ListedBlockRanges / 4)) listed.clear();
+    return std::make_shared<const RangeList>(std::move(parts));
+}
+
+void verifyListed(const RangeList& list) {
+    static std::uint64_t matched = 0;
+    auto at = list.begin();
+    for (const auto& [address, range] : registry().ranges) {
+        if (!listable(*range)) continue;
+        if (at == list.end() || *at != range) throw std::runtime_error("the readable range blocks differ from the registry");
+        ++at;
+    }
+    if (at != list.end()) throw std::runtime_error("the readable range blocks hold more than the registry");
+    if (matched++ % 1000 == 0) std::fprintf(stderr, "[leases] %llu block lists matched the registry, %zu ranges in %zu blocks\n", static_cast<unsigned long long>(matched), list.size(), registry().listed.size());
+}
+
+std::shared_ptr<const RangeList> listReadable() {
+    static const bool blocks = std::getenv("APS5_NO_LEASE_BLOCKS") == nullptr;
+    static const bool verify = std::getenv("APS5_VERIFY_LEASE_BLOCKS") != nullptr;
+    if (!blocks) return walkReadable();
+    auto list = assembleReadable();
+    if (verify) verifyListed(*list);
+    return list;
 }
 
 std::atomic<std::uint64_t> generation{1};
@@ -403,6 +511,7 @@ void registerImage(const void* image) {
     }
     require(registered, "guest image has no committed pages");
     state.ranges.swap(replacement);
+    state.listed.clear();
     state.registeredImages.emplace(reinterpret_cast<std::uintptr_t>(image), cursor);
 }
 }
@@ -513,6 +622,7 @@ std::uintptr_t registerImagePages(const ImagePages& collected) {
         page = std::next(last);
     }
     state.ranges.swap(replacement);
+    state.listed.clear();
     return static_cast<std::uintptr_t>(std::prev(pages.end())->first + pageSize);
 }
 }
@@ -561,6 +671,7 @@ void GuestAllocationsUnregisterImage_nid_postfix(void* mutation, const void* ima
     GuestAllocationsRequireUnpinned_nid_postfix(mutation, image, end - begin);
     recordChange(mutation, image, end - begin);
     std::erase_if(state.ranges, [&](const auto& entry) { return !entry.second->releasable && entry.second->allocationAddress >= begin && entry.second->allocationAddress < end; });
+    state.listed.clear();
     state.registeredImages.erase(found);
     noteMapChange(mutation);
 }
@@ -579,6 +690,7 @@ void GuestAllocationsAddGpu_nid_no_patch(void* mutation, void* pointer, std::siz
         require(previous.address + previous.bytes <= address, "overlapping guest allocation");
     }
     ranges.emplace(address, std::make_shared<const Range>(Range{address, bytes, readable, writable, address, bytes, true, gpu, freshBacking(), gpuWritable}));
+    dropListed(address);
     noteMapChange(mutation);
 }
 
@@ -616,6 +728,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
         retiringRanges.fetch_sub(1, std::memory_order_release);
         registry().readableLease.reset();
         registry().allLease.reset();
+        dropListedOverlapping(address, bytes);
         marked = false;
     };
     struct Unmark {
@@ -625,6 +738,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     for (;;) {
         registry().readableLease.reset();
         registry().allLease.reset();
+        dropListedOverlapping(address, bytes);
         bool pinned = false;
         auto it = ranges.upper_bound(address);
         if (it != ranges.begin()) --it;
@@ -833,9 +947,11 @@ void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer) {
     auto& ranges = registry().ranges;
     const auto exact = ranges.find(range.address);
     if (exact != ranges.end() && exact->second->allocationBytes == exact->second->bytes) {
+        dropListed(exact->first);
         ranges.erase(exact);
     } else {
         std::erase_if(ranges, [&](const auto& entry) { return entry.second->allocationAddress == range.address; });
+        registry().listed.clear();
     }
     noteMapChange(mutation);
     if (const auto observer = unmapObserver.load(std::memory_order_acquire)) observer(range.address, range.bytes);
@@ -902,7 +1018,11 @@ struct StagedPatch {
     }
     void apply() noexcept {
         auto& ranges = registry().ranges;
-        for (const auto key : patch.erased) ranges.erase(key);
+        for (const auto key : patch.erased) {
+            dropListed(key);
+            ranges.erase(key);
+        }
+        for (const auto& [key, range] : patch.inserted) dropListed(key);
         ranges.merge(staged);
     }
 };
@@ -984,11 +1104,7 @@ bool GuestAllocationsUnmapObservedForTest_nid_postfix() {
 Lease GuestAllocationsAcquire_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().readableLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
-    ranges->reserve(registry().ranges.size());
-    for (const auto& [address, range] : registry().ranges) {
-        if (range->HostReadable() && range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
-    }
+    auto ranges = listReadable();
     if (registry().retiring.empty()) registry().readableLease = ranges;
     return Lease(std::move(ranges));
 }
@@ -1005,12 +1121,12 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
         if (found != registered.end() && found->second == range) targets.push_back(found);
     }
     std::sort(targets.begin(), targets.end(), [](const auto& a, const auto& b) { return a->first < b->first; });
-    auto ranges = std::make_shared<Lease::Ranges>();
+    Lease::Ranges ranges;
     const auto continues = [](const Range& before, const Range& after) {
         return before.address + before.bytes == after.address && before.readable == after.readable && before.writable == after.writable && before.gpu == after.gpu && before.HostWritable() == after.HostWritable();
     };
     for (const auto target : targets) {
-        if (!ranges->empty() && target->first < ranges->back()->address + ranges->back()->bytes) continue;
+        if (!ranges.empty() && target->first < ranges.back()->address + ranges.back()->bytes) continue;
         auto first = target;
         while (first != registered.begin()) {
             auto previous = std::prev(first);
@@ -1019,27 +1135,29 @@ Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped) {
             first = previous;
         }
         for (auto current = first;;) {
-            ranges->push_back(current->second);
+            ranges.push_back(current->second);
             auto next = std::next(current);
             while (next != registered.end() && next->second->bytes == 0) ++next;
             if (next == registered.end() || !continues(*current->second, *next->second)) break;
             current = next;
         }
     }
-    return Lease(std::move(ranges));
+    return Lease(std::make_shared<const RangeList>(std::move(ranges)));
 }
 
 Lease GuestAllocationsAcquireRegistered_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (registry().retiring.empty()) {
         if (auto shared = registry().readableLease) return Lease(std::move(shared));
+        auto ranges = listReadable();
+        registry().readableLease = ranges;
+        return Lease(std::move(ranges));
     }
-    auto ranges = std::make_shared<Lease::Ranges>();
+    Lease::Ranges ranges;
     for (const auto& [address, range] : registry().ranges) {
-        if (range->HostReadable() && range->bytes != 0) ranges->push_back(range);
+        if (range->HostReadable() && range->bytes != 0) ranges.push_back(range);
     }
-    if (registry().retiring.empty()) registry().readableLease = ranges;
-    return Lease(std::move(ranges));
+    return Lease(std::make_shared<const RangeList>(std::move(ranges)));
 }
 
 std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes, std::vector<Range>* pieces) {
@@ -1073,11 +1191,12 @@ std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t a
 Lease GuestAllocationsAcquireAll_nid_postfix() {
     std::lock_guard lock(registry().mutex);
     if (auto shared = registry().allLease) return Lease(std::move(shared));
-    auto ranges = std::make_shared<Lease::Ranges>();
-    ranges->reserve(registry().ranges.size());
+    Lease::Ranges every;
+    every.reserve(registry().ranges.size());
     for (const auto& [address, range] : registry().ranges) {
-        if (range->bytes != 0 && !isRetiring(*range)) ranges->push_back(range);
+        if (range->bytes != 0 && !isRetiring(*range)) every.push_back(range);
     }
+    auto ranges = std::make_shared<const RangeList>(std::move(every));
     if (registry().retiring.empty()) registry().allLease = ranges;
     return Lease(std::move(ranges));
 }

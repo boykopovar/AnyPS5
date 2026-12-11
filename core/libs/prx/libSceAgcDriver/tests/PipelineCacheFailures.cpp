@@ -288,17 +288,26 @@ int RunStress(const std::filesystem::path& root) {
     const std::size_t pages = bytes / PageBytes;
     std::uint64_t opened = 0;
     std::uint64_t churned = 0;
+    std::uint64_t committed = 0;
     for (int round = 0; round < 4; ++round) {
         auto shared = MappedCacheFile::Create(root / "shared", bytes, std::size_t{64} << 10u, {});
         Check(shared != nullptr, "the shared mapped file could not be created");
         std::atomic<bool> done{false};
         std::thread churn([&] {
-            while (!done.load()) {
+            bool roundCommitted = false;
+            while (!done.load() || !roundCommitted) {
                 auto small = MappedCacheFile::Create(root / "churn", 2 * PageBytes, PageBytes, {});
                 Check(small != nullptr, "a mapped file could not be created while others were being written");
+                ++churned;
+                if (roundCommitted || shared->WindowsOpened() == 0) {
+                    std::memset(small->Data(), 0x11, PageBytes);
+                    Check(small->WindowsOpened() == 0, "a write inside a mapped file's first window opened another window");
+                    continue;
+                }
                 std::memset(small->Data(), 0x11, 2 * PageBytes);
                 Check(small->WindowsOpened() == 1 && small->Commit(2 * PageBytes), "a mapped file could not be committed while others were being written");
-                ++churned;
+                roundCommitted = true;
+                ++committed;
             }
         });
         std::vector<std::thread> writers;
@@ -319,7 +328,7 @@ int RunStress(const std::filesystem::path& root) {
         for (std::size_t page = 0; same && page < pages; ++page) same = saved[page * PageBytes] == static_cast<std::byte>((page * 7u + 1u) & 0xffu) && saved[page * PageBytes + PageBytes - 1] == saved[page * PageBytes];
         Check(same, "the shared file does not hold what its four writers wrote");
     }
-    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created and committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned));
+    std::printf("mapped-stress: four writers opened %llu windows of one file while %llu other mapped files were created, %llu of them committed\n", static_cast<unsigned long long>(opened), static_cast<unsigned long long>(churned), static_cast<unsigned long long>(committed));
     return 0;
 }
 
