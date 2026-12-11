@@ -72,8 +72,7 @@ LibreSsl3Rsa* APS5_VABI EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(LibreSsl3Evp
         return nullptr;
     }
     auto* rsa = static_cast<LibreSsl3Rsa*>(value.key);
-    if (!rsa)
-        throw std::invalid_argument(std::string(__func__) + ": RSA key is null");
+    if (!rsa) return nullptr;
     RSA_up_ref_nid_postfix(rsa);
     return rsa;
 }
@@ -93,6 +92,8 @@ int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void*
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, value, __func__))
         return 0;
+    if (type != RsaType && type != RsaPssType && type != EcType)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS and EC");
     value.type = type;
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);

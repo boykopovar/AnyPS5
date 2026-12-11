@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -571,42 +572,43 @@ int CheckPasteboard() {
     }
     ::munmap(mapping, pageSize * 2);
 
+    const std::size_t fileBytes = std::max<std::size_t>(pageSize, 0x10000);
     std::FILE* truncatedFile = std::tmpfile();
     if (!truncatedFile) return 1;
     const int truncatedFd = ::fileno(truncatedFile);
-    if (truncatedFd < 0 || ::ftruncate(truncatedFd, static_cast<off_t>(pageSize)) != 0) {
+    if (truncatedFd < 0 || ::ftruncate(truncatedFd, static_cast<off_t>(fileBytes)) != 0) {
         std::fclose(truncatedFile);
         return 1;
     }
-    void* fileMapping = ::mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_SHARED, truncatedFd, 0);
+    void* fileMapping = ::mmap(nullptr, fileBytes + pageSize, PROT_READ | PROT_WRITE, MAP_SHARED, truncatedFd, 0);
     if (fileMapping == MAP_FAILED) {
         std::fclose(truncatedFile);
         return 1;
     }
     auto* fileBase = static_cast<unsigned char*>(fileMapping);
-    auto* straddlingTypes = reinterpret_cast<NKWebKit::WpePasteboardStringVector*>(fileBase + pageSize - sizeof(void*));
+    auto* straddlingTypes = reinterpret_cast<NKWebKit::WpePasteboardStringVector*>(fileBase + fileBytes - sizeof(void*));
     straddlingTypes->strings = reinterpret_cast<NKWebKit::WpePasteboardString*>(std::uintptr_t{0x2000});
     if (!ExpectThrowsPreservingErrno<std::runtime_error>([&] { wpe_pasteboard_get_types(singleton, straddlingTypes); }, 111) ||
         straddlingTypes->strings != reinterpret_cast<NKWebKit::WpePasteboardString*>(std::uintptr_t{0x2000}) ||
         liveAllocations.size() != 1 || !liveAllocations.contains(singleton)) {
-        ::munmap(fileMapping, pageSize * 2);
+        ::munmap(fileMapping, fileBytes + pageSize);
         std::fclose(truncatedFile);
         std::fprintf(stderr, "WPE pasteboard get_types corrupted output or leaked across truncated file boundary.\n");
         return 1;
     }
 
-    auto* straddlingString = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + pageSize - sizeof(char*));
+    auto* straddlingString = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + fileBytes - sizeof(char*));
     straddlingString->data = nullptr;
     if (!ExpectThrowsPreservingErrno<std::runtime_error>(
             [&] { wpe_pasteboard_get_string(singleton, "keep/type", straddlingString); }, 112) ||
         straddlingString->data != nullptr || liveAllocations.size() != 1 || !liveAllocations.contains(singleton)) {
-        ::munmap(fileMapping, pageSize * 2);
+        ::munmap(fileMapping, fileBytes + pageSize);
         std::fclose(truncatedFile);
         std::fprintf(stderr, "WPE pasteboard get_string corrupted output or leaked across truncated file boundary.\n");
         return 1;
     }
 
-    auto* partialElements = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + pageSize) - 1;
+    auto* partialElements = reinterpret_cast<NKWebKit::WpePasteboardString*>(fileBase + fileBytes) - 1;
     *partialElements = {};
     wpe_pasteboard_string_initialize(partialElements, "survive", 7);
     char* keptElementData = partialElements->data;
@@ -616,13 +618,13 @@ int CheckPasteboard() {
         partialElements->data != keptElementData || partialElements->length != 7 ||
         !liveAllocations.contains(keptElementData)) {
         wpe_pasteboard_string_free(partialElements);
-        ::munmap(fileMapping, pageSize * 2);
+        ::munmap(fileMapping, fileBytes + pageSize);
         std::fclose(truncatedFile);
         std::fprintf(stderr, "WPE pasteboard string vector free mutated partial element on truncated mapping.\n");
         return 1;
     }
     wpe_pasteboard_string_free(partialElements);
-    ::munmap(fileMapping, pageSize * 2);
+    ::munmap(fileMapping, fileBytes + pageSize);
     std::fclose(truncatedFile);
 #endif
 

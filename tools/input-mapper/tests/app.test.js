@@ -774,6 +774,52 @@ test('settings preserve imported spellings and keep edits across locale changes'
     assert.equal(copied, expected);
 });
 
+test('Arabic editor digits export the equivalent ASCII numbers', async t => {
+    const app = await setup(t, 'localized-numeric-digits');
+    const select = app.get('language-control').querySelector('select');
+    select.value = 'ar-EG';
+    select.dispatchEvent(new Event('change'));
+
+    const numbers = new Intl.NumberFormat('ar-EG', {useGrouping: false});
+    const wanted = [
+        ['LeftStickDeadzone', 12],
+        ['MouseSensitivity', 1.5],
+        ['TurboRateHz', 15]
+    ];
+    for (const [name, value] of wanted) {
+        const localized = numbers.format(value);
+        assert.notEqual(localized, String(value));
+        editInputSetting(app, name, localized);
+    }
+
+    const expected = wanted.map(([name, value]) => name + ' = ' + value + '\n').join('');
+    assert.equal(app.get('preview').value, expected);
+    assert.equal(app.get('download').disabled, false);
+    assert.equal(app.get('copy').disabled, false);
+
+    editInputSetting(app, 'LeftStickDeadzone', numbers.format(90.5));
+    assert.equal(inputSetting(app, 'LeftStickDeadzone').getAttribute('aria-invalid'), 'true');
+    assert.equal(app.get('download').disabled, true);
+    editInputSetting(app, 'LeftStickDeadzone', '12');
+    editInputSetting(app, 'MouseSensitivity', '1.5');
+    editInputSetting(app, 'TurboRateHz', '15');
+    assert.equal(app.get('preview').value, expected);
+
+    await app.importFile('localized-digits.ini', 'MouseSensitivity = ' + numbers.format(1.5) + '\n');
+    assert.equal(app.get('import-report').children[0].textContent, translate('ar-EG', 'importRejected'));
+    assert.equal(app.get('preview').value, expected);
+
+    let copied = '';
+    navigator.clipboard.writeText = async text => { copied = text; };
+    app.get('copy').click();
+    await setImmediate();
+    assert.equal(copied, expected);
+    app.get('reset').click();
+    await setImmediate();
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(app.get('preview').value, '');
+});
+
 test('numeric edits accept the editor language decimal separator', async t => {
     const app = await setup(t, 'localized-decimal-settings');
     editInputSetting(app, 'MouseSensitivity', '1,5');
