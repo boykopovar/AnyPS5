@@ -17,6 +17,8 @@ DLL_NAME = re.compile(r"^\s*DLL Name:\s*(\S+)\s*$", re.IGNORECASE)
 SYMBOL_NAME = re.compile(rf"\b{SYMBOL}\b")
 
 ALLOWED = {
+    "libSceAgcDriver.prx",
+    "libSceAudioOut.prx",
     "libSceAvPlayer.native.prx",
     "libSceAvPlayer.prx",
     "libSceFiber.prx",
@@ -33,12 +35,14 @@ ALLOWED = {
     "libSceJson2.prx",
     "libSceLibcInternal.prx",
     "libSceLibreSsl.prx",
+    "libSceLibreSsl3.prx",
     "libSceNKWebKit.prx",
     "libSceNKWebKitRequirements.prx",
     "libSceNet.prx",
     "libSceNgs2.native.prx",
     "libSceNgs2.prx",
     "libSceNpCommon.prx",
+    "libSceNpUniversalDataSystem.prx",
     "libScePngDec.prx",
     "libScePngEnc.prx",
     "libScePngParser.prx",
@@ -54,6 +58,7 @@ ALLOWED = {
     "libSceZlib.prx",
     "libc.prx",
     "libcairo.prx",
+    "libcurl.prx",
     "libharfbuzz.prx",
     "libkernel.prx",
     "libkernel_sys.prx",
