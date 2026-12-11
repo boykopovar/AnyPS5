@@ -30,15 +30,6 @@ static bool Rejects(int handle, VideoOutResolutionStatus* status) {
     return false;
 }
 
-static bool RejectsOutputStatus(int handle, VideoOutOutputStatus* status) {
-    try {
-        sceVideoOutGetOutputStatus(handle, status);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
-}
-
 int main() {
     VideoOutTestEnvironment environment;
     int handle = 0;
@@ -117,15 +108,15 @@ int main() {
     Require(sceVideoOutGetResolutionStatus(-1, &status) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetResolutionStatus(NEVER_OPENED_HANDLE, &status) == static_cast<int>(0x8029000Bu));
 
-    Require(RejectsOutputStatus(handle, nullptr));
-    Require(RejectsOutputStatus(-1, nullptr));
-    Require(RejectsOutputStatus(0, &output));
-    Require(RejectsOutputStatus(-1, &output));
-    Require(RejectsOutputStatus(NEVER_OPENED_HANDLE, &output));
+    Require(sceVideoOutGetOutputStatus(handle, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetOutputStatus(-1, nullptr) == static_cast<int>(0x80290002u));
+    Require(sceVideoOutGetOutputStatus(0, &output) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetOutputStatus(-1, &output) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutGetOutputStatus(NEVER_OPENED_HANDLE, &output) == static_cast<int>(0x8029000Bu));
 
     Require(sceVideoOutClose(handle) == 0);
     Require(sceVideoOutGetResolutionStatus(handle, &status) == static_cast<int>(0x8029000Bu));
-    Require(RejectsOutputStatus(handle, &output));
+    Require(sceVideoOutGetOutputStatus(handle, &output) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, vrr.data()) == static_cast<int>(0x8029000Bu));
     Require(sceVideoOutGetOutputStatusWithVrr(handle, nullptr) == static_cast<int>(0x80290002u));
     LibcRunShutdown_nid_postfix();

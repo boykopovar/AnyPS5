@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -19,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -62,6 +64,11 @@ constexpr std::uint64_t LargestDefaultReserveBytes = std::uint64_t{4096} << 20u;
 std::atomic<std::uint64_t> mappedSaves{0};
 std::atomic<std::uint64_t> mappedWindows{0};
 std::atomic<std::uint64_t> postponedSaves{0};
+std::atomic<std::uint64_t> loadedTotal{0};
+
+bool switchedOn(const char* value) {
+    return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+}
 
 struct HostMemory {
     std::uint64_t available = 0;
@@ -116,6 +123,8 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
     static_assert(sizeof(FileHeader) == 24);
+    const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
+    saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
     const auto directory = ShaderRecompiler::ShaderCacheDirectory();
     if (!directory.empty()) {
         std::string uuid;
@@ -133,7 +142,9 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     std::vector<std::byte> initialData;
     if (!path.empty()) {
         std::lock_guard pathLock(pathMutex(path));
-        if (loadFromFile) load(initialData);
+        if (skipLoad) std::fprintf(stderr, "[pipeline-cache] starting empty without reading or writing %s (APS5_PIPELINE_CACHE_NO_LOAD)\n", path.string().c_str());
+        else if (loadFromFile) load(initialData);
+        if (!skipLoad && !saving) std::fprintf(stderr, "[pipeline-cache] not saving to %s (APS5_PIPELINE_CACHE_NO_SAVE)\n", path.string().c_str());
     }
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = initialData.size();
@@ -151,7 +162,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (!path.empty()) saver = Libc::StartHostThread([this] { run(); });
+        if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -258,11 +269,12 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     settledBytes = initialData.size();
     settledFile = file.header;
     holdsFile = true;
+    loadedTotal.fetch_add(initialData.size(), std::memory_order_relaxed);
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
 void PipelineCache::save(bool final, bool waitForPipelines) try {
-    if (path.empty()) return;
+    if (path.empty() || !saving) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
@@ -283,6 +295,34 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+    }
+
+    auto lockPath = path;
+    lockPath += ".lock";
+    std::error_code lockError;
+#ifdef _WIN32
+    lockPath = ShaderRecompiler::NativeCachePath_nid_no_patch(lockPath, lockError);
+#endif
+    if (!lockError) std::filesystem::create_directories(lockPath.parent_path(), lockError);
+    if (lockError) {
+        std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
+        return;
+    }
+    std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
+    if (waitForPipelines && fileLock->Busy()) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (fileLock->Busy()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) break;
+            std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(SkippedSaveRetryMilliseconds)));
+            fileLock.emplace(lockPath, false);
+        }
+    }
+    if (!fileLock->Held()) {
+        if (!fileLock->Busy()) std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+        else if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
+        else skipped();
+        return;
     }
     const auto onDisk = readHeader();
     if (liveBytes == settledBytes && onDisk == settledFile) return;
@@ -455,6 +495,10 @@ std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, 
     if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != end) return std::nullopt;
     if (value > (std::numeric_limits<std::uint64_t>::max() >> shift)) return std::nullopt;
     return value << shift;
+}
+
+std::uint64_t PipelineCache::LoadedBytes() {
+    return loadedTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PipelineCache::PostponedSaves() {

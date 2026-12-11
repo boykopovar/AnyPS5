@@ -41,7 +41,7 @@ jobs:
           record() { jq --arg pr "$1" --arg h "$2" '.[$pr] = $h' "$state" > "$state.new" && mv "$state.new" "$state"; }
           shopt -s nullglob
           marker='<!-- pr-overlap -->'
-          unpinned() { sed -E 's#/blob/[0-9a-f]{40}/#/blob/main/#g'; }
+          unpinned() { sed -E 's#(\[L[0-9]+(-[0-9]+)?\]\(https://github\.com/[[:alnum:]_.-]+/[[:alnum:]_.-]+/blob/)[0-9a-f]{40}/#\1main/#g'; }
           retry() {
             local attempts=3 delay=1 n=1
             while :; do
