@@ -24,6 +24,8 @@ static_assert(sizeof(X509Extension) == 24);
 static_assert(offsetof(X509Extension, critical) == 8);
 static_assert(offsetof(X509Extension, value) == 16);
 
+}
+
 Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_patch* source) {
     auto* copy = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
     if (!copy) return nullptr;
@@ -59,7 +61,7 @@ Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_pa
     if (source->data) {
         if (source->length < 0) {
             ASN1_OBJECT_free_nid_postfix(copy);
-            throw std::invalid_argument("X509_EXTENSION_dup: negative object data length");
+            throw std::invalid_argument("OBJ_dup: negative object data length");
         }
         if (source->length != 0) {
             auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(source->length)));
@@ -75,6 +77,8 @@ Asn1Object_nid_no_patch* DuplicateObject_nid_no_patch(const Asn1Object_nid_no_pa
     }
     return copy;
 }
+
+namespace {
 
 Asn1String* DuplicateString_nid_no_patch(const Asn1String* source) {
     auto* copy = static_cast<Asn1String*>(calloc_nid_postfix(1, sizeof(Asn1String)));

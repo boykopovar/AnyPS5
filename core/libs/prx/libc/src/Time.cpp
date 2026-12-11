@@ -186,8 +186,10 @@ bool utcCalendarFields(std::int64_t time, GuestTm& result) {
 namespace {
 
 const bool timeZoneFixed = [] {
+    const int savedErrno = errno;
     if (std::getenv("TZ") == nullptr) ::setenv("TZ", ":/etc/localtime", 0);
     ::tzset();
+    errno = savedErrno;
     return true;
 }();
 
@@ -565,7 +567,9 @@ char** HostZoneNames() {
     _tzset();
     return _tzname;
 #else
+    const int savedErrno = errno;
     ::tzset();
+    errno = savedErrno;
     return ::tzname;
 #endif
 }
@@ -661,6 +665,12 @@ int64_t APS5_VABI time_nid_postfix(int64_t* timer) {
 int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
     std::int64_t micros{};
     ReadRealtimeMicroseconds(micros);
+    return micros;
+}
+
+std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
+    std::int64_t micros{};
+    if (!ReadRealtimeMicroseconds(micros)) throw std::runtime_error("steady_clock::now_v1_compat: host realtime read failed");
     return micros;
 }
 
@@ -784,8 +794,13 @@ GuestTm* APS5_VABI gmtime_nid_postfix(const int64_t* timer) {
 }
 
 int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
+    GuestTm guest{};
+    if (timeptr == nullptr || !GuestCopyIn_nid_no_patch(&guest, timeptr, sizeof(guest))) {
+        errno = EFAULT;
+        return -1;
+    }
     const ZoneScope zone;
-    std::tm host = toHostTm(*timeptr);
+    std::tm host = toHostTm(guest);
     if (host.tm_isdst > 0) {
         const auto local = utcSeconds(host);
         GuestTm early{};
@@ -818,7 +833,10 @@ int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
         std::int64_t time = 0;
         GuestTm normalized{};
         if (!timeOfLocalSeconds(approximate, time) || localtime_s_nid_postfix(&time, &normalized) == nullptr) return -1;
-        *timeptr = normalized;
+        if (!GuestCopyOut_nid_no_patch(timeptr, &normalized, sizeof(normalized))) {
+            errno = EFAULT;
+            return -1;
+        }
         return time;
     }
 #endif
@@ -837,7 +855,10 @@ int64_t APS5_VABI libc_mktime_nid_postfix(GuestTm* timeptr) {
     const int64_t time = static_cast<int64_t>(t) + moved;
     GuestTm normalized{};
     if (localtime_s_nid_postfix(&time, &normalized) == nullptr) return -1;
-    *timeptr = normalized;
+    if (!GuestCopyOut_nid_no_patch(timeptr, &normalized, sizeof(normalized))) {
+        errno = EFAULT;
+        return -1;
+    }
     return time;
 }
 
@@ -846,7 +867,11 @@ int64_t APS5_VABI mktime_nid_postfix(GuestTm* timeptr) {
 }
 
 int64_t APS5_VABI timelocal_nid_postfix(GuestTm* timeptr) {
-    if (timeptr != nullptr) timeptr->tm_isdst = -1;
+    const int unknownDaylight = -1;
+    if (timeptr != nullptr && !GuestCopyOut_nid_no_patch(&timeptr->tm_isdst, &unknownDaylight, sizeof(unknownDaylight))) {
+        errno = EFAULT;
+        return -1;
+    }
     return libc_mktime_nid_postfix(timeptr);
 }
 

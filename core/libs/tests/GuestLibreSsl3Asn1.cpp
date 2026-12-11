@@ -10,6 +10,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -102,6 +103,17 @@ template<typename TAction> static void RequireRejected(TAction action, std::sour
     Require(rejected && errno == 71, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, location);
+}
+
 static void TestGuestPointers() {
     auto* unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
     RequireRejected([&] { ASN1_STRING_get0_data_nid_postfix(unmapped); });
@@ -167,6 +179,15 @@ static void ProtectReadOnly(unsigned char* memory, std::size_t size) {
 #endif
 }
 
+static void ProtectNoAccess(unsigned char* memory, std::size_t size) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(memory, size, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(memory, size, PROT_NONE) == 0);
+#endif
+}
+
 static void UnmapPages(unsigned char* memory, std::size_t size) {
 #ifdef _WIN32
     static_cast<void>(size);
@@ -174,6 +195,25 @@ static void UnmapPages(unsigned char* memory, std::size_t size) {
 #else
     munmap(memory, size);
 #endif
+}
+
+static void TestCmpStopsAtMismatch() {
+    std::size_t page = 0;
+    unsigned char* memory = MapPages(page, 2);
+    ProtectNoAccess(memory + page, page);
+    unsigned char* edge = memory + page - 2;
+    edge[0] = 1;
+    edge[1] = 2;
+    unsigned char differs[4]{9, 2, 3, 4};
+    unsigned char matches[4]{1, 2, 3, 4};
+    Asn1String crossing{4, 4, edge, 0};
+    Asn1String first{4, 4, differs, 0};
+    Asn1String second{4, 4, matches, 0};
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&crossing, &first) < 0);
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&first, &crossing) > 0);
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&crossing, &second); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&second, &crossing); });
+    UnmapPages(memory, page * 2);
 }
 
 static Asn1Object_nid_no_patch* NewObject(int flags) {
@@ -184,7 +224,16 @@ static Asn1Object_nid_no_patch* NewObject(int flags) {
 }
 
 static void TestFreeGuestPointers() {
-    RequireRejected([] { ASN1_OCTET_STRING_free_nid_postfix(reinterpret_cast<Asn1String*>(std::uintptr_t{0x10})); });
+    RequireFault([] { ASN1_OCTET_STRING_free_nid_postfix(reinterpret_cast<Asn1String*>(std::uintptr_t{0x10})); });
+    auto* unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
+    unsigned char bytes[2]{1, 2};
+    Asn1String readable{2, 4, bytes, 0};
+    Asn1String unmappedData{2, 4, reinterpret_cast<unsigned char*>(std::uintptr_t{0x10}), 0};
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(unmapped, &readable); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&readable, unmapped); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&readable, &unmappedData); });
+    RequireFault([&] { ASN1_STRING_set_nid_postfix(unmapped, "x", 1); });
+    RequireFault([&] { ASN1_INTEGER_set_nid_postfix(unmapped, 1); });
     RequireRejected([] { ASN1_OBJECT_free_nid_postfix(reinterpret_cast<Asn1Object_nid_no_patch*>(std::uintptr_t{0x10})); });
 
     Asn1String* huge = NewInteger(0, 4, 0);
@@ -255,5 +304,6 @@ int main() {
     TestIntegerFree();
     TestGuestPointers();
     TestFreeGuestPointers();
+    TestCmpStopsAtMismatch();
     std::puts("libSceLibreSsl3 ASN.1 tests passed");
 }

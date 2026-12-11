@@ -1,6 +1,12 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libSceAmpr/include/Api.hpp"
+#include "SceTypes.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -233,13 +239,169 @@ void CheckRuns() {
     Require(!DescribeCommitted(edgeFirst, edgePages * page + Unit, true).whole && CommittedRanges(edgeFirst, edgePages * page + Unit, true) == edgeRun, "a run into an unallocated chunk was reported past its committed pages");
     std::puts("page-state block scans across 64-page, 512-page and sparse-chunk boundaries passed");
 }
+
+constexpr std::uint64_t AmmPage = 0x4000;
+constexpr std::int32_t AmmRead = 0x01;
+constexpr std::int32_t AmmReadWrite = 0x03;
+
+struct AmmCommands {
+    alignas(8) std::array<std::uint8_t, 4096> memory{};
+    Apr::CommandBufferObject buffer{};
+    std::uint64_t gatherState = 0;
+    std::uint64_t scatterState = 0;
+
+    AmmCommands() {
+        Require(sceAmprCommandBufferConstructor(&buffer) == 0 && sceAmprAprCommandBufferConstructor(&buffer, &gatherState, &scatterState) == 0 && sceAmprCommandBufferSetBuffer(&buffer, memory.data(), static_cast<std::uint32_t>(memory.size())) == 0, "cannot construct an AMM command buffer");
+    }
+
+    void Submit() {
+        std::uint32_t id = 0;
+        Require(sceAmprAmmSubmitCommandBuffer3(memory.data(), sceAmprCommandBufferGetCurrentOffset(&buffer), 0, &id) == 0 && sceAmprAmmWaitCommandBufferCompletion(id) == 0, "an AMM submission failed");
+    }
+};
+
+bool CachedAccess(std::uint64_t address, std::uint64_t bytes, bool writable) {
+    const bool accessible = Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), writable);
+    Require(!accessible || PageStateCachedForTest(address, bytes), "accessible AMM window pages were not cached");
+    const bool again = Accessible(reinterpret_cast<const void*>(address), static_cast<std::size_t>(bytes), writable);
+    Require(accessible == again, "two checks of the same AMM window pages disagree");
+    return accessible;
+}
+
+void RequireUnreadable(std::uint64_t address) {
+    std::array<std::byte, 16> copy{};
+    bool refused = false;
+    try {
+        Read(address, copy);
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    Require(refused, "a read of unmapped AMM window pages was not refused");
+}
+
+bool CheckMapperWindow() {
+    std::uintptr_t windowBase = 0;
+    std::size_t windowBytes = 0;
+    int windowError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &windowBytes, &windowError);
+    if (windowBase == 0) {
+        std::puts("no AMM window: skipped");
+        return false;
+    }
+    std::uint64_t start = 0;
+    std::uint64_t end = 0;
+    std::uint64_t multimapStart = 0;
+    std::uint64_t multimapEnd = 0;
+    Require(sceAmprAmmGetVirtualAddressRanges(&start, &end, &multimapStart, &multimapEnd) == 0 && start >= windowBase && multimapEnd <= windowBase + windowBytes, "the AMM ranges are outside the AMM window");
+    std::int64_t pool = -1;
+    std::int64_t direct = -1;
+    const auto directMemory = static_cast<std::int64_t>(sceKernelGetDirectMemorySize());
+    Require(sceAmprAmmGiveDirectMemory(0, directMemory, 4 * AmmPage, AmmPage, 1, &pool) == 0 && sceAmprAmmGiveDirectMemory(0, directMemory, AmmPage, AmmPage, 0, &direct) == 0, "cannot give the AMM direct memory");
+    const auto mapped = start + 64 * AmmPage;
+    const auto moved = start + 80 * AmmPage;
+    const auto prt = start + 96 * AmmPage;
+    const auto alias = multimapStart + 64 * AmmPage;
+    Require(!CachedAccess(mapped, 2 * AmmPage, false) && !CachedAccess(moved, AmmPage, false) && !CachedAccess(prt, 2 * AmmPage, false) && !CachedAccess(alias, AmmPage, false), "reserved AMM pages read as accessible");
+
+    AmmCommands map;
+    Require(sceAmprAmmCommandBufferMap(&map.buffer, mapped, 2 * AmmPage, 0, AmmReadWrite) == 0, "cannot record an AMM map");
+    map.Submit();
+    Require(CachedAccess(mapped, 2 * AmmPage, true), "an AMM map left its pages inaccessible");
+
+    AmmCommands protect;
+    Require(sceAmprAmmCommandBufferModifyProtect(&protect.buffer, mapped, AmmPage, AmmRead, 0x02) == 0, "cannot record an AMM protection change");
+    protect.Submit();
+    Require(CachedAccess(mapped, AmmPage, false) && !CachedAccess(mapped, AmmPage, true), "an AMM protection change kept a stale writable state");
+    Require(CachedAccess(mapped + AmmPage, AmmPage, true), "an AMM protection change forgot pages outside its range");
+
+    AmmCommands unmap;
+    Require(sceAmprAmmCommandBufferUnmap(&unmap.buffer, mapped, AmmPage) == 0, "cannot record an AMM unmap");
+    unmap.Submit();
+    Require(!CachedAccess(mapped, AmmPage, false), "an unmapped AMM page reads as accessible");
+    RequireUnreadable(mapped);
+    Require(CachedAccess(mapped + AmmPage, AmmPage, true), "an AMM unmap forgot pages outside its range");
+
+    AmmCommands mapDirect;
+    Require(sceAmprAmmCommandBufferMapDirect(&mapDirect.buffer, mapped, static_cast<std::uint64_t>(direct), AmmPage, 0, AmmReadWrite) == 0, "cannot record an AMM direct map");
+    mapDirect.Submit();
+    Require(CachedAccess(mapped, AmmPage, true), "an AMM direct map after an unmap reads as inaccessible");
+    *reinterpret_cast<volatile std::uint64_t*>(mapped) = 0x5a5a;
+
+    AmmCommands remap;
+    Require(sceAmprAmmCommandBufferRemap(&remap.buffer, moved, mapped, AmmPage, AmmRead) == 0, "cannot record an AMM remap");
+    remap.Submit();
+    Require(!CachedAccess(mapped, AmmPage, false), "the source of an AMM remap reads as accessible");
+    Require(CachedAccess(moved, AmmPage, false) && !CachedAccess(moved, AmmPage, true), "the target of an AMM remap does not read as read-only");
+    Require(*reinterpret_cast<volatile std::uint64_t*>(moved) == 0x5a5a, "an AMM remap lost the page contents");
+
+    AmmCommands multimap;
+    Require(sceAmprAmmCommandBufferMultiMap(&multimap.buffer, alias, moved, AmmPage, AmmReadWrite) == 0, "cannot record an AMM alias map");
+    multimap.Submit();
+    Require(CachedAccess(alias, AmmPage, true) && *reinterpret_cast<volatile std::uint64_t*>(alias) == 0x5a5a, "an AMM alias view reads as inaccessible");
+    Require(CachedAccess(moved, AmmPage, false) && !CachedAccess(moved, AmmPage, true), "an AMM alias map changed the state of its source");
+    AmmCommands unmapAlias;
+    Require(sceAmprAmmCommandBufferUnmap(&unmapAlias.buffer, alias, AmmPage) == 0, "cannot record an AMM alias unmap");
+    unmapAlias.Submit();
+    Require(!CachedAccess(alias, AmmPage, false) && CachedAccess(moved, AmmPage, false), "an AMM alias unmap kept the alias or lost its source");
+
+    AmmCommands reserve;
+    Require(sceAmprAmmCommandBufferMapAsPrt(&reserve.buffer, prt, 2 * AmmPage) == 0, "cannot record an AMM PRT map");
+    reserve.Submit();
+    Require(CachedAccess(prt, 2 * AmmPage, false) && !CachedAccess(prt, 2 * AmmPage, true), "AMM PRT zero pages do not read as read-only");
+    AmmCommands back;
+    Require(sceAmprAmmCommandBufferAllocatePaForPrt(&back.buffer, prt, AmmPage, 0, AmmReadWrite) == 0, "cannot record an AMM PRT backing");
+    back.Submit();
+    Require(CachedAccess(prt, AmmPage, true) && !CachedAccess(prt + AmmPage, AmmPage, true), "backing AMM PRT pages kept their zero-page state");
+    AmmCommands unback;
+    Require(sceAmprAmmCommandBufferUnmapToPrt(&unback.buffer, prt, AmmPage) == 0, "cannot record an AMM PRT unbacking");
+    unback.Submit();
+    Require(CachedAccess(prt, AmmPage, false) && !CachedAccess(prt, AmmPage, true), "unbacking AMM PRT pages kept their writable state");
+    AmmCommands release;
+    Require(sceAmprAmmCommandBufferUnmap(&release.buffer, prt, 2 * AmmPage) == 0 && sceAmprAmmCommandBufferUnmap(&release.buffer, moved, AmmPage) == 0 && sceAmprAmmCommandBufferUnmap(&release.buffer, mapped + AmmPage, AmmPage) == 0, "cannot record the AMM releases");
+    release.Submit();
+    Require(!CachedAccess(prt, 2 * AmmPage, false) && !CachedAccess(moved, AmmPage, false) && !CachedAccess(mapped + AmmPage, AmmPage, false), "released AMM pages read as accessible");
+    RequireUnreadable(moved);
+    std::puts("AMM window page states: cached, and forgotten by map, protect, unmap, direct map, remap, alias map and unmap, PRT map, backing and unbacking");
+    return true;
+}
+
+int CheckHostRegion() {
+    constexpr std::size_t page = 4096;
+    auto* block = static_cast<std::byte*>(HeapAlloc(GetProcessHeap(), 0, 4 * page));
+    Require(block != nullptr, "cannot allocate a host-region fixture");
+    auto* readable = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(block) + page - 1) & ~static_cast<std::uintptr_t>(page - 1));
+    auto* reserved = readable + page;
+    if (!GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(readable), 2 * page)) {
+        HeapFree(GetProcessHeap(), 0, block);
+        std::puts("the process heap is outside the guest arena's host regions");
+        return 77;
+    }
+    Require(VirtualFree(reserved, page, MEM_DECOMMIT) != FALSE, "cannot decommit the host-region fixture");
+    const bool accessible = Accessible(readable, page, true);
+    const bool decommitted = !Accessible(reserved, page);
+    Require(VirtualAlloc(reserved, page, MEM_COMMIT, PAGE_READWRITE) == reserved, "cannot commit the host-region fixture");
+    const bool committed = Accessible(reserved, page, true);
+    DWORD original = 0;
+    Require(VirtualProtect(readable, page, PAGE_NOACCESS, &original) != FALSE, "cannot protect the host-region fixture");
+    const bool hidden = !Accessible(readable, page);
+    Require(VirtualProtect(readable, page, original, &original) != FALSE, "cannot restore the host-region fixture");
+    HeapFree(GetProcessHeap(), 0, block);
+    Require(accessible, "a committed host-region page was inaccessible");
+    Require(decommitted, "a decommitted host-region page was accessible");
+    Require(committed, "a host-region page committed again kept its inaccessible state");
+    Require(hidden, "a host-region page made no-access kept its accessible state");
+    std::puts("page states of host regions in the guest arena follow protection changes");
+    return 0;
+}
 }
 
 int main(int argc, char** argv) {
     try {
         Require(GuestArena::GuestArenaAvailable_nid_postfix(), "page-state fixture needs the guest arena");
+        if (argc == 2 && std::string_view(argv[1]) == "--host-region") return CheckHostRegion();
         if (argc == 2 && std::string_view(argv[1]) == "--metadata") CheckMetadata();
         else if (argc == 2 && std::string_view(argv[1]) == "--runs") CheckRuns();
+        else if (argc == 2 && std::string_view(argv[1]) == "--mapper-window") return CheckMapperWindow() ? 0 : 77;
         else CheckBoundaries();
         return 0;
     } catch (const std::exception& error) {
