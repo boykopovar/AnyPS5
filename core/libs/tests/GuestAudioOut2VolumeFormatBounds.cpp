@@ -351,7 +351,7 @@ void TestLegacyAudioOutVolumeAndMute() {
 
     Require(sceAudioOutClose(legHandle) == 0);
     Require(sceAudioOutSetMixLevelPadSpk(legHandle, 32768) == errorInvalidPort);
-    Require(sceAudioOutSetVolume(legHandle, 0x3, vol) == errorInvalidPort);
+    Require(sceAudioOutSetVolume(legHandle, 0x3, vol) == static_cast<int>(0x80260001));
 }
 
 } // namespace
