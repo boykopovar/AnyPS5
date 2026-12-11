@@ -1375,8 +1375,11 @@ void budgetTests(const Device& device) {
     options.budgetBytes = 16u * TextureService::PageBytes;
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Require(service.Totals().pinnedBytes == 40u * TextureService::PageBytes, "pinned bytes do not count one surface per image");
     service.Revalidate(recorder);
     Require(service.Totals().evicted == 0u, "entries used by the open batch were evicted");
@@ -1385,6 +1388,7 @@ void budgetTests(const Device& device) {
     service.Revalidate(recorder);
     const auto counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes, "budget eviction did not drop the oldest idle entries down to three quarters of the budget: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "budget eviction did not keep the 12 most recently served entries");
     const auto pending = fixture.table->Heap().PendingReleases();
     recorder.Sync();
     service.Publish(recorder);
@@ -1405,8 +1409,11 @@ void liveBudgetTests(const Device& device) {
     options.budgetSource = [&live] { return live; };
     options.idleSubmits = 1u;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
-    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 40u))};
-    service.Serve(served, recorder);
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 28u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> newer{service.Register(fixture.Registration(28u, 12u))};
+    service.Serve(newer, recorder);
     Advance(recorder);
     Advance(recorder);
     service.Revalidate(recorder);
@@ -1416,6 +1423,7 @@ void liveBudgetTests(const Device& device) {
     service.Revalidate(recorder);
     counts = service.Totals();
     Require(counts.evicted == 28u && counts.pinnedBytes == 12u * TextureService::PageBytes && counts.budgetBytes == live, "a smaller live budget did not evict the oldest idle entries down to three quarters of it: " + std::to_string(counts.evicted) + " evicted, " + std::to_string(counts.pinnedBytes) + " bytes pinned");
+    for (std::uint32_t record = 0; record < 40u; ++record) Require(service.Find(fixture.Key(record)).has_value() == (record >= 28u), "a smaller live budget did not keep the 12 most recently served entries");
     live = 0u;
     service.Revalidate(recorder);
     Require(service.Totals().budgetBytes == 16u * TextureService::PageBytes, "a live budget source with no reading did not keep the last budget");
