@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <mutex>
 #include <memory>
+#include <queue>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,6 +27,10 @@
 namespace {
 
 using namespace AudioPropagation;
+
+constexpr std::uint32_t RoomAttribute = 0x20000;
+constexpr std::uint32_t PortalRoomsAttribute = 0x10001;
+constexpr std::uint32_t PortalOpennessAttribute = 1;
 
 constexpr std::uint64_t SystemMagic = [] {
     constexpr char text[] = "APSYSTEM";
@@ -59,6 +64,8 @@ enum class Kind { Room, Portal, Source, Material, Path };
 struct Object {
     Kind kind;
     AudioPropagationHandle system;
+    AudioPropagationHandle parentSource = 0;
+    std::uint32_t pathSlot = 0;
 };
 
 struct PathState {
@@ -93,6 +100,25 @@ struct SourceRender {
     std::uint64_t written = 0;
 };
 
+struct SystemAttributes {
+    std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+    std::array<float, 3> direction{0.0f, 0.0f, 1.0f};
+    AudioPropagationHandle room = 0;
+};
+
+struct SourceState {
+    SourceInfo info{};
+    std::vector<AudioPropagationHandle> pathHandles;
+    std::vector<PathState> paths;
+    std::vector<PathRender> pathRenders;
+};
+
+struct PortalAttributes {
+    std::array<AudioPropagationHandle, 2> rooms{0, 0};
+    std::array<float, 3> position{0.0f, 0.0f, 0.0f};
+    float openness = 1.0f;
+};
+
 struct Registry {
     std::mutex mutex;
     std::unordered_set<AudioPropagationHandle> systems;
@@ -101,12 +127,12 @@ struct Registry {
     std::unordered_map<AudioPropagationHandle, std::shared_ptr<SystemLockState>> systemLocks;
     std::unordered_map<AudioPropagationHandle, Object> objects;
     std::unordered_map<AudioPropagationHandle, Object> orphans;
-    std::unordered_map<AudioPropagationHandle, std::array<AudioPropagationHandle, MaxPaths>> sourcePaths;
-    std::unordered_map<AudioPropagationHandle, SourceInfo> sourceInfos;
-    std::unordered_map<AudioPropagationHandle, PathState> paths;
+    std::unordered_map<AudioPropagationHandle, SourceState> sources;
     std::unordered_map<AudioPropagationHandle, std::array<float, 6>> materials;
     std::unordered_map<AudioPropagationHandle, SourceRender> sourceRenders;
-    std::unordered_map<AudioPropagationHandle, PathRender> pathRenders;
+    std::unordered_map<AudioPropagationHandle, SystemAttributes> systemAttrs;
+    std::unordered_map<AudioPropagationHandle, PortalAttributes> portalAttrs;
+    std::unordered_map<AudioPropagationHandle, AudioPropagationHandle> sourceRooms;
     std::mutex reportMutex;
     std::condition_variable reportChanged;
     std::array<std::array<ReportRegistration, 8>, 2> reportHandlers{};
@@ -167,21 +193,38 @@ void requireDescriptor(const AudioPropagationStructDescriptor* desc, std::uint32
     require(copyGuestIn(copy, desc) && copy.id == id && copy.size == size, function);
 }
 
-std::vector<Attribute> requireAttributes(const Attribute* attributes, std::uint32_t count, const char* function) {
+template <typename Callback>
+void withValidatedAttributes(const Attribute* attributes, std::uint32_t count, const char* function, Callback&& onAllValidated) {
     require(count == 0 || attributes != nullptr, function);
-    constexpr std::uint32_t Chunk = 2048;
-    std::vector<Attribute> copied;
-    for (std::uint32_t done = 0; done < count;) {
-        const std::uint32_t step = std::min(Chunk, count - done);
-        copied.resize(done + step);
-        const int savedErrno = errno;
-        const bool read = GuestCopyIn_nid_no_patch(copied.data() + done, attributes + done, step * sizeof(Attribute));
-        errno = savedErrno;
-        require(read, function);
-        done += step;
+    constexpr std::uint32_t kStackCap = 64;
+    std::array<Attribute, kStackCap> stackAttrs{};
+    std::vector<Attribute> heapAttrs;
+    const Attribute* validated = nullptr;
+    if (count <= kStackCap) {
+        if (count != 0) {
+            const int savedErrno = errno;
+            const bool read = GuestCopyIn_nid_no_patch(stackAttrs.data(), attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
+            errno = savedErrno;
+            require(read, function);
+        }
+        validated = stackAttrs.data();
+    } else {
+        constexpr std::uint32_t Chunk = 2048;
+        for (std::uint32_t done = 0; done < count;) {
+            const std::uint32_t step = std::min(Chunk, count - done);
+            heapAttrs.resize(done + step);
+            const int savedErrno = errno;
+            const bool read = GuestCopyIn_nid_no_patch(heapAttrs.data() + done, attributes + done, step * sizeof(Attribute));
+            errno = savedErrno;
+            require(read, function);
+            done += step;
+        }
+        validated = heapAttrs.data();
     }
-    for (const auto& attribute : copied) require(attribute.value != nullptr && attribute.valueSize != 0, function);
-    return copied;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        require(validated[index].value != nullptr && validated[index].valueSize != 0, function);
+    }
+    onAllValidated(validated, count);
 }
 
 bool liveSystem(Registry& state, AudioPropagationHandle system) {
@@ -199,12 +242,17 @@ const Object& requireObject(Registry& state, AudioPropagationHandle handle, Kind
     return found->second;
 }
 
-AudioPropagationHandle createObjectLocked(Registry& state, AudioPropagationHandle system, Kind kind, AudioPropagationHandle* out, const char* function) {
+bool isRoomInSystem(const Registry& state, AudioPropagationHandle room, AudioPropagationHandle system) {
+    const auto found = state.objects.find(room);
+    return found != state.objects.end() && found->second.kind == Kind::Room && found->second.system == system;
+}
+
+AudioPropagationHandle createObjectLocked(Registry& state, AudioPropagationHandle system, Kind kind, AudioPropagationHandle* out, const char* function, AudioPropagationHandle parentSource = 0, std::uint32_t pathSlot = 0) {
     require(out != nullptr, function);
     requireSystem(state, system, function);
     const auto handle = state.next++;
     if (!copyGuestOut(out, handle)) return 0;
-    state.objects.emplace(handle, Object{kind, system});
+    state.objects.emplace(handle, Object{kind, system, parentSource, pathSlot});
     return handle;
 }
 
@@ -224,14 +272,30 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
     }
     require(requireObject(state, handle, kind, function).system == system, function);
     if (kind == Kind::Source) {
-        for (const auto path : state.sourcePaths.at(handle)) {
-            state.paths.erase(path);
-            state.pathRenders.erase(path);
-            state.objects.erase(path);
+        const auto sourceIt = state.sources.find(handle);
+        if (sourceIt != state.sources.end()) {
+            for (const auto path : sourceIt->second.pathHandles) {
+                state.objects.erase(path);
+            }
+            state.sources.erase(sourceIt);
         }
-        state.sourcePaths.erase(handle);
-        state.sourceInfos.erase(handle);
         state.sourceRenders.erase(handle);
+        state.sourceRooms.erase(handle);
+    }
+    if (kind == Kind::Portal) {
+        state.portalAttrs.erase(handle);
+    }
+    if (kind == Kind::Room) {
+        std::erase_if(state.sourceRooms, [&](const auto& entry) { return entry.second == handle; });
+        const auto sysAttrIt = state.systemAttrs.find(system);
+        if (sysAttrIt != state.systemAttrs.end() && sysAttrIt->second.room == handle) {
+            sysAttrIt->second.room = 0;
+        }
+        for (auto& [portalHandle, pAttr] : state.portalAttrs) {
+            for (auto& roomHandle : pAttr.rooms) {
+                if (roomHandle == handle) roomHandle = 0;
+            }
+        }
     }
     state.objects.erase(handle);
 }
@@ -245,7 +309,7 @@ void requireNoPropagation(bool none, const char* function) {
     if (!none) throw std::runtime_error(std::string(function) + ": rays or audio paths are outside the no-propagation model");
 }
 
-SourceInfo DefaultSourceInfo(AudioPropagationHandle system) {
+SourceInfo DefaultSourceInfo(AudioPropagationHandle system, std::uint32_t pathCapacity) {
     SourceInfo info{};
     info.system = system;
     info.direction[2] = 1.0f;
@@ -257,7 +321,7 @@ SourceInfo DefaultSourceInfo(AudioPropagationHandle system) {
     info.attribute3Values[1] = 30.0f;
     info.attribute3Values[2] = 0.7f;
     info.attribute3Values[3] = 270.0f;
-    info.pathCapacity = MaxPaths;
+    info.pathCapacity = pathCapacity;
     return info;
 }
 
@@ -289,8 +353,7 @@ struct PathResult {
 
 static_assert(offsetof(AudioPath, flags) == offsetof(AudioPath, pointCount) + sizeof(std::uint32_t));
 
-PathState validatedPath(Registry& state, AudioPropagationHandle path, const AudioPath* data, float gain, const char* function) {
-    const auto system = requireObject(state, path, Kind::Path, function).system;
+PathState validatedPathForSystem(Registry& state, AudioPropagationHandle system, const AudioPath* data, float gain, const char* function) {
     AudioPath replacement{};
     require(data != nullptr && copyGuestIn(replacement, data), function);
     requireDescriptor(&replacement.desc, PathId, sizeof(AudioPath), function);
@@ -378,43 +441,35 @@ float coneGain(const SourceInfo& info, const float* toward) {
     return info.attribute3Values[0] + t * (info.attribute3Values[2] - info.attribute3Values[0]);
 }
 
-void computePathRender(Registry& state, AudioPropagationHandle path, const PathState& updated) {
-    auto& render = state.pathRenders[path];
+PathRender buildPathRender(const Registry& state, const SourceState& sourceState, std::uint32_t slot, AudioPropagationHandle systemHandle, const PathState& updated) {
+    PathRender render = sourceState.pathRenders[slot];
     const auto& data = updated.data;
     render.active = false;
     render.unsupported = nullptr;
     render.filtered = false;
     if (updated.gain <= 0.0f || data.pointCount == 0 || (data.flags & PathInvalid) != 0) {
         render.target = {};
-        return;
+        return render;
     }
     render.active = true;
     if ((data.flags & PathPortal) != 0) {
         render.unsupported = "a portal path";
-        return;
+        return render;
     }
     if (data.pointCount != 3) {
         render.unsupported = "a path without exactly three points";
-        return;
+        return render;
     }
     if (data.points[0].material != 0 || data.points[2].material != 0 || data.points[1].material == 0) {
         render.unsupported = "a path whose middle point has no material or whose end points have one";
-        return;
+        return render;
     }
-    AudioPropagationHandle owner = 0;
-    for (const auto& [source, handles] : state.sourcePaths) {
-        if (std::find(handles.begin(), handles.end(), path) != handles.end()) {
-            owner = source;
-            break;
-        }
-    }
-    require(owner != 0, __func__);
-    const auto& info = state.sourceInfos.at(owner);
+    const auto& info = sourceState.info;
     if (info.attribute2Mode > 5) {
         render.unsupported = "a rolloff model above 5";
-        return;
+        return render;
     }
-    const auto& system = *reinterpret_cast<const SystemState*>(state.objects.at(path).system);
+    const auto& system = *reinterpret_cast<const SystemState*>(systemHandle);
     float length = 0.0f;
     float gain = updated.gain;
     for (std::uint32_t index = 0; index < data.pointCount; ++index) {
@@ -452,6 +507,36 @@ void computePathRender(Registry& state, AudioPropagationHandle path, const PathS
         for (auto& component : v) component /= norm;
     }
     render.target = {gain, -v[0] * gain, v[1] * gain, v[2] * gain};
+    return render;
+}
+
+struct PreparedPathUpdate {
+    std::uint32_t slot = 0;
+    PathState state{};
+    PathRender render{};
+};
+
+void commitPathUpdate(SourceState& sourceState, const PreparedPathUpdate& update) {
+    sourceState.paths[update.slot] = update.state;
+    sourceState.pathRenders[update.slot] = update.render;
+}
+
+std::vector<PreparedPathUpdate> prepareCalculatedPaths(const Registry& state, AudioPropagationHandle source, AudioPropagationHandle system, const std::vector<AudioPath>& computed) {
+    const auto& sourceState = state.sources.at(source);
+    const auto capacity = static_cast<std::uint32_t>(sourceState.pathHandles.size());
+    std::vector<PreparedPathUpdate> prepared(capacity);
+    for (std::uint32_t slot = 0; slot < capacity; ++slot) {
+        PathState updated{};
+        if (slot < computed.size()) {
+            updated.data = computed[slot];
+            updated.gain = 1.0f;
+        } else {
+            updated.data.desc = {PathId, sizeof(AudioPath)};
+            updated.data.flags = PathInvalid;
+        }
+        prepared[slot] = {slot, updated, buildPathRender(state, sourceState, slot, system, updated)};
+    }
+    return prepared;
 }
 
 }
@@ -554,21 +639,21 @@ std::int32_t APS5_VABI sceAudioPropagationSystemDestroy(AudioPropagationHandle s
     std::lock_guard lock(state.mutex);
     const auto lockFound = state.systemLocks.find(system);
     if (lockFound == state.systemLocks.end() || lockFound->second != systemLock || !liveSystem(state, system)) return ErrorInvalidHandle;
-    std::erase_if(state.paths, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
-    std::erase_if(state.sourcePaths, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
-    std::erase_if(state.sourceInfos, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
+    std::erase_if(state.sources, [&](const auto& entry) { return entry.second.info.system == system; });
     std::erase_if(state.sourceRenders, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
-    std::erase_if(state.pathRenders, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
     std::erase_if(state.materials, [&](const auto& entry) { return state.objects.at(entry.first).system == system; });
     std::erase_if(state.objects, [&](const auto& entry) {
         if (entry.second.system != system) return false;
         if (entry.second.kind != Kind::Path) state.orphans.insert(entry);
+        if (entry.second.kind == Kind::Source) state.sourceRooms.erase(entry.first);
+        if (entry.second.kind == Kind::Portal) state.portalAttrs.erase(entry.first);
         return true;
     });
     const auto& configuration = *reinterpret_cast<const SystemState*>(system);
     state.systemIndices[configuration.index] = false;
     std::erase(state.systemOrder, system);
     state.systemLocks.erase(system);
+    state.systemAttrs.erase(system);
     reinterpret_cast<SystemState*>(system)->magic = 0;
     state.systems.erase(system);
     return 0;
@@ -578,7 +663,29 @@ std::int32_t APS5_VABI sceAudioPropagationSystemSetAttributes(AudioPropagationHa
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     requireSystem(state, system, __func__);
-    requireAttributes(attributes, count, __func__);
+    withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
+        auto& sysAttr = state.systemAttrs[system];
+        for (std::uint32_t index = 0; index < validatedCount; ++index) {
+            const auto& attribute = validated[index];
+            if (attribute.id == 0 && attribute.valueSize >= 12) {
+                float pos[3]{};
+                if (GuestCopyIn_nid_no_patch(pos, attribute.value, sizeof(pos))) {
+                    sysAttr.position = {pos[0], pos[1], pos[2]};
+                }
+            } else if (attribute.id == 1 && attribute.valueSize >= 12) {
+                float dir[3]{};
+                if (GuestCopyIn_nid_no_patch(dir, attribute.value, sizeof(dir))) {
+                    sysAttr.direction = {dir[0], dir[1], dir[2]};
+                }
+            } else if (attribute.id == RoomAttribute && attribute.valueSize == sizeof(AudioPropagationHandle)) {
+                AudioPropagationHandle room = 0;
+                if (copyGuestIn(room, static_cast<const AudioPropagationHandle*>(attribute.value)) &&
+                    (room == 0 || isRoomInSystem(state, room, system))) {
+                    sysAttr.room = room;
+                }
+            }
+        }
+    });
     return 0;
 }
 
@@ -644,7 +751,12 @@ std::int32_t APS5_VABI sceAudioPropagationPortalCreate(AudioPropagationHandle sy
     auto& state = registry();
     std::lock_guard lock(state.mutex);
     for (const auto room : localParams.rooms) require(requireObject(state, room, Kind::Room, __func__).system == system, __func__);
-    return createObjectLocked(state, system, Kind::Portal, outPortal, __func__) != 0 ? 0 : ErrorNullPointer;
+    const auto handle = createObjectLocked(state, system, Kind::Portal, outPortal, __func__);
+    if (handle == 0) return ErrorNullPointer;
+    PortalAttributes portalAttr{};
+    portalAttr.rooms = {localParams.rooms[0], localParams.rooms[1]};
+    state.portalAttrs[handle] = portalAttr;
+    return 0;
 }
 
 std::int32_t APS5_VABI sceAudioPropagationPortalDestroy(AudioPropagationHandle system, AudioPropagationHandle portal) {
@@ -655,8 +767,30 @@ std::int32_t APS5_VABI sceAudioPropagationPortalDestroy(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationPortalSetAttributes(AudioPropagationHandle portal, const Attribute* attributes, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireObject(state, portal, Kind::Portal, __func__);
-    requireAttributes(attributes, count, __func__);
+    const auto& obj = requireObject(state, portal, Kind::Portal, __func__);
+    withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
+        auto& portalAttr = state.portalAttrs[portal];
+        for (std::uint32_t index = 0; index < validatedCount; ++index) {
+            const auto& attribute = validated[index];
+            if (attribute.id == 0 && attribute.valueSize >= 12) {
+                float pos[3]{};
+                if (GuestCopyIn_nid_no_patch(pos, attribute.value, sizeof(pos))) {
+                    portalAttr.position = {pos[0], pos[1], pos[2]};
+                }
+            } else if (attribute.id == PortalOpennessAttribute && attribute.valueSize == sizeof(float)) {
+                float val = 1.0f;
+                if (copyGuestIn(val, static_cast<const float*>(attribute.value)) && std::isfinite(val)) {
+                    portalAttr.openness = std::clamp(val, 0.0f, 1.0f);
+                }
+            } else if (attribute.id == PortalRoomsAttribute && attribute.valueSize == sizeof(portalAttr.rooms)) {
+                std::array<AudioPropagationHandle, 2> rooms{};
+                if (copyGuestIn(rooms, static_cast<const decltype(rooms)*>(attribute.value)) &&
+                    std::all_of(rooms.begin(), rooms.end(), [&](AudioPropagationHandle room) { return isRoomInSystem(state, room, obj.system); })) {
+                    portalAttr.rooms = rooms;
+                }
+            }
+        }
+    });
     return 0;
 }
 
@@ -664,30 +798,33 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
     require(outSource != nullptr, __func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
+    requireSystem(state, system, __func__);
+    const auto capacity = reinterpret_cast<const SystemState*>(system)->pathCapacityPerSource;
     AudioPropagationHandle source = 0;
     createObjectLocked(state, system, Kind::Source, &source, __func__);
     if (!copyGuestOut(outSource, source)) {
         state.objects.erase(source);
         return ErrorNullPointer;
     }
-    std::array<AudioPropagationHandle, MaxPaths> handles{};
+    SourceState created{};
+    created.info = DefaultSourceInfo(system, capacity);
+    created.pathHandles.resize(capacity);
+    created.paths.resize(capacity);
+    created.pathRenders.resize(capacity);
+    std::uint32_t builtCount = 0;
     try {
-        for (auto& handle : handles) {
-            createObjectLocked(state, system, Kind::Path, &handle, __func__);
-            PathState path{};
-            path.data.desc = {PathId, sizeof(AudioPath)};
-            path.data.flags = PathInvalid;
-            state.paths.emplace(handle, path);
+        for (; builtCount < capacity; ++builtCount) {
+            auto& handle = created.pathHandles[builtCount];
+            createObjectLocked(state, system, Kind::Path, &handle, __func__, source, builtCount);
+            created.paths[builtCount].data.desc = {PathId, sizeof(AudioPath)};
+            created.paths[builtCount].data.flags = PathInvalid;
         }
-        state.sourcePaths.emplace(source, handles);
-        state.sourceInfos.emplace(source, DefaultSourceInfo(system));
+        state.sources.emplace(source, std::move(created));
     } catch (...) {
-        for (const auto handle : handles) {
-            state.paths.erase(handle);
-            state.objects.erase(handle);
+        for (std::uint32_t idx = 0; idx < builtCount; ++idx) {
+            state.objects.erase(created.pathHandles[idx]);
         }
-        state.sourceInfos.erase(source);
-        state.sourcePaths.erase(source);
+        state.sources.erase(source);
         state.objects.erase(source);
         throw;
     }
@@ -702,30 +839,42 @@ std::int32_t APS5_VABI sceAudioPropagationSourceDestroy(AudioPropagationHandle s
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAttributes(AudioPropagationHandle source, const Attribute* attributes, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireObject(state, source, Kind::Source, __func__);
-    const auto copied = requireAttributes(attributes, count, __func__);
-    SourceInfo updated = state.sourceInfos.at(source);
-    for (const auto& attribute : copied) require(StoreSourceAttribute(updated, attribute), __func__);
-    state.sourceInfos.at(source) = updated;
-    for (const auto& attribute : copied) {
-        if (attribute.id != 4 || attribute.valueSize != sizeof(PcmRecord)) continue;
-        PcmRecord pcm{};
-        require(GuestCopyIn_nid_no_patch(&pcm, attribute.value, sizeof(pcm)), __func__);
-        const auto frame = reinterpret_cast<const SystemState*>(state.objects.at(source).system)->frameSamples;
-        auto& render = state.sourceRenders[source];
-        render.pending.assign(frame, 0.0f);
-        render.pendingType = pcm.type;
-        render.hasPending = true;
-        if (pcm.data == nullptr || pcm.type > 1) continue;
-        if (pcm.type == 1) {
-            std::vector<std::int16_t> raw(std::min<std::size_t>(frame, pcm.sizeBytes / 2));
-            if (!raw.empty() && !GuestCopyIn_nid_no_patch(raw.data(), pcm.data, raw.size() * 2)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
-            for (std::size_t n = 0; n < raw.size(); ++n) render.pending[n] = raw[n] / 32767.0f;
-        } else {
-            const std::size_t samples = std::min<std::size_t>(frame, pcm.sizeBytes / 4);
-            if (samples != 0 && !GuestCopyIn_nid_no_patch(render.pending.data(), pcm.data, samples * 4)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+    const auto system = requireObject(state, source, Kind::Source, __func__).system;
+    auto& sourceState = state.sources.at(source);
+    withValidatedAttributes(attributes, count, __func__, [&](const Attribute* validated, std::uint32_t validatedCount) {
+        SourceInfo updated = sourceState.info;
+        for (std::uint32_t index = 0; index < validatedCount; ++index) {
+            require(StoreSourceAttribute(updated, validated[index]), __func__);
         }
-    }
+        sourceState.info = updated;
+        for (std::uint32_t index = 0; index < validatedCount; ++index) {
+            const auto& attribute = validated[index];
+            if (attribute.id == RoomAttribute && attribute.valueSize == sizeof(AudioPropagationHandle)) {
+                AudioPropagationHandle room = 0;
+                if (copyGuestIn(room, static_cast<const AudioPropagationHandle*>(attribute.value)) &&
+                    (room == 0 || isRoomInSystem(state, room, system))) {
+                    state.sourceRooms[source] = room;
+                }
+            }
+            if (attribute.id != 4 || attribute.valueSize != sizeof(PcmRecord)) continue;
+            PcmRecord pcm{};
+            require(GuestCopyIn_nid_no_patch(&pcm, attribute.value, sizeof(pcm)), __func__);
+            const auto frame = reinterpret_cast<const SystemState*>(system)->frameSamples;
+            auto& render = state.sourceRenders[source];
+            render.pending.assign(frame, 0.0f);
+            render.pendingType = pcm.type;
+            render.hasPending = true;
+            if (pcm.data == nullptr || pcm.type > 1) continue;
+            if (pcm.type == 1) {
+                std::vector<std::int16_t> raw(std::min<std::size_t>(frame, pcm.sizeBytes / 2));
+                if (!raw.empty() && !GuestCopyIn_nid_no_patch(raw.data(), pcm.data, raw.size() * 2)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+                for (std::size_t n = 0; n < raw.size(); ++n) render.pending[n] = raw[n] / 32767.0f;
+            } else {
+                const std::size_t samples = std::min<std::size_t>(frame, pcm.sizeBytes / 4);
+                if (samples != 0 && !GuestCopyIn_nid_no_patch(render.pending.data(), pcm.data, samples * 4)) throw std::runtime_error(std::string(__func__) + ": the source PCM could not be read");
+            }
+        }
+    });
     return 0;
 }
 
@@ -735,7 +884,8 @@ std::int32_t APS5_VABI sceAudioPropagationSourceGetAudioPathCount(AudioPropagati
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     require(count != nullptr, __func__);
-    if (!copyGuestOut(count, static_cast<std::uint32_t>(MaxPaths))) return ErrorNullPointer;
+    const auto capacity = static_cast<std::uint32_t>(state.sources.at(source).pathHandles.size());
+    if (!copyGuestOut(count, capacity)) return ErrorNullPointer;
     return 0;
 }
 
@@ -745,8 +895,9 @@ std::int32_t APS5_VABI sceAudioPropagationSourceGetAudioPath(AudioPropagationHan
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (!outPath) return ErrorNullPointer;
-    if (index >= MaxPaths) return ErrorInvalidArgument;
-    if (!copyGuestOut(outPath, state.sourcePaths.at(source)[index])) return ErrorNullPointer;
+    const auto& owned = state.sources.at(source).pathHandles;
+    if (index >= owned.size()) return ErrorInvalidArgument;
+    if (!copyGuestOut(outPath, owned[index])) return ErrorNullPointer;
     return 0;
 }
 
@@ -763,10 +914,12 @@ std::int32_t APS5_VABI sceAudioPropagationSourceQueryAudioPaths(AudioPropagation
 std::int32_t APS5_VABI sceAudioPropagationPathGetNumPoints(AudioPropagationHandle path, std::uint32_t* count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    if (state.objects.find(path) == state.objects.end()) return ErrorInvalidHandle;
-    requireObject(state, path, Kind::Path, __func__);
+    const auto found = state.objects.find(path);
+    if (found == state.objects.end()) return ErrorInvalidHandle;
+    require(found->second.kind == Kind::Path && liveSystem(state, found->second.system), __func__);
     require(count != nullptr, __func__);
-    if (!copyGuestOut(count, state.paths.at(path).data.pointCount)) return ErrorNullPointer;
+    const auto& sourceState = state.sources.at(found->second.parentSource);
+    if (!copyGuestOut(count, sourceState.paths[found->second.pathSlot].data.pointCount)) return ErrorNullPointer;
     return 0;
 }
 
@@ -798,37 +951,161 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropaga
         return 0;
     }
     if (rayCount != 6 || reflectionOrder == 0 || pathCount == 0) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
+    auto* outputs = static_cast<std::byte*>(paths);
+    for (std::uint32_t index = 0; index < pathCount; ++index) {
+        AudioPropagationStructDescriptor desc{};
+        require(copyGuestIn(desc, reinterpret_cast<const AudioPropagationStructDescriptor*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, desc))), __func__);
+        requireDescriptor(&desc, PathId, sizeof(AudioPath), __func__);
+    }
+
+    const AudioPropagationHandle system = found->second.system;
+    const auto& srcInfo = state.sources.at(source).info;
+    const std::array<float, 3> srcPos{srcInfo.position[0], srcInfo.position[1], srcInfo.position[2]};
+    const SystemAttributes sysAttr = state.systemAttrs.count(system) ? state.systemAttrs.at(system) : SystemAttributes{};
+    const std::array<float, 3> dstPos = sysAttr.position;
+    const AudioPropagationHandle srcRoom = state.sourceRooms.count(source) ? state.sourceRooms.at(source) : 0;
+    const AudioPropagationHandle dstRoom = sysAttr.room;
+
+    auto makePoint = [](const std::array<float, 3>& pos, float gain) {
+        PathPoint pt{};
+        pt.desc = {PathPointId, sizeof(PathPoint)};
+        pt.gain = gain;
+        pt.position[0] = pos[0];
+        pt.position[1] = pos[1];
+        pt.position[2] = pos[2];
+        return pt;
+    };
+
+    auto distBetween = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        const float dx = a[0] - b[0];
+        const float dy = a[1] - b[1];
+        const float dz = a[2] - b[2];
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    };
+
+    std::vector<AudioPath> computed;
+    if (srcRoom == 0 || dstRoom == 0 || srcRoom == dstRoom) {
+        AudioPath direct{};
+        direct.desc = {PathId, sizeof(AudioPath)};
+        direct.points[0] = makePoint(srcPos, 1.0f);
+        direct.points[1] = makePoint(dstPos, 1.0f);
+        direct.pointCount = 2;
+        direct.flags = 0;
+        computed.push_back(direct);
+    }
+
+    if (srcRoom != 0 && dstRoom != 0 && srcRoom != dstRoom) {
+        struct Edge {
+            AudioPropagationHandle toRoom;
+            AudioPropagationHandle portal;
+        };
+        std::unordered_map<AudioPropagationHandle, std::vector<Edge>> adj;
+        for (const auto& [portalHandle, pAttr] : state.portalAttrs) {
+            const auto objIt = state.objects.find(portalHandle);
+            if (objIt == state.objects.end() || objIt->second.system != system) continue;
+            if (pAttr.openness <= 0.0f) continue;
+            if (pAttr.rooms[0] != 0 && pAttr.rooms[1] != 0) {
+                adj[pAttr.rooms[0]].push_back({pAttr.rooms[1], portalHandle});
+                adj[pAttr.rooms[1]].push_back({pAttr.rooms[0], portalHandle});
+            }
+        }
+
+        struct SearchNode {
+            AudioPropagationHandle room;
+            std::vector<AudioPropagationHandle> portals;
+        };
+        std::queue<SearchNode> q;
+        q.push({srcRoom, {}});
+
+        while (!q.empty() && computed.size() < pathCount) {
+            SearchNode cur = std::move(q.front());
+            q.pop();
+            const auto adjIt = adj.find(cur.room);
+            if (adjIt == adj.end()) continue;
+            for (const auto& edge : adjIt->second) {
+                if (edge.toRoom == srcRoom || edge.toRoom == cur.room) continue;
+                std::vector<AudioPropagationHandle> nextPortals = cur.portals;
+                nextPortals.push_back(edge.portal);
+                if (edge.toRoom == dstRoom) {
+                    float totalDist = 0.0f;
+                    float transmission = 1.0f;
+                    std::array<float, 3> prevPos = srcPos;
+                    for (const auto ph : nextPortals) {
+                        const auto& pAttr = state.portalAttrs.at(ph);
+                        totalDist += distBetween(prevPos, pAttr.position);
+                        transmission *= pAttr.openness;
+                        prevPos = pAttr.position;
+                    }
+                    totalDist += distBetween(prevPos, dstPos);
+                    const float gain = transmission / std::max(1.0f, totalDist);
+                    AudioPath routed{};
+                    routed.desc = {PathId, sizeof(AudioPath)};
+                    routed.points[0] = makePoint(srcPos, gain);
+                    std::uint32_t ptIdx = 1;
+                    for (const auto ph : nextPortals) {
+                        const auto& pAttr = state.portalAttrs.at(ph);
+                        routed.points[ptIdx++] = makePoint(pAttr.position, gain);
+                    }
+                    routed.points[ptIdx++] = makePoint(dstPos, gain);
+                    routed.pointCount = ptIdx;
+                    routed.flags = PathPortal;
+                    computed.push_back(routed);
+                    if (computed.size() >= pathCount) break;
+                } else if (cur.portals.empty()) {
+                    q.push({edge.toRoom, std::move(nextPortals)});
+                }
+            }
+        }
+    }
+
+    const auto prepared = prepareCalculatedPaths(state, source, system, computed);
+
+    for (std::uint32_t index = 0; index < pathCount; ++index) {
+        if (index < computed.size()) {
+            require(copyGuestOut(reinterpret_cast<AudioPath*>(outputs + index * sizeof(AudioPath)), computed[index]), __func__);
+        } else {
+            const PathResult none{0, PathInvalid};
+            require(copyGuestOut(reinterpret_cast<PathResult*>(outputs + index * sizeof(AudioPath) + offsetof(AudioPath, pointCount)), none), __func__);
+        }
+    }
+
+    auto& sourceState = state.sources.at(source);
+    for (const auto& update : prepared) commitPathUpdate(sourceState, update);
     return 0;
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPaths(AudioPropagationHandle source, const void* entries, std::uint32_t count) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    requireObject(state, source, Kind::Source, __func__);
+    const auto sourceSystem = requireObject(state, source, Kind::Source, __func__).system;
     require(count == 0 || entries != nullptr, __func__);
-    const auto& owned = state.sourcePaths.at(source);
-    std::vector<std::pair<AudioPropagationHandle, PathState>> updates;
+    auto& sourceState = state.sources.at(source);
+    std::vector<PreparedPathUpdate> updates;
+    updates.reserve(count);
+    std::vector<bool> seen(sourceState.pathHandles.size(), false);
     for (std::uint32_t index = 0; index < count; ++index) {
         PathEntry entry{};
         require(copyGuestIn(entry, static_cast<const PathEntry*>(entries) + index), __func__);
         requireDescriptor(&entry.desc, PathEntryId, PathEntrySize, __func__);
-        require(std::find(owned.begin(), owned.end(), entry.path) != owned.end(), __func__);
-        require(std::none_of(updates.begin(), updates.end(), [&](const auto& update) { return update.first == entry.path; }), __func__);
-        updates.emplace_back(entry.path, validatedPath(state, entry.path, entry.data, entry.gain, __func__));
+        const auto objIt = state.objects.find(entry.path);
+        require(objIt != state.objects.end() && objIt->second.kind == Kind::Path && objIt->second.parentSource == source && liveSystem(state, objIt->second.system), __func__);
+        const std::uint32_t slot = objIt->second.pathSlot;
+        require(slot < seen.size() && !seen[slot], __func__);
+        seen[slot] = true;
+        const auto updated = validatedPathForSystem(state, sourceSystem, entry.data, entry.gain, __func__);
+        updates.push_back({slot, updated, buildPathRender(state, sourceState, slot, sourceSystem, updated)});
     }
-    for (const auto& [path, update] : updates) {
-        state.paths.at(path) = update;
-        computePathRender(state, path, update);
-    }
+    for (const auto& update : updates) commitPathUpdate(sourceState, update);
     return 0;
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPath(AudioPropagationHandle path, const AudioPath* data, float gain) {
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    state.paths.at(path) = validatedPath(state, path, data, gain, __func__);
-    computePathRender(state, path, state.paths.at(path));
+    const auto& obj = requireObject(state, path, Kind::Path, __func__);
+    const auto updated = validatedPathForSystem(state, obj.system, data, gain, __func__);
+    auto& sourceState = state.sources.at(obj.parentSource);
+    commitPathUpdate(sourceState, {obj.pathSlot, updated, buildPathRender(state, sourceState, obj.pathSlot, obj.system, updated)});
     return 0;
 }
 
@@ -858,10 +1135,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
         const auto requiredBytes = static_cast<std::size_t>(configuration.frameSamples) * channels * sizeof(float);
         require(info.outputSize >= requiredBytes && info.outputSize % (channels * sizeof(float)) == 0, __func__);
         bool anyActive = false;
-        for (const auto handle : state.sourcePaths.at(info.source)) {
-            const auto found = state.pathRenders.find(handle);
-            if (found == state.pathRenders.end()) continue;
-            const auto& path = found->second;
+        for (const auto& path : state.sources.at(info.source).pathRenders) {
             if (path.active && path.unsupported) throw std::runtime_error(std::string(__func__) + ": rendering " + path.unsupported + " is not measured");
             if (path.active || path.applied != std::array<float, 4>{}) anyActive = true;
         }
@@ -889,10 +1163,7 @@ std::int32_t APS5_VABI sceAudioPropagationSourceRender(AudioPropagationHandle sy
         const auto read = [&](std::int64_t index) { return index < 0 ? 0.0f : source.history[static_cast<std::uint64_t>(index) & (HistorySize - 1)]; };
         std::vector<float> mix(static_cast<std::size_t>(frame) * 4, 0.0f);
         require(GuestCopyIn_nid_no_patch(mix.data(), info.output, mix.size() * sizeof(float)), __func__);
-        for (const auto handle : state.sourcePaths.at(info.source)) {
-            const auto found = state.pathRenders.find(handle);
-            if (found == state.pathRenders.end()) continue;
-            auto& path = found->second;
+        for (auto& path : state.sources.at(info.source).pathRenders) {
             const auto from = path.applied;
             const auto to = path.active ? path.target : std::array<float, 4>{};
             if (from == std::array<float, 4>{} && to == std::array<float, 4>{}) continue;
@@ -968,14 +1239,16 @@ int APS5_VABI sceAudioPropagationReportApi(std::uint32_t category, AudioPropagat
         void* userData;
     };
     auto& state = registry();
-    std::vector<Invocation> invocations;
+    std::array<Invocation, 8> invocations{};
+    std::size_t invocationCount = 0;
     {
         std::lock_guard lock(state.reportMutex);
         for (auto& registration : state.reportHandlers[category]) {
-            if (registration.handler) invocations.push_back({&registration, registration.generation, registration.handler, registration.userData});
+            if (registration.handler) invocations[invocationCount++] = {&registration, registration.generation, registration.handler, registration.userData};
         }
     }
-    for (const auto& invocation : invocations) {
+    for (std::size_t idx = 0; idx < invocationCount; ++idx) {
+        const auto& invocation = invocations[idx];
         auto& registration = *invocation.registration;
         {
             std::lock_guard lock(state.reportMutex);
@@ -997,19 +1270,21 @@ int APS5_VABI sceAudioPropagationReportApi(std::uint32_t category, AudioPropagat
 int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uint32_t count) {
     if (!attributes) return ErrorNullPointer;
     if (!count) return ErrorInvalidArgument;
+    constexpr std::uint32_t kStackAttrs = 64;
+    std::array<Attribute, kStackAttrs> stackAttrs{};
+    std::vector<Attribute> heapAttrs;
     const auto address = reinterpret_cast<std::uintptr_t>(attributes);
-    const auto readAttribute = [&](std::uint32_t index, Attribute& attribute) {
-        if (index > (UINTPTR_MAX - address) / sizeof(Attribute)) return false;
+    const std::size_t maxByAddr = (UINTPTR_MAX - address) / sizeof(Attribute);
+    auto readOne = [&](std::uint32_t index, Attribute& dst) {
+        if (index > maxByAddr) return false;
         const int savedErrno = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(&attribute, reinterpret_cast<const void*>(address + static_cast<std::size_t>(index) * sizeof(Attribute)), sizeof(attribute));
+        const bool copied = GuestCopyIn_nid_no_patch(&dst, reinterpret_cast<const void*>(address + static_cast<std::size_t>(index) * sizeof(Attribute)), sizeof(Attribute));
         errno = savedErrno;
         return copied;
     };
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    for (std::uint32_t index = 0; index < count; ++index) {
-        Attribute attribute{};
-        if (!readAttribute(index, attribute)) return ErrorInvalidArgument;
+    auto validateAttribute = [&](const Attribute& attribute) -> int {
         if (!attribute.value) return ErrorNullPointer;
         if (attribute.id > 0x10000) {
             const bool handle = attribute.id == 0x10001 || attribute.id == 0x20000;
@@ -1037,10 +1312,50 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
         } else if (attribute.id != 0x10000 || attribute.valueSize != 16) {
             return ErrorInvalidArgument;
         }
+        return 0;
+    };
+    const Attribute* attrBuf = nullptr;
+    if (count <= kStackAttrs) {
+        bool preloaded = false;
+        if (static_cast<std::size_t>(count) <= maxByAddr) {
+            const int savedErrno = errno;
+            preloaded = GuestCopyIn_nid_no_patch(stackAttrs.data(), attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
+            errno = savedErrno;
+        }
+        if (!preloaded) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (!readOne(i, stackAttrs[i])) return ErrorInvalidArgument;
+            }
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (const int err = validateAttribute(stackAttrs[i])) return err;
+        }
+        attrBuf = stackAttrs.data();
+    } else {
+        constexpr std::uint32_t Chunk = 2048;
+        for (std::uint32_t done = 0; done < count;) {
+            const std::uint32_t step = std::min(Chunk, count - done);
+            heapAttrs.resize(done + step);
+            bool chunkOk = false;
+            if (static_cast<std::size_t>(done + step) <= maxByAddr + 1 && static_cast<std::size_t>(step) <= (UINTPTR_MAX - (address + static_cast<std::size_t>(done) * sizeof(Attribute))) / sizeof(Attribute) + 1) {
+                const int savedErrno = errno;
+                chunkOk = GuestCopyIn_nid_no_patch(heapAttrs.data() + done, attributes + done, static_cast<std::size_t>(step) * sizeof(Attribute));
+                errno = savedErrno;
+            }
+            if (!chunkOk) {
+                for (std::uint32_t i = done; i < done + step; ++i) {
+                    if (!readOne(i, heapAttrs[i])) return ErrorInvalidArgument;
+                }
+            }
+            for (std::uint32_t i = done; i < done + step; ++i) {
+                if (const int err = validateAttribute(heapAttrs[i])) return err;
+            }
+            done += step;
+        }
+        attrBuf = heapAttrs.data();
     }
     for (std::uint32_t index = 0; index < count; ++index) {
-        Attribute attribute{};
-        if (!readAttribute(index, attribute)) return ErrorInvalidArgument;
+        const Attribute& attribute = attrBuf[index];
         std::array<std::uint32_t, 4> value{};
         std::size_t bytes = 0;
         switch (attribute.id) {
@@ -1072,7 +1387,7 @@ int APS5_VABI sceAudioPropagationSourceQueryInfo(AudioPropagationHandle source, 
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (!info) return ErrorNullPointer;
-    const SourceInfo local = state.sourceInfos.at(source);
+    const SourceInfo local = state.sources.at(source).info;
     return copyGuestOut(info, local) ? 0 : ErrorNullPointer;
 }
 

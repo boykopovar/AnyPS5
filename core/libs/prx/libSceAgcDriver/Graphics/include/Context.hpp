@@ -7,8 +7,10 @@
 #include <mutex>
 #include <vulkan/vulkan.h>
 #include "prx/libc/include/PrimedSharedMutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <cstdio>
@@ -33,8 +35,11 @@ class RenderCache;
 class DrawQueue;
 class GraphicsPipelineCache;
 class Recorder;
+class StorageImageFormatCache;
 class CommandState;
 class DescriptorCache;
+class BindlessTable;
+class TextureService;
 class SamplerCache;
 class ShaderResources;
 class PlaceholderImages;
@@ -52,6 +57,46 @@ public:
 
 private:
     mutable PrimedSharedMutex mutex;
+};
+
+struct OverBudgetReclaimScope {
+    struct State {
+        bool active = false;
+        bool exhausted = false;
+        bool skipped = false;
+        VkPhysicalDevice physical = VK_NULL_HANDLE;
+        std::uint32_t heap = 0;
+        VkDeviceSize budget = 0;
+        VkDeviceSize usage = 0;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
+        std::uint64_t generation = 0;
+    };
+
+    static std::atomic<std::uint64_t>& Generation() noexcept;
+
+    static State& Current() noexcept;
+
+    static void Invalidate() noexcept {
+        Generation().fetch_add(1, std::memory_order_release);
+        Current().exhausted = false;
+    }
+
+    static void MarkSkipped() noexcept {
+        auto& state = Current();
+        if (state.active) state.skipped = true;
+    }
+
+    State previous;
+
+    OverBudgetReclaimScope() noexcept : previous(Current()) {
+        auto& state = Current();
+        state = {};
+        state.active = true;
+    }
+
+    ~OverBudgetReclaimScope() noexcept {
+        Current() = previous;
+    }
 };
 
 inline void Require(bool condition, const std::string& reason) {
@@ -229,6 +274,7 @@ struct Context {
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
+    mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> depthSampleCopyProbes;
     bool drawInputsInPlace = true;
     std::size_t drawInputsInPlaceBelow = 0;
     bool discreteGpu = false;
@@ -251,6 +297,8 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
+    std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
     DrawQueue* drawQueue = nullptr;
     GraphicsPipelineCache* graphicsPipelines = nullptr;
@@ -268,9 +316,11 @@ struct Context {
     bool occlusionQueryPrecise = false;
     bool depthBounds = false;
     bool depthBiasClamp = false;
+    bool depthClipEnable = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
     bool samplerFilterMinmax = false;
+    bool samplerFilterMinmaxAcrossMips = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;
@@ -309,6 +359,7 @@ struct Context {
     bool individuallyFreeDescriptorSets = false;
     bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
+    bool queryBatchesNeedFence = false;
     bool tessellationPipelineCache = true;
     bool orderedInterlockEpilogs = false;
     bool imageTableUpdateAfterBind = false;
@@ -329,6 +380,8 @@ struct Context {
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
     const PlaceholderImages* placeholderImages = nullptr;
+    BindlessTable* bindlessTable = nullptr;
+    TextureService* textureService = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
@@ -365,6 +418,9 @@ struct Context {
     }
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
+    StorageImageFormatCache* storageImageFormats = nullptr;
+    bool imageViewFormatReinterpretation = true;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {
@@ -417,9 +473,7 @@ struct Context {
             }
         }
         if ((flags & coherent) != coherent || memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return type;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto heap = memory.memoryTypes[type].heapIndex;
         const auto fits = [&](std::uint32_t candidate) {
             return reported.heapBudget[candidate] != 0 && reported.heapUsage[candidate] < reported.heapBudget[candidate] && bytes <= reported.heapBudget[candidate] - reported.heapUsage[candidate];
@@ -438,12 +492,17 @@ struct Context {
         bool Fits(VkDeviceSize bytes) const { return budget == 0 || (usage < budget && bytes <= budget - usage); }
     };
 
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT ReportedBudget() const {
+        return ReadMemoryBudget(memoryProperties2, physical, memory);
+    }
+
+    VkPhysicalDeviceMemoryProperties BudgetMemory() const {
+        return CappedDeviceLocalHeaps(memory);
+    }
+
     HeapReport ReportedHeap(std::uint32_t heap) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return {};
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-        properties.pNext = &reported;
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         return {reported.heapBudget[heap], reported.heapUsage[heap]};
     }
 
@@ -454,33 +513,82 @@ struct Context {
     std::uint32_t DeviceMemoryType(std::uint32_t mask, VkDeviceSize bytes, const char* what) const {
         const auto type = MemoryType(mask, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         const auto heap = memory.memoryTypes[type].heapIndex;
-        const auto report = ReportedHeap(heap);
+        static std::atomic<std::uint64_t> placements{0}, placedBytes{0}, kept{0}, keptBytes{0};
+        const auto recordKept = [&](VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            const auto count = kept.fetch_add(1) + 1;
+            const auto total = keptBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget and no allowed host heap has room, %llu bytes kept in device-local memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), type, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return type;
+        };
+        const auto recordHostPlacement = [&](std::uint32_t hostType, VkDeviceSize heapUsage, VkDeviceSize heapBudget) {
+            const auto count = placements.fetch_add(1) + 1;
+            const auto total = placedBytes.fetch_add(bytes) + bytes;
+            if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(heapUsage >> 20u), static_cast<unsigned long long>(heapBudget >> 20u), static_cast<unsigned long long>(bytes), hostType, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
+            return hostType;
+        };
+        const auto chargeHostUsage = [&](VkPhysicalDeviceMemoryBudgetPropertiesEXT& budget, std::uint32_t hostType) {
+            auto& hostUsage = budget.heapUsage[memory.memoryTypes[hostType].heapIndex];
+            hostUsage = hostUsage <= std::numeric_limits<VkDeviceSize>::max() - bytes ? hostUsage + bytes : std::numeric_limits<VkDeviceSize>::max();
+        };
+        auto& scope = OverBudgetReclaimScope::Current();
+        const auto generation = OverBudgetReclaimScope::Generation().load(std::memory_order_acquire);
+        if (scope.active && scope.exhausted && scope.physical == physical && scope.heap == heap && scope.generation == generation && !HeapReport{scope.budget, scope.usage}.Fits(bytes)) {
+            if (!HostMemoryType(mask)) return type;
+            const auto roomy = HostMemoryTypeWithRoom(mask, bytes, scope.reported);
+            if (!roomy) return recordKept(scope.usage, scope.budget);
+            chargeHostUsage(scope.reported, *roomy);
+            return recordHostPlacement(*roomy, scope.usage, scope.budget);
+        }
+        if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return type;
+        auto reported = ReportedBudget();
+        const HeapReport report{reported.heapBudget[heap], reported.heapUsage[heap]};
         if (report.Fits(bytes)) return type;
         const auto host = HostMemoryType(mask);
         if (!host) return type;
+        bool latched = false;
+        const auto latchExhausted = [&] {
+            if (scope.active && !scope.skipped && OverBudgetReclaimScope::Generation().load(std::memory_order_acquire) == generation) {
+                scope.physical = physical;
+                scope.heap = heap;
+                scope.budget = report.budget;
+                scope.usage = report.usage;
+                scope.reported = reported;
+                scope.generation = generation;
+                scope.exhausted = true;
+                latched = true;
+            }
+        };
         if (cacheReclaim != nullptr) {
-            const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
-            const auto released = cacheReclaim(wanted, true);
-            if (released >= wanted) return type;
-            if (released != 0) {
-                const auto after = ReportedHeap(heap);
-                if (after.Fits(bytes)) return type;
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
+                scope.skipped = false;
+                const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
+                const auto released = cacheReclaim(wanted, true);
+                if (released >= wanted) return type;
+                if (released == 0) {
+                    if (!scope.skipped) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);
+                    latchExhausted();
+                } else {
+                    reported = ReportedBudget();
+                    const HeapReport after{reported.heapBudget[heap], reported.heapUsage[heap]};
+                    if (after.Fits(bytes)) return type;
+                }
+            } else {
+                scope.skipped = false;
+                latchExhausted();
             }
         }
-        static std::atomic<std::uint64_t> placements{0}, placedBytes{0};
-        const auto count = placements.fetch_add(1) + 1;
-        const auto total = placedBytes.fetch_add(bytes) + bytes;
-        if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] %s: device-local heap %u uses %llu of its %llu MiB budget, %llu bytes placed in host memory type %u; %llu such allocations, %llu MiB\n", what, heap, static_cast<unsigned long long>(report.usage >> 20u), static_cast<unsigned long long>(report.budget >> 20u), static_cast<unsigned long long>(bytes), *host, static_cast<unsigned long long>(count), static_cast<unsigned long long>(total >> 20u));
-        return *host;
+        const auto roomy = HostMemoryTypeWithRoom(mask, bytes, reported);
+        if (!roomy) return recordKept(report.usage, report.budget);
+        if (latched) chargeHostUsage(scope.reported, *roomy);
+        return recordHostPlacement(*roomy, report.usage, report.budget);
     }
 
     bool DeviceLocalHeadroom(std::uint32_t type, VkDeviceSize bytes) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE || type >= memory.memoryTypeCount) return true;
         const auto heap = memory.memoryTypes[type].heapIndex;
         if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return true;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto budget = reported.heapBudget[heap];
         if (budget == 0) return true;
         const auto limit = budget - budget / 8u;
@@ -493,6 +601,19 @@ struct Context {
             if ((mask & (1u << i)) != 0 && (memory.memoryHeaps[memory.memoryTypes[i].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return i;
         }
         return std::nullopt;
+    }
+
+    std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported) const {
+        for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            const auto heap = memory.memoryTypes[i].heapIndex;
+            const HeapReport report{reported.heapBudget[heap], reported.heapUsage[heap]};
+            if ((mask & (1u << i)) != 0 && (memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0 && report.budget != 0 && report.Fits(bytes)) return i;
+        }
+        return std::nullopt;
+    }
+
+    std::optional<std::uint32_t> HostMemoryTypeWithRoom(std::uint32_t mask, VkDeviceSize bytes) const {
+        return HostMemoryTypeWithRoom(mask, bytes, ReportedBudget());
     }
 
     std::optional<std::uint32_t> RefusedDeviceMemoryFallback(std::uint32_t mask, std::uint32_t refused) const {

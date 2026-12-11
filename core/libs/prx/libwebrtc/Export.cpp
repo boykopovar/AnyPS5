@@ -133,16 +133,6 @@ int APS5_VABI _ZN7cricket18BasicPortAllocatorC1EPN3rtc14NetworkManagerEPNS1_19Pa
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationC1Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZN6webrtc23PeerConnectionInterface16RTCConfigurationD1Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 APS5_EXPORT("RVMa2ePsZR8", libwebrtcUnknown04);
 int APS5_VABI libwebrtcUnknown04(void) {
     NotImplemented_nid_no_patch("RVMa2ePsZR8");
@@ -255,22 +245,6 @@ int APS5_VABI libwebrtcUnknown19(void) {
     return 0;
 }
 
-int APS5_VABI _ZN3rtc17AsyncPacketSocketD2Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZN3rtc17AsyncPacketSocket20NotifyPacketReceivedERKNS_14ReceivedPacketE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-APS5_EXPORT("t2C2h5xmnms", libwebrtcUnknown20);
-int APS5_VABI libwebrtcUnknown20(void) {
-    NotImplemented_nid_no_patch("t2C2h5xmnms");
-    return 0;
-}
-
 APS5_EXPORT("GGzOuMbXsGw", libwebrtcUnknown21);
 int APS5_VABI libwebrtcUnknown21(void) {
     NotImplemented_nid_no_patch("GGzOuMbXsGw");
@@ -377,11 +351,6 @@ int APS5_VABI libwebrtcUnknown34(void) {
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void APS5_VABI _ZN6webrtc4rtcp3PliD1Ev_nid_postfix(void*) {}
 
 APS5_EXPORT("vzyzE1cN1b8", libwebrtcUnknown35);
@@ -434,11 +403,6 @@ int APS5_VABI _ZN6webrtc17AudioDeviceModule6CreateENS0_10AudioLayerEPNS_16TaskQu
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc17AudioDeviceBufferC1EPNS_16TaskQueueFactoryEb_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 APS5_EXPORT("QbtLnp-i47c", libwebrtcUnknown42);
 int APS5_VABI libwebrtcUnknown42(void) {
     NotImplemented_nid_no_patch("QbtLnp-i47c");
@@ -475,12 +439,6 @@ int APS5_VABI libwebrtcUnknown47(void) {
     return 0;
 }
 
-APS5_EXPORT("01K7H6PnH5g", libwebrtcUnknown48);
-int APS5_VABI libwebrtcUnknown48(void) {
-    NotImplemented_nid_no_patch("01K7H6PnH5g");
-    return 0;
-}
-
 APS5_EXPORT("CwWvzQchcdk", libwebrtcUnknown49);
 int APS5_VABI libwebrtcUnknown49(void) {
     NotImplemented_nid_no_patch("CwWvzQchcdk");
@@ -502,11 +460,6 @@ int APS5_VABI libwebrtcUnknown51(void) {
 APS5_EXPORT("QPwI2zGqqxI", libwebrtcUnknown52);
 int APS5_VABI libwebrtcUnknown52(void) {
     NotImplemented_nid_no_patch("QPwI2zGqqxI");
-    return 0;
-}
-
-int APS5_VABI _ZN3rtc7NetworkD1Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

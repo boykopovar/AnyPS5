@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -227,6 +228,10 @@ static void CheckOutlineOrientation() {
         Require(throwsOrientation({1, 4, square, tags, nullptr, 0}));
         std::uint16_t contourPastEnd[]{4};
         Require(throwsOrientation({1, 4, square, tags, contourPastEnd, 0}));
+        Require(throwsOrientation({1, 4, reinterpret_cast<GuestVector*>(std::uintptr_t{0x10}), tags, contour, 0}));
+        Require(throwsOrientation({1, 4, square, tags, reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10}), 0}));
+        Require(ThrowsWith([] { FT_Outline_Get_Orientation_nid_postfix(reinterpret_cast<GuestOutline*>(std::uintptr_t{0x10})); },
+                           "FT_Outline_Get_Orientation_nid_postfix"));
     }
     std::vector<GuestVector> repeated{{0, 0}, {32767, 0}, {32767, 32767}, {0, 32767},
                                       {0, 0}, {32767, 0}, {32767, 32767}, {0, 32767}};
@@ -1243,8 +1248,9 @@ static void CopyCase(std::uint16_t pointCount, std::uint16_t contourCount, int s
     }
     GuestOutline source{contourCount, pointCount, pointCount ? points.data() + 1 : nullptr,
                         pointCount ? tags.data() + 1 : nullptr, contourCount ? contours.data() + 1 : nullptr, sourceFlags};
-    GuestOutline target{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
-                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags};
+    auto targetPtr = std::make_unique<GuestOutline>(GuestOutline{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
+                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags});
+    auto& target = *targetPtr;
     const auto originalSource = source;
     auto expectedTarget = target;
     const auto originalPoints = points;
@@ -1289,6 +1295,30 @@ static void InvalidAndSelfCopies() {
         FT_Outline nativeTarget{target.n_contours, target.n_points, nullptr, nullptr, nullptr, target.flags};
         Require(FT_Outline_Copy_nid_postfix(&source, &target) == FT_Outline_Copy(&nativeSource, &nativeTarget));
         Require(Equal(target, before));
+    }
+    auto* unmapped = reinterpret_cast<GuestOutline*>(std::uintptr_t{0x10});
+    Require(FT_Outline_Copy_nid_postfix(unmapped, &target) == FT_Err_Invalid_Outline);
+    Require(FT_Outline_Copy_nid_postfix(&source, unmapped) == FT_Err_Invalid_Outline);
+    GuestVector points[]{{1, 2}, {3, 4}, {5, 6}, {7, 8}};
+    unsigned char tags[]{1, 1, 0, 1};
+    std::uint16_t contour = 3;
+    for (int field = 0; field < 6; ++field) {
+        std::vector<GuestVector> copied(4);
+        std::vector<unsigned char> copiedTags(4);
+        auto copiedContour = std::make_unique<std::uint16_t>(0);
+        GuestOutline from{1, 4, points, tags, &contour, 0};
+        auto toPtr = std::make_unique<GuestOutline>(GuestOutline{1, 4, copied.data(), copiedTags.data(), copiedContour.get(), 0x1234});
+        auto& to = *toPtr;
+        if (field == 0) from.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+        if (field == 1) from.tags = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        if (field == 2) from.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+        if (field == 3) to.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+        if (field == 4) to.tags = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        if (field == 5) to.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+        const auto before = to;
+        Require(FT_Outline_Copy_nid_postfix(&from, &to) == FT_Err_Invalid_Outline);
+        Require(Equal(to, before) && *copiedContour == 0);
+        for (int index = 0; index < 4; ++index) Require(copied[index].x == 0 && copied[index].y == 0 && copiedTags[index] == 0);
     }
 }
 
@@ -1644,6 +1674,9 @@ static void* SizeFailingAlloc(FT_Memory memory, long bytes) {
 static void SizeObjects(const std::vector<unsigned char>& font) {
     Require(FT_New_Size_nid_postfix(nullptr, nullptr) == FT_New_Size(nullptr, nullptr));
     Require(FT_Done_Size_nid_postfix(nullptr) == FT_Done_Size(nullptr));
+    errno = 222;
+    Require(FT_Done_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
+    Require(errno == 222);
     Require(FT_Activate_Size_nid_postfix(nullptr) == FT_Activate_Size(nullptr));
     errno = 222;
     Require(FT_Activate_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
