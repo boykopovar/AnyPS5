@@ -159,6 +159,7 @@ int main() try {
         unsigned visited = 0;
         const auto streamedWide = ReadPipelineInputs(bounded, [&](const PipelineInputRequest&) { ++visited; });
         const auto counted = ReadPipelineInputs(bookkeeping, [](const PipelineInputRequest&) {});
+        const auto metadata = ReadPipelineInputs(bounded, {}, PipelineInputReadMode::Metadata);
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
         Require(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
@@ -168,6 +169,9 @@ int main() try {
                 "streaming requests counted their bodies against the memory limit");
         Require(counted.recordErrors && counted.skipped.contains(reason) && counted.records == 9000u && counted.compute.size() == 1u,
                 "the reader's per-record bookkeeping grew past its memory limit");
+        Require(metadata.recordErrors && metadata.skipped.contains(reason) && !metadata.requests.empty() && metadata.requests.size() < 8u &&
+                metadata.requests.front().request.empty() && metadata.requests.front().recordOffset != 0,
+                "a metadata read retained requests past its memory limit instead of reporting the limit");
     }
     return 0;
 } catch (const std::exception& error) {
