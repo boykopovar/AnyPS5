@@ -1219,8 +1219,16 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
-    if (unreadableArray) GuestFault_nid_no_patch(__func__);
     options.push_back({CURLFORM_END, nullptr});
+    if (unreadableArray) {
+        curl_httppost* head = nullptr;
+        curl_httppost* tail = nullptr;
+        const auto earlier = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, options.data(), CURLFORM_END);
+        ::curl_formfree(head);
+        if (earlier == CURL_FORMADD_OPTION_TWICE || earlier == CURL_FORMADD_NULL || earlier == CURL_FORMADD_UNKNOWN_OPTION || earlier == CURL_FORMADD_ILLEGAL_ARRAY)
+            return earlier;
+        GuestFault_nid_no_patch(__func__);
+    }
 
     curl_httppost* hostHead = nullptr;
     curl_httppost* hostTail = nullptr;
