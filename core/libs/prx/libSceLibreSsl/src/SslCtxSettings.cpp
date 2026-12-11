@@ -35,8 +35,8 @@ constexpr std::array<NistCurve, 15> NistCurves = {{
 }};
 
 LibreSslCtxInternal& Internal(LibreSslCtx* ctx, const char* function) {
-    if (!ctx) throw std::invalid_argument(std::string(function) + ": null context");
-    if (!ctx->internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    if (!ctx) GuestFault_nid_no_patch(function);
+    if (!ctx->internal) GuestFault_nid_no_patch(function);
     return *ctx->internal;
 }
 
@@ -58,7 +58,7 @@ extern "C" {
 
 int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx* ctx, const unsigned char* protos, unsigned int length) {
     LibreSslCtxInternal& internal = Internal(ctx, __func__);
-    if (!protos && length) throw std::invalid_argument(std::string(__func__) + ": null protocol list");
+    if (!protos && length) GuestFault_nid_no_patch(__func__);
     free_nid_postfix(internal.alpnClientProtoList);
     internal.alpnClientProtoList = static_cast<unsigned char*>(malloc_nid_postfix(length));
     if (!internal.alpnClientProtoList) return 1;
@@ -69,7 +69,7 @@ int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx* ctx, const unsign
 
 int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char* list) {
     LibreSslCtxInternal& internal = Internal(ctx, __func__);
-    if (!list) throw std::invalid_argument(std::string(__func__) + ": null group list");
+    if (!list) GuestFault_nid_no_patch(__func__);
     std::vector<std::uint16_t> groups;
     const std::string_view names = list;
     std::size_t start = 0;
