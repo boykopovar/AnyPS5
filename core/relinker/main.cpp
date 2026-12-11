@@ -14,10 +14,15 @@
 #include <relinker/patching/GamePatch.hpp>
 #include <algorithm>
 #include <filesystem>
+#include <locale>
+#include <map>
 #include <iostream>
 #include <iterator>
 #include <random>
+#include <sstream>
+#include <streambuf>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,16 +57,62 @@ struct RegistryContents {
     std::string Needed;
 };
 
+class ConversionOutput {
+public:
+    explicit ConversionOutput(const bool json)
+        : standardOutput(json ? std::cout.rdbuf(std::cerr.rdbuf()) : nullptr) {}
+
+    ConversionOutput(const ConversionOutput&) = delete;
+    ConversionOutput& operator=(const ConversionOutput&) = delete;
+
+    ~ConversionOutput() {
+        if (standardOutput) std::cout.rdbuf(standardOutput);
+    }
+
+    void WriteJson(std::string_view document) const {
+        std::ostream output(standardOutput);
+        output << document << std::flush;
+        if (!output) throw Domain::RelinkerException("Could not write dry-run JSON to stdout");
+    }
+
+private:
+    std::streambuf* standardOutput;
+};
+
+using OutputKinds = std::map<std::filesystem::path, std::string_view>;
+
+std::string DryRunJson(const Cli::Args& args, const std::vector<ConvertedExecutable>& executables, const std::vector<std::filesystem::path>& paths, const OutputKinds& kinds) {
+    const auto& main = executables.front();
+    const auto platform = args.toWindows ? "windows" : args.toMacos ? "macos" : "linux";
+    std::ostringstream json;
+    json.imbue(std::locale::classic());
+    json << "{\n  \"schemaVersion\": 1,\n"
+         << "  \"target\": \"" << platform << "\",\n"
+         << "  \"convertedExecutables\": " << executables.size() << ",\n"
+         << "  \"convertedModules\": " << main.GuestArtifacts.size() << ",\n"
+         << "  \"externalPrxReferences\": " << main.Result.RegistryEntries.size() << ",\n"
+         << "  \"outputs\": [\n";
+    for (std::size_t index = 0; index < paths.size(); ++index) {
+        const auto& path = paths[index];
+        const auto kind = kinds.find(path);
+        if (index != 0) json << ",\n";
+        json << "    {\"kind\": \"" << (kind == kinds.end() ? "other" : kind->second) << "\", \"path\": "
+             << Relinker::EncodeJsonString(Io::Utf8Path(path), "dry run output path") << '}';
+    }
+    json << "\n  ]\n}\n";
+    return json.str();
+}
+
 ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath, const std::string& absPath, const bool mainExecutable, const std::string& targetName, const std::vector<Relinker::GamePatch::PatchEntry>& patches, Cli::ConsoleProgress& progress) {
     Io::FileReader fileReader;
     Relinker::ConversionInput input;
     Relinker::ElfReader(fileReader.ReadPrefix(inputPath, 0x40)).ValidateMagic();
     input.Executable = fileReader.Read(inputPath);
-    input.InputPath = std::filesystem::absolute(Io::NativePath(inputPath)).lexically_normal();
+    input.InputPath = Io::NormalizePath(Io::AbsolutePath(Io::NativePath(inputPath)));
     input.OutputPath = Io::NativePath(absPath);
     Cli::NativeModules modules;
     if (!args.skipSceModule) {
-        modules = Cli::ReadModules(std::filesystem::absolute(Io::NativePath(args.inputPath)).lexically_normal(), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
+        modules = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.inputPath))), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
         input.ModuleRoot = modules.Root;
         input.Modules = std::move(modules.Modules);
         input.RuntimeDirectories = modules.RuntimeDirectories;
@@ -72,6 +123,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.Target = args.toWindows ? Relinker::TargetSystem::Windows : args.toMacos ? Relinker::TargetSystem::MacOs : Relinker::TargetSystem::Linux;
     options.ToIntel = args.toIntel;
     options.ToRosetta = args.toRosetta;
+    options.ToRosettaReportHostFeatures = args.toRosettaReportHostFeatures;
     options.ToAvx = args.toAvx;
     options.FrameRedZone = args.frameRedZone;
     options.SkipSyscallCheck = args.skipSyscallCheck;
@@ -88,6 +140,7 @@ ConvertedExecutable Convert(const Cli::Args& args, const std::string& inputPath,
     options.LinuxFixedBase = args.linuxFixedBase;
     options.MacosFixedBase = args.macosFixedBase;
     options.ExcludedModules = args.excludedSceModules;
+    options.ExecutableModules = args.executableModules;
     options.Patches = patches;
     options.TargetName = targetName;
     progress.IncludeFile(Io::Utf8Path(input.InputPath));
@@ -210,7 +263,7 @@ std::filesystem::path ExecutableRelative(const std::string& executable) {
 std::vector<std::filesystem::path> ModuleDirectories(const Cli::Args& args, const std::filesystem::path& moduleRoot) {
     std::vector<std::filesystem::path> moduleDirectories;
     for (const auto* name : {"sce_module", "sce_modules", "prx"}) moduleDirectories.push_back(moduleRoot / name);
-    for (const auto& name : args.moduleDirectories) moduleDirectories.push_back((moduleRoot / Io::NativePath(name)).lexically_normal());
+    for (const auto& name : args.moduleDirectories) moduleDirectories.push_back(Io::NormalizePath(moduleRoot / Io::NativePath(name)));
     for (auto& directory : moduleDirectories) if (!directory.has_filename()) directory = directory.parent_path();
     return moduleDirectories;
 }
@@ -256,9 +309,9 @@ int RunVerifyPatches(const Cli::Args& args) {
         }
     } else {
         executables.push_back({Io::Utf8Path(inputPath.filename()), reader.Read(args.inputPath)});
-        std::filesystem::path moduleRoot = args.executables.empty() ? std::filesystem::path() : std::filesystem::absolute(Io::NativePath(args.sceModulePath)).lexically_normal();
+        std::filesystem::path moduleRoot = args.executables.empty() ? std::filesystem::path() : Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
         if (!args.skipSceModule) {
-            auto native = Cli::ReadModules(std::filesystem::absolute(inputPath).lexically_normal(), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
+            auto native = Cli::ReadModules(Io::NormalizePath(Io::AbsolutePath(inputPath)), Io::NativePath(args.sceModulePath), args.excludedSceModules, args.moduleDirectories);
             for (auto& module : native.Modules) modules.push_back({ModuleTargetName(module.Path, native.Root), std::move(module.Bytes)});
         }
         const auto moduleDirectories = ModuleDirectories(args, moduleRoot);
@@ -301,6 +354,7 @@ int Run(const int argc, char* argv[]) {
         return 0;
     }
 
+    const ConversionOutput conversionOutput(args.dryRunJson);
     Cli::ConsoleProgress progress(std::cout);
     try {
         if (!args.verifyPatchesPath.empty()) return RunVerifyPatches(args);
@@ -320,7 +374,7 @@ int Run(const int argc, char* argv[]) {
 #else
         const bool extendedOutput = false;
 #endif
-        const std::string absPath = Io::Utf8Path(extendedOutput ? requestedOutput : std::filesystem::absolute(requestedOutput));
+        const std::string absPath = Io::Utf8Path(extendedOutput ? requestedOutput : Io::AbsolutePath(requestedOutput));
 
         struct ExtraExecutable {
             std::string Argument;
@@ -330,7 +384,7 @@ int Run(const int argc, char* argv[]) {
         };
         std::vector<ExtraExecutable> extraExecutables;
         const auto outputDirectory = Io::NativePath(absPath).parent_path();
-        const auto moduleRoot = args.executables.empty() ? std::filesystem::path() : std::filesystem::absolute(Io::NativePath(args.sceModulePath)).lexically_normal();
+        const auto moduleRoot = args.executables.empty() ? std::filesystem::path() : Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
         const auto moduleDirectories = ModuleDirectories(args, moduleRoot);
         for (const auto& executable : args.executables) {
             const auto relative = ExecutableRelative(executable);
@@ -370,7 +424,7 @@ int Run(const int argc, char* argv[]) {
             std::vector<std::string> targetNames{mainTarget};
             for (const auto& extra : extraExecutables) targetNames.push_back(extra.Relative.generic_string());
             if (!guestArtifacts.empty()) {
-                const auto patchModuleRoot = std::filesystem::absolute(Io::NativePath(args.sceModulePath)).lexically_normal();
+                const auto patchModuleRoot = Io::NormalizePath(Io::AbsolutePath(Io::NativePath(args.sceModulePath)));
                 for (const auto& artifact : guestArtifacts) targetNames.push_back(Relinker::GamePatch::ModuleTargetName(artifact.SourcePath, patchModuleRoot));
             }
             Relinker::GamePatch::MatchTargets(patches, targetNames);
@@ -465,7 +519,7 @@ int Run(const int argc, char* argv[]) {
         for (std::size_t index = 0; index < outputPaths.size(); ++index) {
             if (!args.dryRun && std::filesystem::is_fifo(outputPaths[index]))
                 throw Domain::RelinkerException("Output is a FIFO: " + Io::Utf8Path(outputPaths[index]));
-            canonicalOutputPaths[index] = std::filesystem::weakly_canonical(outputPaths[index]);
+            if (outputPaths.size() > 1) canonicalOutputPaths[index] = Io::WeaklyCanonicalPath(outputPaths[index]);
             for (std::size_t previous = 0; previous < index; ++previous) {
                 const auto& first = outputPaths[index];
                 const auto& second = outputPaths[previous];
@@ -476,6 +530,21 @@ int Run(const int argc, char* argv[]) {
 
         if (args.dryRun) {
             progress.Finish();
+            if (args.dryRunJson) {
+                OutputKinds kinds;
+                for (const auto& executable : executables) kinds.emplace(Io::NativePath(executable.OutputPath), "executable");
+                for (const auto& artifact : guestArtifacts) kinds.emplace(artifact.Path, "module");
+                for (const auto& path : registryPaths) kinds.emplace(path, "registry");
+                for (const auto& path : neededPaths) kinds.emplace(path, "needed-libraries");
+                if (!manifestPath.empty()) kinds.emplace(manifestPath, "patch-manifest");
+                if (desktopEntry) {
+                    kinds.emplace(desktopEntry->IconPath, "desktop-icon");
+                    kinds.emplace(desktopEntry->EntryPath, "desktop-entry");
+                }
+                if (args.windowsDiagnostics) kinds.emplace(windowsDiagnosticsPath, "windows-diagnostics");
+                conversionOutput.WriteJson(DryRunJson(args, executables, outputPaths, kinds));
+                return 0;
+            }
             std::cout << "\nDry run complete\n"
                       << "Converted executables: " << executables.size() << '\n'
                       << "Converted modules: " << guestArtifacts.size() << '\n'
@@ -485,7 +554,10 @@ int Run(const int argc, char* argv[]) {
             return 0;
         }
 
-        if (args.windowsDiagnostics) fileWriter.Write(Io::Utf8Path(windowsDiagnosticsPath), executables.front().Diagnostics);
+        if (args.windowsDiagnostics) {
+            if (!guestArtifacts.empty()) std::filesystem::create_directories(outputDirectory);
+            fileWriter.Write(Io::Utf8Path(windowsDiagnosticsPath), executables.front().Diagnostics);
+        }
         const auto outputCount = guestArtifacts.size() + executables.size();
         progress.Report({Domain::ProgressStage::Write, absPath, 0, outputCount});
         std::size_t written = 0;
@@ -522,11 +594,12 @@ int Run(const int argc, char* argv[]) {
         }
         std::vector<std::string> modulePaths;
         for (const auto& artifact : guestArtifacts) {
-            std::string relative = Io::Utf8Path(artifact.Path.lexically_relative(Io::NativePath(absPath).parent_path().lexically_normal() / "app0"));
+            std::string relative = Io::Utf8Path(artifact.Path.lexically_relative(Io::NormalizePath(Io::NativePath(absPath).parent_path()) / "app0"));
             std::replace(relative.begin(), relative.end(), '\\', '/');
             modulePaths.push_back(std::move(relative));
         }
-        Cli::RuntimeLayout::Print(std::cout, Io::Utf8Path(Io::NativePath(absPath).filename()), modulePaths, extraPaths);
+        const bool includeBundledLibraries = Cli::RuntimeLayout::IncludesBundledLibraries(args.runPath, args.toWindows);
+        Cli::RuntimeLayout::Print(std::cout, Io::Utf8Path(Io::NativePath(absPath).filename()), modulePaths, extraPaths, includeBundledLibraries);
         if (args.runPath != "$ORIGIN/libs") std::cout << "Custom library search path (--rpath): " << args.runPath << '\n';
 
         if (args.autorun) return Cli::Autorun(absPath, args.toWindows);

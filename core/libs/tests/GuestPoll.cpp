@@ -73,6 +73,7 @@ constexpr short Hup = 0x10;
 constexpr short Invalid = 0x20;
 constexpr short ReadNormal = 0x40;
 constexpr short WriteBand = 0x100;
+constexpr short UnknownEvent = 0x200;
 constexpr std::int16_t EvfiltUser = -11;
 constexpr std::uint16_t EvAdd = 0x0001;
 constexpr std::uint16_t EvClear = 0x0020;
@@ -152,6 +153,45 @@ static void PollsKqueues(int socket) {
     Require(close_nid_postfix(queue) == 0);
     Require(poll_nid_postfix(&kq, 1, 0) == 1 && kq.revents == Invalid);
 }
+static void PollsKsemIds() {
+    std::intptr_t semaphore = -1;
+    Require(ksem_init_nid_postfix(&semaphore, 0) == 0 && semaphore >= 0);
+    const int ksem = static_cast<int>(semaphore);
+    GuestPollDescriptor standard{ksem, static_cast<short>(In | ReadNormal | Out | Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&standard, 1, 0) == 1 && standard.revents == (In | ReadNormal | Out));
+    GuestPollDescriptor band{ksem, static_cast<short>(Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&band, 1, 0) == 0 && band.revents == 0);
+    GuestPollDescriptor extended{ksem, static_cast<short>(In | 0x2000), -1};
+    Require(poll_nid_postfix(&extended, 1, 0) == 1 && extended.revents == Invalid);
+    Require(ksem_destroy_nid_postfix(semaphore) == 0);
+    const int null = open_nid_postfix("/dev/null", 2, 0);
+    Require(null >= 0);
+    GuestPollDescriptor nullStandard{null, static_cast<short>(In | ReadNormal | Out | Priority | ReadBand | WriteBand), -1};
+    Require(poll_nid_postfix(&nullStandard, 1, 0) == 1 && nullStandard.revents == (In | ReadNormal | Out));
+    GuestPollDescriptor nullBand{null, static_cast<short>(Priority | ReadBand), -1};
+    Require(poll_nid_postfix(&nullBand, 1, 0) == 0 && nullBand.revents == 0);
+    GuestPollDescriptor nullExtended{null, static_cast<short>(In | 0x2000), -1};
+    Require(poll_nid_postfix(&nullExtended, 1, 0) == 1 && nullExtended.revents == Invalid);
+    Require(close_nid_postfix(null) == 0);
+    Require(poll_nid_postfix(&standard, 1, 0) == 1 && standard.revents == Invalid);
+}
+
+static void NeverReportsWriteBandOnSocketsAndPipes() {
+    constexpr int UnixDomain = 1, Stream = 1;
+    int pair[2];
+    Require(socketpair_nid_postfix(UnixDomain, Stream, 0, pair) == 0);
+    int pipe[2];
+    Require(pipe_nid_postfix(pipe) == 0);
+    GuestPollDescriptor entries[4]{
+        {pair[0], static_cast<short>(Out | WriteBand), -1},
+        {pipe[1], static_cast<short>(Out | WriteBand), -1},
+        {pair[1], WriteBand, -1},
+        {pipe[1], WriteBand, -1}};
+    Require(poll_nid_postfix(entries, 4, 0) == 2);
+    Require(entries[0].revents == Out && entries[1].revents == Out && entries[2].revents == 0 && entries[3].revents == 0);
+    for (const int descriptor : {pair[0], pair[1], pipe[0], pipe[1]}) Require(close_nid_postfix(descriptor) == 0);
+}
+
 static void PollsFilesAndDirectories(int socket) {
     constexpr int ReadWrite = 0x0002, Create = 0x0200, DirectoryFlag = 0x00020000;
     const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -313,9 +353,11 @@ static void PollsUrgentData() {
     Require(poll_nid_postfix(&waiting, 1, 1000) == 1 && waiting.revents == Priority);
     GuestPollDescriptor bands{urgent, In | Priority | Out, -1};
     Require(poll_nid_postfix(&bands, 1, 0) == 1 && bands.revents == (Priority | Out));
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     GuestPollDescriptor band{urgent, ReadBand, -1};
     Require(poll_nid_postfix(&band, 1, 0) == 1 && band.revents == ReadBand);
+    band.events = Priority | ReadBand;
+    Require(poll_nid_postfix(&band, 1, 0) == 1 && band.revents == (Priority | ReadBand));
 #endif
     CloseNative(peer);
     Require(close_nid_postfix(urgent) == 0);
@@ -400,6 +442,38 @@ static void PollsAResetStream() {
     Require(recv_nid_postfix(server, &byte, 1, 0) == -1 && *__error_nid_postfix() == 54);
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
+
+#ifdef __linux__
+static void PollsANeverConnectedStream() {
+    constexpr short IgnoreEof = 0x2000;
+    for (const int family : {2, 28}) {
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0);
+        for (const short events : {In, Out, static_cast<short>(In | Out), static_cast<short>(In | Out | IgnoreEof), short{0}}) {
+            GuestPollDescriptor wait{stream, events, 0};
+            Require(poll_nid_postfix(&wait, 1, 0) == 0 && wait.revents == 0);
+        }
+        GuestPollDescriptor waited{stream, static_cast<short>(In | Out), 0};
+        const auto start = std::chrono::steady_clock::now();
+        Require(poll_nid_postfix(&waited, 1, 100) == 0 && waited.revents == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
+        int pipe[2];
+        Require(pipe_nid_postfix(pipe) == 0);
+        std::thread writer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const char byte = 'p';
+            Require(write_nid_postfix(pipe[1], &byte, 1) == 1);
+        });
+        GuestPollDescriptor mixed[2]{{stream, static_cast<short>(In | Out), 0}, {pipe[0], In, 0}};
+        const auto mixedStart = std::chrono::steady_clock::now();
+        Require(poll_nid_postfix(mixed, 2, 5000) == 1 && mixed[0].revents == 0 && mixed[1].revents == In);
+        Require(std::chrono::steady_clock::now() - mixedStart >= std::chrono::milliseconds(40));
+        writer.join();
+        Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+        Require(close_nid_postfix(stream) == 0);
+    }
+}
+#endif
 
 static void PollsAHungUpSocketWithoutPollout() {
     const int listener = socket_nid_postfix(2, 1, 0);
@@ -728,6 +802,7 @@ int main() {
     PollsAPipeClosedDuringTheWait();
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
+    PollsANeverConnectedStream();
 #endif
     PollsAHungUpSocketWithoutPollout();
     IgnoresEventBitsSocketsPipesAndKqueuesDoNotKnow();
@@ -819,6 +894,14 @@ int main() {
         Require(poll_nid_postfix(&device, 1, 0) == 1 && device.revents == ReadNormal);
         device.events = static_cast<short>(Out | Priority | ReadBand | WriteBand);
         Require(poll_nid_postfix(&device, 1, -1) == 1 && device.revents == (Out | Priority | ReadBand | WriteBand));
+        device.events = static_cast<short>(Out | UnknownEvent);
+        Require(poll_nid_postfix(&device, 1, 0) == 1 && device.revents == (Out | UnknownEvent));
+        device.events = UnknownEvent;
+        Require(poll_nid_postfix(&device, 1, 0) == 1 && device.revents == UnknownEvent);
+        device.events = static_cast<short>(In | UnknownEvent);
+        Require(poll_nid_postfix(&device, 1, 0) == 1 && device.revents == In);
+        device.events = static_cast<short>(Out | Hup | UnknownEvent);
+        Require(poll_nid_postfix(&device, 1, 0) == 1 && device.revents == (Hup | UnknownEvent));
         GuestPollDescriptor mixed[2]{{listener, In, 0}, {random, Out, 0}};
         Require(poll_nid_postfix(mixed, 2, -1) == 1 && mixed[0].revents == 0 && mixed[1].revents == Out);
         Require(close_nid_postfix(random) == 0);
@@ -831,6 +914,8 @@ int main() {
     Require(poll_nid_postfix(&input, 1, 30) == 0 && input.revents == 0);
     Require(std::chrono::steady_clock::now() - inputStart >= std::chrono::milliseconds(25));
     PollsKqueues(listener);
+    PollsKsemIds();
+    NeverReportsWriteBandOnSocketsAndPipes();
     Require(close_nid_postfix(listener) == 0);
     PollsASocketClosedDuringTheWait();
     RejectsReadinessAfterSocketClose();

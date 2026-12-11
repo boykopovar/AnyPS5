@@ -12,6 +12,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAudiodec/src/Codecs.hpp"
 
 namespace {
@@ -49,6 +50,12 @@ constexpr std::uint32_t M4AAC_CONFIG_ADTS = 1;
 constexpr std::uint32_t M4AAC_CONFIG_RAW = 2;
 constexpr std::int32_t M4AAC_RESULT_DECODE_ERROR = -4;
 constexpr std::int32_t M4AAC_RESULT_INSUFFICIENT_DATA = -5;
+constexpr std::uint32_t MP3_FRAME_SAMPLES = 1152;
+constexpr std::uint32_t MP3_MIN_FRAME_SAMPLES = 576;
+constexpr std::uint32_t MP3_MAX_CHANNELS = 2;
+constexpr std::uint32_t AAC_MIN_FRAME_SAMPLES = 960;
+constexpr std::uint32_t AAC_HE_FRAME_SAMPLES = 2048;
+constexpr std::uint32_t AAC_MAX_CHANNELS = 8;
 
 static_assert(sizeof(AudiodecAuInfo) == 24 && sizeof(AudiodecPcmItem) == 24 && sizeof(AudiodecCtrl) == 32);
 static_assert(sizeof(AudiodecParamAt9) == 12 && sizeof(AudiodecAt9Info) == 36);
@@ -62,6 +69,9 @@ struct Instance {
     std::uint32_t channels = 0;
     std::uint32_t sampleRate = 0;
     std::uint32_t surroundChannelInterleaveOrder = 0;
+    std::size_t minFramePcmBytes = 0;
+    std::size_t maxFramePcmBytes = 0;
+    Audiodec::CapacityRetry retry;
 };
 
 std::mutex g_mutex;
@@ -90,6 +100,22 @@ bool copyOut(void* dst, const void* src, std::size_t size) {
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = saved;
     return ok;
+}
+
+bool writableGuest(void* destination, std::size_t size) {
+    if (!destination) return false;
+    const int saved = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
+    errno = saved;
+    return writable;
+}
+
+std::size_t sampleBytesOf(std::int32_t wordSize) {
+    return wordSize == Audiodec::WORD_SIZE_FLOAT ? 4 : 2;
 }
 
 union ParamBuffer {
@@ -278,6 +304,9 @@ int32_t APS5_VABI sceAudiodecCreateDecoder(AudiodecCtrl* ctrl, uint32_t codec_ty
         if (codec_type == TYPE_AT9) {
             instance.decoder = Audiodec::CreateAt9(param.at9.i_bw_pcm, param.at9.ui_config_data, instance.at9);
             if (!instance.decoder) return ERROR_AT9_INVALID_CONFIG_DATA;
+            instance.maxFramePcmBytes = static_cast<std::size_t>(instance.at9.frameSamples) * instance.at9.framesInSuperframe
+                * instance.at9.channels * sampleBytesOf(param.at9.i_bw_pcm);
+            instance.minFramePcmBytes = instance.maxFramePcmBytes;
             fillAt9Info(&info.at9, instance.at9);
             if (!copyOut(localCtrl.pBsiInfo, &info.at9, infoSize)) {
                 instance = {};
@@ -285,11 +314,16 @@ int32_t APS5_VABI sceAudiodecCreateDecoder(AudiodecCtrl* ctrl, uint32_t codec_ty
             }
         } else if (codec_type == TYPE_MP3) {
             instance.decoder = Audiodec::CreateMp3(param.mp3.i_bw_pcm);
+            instance.minFramePcmBytes = static_cast<std::size_t>(MP3_MIN_FRAME_SAMPLES) * sampleBytesOf(param.mp3.i_bw_pcm);
+            instance.maxFramePcmBytes = static_cast<std::size_t>(MP3_FRAME_SAMPLES) * MP3_MAX_CHANNELS * sampleBytesOf(param.mp3.i_bw_pcm);
         } else {
             if (const std::int32_t result = createAac(&param.m4aac, &info.m4aac, instance); result != 0) {
                 instance = {};
                 return result;
             }
+            instance.minFramePcmBytes = static_cast<std::size_t>(AAC_MIN_FRAME_SAMPLES) * sampleBytesOf(param.m4aac.i_bw_pcm);
+            instance.maxFramePcmBytes = static_cast<std::size_t>(AAC_HE_FRAME_SAMPLES)
+                * AAC_MAX_CHANNELS * sampleBytesOf(param.m4aac.i_bw_pcm);
             if (!copyOut(localCtrl.pBsiInfo, &info.m4aac, infoSize)) {
                 instance = {};
                 return ERROR_INVALID_BSI_INFO_POINTER;
@@ -313,6 +347,7 @@ int32_t APS5_VABI sceAudiodecClearContext(int32_t handle) {
     Instance* instance = find(handle);
     if (!instance) return ERROR_INVALID_HANDLE;
     instance->decoder->Reset();
+    instance->retry.Clear();
     return 0;
 }
 
@@ -337,8 +372,19 @@ int32_t APS5_VABI sceAudiodecDecode(int32_t handle, AudiodecCtrl* ctrl) {
     }
     std::vector<std::uint8_t> pcmData;
 
-    const Audiodec::DecodeResult decoded = instance->decoder->Decode(auData.data(), static_cast<std::uint32_t>(auData.size()),
-                                                                     pcmData, pcmItem.ui_pcm_size);
+    const std::size_t bsiSize = instance->codecType == TYPE_AT9 ? sizeof(info.at9)
+        : instance->codecType == TYPE_MP3 ? sizeof(info.mp3) : sizeof(info.m4aac);
+    if (pcmItem.ui_pcm_size >= instance->minFramePcmBytes) {
+        if (!writableGuest(localCtrl.pBsiInfo, bsiSize)) return ERROR_INVALID_BSI_INFO_POINTER;
+        if (!writableGuest(localCtrl.pAuInfo, sizeof(auInfo))) return ERROR_INVALID_AU_INFO_POINTER;
+        if (!writableGuest(localCtrl.pPcmItem, sizeof(pcmItem))) return ERROR_INVALID_PCM_ITEM_POINTER;
+        if (!writableGuest(pcmItem.p_pcm_addr, std::min<std::size_t>(pcmItem.ui_pcm_size, instance->maxFramePcmBytes))) return ERROR_INVALID_PCM_POINTER;
+    }
+
+    instance->retry.ClearUnlessRetried(auData.data(), auData.size());
+    const Audiodec::DecodeResult decoded = instance->codecType == TYPE_AT9
+        ? instance->decoder->Decode(auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size)
+        : instance->retry.Decode(*instance->decoder, auData.data(), auData.size(), pcmData, pcmItem.ui_pcm_size);
     if (decoded.status == Audiodec::DecodeStatus::NotEnoughRoom) return ERROR_INVALID_PCM_SIZE;
     if (decoded.status != Audiodec::DecodeStatus::Ok) {
         if (instance->codecType == TYPE_M4AAC) {

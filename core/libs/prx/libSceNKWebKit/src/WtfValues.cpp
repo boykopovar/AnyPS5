@@ -2,6 +2,7 @@
 #include "prx/libSceNKWebKit/include/WtfValueExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/InventoryExports.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace NKWebKit {
 void* Allocate(std::size_t size, std::size_t alignment = 16);
@@ -25,6 +27,7 @@ using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::StringView;
 using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::CString;
+using NKWebKit::WtfAbi::CStringBuffer;
 using NKWebKit::WtfAbi::URL;
 using NKWebKit::WtfAbi::SplitResult;
 using NKWebKit::WtfAbi::SplitResultIterator;
@@ -275,34 +278,175 @@ void Sha1Final(SHA1* sha1, uint8_t* digest) {
     std::memset(sha1->buffer, 0, sizeof(sha1->buffer));
 }
 
-void EncoderEnsure(Encoder* enc, std::size_t additional) {
-    std::size_t req = static_cast<std::size_t>(enc->size) + additional;
-    if (req > enc->capacity) {
-        std::size_t next = std::max(static_cast<std::size_t>(enc->capacity) * 2, req);
-        auto* nextBuf = static_cast<uint8_t*>(_ZN3WTF10fastMallocEm(next));
-        std::memcpy(nextBuf, enc->buffer, enc->size);
-        if (enc->buffer != enc->inlineBuffer) _ZN3WTF8fastFreeEPv(enc->buffer);
-        enc->buffer = nextBuf;
-        enc->capacity = static_cast<unsigned>(next);
-    }
+struct EncoderState {
+    uint8_t* buffer;
+    unsigned capacity;
+    unsigned size;
+    SHA1 sha1;
+};
+
+constexpr std::size_t encoderHeaderBytes = offsetof(Encoder, inlineBuffer);
+
+uint8_t* EncoderInlineBuffer(Encoder* enc) {
+    return reinterpret_cast<uint8_t*>(enc) + offsetof(Encoder, inlineBuffer);
 }
 
-void EncoderAppendBytes(Encoder* enc, const uint8_t* data, std::size_t length) {
-    unsigned salt = 101;
-    Sha1Add(&enc->sha1, reinterpret_cast<const uint8_t*>(&salt), sizeof(salt));
-    Sha1Add(&enc->sha1, data, length);
-    EncoderEnsure(enc, length);
-    std::memcpy(enc->buffer + enc->size, data, length);
-    enc->size += static_cast<unsigned>(length);
+SHA1* EncoderSha1(Encoder* enc) {
+    return reinterpret_cast<SHA1*>(reinterpret_cast<uint8_t*>(enc) + offsetof(Encoder, sha1));
+}
+
+bool LoadEncoder(EncoderState& state, Encoder* enc) {
+    return GuestWritable_nid_no_patch(enc, sizeof(Encoder)) && GuestCopyIn_nid_no_patch(&state, enc, encoderHeaderBytes) &&
+           GuestCopyIn_nid_no_patch(&state.sha1, EncoderSha1(enc), sizeof(state.sha1));
+}
+
+bool StoreEncoder(Encoder* enc, const EncoderState& state) {
+    return GuestCopyOut_nid_no_patch(enc, &state, encoderHeaderBytes) && GuestCopyOut_nid_no_patch(EncoderSha1(enc), &state.sha1, sizeof(state.sha1));
+}
+
+bool EncoderEnsure(Encoder* enc, EncoderState& state, std::size_t additional) {
+    std::size_t req = static_cast<std::size_t>(state.size) + additional;
+    if (req > state.capacity) {
+        std::size_t next = std::max(static_cast<std::size_t>(state.capacity) * 2, req);
+        auto* nextBuf = static_cast<uint8_t*>(_ZN3WTF10fastMallocEm(next));
+        if (!GuestCopyIn_nid_no_patch(nextBuf, state.buffer, state.size)) {
+            _ZN3WTF8fastFreeEPv(nextBuf);
+            return false;
+        }
+        uint8_t* oldBuf = state.buffer;
+        unsigned oldCapacity = state.capacity;
+        state.buffer = nextBuf;
+        state.capacity = static_cast<unsigned>(next);
+        if (!GuestCopyOut_nid_no_patch(enc, &state, encoderHeaderBytes)) {
+            state.buffer = oldBuf;
+            state.capacity = oldCapacity;
+            _ZN3WTF8fastFreeEPv(nextBuf);
+            return false;
+        }
+        if (oldBuf != EncoderInlineBuffer(enc)) _ZN3WTF8fastFreeEPv(oldBuf);
+    }
+    return true;
+}
+
+bool EncoderWrite(Encoder* enc, EncoderState& state, unsigned salt, const void* data, std::size_t length) {
+    if (!EncoderEnsure(enc, state, length)) return false;
+    uint8_t* target = state.buffer + state.size;
+    std::vector<uint8_t> previous(length);
+    if (!GuestWritable_nid_no_patch(target, length) || !GuestCopyIn_nid_no_patch(previous.data(), target, length)) return false;
+    if (!GuestCopyOut_nid_no_patch(target, data, length)) {
+        static_cast<void>(GuestCopyOut_nid_no_patch(target, previous.data(), length));
+        return false;
+    }
+    Sha1Add(&state.sha1, reinterpret_cast<const uint8_t*>(&salt), sizeof(salt));
+    Sha1Add(&state.sha1, static_cast<const uint8_t*>(data), length);
+    state.size += static_cast<unsigned>(length);
+    return true;
 }
 
 template<typename T>
-void EncoderAppendNum(Encoder* enc, unsigned salt, T val) {
-    Sha1Add(&enc->sha1, reinterpret_cast<const uint8_t*>(&salt), sizeof(salt));
-    Sha1Add(&enc->sha1, reinterpret_cast<const uint8_t*>(&val), sizeof(val));
-    EncoderEnsure(enc, sizeof(T));
-    std::memcpy(enc->buffer + enc->size, &val, sizeof(T));
-    enc->size += static_cast<unsigned>(sizeof(T));
+bool EncoderAppendNum(Encoder* enc, unsigned salt, T val) {
+    EncoderState state;
+    return LoadEncoder(state, enc) && EncoderWrite(enc, state, salt, &val, sizeof(val)) && StoreEncoder(enc, state);
+}
+
+struct DecoderHeader {
+    const uint8_t* bufferData;
+    std::size_t bufferSize;
+    const uint8_t* bufferPosition;
+};
+
+bool DecoderHasRoom(const DecoderHeader& dec, std::size_t size) {
+    if (!dec.bufferData || !dec.bufferPosition) return false;
+    auto data = reinterpret_cast<std::uintptr_t>(dec.bufferData);
+    auto position = reinterpret_cast<std::uintptr_t>(dec.bufferPosition);
+    std::uintptr_t end;
+    if (__builtin_add_overflow(data, dec.bufferSize, &end) || position < data) return false;
+    std::size_t remaining = end >= position ? static_cast<std::size_t>(end - position) : 0;
+    return size <= remaining;
+}
+
+bool CopyGuestCString(std::string& out, const char* source) {
+    char chunk[4096];
+    for (auto address = reinterpret_cast<std::uintptr_t>(source);;) {
+        std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count)) return false;
+        if (const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count))) {
+            out.append(chunk, static_cast<std::size_t>(end - chunk));
+            return true;
+        }
+        out.append(chunk, count);
+        address += count;
+    }
+}
+
+bool LoadURL(URL& url, const URL* source) {
+    return GuestCopyIn_nid_no_patch(&url, source, sizeof(url));
+}
+
+bool LoadStringImpl(StringImpl*& impl, const String* string) {
+    return GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl));
+}
+
+template<typename Character>
+bool CopyGuestLatin1(Character* destination, const unsigned char* source, std::size_t length) {
+    unsigned char chunk[4096];
+    for (std::size_t offset = 0; offset < length; offset += sizeof(chunk)) {
+        std::size_t count = std::min(sizeof(chunk), length - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, count)) return false;
+        if (destination) std::copy_n(chunk, count, destination + offset);
+    }
+    return true;
+}
+
+template<typename Character>
+bool AppendReplacement(Character* out, unsigned& dst, unsigned& first, const unsigned char* replacement, unsigned length) {
+    if (first == std::numeric_limits<unsigned>::max()) {
+        first = dst;
+        if (!CopyGuestLatin1(out + dst, replacement, length)) return false;
+    } else {
+        std::copy_n(out + first, length, out + dst);
+    }
+    dst += length;
+    return true;
+}
+
+constexpr std::size_t splitIteratorStateOffset = offsetof(SplitResultIterator, position);
+constexpr std::size_t splitIteratorStateBytes = offsetof(SplitResultIterator, isDone) + sizeof(bool) - splitIteratorStateOffset;
+
+bool LoadSplitIterator(SplitResultIterator& iterator, const SplitResultIterator* self) {
+    return GuestCopyIn_nid_no_patch(&iterator, self, sizeof(iterator));
+}
+
+bool StoreSplitIterator(SplitResultIterator* self, const SplitResultIterator& iterator) {
+    return GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(self) + splitIteratorStateOffset,
+        reinterpret_cast<const unsigned char*>(&iterator) + splitIteratorStateOffset, splitIteratorStateBytes);
+}
+
+void FindNextSubstring(SplitResultIterator& iterator, const SplitResult& res) {
+    const auto& str = res.string;
+    while (iterator.position <= str.length) {
+        unsigned sepPos = str.length;
+        for (unsigned i = iterator.position; i < str.length; ++i) {
+            char16_t ch = str.is8Bit ? static_cast<const unsigned char*>(str.data)[i] : static_cast<const char16_t*>(str.data)[i];
+            if (ch == res.separator) {
+                sepPos = i;
+                break;
+            }
+        }
+        if (sepPos != str.length) {
+            if (res.allowEmptyEntries || sepPos > iterator.position) {
+                iterator.length = sepPos - iterator.position;
+                return;
+            }
+            ++iterator.position;
+        } else {
+            break;
+        }
+    }
+    iterator.length = str.length - iterator.position;
+    if (!iterator.length && !res.allowEmptyEntries) {
+        iterator.isDone = true;
+    }
 }
 
 template<typename T>
@@ -380,6 +524,8 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl7replaceEDsPKhj(const Stri
     }
     std::size_t newLength = static_cast<std::size_t>(self->length) - matchCount + static_cast<std::size_t>(matchCount) * repStrLength;
     if (newLength > 0x7FFFFFFF) throw std::length_error("string length overflow");
+    if (!CopyGuestLatin1<unsigned char>(nullptr, replacement, repStrLength)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    unsigned first = std::numeric_limits<unsigned>::max();
     if (is8Bit) {
         unsigned char* out = nullptr;
         auto res = _ZN3WTF10StringImpl19createUninitializedEjRPh(static_cast<unsigned>(newLength), out);
@@ -387,10 +533,7 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl7replaceEDsPKhj(const Stri
         for (unsigned i = 0; i < self->length; ++i) {
             unsigned char ch = static_cast<const unsigned char*>(self->data)[i];
             if (ch == pattern) {
-                if (repStrLength) {
-                    std::memcpy(out + dst, replacement, repStrLength);
-                    dst += repStrLength;
-                }
+                if (repStrLength && !AppendReplacement(out, dst, first, replacement, repStrLength)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
             } else {
                 out[dst++] = ch;
             }
@@ -403,9 +546,7 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl7replaceEDsPKhj(const Stri
     for (unsigned i = 0; i < self->length; ++i) {
         char16_t ch = static_cast<const char16_t*>(self->data)[i];
         if (ch == pattern) {
-            for (unsigned j = 0; j < repStrLength; ++j) {
-                out[dst++] = replacement[j];
-            }
+            if (repStrLength && !AppendReplacement(out, dst, first, replacement, repStrLength)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         } else {
             out[dst++] = ch;
         }
@@ -414,58 +555,46 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN3WTF10StringImpl7replaceEDsPKhj(const Stri
 }
 
 void APS5_VABI _ZN3WTF10StringView11SplitResult8Iterator17findNextSubstringEv(SplitResultIterator* self) {
-    if (!self || !self->result) throw std::invalid_argument("SplitResult::Iterator: null this");
-    const auto& res = *self->result;
-    const auto& str = res.string;
-    while (self->position <= str.length) {
-        unsigned sepPos = str.length;
-        for (unsigned i = self->position; i < str.length; ++i) {
-            char16_t ch = str.is8Bit ? static_cast<const unsigned char*>(str.data)[i] : static_cast<const char16_t*>(str.data)[i];
-            if (ch == res.separator) {
-                sepPos = i;
-                break;
-            }
-        }
-        if (sepPos != str.length) {
-            if (res.allowEmptyEntries || sepPos > self->position) {
-                self->length = sepPos - self->position;
-                return;
-            }
-            ++self->position;
-        } else {
-            break;
-        }
-    }
-    self->length = str.length - self->position;
-    if (!self->length && !res.allowEmptyEntries) {
-        self->isDone = true;
-    }
+    if (!self) throw std::invalid_argument("SplitResult::Iterator: null this");
+    SplitResultIterator iterator;
+    if (!LoadSplitIterator(iterator, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!iterator.result) throw std::invalid_argument("SplitResult::Iterator: null this");
+    SplitResult result;
+    if (!GuestCopyIn_nid_no_patch(&result, iterator.result, sizeof(result))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    FindNextSubstring(iterator, result);
+    if (!StoreSplitIterator(self, iterator)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 NKWebKit::WtfAbi::SplitResultIterator& APS5_VABI _ZN3WTF10StringView11SplitResult8IteratorppEv(SplitResultIterator* self) {
-    if (!self || !self->result) throw std::invalid_argument("SplitResult::Iterator: null this");
-    const auto& str = self->result->string;
-    self->position += self->length;
-    if (self->position < str.length) {
-        ++self->position;
-        _ZN3WTF10StringView11SplitResult8Iterator17findNextSubstringEv(self);
-    } else if (!self->isDone) {
-        self->isDone = true;
+    if (!self) throw std::invalid_argument("SplitResult::Iterator: null this");
+    SplitResultIterator iterator;
+    if (!LoadSplitIterator(iterator, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!iterator.result) throw std::invalid_argument("SplitResult::Iterator: null this");
+    SplitResult result;
+    if (!GuestCopyIn_nid_no_patch(&result, iterator.result, sizeof(result))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    iterator.position += iterator.length;
+    if (iterator.position < result.string.length) {
+        ++iterator.position;
+        FindNextSubstring(iterator, result);
+    } else if (!iterator.isDone) {
+        iterator.isDone = true;
     }
+    if (!StoreSplitIterator(self, iterator)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 void APS5_VABI _ZN3WTF11Persistence7EncoderC1Ev(Encoder* self) {
     if (!self) throw std::invalid_argument("Encoder::Encoder: null this");
-    self->buffer = self->inlineBuffer;
-    self->capacity = 4096;
-    self->size = 0;
-    std::memset(&self->sha1, 0, sizeof(self->sha1));
-    self->sha1.hash[0] = 0x67452301;
-    self->sha1.hash[1] = 0xefcdab89;
-    self->sha1.hash[2] = 0x98badcfe;
-    self->sha1.hash[3] = 0x10325476;
-    self->sha1.hash[4] = 0xc3d2e1f0;
+    EncoderState state{};
+    state.buffer = EncoderInlineBuffer(self);
+    state.capacity = 4096;
+    state.size = 0;
+    state.sha1.hash[0] = 0x67452301;
+    state.sha1.hash[1] = 0xefcdab89;
+    state.sha1.hash[2] = 0x98badcfe;
+    state.sha1.hash[3] = 0x10325476;
+    state.sha1.hash[4] = 0xc3d2e1f0;
+    if (!GuestWritable_nid_no_patch(self, sizeof(Encoder)) || !StoreEncoder(self, state)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF11Persistence7EncoderC2Ev(Encoder* self) {
@@ -474,9 +603,12 @@ void APS5_VABI _ZN3WTF11Persistence7EncoderC2Ev(Encoder* self) {
 
 void APS5_VABI _ZN3WTF11Persistence7EncoderD1Ev(Encoder* self) {
     if (!self) return;
-    if (self->buffer && self->buffer != self->inlineBuffer) {
-        _ZN3WTF8fastFreeEPv(self->buffer);
-        self->buffer = nullptr;
+    uint8_t* buffer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&buffer, self, sizeof(buffer))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (buffer && buffer != EncoderInlineBuffer(self)) {
+        uint8_t* cleared = nullptr;
+        if (!GuestCopyOut_nid_no_patch(self, &cleared, sizeof(cleared))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        _ZN3WTF8fastFreeEPv(buffer);
     }
 }
 
@@ -486,88 +618,95 @@ void APS5_VABI _ZN3WTF11Persistence7EncoderD2Ev(Encoder* self) {
 
 void APS5_VABI _ZN3WTF11Persistence7Encoder14encodeChecksumEv(Encoder* self) {
     if (!self) throw std::invalid_argument("Encoder::encodeChecksum: null this");
+    EncoderState state;
+    if (!LoadEncoder(state, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     uint8_t digest[20];
-    Sha1Final(&self->sha1, digest);
-    EncoderAppendBytes(self, digest, 20);
+    Sha1Final(&state.sha1, digest);
+    if (!EncoderWrite(self, state, 101, digest, sizeof(digest)) || !StoreEncoder(self, state)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEb(Encoder* self, bool value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 3, value);
+    if (!EncoderAppendNum(self, 3, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEh(Encoder* self, std::uint8_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 5, value);
+    if (!EncoderAppendNum(self, 5, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEs(Encoder* self, std::int16_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 103, value);
+    if (!EncoderAppendNum(self, 103, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEt(Encoder* self, std::uint16_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 7, value);
+    if (!EncoderAppendNum(self, 7, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEi(Encoder* self, std::int32_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 17, value);
+    if (!EncoderAppendNum(self, 17, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEj(Encoder* self, std::uint32_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 11, value);
+    if (!EncoderAppendNum(self, 11, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEl(Encoder* self, std::int64_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 19, value);
+    if (!EncoderAppendNum(self, 19, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEm(Encoder* self, std::uint64_t value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 13, value);
+    if (!EncoderAppendNum(self, 13, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEf(Encoder* self, float value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 23, value);
+    if (!EncoderAppendNum(self, 23, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 NKWebKit::WtfAbi::Encoder& APS5_VABI _ZN3WTF11Persistence7EncoderlsEd(Encoder* self, double value) {
     if (!self) throw std::invalid_argument("Encoder::operator<<: null this");
-    EncoderAppendNum(self, 29, value);
+    if (!EncoderAppendNum(self, 29, value)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return *self;
 }
 
 bool APS5_VABI _ZNK3WTF11Persistence7Decoder28bufferIsLargeEnoughToContainEm(const Decoder* self, std::size_t size) {
     if (!self) throw std::invalid_argument("Decoder::bufferIsLargeEnoughToContain: null this");
-    if (!self->bufferData || !self->bufferPosition) return false;
-    std::size_t remaining = (self->bufferData + self->bufferSize >= self->bufferPosition) ? static_cast<std::size_t>((self->bufferData + self->bufferSize) - self->bufferPosition) : 0;
-    return size <= remaining;
+    DecoderHeader header;
+    if (!GuestCopyIn_nid_no_patch(&header, self, sizeof(header))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return DecoderHasRoom(header, size);
 }
 
 bool APS5_VABI _ZN3WTF11Persistence7Decoder14verifyChecksumEv(Decoder* self) {
     if (!self) throw std::invalid_argument("Decoder::verifyChecksum: null this");
-    if (!_ZNK3WTF11Persistence7Decoder28bufferIsLargeEnoughToContainEm(self, 20)) return false;
+    Decoder decoder;
+    if (!GuestCopyIn_nid_no_patch(&decoder, self, sizeof(decoder))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!DecoderHasRoom(DecoderHeader{decoder.bufferData, decoder.bufferSize, decoder.bufferPosition}, 20)) return false;
+    uint8_t saved[20];
+    if (!GuestCopyIn_nid_no_patch(saved, decoder.bufferPosition, sizeof(saved)) || !GuestWritable_nid_no_patch(self, sizeof(Decoder)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     uint8_t computed[20];
-    Sha1Final(&self->sha1, computed);
-    const uint8_t* saved = self->bufferPosition;
-    self->bufferPosition += 20;
+    Sha1Final(&decoder.sha1, computed);
+    decoder.bufferPosition += 20;
     unsigned salt = 101;
-    Sha1Add(&self->sha1, reinterpret_cast<const uint8_t*>(&salt), sizeof(salt));
-    Sha1Add(&self->sha1, saved, 20);
+    Sha1Add(&decoder.sha1, reinterpret_cast<const uint8_t*>(&salt), sizeof(salt));
+    Sha1Add(&decoder.sha1, saved, 20);
+    if (!GuestCopyOut_nid_no_patch(self, &decoder, sizeof(decoder))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return std::memcmp(computed, saved, 20) == 0;
 }
 
@@ -576,30 +715,47 @@ void APS5_VABI _ZN3WTF11Persistence5CoderINS_10AtomStringEE6encodeERNS0_7Encoder
 }
 
 void APS5_VABI _ZN3WTF11Persistence5CoderINS_6StringEE6encodeERNS0_7EncoderERKS2_(Encoder& encoder, const String& string) {
-    if (!string.impl) {
+    StringImpl* source = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&source, &string.impl, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!source) {
         _ZN3WTF11Persistence7EncoderlsEj(&encoder, 0xFFFFFFFFU);
         return;
     }
-    _ZN3WTF11Persistence7EncoderlsEj(&encoder, string.impl->length);
-    bool is8Bit = !!(string.impl->hashAndFlags & 4);
-    _ZN3WTF11Persistence7EncoderlsEb(&encoder, is8Bit);
-    std::size_t byteLen = string.impl->length * (is8Bit ? 1 : 2);
-    EncoderAppendBytes(&encoder, static_cast<const uint8_t*>(string.impl->data), byteLen);
+    StringImpl impl;
+    if (!GuestCopyIn_nid_no_patch(&impl, source, sizeof(impl))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool is8Bit = !!(impl.hashAndFlags & 4);
+    std::vector<uint8_t> payload(static_cast<std::size_t>(impl.length) * (is8Bit ? 1 : 2));
+    EncoderState state;
+    if (!GuestCopyIn_nid_no_patch(payload.data(), impl.data, payload.size()) || !LoadEncoder(state, &encoder) ||
+        !EncoderWrite(&encoder, state, 11, &impl.length, sizeof(impl.length)) || !EncoderWrite(&encoder, state, 3, &is8Bit, sizeof(is8Bit)) ||
+        !EncoderWrite(&encoder, state, 101, payload.data(), payload.size()) || !StoreEncoder(&encoder, state))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN3WTF11Persistence5CoderINS_7CStringEE6encodeERNS0_7EncoderERKS2_(Encoder& encoder, const CString& string) {
-    if (!string.buffer) {
+    CStringBuffer* source = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&source, &string.buffer, sizeof(source))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!source) {
         _ZN3WTF11Persistence7EncoderlsEj(&encoder, 0xFFFFFFFFU);
         return;
     }
-    _ZN3WTF11Persistence7EncoderlsEj(&encoder, static_cast<uint32_t>(string.buffer->length));
-    const auto* data = reinterpret_cast<const uint8_t*>(string.buffer + 1);
-    EncoderAppendBytes(&encoder, data, string.buffer->length);
+    CStringBuffer header;
+    if (!GuestCopyIn_nid_no_patch(&header, source, sizeof(header))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto length = static_cast<uint32_t>(header.length);
+    std::vector<uint8_t> payload(header.length);
+    EncoderState state;
+    if (!GuestCopyIn_nid_no_patch(payload.data(), source + 1, payload.size()) || !LoadEncoder(state, &encoder) ||
+        !EncoderWrite(&encoder, state, 11, &length, sizeof(length)) || !EncoderWrite(&encoder, state, 101, payload.data(), payload.size()) ||
+        !StoreEncoder(&encoder, state))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 bool APS5_VABI _ZNK3WTF3URL10protocolIsEPKc(const URL* self, const char* protocol) {
     if (!self || !protocol) throw std::invalid_argument("URL::protocolIs: null argument");
-    return _ZNK3WTF3URL10protocolIsENS_10StringViewE(self, {protocol, static_cast<unsigned>(std::strlen(protocol)), true});
+    std::string copied;
+    URL url;
+    if (!LoadURL(url, self) || !CopyGuestCString(copied, protocol)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return _ZNK3WTF3URL10protocolIsENS_10StringViewE(&url, {copied.data(), static_cast<unsigned>(copied.size()), true});
 }
 
 bool APS5_VABI _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(StringView host) {
@@ -616,26 +772,32 @@ bool APS5_VABI _ZN3WTF3URL15hostIsIPAddressENS_10StringViewE(StringView host) {
 
 void APS5_VABI _ZN3WTF3URL32removeQueryAndFragmentIdentifierEv(URL* self) {
     if (!self) throw std::invalid_argument("URL::removeQueryAndFragmentIdentifier: null this");
-    if (!(self->bits & 1) || !self->impl) return;
-    auto truncated = Substring(self->impl, 0, self->pathEnd);
-    NKWebKit::WtfAbi::Release(self->impl);
-    self->impl = truncated.impl;
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!(url.bits & 1) || !url.impl) return;
+    auto truncated = Substring(url.impl, 0, url.pathEnd);
+    StringImpl* previous = url.impl;
+    url.impl = truncated.impl;
+    url.queryEnd = url.pathEnd;
+    if (!GuestCopyOut_nid_no_patch(self, &url, sizeof(url))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     truncated.impl = nullptr;
-    self->queryEnd = self->pathEnd;
+    NKWebKit::WtfAbi::Release(previous);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL11hostAndPortEv(const URL* self) {
     if (!self) throw std::invalid_argument("URL::hostAndPort: null this");
-    if (!(self->bits & 1) || !self->impl) return String();
-    unsigned portLen = (self->bits >> 3) & 7;
-    auto hostView = _ZNK3WTF3URL4hostEv(self);
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!(url.bits & 1) || !url.impl) return String();
+    unsigned portLen = (url.bits >> 3) & 7;
+    auto hostView = _ZNK3WTF3URL4hostEv(&url);
     if (!portLen) {
         if (hostView.is8Bit) return _ZN3WTF10StringImpl6createEPKhj(static_cast<const unsigned char*>(hostView.data), hostView.length);
         return _ZN3WTF10StringImpl6createEPKDsj(static_cast<const char16_t*>(hostView.data), hostView.length);
     }
-    unsigned start = HostStart(*self);
-    unsigned totalLen = (self->hostEnd + portLen) - start;
-    return Substring(self->impl, start, totalLen);
+    unsigned start = HostStart(url);
+    unsigned totalLen = (url.hostEnd + portLen) - start;
+    return Substring(url.impl, start, totalLen);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL14fileSystemPathEv(const URL* self) {
@@ -647,10 +809,12 @@ NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL14fileSystemPathEv(const URL* sel
 
 bool APS5_VABI _ZNK3WTF3URL16isMatchingDomainENS_10StringViewE(const URL* self, StringView domain) {
     if (!self) throw std::invalid_argument("URL::isMatchingDomain: null this");
-    if (!self->impl) return false;
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!url.impl) return false;
     if (!domain.length) return true;
-    if (!(self->bits & 2)) return false;
-    auto hostView = _ZNK3WTF3URL4hostEv(self);
+    if (!(url.bits & 2)) return false;
+    auto hostView = _ZNK3WTF3URL4hostEv(&url);
     if (hostView.length < domain.length) return false;
     unsigned offset = hostView.length - domain.length;
     for (unsigned i = 0; i < domain.length; ++i) {
@@ -661,44 +825,52 @@ bool APS5_VABI _ZNK3WTF3URL16isMatchingDomainENS_10StringViewE(const URL* self, 
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL19protocolHostAndPortEv(const URL* self) {
     if (!self) throw std::invalid_argument("URL::protocolHostAndPort: null this");
-    if (!(self->bits & 1) || !self->impl) return String();
-    unsigned pathStart = PathStart(*self);
-    bool hasCredentials = self->passwordEnd > self->userStart;
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!(url.bits & 1) || !url.impl) return String();
+    unsigned pathStart = PathStart(url);
+    bool hasCredentials = url.passwordEnd > url.userStart;
     if (!hasCredentials) {
-        return Substring(self->impl, 0, pathStart);
+        return Substring(url.impl, 0, pathStart);
     }
-    unsigned hostStart = HostStart(*self);
-    auto leftPart = Substring(self->impl, 0, self->userStart);
-    auto rightPart = Substring(self->impl, hostStart, pathStart - hostStart);
+    unsigned hostStart = HostStart(url);
+    auto leftPart = Substring(url.impl, 0, url.userStart);
+    auto rightPart = Substring(url.impl, hostStart, pathStart - hostStart);
     return ConcatStrings(leftPart, rightPart);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL4userEv(const URL* self) {
     if (!self) throw std::invalid_argument("URL::user: null this");
-    if (!(self->bits & 1) || !self->impl) return String();
-    auto view = _ZNK3WTF3URL11encodedUserEv(self);
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!(url.bits & 1) || !url.impl) return String();
+    auto view = _ZNK3WTF3URL11encodedUserEv(&url);
     return DecodeEscapeSequences(view);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF3URL8passwordEv(const URL* self) {
     if (!self) throw std::invalid_argument("URL::password: null this");
-    if (!(self->bits & 1) || !self->impl) return String();
-    auto view = _ZNK3WTF3URL15encodedPasswordEv(self);
+    URL url;
+    if (!LoadURL(url, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!(url.bits & 1) || !url.impl) return String();
+    auto view = _ZNK3WTF3URL15encodedPasswordEv(&url);
     return DecodeEscapeSequences(view);
 }
 
 NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZNK3WTF6String25splitAllowingEmptyEntriesEDs(const String* self, char16_t separator) {
     if (!self) throw std::invalid_argument("String::splitAllowingEmptyEntries: null this");
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     Vector<String> result;
-    if (!self->impl) {
+    if (!impl) {
         VectorAppend(result, String());
         return result;
     }
-    bool is8Bit = !!(self->impl->hashAndFlags & 4);
+    bool is8Bit = !!(impl->hashAndFlags & 4);
     unsigned start = 0;
-    for (unsigned i = 0; i <= self->impl->length; ++i) {
-        if (i == self->impl->length || (is8Bit ? static_cast<const unsigned char*>(self->impl->data)[i] : static_cast<const char16_t*>(self->impl->data)[i]) == separator) {
-            VectorAppend(result, Substring(self->impl, start, i - start));
+    for (unsigned i = 0; i <= impl->length; ++i) {
+        if (i == impl->length || (is8Bit ? static_cast<const unsigned char*>(impl->data)[i] : static_cast<const char16_t*>(impl->data)[i]) == separator) {
+            VectorAppend(result, Substring(impl, start, i - start));
             start = i + 1;
         }
     }
@@ -707,14 +879,16 @@ NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZNK3WTF6String25sp
 
 NKWebKit::WtfAbi::Vector<char16_t> APS5_VABI _ZNK3WTF6String29charactersWithNullTerminationEv(const String* self) {
     if (!self) throw std::invalid_argument("String::charactersWithNullTermination: null this");
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     Vector<char16_t> result;
-    if (!self->impl || !self->impl->length) {
+    if (!impl || !impl->length) {
         VectorAppend(result, char16_t{0});
         return result;
     }
-    bool is8Bit = !!(self->impl->hashAndFlags & 4);
-    for (unsigned i = 0; i < self->impl->length; ++i) {
-        char16_t ch = is8Bit ? static_cast<const unsigned char*>(self->impl->data)[i] : static_cast<const char16_t*>(self->impl->data)[i];
+    bool is8Bit = !!(impl->hashAndFlags & 4);
+    for (unsigned i = 0; i < impl->length; ++i) {
+        char16_t ch = is8Bit ? static_cast<const unsigned char*>(impl->data)[i] : static_cast<const char16_t*>(impl->data)[i];
         VectorAppend(result, std::move(ch));
     }
     VectorAppend(result, char16_t{0});
@@ -723,14 +897,16 @@ NKWebKit::WtfAbi::Vector<char16_t> APS5_VABI _ZNK3WTF6String29charactersWithNull
 
 NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZNK3WTF6String5splitEDs(const String* self, char16_t separator) {
     if (!self) throw std::invalid_argument("String::split: null this");
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     Vector<String> result;
-    if (!self->impl) return result;
-    bool is8Bit = !!(self->impl->hashAndFlags & 4);
+    if (!impl) return result;
+    bool is8Bit = !!(impl->hashAndFlags & 4);
     unsigned start = 0;
-    for (unsigned i = 0; i <= self->impl->length; ++i) {
-        if (i == self->impl->length || (is8Bit ? static_cast<const unsigned char*>(self->impl->data)[i] : static_cast<const char16_t*>(self->impl->data)[i]) == separator) {
+    for (unsigned i = 0; i <= impl->length; ++i) {
+        if (i == impl->length || (is8Bit ? static_cast<const unsigned char*>(impl->data)[i] : static_cast<const char16_t*>(impl->data)[i]) == separator) {
             if (i > start) {
-                VectorAppend(result, Substring(self->impl, start, i - start));
+                VectorAppend(result, Substring(impl, start, i - start));
             }
             start = i + 1;
         }
@@ -740,44 +916,56 @@ NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZNK3WTF6String5spl
 
 float APS5_VABI _ZNK3WTF6String7toFloatEPb(const String* self, bool* ok) {
     if (!self) throw std::invalid_argument("String::toFloat: null this");
-    if (!self->impl) {
-        if (ok) *ok = false;
-        return 0.0f;
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool parsed = false;
+    float value = 0.0f;
+    if (impl && (impl->hashAndFlags & 4)) {
+        value = _ZN3WTF17charactersToFloatEPKhmPb(static_cast<const unsigned char*>(impl->data), impl->length, ok ? &parsed : nullptr);
+    } else if (impl) {
+        value = _ZN3WTF17charactersToFloatEPKDsmPb(static_cast<const char16_t*>(impl->data), impl->length, ok ? &parsed : nullptr);
     }
-    if (self->impl->hashAndFlags & 4) {
-        return _ZN3WTF17charactersToFloatEPKhmPb(static_cast<const unsigned char*>(self->impl->data), self->impl->length, ok);
-    }
-    return _ZN3WTF17charactersToFloatEPKDsmPb(static_cast<const char16_t*>(self->impl->data), self->impl->length, ok);
+    if (ok && !GuestCopyOut_nid_no_patch(ok, &parsed, sizeof(parsed))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return value;
 }
 
 double APS5_VABI _ZNK3WTF6String8toDoubleEPb(const String* self, bool* ok) {
     if (!self) throw std::invalid_argument("String::toDouble: null this");
-    if (!self->impl) {
-        if (ok) *ok = false;
-        return 0.0;
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool parsed = false;
+    double value = 0.0;
+    if (impl && (impl->hashAndFlags & 4)) {
+        value = _ZN3WTF18charactersToDoubleEPKhmPb(static_cast<const unsigned char*>(impl->data), impl->length, ok ? &parsed : nullptr);
+    } else if (impl) {
+        value = _ZN3WTF18charactersToDoubleEPKDsmPb(static_cast<const char16_t*>(impl->data), impl->length, ok ? &parsed : nullptr);
     }
-    if (self->impl->hashAndFlags & 4) {
-        return _ZN3WTF18charactersToDoubleEPKhmPb(static_cast<const unsigned char*>(self->impl->data), self->impl->length, ok);
-    }
-    return _ZN3WTF18charactersToDoubleEPKDsmPb(static_cast<const char16_t*>(self->impl->data), self->impl->length, ok);
+    if (ok && !GuestCopyOut_nid_no_patch(ok, &parsed, sizeof(parsed))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return value;
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNKR3WTF6String12isolatedCopyEv(const String* self) {
     if (!self) throw std::invalid_argument("String::isolatedCopy: null this");
-    if (!self->impl) return String();
-    if (self->impl->hashAndFlags & 4) {
-        return _ZN3WTF10StringImpl6createEPKhj(static_cast<const unsigned char*>(self->impl->data), self->impl->length);
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!impl) return String();
+    if (impl->hashAndFlags & 4) {
+        return _ZN3WTF10StringImpl6createEPKhj(static_cast<const unsigned char*>(impl->data), impl->length);
     }
-    return _ZN3WTF10StringImpl6createEPKDsj(static_cast<const char16_t*>(self->impl->data), self->impl->length);
+    return _ZN3WTF10StringImpl6createEPKDsj(static_cast<const char16_t*>(impl->data), impl->length);
 }
 
 NKWebKit::WtfAbi::String APS5_VABI _ZNO3WTF6String12isolatedCopyEv(String* self) {
     if (!self) throw std::invalid_argument("String::isolatedCopy: null this");
-    if (!self->impl) return String();
-    if (_ZNK3WTF6String27isSafeToSendToAnotherThreadEv(self)) {
-        return String(std::exchange(self->impl, nullptr));
+    StringImpl* impl = nullptr;
+    if (!LoadStringImpl(impl, self)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!impl) return String();
+    const auto* local = reinterpret_cast<const String*>(&impl);
+    if (_ZNK3WTF6String27isSafeToSendToAnotherThreadEv(local)) {
+        StringImpl* moved = nullptr;
+        if (!GuestCopyOut_nid_no_patch(self, &moved, sizeof(moved))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        return String(impl);
     }
-    return _ZNKR3WTF6String12isolatedCopyEv(self);
+    return _ZNKR3WTF6String12isolatedCopyEv(local);
 }
-
 }
