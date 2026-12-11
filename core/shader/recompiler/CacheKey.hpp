@@ -418,6 +418,7 @@ private:
         append(key, value.bindlessImages);
         append(key, value.twoLaneSpanReadInline);
         if (PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.allowBdaLookupUnroll);
     }
 };
 
