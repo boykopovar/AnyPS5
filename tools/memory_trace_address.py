@@ -1,17 +1,23 @@
 import argparse
+import codecs
+import errno
+import os
 import re
 import sys
 from collections import deque
 from dataclasses import dataclass
+from io import TextIOWrapper
 from pathlib import Path
 
 
 TRACE_PREFIX = re.compile(r"^\[memory\]\s+")
-RANGE = re.compile(r"(?P<address>(?:0x)?[0-9a-fA-F]+|\(nil\))\+(?P<size>0x[0-9a-fA-F]+)")
+RANGE = re.compile(r"\s*(?P<address>(?:0[xX])?[0-9a-fA-F]+|\(nil\))\+(?P<size>0[xX][0-9a-fA-F]+)(?=\s|$)")
+ADDRESS_LIMIT = 1 << 64
 OPERATIONS = (
     "remap fixed",
     "map direct",
     "map anon",
+    "flexible backing",
     "map file",
     "map shared",
     "protect",
@@ -36,35 +42,45 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
-        match = TRACE_PREFIX.match(line)
-        if match is None:
-            continue
-        detail = line[match.end():].rstrip("\r\n")
-        operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
-        if operation is None:
-            continue
-        address = RANGE.search(detail)
-        if address is None:
-            raise ValueError(f"line {number}: {operation} event has no address range")
-        start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
-        yield MappingEvent(number, operation, start, int(address["size"], 16), detail)
+        for text in line.rstrip("\r\n").split("\r"):
+            match = TRACE_PREFIX.match(text)
+            if match is None:
+                continue
+            detail = text[match.end():]
+            operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
+            if operation is None:
+                continue
+            address = RANGE.match(detail, len(operation) + 1)
+            if address is None:
+                raise ValueError(f"line {number}: {operation} event has no address range")
+            start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
+            size = int(address["size"], 16)
+            if start >= ADDRESS_LIMIT or size >= ADDRESS_LIMIT or start + size > ADDRESS_LIMIT:
+                raise ValueError(f"line {number}: {operation} event range must fit in unsigned 64-bit addresses")
+            yield MappingEvent(number, operation, start, size, detail)
+
+
+def parse_number(value):
+    if value.strip().lstrip("+-").lower().startswith("0x"):
+        return int(value, 16)
+    return int(value, 10)
 
 
 def parse_range(address, size):
     try:
-        start = int(address, 0)
-        length = int(size, 0)
+        start = parse_number(address)
+        length = parse_number(size)
     except ValueError as error:
         raise ValueError("address and byte count must be decimal or 0x-prefixed integers") from error
-    if start < 0 or start >= 1 << 64:
+    if not 0 <= start < ADDRESS_LIMIT:
         raise ValueError("address must be an unsigned 64-bit value")
-    if length <= 0 or length >= 1 << 64 or start + length > 1 << 64:
+    if not 0 < length < ADDRESS_LIMIT or start + length > ADDRESS_LIMIT:
         raise ValueError("byte count must be positive and the queried range must fit in 64 bits")
     return start, length
 
 
 def overlaps(event, start, size):
-    return event.address < start + size and start < event.address + event.size
+    return event.size > 0 and event.address < start + size and start < event.address + event.size
 
 
 def select_events(events, start, size):
@@ -90,6 +106,17 @@ def render_events(events, path, start, size, limit):
     return "\n".join(lines) + "\n"
 
 
+def decode_trace(source):
+    bom = source.peek(4)[:4]
+    if bom in (codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE):
+        encoding = "utf-32"
+    elif bom[:2] in (codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    return TextIOWrapper(source, encoding=encoding, errors="replace", newline="\n")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -105,11 +132,26 @@ def main(argv=None):
         parser.error("--limit must be positive")
     try:
         start, size = parse_range(args.address, args.length)
-        with args.trace.open(encoding="utf-8-sig", errors="replace") as source:
-            output = render_events(iter_events(source), args.trace, start, size, args.limit)
-        sys.stdout.write(output)
+        with args.trace.open("rb") as raw, decode_trace(raw) as source:
+            try:
+                output = render_events(iter_events(source), args.trace, start, size, args.limit)
+            except ValueError as error:
+                raise ValueError(f"{args.trace}: {error}") from error
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            parser.error(str(error))
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

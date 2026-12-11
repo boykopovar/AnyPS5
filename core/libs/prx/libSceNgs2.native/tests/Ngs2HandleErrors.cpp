@@ -2,6 +2,7 @@
 #include "prx/libSceNgs2.native/include/Api.hpp"
 #include "prx/libSceNgs2/include/Api.hpp"
 #include "tests/ExportLookup.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <cerrno>
 #include <cstdint>
@@ -23,7 +24,7 @@ static void CheckExportLinked() {
     Require(linked != nullptr);
 }
 
-static void CheckPendingExports(const char* path) {
+static void CheckPendingExports(const std::filesystem::path& path) {
     struct Export {
         int (APS5_VABI* function)(void);
         const char* name;
@@ -48,7 +49,7 @@ static void CheckPendingExports(const char* path) {
     }
 }
 
-static void CheckCorePendingExports(const char* path) {
+static void CheckCorePendingExports(const std::filesystem::path& path) {
     struct Export {
         void (*function)(void);
         const char* name;
@@ -597,6 +598,15 @@ static void CheckDestroyGuestPointers() {
     Returned(sceNgs2SystemDestroy(system, nullptr), SCE_NGS2_OK, "sceNgs2SystemDestroy", "a null buffer info after a refused destroy");
 }
 
+static void CheckRackInfoGuestPointers() {
+    const auto system = CreateSystem();
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_REVERB);
+    Returned(sceNgs2RackGetInfo(rack, reinterpret_cast<Ngs2RackInfo*>(0x10), sizeof(Ngs2RackInfo)), SCE_NGS2_ERROR_INVALID_OUT_ADDRESS, "sceNgs2RackGetInfo", "an unwritable info");
+    Ngs2RackInfo info{};
+    Returned(sceNgs2RackGetInfo(rack, &info, sizeof(info)), SCE_NGS2_OK, "sceNgs2RackGetInfo", "a writable info");
+    Require(info.rack_handle == rack && info.rack_id == SCE_NGS2_RACK_ID_REVERB);
+}
+
 int main(int argc, char** argv) {
     try {
         constexpr int systemError = static_cast<int>(0x804A8201u);
@@ -633,6 +643,7 @@ int main(int argc, char** argv) {
         CheckRackCreateGuestPointers();
         CheckDestroyGuestPointers();
         CheckRackCreateArguments();
+        CheckRackInfoGuestPointers();
         CheckResetOption();
         CheckSystemOption();
         CheckSchedulerOptions();
@@ -643,8 +654,8 @@ int main(int argc, char** argv) {
         CheckFftQuerySize();
         CheckEnumeration();
         CheckExportLinked();
-        CheckPendingExports(argc > 1 ? argv[1] : nullptr);
-        CheckCorePendingExports(argc > 2 ? argv[2] : nullptr);
+        CheckPendingExports(argc > 1 ? ArgumentPath(argv, 1) : std::filesystem::path());
+        CheckCorePendingExports(argc > 2 ? ArgumentPath(argv, 2) : std::filesystem::path());
         std::cout << "NGS2 PS5 handle errors and validation precedence checked\n";
         return 0;
     } catch (const std::exception& error) {

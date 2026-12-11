@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace ShaderRecompiler {
@@ -29,6 +30,8 @@ struct SpirvTargetOptions {
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
+    bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool float32FlushToZero = false;
@@ -51,18 +54,31 @@ struct SpirvTargetOptions {
     bool float16WidenNans = false;
     bool float16NarrowNans = false;
     bool meshInlineFunctions = false;
+    bool spannedShuffleThroughMemory = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
+    bool narrowReadFirstLaneExchange = true;
+    bool bindlessImages = false;
+    bool twoLaneSpanReadInline = false;
 };
 
 struct SpirvEmitInfo {
     bool fullSubgroups = false;
+    bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     std::uint32_t splitStateLanes = 0;
     std::uint32_t scratchPoolSlotDwords = 0;
     bool anySubgroupSize = false;
+    std::string keptPastUnreachable;
 };
 
 struct SpannedWaveUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+struct NarrowReadFirstLaneUnsupported : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
