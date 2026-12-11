@@ -312,6 +312,18 @@ void BatchIds() {
     Check(TraceFormat::GpuSlices(ranges, first, last, origin)[0].batch == 3, "a GPU range lost its batch id");
 }
 
+void FirstBatchArgs() {
+    const auto origin = Clock::now();
+    const std::vector<TraceThread::Snapshot> threads{{"queue worker 0x0", {}, {}, false}};
+    const std::vector<Clock::time_point> presents{origin, origin + milliseconds(16), origin + milliseconds(32)};
+    const std::vector<std::uint64_t> firstBatches{4, 0, 9};
+    const auto json = TraceFormat::Events(7, origin, threads, 0, presents, 5, firstBatches);
+    Check(json.find("\"args\":{\"present\":5,\"first_batch\":4}}") != std::string::npos, "a present's first batch was not written");
+    Check(json.find("\"args\":{\"present\":6}}") != std::string::npos, "a present with no known first batch got one");
+    Check(json.find("\"present\":7") == std::string::npos, "the window's last present was written");
+    Check(TraceFormat::Events(7, origin, threads, 0, presents, 5).find("first_batch") == std::string::npos, "a trace without first batches wrote one");
+}
+
 void FullBufferEvents() {
     const auto origin = Clock::now();
     const std::vector<TraceThread::Slice> slices{{"Driver.Packet", nullptr, origin + milliseconds(1), microseconds(30)}};
@@ -955,6 +967,7 @@ int main() {
         Utf8Strings();
         EventsShape();
         BatchIds();
+        FirstBatchArgs();
         SummaryFields();
         SummarySubmitWaits();
         SummaryCpuTime();
