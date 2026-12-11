@@ -394,9 +394,19 @@ void Trace(const char* format, ...) {
     if (!TraceEnabled()) return;
     va_list args;
     va_start(args, format);
+#ifdef _WIN32
+    _lock_file(stderr);
+#else
+    flockfile(stderr);
+#endif
     std::fprintf(stderr, "[memory] ");
     std::vfprintf(stderr, format, args);
     std::fputc('\n', stderr);
+#ifdef _WIN32
+    _unlock_file(stderr);
+#else
+    funlockfile(stderr);
+#endif
     va_end(args);
 }
 
@@ -1112,6 +1122,21 @@ bool InMapperWindow(const void* addr, size_t len) {
     return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
 }
 
+#if defined(__linux__)
+bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int nativeProtection) {
+    auto it = g_protections.upper_bound(start);
+    if (it == g_protections.begin()) return false;
+    --it;
+    std::uintptr_t cursor = start;
+    while (cursor < end && it != g_protections.end() && it->first <= cursor) {
+        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
+        cursor = std::min(end, it->second.end);
+        ++it;
+    }
+    return cursor == end;
+}
+#endif
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     constexpr int GuestMapFixed = 0x10;
     constexpr int GuestMapNoOverwrite = 0x80;
@@ -1137,14 +1162,10 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
 #if defined(__linux__)
                 if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, len)) {
                     std::lock_guard protectionLock(g_protectionLock);
-                    const auto next = g_protections.upper_bound(address);
-                    if (next != g_protections.begin()) {
-                        const auto& current = std::prev(next)->second;
-                        if (current.end >= address + len && LinuxProtFromSce(current.prot) == nativeProtection) {
-                            ValidatePhysicalRange(phys, len);
-                            RequireNotReleasing(phys, len);
-                            return;
-                        }
+                    if (HasContiguousNativeProtection(address, address + len, nativeProtection)) {
+                        ValidatePhysicalRange(phys, len);
+                        RequireNotReleasing(phys, len);
+                        return;
                     }
                 }
 #endif
@@ -1173,7 +1194,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             }
             if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
 #if defined(__linux__)
-            if (t_mapFlexible && !zero) BackFlexibleMapping(addr, len, prot);
+            if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
 #endif
 #endif
         }
@@ -1508,6 +1529,10 @@ bool FixedNoOverwriteConflict(const GuestAllocations::Mutation& mutation, void* 
     return mutation.Overlaps(addr, len);
 }
 
+bool FixedInSystemReserved(void* addr, size_t len, int flags) {
+    return addr != nullptr && (flags & GuestMapFixedFlag) != 0 && GuestArena::GuestArenaOverlapsSystemReserved_nid_no_patch(reinterpret_cast<std::uintptr_t>(addr), len);
+}
+
 int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment) {
     if (*addr == nullptr || (flags & GuestMapFixedFlag) != 0) return flags;
     alignment = ValidateAlignment(alignment);
@@ -1541,6 +1566,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         *addr = placed;
         return 0;
     }
+    if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
     std::lock_guard lock(g_directLock);
@@ -1573,6 +1599,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         *addr = placed;
         return 0;
     }
+    if (FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
 #ifdef _WIN32
     void* mapped = MapAligned(placed, len, zero ? PROT_NONE : LinuxProtFromSce(prot), flags, alignment);
@@ -1584,7 +1611,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         if (zero) GuestArena::GuestArenaMapZero_nid_postfix(mapped, len);
 #endif
 #if defined(__linux__)
-        if (t_mapFlexible && !zero) BackFlexibleMapping(mapped, len, prot);
+        if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(mapped, len, prot);
 #endif
         const bool gpu = RegistersGpu(prot, zero);
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
@@ -1690,7 +1717,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     const int placementFlags = flags & (GuestMapFixedFlag | 0x80 | 0x400000);
     void* placed = *addr;
     flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
-    if (FixedNoOverwriteConflict(mutation, placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
+    if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     ReplaceFixedOverlap(mutation, placed, len, flags);
     void* mapped = MapPlaced(placed, len, PROT_NONE, flags, alignment);
     GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, len);
@@ -1764,7 +1791,7 @@ int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, i
     void* mapped = nullptr;
     try {
         flags = PlaceHintInReservation(&placed, len, placementFlags, alignment);
-        if (FixedNoOverwriteConflict(mutation, placed, len, flags)) {
+        if (FixedNoOverwriteConflict(mutation, placed, len, flags) || FixedInSystemReserved(placed, len, flags)) {
             closeSection();
             return SCE_KERNEL_ERROR_ENOMEM;
         }
@@ -2084,6 +2111,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
             GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(*addr, len);
         }
         if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
+        if (GuestArena::GuestArenaOverlapsSystemReserved_nid_no_patch(reinterpret_cast<std::uintptr_t>(*addr), len)) return SCE_KERNEL_ERROR_ENOMEM;
         if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) {
             constexpr int SeparateReservation = GuestMapNoOverwrite | GuestMapNoCoalesce;
             if (refinedReservation == nullptr || (flags & SeparateReservation) != SeparateReservation ||

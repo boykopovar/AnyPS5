@@ -16,7 +16,6 @@
 #include "SceTypes.hpp"
 #include <cerrno>
 #include <chrono>
-#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -36,14 +35,13 @@
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
 #include <sys/stat.h>
 #include <fstream>
 #include <string>
 #include <sys/mman.h>
-#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/statvfs.h>
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #include <signal.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -4033,10 +4031,32 @@ static void CheckDirectMemoryBackingNeedsNoFilesystem() {
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
+static void CheckFlexibleMemoryBackingFollowsGpuAccess() {
+    constexpr std::size_t page = 0x4000;
+    void* cpuOnly = nullptr;
+    Require(sceKernelMapFlexibleMemory(&cpuOnly, page * 2, 3, 0) == 0 && cpuOnly != nullptr);
+    static_cast<volatile unsigned char*>(cpuOnly)[7] = 0x6c;
+    Require(BackingOf(cpuOnly).empty());
+    int file = -1;
+    std::uint64_t offset = 0;
+    const auto cpuAddress = reinterpret_cast<std::uintptr_t>(cpuOnly);
+    Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(cpuAddress, page, &file, &offset) && file == -1);
+    Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(cpuAddress, page));
+    Require(static_cast<volatile unsigned char*>(cpuOnly)[7] == 0x6c);
+    void* gpuVisible = nullptr;
+    Require(sceKernelMapFlexibleMemory(&gpuVisible, page * 2, 0x33, 0) == 0 && gpuVisible != nullptr);
+    Require(BackingOf(gpuVisible).rfind("/memfd:", 0) == 0);
+    Require(GuestArena::GuestArenaSharedBacking_nid_postfix(reinterpret_cast<std::uintptr_t>(gpuVisible), page, &file, &offset));
+    close(file);
+    Require(GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(reinterpret_cast<std::uintptr_t>(gpuVisible), page));
+    Require(sceKernelMunmap(cpuAddress, page * 2) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(gpuVisible), page * 2) == 0);
+}
+
 static void CheckFlexibleMemorySharedBacking() {
     constexpr std::size_t page = 0x4000;
     void* mapped = nullptr;
-    Require(sceKernelMapFlexibleMemory(&mapped, page * 4, 3, 0) == 0 && mapped != nullptr);
+    Require(sceKernelMapFlexibleMemory(&mapped, page * 4, 0x33, 0) == 0 && mapped != nullptr);
     auto* bytes = static_cast<volatile unsigned char*>(mapped);
     bytes[page * 2 + 5] = 0x5d;
     const auto address = reinterpret_cast<std::uintptr_t>(mapped);
@@ -4237,7 +4257,7 @@ static void CheckHostMappingForkDuringScan() {
 static void CheckFlexibleMemoryFallbacks() {
     constexpr std::size_t page = 0x4000;
     void* mapped = nullptr;
-    Require(sceKernelMapFlexibleMemory(&mapped, page * 2, 3, 0) == 0 && mapped != nullptr);
+    Require(sceKernelMapFlexibleMemory(&mapped, page * 2, 0x33, 0) == 0 && mapped != nullptr);
     const auto address = reinterpret_cast<std::uintptr_t>(mapped);
     Require(GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address, page * 2));
     Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address, page * 3));
@@ -4252,27 +4272,30 @@ static void CheckFlexibleMemoryFallbacks() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(direct), page) == 0);
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 
-    void* anonymous = nullptr;
-    std::thread([&] {
-        sock_filter filter[] = {
-            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
-            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_memfd_create, 0, 1),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EMFILE),
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
-        sock_fprog program{static_cast<unsigned short>(std::size(filter)), filter};
-        Require(prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0);
-        Require(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0);
-        Require(sceKernelMapFlexibleMemory(&anonymous, page * 2, 3, 0) == 0 && anonymous != nullptr);
-    }).join();
-    auto* bytes = static_cast<volatile unsigned char*>(anonymous);
+    if (HostMapping::QueryFd() < 0) {
+        std::puts("flexible memory descriptor starvation: not run, PROCMAP_QUERY is unavailable and the /proc/self/maps fallback needs a free descriptor");
+        return;
+    }
+    rlimit previous{};
+    Require(getrlimit(RLIMIT_NOFILE, &previous) == 0);
+    const int lowest = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    Require(lowest >= 0);
+    close(lowest);
+    rlimit limited = previous;
+    limited.rlim_cur = static_cast<rlim_t>(lowest);
+    Require(setrlimit(RLIMIT_NOFILE, &limited) == 0);
+    void* starved = nullptr;
+    const int result = sceKernelMapFlexibleMemory(&starved, page * 2, 0x33, 0);
+    Require(setrlimit(RLIMIT_NOFILE, &previous) == 0);
+    Require(result == 0 && starved != nullptr);
+    auto* bytes = static_cast<volatile unsigned char*>(starved);
     bytes[page + 7] = 0x6c;
     Require(bytes[page + 7] == 0x6c && bytes[0] == 0);
     int file = -1;
     std::uint64_t offset = 0;
-    Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(reinterpret_cast<std::uintptr_t>(anonymous), page, &file, &offset) && file == -1);
-    Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(reinterpret_cast<std::uintptr_t>(anonymous), page));
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(anonymous), page * 2) == 0);
+    Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(reinterpret_cast<std::uintptr_t>(starved), page, &file, &offset) && file == -1);
+    Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(reinterpret_cast<std::uintptr_t>(starved), page));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(starved), page * 2) == 0);
 }
 
 static void CheckDirectMemorySharedBackingRuns() {
@@ -4341,7 +4364,7 @@ static void CheckDirectMemorySharedBacking() {
     Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(address, page * 3, &file, &offset));
     Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(address, 0, &file, &offset));
     void* flexible = nullptr;
-    Require(sceKernelMapFlexibleMemory(&flexible, page * 2, 3, 0) == 0);
+    Require(sceKernelMapFlexibleMemory(&flexible, page * 2, 0x33, 0) == 0);
     const auto flexibleAddress = reinterpret_cast<std::uintptr_t>(flexible);
     Require(GuestArena::GuestArenaSharedBacking_nid_postfix(flexibleAddress, page, &file, &offset) && offset == flexibleAddress % (std::uint64_t{2} << 20u));
     close(file);
@@ -4601,6 +4624,16 @@ static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     Require(CollectPages(second, 0, page) == PagesOf({{second, small * 3}}));
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), page) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page) == 0);
+    void* split = nullptr;
+    Require(sceKernelMapDirectMemory(&split, page * 2, 3, 0, phys, 0) == 0);
+    Require(CollectPages(split, 0, page * 2) == PagesOfRange(split, 0, page * 2));
+    void* splitPrefix = split;
+    Require(sceKernelMapDirectMemory(&splitPrefix, page, 3, 0x10, phys, 0) == 0 && splitPrefix == split);
+    Require(CollectPages(split, 0, page * 2).empty());
+    void* splitFull = split;
+    Require(sceKernelMapDirectMemory(&splitFull, page * 2, 3, 0x10, phys, 0) == 0 && splitFull == split);
+    Require(CollectPages(split, 0, page * 2).empty());
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(split), page * 2) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
 }
 
@@ -5701,12 +5734,6 @@ int main(int argc, char** argv) {
         return CheckExecutableSharedMappings() ? 0 : 77;
     }
 #endif
-#if defined(__linux__)
-    if (argc == 2 && std::strcmp(argv[1], "flexible-fallback") == 0) {
-        CheckFlexibleMemoryFallbacks();
-        return 0;
-    }
-#endif
     Require(argc == 1);
     CheckResidentMappingBookkeepingStaysSmall();
     CheckArenaFirstFitAcrossDefaultAndLowRanges();
@@ -5846,6 +5873,7 @@ int main(int argc, char** argv) {
     CheckMappingCostFollowsTheMappingCount();
     CheckDirectMemoryBackingNeedsNoFilesystem();
     CheckDirectMemorySharedBackingRuns();
+    CheckFlexibleMemoryBackingFollowsGpuAccess();
     CheckFlexibleMemorySharedBacking();
     CheckHostMappingInForkedChild();
     CheckHostMappingForkDuringScan();

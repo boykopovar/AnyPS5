@@ -584,7 +584,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
         if (storage != NoTable) {
             const auto& descriptor = snapshot.images.at(index);
             const auto& written = info.runtimeImageModes.at(storage).at(imageModes[storage]);
-            const bool enabled = ResourceMaterializer::StorageReadCandidate(written, modes.at(imageModes[index])) && descriptor == snapshot.images.at(storage) && StorageReadFormat(storageReadFormats, descriptor);
+            const bool enabled = ResourceMaterializer::StorageReadCandidate(written, modes.at(imageModes[index])) && descriptor == snapshot.images.at(storage) && (written.atomic64 ? (descriptor.dwords[3] & 0xfffu) == ShaderImageIdentitySwizzle : StorageReadFormat(storageReadFormats, descriptor));
             plan.specialization.push_back({PipelineSpecialization::StorageReadBase + index, enabled ? imageModes[storage] + 1u : 0u});
         }
         const auto& image = info.images[index];
@@ -679,6 +679,7 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
                 physical.bufferWritten.push_back(buffer.written || buffer.atomic);
                 physical.bufferRead.push_back(buffer.read);
                 physical.bufferExtent.push_back(buffer.maxByteExtent);
+                physical.bufferReadBound.push_back(buffer.dynamicAccess || buffer.written || buffer.atomic ? 0u : buffer.staticReadExtent);
                 if (buffer.written || buffer.atomic) ++entry.writtenBuffers;
                 else ++entry.readOnlyBuffers;
             }
@@ -859,11 +860,13 @@ void DescriptorBindingBuilder::Populate(BindingAllocationResult& allocation, con
             if (tables == nullptr) fail("DescriptorBindingBuilder::Populate sampler table elements were not resolved");
             physical.guestDescriptor.reserve(tables->samplers.size() * 4u);
             physical.samplerDepthCompare.reserve(physical.samplerDepthCompare.size() + tables->samplers.size());
+            physical.samplerIntegerBorder.reserve(physical.samplerIntegerBorder.size() + tables->samplers.size());
             for (const auto& element : tables->samplers) {
                 const auto first = physical.guestDescriptor.size();
                 physical.guestDescriptor.insert(physical.guestDescriptor.end(), element.words.begin(), element.words.end());
                 if (element.point) physical.guestDescriptor[first + 2u] = PointFilteredSamplerWord(physical.guestDescriptor[first], physical.guestDescriptor[first + 2u]);
                 physical.samplerDepthCompare.push_back(element.compare);
+                physical.samplerIntegerBorder.push_back(element.integerBorder);
             }
             physical.count = static_cast<std::uint32_t>(tables->samplers.size());
             break;
