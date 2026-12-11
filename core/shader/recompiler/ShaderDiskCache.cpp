@@ -2076,11 +2076,22 @@ private:
                 jobs.push_back(std::move(job));
             } else {
                 const auto words = job.words;
-                const auto indexed = pendingWords.insert_or_assign(std::move(indexKey), words).first;
+                auto indexed = pendingWords.find(indexKey);
+                const bool created = indexed == pendingWords.end();
+                std::shared_ptr<const std::vector<std::uint32_t>> previous;
+                if (created) {
+                    indexed = pendingWords.emplace(std::move(indexKey), words).first;
+                } else {
+                    previous = std::exchange(indexed->second, words);
+                }
                 try {
                     jobs.push_back(std::move(job));
                 } catch (...) {
-                    if (indexed->second == words) pendingWords.erase(indexed);
+                    if (created) {
+                        pendingWords.erase(indexed);
+                    } else {
+                        indexed->second = std::move(previous);
+                    }
                     throw;
                 }
             }
