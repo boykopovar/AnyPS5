@@ -963,6 +963,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                     return skipped("unreadable: malformed loss reason");
                 }
                 if (!seenGaps.insert(id).second) return skipped("duplicate: record held twice");
+                if (!hold(sizeof(gap) + gap.reason.size())) return badRecord(holdLimitReason);
                 contents.gaps.push_back(std::move(gap));
             }
         });

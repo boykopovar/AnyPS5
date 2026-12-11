@@ -276,11 +276,19 @@ int main() try {
         const auto metadata = ReadPipelineInputs(bounded, {}, {}, PipelineInputReadMode::Metadata);
         const auto graphicsBound = root / "graphics-bound-inputs";
         writeStore(graphicsBound, [&](const auto& write) { write(EncodePipelineInputGraphics(graphics)); });
+        PipelineInputGap lost;
+        lost.subject = PipelineInputGapSubject::Store;
+        lost.reason = std::string(512u, 'g');
+        lost.id = PipelineInputGapId(lost.subject, lost.output, lost.reason);
+        const auto gapBound = root / "gap-bound-inputs";
+        writeStore(gapBound, [&](const auto& write) { write(EncodePipelineInputGap(lost)); });
         SetPipelineInputsReadLimitForTest(256u);
         const auto keptGraphics = ReadPipelineInputs(graphicsBound);
+        const auto keptGaps = ReadPipelineInputs(gapBound);
         unsigned visitedGraphics = 0;
         const auto streamedGraphics = ReadPipelineInputs(graphicsBound, {}, [&](const PipelineInputGraphics&) { ++visitedGraphics; });
         SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+        const auto allGaps = ReadPipelineInputs(gapBound);
         const std::string reason = "unreadable: pipeline input records exceed the 1 MiB a read holds in memory";
         RequireCodec(held.recordErrors && held.skipped.contains(reason) && !held.requests.empty() && held.requests.size() < 8u &&
                      held.requests.front().imageViews.size() == wide.imageViews.size(),
@@ -296,6 +304,9 @@ int main() try {
                      "the reader kept a graphics recipe past its memory limit");
         RequireCodec(visitedGraphics == 1u && !streamedGraphics.recordErrors && streamedGraphics.graphics.empty(),
                      "streaming graphics records counted their recipes against the memory limit");
+        RequireCodec(keptGaps.recordErrors && keptGaps.gaps.empty() && keptGaps.records == 1u &&
+                     !allGaps.recordErrors && allGaps.gaps.size() == 1u && allGaps.gaps.front().reason == lost.reason,
+                     "the reader kept a loss record past its memory limit");
     }
     return 0;
 } catch (const std::exception& error) {
