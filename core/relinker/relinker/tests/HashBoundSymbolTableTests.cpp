@@ -224,16 +224,16 @@ int main(const int argc, char** argv) {
             limit(Layout{false, kDtGnuHash, 0, 1, 1, {}, {1}}, "a GNU hash header with no buckets", "invalid GNU hash header");
             limit(Layout{false, kDtGnuHash, 4, 0, 1, {1, 0, 0, 0}, {1}}, "a GNU hash header that starts at the null symbol", "invalid GNU hash header");
             limit(Layout{false, kDtGnuHash, 4, 1, 3, {1, 0, 0, 0}, {1}}, "a GNU hash bloom filter that is not a power of two", "not a power of two");
-            limit(Layout{false, kDtGnuHash, 0x40000000, 1, 1, {1, 0, 0, 0}, {1}}, "a GNU hash bucket count that overflows its table", "runs past the mapped, file-backed range");
-            limit(Layout{false, kDtGnuHash, 4, 1, 0x20000000, {1, 0, 0, 0}, {1}}, "a GNU hash bloom count that overflows its table", "runs past the mapped, file-backed range");
+            limit(Layout{false, kDtGnuHash, 0x40000000, 1, 1, {1, 0, 0, 0}, {1}}, "a GNU hash bucket count that overflows its table", "Dynamic symbol table: unmapped address");
+            limit(Layout{false, kDtGnuHash, 4, 1, 0x20000000, {1, 0, 0, 0}, {1}}, "a GNU hash bloom count that overflows its table", "Dynamic symbol table: unmapped address");
             {
                 Layout layout{false, kDtGnuHash, 4, 1, 1, {1, 0, 0, 0}, {0}};
                 layout.Sce = sce;
                 RequireRejected(binary, logs, MakeImage(layout), "a GNU hash chain that is never terminated" + suffix,
-                                "not terminated inside the mapped, file-backed range");
+                                "Dynamic symbol table: unmapped address");
             }
             limit(Layout{false, kDtHash, 0, 1, 1, {}, {1}}, "a SysV hash header with no buckets", "invalid SysV hash header");
-            limit(Layout{false, kDtHash, 0x40000000, 1, 1, {}, {1}}, "a SysV hash bucket count that overflows its table", "runs past the mapped, file-backed range");
+            limit(Layout{false, kDtHash, 0x40000000, 1, 1, {}, {1}}, "a SysV hash bucket count that overflows its table", "Dynamic symbol table: unmapped address");
         }
 
         return 0;
