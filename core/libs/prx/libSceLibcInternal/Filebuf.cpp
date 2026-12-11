@@ -77,7 +77,7 @@ bool IsExecutableAddress(const void* address) {
         "basic_filebuf::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("basic_filebuf::IsExecutableAddress");
+    return false;
 #endif
 }
 
