@@ -1932,7 +1932,7 @@ std::pair<std::size_t, std::size_t> continuedRun(const GuestAllocations::Lease& 
     static const bool memo = std::getenv("APS5_NO_RUN_MEMO") == nullptr;
     if (!memo) return walkRun(lease, index, low, high);
     struct Memo {
-        std::weak_ptr<const GuestAllocations::Lease::Ranges> snapshot;
+        std::weak_ptr<const GuestAllocations::RangeList> snapshot;
         std::size_t index = 0;
         std::uint64_t window = 0;
         std::uint64_t low = 0;
