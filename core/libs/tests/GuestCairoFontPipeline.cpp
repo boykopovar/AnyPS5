@@ -241,6 +241,14 @@ void APS5_VABI Finalized(void* data) {
     finalized += *static_cast<int*>(data);
 }
 
+CairoFontFace* finalizingFace;
+CairoFontFace* referencedWhileFinalizing;
+
+void APS5_VABI ReferenceWhileFinalizing(void* data) {
+    Finalized(data);
+    referencedWhileFinalizing = cairo_font_face_reference(finalizingFace);
+}
+
 void Faces() {
     int value = 3;
     CairoUserDataKey key{};
@@ -284,6 +292,18 @@ void Faces() {
     cairo_surface_destroy(drawSurface);
     cairo_font_face_destroy(unbacked);
     cairo_font_options_destroy(options);
+
+    auto* finalSurface = cairo_image_surface_create(0, 96, 64);
+    auto* finalContext = cairo_create(finalSurface);
+    cairo_select_font_face(finalContext, "fantasy", 0, 0);
+    finalizingFace = Reference::Face(finalContext);
+    Check(cairo_font_face_set_user_data(finalizingFace, &key, &value, ReferenceWhileFinalizing) == 0,
+        "native-backed face stores a finalizer");
+    cairo_destroy(finalContext);
+    cairo_surface_destroy(finalSurface);
+    FlushScaledFonts();
+    Check(finalized == 6, "last native release runs the finalizer");
+    Check(referencedWhileFinalizing == finalizingFace, "a finalizer references its native-backed face as Cairo does");
 }
 
 void Contexts() {
