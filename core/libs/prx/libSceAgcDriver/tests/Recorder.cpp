@@ -15333,6 +15333,24 @@ void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64
 }
 #endif
 
+void heldSampledDrawTests(Recorder& recorder, const Context& context, const CoverPass& cover) {
+    recorder.Sync();
+    const auto base = recorder.SamplesTotal();
+    Require(!cover.Draw(recorder), "the first draw of a batch continued a pass");
+    Require(recorder.CanHoldSampledDraws(1u), "a pass with a free occlusion segment cannot hold its sampled draws");
+    Require(!recorder.CanHoldSampledDraws(1000u), "more resumed segments than a batch has slots were accepted");
+    recorder.HoldSampledDraws();
+    Require(cover.Draw(recorder), "a held draw ended the render pass");
+    Require(cover.Draw(recorder), "a second held draw ended the render pass");
+    recorder.ResumeSampledDraws();
+    Require(cover.Draw(recorder), "resuming sampled draws ended the render pass");
+    recorder.Sync();
+    const auto total = recorder.SamplesTotal() - base;
+    Require(total > 0, "the draws around held ones counted no samples");
+    if (context.occlusionQueryPrecise) Require(total == 2 * CoverPass::Samples, "draws recorded while sampled draws were held were counted");
+    std::cout << "held sampled draws checked\n";
+}
+
 void inPassSampleDumpTests(Recorder& recorder, const Context& context, const CoverPass& cover, std::uint64_t* words, std::uint64_t address, VkDeviceAddress target) {
     const auto samples = [&](std::uint64_t word) { return word & ~SampleReady; };
     recorder.Sync();
@@ -15653,6 +15671,7 @@ void sampleDumpTests(const Device& device, Recorder& recorder) {
     }
     CoverPass cover(context);
     inPassSampleDumpTests(recorder, context, cover, words, address, target);
+    heldSampledDrawTests(recorder, context, cover);
 }
 
 std::uint32_t uncountedGraphicsBinds = 0;

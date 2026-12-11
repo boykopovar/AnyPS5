@@ -3294,7 +3294,7 @@ std::uint64_t Recorder::SamplesTotal() {
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
     if (open == nullptr) return;
     if (segmentMode()) {
-        if (countingSamples && commands == open->commands && !open->segmentActive) beginSegment(*open);
+        if (countingSamples && !sampledDrawsHeld && commands == open->commands && !open->segmentActive) beginSegment(*open);
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
@@ -3474,6 +3474,19 @@ void Recorder::PrepareSampleSlot() {
 
 void Recorder::EndPassSamples() {
     if (open != nullptr && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CanHoldSampledDraws(std::uint32_t resumes) const {
+    return countingSamples && segmentMode() && open != nullptr && open->segments != VK_NULL_HANDLE && resumes <= SegmentSlots && open->segmentNext <= SegmentSlots - resumes;
+}
+
+void Recorder::HoldSampledDraws() {
+    if (open != nullptr && open->segmentActive) endSegment(*open);
+    sampledDrawsHeld = true;
+}
+
+void Recorder::ResumeSampledDraws() {
+    sampledDrawsHeld = false;
 }
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {

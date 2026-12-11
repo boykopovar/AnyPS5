@@ -3447,7 +3447,7 @@ std::vector<StencilReplayPass> StencilReplayPasses(const State& state, const Pip
     return passes;
 }
 
-void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, bool countingSamples, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0) {
+void recordStencilReplay(const Context& context, CommandState& recording, const State& state, const State* masked, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, std::span<const std::pair<std::uint32_t, std::shared_ptr<Pipeline>>> replay, std::span<const CompiledShader> shaders, const ShaderResources& resources, bool countingSamples, Recorder* sampleHolder, const std::array<std::byte, PipelinePushConstantBytes>* bytes = nullptr, VkShaderStageFlags stages = 0) {
     const auto commands = recording.Commands();
     State selected = state;
     auto block = bytes != nullptr ? *bytes : AssemblePushConstants(shaders);
@@ -3464,10 +3464,19 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
     Require(!replay.empty(), "stencil replay has no reference values");
     const auto& pipeline = *replay.front().second;
     bool bitwise = false;
-    const auto passes = StencilReplayPasses(state, pipeline, replay, countingSamples, bitwise);
+    auto passes = StencilReplayPasses(state, pipeline, replay, false, bitwise);
+    bool held = false;
+    struct ResumeSamples {
+        Recorder* recorder;
+        ~ResumeSamples() {
+            if (recorder != nullptr) recorder->ResumeSampledDraws();
+        }
+    } resume{sampleHolder};
     const auto run = [&](const Pm4::DrawParameters& piece, std::optional<std::uint32_t> firstIndex, bool reversed) {
         std::uint32_t unusedSubdraw = 0;
+        if (held) sampleHolder->HoldSampledDraws();
         for (const auto& pass : passes) {
+            if (held && pass.colorAndDepth) sampleHolder->ResumeSampledDraws();
             selected.stencilReplayReference = pass.reference;
             if (faceDynamic) recording.SetFrontFace(context, reversed ? FlippedFrontFace(state.frontFace) : state.frontFace);
             if (bitwise) pipeline.SetStencilReplayMasks(recording, state, masked, pass.colorAndDepth, pass.stencilBits);
@@ -3495,15 +3504,25 @@ void recordStencilReplay(const Context& context, CommandState& recording, const 
             spans.emplace_back(std::move(span), draw.indexed ? std::optional<std::uint32_t>(resolved->first) : std::nullopt);
         }
     }
-    if (!StencilReplaySplits(replay.size())) {
+    const bool splits = StencilReplaySplits(replay.size());
+    const bool strip = state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    const auto trianglesOf = [&](const Pm4::DrawParameters& span, const std::optional<std::uint32_t>& firstIndex) {
+        const auto indexCount = span.indexed && !firstIndex ? inputs.indexCount.value_or(span.indexCount) : span.indexCount;
+        return strip ? (indexCount >= 3u ? indexCount - 2u : 0u) : indexCount / 3u;
+    };
+    if (bitwise && countingSamples) {
+        std::uint64_t pieces = 0;
+        for (const auto& [span, firstIndex] : spans) pieces += splits ? std::uint64_t{span.instanceCount} * trianglesOf(span, firstIndex) : 1u;
+        held = sampleHolder != nullptr && pieces <= std::numeric_limits<std::uint32_t>::max() && sampleHolder->CanHoldSampledDraws(static_cast<std::uint32_t>(pieces));
+        if (!held) passes = StencilReplayPasses(state, pipeline, replay, true, bitwise);
+    }
+    if (!splits) {
         for (const auto& [span, firstIndex] : spans) run(span, firstIndex, false);
         return;
     }
-    const bool strip = state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     for (const auto& [span, firstIndex] : spans) {
-        const auto indexCount = span.indexed && !firstIndex ? inputs.indexCount.value_or(span.indexCount) : span.indexCount;
         const auto baseIndex = firstIndex.value_or(0u);
-        const std::uint32_t triangles = strip ? (indexCount >= 3u ? indexCount - 2u : 0u) : indexCount / 3u;
+        const std::uint32_t triangles = trianglesOf(span, firstIndex);
         for (std::uint32_t instance = 0; instance < span.instanceCount; ++instance) {
             for (std::uint32_t triangle = 0; triangle < triangles; ++triangle) {
                 const std::uint32_t first = strip ? triangle : triangle * 3u;
@@ -3903,7 +3922,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     noteDrawFaultToken(context, *recorder, cb, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), record.indirect != nullptr ? record.indirect->args : nullptr);
     if (record.stencilReplay.empty()) recordDrawCommands(context, cb, state, draw, inputs, record.indirect, argumentBuffer, argumentOffset, trace, subdraw);
     else {
-        recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), pushBytes, pushStages);
+        recordStencilReplay(context, rec, state, record.masked, draw, inputs, record.indirect, record.stencilReplay, shaders, resources, recorder->CountingSamples(), recorder, pushBytes, pushStages);
         for (const auto& [reference, pipeline] : record.stencilReplay) recorder->Keep(pipeline);
     }
     if (record.pipeline->SplitsFaces()) {
@@ -5581,7 +5600,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (recorded) noteDrawFaultToken(context, *recorder, commands, shaders, draw, static_cast<std::uint32_t>(state.stages.mesh.has_value() ? AgcDriver::FaultStage::mesh : AgcDriver::FaultStage::graphics), args);
     if (stencilReplay.empty()) recordDrawCommands(context, commands, state, draw, inputs, args != nullptr ? &indirect : nullptr, argumentBuffer, argumentOffset, prepared.trace, subdraw);
     else {
-        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, recorder != nullptr && recorder->CountingSamples());
+        recordStencilReplay(context, recording, state, masked.has_value() ? &*masked : nullptr, draw, inputs, args != nullptr ? &indirect : nullptr, stencilReplay, shaders, *resources, recorder != nullptr && recorder->CountingSamples(), recorded ? recorder : nullptr);
         if (recorded) for (const auto& [reference, selectedPipeline] : stencilReplay) recorder->Keep(selectedPipeline);
     }
     if (pipeline->SplitsFaces()) {
