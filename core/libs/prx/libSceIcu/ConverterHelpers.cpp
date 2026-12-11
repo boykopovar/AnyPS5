@@ -1,14 +1,19 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "ucnv_bld.h"
 #include "unicode/ucnv.h"
 #include "ustr_cnv.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_set>
 
@@ -18,18 +23,57 @@ std::mutex DefaultConverterMutex;
 std::unordered_set<UConverter*> CheckedOutDefaultConverters;
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
+
+void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
+    const int savedErrno = errno;
+    const GuestArena::HostWrite guard(destination, bytes);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    errno = savedErrno;
+    if (!ok) GuestFault_nid_no_patch(caller);
+}
+
+class GuestNameReader {
+public:
+    GuestNameReader(const char* source, const char* callerName)
+        : cursorAddress(reinterpret_cast<std::uintptr_t>(source)), functionName(callerName) {}
+
+    unsigned char Next() {
+        if (offset == filled) Fill();
+        return chunk[offset++];
+    }
+
+    unsigned char Peek() {
+        if (offset == filled) Fill();
+        return chunk[offset];
+    }
+
+private:
+    void Fill() {
+        constexpr std::uintptr_t Page = 4096;
+        const std::uintptr_t remaining = std::numeric_limits<std::uintptr_t>::max() - cursorAddress;
+        const std::size_t pageRemaining = static_cast<std::size_t>(Page - cursorAddress % Page);
+        const std::size_t maxBytes = remaining < chunk.size() ? static_cast<std::size_t>(remaining) : chunk.size();
+        const std::size_t count = std::max<std::size_t>(1, std::min(maxBytes, pageRemaining));
+        CopyIn(chunk.data(), reinterpret_cast<const void*>(cursorAddress), count, functionName);
+        offset = 0;
+        filled = count;
+        cursorAddress += count;
+    }
+
+    std::uintptr_t cursorAddress;
+    const char* functionName;
+    std::array<unsigned char, 4096> chunk{};
+    std::size_t offset = 0;
+    std::size_t filled = 0;
+};
 
 std::string CopyConverterName(const char* source, const char* caller) {
     constexpr int GuestNameTooLong = 63;
@@ -42,6 +86,53 @@ std::string CopyConverterName(const char* source, const char* caller) {
         if (error != GuestNameTooLong) break;
     }
     NotImplemented_nid_no_patch(caller);
+}
+
+std::u16string CopyConverterInput(const char16_t* source, std::size_t maxUnits, const char* caller) {
+    constexpr std::size_t pageBytes = 4096;
+    std::array<char16_t, pageBytes / sizeof(char16_t)> chunk;
+    std::u16string input;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    while (input.size() < maxUnits) {
+        if (input.size() > (std::numeric_limits<std::uintptr_t>::max() - base) / sizeof(char16_t))
+            NotImplemented_nid_no_patch(caller);
+        const auto address = base + input.size() * sizeof(char16_t);
+        const auto pageUnits = std::max<std::size_t>(1, (pageBytes - address % pageBytes) / sizeof(char16_t));
+        const auto units = std::min(maxUnits - input.size(), pageUnits);
+        CopyIn(chunk.data(), reinterpret_cast<const void*>(address), units * sizeof(char16_t), caller);
+        const auto end = std::find(chunk.begin(), chunk.begin() + units, char16_t{});
+        input.append(chunk.data(), static_cast<std::size_t>(end - chunk.begin()));
+        if (end != chunk.begin() + units) break;
+    }
+    return input;
+}
+
+std::string EncodeDefault(const std::u16string& input, std::optional<std::size_t> count, const char* caller) {
+    if (input.empty()) return std::string(1, '\0');
+    const auto capacity = count.value_or(0x0fffffff);
+
+    const std::lock_guard lock(DefaultConverterMutex);
+    UErrorCode status = U_ZERO_ERROR;
+    std::unique_ptr<UConverter, decltype(&u_releaseDefaultConverter)> converter(
+        u_getDefaultConverter(&status), u_releaseDefaultConverter);
+    if (U_FAILURE(status) || !converter) return std::string(1, '\0');
+    ucnv_resetFromUnicode(converter.get());
+
+    std::string output;
+    std::array<char, 4096> chunk;
+    const char16_t* current = input.data();
+    const char16_t* end = current + input.size();
+    do {
+        status = U_ZERO_ERROR;
+        auto* next = chunk.data();
+        const auto available = std::min(chunk.size(), capacity - output.size());
+        ucnv_fromUnicode(converter.get(), &next, chunk.data() + available, &current, end, nullptr, true, &status);
+        output.append(chunk.data(), static_cast<std::size_t>(next - chunk.data()));
+    } while (status == U_BUFFER_OVERFLOW_ERROR && output.size() < capacity);
+    if (!count && output.size() == capacity) NotImplemented_nid_no_patch(caller);
+    if (output.size() < capacity) output.push_back('\0');
+    if (count && U_FAILURE(status) && status != U_BUFFER_OVERFLOW_ERROR) output.front() = '\0';
+    return output;
 }
 
 bool IsDigit(unsigned char value, bool ebcdic) {
@@ -59,12 +150,12 @@ unsigned char LowerLetter(unsigned char value, bool ebcdic) {
     return ((value >= 0x81 && value <= 0x89) || (value >= 0x91 && value <= 0x99) || (value >= 0xa2 && value <= 0xa9)) ? value : 0;
 }
 
-unsigned char NextNameByte(const unsigned char*& cursor, bool& afterDigit, bool ebcdic) {
+unsigned char NextNameByte(GuestNameReader& reader, bool& afterDigit, bool ebcdic) {
     const unsigned char zero = ebcdic ? 0xf0 : 0x30;
-    while (const auto value = *cursor++) {
+    while (const auto value = reader.Next()) {
         if (IsDigit(value, ebcdic)) {
             if (value != zero) afterDigit = true;
-            else if (!afterDigit && IsDigit(*cursor, ebcdic)) continue;
+            else if (!afterDigit && IsDigit(reader.Peek(), ebcdic)) continue;
             return value;
         }
         afterDigit = false;
@@ -73,13 +164,15 @@ unsigned char NextNameByte(const unsigned char*& cursor, bool& afterDigit, bool 
     return 0;
 }
 
-char* StripName(char* destination, const char* name, bool ebcdic) {
+char* StripName(char* destination, const char* name, bool ebcdic, const char* caller) {
     if (!destination || !name) APS5_INVALID_ARG_EX;
-    auto cursor = reinterpret_cast<const unsigned char*>(name);
-    char* output = destination;
+    GuestNameReader reader(name, caller);
+    std::string output;
     bool afterDigit = false;
-    while (const auto value = NextNameByte(cursor, afterDigit, ebcdic)) *output++ = static_cast<char>(value);
-    *output = 0;
+    while (const auto value = NextNameByte(reader, afterDigit, ebcdic)) output.push_back(static_cast<char>(value));
+    const std::size_t bytes = output.size() + 1;
+    RequireWritable(destination, bytes, caller);
+    CopyOut(destination, output.c_str(), bytes, caller);
     return destination;
 }
 
@@ -114,10 +207,19 @@ void APS5_VABI u_flushDefaultConverter_nid_postfix() {
     u_flushDefaultConverter();
 }
 
+void APS5_VABI ucnv_enableCleanup_nid_postfix() {
+    ucnv_enableCleanup();
+}
+
+std::int32_t APS5_VABI ucnv_flushCache_nid_postfix() {
+    const std::lock_guard lock(DefaultConverterMutex);
+    return ucnv_flushCache();
+}
+
 UConverter* APS5_VABI u_getDefaultConverter_nid_postfix(std::int32_t* errorCode) {
     if (!errorCode) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
-    CopyIn(&incoming, errorCode, sizeof(incoming), __func__);
+    if (!GuestCopyIn_nid_no_patch(&incoming, errorCode, sizeof(incoming))) NotImplemented_nid_no_patch(__func__);
     const std::int32_t entered = incoming < U_ERROR_WARNING_START ? 0 : incoming;
     auto status = static_cast<UErrorCode>(entered);
 
@@ -158,10 +260,36 @@ void APS5_VABI ucnv_setDefaultName_nid_postfix(const char* name) {
     if (!name) u_flushDefaultConverter();
 }
 
+char* APS5_VABI u_austrcpy_nid_postfix(char* destination, const char16_t* source) {
+    if (!destination || !source) APS5_INVALID_ARG_EX;
+    constexpr auto maxUnits = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    const auto input = CopyConverterInput(source, maxUnits, __func__);
+    if (input.size() == maxUnits) NotImplemented_nid_no_patch(__func__);
+    const auto output = EncodeDefault(input, std::nullopt, __func__);
+    RequireWritable(destination, output.size(), __func__);
+    CopyOut(destination, output.data(), output.size(), __func__);
+    return destination;
+}
+
+char* APS5_VABI u_austrncpy_nid_postfix(char* destination, const char16_t* source, std::int32_t count) {
+    if (count == 0) return destination;
+    if (!destination || (count > 0 && !source)) APS5_INVALID_ARG_EX;
+    if (count < 0) {
+        const char terminator = '\0';
+        CopyOut(destination, &terminator, sizeof(terminator), __func__);
+        return destination;
+    }
+    const auto units = static_cast<std::size_t>(count);
+    const auto output = EncodeDefault(CopyConverterInput(source, units, __func__), units, __func__);
+    RequireWritable(destination, output.size(), __func__);
+    CopyOut(destination, output.data(), output.size(), __func__);
+    return destination;
+}
+
 int APS5_VABI ucnv_compareNames_nid_postfix(const char* left, const char* right) {
     if (!left || !right) APS5_INVALID_ARG_EX;
-    auto first = reinterpret_cast<const unsigned char*>(left);
-    auto second = reinterpret_cast<const unsigned char*>(right);
+    GuestNameReader first(left, __func__);
+    GuestNameReader second(right, __func__);
     bool firstAfterDigit = false;
     bool secondAfterDigit = false;
     for (;;) {
@@ -172,11 +300,11 @@ int APS5_VABI ucnv_compareNames_nid_postfix(const char* left, const char* right)
 }
 
 char* APS5_VABI ucnv_io_stripASCIIForCompare_nid_postfix(char* destination, const char* name) {
-    return StripName(destination, name, false);
+    return StripName(destination, name, false, __func__);
 }
 
 char* APS5_VABI ucnv_io_stripEBCDICForCompare_nid_postfix(char* destination, const char* name) {
-    return StripName(destination, name, true);
+    return StripName(destination, name, true, __func__);
 }
 
 const char* APS5_VABI ucnv_detectUnicodeSignature_nid_postfix(const char* source, std::int32_t sourceLength,

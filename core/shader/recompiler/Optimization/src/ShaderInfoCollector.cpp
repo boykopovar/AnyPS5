@@ -347,7 +347,9 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
         if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input])) {
             continue;
         }
-        const bool vertexInput = slotPerVertex[pixel->InputSlot(input)];
+        const bool flatAlias = program.Metadata().barycentricEmulation &&
+            IsPixelParameterFlat(*pixel, input) && !perVertex[input];
+        const bool vertexInput = !flatAlias && slotPerVertex[pixel->InputSlot(input)];
         AddInput(info, StageInputKind::Parameter, input, 4, "in_param_" + std::to_string(input), vertexInput);
         if (vertexInput && interpolated[input] && !IsPixelParameterFlat(*pixel, input)) {
             (linear(input) ? noPerspective : smooth) = true;
@@ -575,7 +577,7 @@ void AddTargetMerge(const ShaderPixelInputInfo& pixel, ShaderInfo& info) {
         image.numericClass = merge.blend.enabled ? IrTextureNumericClass::Float : IrTextureNumericClass::Uint;
         image.dimension = pixel.mergeSamples > 1u ? RdnaImageDimension::Dim2DMsaa : merge.layered ? RdnaImageDimension::Dim2DArray : RdnaImageDimension::Dim2D;
         info.images.push_back(image);
-        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        info.runtimeImageModes.push_back(ResourceMaterializer::SharedRuntimeImageModes(image));
     }
     AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
     if (pixel.mergeSamples > 1u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");

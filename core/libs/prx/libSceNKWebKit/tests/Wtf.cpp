@@ -8,14 +8,18 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #ifndef _WIN32
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #else
 #include <io.h>
+#include <process.h>
+#include <windows.h>
 #endif
 #include <fcntl.h>
 #include <fstream>
@@ -44,12 +48,46 @@ void Require(bool condition) {
     }
 }
 
+static unsigned long CurrentProcessId() {
+#ifdef _WIN32
+    return static_cast<unsigned long>(_getpid());
+#else
+    return static_cast<unsigned long>(getpid());
+#endif
+}
+
+static std::atomic<unsigned> g_testPathCounter{0};
+
+static std::filesystem::path UniqueTestDirectory(const char* prefix) {
+    const auto name = std::string(prefix) + "-" + std::to_string(CurrentProcessId()) + "-" +
+                      std::to_string(g_testPathCounter++) + "-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto root = std::filesystem::current_path() / name;
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    Require(std::filesystem::create_directory(root, error) && !error);
+    return root;
+}
+
 template <typename Function, typename... Args>
 void* TryResult(Function function, Args... args) {
-    WTF::TryMallocReturnValue result{reinterpret_cast<void*>(std::uintptr_t{0xDEADBEEF})};
-    WTF::TryMallocReturnValue* returned = function(&result, args...);
-    Require(returned == &result);
-    return result.data;
+#ifdef _WIN32
+    auto* result = static_cast<WTF::TryMallocReturnValue*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(result != nullptr);
+#else
+    auto* result = static_cast<WTF::TryMallocReturnValue*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(result != MAP_FAILED);
+#endif
+    result->data = reinterpret_cast<void*>(std::uintptr_t{0xDEADBEEF});
+    WTF::TryMallocReturnValue* returned = function(result, args...);
+    Require(returned == result);
+    void* data = result->data;
+#ifdef _WIN32
+    Require(VirtualFree(result, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(result, 4096) == 0);
+#endif
+    return data;
 }
 
 using WTF::ClockType;
@@ -353,6 +391,12 @@ static void TestTime() {
     Require(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.500000000Z", isLocal) == 1577836800500.0);
     Require(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.5000000000Z", isLocal) == 1577836800500.0);
     Require(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.250000000000Z", isLocal) == 1577836800250.0);
+    Require(std::abs(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.9223372036854775806Z", isLocal) - 1577836800922.337) < 0.001);
+    Require(std::isnan(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.9223372036854775807Z", isLocal)));
+    Require(std::isnan(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2020-01-01T00:00:00.99999999999999999999Z", isLocal)));
+    Require(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("2000-01-01", isLocal) == 946684800000.0);
+    Require(std::isnan(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("4294969296-01-01", isLocal)));
+    Require(std::isnan(_ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("-4294965296-01-01", isLocal)));
 
     bool isLocal2 = false;
     double parsedInvalid = _ZN3WTF40parseES5DateFromNullTerminatedCharactersEPKcRb("not-a-date", isLocal2);
@@ -579,6 +623,19 @@ static void TestString() {
         std::size_t parsed = 99;
         Require(_ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(item.text, item.length, parsed) == item.value && parsed == item.parsed);
     }
+    std::u16string longNumber(5000, u'0');
+    longNumber[4999] = u'7';
+    longNumber += u" tail";
+    parsedLen = 0;
+    d = _ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(longNumber.data(), longNumber.size(), parsedLen);
+    Require(d == 7.0 && parsedLen == 5000);
+    bool threw = false;
+    try {
+        _ZN3WTF8Internal25parseDoubleFromLongStringEPKDsmRm(reinterpret_cast<const char16_t*>(std::uintptr_t{0x10}), 4, parsedLen);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && parsedLen == 5000);
 }
 
 static void TestWebCorePure() {
@@ -710,6 +767,9 @@ static void TestAccumulatedLogs() {
     Require(AccumulatedLogsEqual("a1\nb\n\n\xE9\n"));
     Require(AccumulatedLogsEqual(""));
 
+    WTFLog(&accumulating, "%p|%p|%ls", nullptr, reinterpret_cast<void*>(0x1234), u"ab");
+    Require(AccumulatedLogsEqual("0|1234|ab\n"));
+
     WTFLog(&accumulating, "c");
     _ZN3WTF20resetAccumulatedLogsEv();
     Require(AccumulatedLogsEqual(""));
@@ -735,8 +795,7 @@ static void TestMappedFiles() {
     readOnly(&mapped, -1, 0, success);
     Require(!success && !mapped.data && !mapped.size);
     destroy(&mapped);
-    const auto root = std::filesystem::current_path() / ("nkwebkit-mapped-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = UniqueTestDirectory("nkwebkit-mapped");
     const auto hostPath = root.u8string();
     AddPathAlias_nid_no_patch("/nkwebkit-mapped", reinterpret_cast<const char*>(hostPath.c_str()));
     auto path = _ZN3WTF6String8fromUTF8EPKh(reinterpret_cast<const unsigned char*>("/nkwebkit-mapped/file.bin"));
@@ -793,7 +852,8 @@ static void TestMappedFiles() {
     close(handle);
 #endif
     RemovePathAlias_nid_no_patch("/nkwebkit-mapped");
-    std::filesystem::remove_all(root);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 static void TestFileHandles() {
@@ -803,8 +863,7 @@ static void TestFileHandles() {
     const auto truncate = &_ZN3WTF14FileSystemImpl12truncateFileEix;
     const auto openAndLock = &_ZN3WTF14FileSystemImpl15openAndLockFileERKNS_6StringENS0_12FileOpenModeENS_9OptionSetINS0_12FileLockModeEEE;
     const auto unlockAndClose = &_ZN3WTF14FileSystemImpl18unlockAndCloseFileEi;
-    const auto root = std::filesystem::current_path() / ("nkwebkit-handles-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = UniqueTestDirectory("nkwebkit-handles");
     const auto hostPath = root.u8string();
     AddPathAlias_nid_no_patch("/nkwebkit-handles", reinterpret_cast<const char*>(hostPath.c_str()));
     const char* guestPath = "/nkwebkit-handles/\xC3\xA9.bin";
@@ -885,7 +944,8 @@ static void TestFileHandles() {
     Require(handle >= 0 && sceKernelRead(handle, bytes, sizeof(bytes)) == 0);
     close(handle);
     RemovePathAlias_nid_no_patch("/nkwebkit-handles");
-    std::filesystem::remove_all(root);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 static NKWebKit::WtfAbi::String GuestPath(const char* path) {
@@ -904,8 +964,7 @@ static void TestFileSystemHelpers() {
     const auto moveFile = &_ZN3WTF14FileSystemImpl8moveFileERKNS_6StringES3_;
     const auto realPath = &_ZN3WTF14FileSystemImpl8realPathERKNS_6StringE;
     const auto sameVolume = &_ZN3WTF14FileSystemImpl19filesHaveSameVolumeERKNS_6StringES3_;
-    const auto root = std::filesystem::current_path() / ("nkwebkit-fs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = UniqueTestDirectory("nkwebkit-fs");
     Require(std::filesystem::create_directory(root / "sub"));
     Require(std::filesystem::create_directory(root / "full"));
     Require(std::filesystem::create_directory(root / "full" / "child"));
@@ -960,7 +1019,8 @@ static void TestFileSystemHelpers() {
     Require(!exists(directory));
     Require(deleteFile(other));
     RemovePathAlias_nid_no_patch("/nkwebkit-fs");
-    std::filesystem::remove_all(root);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 static void RequireCurrentStackBounds() {
@@ -992,7 +1052,12 @@ static void TestStackBounds() {
 }
 
 static std::string CaptureLog(void (*body)()) {
-    const auto path = (std::filesystem::temp_directory_path() / ("nkwebkit_timing_scope_" + std::to_string(_ZN3WTF13MonotonicTime3nowEv().m_value) + ".log")).string();
+    const auto name = "nkwebkit_timing_scope_" + std::to_string(CurrentProcessId()) + "_" +
+                      std::to_string(g_testPathCounter++) + "_" +
+                      std::to_string(_ZN3WTF13MonotonicTime3nowEv().m_value) + ".log";
+    const auto path = (std::filesystem::temp_directory_path() / name).string();
+    std::error_code error;
+    std::filesystem::remove(path, error);
     std::fflush(stdout);
     std::fflush(stderr);
 #ifdef _WIN32
@@ -1023,7 +1088,7 @@ static std::string CaptureLog(void (*body)()) {
     std::ifstream input(path, std::ios::binary);
     std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     input.close();
-    std::filesystem::remove(path);
+    std::filesystem::remove(path, error);
     return text;
 }
 
@@ -1072,8 +1137,7 @@ static void TestTimingScope() {
 }
 
 static void TestUniStdExtras() {
-    const auto root = std::filesystem::current_path() / ("nkwebkit-unistd-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = UniqueTestDirectory("nkwebkit-unistd");
     const auto hostPath = root.u8string();
     AddPathAlias_nid_no_patch("/nkwebkit-unistd", reinterpret_cast<const char*>(hostPath.c_str()));
     const int handle = sceKernelOpen("/nkwebkit-unistd/file.bin", SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT, 0666);
@@ -1099,7 +1163,8 @@ static void TestUniStdExtras() {
     Require(_ZN3WTF14dupCloseOnExecEi(-1) == -1);
     Require(*__error_nid_postfix() == 9);
     RemovePathAlias_nid_no_patch("/nkwebkit-unistd");
-    std::filesystem::remove_all(root);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 static void TestSleepSeconds() {
@@ -1130,8 +1195,7 @@ static void TestSleepSeconds() {
 
 static void TestMakeAllDirectories() {
     const auto make = &_ZN3WTF14FileSystemImpl18makeAllDirectoriesERKNS_6StringE;
-    const auto root = std::filesystem::current_path() / ("nkwebkit-dirs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    Require(std::filesystem::create_directory(root));
+    const auto root = UniqueTestDirectory("nkwebkit-dirs");
     const auto hostPath = root.u8string();
     AddPathAlias_nid_no_patch("/nkwebkit-dirs", reinterpret_cast<const char*>(hostPath.c_str()));
     const auto guest = [](const char* text) {
@@ -1168,7 +1232,8 @@ static void TestMakeAllDirectories() {
     Require(!make(nullPath));
     Require(!make(guest("")));
     RemovePathAlias_nid_no_patch("/nkwebkit-dirs");
-    std::filesystem::remove_all(root);
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
 }
 
 int main() {
@@ -1286,6 +1351,15 @@ template<typename T> void Throws(T action) {
 const unsigned char* U8(const char* data) { return reinterpret_cast<const unsigned char*>(data); }
 std::string Bytes(const CString& value) {
     return value.buffer ? std::string(reinterpret_cast<const char*>(value.buffer + 1), value.buffer->length) : std::string();
+}
+std::string Bytes(const NKWebKit::WtfAbi::ExpectedCString& result) {
+    Check(result.has);
+    return Bytes(result.value);
+}
+void Fails(const NKWebKit::WtfAbi::ExpectedCString& result, std::uint32_t error) {
+    const auto* bytes = reinterpret_cast<const unsigned char*>(&result);
+    Check(!result.has && bytes[8] == 0);
+    Check(result.error == error && bytes[0] == error);
 }
 void Text(const String& value, const char* expected) {
     Check(value.impl != nullptr);
@@ -1438,25 +1512,37 @@ void TestUTFConversions() {
     Throws([&] { UTF8(&malformed, 1); });
     Check(Bytes(Utf8For16(bad, 4, 0)) == "\xef\xbf\xbdX\xef\xbf\xbd\xef\xbf\xbd");
     Check(Bytes(Utf8For16(bad, 4, 2)) == "\xef\xbf\xbdX\xef\xbf\xbd\xef\xbf\xbd");
-    Throws([&] { Utf8For16(bad, 4, 1); });
+    Fails(Utf8For16(bad, 4, 1), 2);
     char16_t endsWithLead[] = {'a', 0xD800, 0xDBFF};
     Check(Bytes(Utf8For16(endsWithLead, 3, 0)) == "a\xef\xbf\xbd\xed\xaf\xbf");
     Check(Bytes(Utf8For16(endsWithLead, 3, 2)) == "a\xef\xbf\xbd\xef\xbf\xbd");
     Check(Bytes(Utf8For16(endsWithLead, 2, 0)) == "a\xed\xa0\x80");
-    Throws([&] { Utf8For16(endsWithLead, 2, 1); });
+    Fails(Utf8For16(endsWithLead, 2, 1), 3);
+    Fails(Utf8For16(endsWithLead, 3, 1), 2);
     auto leadAtEnd = Create16(endsWithLead, 2);
     Check(Bytes(UTF8(&leadAtEnd, 0)) == "a\xed\xa0\x80");
     Check(Bytes(UTF8(&leadAtEnd, 2)) == "a\xef\xbf\xbd");
     char16_t endsWithTrail[] = {'a', 0xDC00};
     Check(Bytes(Utf8For16(endsWithTrail, 2, 0)) == "a\xef\xbf\xbd");
+    Fails(Utf8For16(endsWithTrail, 2, 1), 2);
     char16_t paired[] = {'c', 'a', 'f', 0xE9, 0xD83D, 0xDE00};
     Check(Bytes(Utf8For16(paired, 6, 1)) == "caf\xc3\xa9\xf0\x9f\x98\x80");
     Check(Bytes(Utf8For16(paired, 0, 1)).empty() && Bytes(Utf8For16(nullptr, 0, 1)).empty());
     Throws([&] { Utf8For16(nullptr, 1, 1); });
+    {
+        const auto converted = Utf8For16(paired, 6, 1);
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&converted);
+        Check(sizeof(converted) == 16 && converted.has && bytes[8] == 1);
+        Check(std::memcmp(bytes, &converted.value.buffer, 8) == 0 && converted.value.buffer != nullptr);
+    }
+    Fails(Utf8For16(paired, 715827883, 0), 1);
+    Fails(Utf8For16(paired, 0xFFFFFFFFu, 1), 1);
     Check(Bytes(Utf8For8(U8("caf\xe9\x80"), 5)) == "caf\xc3\xa9\xc2\x80");
     Check(Bytes(Utf8For8(U8("a\0b"), 3)) == std::string("a\0b", 3));
     Check(Bytes(Utf8For8(U8("x"), 0)).empty() && Bytes(Utf8For8(nullptr, 0)).empty());
     Throws([&] { Utf8For8(nullptr, 1); });
+    Fails(Utf8For8(U8("x"), 715827883), 1);
+    Check(Utf8For8(U8("x"), 1).has);
     Text(FromCodePoint(0x1F600), "\xf0\x9f\x98\x80");
     Check(!FromCodePoint(-1).impl && !FromCodePoint(0x110000).impl);
     auto surrogate = FromCodePoint(0xD800);
@@ -1551,6 +1637,7 @@ void TestPrimitiveState() {
     Throws([&] { SixHash("short"); });
     Throws([&] { SixHash("AAAAAAA"); });
     Throws([&] { SixHash("AAAAA!"); });
+    Throws([&] { SixHash(reinterpret_cast<const char*>(std::uintptr_t{0x10})); });
     for (std::uint8_t type = 0; type < 10; ++type) {
         Check(IsReload(type) == (type == 4 || type == 8 || type == 9));
         Check(IsBackForward(type) == (type >= 1 && type <= 3));

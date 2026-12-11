@@ -16,6 +16,14 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -26,6 +34,8 @@ constexpr std::int64_t SessionTime = 1700000000;
 constexpr std::int64_t SessionTimeout = 7200;
 constexpr std::int64_t SessionVerifyResult = 20;
 constexpr std::int64_t DefaultTimeout = 3;
+constexpr std::uint16_t MinimalCipher = 0x1301;
+constexpr std::uint16_t SessionCipher = 0xc02f;
 
 std::unordered_map<void*, std::size_t> allocations;
 int allocationsUntilFailure = -1;
@@ -42,6 +52,16 @@ void RequireNotImplemented(Callable call, std::source_location location = std::s
         call();
     } catch (const std::runtime_error&) {
         return;
+    }
+    Require(false, location);
+}
+
+template <typename Callable>
+void RequireFault(Callable call, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
     }
     Require(false, location);
 }
@@ -165,7 +185,7 @@ Bytes Range(unsigned char first, std::size_t count) {
 }
 
 Bytes MinimalEncoding() {
-    return Hex("3013020101020203030402000004000400a4020400");
+    return Hex("3013020101020203030402130104000400a4020400");
 }
 
 Bytes MinimalContent() {
@@ -182,6 +202,7 @@ Bytes MinimalContent() {
 LibreSsl3SslSession MinimalSession() {
     LibreSsl3SslSession session{};
     session.sslVersion = Tls12Version;
+    session.cipherValue = MinimalCipher;
     return session;
 }
 
@@ -202,6 +223,7 @@ LibreSsl3SslSession FullSession() {
     session.time = SessionTime;
     session.references = 3;
     session.peerCertType = 4;
+    session.cipherValue = SessionCipher;
     return session;
 }
 
@@ -209,7 +231,7 @@ Bytes ExpectedFullEncoding() {
     return Sequence(Join({
         Integer(1),
         Integer(Tls12Version),
-        Tlv(0x04, Bytes{0x00, 0x00}),
+        Tlv(0x04, Bytes{0xc0, 0x2f}),
         Tlv(0x04, Range(0xa0, 32)),
         Tlv(0x04, Range(0x00, 48)),
         Tlv(0xa1, Integer(SessionTime)),
@@ -255,7 +277,7 @@ void TestIntegerBoundaries() {
     const Bytes expected = Sequence(Join({
         Integer(1),
         Integer(Tls12Version),
-        Tlv(0x04, Bytes{0x00, 0x00}),
+        Tlv(0x04, Bytes{0x13, 0x01}),
         Tlv(0x04, Bytes{}),
         Tlv(0x04, Bytes{}),
         Tlv(0xa1, Join({Bytes{0x02, 0x08}, Hex("00ff000000000000")})),
@@ -283,6 +305,7 @@ void TestFullRoundTrip() {
     Require(decoded != nullptr);
     Require(cursor == expected.data() + expected.size());
     Require(decoded->sslVersion == Tls12Version);
+    Require(decoded->cipherValue == SessionCipher);
     Require(decoded->masterKeyLength == sizeof(session.masterKey));
     Require(std::memcmp(decoded->masterKey, session.masterKey, sizeof(session.masterKey)) == 0);
     Require(decoded->sessionIdLength == sizeof(session.sessionId));
@@ -340,6 +363,7 @@ void TestDecodeIntoExisting() {
     existing.references = 7;
     existing.peerCertType = 4;
     existing.peerCert = reinterpret_cast<void*>(0x1234);
+    existing.cipherValue = 0x0a0a;
     LibreSsl3SslSession* slot = &existing;
     const unsigned char* cursor = der.data();
     LibreSsl3SslSession* decoded =
@@ -351,6 +375,7 @@ void TestDecodeIntoExisting() {
     Require(existing.peerCertType == 4);
     Require(existing.peerCert == nullptr);
     Require(existing.sslVersion == Tls12Version);
+    Require(existing.cipherValue == SessionCipher);
     Require(existing.masterKeyLength == 48);
     Require(existing.sessionIdLength == 32);
     Require(existing.sidCtxLength == 32);
@@ -392,7 +417,7 @@ void TestPeerCertificate() {
     const Bytes expected = Sequence(Join({
         Integer(1),
         Integer(Tls12Version),
-        Tlv(0x04, Bytes{0x00, 0x00}),
+        Tlv(0x04, Bytes{0x13, 0x01}),
         Tlv(0x04, Bytes{}),
         Tlv(0x04, Bytes{}),
         Tlv(0xa3, certificate),
@@ -418,6 +443,7 @@ void TestOptionalDefaults() {
     Require(session != nullptr);
     Require(cursor == minimal.data() + minimal.size());
     Require(session->sslVersion == Tls12Version);
+    Require(session->cipherValue == MinimalCipher);
     Require(session->masterKeyLength == 0);
     Require(session->sessionIdLength == 0);
     Require(session->sidCtxLength == 0);
@@ -701,6 +727,71 @@ void TestArgumentErrors() {
     Require(allocations.empty());
 }
 
+class ReadOnlyPointer {
+public:
+    explicit ReadOnlyPointer(unsigned char* value) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        page = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr);
+#else
+        bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+#endif
+        *static_cast<unsigned char**>(page) = value;
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(page, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(page, bytes, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyPointer() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, bytes);
+#endif
+    }
+
+    unsigned char** Get() const { return static_cast<unsigned char**>(page); }
+
+private:
+    void* page = nullptr;
+    std::size_t bytes = 0;
+};
+
+void TestGuestFaults() {
+    DrainErrors();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(reinterpret_cast<LibreSsl3SslSession*>(0x10), nullptr); });
+    LibreSsl3SslSession session = MinimalSession();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, reinterpret_cast<unsigned char**>(0x10)); });
+    unsigned char* unwritable = reinterpret_cast<unsigned char*>(0x10);
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, &unwritable); });
+    Require(unwritable == reinterpret_cast<unsigned char*>(0x10));
+    Require(allocations.empty());
+    {
+        const ReadOnlyPointer output(nullptr);
+        RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, output.Get()); });
+        Require(*output.Get() == nullptr);
+        Require(allocations.empty());
+    }
+    {
+        const int length = i2d_SSL_SESSION_nid_postfix(&session, nullptr);
+        Require(length > 0);
+        Bytes buffer(static_cast<std::size_t>(length));
+        const ReadOnlyPointer output(buffer.data());
+        RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, output.Get()); });
+        Require(*output.Get() == buffer.data());
+        Require(allocations.empty());
+    }
+    DrainErrors();
+}
+
 void TestAllocationFailures() {
     LibreSsl3SslSession session = FullSession();
     allocationsUntilFailure = 0;
@@ -717,6 +808,53 @@ void TestAllocationFailures() {
     Require(d2i_SSL_SESSION_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(der.size())) == nullptr);
     Require(cursor == der.data());
     RequireQueue({65});
+    Require(allocations.empty());
+}
+
+void TestCipherValue() {
+    DrainErrors();
+    LibreSsl3SslSession unset = MinimalSession();
+    unset.cipherValue = 0;
+    Require(i2d_SSL_SESSION_nid_postfix(&unset, nullptr) == 0);
+    unsigned char* untouched = nullptr;
+    Require(i2d_SSL_SESSION_nid_postfix(&unset, &untouched) == 0);
+    Require(untouched == nullptr);
+    std::array<unsigned char, 32> buffer{};
+    buffer.fill(0xcc);
+    unsigned char* writePointer = buffer.data();
+    Require(i2d_SSL_SESSION_nid_postfix(&unset, &writePointer) == 0);
+    Require(writePointer == buffer.data());
+    Require(std::all_of(buffer.begin(), buffer.end(), [](unsigned char byte) { return byte == 0xcc; }));
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(allocations.empty());
+
+    for (const std::uint16_t value : std::initializer_list<std::uint16_t>{0x0001, 0x00ff, 0x0100, 0x1303, 0xc02f, 0xff00, 0xffff}) {
+        LibreSsl3SslSession session = MinimalSession();
+        session.cipherValue = value;
+        const Bytes encoded = Encode(session);
+        const Bytes suite = Tlv(0x04, Bytes{static_cast<unsigned char>(value >> 8), static_cast<unsigned char>(value)});
+        Require(encoded.size() == MinimalEncoding().size());
+        Require(std::equal(suite.begin(), suite.end(), encoded.begin() + 9));
+        const unsigned char* cursor = nullptr;
+        LibreSsl3SslSession* decoded = Decode(encoded, cursor);
+        Require(decoded != nullptr);
+        Require(cursor == encoded.data() + encoded.size());
+        Require(decoded->cipherValue == value);
+        const Bytes again = Encode(*decoded);
+        Require(again.size() > 9 + suite.size());
+        Require(std::equal(suite.begin(), suite.end(), again.begin() + 9));
+        free_nid_postfix(decoded);
+        Require(allocations.empty());
+    }
+
+    const Bytes zeroSuite = Sequence(MinimalContent());
+    const unsigned char* cursor = nullptr;
+    LibreSsl3SslSession* decoded = Decode(zeroSuite, cursor);
+    Require(decoded != nullptr);
+    Require(decoded->cipherValue == 0);
+    Require(i2d_SSL_SESSION_nid_postfix(decoded, nullptr) == 0);
+    free_nid_postfix(decoded);
+    Require(ERR_get_error_nid_postfix() == 0);
     Require(allocations.empty());
 }
 
@@ -778,7 +916,9 @@ int main() {
     TestMalformed();
     TestUnrepresentableFields();
     TestArgumentErrors();
+    TestGuestFaults();
     TestAllocationFailures();
+    TestCipherValue();
     TestExactBytesNegativeControl();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 SSL_SESSION DER tests passed");

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <cctype>
+#include <cfenv>
 #include <cmath>
 #include <cwchar>
 #include <cstdio>
@@ -36,7 +37,7 @@ size_t BlocksInPage(const char16_t* s) {
 }
 
 template<bool StopAtZero>
-[[gnu::no_sanitize("address")]] unsigned MismatchedUnits(const char16_t* s1, const char16_t* s2) {
+[[gnu::no_sanitize_address]] unsigned MismatchedUnits(const char16_t* s1, const char16_t* s2) {
     const __m128i left = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1));
     const __m128i right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s2));
     unsigned mask = ~static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi16(left, right))) & 0xffff;
@@ -69,6 +70,18 @@ size_t EqualUnits(const char16_t* s1, const char16_t* s2, size_t n) {
 int ByteDifference(const void* s1, const void* s2, size_t n, bool stopAtNul) {
     const auto* left = static_cast<const unsigned char*>(s1);
     const auto* right = static_cast<const unsigned char*>(s2);
+    if (!stopAtNul) {
+        while (n >= sizeof(std::uint64_t)) {
+            std::uint64_t leftWord;
+            std::uint64_t rightWord;
+            std::memcpy(&leftWord, left, sizeof(leftWord));
+            std::memcpy(&rightWord, right, sizeof(rightWord));
+            if (leftWord != rightWord) break;
+            left += sizeof(leftWord);
+            right += sizeof(rightWord);
+            n -= sizeof(leftWord);
+        }
+    }
     for (size_t index = 0; index < n; ++index) {
         if (left[index] != right[index]) return left[index] - right[index];
         if (stopAtNul && left[index] == 0) return 0;
@@ -136,12 +149,12 @@ const char16_t* UnitAt(uintptr_t block, unsigned mask) {
     return reinterpret_cast<const char16_t*>(block + std::countr_zero(mask));
 }
 
-[[gnu::no_sanitize("address")]] unsigned MatchUnits(uintptr_t block, __m128i target) {
+[[gnu::no_sanitize_address]] unsigned MatchUnits(uintptr_t block, __m128i target) {
     const __m128i units = _mm_load_si128(reinterpret_cast<const __m128i*>(block));
     return static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi16(units, target)));
 }
 
-[[gnu::no_sanitize("address")]] unsigned MatchUnitsOrZero(uintptr_t block, __m128i target) {
+[[gnu::no_sanitize_address]] unsigned MatchUnitsOrZero(uintptr_t block, __m128i target) {
     const __m128i units = _mm_load_si128(reinterpret_cast<const __m128i*>(block));
     const __m128i matches = _mm_or_si128(_mm_cmpeq_epi16(units, target), _mm_cmpeq_epi16(units, _mm_setzero_si128()));
     return static_cast<unsigned>(_mm_movemask_epi8(matches));
@@ -178,7 +191,7 @@ const char16_t* FindUnit(const char16_t* s, char16_t c, size_t n) {
     }
 }
 
-[[gnu::no_sanitize("address")]] const char16_t* FindLastUnit(const char16_t* s, char16_t c) {
+[[gnu::no_sanitize_address]] const char16_t* FindLastUnit(const char16_t* s, char16_t c) {
     const __m128i target = _mm_set1_epi16(static_cast<short>(c));
     const __m128i zero = _mm_setzero_si128();
     const auto address = reinterpret_cast<uintptr_t>(s);
@@ -498,12 +511,34 @@ HexadecimalSubject ReadHexadecimalSubject(const char* digits, const char* parsed
     return {(significand << shift) | (sticky ? 1u : 0u), exponent - shift};
 }
 
+double RoundHexadecimalSubnormal(const HexadecimalSubject& exact, bool negative) {
+    const int shift = static_cast<int>(-1074 - exact.exponent);
+    const std::uint64_t remainder = exact.significand & ((1ull << shift) - 1);
+    const std::uint64_t half = 1ull << (shift - 1);
+    std::uint64_t bits = exact.significand >> shift;
+    switch (std::fegetround()) {
+    case FE_UPWARD: bits += remainder != 0 && !negative; break;
+    case FE_DOWNWARD: bits += remainder != 0 && negative; break;
+    case FE_TOWARDZERO: break;
+    default: bits += remainder > half || (remainder == half && (bits & 1) != 0); break;
+    }
+    return std::bit_cast<double>(bits | (negative ? 0x8000000000000000ull : 0));
+}
+
 template<typename TParse>
-auto ParseAsciiPrefix(const char16_t* text, char16_t** end, TParse parse) {
+auto ParseAsciiPrefixHost(const char16_t* text, char16_t** end, TParse parse) {
     const std::string prefix = AsciiPrefix(text);
     char* parsedEnd = nullptr;
     const auto value = parse(prefix.c_str(), &parsedEnd);
-    if (end != nullptr) *end = const_cast<char16_t*>(text) + (parsedEnd - prefix.c_str());
+    SonyStoreHostEnd(end, const_cast<char16_t*>(text) + (parsedEnd - prefix.c_str()));
+    return value;
+}
+
+template<typename TParse>
+auto ParseAsciiPrefix(const char16_t* text, char16_t** end, TParse parse) {
+    char16_t* parsedEnd = nullptr;
+    const auto value = ParseAsciiPrefixHost(text, &parsedEnd, parse);
+    SonyStoreEnd(end, parsedEnd);
     return value;
 }
 
@@ -516,18 +551,18 @@ bool FlushToZeroEnabled() {
 }
 
 template<typename TFloat>
-TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
+TFloat ParseFloatHost(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
     if (const NanSubject subject = FindNanSubject(text); subject.tail != nullptr) {
         const char* stop = subject.tail;
         const TFloat value = NanValue<TFloat>(subject, stop);
-        if (end != nullptr) *end = const_cast<char*>(stop);
+        SonyStoreHostEnd(end, const_cast<char*>(stop));
         return value;
     }
     char* parsedEnd = nullptr;
     const int saved = errno;
     const TFloat value = parse(text, &parsedEnd);
     if (errno == ERANGE && value != 0 && (value < 0 ? -value : value) < std::numeric_limits<TFloat>::min()) errno = saved;
-    if (end != nullptr) *end = parsedEnd;
+    SonyStoreHostEnd(end, parsedEnd);
     const char* subject = text;
     while (std::isspace(static_cast<unsigned char>(*subject))) ++subject;
     if (parsedEnd == text) {
@@ -550,9 +585,12 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
     if (!hexadecimal) {
         if constexpr (std::is_same_v<TFloat, double>) {
             const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
-            if (FlushToZeroEnabled() && (bits & 0x7fffffffffffffffull) != 0 && (bits & 0x7ff0000000000000ull) == 0) {
+            constexpr std::uint64_t signMask = 1ull << 63;
+            constexpr auto minimumNormalBits = std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min());
+            const std::uint64_t magnitude = bits & ~signMask;
+            if (FlushToZeroEnabled() && magnitude - 1 < minimumNormalBits - 1) {
                 errno = ERANGE;
-                return std::signbit(value) ? -TFloat{0} : TFloat{0};
+                return std::bit_cast<double>(bits & signMask);
             }
         }
         return value;
@@ -562,7 +600,8 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
         const long long leadingExponent = exact.exponent + 63;
         if (exact.significand == 0 || leadingExponent > -1075) {
             if (std::isfinite(value)) errno = saved;
-            return value;
+            if (exact.significand == 0 || leadingExponent > -1023) return value;
+            return RoundHexadecimalSubnormal(exact, std::signbit(value));
         }
         errno = ERANGE;
         const bool smallest = leadingExponent == -1075 && (exact.significand & 0x7fffffffffffffffull) >= (1ull << 11);
@@ -574,12 +613,45 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
     return value;
 }
 
+template<typename TFloat>
+TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, char**)) {
+    char* parsedEnd = nullptr;
+    const TFloat value = ParseFloatHost<TFloat>(text, &parsedEnd, parse);
+    SonyStoreEnd(end, parsedEnd);
+    return value;
+}
+
 bool HasHexadecimalPrefix(const char* text, const char* parsedEnd) {
     while (std::isspace(static_cast<unsigned char>(*text))) ++text;
     if (*text == '+' || *text == '-') ++text;
     return text[0] == '0' && (text[1] == 'x' || text[1] == 'X') && parsedEnd > text + 2;
 }
 
+}
+
+double SonyStrtodHost_nid_no_patch(const char* str, char** end) {
+    char* parsedEnd = nullptr;
+    const double value = ParseFloatHost<double>(str, &parsedEnd, std::strtod);
+    const double magnitude = value < 0 ? -value : value;
+    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && value != 0 && magnitude < std::numeric_limits<double>::min()) errno = ERANGE;
+    SonyStoreHostEnd(end, parsedEnd);
+    return value;
+}
+
+float SonyStrtofHost_nid_no_patch(const char* str, char** end) {
+    return ParseFloatHost<float>(str, end, std::strtof);
+}
+
+long double SonyStrtoldHost_nid_no_patch(const char* str, char** end) {
+    return ParseFloatHost<long double>(str, end, std::strtold);
+}
+
+long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base) {
+    return ParseIntegerHost<long long>(str, end, base, std::strtoll);
+}
+
+unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base) {
+    return ParseIntegerHost<unsigned long long>(str, end, base, std::strtoull);
 }
 
 extern "C" {
@@ -762,34 +834,30 @@ bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base) {
     const bool hexDigit = (next >= '0' && next <= '9') || (next >= 'a' && next <= 'f') || (next >= 'A' && next <= 'F');
     const bool bareHex = base != 2 && (str[1] == 'x' || str[1] == 'X') && !hexDigit;
     if (!binary && !bareHex) return false;
-    if (endptr) *endptr = const_cast<char*>(binary ? str + 1 : start);
+    SonyStoreHostEnd(endptr, const_cast<char*>(binary ? str + 1 : start));
     return true;
 }
 
 bool RejectIntegerBase_nid_no_patch(const char* str, char** endptr, int base, bool setError) {
     if (base == 0 || (base >= 2 && base <= 36)) return false;
-    if (endptr) *endptr = const_cast<char*>(str);
+    SonyStoreHostEnd(endptr, const_cast<char*>(str));
     if (setError) errno = EINVAL;
     return true;
 }
 
 std::int64_t APS5_VABI strtol_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
     return ParseInteger<long long>(str, endptr, base, std::strtoll);
 }
 
 std::uint64_t APS5_VABI strtoul_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
     return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
 }
 
 long long APS5_VABI strtoll_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
     return ParseInteger<long long>(str, endptr, base, std::strtoll);
 }
 
 unsigned long long APS5_VABI strtoull_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, true) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
     return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
 }
 
@@ -803,10 +871,8 @@ unsigned long long APS5_VABI strtouq_nid_postfix(const char* str, char** endptr,
 
 double APS5_VABI strtod_nid_postfix(const char* str, char** endptr) {
     char* parsedEnd = nullptr;
-    const double value = ParseFloat<double>(str, &parsedEnd, std::strtod);
-    const double magnitude = value < 0 ? -value : value;
-    if (parsedEnd != str && !HasHexadecimalPrefix(str, parsedEnd) && value != 0 && magnitude < std::numeric_limits<double>::min()) errno = ERANGE;
-    if (endptr != nullptr) *endptr = parsedEnd;
+    const double value = SonyStrtodHost_nid_no_patch(str, &parsedEnd);
+    SonyStoreEnd(endptr, parsedEnd);
     return value;
 }
 
@@ -869,6 +935,57 @@ char16_t* APS5_VABI wmemmove_nid_postfix(char16_t* dest, const char16_t* src, si
     if (n > SIZE_MAX / sizeof(char16_t)) throw std::invalid_argument(std::string(__func__) + ": count overflows the byte size");
     if (n != 0) std::memmove(dest, src, n * sizeof(char16_t));
     return dest;
+}
+
+}
+
+namespace {
+
+unsigned long long WcstoullHost(const char16_t* text, char16_t** end, int base) {
+    return ParseAsciiPrefixHost(text, end, [base](const char* ascii, char** parsedEnd) {
+        return ParseIntegerHost<unsigned long long>(ascii, parsedEnd, base, std::strtoull, false);
+    });
+}
+
+unsigned long long WStoullHost(const char16_t* str, char16_t** endptr, int base) {
+    static constexpr char16_t digits[] = u"0123456789abcdefghijklmnopqrstuvwxyz";
+    static constexpr signed char maxDigits[] = {0, 0, 65, 41, 33, 28, 25, 23, 22, 21, 20, 19, 18, 18, 17, 17, 17, 16, 16,
+        16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13};
+    const char16_t* current = str;
+    while (_Iswctype_nid_postfix(*current, 9)) ++current;
+    const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
+    if (base < 0 || base == 1 || base > 36) {
+        SonyStoreHostEnd(endptr, const_cast<char16_t*>(str));
+        return 0;
+    }
+    const bool hexPrefix = current[0] == u'0' && (current[1] | 0x20) == u'x';
+    if (base == 0) base = current[0] != u'0' ? 10 : hexPrefix ? 16 : 8;
+    if (base == 16 && hexPrefix) current += 2;
+    const char16_t* const start = current;
+    while (*current == u'0') ++current;
+    const char16_t* const significant = current;
+    unsigned long long value = 0;
+    unsigned long long previous = 0;
+    unsigned long long digit = 0;
+    for (const char16_t* found; (found = wmemchr_nid_postfix(digits, static_cast<char16_t>(_Towctrans_nid_postfix(*current, 1)),
+             static_cast<std::size_t>(base))) != nullptr; ++current) {
+        previous = value;
+        digit = static_cast<unsigned long long>(found - digits);
+        value = value * static_cast<unsigned long long>(base) + digit;
+    }
+    if (current == start) {
+        SonyStoreHostEnd(endptr, const_cast<char16_t*>(str));
+        return 0;
+    }
+    const std::ptrdiff_t excess = (current - significant) - maxDigits[base];
+    if (excess > 0 || (excess == 0 && (value < digit || (value - digit) / static_cast<unsigned long long>(base) != previous))) {
+        errno = ERANGE;
+        value = std::numeric_limits<unsigned long long>::max();
+    } else if (sign == u'-') {
+        value = 0 - value;
+    }
+    SonyStoreHostEnd(endptr, const_cast<char16_t*>(current));
+    return value;
 }
 
 }
@@ -981,8 +1098,7 @@ char* APS5_VABI strnstr_nid_postfix(const char* haystack, const char* needle, si
 }
 
 unsigned long long APS5_VABI _Stoull_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, false) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
+    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull, false);
 }
 
 size_t APS5_VABI wcslen_nid_postfix(const char16_t* s) {
@@ -1146,11 +1262,11 @@ char16_t* APS5_VABI wmemset_nid_postfix(char16_t* s, char16_t c, size_t n) {
 }
 
 double APS5_VABI wcstod_nid_postfix(const char16_t* str, char16_t** endptr) {
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return strtod_nid_postfix(text, end); });
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtodHost_nid_no_patch(text, end); });
 }
 
 float APS5_VABI wcstof_nid_postfix(const char16_t* str, char16_t** endptr) {
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return ParseFloat<float>(text, end, std::strtof); });
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtofHost_nid_no_patch(text, end); });
 }
 
 long double APS5_VABI wcstold_nid_postfix(const char16_t* str, char16_t** endptr) {
@@ -1158,15 +1274,21 @@ long double APS5_VABI wcstold_nid_postfix(const char16_t* str, char16_t** endptr
     static_assert(sizeof(long double) == 16);
     static_assert(std::numeric_limits<long double>::digits == 64);
 #endif
-    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return ParseFloat<long double>(text, end, std::strtold); });
+    return ParseAsciiPrefix(str, endptr, [](const char* text, char** end) { return SonyStrtoldHost_nid_no_patch(text, end); });
 }
 
 unsigned long long APS5_VABI wcstoul_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    return ParseAsciiPrefix(str, endptr, [base](const char* text, char** end) { return RejectIntegerBase_nid_no_patch(text, end, base, false) || StopAtPrefixLetter_nid_no_patch(text, end, base) ? 0ULL : ParseInteger<unsigned long long>(text, end, base, std::strtoull); });
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WcstoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
+    return value;
 }
 
 unsigned long long APS5_VABI wcstoull_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    return ParseAsciiPrefix(str, endptr, [base](const char* text, char** end) { return RejectIntegerBase_nid_no_patch(text, end, base, false) || StopAtPrefixLetter_nid_no_patch(text, end, base) ? 0ULL : ParseInteger<unsigned long long>(text, end, base, std::strtoull); });
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WcstoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
+    return value;
 }
 
 long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
@@ -1177,14 +1299,14 @@ long long APS5_VABI wcstoll_nid_postfix(const char16_t* str, char16_t** endptr, 
     const int saved = errno;
     errno = 0;
     char16_t* stop = nullptr;
-    const unsigned long long magnitude = wcstoull_nid_postfix(digits, &stop, base);
+    const unsigned long long magnitude = WcstoullHost(digits, &stop, base);
     const bool overflowed = errno == ERANGE;
     errno = saved;
     if (stop == digits) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
+        SonyStoreEnd(endptr, const_cast<char16_t*>(str));
         return 0;
     }
-    if (endptr) *endptr = stop;
+    SonyStoreEnd(endptr, stop);
     const unsigned long long limit = negative ? 0x8000000000000000ULL : 0x7fffffffffffffffULL;
     if (overflowed || magnitude > limit) {
         errno = ERANGE;
@@ -1210,43 +1332,9 @@ std::uint64_t APS5_VABI _WStoul_nid_postfix(const char16_t* str, char16_t** endp
 }
 
 unsigned long long APS5_VABI _WStoull_nid_postfix(const char16_t* str, char16_t** endptr, int base) {
-    static constexpr char16_t digits[] = u"0123456789abcdefghijklmnopqrstuvwxyz";
-    static constexpr signed char maxDigits[] = {0, 0, 65, 41, 33, 28, 25, 23, 22, 21, 20, 19, 18, 18, 17, 17, 17, 16, 16,
-        16, 15, 15, 15, 15, 14, 14, 14, 14, 14, 14, 14, 13, 13, 13, 13, 13, 13};
-    const char16_t* current = str;
-    while (_Iswctype_nid_postfix(*current, 9)) ++current;
-    const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
-    if (base < 0 || base == 1 || base > 36) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
-        return 0;
-    }
-    const bool hexPrefix = current[0] == u'0' && (current[1] | 0x20) == u'x';
-    if (base == 0) base = current[0] != u'0' ? 10 : hexPrefix ? 16 : 8;
-    if (base == 16 && hexPrefix) current += 2;
-    const char16_t* const start = current;
-    while (*current == u'0') ++current;
-    const char16_t* const significant = current;
-    unsigned long long value = 0;
-    unsigned long long previous = 0;
-    unsigned long long digit = 0;
-    for (const char16_t* found; (found = wmemchr_nid_postfix(digits, static_cast<char16_t>(_Towctrans_nid_postfix(*current, 1)),
-             static_cast<std::size_t>(base))) != nullptr; ++current) {
-        previous = value;
-        digit = static_cast<unsigned long long>(found - digits);
-        value = value * static_cast<unsigned long long>(base) + digit;
-    }
-    if (current == start) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
-        return 0;
-    }
-    const std::ptrdiff_t excess = (current - significant) - maxDigits[base];
-    if (excess > 0 || (excess == 0 && (value < digit || (value - digit) / static_cast<unsigned long long>(base) != previous))) {
-        errno = ERANGE;
-        value = std::numeric_limits<unsigned long long>::max();
-    } else if (sign == u'-') {
-        value = 0 - value;
-    }
-    if (endptr) *endptr = const_cast<char16_t*>(current);
+    char16_t* parsedEnd = nullptr;
+    const unsigned long long value = WStoullHost(str, &parsedEnd, base);
+    SonyStoreEnd(endptr, parsedEnd);
     return value;
 }
 
@@ -1255,12 +1343,12 @@ long long APS5_VABI _WStoll_nid_postfix(const char16_t* str, char16_t** endptr, 
     while (_Iswctype_nid_postfix(*current, 9)) ++current;
     const char16_t sign = *current == u'-' || *current == u'+' ? *current++ : u'+';
     char16_t* stop = nullptr;
-    const unsigned long long magnitude = _WStoull_nid_postfix(current, &stop, base);
+    const unsigned long long magnitude = WStoullHost(current, &stop, base);
     if (stop == current) {
-        if (endptr) *endptr = const_cast<char16_t*>(str);
+        SonyStoreEnd(endptr, const_cast<char16_t*>(str));
         return 0;
     }
-    if (endptr) *endptr = stop;
+    SonyStoreEnd(endptr, stop);
     constexpr unsigned long long limit = 0x8000000000000000ULL;
     if (sign == u'-' ? magnitude > limit : magnitude >= limit) {
         errno = ERANGE;

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,18 +23,24 @@ constexpr int NestedAsn1Error = 58;
 constexpr int MallocFailure = 65;
 constexpr int BadObjectHeader = 102;
 constexpr int InvalidTimeFormat = 132;
+constexpr int MissingEoc = 137;
 constexpr int StringTooShort = 152;
 constexpr int SequenceLengthMismatch = 148;
 constexpr int SequenceNotConstructed = 149;
 constexpr int TooLong = 155;
+constexpr int UnexpectedEoc = 159;
 constexpr int WrongTag = 168;
+constexpr int NestedAsn1String = 197;
 constexpr int InvalidObjectEncoding = 216;
 constexpr int InvalidBitStringBitsLeft = 220;
 constexpr int TypeNotPrimitive = 231;
+constexpr int TypeNotConstructed = 156;
+constexpr int NullIsWrongLength = 144;
 
 constexpr std::uint32_t IntegerTag = 2;
 constexpr std::uint32_t BitStringTag = 3;
 constexpr std::uint32_t OctetStringTag = 4;
+constexpr std::uint32_t NullTag = 5;
 constexpr std::uint32_t ObjectTag = 6;
 constexpr std::uint32_t EnumeratedTag = 10;
 constexpr std::uint32_t SequenceTag = 16;
@@ -50,6 +57,7 @@ constexpr std::int64_t BitsLeftFlag = 0x08;
 constexpr int ObjectDynamic = 0x01;
 constexpr int ObjectDynamicData = 0x08;
 constexpr std::uint8_t ContextClass = 2;
+constexpr int MaxStringNesting = 5;
 
 enum class Decoder {
     Unsupported,
@@ -58,10 +66,15 @@ enum class Decoder {
     Integer,
     Enumerated,
     Ia5String,
+    BasicConstraints,
+    ExtendedKeyUsage,
+    UsagePeriod,
     GeneralizedTime,
     Object,
     OcspNonce,
     AuthorityKeyId,
+    GeneralNames,
+    Null,
 };
 
 struct Method {
@@ -80,38 +93,38 @@ constexpr Method Methods[] = {
     {78, Decoder::Ia5String},
     {82, Decoder::OctetString},
     {83, Decoder::BitString},
-    {84, Decoder::Unsupported},
-    {85, Decoder::Unsupported},
-    {86, Decoder::Unsupported},
-    {87, Decoder::Unsupported},
+    {84, Decoder::UsagePeriod},
+    {85, Decoder::GeneralNames},
+    {86, Decoder::GeneralNames},
+    {87, Decoder::BasicConstraints},
     {88, Decoder::Integer},
     {89, Decoder::Unsupported},
     {90, Decoder::AuthorityKeyId},
     {103, Decoder::Unsupported},
-    {126, Decoder::Unsupported},
+    {126, Decoder::ExtendedKeyUsage},
     {140, Decoder::Integer},
     {141, Decoder::Enumerated},
     {142, Decoder::GeneralizedTime},
-    {143, Decoder::Unsupported},
     {177, Decoder::Unsupported},
     {290, Decoder::Unsupported},
     {291, Decoder::Unsupported},
     {366, Decoder::OcspNonce},
     {367, Decoder::Unsupported},
     {368, Decoder::Unsupported},
-    {369, Decoder::Unsupported},
     {370, Decoder::GeneralizedTime},
     {371, Decoder::Unsupported},
     {398, Decoder::Unsupported},
     {401, Decoder::Unsupported},
     {430, Decoder::Object},
-    {663, Decoder::Unsupported},
     {666, Decoder::Unsupported},
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
     {770, Decoder::Unsupported},
     {771, Decoder::Unsupported},
     {857, Decoder::Unsupported},
+    {1018, Decoder::Unsupported},
+    {1019, Decoder::Null},
+    {1021, Decoder::Unsupported},
 };
 
 static_assert(sizeof(Methods) / sizeof(Methods[0]) == 42);
@@ -157,12 +170,16 @@ bool ReadLength(std::span<const unsigned char>& input, Header& header) {
     const unsigned char byte = input.front();
     input = input.subspan(1);
     header.indefinite = byte == 0x80;
-    if (byte <= 0x80) {
+    if (byte < 0x80) {
         header.length = byte;
         return true;
     }
+    if (header.indefinite) {
+        header.length = 0;
+        return true;
+    }
     const unsigned int count = byte & 0x7f;
-    if (count == 0 || count > sizeof(std::size_t)) return false;
+    if (count == 0x7f) return false;
     header.length = 0;
     for (unsigned int index = 0; index < count; ++index) {
         if (input.empty()) return false;
@@ -174,7 +191,51 @@ bool ReadLength(std::span<const unsigned char>& input, Header& header) {
     return true;
 }
 
-std::optional<std::span<const unsigned char>> PrimitiveContent(std::span<const unsigned char> input, std::uint32_t expectedTag) {
+bool ReadCheckedLength(std::span<const unsigned char>& input, Header& header) {
+    if (!ReadLength(input, header) || (header.indefinite && !header.constructed)) {
+        PutHeaderError(BadObjectHeader);
+        return false;
+    }
+    if ((!header.indefinite && header.length > input.size()) ||
+        header.tag > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+        PutHeaderError(TooLong);
+        return false;
+    }
+    return true;
+}
+
+bool Collect(std::span<const unsigned char>& input, bool indefinite, int depth, std::vector<unsigned char>& collected) {
+    if (depth > MaxStringNesting) {
+        PutError(NestedAsn1String);
+        return false;
+    }
+    while (!input.empty()) {
+        if (input.size() >= 2 && input[0] == 0 && input[1] == 0) {
+            input = input.subspan(2);
+            if (indefinite) return true;
+            PutError(UnexpectedEoc);
+            return false;
+        }
+        Header header;
+        if (!ReadIdentifier(input, header)) {
+            PutHeaderError(BadObjectHeader);
+            return false;
+        }
+        if (!ReadCheckedLength(input, header)) return false;
+        if (header.constructed) {
+            if (!Collect(input, header.indefinite, depth + 1, collected)) return false;
+            continue;
+        }
+        collected.insert(collected.end(), input.begin(), input.begin() + static_cast<std::ptrdiff_t>(header.length));
+        input = input.subspan(header.length);
+    }
+    if (!indefinite) return true;
+    PutError(MissingEoc);
+    return false;
+}
+
+std::optional<std::span<const unsigned char>> Content(std::span<const unsigned char> input, std::uint32_t expectedTag,
+                                                      std::vector<unsigned char>* collected = nullptr) {
     std::span<const unsigned char> remaining = input;
     Header header;
     if (!ReadIdentifier(remaining, header)) {
@@ -185,27 +246,14 @@ std::optional<std::span<const unsigned char>> PrimitiveContent(std::span<const u
         PutHeaderError(WrongTag);
         return std::nullopt;
     }
-    if (!ReadLength(remaining, header)) {
-        PutHeaderError(BadObjectHeader);
-        return std::nullopt;
-    }
-    if (header.indefinite && !header.constructed) {
-        PutHeaderError(BadObjectHeader);
-        return std::nullopt;
-    }
-    if (!header.indefinite && header.length > remaining.size()) {
-        PutHeaderError(TooLong);
-        return std::nullopt;
-    }
-    if (header.tag > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
-        PutHeaderError(TooLong);
-        return std::nullopt;
-    }
-    if (header.constructed) {
+    if (!ReadCheckedLength(remaining, header)) return std::nullopt;
+    if (!header.constructed) return remaining.first(header.length);
+    if (!collected) {
         PutError(TypeNotPrimitive);
         return std::nullopt;
     }
-    return remaining.first(header.length);
+    if (!Collect(remaining, header.indefinite, 0, *collected)) return std::nullopt;
+    return std::span<const unsigned char>(*collected);
 }
 
 Asn1String* NewString(std::int32_t type, std::span<const unsigned char> content) {
@@ -371,9 +419,38 @@ void* NewObject(std::span<const unsigned char> content) {
     return object;
 }
 
+void* NewNull(std::span<const unsigned char> value) {
+    Header header;
+    if (!ReadIdentifier(value, header)) {
+        PutHeaderError(BadObjectHeader);
+        return nullptr;
+    }
+    if (header.tagClass != 0 || header.tag != NullTag) {
+        PutHeaderError(WrongTag);
+        return nullptr;
+    }
+    if (!ReadLength(value, header) || (header.indefinite && !header.constructed)) {
+        PutHeaderError(BadObjectHeader);
+        return nullptr;
+    }
+    if (!header.indefinite && header.length > value.size()) {
+        PutHeaderError(TooLong);
+        return nullptr;
+    }
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        return nullptr;
+    }
+    if (header.length != 0) {
+        PutError(NullIsWrongLength);
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(std::uintptr_t{1});
+}
+
 struct AuthorityKeyId {
     Asn1String* keyId;
-    void* issuer;
+    LibreSslStack* issuer;
     Asn1String* serial;
 };
 
@@ -381,6 +458,7 @@ static_assert(sizeof(AuthorityKeyId) == 24 && offsetof(AuthorityKeyId, serial) =
 
 void FreeAuthorityKeyId(AuthorityKeyId* id) {
     ASN1_OCTET_STRING_free_nid_postfix(id->keyId);
+    GENERAL_NAMES_free_nid_postfix(id->issuer);
     ASN1_INTEGER_free_nid_postfix(id->serial);
     free_nid_postfix(id);
 }
@@ -398,6 +476,16 @@ bool ReadElement(std::span<const unsigned char>& input, Header& header, std::spa
     content = input.first(header.length);
     input = input.subspan(header.length);
     return true;
+}
+
+LibreSslStack* NewGeneralNames(std::span<const unsigned char> content);
+
+LibreSslStack* DecodeIssuerNames(const Header& field, std::span<const unsigned char> content) {
+    if (!field.constructed) {
+        PutHeaderError(TypeNotConstructed);
+        return nullptr;
+    }
+    return NewGeneralNames(content);
 }
 
 void* NewAuthorityKeyId(std::span<const unsigned char> value) {
@@ -433,7 +521,9 @@ void* NewAuthorityKeyId(std::span<const unsigned char> value) {
             if (!id->keyId) return nullptr;
             next = 1;
         } else if (context && header.tag == 1 && next <= 1) {
-            NotImplemented_nid_no_patch("AUTHORITY_KEYID issuer");
+            id->issuer = DecodeIssuerNames(header, content);
+            if (!id->issuer) return nullptr;
+            next = 2;
         } else if (context && header.tag == 2) {
             if (header.constructed) {
                 PutError(TypeNotPrimitive);
@@ -450,6 +540,430 @@ void* NewAuthorityKeyId(std::span<const unsigned char> value) {
     return id.release();
 }
 
+constexpr int BooleanIsWrongLength = 106;
+constexpr int EndOfContentsInDefiniteForm = 159;
+constexpr std::uint32_t BooleanTag = 1;
+
+enum class TagCheck {
+    Absent,
+    Failed,
+    Present,
+};
+
+TagCheck CheckTag(std::span<const unsigned char>& cursor, std::uint32_t tag, std::uint8_t tagClass, bool optional,
+    Header& header) {
+    std::span<const unsigned char> input = cursor;
+    if (!ReadIdentifier(input, header)) {
+        PutError(BadObjectHeader);
+        return TagCheck::Failed;
+    }
+    if (header.tag != tag || header.tagClass != tagClass) {
+        if (optional) return TagCheck::Absent;
+        PutError(WrongTag);
+        return TagCheck::Failed;
+    }
+    if (!ReadLength(input, header) || (header.indefinite && !header.constructed)) {
+        PutError(BadObjectHeader);
+        return TagCheck::Failed;
+    }
+    if (!header.indefinite && header.length > input.size()) {
+        PutError(TooLong);
+        return TagCheck::Failed;
+    }
+    cursor = input;
+    return TagCheck::Present;
+}
+
+bool SequenceBody(std::span<const unsigned char> value, bool sequenceOf, const char* indefiniteForm,
+    std::span<const unsigned char>& body) {
+    Header header;
+    if (CheckTag(value, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    if (!sequenceOf && !header.constructed) {
+        PutError(SequenceNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch(indefiniteForm);
+    body = value.first(header.length);
+    return true;
+}
+
+bool EndsDefiniteContent(std::span<const unsigned char> body) {
+    if (body.size() < 2 || body[0] != 0 || body[1] != 0) return false;
+    PutError(EndOfContentsInDefiniteForm);
+    return true;
+}
+
+constexpr int NoMatchingChoiceType = 143;
+constexpr int ExplicitTagNotConstructed = 120;
+constexpr int MaxStringNest = 5;
+constexpr std::uint32_t OtherNameTag = 0;
+constexpr std::uint32_t EmailTag = 1;
+constexpr std::uint32_t DnsNameTag = 2;
+constexpr std::uint32_t X400Tag = 3;
+constexpr std::uint32_t DirectoryNameTag = 4;
+constexpr std::uint32_t EdiPartyNameTag = 5;
+constexpr std::uint32_t UriTag = 6;
+constexpr std::uint32_t IpAddressTag = 7;
+constexpr std::uint32_t RegisteredIdTag = 8;
+
+void PutNestedErrors(int count) {
+    for (int index = 0; index < count; ++index) PutError(NestedAsn1Error);
+}
+
+bool CollectConstructedString(std::span<const unsigned char>& input, bool indefinite, int depth,
+    std::vector<unsigned char>& collected) {
+    if (depth > MaxStringNest) {
+        PutError(NestedAsn1String);
+        return false;
+    }
+    while (!input.empty()) {
+        if (input.size() >= 2 && input[0] == 0 && input[1] == 0) {
+            if (!indefinite) {
+                PutError(EndOfContentsInDefiniteForm);
+                return false;
+            }
+            input = input.subspan(2);
+            return true;
+        }
+        Header header;
+        if (!ReadIdentifier(input, header) || !ReadLength(input, header) || (header.indefinite && !header.constructed)) {
+            PutHeaderError(BadObjectHeader);
+            return false;
+        }
+        if ((!header.indefinite && header.length > input.size()) ||
+            header.tag > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
+            PutHeaderError(TooLong);
+            return false;
+        }
+        if (header.constructed) {
+            if (!CollectConstructedString(input, header.indefinite, depth + 1, collected)) return false;
+            continue;
+        }
+        const std::span<const unsigned char> chunk = input.first(header.length);
+        try {
+            collected.insert(collected.end(), chunk.begin(), chunk.end());
+        } catch (const std::bad_alloc&) {
+            PutError(MallocFailure);
+            return false;
+        }
+        input = input.subspan(header.length);
+    }
+    if (indefinite) {
+        PutError(MissingEoc);
+        return false;
+    }
+    return true;
+}
+
+bool DecodeDirectoryName(std::span<const unsigned char> content, LibreSslGeneralName& name) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(content, true, "GENERAL_NAME directoryName indefinite length", body)) {
+        PutNestedErrors(3);
+        return false;
+    }
+    std::span<const unsigned char> remaining = content;
+    name.value = LibreSsl3DecodeX509Name_nid_no_patch(remaining);
+    if (!name.value) {
+        PutNestedErrors(3);
+        return false;
+    }
+    if (!remaining.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return false;
+    }
+    return true;
+}
+
+LibreSslGeneralName* NewGeneralName(std::span<const unsigned char>& input) {
+    std::unique_ptr<LibreSslGeneralName, decltype(&GENERAL_NAME_free_nid_postfix)> name(
+        static_cast<LibreSslGeneralName*>(calloc_nid_postfix(1, sizeof(LibreSslGeneralName))),
+        GENERAL_NAME_free_nid_postfix);
+    if (!name) {
+        PutError(MallocFailure);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    const std::span<const unsigned char> element = input;
+    Header header;
+    if (!ReadIdentifier(input, header)) {
+        PutError(BadObjectHeader);
+        PutNestedErrors(3);
+        return nullptr;
+    }
+    if (header.tagClass != ContextClass || header.tag > RegisteredIdTag) {
+        PutError(NoMatchingChoiceType);
+        return nullptr;
+    }
+    const int headerNesting = header.tag == DirectoryNameTag ? 2 : 3;
+    if (!ReadLength(input, header) || (header.indefinite && !header.constructed)) {
+        PutError(BadObjectHeader);
+        PutNestedErrors(headerNesting);
+        return nullptr;
+    }
+    if (!header.indefinite && header.length > input.size()) {
+        PutError(TooLong);
+        PutNestedErrors(headerNesting);
+        return nullptr;
+    }
+    const std::size_t headerSize = element.size() - input.size();
+    name->type = static_cast<int>(header.tag);
+    switch (header.tag) {
+    case OtherNameTag:
+    case EdiPartyNameTag:
+        if (!header.constructed) {
+            PutError(SequenceNotConstructed);
+            PutNestedErrors(2);
+            return nullptr;
+        }
+        NotImplemented_nid_no_patch("GENERAL_NAME otherName and ediPartyName");
+    case X400Tag:
+        if (!header.constructed) {
+            PutError(TypeNotConstructed);
+            PutNestedErrors(2);
+            return nullptr;
+        }
+        if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_NAME indefinite length");
+        break;
+    case DirectoryNameTag:
+        if (!header.constructed) {
+            PutError(ExplicitTagNotConstructed);
+            PutNestedErrors(1);
+            return nullptr;
+        }
+        if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_NAME indefinite length");
+        break;
+    case RegisteredIdTag:
+        if (header.constructed) {
+            PutError(TypeNotPrimitive);
+            PutNestedErrors(2);
+            return nullptr;
+        }
+        break;
+    default:
+        break;
+    }
+    if (header.tag == EmailTag || header.tag == DnsNameTag || header.tag == UriTag || header.tag == IpAddressTag) {
+        const std::int32_t stringType = header.tag == IpAddressTag ? OctetStringType : Ia5StringType;
+        if (header.constructed) {
+            std::vector<unsigned char> collected;
+            if (CollectConstructedString(input, header.indefinite, 0, collected))
+                name->value = NewString(stringType, collected);
+        } else {
+            name->value = NewString(stringType, input.first(header.length));
+            input = input.subspan(header.length);
+        }
+    } else {
+        const std::span<const unsigned char> content = input.first(header.length);
+        input = input.subspan(header.length);
+        switch (header.tag) {
+        case X400Tag:
+            name->value = NewString(static_cast<std::int32_t>(SequenceTag), element.first(headerSize + header.length));
+            break;
+        case DirectoryNameTag:
+            if (!DecodeDirectoryName(content, *name)) return nullptr;
+            return name.release();
+        case RegisteredIdTag:
+            name->value = NewObject(content);
+            break;
+        }
+    }
+    if (!name->value) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    return name.release();
+}
+
+LibreSslStack* NewGeneralNames(std::span<const unsigned char> content) {
+    std::unique_ptr<LibreSslStack, decltype(&GENERAL_NAMES_free_nid_postfix)> names(
+        sk_new_nid_postfix(nullptr), GENERAL_NAMES_free_nid_postfix);
+    if (!names) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) return nullptr;
+        LibreSslGeneralName* name = NewGeneralName(content);
+        if (!name) {
+            PutNestedErrors(1);
+            return nullptr;
+        }
+        if (!sk_push_nid_postfix(names.get(), name)) {
+            GENERAL_NAME_free_nid_postfix(name);
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return names.release();
+}
+
+void* NewGeneralNamesExtension(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, true, "GENERAL_NAMES indefinite length", body)) return nullptr;
+    return NewGeneralNames(body);
+}
+
+struct BasicConstraintsValue {
+    int ca;
+    Asn1String* pathLength;
+};
+
+static_assert(sizeof(BasicConstraintsValue) == 16 && offsetof(BasicConstraintsValue, pathLength) == 8);
+
+void FreeBasicConstraints(BasicConstraintsValue* constraints) {
+    ASN1_INTEGER_free_nid_postfix(constraints->pathLength);
+    free_nid_postfix(constraints);
+}
+
+void* NewBasicConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "BASIC_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<BasicConstraintsValue*>(calloc_nid_postfix(1, sizeof(BasicConstraintsValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<BasicConstraintsValue, void (*)(BasicConstraintsValue*)> constraints(allocated, FreeBasicConstraints);
+    if (body.empty()) return constraints.release();
+    Header header;
+    switch (CheckTag(body, BooleanTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        PutError(NestedAsn1Error);
+        return nullptr;
+    case TagCheck::Present:
+        if (header.constructed) {
+            PutHeaderError(TypeNotPrimitive);
+            return nullptr;
+        }
+        if (header.length != 1) {
+            PutHeaderError(BooleanIsWrongLength);
+            return nullptr;
+        }
+        constraints->ca = body.front();
+        body = body.subspan(1);
+        break;
+    case TagCheck::Absent:
+        break;
+    }
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) return constraints.release();
+    const unsigned char* cursor = body.data();
+    constraints->pathLength = static_cast<Asn1String*>(
+        d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(body.size())));
+    if (!constraints->pathLength) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (cursor != body.data() + body.size()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
+void FreeObjectStack(LibreSslStack* objects) {
+    for (int index = 0; index < objects->num; ++index)
+        ASN1_OBJECT_free_nid_postfix(reinterpret_cast<Asn1Object_nid_no_patch*>(objects->data[index]));
+    sk_free_nid_postfix(objects);
+}
+
+void* NewExtendedKeyUsage(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, true, "EXTENDED_KEY_USAGE indefinite length", body)) return nullptr;
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> usages(allocated, FreeObjectStack);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        Header header;
+        if (CheckTag(body, ObjectTag, 0, false, header) != TagCheck::Present) {
+            PutError(NestedAsn1Error);
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        if (header.constructed) {
+            PutHeaderError(TypeNotPrimitive);
+            return nullptr;
+        }
+        void* object = NewObject(body.first(header.length));
+        if (!object) {
+            PutError(NestedAsn1Error);
+            return nullptr;
+        }
+        body = body.subspan(header.length);
+        if (sk_push_nid_postfix(usages.get(), object) == 0) {
+            ASN1_OBJECT_free_nid_postfix(static_cast<Asn1Object_nid_no_patch*>(object));
+            PutError(MallocFailure);
+            return nullptr;
+        }
+    }
+    return usages.release();
+}
+
+struct UsagePeriodValue {
+    Asn1String* notBefore;
+    Asn1String* notAfter;
+};
+
+static_assert(sizeof(UsagePeriodValue) == 16 && offsetof(UsagePeriodValue, notAfter) == 8);
+
+void FreeUsagePeriod(UsagePeriodValue* period) {
+    ASN1_OCTET_STRING_free_nid_postfix(period->notBefore);
+    ASN1_OCTET_STRING_free_nid_postfix(period->notAfter);
+    free_nid_postfix(period);
+}
+
+bool ReadUsageTime(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& time) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) NotImplemented_nid_no_patch("PKEY_USAGE_PERIOD constructed time");
+    time = static_cast<Asn1String*>(NewGeneralizedTime(body.first(header.length)));
+    if (!time) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+void* NewUsagePeriod(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "PKEY_USAGE_PERIOD indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<UsagePeriodValue*>(calloc_nid_postfix(1, sizeof(UsagePeriodValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<UsagePeriodValue, void (*)(UsagePeriodValue*)> period(allocated, FreeUsagePeriod);
+    if (body.empty()) return period.release();
+    if (!ReadUsageTime(body, 0, true, period->notBefore)) return nullptr;
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) return period.release();
+    if (!ReadUsageTime(body, 1, false, period->notAfter)) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return period.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -457,39 +971,50 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     if (encoded->length > 0 && !encoded->data)
         throw std::invalid_argument(std::string(__func__) + ": null extension value data");
     const std::span<const unsigned char> value(encoded->data, static_cast<std::size_t>(encoded->length));
+    std::vector<unsigned char> collected;
     switch (decoder) {
     case Decoder::OcspNonce:
         return NewString(OctetStringType, value);
     case Decoder::BitString: {
-        const auto content = PrimitiveContent(value, BitStringTag);
+        const auto content = Content(value, BitStringTag, &collected);
         return content ? NewBitString(*content) : nullptr;
     }
     case Decoder::OctetString: {
-        const auto content = PrimitiveContent(value, OctetStringTag);
+        const auto content = Content(value, OctetStringTag, &collected);
         return content ? NewString(OctetStringType, *content) : nullptr;
     }
     case Decoder::Integer:
         return NewInteger(value);
     case Decoder::Enumerated: {
-        const auto content = PrimitiveContent(value, EnumeratedTag);
+        const auto content = Content(value, EnumeratedTag);
         return content ? NewEnumerated(*content) : nullptr;
     }
     case Decoder::Ia5String: {
-        const auto content = PrimitiveContent(value, Ia5StringTag);
+        const auto content = Content(value, Ia5StringTag, &collected);
         return content ? NewString(Ia5StringType, *content) : nullptr;
     }
     case Decoder::GeneralizedTime: {
-        const auto content = PrimitiveContent(value, GeneralizedTimeTag);
+        const auto content = Content(value, GeneralizedTimeTag, &collected);
         return content ? NewGeneralizedTime(*content) : nullptr;
     }
     case Decoder::Object: {
-        const auto content = PrimitiveContent(value, ObjectTag);
+        const auto content = Content(value, ObjectTag);
         return content ? NewObject(*content) : nullptr;
     }
     case Decoder::AuthorityKeyId:
         return NewAuthorityKeyId(value);
+    case Decoder::GeneralNames:
+        return NewGeneralNamesExtension(value);
+    case Decoder::Null:
+        return NewNull(value);
     case Decoder::Unsupported:
         break;
+    case Decoder::BasicConstraints:
+        return NewBasicConstraints(value);
+    case Decoder::ExtendedKeyUsage:
+        return NewExtendedKeyUsage(value);
+    case Decoder::UsagePeriod:
+        return NewUsagePeriod(value);
     }
     NotImplemented_nid_no_patch(__func__);
 }

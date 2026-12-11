@@ -4,6 +4,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -167,6 +168,24 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+template<typename TAction> static void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool rejected = false;
+    try { action(); } catch (const std::runtime_error&) { rejected = errno == 71; }
+    Require(rejected, location);
+}
+
+static const TestCtxInternal readOnlyInternal{};
+
 static std::uint64_t IdOf(const void* cipher) {
     return static_cast<const CipherView*>(cipher)->id;
 }
@@ -329,8 +348,8 @@ static void TestKnownCiphers() {
 static void TestArguments() {
     Fixture nullInternal;
     nullInternal.ctx.internal = nullptr;
-    RequireThrows([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, "AES128-SHA"); });
-    RequireThrows([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, nullptr); });
+    RequireFault([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, "AES128-SHA"); }, "SSL_CTX_set_cipher_list_nid_postfix");
+    RequireFault([] { SSL_CTX_set_cipher_list_nid_postfix(nullptr, nullptr); }, "SSL_CTX_set_cipher_list_nid_postfix");
     RequireThrows([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&nullInternal.ctx), "AES128-SHA"); });
     RequireThrows([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&nullInternal.ctx), nullptr); });
     Require(nullInternal.ctx.cipherList == nullptr);
@@ -348,6 +367,16 @@ static void TestArguments() {
     Require(existing.ctx.cipherList == ordered && existing.internal.cipherListById == byId && DrainErrors().empty());
     Require(existing.OrderedNames() == std::vector<std::string>{"AES128-SHA", "AES256-SHA"});
     RequireShape(existing);
+
+    RequireRejected([] { SSL_CTX_set_cipher_list_nid_postfix(reinterpret_cast<LibreSslCtx*>(0x10), "AES128-SHA"); });
+    Fixture unreadable;
+    unreadable.ctx.internal = reinterpret_cast<TestCtxInternal*>(0x10);
+    RequireRejected([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&unreadable.ctx), "AES128-SHA"); });
+    Require(unreadable.ctx.cipherList == nullptr);
+    Fixture readOnly;
+    readOnly.ctx.internal = const_cast<TestCtxInternal*>(&readOnlyInternal);
+    RequireRejected([&] { SSL_CTX_set_cipher_list_nid_postfix(Context(&readOnly.ctx), "AES128-SHA"); });
+    Require(readOnly.ctx.cipherList == nullptr && readOnlyInternal.cipherListById == nullptr);
 }
 
 static void TestSingleCipher() {
