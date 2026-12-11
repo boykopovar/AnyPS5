@@ -14,8 +14,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "SpirvBackend/SpirvVertexLayer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "prx/libc/include/general/LogMacros.hpp"
 #include <atomic>
 #include <array>
 #include <algorithm>
@@ -113,6 +115,7 @@ const char* DrawVerdictName(DrawVerdict verdict) {
         case DrawVerdict::Drawn: return "Drawn";
         case DrawVerdict::Nothing: return "Nothing";
         case DrawVerdict::Rejected: return "Rejected";
+        case DrawVerdict::Split: return "Split";
     }
     return "Unknown";
 }
@@ -124,6 +127,43 @@ std::string_view TrimmedReason(std::string_view reason) {
 
 }
 
+DrawVerdict Driver::drawLateTestMergeSplit(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, const DrawSplit& split, std::string& rejected) {
+    const auto targets = split.targets;
+    require(targets != 0 && queue.context.contains(0x8e) && queue.context.contains(0x200), "a late-test merge split needs its target bits, CB_TARGET_MASK and DB_DEPTH_CONTROL");
+    require(split.width != 0 && split.height != 0 && !queue.splitRenderExtent, "a late-test merge split needs the unsplit draw's render extent and runs one split at a time");
+    const auto mask = readRegister(queue.context, 0x8e);
+    const auto depthControl = readRegister(queue.context, 0x200);
+    struct Restore {
+        QueueState& queue;
+        std::uint32_t mask;
+        std::uint32_t depthControl;
+        ~Restore() {
+            queue.context[0x8e] = mask;
+            queue.context[0x200] = depthControl;
+            queue.splitRenderExtent.reset();
+            queue.splitPrepare = false;
+            queue.splitCensusCounted = false;
+        }
+    } restore{queue, mask, depthControl};
+    queue.splitRenderExtent = std::array<std::uint32_t, 2>{split.width, split.height};
+    const auto mergeControl = (depthControl & ~0x74u) | (static_cast<std::uint32_t>(VK_COMPARE_OP_EQUAL) << 4u);
+    const auto pass = [&](bool merge, bool prepare) {
+        queue.context[0x8e] = merge ? mask & targets : mask & ~targets;
+        queue.context[0x200] = merge ? mergeControl : depthControl;
+        queue.splitPrepare = prepare;
+        DrawSplit splitAgain;
+        const auto verdict = draw(queue, packet, submission, packetOffset, rejected, splitAgain);
+        require(verdict != DrawVerdict::Split, merge ? "the merge pass of a late-test merge split still writes depth or stencil" : "the depth pass of a late-test merge split asked to split again");
+        return verdict;
+    };
+    if (pass(false, true) == DrawVerdict::Rejected || pass(true, true) == DrawVerdict::Rejected) return DrawVerdict::Rejected;
+    const SynchronousDrawCompileScope synchronous;
+    const auto depthPass = pass(false, false);
+    if (depthPass == DrawVerdict::Rejected) return depthPass;
+    const auto mergePass = pass(true, false);
+    if (mergePass == DrawVerdict::Rejected) return mergePass;
+    return depthPass == DrawVerdict::Drawn || mergePass == DrawVerdict::Drawn ? DrawVerdict::Drawn : DrawVerdict::Nothing;
+}
 
 struct DrawTail {
     using GpuLock = std::unique_lock<std::remove_reference_t<decltype(GuestMemory::GpuMutex())>>;
@@ -179,11 +219,13 @@ struct DrawTail {
     std::size_t packetOffset = 0;
     std::uint32_t packetOpcode = 0;
     std::uint32_t reg207 = 0;
+    bool cullRectListNan = true;
     std::uint64_t epoch = 0;
     std::optional<std::uint64_t> borderColorTable;
     QueueState* queue = nullptr;
     std::span<const std::uint32_t> packet;
     std::string* rejected = nullptr;
+    DrawSplit* split = nullptr;
     std::uint64_t traceToken = 0;
     VulkanDevice::DrawTraceContext trace{};
     std::string ownRejected;
@@ -202,6 +244,43 @@ void noteFinisherHandOff(bool handed) {
     const auto tenSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 10;
     if (reportedAt.exchange(tenSeconds, std::memory_order_relaxed) == tenSeconds) return;
     AgcDriver::ProfilePrint_nid_no_patch("[finisher] draws (10 s): %llu handed to the draw finisher, %llu finished on the worker%s\n", static_cast<unsigned long long>(handedOff.exchange(0)), static_cast<unsigned long long>(kept.exchange(0)), DrawFinisher::DrainText().c_str());
+}
+
+}
+
+namespace {
+
+bool BuildsEarlyTestsModule(const std::shared_ptr<VulkanDevice>& device, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages) {
+    return device != nullptr && graphics.pixelEarlyZ && Graphics::PartialSampleMask(graphics) && Graphics::DepthStencilTests(graphics) && Graphics::SampleMaskAfterEarlyTests(device->graphicsContext(), graphics, stages);
+}
+
+void QueueLibrariesAhead(const std::shared_ptr<VulkanDevice>& device, const Graphics::ShaderStages& stageSet, const std::vector<Graphics::CompiledShader>& stages, const std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>>& compiledStages, const std::vector<StageCapture>& captures, const std::vector<StageDataHit>& stageData, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<std::shared_ptr<DispatchVariant>>& fresh) {
+    static const bool enabled = std::getenv("APS5_NO_LIBRARIES_AHEAD") == nullptr;
+    if (!enabled || device == nullptr || !device->QueueGraphicsLibrariesAhead(stages)) return;
+    std::vector<std::shared_ptr<const void>> candidates(compiledStages.begin(), compiledStages.end());
+    for (const auto& capture : captures) candidates.insert(candidates.end(), {capture.compiled, capture.registeredViews});
+    for (const auto& hit : stageData) candidates.push_back(hit.compiled);
+    for (const auto* variants : {&matched, &fresh}) {
+        for (const auto& variant : *variants) {
+            if (variant != nullptr) candidates.insert(candidates.end(), {variant->compiled, variant->registeredViews});
+        }
+    }
+    std::vector<std::shared_ptr<const void>> owners;
+    const auto own = [&](const void* pointer) {
+        if (pointer == nullptr) return true;
+        const auto found = std::ranges::find_if(candidates, [&](const std::shared_ptr<const void>& owner) { return owner.get() == pointer; });
+        if (found == candidates.end()) return false;
+        owners.push_back(*found);
+        return true;
+    };
+    if (!std::ranges::all_of(stages, [&](const Graphics::CompiledShader& stage) { return own(stage.program) && own(stage.registeredImageViews); })) return;
+    SubmitUrgentLibraryPrebuild([device, stageSet, stages, owners = std::move(owners)] {
+        try {
+            static_cast<void>(device->PrebuildGraphicsLibrariesOnFirstVisit(stageSet, stages, true));
+        } catch (const std::exception& error) {
+            APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
+        }
+    });
 }
 
 }
@@ -351,13 +430,18 @@ void FinishLeaseWritesBeforeRead() {
 
 struct CpuIndirectProgramsStorage {};
 
-std::unordered_map<std::uint64_t, bool>& CpuIndirectPrograms() {
-    return HostThreadLocal<std::unordered_map<std::uint64_t, bool>, CpuIndirectProgramsStorage>();
+struct CpuIndirectProgram {
+    bool classified = false;
+    std::uint64_t variant = 0;
+};
+
+std::unordered_map<std::uint64_t, CpuIndirectProgram>& CpuIndirectPrograms() {
+    return HostThreadLocal<std::unordered_map<std::uint64_t, CpuIndirectProgram>, CpuIndirectProgramsStorage>();
 }
 
 }
 
-DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected) {
+DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::size_t packetOffset, std::string& rejected, DrawSplit& split) {
     PerformanceTimer timing("Driver.Draw");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto tailHolder = std::make_shared<DrawTail>();
@@ -575,6 +659,11 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         throw;
     }
     const auto& graphics = decode->state;
+    const auto writesMemory = [](const DrawProgram& program) { return ProgramWritesMemory(*program.snapshot, program.codeOffset) || (program.tailContinuation != nullptr && ProgramWritesMemory(*program.tailContinuation, 0)); };
+    if (const auto targets = Graphics::LateTestMergeSplitTargets(queue.context, graphics, decode->pixel, localDevice->Target().supportedCapabilities); targets != 0 && std::ranges::none_of(decode->programs, writesMemory)) {
+        split = {targets, graphics.renderExtent.width, graphics.renderExtent.height};
+        return DrawVerdict::Split;
+    }
     auto& pixel = tail.pixel;
     pixel = decode->pixel;
     const bool writesPrograms = graphics.stages.mesh || drawParameters.indirect || !userPatches.empty();
@@ -589,7 +678,20 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     const auto recordDraws = [&](const Pm4::DrawArguments& arguments) { return arguments.count != 0 && arguments.instances != 0 && (!drawParameters.indexed || !drawParameters.indirect->indexLimitKnown || arguments.firstVertexOrIndex < drawParameters.indexCount); };
     if (emptyIndirectSkip && drawParameters.indirect && !programs.empty()) {
         const auto known = cpuIndirectPrograms.find(programs.front().binary.codeAddress);
-        if (known != cpuIndirectPrograms.end() && known->second) {
+        const auto settledRecords = [&] {
+            const auto& records = *drawParameters.indirect;
+            const auto& context = localDevice->graphicsContext();
+            const auto argumentBytes = static_cast<std::size_t>(std::max<std::uint64_t>(records.RangeBytes(), records.recordBytes));
+            if (DrawFinisher::Busy()) {
+                auto& finisher = DrawFinisher::Get();
+                if (finisher.PendingOverlaps(records.arguments, records.arguments + argumentBytes)) return false;
+                if (records.countIndirect && finisher.PendingOverlaps(records.countAddress, records.countAddress + 4)) return false;
+            }
+            if (Graphics::IndirectRecordsPending(context, records.arguments, argumentBytes)) return false;
+            return !records.countIndirect || !Graphics::IndirectRecordsPending(context, records.countAddress, 4);
+        };
+        const bool learned = known != cpuIndirectPrograms.end() && !known->second.classified && Graphics::IndirectRecordsReadOnCpu(known->second.variant) && settledRecords();
+        if (known != cpuIndirectPrograms.end() && (known->second.classified || learned)) {
             const auto& indirect = *drawParameters.indirect;
             recordQueuedLabelsBeforeRead(submission.queue);
             const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -790,10 +892,16 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.submissionQueue = submission.queue;
     tail.packetOpcode = (packet[0] >> 8u) & 0xffu;
     tail.reg207 = readRegister(queue.context, 0x207);
+    if (graphics.rectList) {
+        const auto nanInfControl = queue.context.find(0x208);
+        constexpr std::uint32_t vteNanControls = 0xf8u;
+        constexpr std::uint32_t vsNanToInf = (1u << 8u) | (1u << 10u) | (1u << 12u);
+        tail.cullRectListNan = nanInfControl == queue.context.end() || (nanInfControl->second & (vteNanControls | vsNanToInf)) == 0u;
+    }
     tail.dumpTarget = dumpTarget;
     tail.dumpSlot1 = dumpSlot1;
     tail.packetOffset = packetOffset;
-    const bool handOff = pipelined && !drawParameters.indirect && !lockedPrepare && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && !tracePrograms && !verifyDrawDataHits() && deferredLabels().labels.empty() && DrawFinisher::Enabled();
+    const bool handOff = pipelined && !drawParameters.indirect && !queue.splitRenderExtent && !lockedPrepare && !dumpGraphics && dumpTarget == 0 && dumpSlot1 == 0 && !tracePrograms && !verifyDrawDataHits() && deferredLabels().labels.empty() && DrawFinisher::Enabled();
     if (handOff) {
         tail.epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         tail.submissionSerial = submission.serial;
@@ -820,7 +928,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             bool finished = false;
             try {
                 const auto verdict = finishDraw(job, finishTiming);
-                if (verdict == DrawVerdict::Rejected) throw std::runtime_error(job.ownRejected);
+                if (verdict == DrawVerdict::Rejected) {
+                    if (!SkipRefusedDraws()) throw std::runtime_error(job.ownRejected);
+                    ReportRejectedDraw(job.ownRejected);
+                }
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
@@ -856,6 +967,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.queue = &queue;
     tail.packet = packet;
     tail.rejected = &rejected;
+    tail.split = &split;
     tail.gpuLock = &gpuLock;
     return finishDraw(tail, timing);
 }
@@ -924,7 +1036,9 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     std::string& rejected = tail.rejected != nullptr ? *tail.rejected : tail.ownRejected;
     static const QueueState noQueue{};
     const QueueState& queue = tail.queue != nullptr ? *tail.queue : noQueue;
+    std::optional<Graphics::DirectCensusReason> census;
     const auto drawn = [&] {
+        if (census.has_value() && !(tail.queue != nullptr && tail.queue->splitRenderExtent && std::exchange(tail.queue->splitCensusCounted, true))) Graphics::CountDirectDraw(*census);
         phaseTiming.Phase(DrawRowVectors);
         if (!profile) return DrawVerdict::Drawn;
         auto& pending = pendingDrawPhases();
@@ -1069,7 +1183,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& result = *programResults[i];
         if (i == 0 && drawParameters.indirect) {
             indirectCpu = ClassifyIndirectDraw(result, graphics, programs.front(), localDevice, drawParameters, traceIndirect);
-            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = indirectCpu.has_value();
+            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = {indirectCpu.has_value() && *indirectCpu != Graphics::IndirectDrawPath::QuadList, result.variantId};
         } else if (i == 0) {
             fold(result, drawParameters);
         }
@@ -1082,6 +1196,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             throw;
         }
     }
+    if (PerformanceTrace::Recording()) census = Graphics::ClassifyDirectDraw(graphics, drawParameters, stages, localDevice->PrimitiveListRestart());
 
     if (stageDataVerified != 0) {
         std::lock_guard cacheLock(drawCacheMutex);
@@ -1122,7 +1237,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
 
     if (tail.queue != nullptr && pipelined && !deferredLabels().labels.empty()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Labels, 0x100, "draw_capture");
-    if (recordQueuedLabelsAfterCapture(submission.queue, memory)) return draw(*tail.queue, packet, submission, packetOffset, rejected);
+    if (recordQueuedLabelsAfterCapture(submission.queue, memory)) return draw(*tail.queue, packet, submission, packetOffset, rejected, *tail.split);
 
     bool rectListBuilt = false;
 
@@ -1133,6 +1248,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             require(programs.size() == 2 && programResults[0] != nullptr && programResults[1] != nullptr, "rect-list requires vertex and fragment programs");
             auto rectangle = DrawRectangle(*programs[0].snapshot, programs[1].snapshot, programResults[0]->variantId, programResults[1]->variantId, localDevice->Target());
             auto& control = graphics.provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? rectangle.lastVertexControl : rectangle.control;
+            if (!tail.cullRectListNan) {
+                const auto cullNan = std::ranges::find(control.specialization, ShaderRecompiler::PipelineSpecialization::RectListCullNan, &ShaderRecompiler::PipelineSpecializationConstant::id);
+                require(cullNan != control.specialization.end(), "rect-list control shader is missing its NaN culling mode");
+                cullNan->value = 0u;
+            }
             if (rectListBuilt) {
                 results[rectIndex] = std::move(control);
                 results[rectIndex + 1] = std::move(rectangle.evaluation);
@@ -1155,7 +1275,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (graphics.rectList) buildRectList();
     if (graphics.stages.tessellationGeometry) {
         static std::mutex captureMutex;
-        static std::map<std::pair<std::uint32_t, std::uint32_t>, ShaderRecompiler::RecompileResult> captureShaders;
+        static auto& captureShaders = *new std::map<std::pair<std::uint32_t, std::uint32_t>, ShaderRecompiler::RecompileResult>;
         const auto& geometry = *graphics.stages.tessellationGeometry;
         results.reserve(programs.size() + 2u);
         {
@@ -1199,18 +1319,24 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         require(graphics.stages.path == Graphics::ShaderPath::Vertex && programs.size() == 2 && programResults[0] != nullptr && stages.size() == 2, "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric needs a vertex shader before it");
         const auto geometryLimits = localDevice->GeometryLimits();
         results.reserve(programs.size() + 2u);
-        if (!lastVertexPatches && (geometryLimits || !localDevice->Target().tessellation)) {
+        if (Graphics::BarycentricGeometryRoute(*programResults[0], lastVertexPatches, geometryLimits.has_value(), localDevice->Target().tessellation.has_value())) {
             results.push_back(ShaderRecompiler::BuildBarycentricGeometryShader(*programResults[0], *programResults[1], localDevice->Target(), geometryLimits));
             stages.insert(stages.begin() + 1, Graphics::CompiledShader{Stage::Geometry, &results.back(), 0});
         } else {
+            require(!ShaderRecompiler::FindVertexLayerOutput(programResults[0]->spirv.Words()) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!graphics.primitiveRestart || !localDevice->PrimitiveListRestart())) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!graphics.primitiveRestart || !drawParameters.indexed)), "a vertex gl_Layer with emulated barycentrics goes through tessellation patches, which need a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw; the geometry stage cannot forward it, as Vulkan does not fix its input vertex order relative to the provoking vertex");
             require((graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && (!graphics.primitiveRestart || !localDevice->PrimitiveListRestart())) || (graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP && (!graphics.primitiveRestart || !drawParameters.indexed)), "a pixel shader that reads barycentrics without VK_KHR_fragment_shader_barycentric or geometry shaders needs a triangle list, with primitive restart only on a device without VK_EXT_primitive_topology_list_restart, or a triangle strip, with primitive restart only in a non-indexed draw");
             auto patches = ShaderRecompiler::BuildBarycentricTessellationShaders(*programResults[0], *programResults[1], localDevice->Target(), localDevice->MaxFragmentInputComponents(), graphics.provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT ? 2u : 0u);
             const auto first = results.size();
             results.push_back(std::move(patches.control));
             results.push_back(std::move(patches.evaluation));
             stages.insert(stages.begin() + 1, {{Stage::TessellationControl, &results[first], 0}, {Stage::TessellationEvaluation, &results[first + 1], 0}});
+            if (drawParameters.indirect && !indirectCpu && graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+                indirectCpu = Graphics::IndirectDrawPath::StripPatches;
+                if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress].classified = true;
+            }
         }
     }
+    if (tail.queue != nullptr && tail.queue->splitPrepare) return DrawVerdict::Nothing;
     std::vector<Graphics::GuestMemorySnapshot> snapshots;
     const auto snapshot = [&] {
         snapshots.clear();
@@ -1218,6 +1344,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         for (const auto& region : memory) snapshots.push_back({region.guestAddress, region.bytes});
     };
     snapshot();
+    localDevice->PrimeBindlessDraw(compiledStages);
     timing.Mark("post_compile_prepare");
     const auto lockForDraw = [&] {
         require(tail.queue != nullptr, "the draw finisher reached a draw it cannot commit through the pipeline");
@@ -1294,7 +1421,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
                         gpuLock.unlock();
                         const RecaptureScope recapture;
-                        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected);
+                        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                     }
                     auto captured = std::make_shared<std::vector<Pm4::DrawArguments>>(std::move(records));
                     args.capturedRecords = captured;
@@ -1435,7 +1562,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 runCaptureCheckHook();
                 if (tail.queue != nullptr && capturedMemoryChanged(memory)) {
                     const RecaptureScope recapture;
-                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected);
+                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
                 phaseTiming.Phase(DrawRowVectors);
                 auto writes = drawWriteRanges(graphics, stages);
@@ -1462,7 +1589,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
                     gpuLock.unlock();
                     const RecaptureScope recapture;
-                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected);
+                    return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
                 }
             }
             recordedOne = true;
@@ -1496,7 +1623,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     }
     if (static const bool nameVariants = std::getenv("APS5_PROFILE_GPU_DRAWS") != nullptr; nameVariants && stages.size() == programs.size()) {
         static std::mutex namedMutex;
-        static std::set<std::uint64_t> named;
+        static auto& named = *new std::set<std::uint64_t>;
         std::lock_guard namedLock(namedMutex);
         for (std::size_t i = 0; i < stages.size(); ++i) {
             if (stages[i].program == nullptr || !named.insert(stages[i].program->variantId).second) continue;
@@ -1507,7 +1634,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         runCaptureCheckHook();
         if (capturedMemoryChanged(memory)) {
             const RecaptureScope recapture;
-            if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected);
+            if (tail.queue != nullptr) return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
             restartFinishedDraw(tail);
             return finishDraw(tail, timing);
         }
@@ -1517,11 +1644,12 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto commitPacket = tail.packetOpcode;
         const auto epoch = DrawFinisher::OnFinisherThread() ? tail.epoch : DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
-        auto contentKey = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->DrawContentKey(decode->state, drawParameters, stages) : std::vector<std::uint32_t>{};
-        auto commit = [this, contentKey = std::move(contentKey), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
+        auto prepared = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->PrepareDraw(decode->state, drawParameters, stages, !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare)) : Graphics::PreparedDrawPtr{};
+        if (!BuildsEarlyTestsModule(localDevice, graphics, stages)) QueueLibrariesAhead(localDevice, graphics.stages, stages, compiledStages, stageCaptures, stageData, matched, fresh);
+        auto commit = [this, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
-            commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, contentKey.empty() ? nullptr : &contentKey, borderColorTable);
+            commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, prepared.get(), borderColorTable, true);
         };
         auto held = std::make_shared<decltype(commit)>(std::move(commit));
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Draw, [held] { (*held)(); }, std::move(writes), 0, {}, std::move(reads), true);
@@ -1530,12 +1658,14 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         return drawn();
     }
     if (drawParameters.indirect) drainBeforeInline();
+    auto pipeline = recipe != nullptr ? recipe->pipeline.lock() : nullptr;
+    if (pipeline == nullptr && !gpuLock.owns_lock()) pipeline = localDevice->PrebuildDrawPipeline(graphics, stages);
     lockForDraw();
     runCaptureCheckHook();
     if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
         gpuLock.unlock();
         const RecaptureScope recapture;
-        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected);
+        return draw(*tail.queue, tail.packet, submission, tail.packetOffset, rejected, *tail.split);
     }
     noteDrawWriters(stages, submission.queue);
     phaseTiming.Phase(DrawRowVectors);
@@ -1629,9 +1759,10 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
     tail.shaderMemory = std::make_unique<ShaderMemory>(tail.memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
 }
 
-void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, std::optional<std::uint64_t> borderColorTable) {
+void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t queue, const Graphics::State& graphics, const Pm4::DrawParameters& drawParameters, std::span<const Graphics::CompiledShader> stages, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const std::vector<std::shared_ptr<DispatchVariant>>& recipeStages, std::uint64_t drawKey, const std::shared_ptr<DrawEntry>& recipeDonor, VulkanDevice::DrawTraceContext trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable, bool allowIndexWait) {
     const auto* tracePtr = trace.token != 0 ? &trace : nullptr;
-    if (localDevice != nullptr) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
+    const bool earlyTestsModule = BuildsEarlyTestsModule(localDevice, graphics, stages);
+    if (localDevice != nullptr && !earlyTestsModule) localDevice->PrebuildGraphicsLibrariesOnFirstVisit(graphics.stages, stages);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Draw);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     if (auto current = device.Load(); current != nullptr && current != localDevice) localDevice = std::move(current);
@@ -1644,12 +1775,31 @@ void Driver::commitDraw(std::shared_ptr<VulkanDevice> localDevice, std::uint32_t
     } submitDue{*this, localDevice};
     recordLabelsForPacket(localDevice.get(), queue);
     noteDrawWriters(stages, queue);
+    const auto resumeIndexRead = [&] {
+        if (device.Load() != localDevice) return false;
+        noteDrawWriters(stages, queue);
+        return true;
+    };
+    std::function<bool()> deviceCurrent;
+    if (allowIndexWait && drawParameters.indexed && !drawParameters.indirect) deviceCurrent = std::cref(resumeIndexRead);
+    const auto skipDraw = [&] {
+        CaptureTrace::LogBestEffort("draw-skipped token=%llu submission=%llu queue=%u offset=%zu reason=index-wait-recorder-lost", static_cast<unsigned long long>(trace.token), static_cast<unsigned long long>(trace.submission), queue, trace.offset);
+        localDevice.reset();
+    };
     if (recipe != nullptr) {
-        if (localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr) == RecipeOutcome::Recorded) return;
+        const auto result = localDevice->DrawFromRecipe(graphics, drawParameters, stages, snapshots, recipe, tracePtr, deviceCurrent);
+        if (result == RecipeOutcome::Recorded) return;
+        if (result == RecipeOutcome::RecorderLost) {
+            skipDraw();
+            return;
+        }
         VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, VulkanDevice::RecipeKind::Draw);
     }
     std::shared_ptr<const DrawRecipe> built;
-    localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, contentKey, borderColorTable);
+    if (localDevice->Draw(graphics, drawParameters, stages, snapshots, recipeStages.empty() ? nullptr : &built, tracePtr, shape, prepared, borderColorTable, deviceCurrent) == Graphics::DrawResult::RecorderLost) {
+        skipDraw();
+        return;
+    }
     if (built != nullptr) attachDrawRecipe(drawKey, recipeStages, std::move(built), recipeDonor);
 }
 

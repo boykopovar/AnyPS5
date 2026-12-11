@@ -26,6 +26,7 @@ namespace AgcDriver {
 
 namespace Graphics {
 class StorageTexture;
+class TextureService;
 struct HtileMaskClear;
 }
 
@@ -58,6 +59,20 @@ enum class PresentationRejection { None, MissingSwapchain, NoSurfaceQueue };
 
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested);
 
+struct SpirvShape {
+    std::size_t functions = 0;
+    std::size_t largestFunctionWords = 0;
+    std::size_t loops = 0;
+    std::size_t switches = 0;
+    std::size_t selections = 0;
+    std::size_t calls = 0;
+};
+
+enum class ComputeBuildOrigin { AtUse, Ahead, JournalReplay };
+
+SpirvShape DescribeSpirvShape(std::span<const std::uint32_t> words);
+std::string ComputePipelineBuildDetails(std::uint64_t program, ComputeBuildOrigin origin, const SpirvShape& shape);
+
 class VulkanUnavailable final : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -68,11 +83,14 @@ public:
     explicit VulkanDevice(const PresentationWindow* window = nullptr);
     struct CompileOnly {};
     explicit VulkanDevice(CompileOnly);
-    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {});
+    ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
+    ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    std::uint64_t JournalDeviceFingerprint() const;
     // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
     bool ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
+    bool ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const;
     void PrebuildComputePipeline(const ShaderRecompiler::RecompileResult& shader, std::uint64_t programAddress = 0);
     enum class PipelineAhead { Built, Building, Start, Unavailable };
     PipelineAhead ComputePipelineAhead(const ShaderRecompiler::RecompileResult& shader);
@@ -88,6 +106,12 @@ public:
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
     std::string DeviceName() const;
+    bool BindlessImagesEnabled() const;
+    const std::string& BindlessUnsupportedReason() const;
+    bool TextureServiceRunning() const;
+    const Graphics::TextureService* BindlessService() const;
+    void BindlessPresentWait();
+    void PrimeBindlessDraw(std::span<const std::shared_ptr<const ShaderRecompiler::RecompileResult>> programs) const;
     std::string DriverInfo() const;
     VkDriverId DriverId() const;
     bool SupportsImageFormat(VkFormat format, VkImageUsageFlags usage) const;
@@ -116,6 +140,7 @@ public:
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
     void PrepareForReplacement();
+    void DropGraphicsPipelines();
     void startJournalReplay();
     bool ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice);
     // Sends recorded work to the GPU without waiting for it. With `reapFirst` it first retires batches
@@ -148,6 +173,8 @@ public:
     // `reapFirst` retires finished batches before the checks; a caller recording a group of labels
     // under one lock passes it for the first label only.
     int WriteLabelOnGpu(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool reapFirst = true);
+    void ReapAfterEarlyLabel(std::uint32_t queue);
+    void DropEarlyLabelReap();
     bool AfterRecordedWork(std::function<void()> action, bool reapFirst);
     // Pending-label table lookup and open-batch overlap test for WAIT_REG_MEM (see Recorder).
     std::optional<Graphics::Recorder::LabelHit> PendingLabel(std::uint64_t address, std::size_t bytes, std::uint64_t afterStamp, Graphics::Recorder::LabelRefusal* refusal = nullptr) const;
@@ -236,9 +263,10 @@ public:
     };
     static CopyAliasing CopyAliasCounts();
     struct ComputePipelineCreation {
-        std::uint64_t created, underGpuMutex, ahead;
+        std::uint64_t created, underGpuMutex, ahead, backgroundFallbacks, joined;
     };
     static ComputePipelineCreation ComputePipelineCounts();
+    static void SetComputeCreateHookForTest(void (*hook)(bool background));
     struct DispatchMoveCount {
         std::uint64_t checked, exact, moved, refused, filtered, rebuilt, kept, served, inPlace;
     };
@@ -371,12 +399,14 @@ public:
     static void NoteRecipe(RecipeEvent event, RecipeKind kind);
     enum class DrawRecipePrecheck : std::size_t { NoRecipe, Device };
     static void NoteDrawRecipeMiss(DrawRecipePrecheck miss);
+    static std::uint64_t WindowSelectDispatches();
+    static std::uint64_t SplitWaveDispatches();
     using DrawTraceContext = Graphics::DrawTraceContext;
     static std::uint64_t DrawRecipeHits();
     // `recipe`, when given, receives the DrawRecipe a recorded, cacheable, reusable, direct draw
     // built for its draw-cache entry (design_cpu_final M8); null otherwise.
-    Graphics::DrawResult Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const std::vector<std::uint32_t>* contentKey = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt);
-    std::vector<std::uint32_t> DrawContentKey(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders) const;
+    Graphics::DrawResult Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots = {}, std::shared_ptr<const DrawRecipe>* recipe = nullptr, const DrawTraceContext* trace = nullptr, std::uint64_t shape = 0, const Graphics::PreparedDraw* prepared = nullptr, std::optional<std::uint64_t> borderColorTable = std::nullopt, const std::function<bool()>& deviceCurrent = {});
+    Graphics::PreparedDrawPtr PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const;
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
@@ -384,7 +414,7 @@ public:
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after
     // the packet's labels; Rebuild when the recipe's device is not this one or DrawWithRecipe
     // missed (nothing recorded: the caller runs Draw with the hit's stages and re-attaches).
-    RecipeOutcome DrawFromRecipe(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const DrawTraceContext* trace = nullptr);
+    RecipeOutcome DrawFromRecipe(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, const std::shared_ptr<const DrawRecipe>& recipe, const DrawTraceContext* trace = nullptr, const std::function<bool()>& deviceCurrent = {});
     // The indirect draw features the device enabled, for the driver's decision whether an indirect
     // draw's records can be read by the GPU (Graphics::Draw) or must be resolved on the CPU.
     struct IndirectDrawSupport {
@@ -396,7 +426,13 @@ public:
     IndirectDrawSupport DrawIndirectSupport() const;
     void EnqueueDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots = {});
     bool PrebuildGraphicsLibraries(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
-    bool PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders);
+    bool PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued = false);
+    bool QueueGraphicsLibrariesAhead(std::span<const Graphics::CompiledShader> shaders);
+    struct GraphicsLibraryVisits {
+        std::uint64_t queued, builtAhead, takenOver;
+    };
+    static GraphicsLibraryVisits GraphicsLibraryVisitCounts();
+    std::shared_ptr<Graphics::Pipeline> PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders);
 
 public:
     // The device's Graphics::Context: a copy of the one built at setup (its instance functions
@@ -405,7 +441,8 @@ public:
     VkPipelineCreateFlags computePipelineFlags() const;
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
-    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress);
+    ComputePipelineCapture computePipelineCapture(const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> bindingFlags, VkShaderStageFlags pushStages) const;
+    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin);
     bool completionStoresOver(std::uint64_t address, std::size_t bytes) const;
     bool copyWaitsOnCompletions(std::uint64_t address, std::size_t bytes) const;
     struct SplitSlice {
@@ -435,8 +472,9 @@ private:
     std::optional<SplitSlice> splitSlice;
     VulkanDevice(const PresentationWindow* window, bool compileOnly);
     friend struct VulkanDeviceTestAccess;
+    void setWorkGroupCountLimitX(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
-    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages);
+    VkPipeline specializedComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, ComputePipelineObjects& objects, const std::array<std::uint32_t, 3>& base, bool storePages, std::uint64_t programAddress);
     ShaderRecompiler::SpirvTarget buildTarget() const;
     Graphics::Context buildContext() const;
     // Body of Dispatch and DispatchIndirect: `arguments` 0 dispatches x, y, z groups.

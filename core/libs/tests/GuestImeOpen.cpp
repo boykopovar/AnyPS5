@@ -485,7 +485,8 @@ void CheckMultiline() {
     Publish(ImeHostInputKind::Text, "b\nc");
     const auto events = Drain();
     Require(events.size() == 3, "multiline events");
-    RequireText(events[1], EventUpdateText, u"a\nb\nc", 2, 1, 1);
+    RequireText(events[0], EventUpdateText, u"a", 1, 0, 1);
+    RequireText(events[1], EventUpdateText, u"a\n", 2, 1, 1);
     RequireText(events[2], EventUpdateText, u"a\nb\nc", 5, 2, 3);
     Require(sceImeSetText(u"x\ny", 3) == 0, "multiline set text");
     Require(sceImeClose_nid_postfix() == 0, "multiline close");
@@ -684,7 +685,7 @@ void CheckHostEvents() {
     input.HandleEvent(event, 7);
     const auto events = Drain();
     Require(events.size() == 3, "host event count");
-    RequireText(events[0], EventUpdateText, u"h", 2, 0, 2);
+    RequireText(events[0], EventUpdateText, u"hi", 2, 0, 2);
     RequireText(events[1], EventUpdateText, u"h", 1, 1, -1);
     Require(events[2].id == EventPressEnter, "host enter");
     Require(sceImeClose_nid_postfix() == 0, "host events close");

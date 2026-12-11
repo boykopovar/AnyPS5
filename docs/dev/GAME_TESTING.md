@@ -4,15 +4,26 @@ Running a game is a big effort for the community: a legally dumped title, a suit
 
 For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE](ARCHITECTURE.md).
 
+Before rebasing a branch used for testing, save its tip as a local ref or record its hash. Run
+`python3 tools/rebase_verify.py <old> <new>` before collecting results on the rebased tip. The verifier defaults
+to the first available ref among `upstream/main`, `origin/main` and `main`. Pass `--onto <ref>` if you rebased
+onto a different target. Exit status 1 lists differences to review. Status 2 means the comparison could not run.
+
 ## Before a run
 
 - Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
 - In the worktree, run `python3 tools/check_main_sync.py --fetch` on Linux or `py -3 tools/check_main_sync.py --fetch` on Windows. The command reports whether the branch is in step with upstream `main`.
+  With `--fetch`, the tool fetches from `upstream` if it exists, then falls back to `origin` if there is no
+  `upstream` remote. With neither remote configured, it fetches nothing and can use a stale local `main`.
+  If `origin` is your fork or the project remote has another name, pass `--base <project-remote>/main`
+  with `--fetch` to update and check that remote's main branch.
   Add `--strict` to reject a branch that is behind the base even when the test merge is clean.
   A conflict or a strict-mode rejection exits with status 1. Use `--json` to inspect the counts in scripts.
 - Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
   - Linux: `relinker --registry src/eboot.elf app.elf`
   - Windows: `relinker --windows --registry src/eboot.elf app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
+  - macOS: `relinker --macos --registry --to-rosetta src/eboot.elf app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
+  - `tools/unwrap_self.py --verbose <input> <output>` also prints the container size, the offset of the inner ELF and the numbers of program headers and SELF records, then one line per program header with its type, virtual address, file size and new file offset, adding the old offset when the segment moved. A refused container, or an error reading the input or writing the output, exits with status 2.
 - A dump whose `app0` holds `ampr_assets.index` and `ampr_assets-*.pak` was repacked for [ampr_emu](https://github.com/drakmor/ampr_emu): the packed files were removed from `app0`, and only ampr_emu reads the packs. Restore them first with ampr_emu's `tools/ampr_pack.py unpack --index app0/ampr_assets.index --output <dir>` and copy the files missing from `app0`. Without them a Unity title stops at start-up on the missing `Media/Resources/unity default resources`.
 - Convert every module the title loads from its own folders (`sce_module/`, `Media/Modules/`, `Media/Plugins/`). Unity titles need `--module-dir Media/Modules --module-dir Media/Plugins`. The relinker writes each converted module as `<name>.guest.prx` into `app0/` beside the output, in the module's own folder, and lists it in the `Arrange the files like this` tree it prints. Keep the original `.prx` next to it.
 - `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). A game module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
@@ -21,6 +32,10 @@ For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE]
   unwrapping, the conversion with `--registry` and the audit in one step, from every module folder above and `.prx`
   files beside `eboot.bin`, into a temporary directory (or `--work <dir>`), reading the dump only. `--trap-sdk-syscall-stubs`
   and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
+  Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
+  Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
+  Exit status 1 means the audit found unresolved imports, symbol mismatches or missing dependencies. Exit status 2 means it
+  could not complete an input, staging, conversion or audit operation. Check stderr before using a saved report.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -57,6 +72,11 @@ cmd /c '.\app.exe > run.log 2>&1'
   - AnyPS5's `shader_cache/` beside the executable, or `ANYPS5_SHADER_CACHE_DIR`. `ANYPS5_NO_SHADER_CACHE=1` disables it.
   - The driver's own: Mesa (`MESA_SHADER_CACHE_DIR`, or `MESA_SHADER_CACHE_DISABLE=true`), AMD on Windows (`%LOCALAPPDATA%\AMD\VkCache`). Back a driver cache up instead of deleting it; it isn't AnyPS5's.
 
+  With a multi-configuration build such as Ninja Multi-Config, Debug and Release use different
+  AnyPS5 shader cache versions under the same cache root. When checking that a run reuses a warm
+  cache, launch the same build configuration that warmed it. Record the build configuration with
+  the cache state so other testers can reproduce the result.
+
   Say in the report whether the caches were empty or warm. A first run that ends in device lost (`VK_ERROR_DEVICE_LOST`) or a GPU wait timeout while large pipelines are still being built, seen on AMD, often is the cache and not a regression: run again with the caches warm and report both runs.
 - **Power and display:** on a laptop, run on AC power; a run on battery can make a neutral change look like a regression. Note the display's refresh rate: a title that asks for 120 Hz output can stop at start on a 60 Hz display. Keep the display awake for long or unattended runs: a title started while it sleeps stops with `SDL_GetWindowDisplayIndex failed: Couldn't find any displays`.
 - **Memory budgets:** two budgets come from the machine's memory and can change the frame rate several times over, so check them before comparing results from different machines.
@@ -91,10 +111,14 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
 - **Stall:** no `[present]` lines for a long time while other periodic lines keep coming. Some titles present only when the view changes, so first send one input (`tools/pad_input.py`) and check whether presents resume.
 - **Slowdown:** presents per 10 s far below earlier runs of the same scene. Record the scene (save file or level), since it changes the numbers, and check power and caches first.
 - **Crash on Linux:** take the `ip` from `dmesg` and its offset in the image. Repeat the run under `gdb` (launched by gdb, not attached) for registers, the faulting instructions and all thread stacks.
-- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. `APS5_TRACE_EXIT=1` reports the process exit point.
-- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. Present markers remain visible when filtering threads. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
+- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows and Linux) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. On Linux a thread that blocks the dump signal is listed with its kernel state and wait channel instead of a stack. `APS5_TRACE_EXIT=1` reports the process exit point.
+- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Without `-o`, `capture.json.gz` writes `capture.json.html` beside the input. Choose separate output paths to retain both timelines. An existing output at the chosen path is replaced. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. The cap keeps the longest visible slices, measured after clipping to the window. Present markers remain visible when filtering threads. Event-loss warnings cover the selected threads over the whole capture, including losses outside the window. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
   Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
+  A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
+  none were recorded, collect a longer window with at least two presents before retrying.
+  `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
+  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
 
@@ -138,13 +162,16 @@ Keep AI-generated analysis separate from measured data, and say which is which.
 
 ## Comparing saved smoke runs
 
-Compare two smoke-run summaries without a build or extracted titles:
+Compare two saved smoke-run summaries without a build or extracted titles. For a performance-profile run, compare the
+original native artifacts described under [Clean window captures](#clean-window-captures).
 
 ```sh
 python tools/title_run.py compare baseline/summary.json candidate/summary.json
 ```
 
 The table groups saved outcomes by title and by cold or warm run label. A run with no recognized label appears under `unknown`. FPS samples, medians and ranges use only rendering runs with a recorded FPS. Missing titles are listed on the side where they were absent. Use `--json` to retain the outcome order in each group. Compare runs made on the same machine with matched content, settings and scenes.
+
+A run of `tools/title_run.py` that writes these summaries also takes two options that `compare` does not accept. `--titles <file>` reads another title catalog in place of `tools/titles.json`, also for `--smoke`. `--note <text>` is stored as `build.note` in `summary.json`, and a smoke run also prints it on the first line of `summary.md` after the commit ID (and `(dirty)` for a modified tree), for example `--note "main + #6814"`.
 
 ## Clean window captures
 
@@ -171,7 +198,9 @@ When reporting a capture, distinguish the [summary's measurements](BUILD.md#perf
 
 If a performance summary file holds several captures, pass `--baseline-trace` and `--candidate-trace` to
 `tools/performance_compare.py` where needed. Use the exact `trace` value from each selected JSONL row.
-Each selector must match exactly one row.
+Each trace selector must match exactly one row. For periodic summaries with an empty `trace`, select the
+row with `--baseline-line` or `--candidate-line`. Line numbers start at 1 and count blank lines. Use one
+selector per input.
 
 ## External PresentMon comparisons
 
