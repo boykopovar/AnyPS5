@@ -77,6 +77,9 @@ class LibraryPublicationTests(unittest.TestCase):
             allocator_license = source / "3rdparty/mimalloc/LICENSE"
             allocator_license.parent.mkdir(parents=True)
             allocator_license.write_bytes(b"allocator license")
+            compression_license = source / "3rdparty/zstd/LICENSE"
+            compression_license.parent.mkdir(parents=True)
+            compression_license.write_bytes(b"compression license")
             ffmpeg_notices = root / "prebuilt FFmpeg" / "share/ffmpeg"
             ffmpeg_notices.mkdir(parents=True)
             for name in ("copyright", "SOURCE.txt"):
@@ -115,6 +118,7 @@ class LibraryPublicationTests(unittest.TestCase):
                         )
                         self.assertEqual(packaged.read("libs/licenses/vgmstream.txt"), b"decoder license")
                         self.assertEqual(packaged.read("libs/licenses/mimalloc.txt"), b"allocator license")
+                        self.assertEqual(packaged.read("libs/licenses/zstd.txt"), b"compression license")
                         for name in ("copyright", "SOURCE.txt"):
                             self.assertEqual(packaged.read("libs/licenses/ffmpeg/" + name), name.encode())
                         if platform == "windows":

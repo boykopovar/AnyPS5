@@ -228,6 +228,8 @@ def package(platform, build, output, version):
         winpthreads_notice = ROOT / "core/libs/Winpthreads-COPYING.txt"
         licenses.append((winpthreads_notice, "libs/licenses/winpthreads.txt"))
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
+    if expected & {"libc.prx", "libSceAgcDriver.prx"}:
+        licenses.append((ROOT / "3rdparty/zstd/LICENSE", "libs/licenses/zstd.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"
         if not ffmpeg_manifest.is_file():
