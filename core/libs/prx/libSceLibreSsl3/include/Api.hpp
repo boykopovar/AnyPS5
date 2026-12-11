@@ -134,7 +134,14 @@ struct LibreSsl3X509Crl {
     Asn1String* signature;
     int references;
     int flags;
-    unsigned char rest[112];
+    void* akid;
+    void* idp;
+    int idpFlags;
+    int idpReasons;
+    Asn1String* crlNumber;
+    Asn1String* baseCrlNumber;
+    unsigned char hash[64];
+    const LibreSsl3Stack* issuers;
 };
 
 static_assert(sizeof(LibreSsl3Revoked) == 40);
@@ -146,6 +153,12 @@ static_assert(offsetof(LibreSsl3CrlInfo, extensions) == 48);
 static_assert(sizeof(LibreSsl3X509Crl) == 144);
 static_assert(offsetof(LibreSsl3X509Crl, references) == 24);
 static_assert(offsetof(LibreSsl3X509Crl, flags) == 28);
+static_assert(offsetof(LibreSsl3X509Crl, akid) == 32);
+static_assert(offsetof(LibreSsl3X509Crl, idpReasons) == 52);
+static_assert(offsetof(LibreSsl3X509Crl, crlNumber) == 56);
+static_assert(offsetof(LibreSsl3X509Crl, baseCrlNumber) == 64);
+static_assert(offsetof(LibreSsl3X509Crl, hash) == 72);
+static_assert(offsetof(LibreSsl3X509Crl, issuers) == 136);
 
 struct LibreSsl3Dh {
     int pad;
@@ -390,10 +403,11 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** key,
     LibreSslPemPasswordCallback passwordCallback, void* userData);
 std::uint64_t APS5_VABI SSL_CIPHER_get_id_nid_postfix(const LibreSsl3Cipher* cipher);
-int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix();
+int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate);
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix();
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout);
 int APS5_VABI SSL_CTX_set_quic_method_nid_postfix(LibreSsl3SslCtx* context, const void* quicMethod);
+int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context);
 std::int64_t APS5_VABI SSL_SESSION_get_timeout_nid_postfix(const void* session);
 std::int64_t APS5_VABI SSL_SESSION_set_time_nid_postfix(void* session, std::int64_t time);
 std::uint64_t APS5_VABI SSL_SESSION_get_master_key_nid_postfix(const void* session, unsigned char* out, std::uint64_t outLength);
@@ -463,7 +477,7 @@ void APS5_VABI OpenSSL_add_all_digests_nid_postfix(void);
 int APS5_VABI EVP_PKEY_base_id_nid_postfix(const LibreSsl3EvpPkey* key);
 int APS5_VABI EVP_PKEY_id_nid_disambig1_nid_postfix(const LibreSsl3EvpPkey* key);
 int APS5_VABI Unknown_PBYz0kpXwg8_nid_no_patch();
-int APS5_VABI X509_new_nid_postfix();
+LibreSsl3Certificate* APS5_VABI X509_new_nid_postfix();
 void APS5_VABI RSA_get0_factors_nid_postfix(const LibreSsl3Rsa* rsa, const void** p, const void** q);
 const LibreSsl3Stack* APS5_VABI SSL_get0_verified_chain_nid_postfix(const LibreSsl3Ssl* ssl);
 int APS5_VABI RSA_set0_crt_params_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* dmp1, LibreSsl3Bignum* dmq1, LibreSsl3Bignum* iqmp);

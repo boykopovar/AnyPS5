@@ -431,7 +431,7 @@ void deviceSelectionTests() {
 // them, as the driver creates its own; the recorder's batches need a real queue and real fences.
 class Device {
 public:
-    explicit Device(bool settleOnOtherFamily = false) {
+    explicit Device(bool settleOnOtherFamily = false, bool enableTimeline = false) {
 #ifdef _WIN32
         library = SDL_LoadObject("vulkan-1.dll");
 #elif defined(__APPLE__)
@@ -537,6 +537,17 @@ public:
             context.singlePassStorage = supported.shaderStorageImageReadWithoutFormat == VK_TRUE && supported.shaderStorageImageWriteWithoutFormat == VK_TRUE;
             address.pNext = &bytes;
             std::vector<const char*> extensionsEnabled{VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME, VK_KHR_8BIT_STORAGE_EXTENSION_NAME};
+            VkPhysicalDeviceTimelineSemaphoreFeatures timeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES};
+            if (enableTimeline && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &timeline};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
+                timelineSemaphores = timeline.timelineSemaphore == VK_TRUE;
+                if (timelineSemaphores) {
+                    extensionsEnabled.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+                    timeline.pNext = address.pNext;
+                    address.pNext = &timeline;
+                }
+            }
             VkPhysicalDeviceDriverProperties driverProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
             if (hasExtension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
                 extensionsEnabled.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
@@ -692,6 +703,7 @@ public:
     void UsePushDescriptors() { context.pushDescriptors = pushDescriptors; }
     const Context& GetContext() const { return context; }
     bool Graphics() const { return graphics; }
+    bool TimelineSemaphores() const { return timelineSemaphores; }
     bool Timestamps() const {
         std::uint32_t count = 0;
         const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
@@ -752,7 +764,161 @@ private:
     bool nullDescriptors = false;
     bool memoryBudget = false;
     bool pushDescriptors = false;
+    bool timelineSemaphores = false;
 };
+
+struct DrawIndexWaitProbe {
+    DrawIndexWaitProbe() { active = this; }
+    ~DrawIndexWaitProbe() { active = nullptr; }
+
+    static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL resolve(VkDevice device, const char* name) {
+        if (std::strcmp(name, "vkWaitSemaphoresKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(wait);
+        return nativeResolve(device, name);
+    }
+
+    static VKAPI_ATTR VkResult VKAPI_CALL wait(VkDevice device, const VkSemaphoreWaitInfo* info, std::uint64_t timeout) {
+        const auto nativeWait = reinterpret_cast<PFN_vkWaitSemaphoresKHR>(nativeResolve(device, "vkWaitSemaphoresKHR"));
+        const auto result = nativeWait(device, info, timeout);
+        if (result == VK_SUCCESS && active != nullptr && GpuMutex().DepthOnThisThread() == 0) {
+            ++active->unlockedWaits;
+            if (active->afterWait) {
+                try {
+                    std::exchange(active->afterWait, {})();
+                } catch (...) {
+                    active->failure = std::current_exception();
+                }
+            }
+        }
+        return result;
+    }
+
+    static inline PFN_vkGetDeviceProcAddr nativeResolve = nullptr;
+    static inline thread_local DrawIndexWaitProbe* active = nullptr;
+    unsigned unlockedWaits = 0;
+    std::function<void()> afterWait;
+    std::exception_ptr failure;
+};
+
+bool drawIndexFlushTests(const Device& device) {
+    if (!device.TimelineSemaphores()) {
+        std::cout << "skipped, draw index flush requires Vulkan timeline semaphores\n";
+        return false;
+    }
+
+    auto context = device.GetContext();
+    DrawIndexWaitProbe::nativeResolve = context.deviceProc;
+    context.deviceProc = DrawIndexWaitProbe::resolve;
+    std::lock_guard gpu(GpuMutex());
+    auto data = std::make_shared<Buffer>(context, 65536u, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto address = reinterpret_cast<std::uint64_t>(data->Bytes().data());
+    constexpr auto bytes = sizeof(std::uint32_t);
+    auto recorder = std::make_unique<Recorder>(context, true);
+    Require(recorder->HasTimeline(), "could not create the draw index flush timeline");
+    recorder->Activate();
+    const auto write = [&](std::uint32_t value) {
+        const auto commands = recorder->Commands();
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, data->Handle(), 0, bytes, value);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder->NotePendingWrite(address, bytes);
+    };
+    const auto read = [&] {
+        std::uint32_t result;
+        std::memcpy(&result, data->Bytes().data(), bytes);
+        return result;
+    };
+
+    {
+        DrawIndexWaitProbe probe;
+        write(1);
+        const auto hold = AgcDriver::GuestMemory::GpuHoldSerial();
+        Require(Recorder::FlushDrawIndices(recorder.get(), address + bytes, bytes), "a nonoverlapping index flush aborted");
+        Require(GpuMutex().DepthOnThisThread() == 1 && AgcDriver::GuestMemory::GpuHoldSerial() == hold && probe.unlockedWaits == 0, "a nonoverlapping index flush released the GPU mutex");
+        Require(recorder->PendingWriteOverlaps(address, bytes), "a nonoverlapping index flush waited for an unrelated write");
+        std::lock_guard nested(GpuMutex());
+        Require(Recorder::FlushDrawIndices(recorder.get(), address, bytes), "a nested index flush aborted");
+        AgcDriver::GuestMemory::FlushGpuWrites(address, bytes);
+        Require(GpuMutex().DepthOnThisThread() == 2 && AgcDriver::GuestMemory::GpuHoldSerial() == hold && probe.unlockedWaits == 0, "a nested index flush released the GPU mutex");
+        Require(!recorder->PendingWriteOverlaps(address, bytes) && read() == 1, "the nested index flush did not land the write");
+    }
+
+    const auto interleaveWait = [&](auto action, bool destroying = false, const std::function<bool()>& deviceCurrent = {}) {
+        std::promise<void> acknowledge;
+        auto acknowledged = acknowledge.get_future();
+        std::exception_ptr workerFailure;
+        std::jthread worker;
+        DrawIndexWaitProbe probe;
+        probe.afterWait = [&] {
+            worker = std::jthread([&] {
+                std::lock_guard workerGpu(GpuMutex());
+                if (destroying) acknowledge.set_value();
+                try {
+                    action();
+                } catch (...) {
+                    workerFailure = std::current_exception();
+                }
+                if (!destroying) acknowledge.set_value();
+            });
+            acknowledged.wait();
+        };
+        const bool proceed = Recorder::FlushDrawIndices(recorder.get(), address, bytes, deviceCurrent);
+        if (probe.failure) std::rethrow_exception(probe.failure);
+        Require(GpuMutex().DepthOnThisThread() == 1 && probe.unlockedWaits == 1 && worker.joinable(), "an overlapping index flush must unlock only for its first timeline wait");
+        worker.join();
+        if (workerFailure) std::rethrow_exception(workerFailure);
+        return proceed;
+    };
+
+    write(2);
+    Require(interleaveWait([&] {
+        recorder->Sync();
+        write(3);
+        recorder->Submit();
+    }), "the index flush aborted with the same recorder active");
+    Require(!recorder->PendingWriteOverlaps(address, bytes) && read() == 3, "the index flush missed a GPU write recorded during the unlocked wait");
+
+    {
+        ColorTarget target{};
+        target.extent = {128, 128};
+        target.samples = 1;
+        target.coverageSamples = 4;
+        target.fmaskAddress = address;
+        RequireNoMultisampleTarget(address, bytes, "an index buffer read", DepthReadCause::Reuse);
+        write(0);
+        bool rejected = false;
+        try {
+            interleaveWait([&] { GuardOneFragmentFmask(context, target); });
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what();
+            rejected = message.find("an index buffer read") != std::string_view::npos && message.find("FMASK") != std::string_view::npos;
+        }
+        ClearMultisampleTargets(context.device);
+        Require(rejected && GpuMutex().DepthOnThisThread() == 1, "the relocked draw index flush missed a new multisample target guard");
+    }
+
+    bool deviceCurrent = true;
+    std::uint32_t deviceCheckDepth = 0;
+    write(4);
+    Require(!interleaveWait([&] { deviceCurrent = false; }, false, [&] {
+        deviceCheckDepth = GpuMutex().DepthOnThisThread();
+        return deviceCurrent;
+    }), "the index flush accepted a detached device");
+    Require(deviceCheckDepth == 1, "the index flush checked its device before relocking");
+
+    const auto id = recorder->Id();
+    {
+        Recorder replacement(context);
+        write(5);
+        Require(!interleaveWait([&] { replacement.Activate(); }), "the index flush accepted a replaced recorder");
+        Require(Recorder::Alive(id) && Recorder::Active() == &replacement, "the replaced recorder was not retained across the wait");
+        recorder->Activate();
+    }
+
+    write(6);
+    Require(!interleaveWait([&] { recorder.reset(); }, true), "the index flush accepted a destroyed recorder");
+    Require(!Recorder::Alive(id) && Recorder::Active() == nullptr, "the recorder was not destroyed across the wait");
+    std::cout << "Draw index flush tests passed\n";
+    return true;
+}
 
 using Kind = Recorder::ReadKind;
 
@@ -5924,6 +6090,53 @@ bool readWrittenStagingTests(const Device& device, Recorder& recorder) {
         recorder.Sync();
         return direct;
     };
+    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+    static const bool boundReads = std::getenv("APS5_NO_BUFFER_READ_BOUND") == nullptr && !allWritten;
+    const auto readOnlyBytes = [&](std::uint32_t readBound) {
+        const auto element = address + 4096;
+        ShaderRecompiler::RecompileResult program;
+        ShaderRecompiler::DescriptorBinding binding;
+        binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+        binding.role = ShaderRecompiler::DescriptorRole::GuestBuffers;
+        binding.descriptorSet = 0;
+        binding.binding = 0;
+        binding.count = 1;
+        binding.guestDescriptor = {static_cast<std::uint32_t>(element), static_cast<std::uint32_t>(element >> 32u) & 0xffffu, 12u << 20u, 0x31000000u};
+        binding.bufferWritten = {false};
+        binding.bufferRead = {true};
+        binding.bufferExtent = {4};
+        binding.bufferReadBound = {readBound};
+        program.bindings.push_back(binding);
+        const CompiledShader compute{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        ShaderResources resources(context, compute, {}, false, 0);
+        std::uint64_t bytes = resources.CopiedBytes();
+        for (const auto& [begin, end] : resources.InPlaceReads()) bytes += end - begin;
+        if (allWritten) {
+            bytes = 0;
+            for (const auto& [begin, end] : resources.GpuWrites()) bytes += end - begin;
+            resources.MarkGpuWrites(recorder);
+        }
+        if (readBound == 66u && boundReads) {
+            constexpr std::uint64_t expected = 68u;
+            ShaderResources::MoveProof proof;
+            const auto same = resources.MovedDispatchBuffers(compute, &recorder, 0, proof);
+            Require(same.has_value() && same->empty(), "a read-bounded element at its own address was taken as moved by a dispatch");
+            const auto sameDraw = resources.MovedReadOnlyBuffers(std::span<const CompiledShader>(&compute, 1), recorder, nullptr);
+            Require(sameDraw.has_value() && sameDraw->empty(), "a read-bounded element at its own address was taken as moved by a draw");
+            auto relocated = program;
+            relocated.bindings[0].guestDescriptor[0] += 256u;
+            const CompiledShader elsewhere{ShaderRecompiler::ShaderStage::Compute, &relocated, 0};
+            const auto moved = resources.MovedDispatchBuffers(elsewhere, &recorder, 0, proof);
+            Require(moved.has_value() && moved->size() == 1 && moved->front().size == expected, "a moved read-bounded element was not moved at the size it is bound with by a dispatch");
+            const auto movedDraw = resources.MovedReadOnlyBuffers(std::span<const CompiledShader>(&elsewhere, 1), recorder, nullptr);
+            Require(movedDraw.has_value() && movedDraw->size() == 1 && movedDraw->front().size == expected, "a moved read-bounded element was not moved at the size it is bound with by a draw");
+        }
+        recorder.Sync();
+        return bytes;
+    };
+    Require(readOnlyBytes(0) >= (12u << 20u), "a read-only 12 MiB element without a read bound was not bound whole");
+    Require(boundReads ? readOnlyBytes(66) == 68u : readOnlyBytes(66) >= (12u << 20u), boundReads ? "a read-only 12 MiB element the shader reads 66 bytes of was not bound for 68 bytes" : allWritten ? "an element with a read bound that APS5_ALL_BUFFERS_WRITTEN notes as written was not bound at its declared size" : "a read-only element was not bound whole with the read bound turned off");
+    Require(readOnlyBytes(16u << 20u) >= (12u << 20u), "a read bound past the end of a read-only element changed what is bound");
     Require(!buildInPlace((12u << 20u) / 16u, true, 16, 0), "a dispatch sweeping a read and written 12 MiB element bound it in place");
     Require(buildInPlace(1024, true, 16, 0), "a dispatch touching 16 KiB of a read and written 12 MiB element staged all of it");
     Require(buildInPlace(0, true, 16, 0), "a dispatch of unknown size staged a read and written 12 MiB element");
@@ -18366,7 +18579,14 @@ bool snapshotReadIntoStagingTests(const Device& device, Recorder& recorder) {
         const auto words = keyedWords(kept);
         Require(clearKeys(words) == DccKeys::Uncompressed, "the 0xff keys of the 256 KiB staging snapshot surface do not read uncompressed");
         const auto before = SampledTexturesCleared();
-        static_cast<void>(lookup(words, "uncompressed 256 KiB"));
+        {
+            struct RestoreSnapshotDigest {
+                bool disabled;
+                ~RestoreSnapshotDigest() { RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, disabled); }
+            } restore{RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest)};
+            RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, true);
+            static_cast<void>(lookup(words, "uncompressed 256 KiB"));
+        }
         Require(SampledTexturesCleared() == before && spare(0, 0), "the uncompressed 256 KiB surface was cleared on the GPU or parked its snapshot vector, so it kept no vector for a GPU clear to replace");
         std::memset(kept.data + compareBytes, 0xc0, unit);
         Require(clearKeys(words) == DccKeys::Clear1111, "the 0xc0 keys of the 256 KiB staging snapshot surface do not read a 1111 clear");
@@ -21393,9 +21613,10 @@ int main(int argc, char** argv) {
             std::cout << "queued write group tests passed\n";
             return 0;
         }
+        const bool drawIndexFlush = argc == 2 && std::string_view(argv[1]) == "--draw-index-flush-only";
         std::unique_ptr<Device> created;
         try {
-            created = std::make_unique<Device>(argc == 2 && (std::string_view(argv[1]) == "--import-watch-other-family-only" || std::string_view(argv[1]) == "--deferred-settle-other-family-only" || std::string_view(argv[1]) == "--host-import-lifetime-other-family-only" || std::string_view(argv[1]) == "--settle-write-order-other-family-only"));
+            created = std::make_unique<Device>(argc == 2 && (std::string_view(argv[1]) == "--import-watch-other-family-only" || std::string_view(argv[1]) == "--deferred-settle-other-family-only" || std::string_view(argv[1]) == "--host-import-lifetime-other-family-only" || std::string_view(argv[1]) == "--settle-write-order-other-family-only"), drawIndexFlush);
         } catch (const TestConfigurationError&) {
             throw;
         } catch (const std::exception& error) {
@@ -21404,6 +21625,7 @@ int main(int argc, char** argv) {
             return 77;
         }
         Device& device = *created;
+        if (drawIndexFlush) return drawIndexFlushTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--multisample-use-collect-only") return multisampleUseCollectTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-lifetime-only") return RunHostImportLifetimeTests(device.GetContext());
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-mutation-race-only") return RunHostImportMutationRaceTests(device.GetContext());
