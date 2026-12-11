@@ -473,6 +473,7 @@ struct HostImports {
     // dma-buf imports are assumed CPU-coherent until the probe measures otherwise, so the
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
+    bool sparseDmaBufImportsCoherent = false;
     bool watchPrivateImports = false;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
@@ -1179,7 +1180,7 @@ VkMemoryRequirements dmaBufBufferRequirements(const Context& context, const Host
 }
 
 bool createSparseDmaBufImport(const Context& context, HostImport& entry, int file, std::span<const GuestArena::SharedBackingRun> runs) {
-    if (runs.empty()) return false;
+    if (runs.empty() || !Imports().sparseDmaBufImportsCoherent) return false;
     const auto lead = runs[0].offset % SparseBlockBytes;
     const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
     if (!context.sparseBinding || (runs.size() == 1 && entry.bytes <= ImportChunkBytes / 2) || (!ownQueue && !GuestMemory::GpuMutex().HeldByThisThread()) || udmabufDevice() < 0) return false;
@@ -1680,8 +1681,23 @@ void settleImportsNow(const Context& context, HostImports& state, std::uint64_t 
 }
 #endif
 
+#ifndef _WIN32
+void decideSparseDmaBufCoherence(const Context& context, HostImports& state) {
+    state.sparseDmaBufImportsCoherent = false;
+    if (!context.dmaBufImport || !context.sparseBinding || !state.dmaBufImportsCoherent) return;
+    const auto probe = ProbeDmaBufImportWriteProtection(context, true);
+    if (probe.failure != nullptr) {
+        std::fprintf(stderr, "[write-watch] sparse dma-buf coherence probe failed at %s (%d); sparse imports are disabled\n", probe.failure, static_cast<int>(probe.result));
+        return;
+    }
+    state.sparseDmaBufImportsCoherent = probe.staleAfterFill == 0;
+    std::fprintf(stderr, "[write-watch] sparse dma-buf imports are %sCPU-coherent (%u of %u pages stale after a GPU store); sparse imports are %s\n", state.sparseDmaBufImportsCoherent ? "" : "not ", probe.staleAfterFill, probe.pages, state.sparseDmaBufImportsCoherent ? "enabled" : "disabled");
+}
+#endif
+
 void decideImportWatch(const Context& context, HostImports& state) {
     if (state.watchDevice == context.device) return;
+    state.sparseDmaBufImportsCoherent = false;
 #ifdef _WIN32
     state.watchDevice = context.device;
     state.unwatchImports = true;
@@ -1721,13 +1737,16 @@ void decideImportWatch(const Context& context, HostImports& state) {
                 std::fprintf(stderr, "[write-watch] no write watch: host imports are compared; dma-buf imports %s CPU-coherent (%u of %u pages stale after a GPU store over CPU writes)\n", state.dmaBufImportsCoherent ? "are" : "are not", dmaBuf.staleAfterFill, dmaBuf.pages);
             }
         }
+        decideSparseDmaBufCoherence(context, state);
         return;
     }
     if (request == ImportWatchRequest::Watch) {
+        decideSparseDmaBufCoherence(context, state);
         std::fprintf(stderr, "[write-watch] host imports stay watched (APS5_WRITE_WATCH_IMPORTS=watch)\n");
         return;
     }
     if (request == ImportWatchRequest::Unwatch) {
+        decideSparseDmaBufCoherence(context, state);
         state.unwatchImports = true;
         state.unwatchDmaBufImports = true;
         std::fprintf(stderr, "[write-watch] host imports are compared, not watched (APS5_WRITE_WATCH_IMPORTS=unwatch)\n");
@@ -1755,6 +1774,7 @@ void decideImportWatch(const Context& context, HostImports& state) {
     state.unwatchDmaBufImports = dmaBuf.writtenAfterSubmit != 0 || dmaBuf.writtenAfterFill != 0 || dmaBuf.writtenByCpu == 0;
     state.dmaBufImportsCoherent = dmaBuf.staleAfterFill == 0;
     std::fprintf(stderr, "[write-watch] dma-buf imports keep write protection: %s (%u of %u scratch pages written after a GPU read, %u after a GPU write, %u after the import, %u seen after a CPU store, %u stale after a GPU store over CPU writes); imported ranges %s%s\n", state.unwatchDmaBufImports ? "no" : "yes", dmaBuf.writtenAfterSubmit, dmaBuf.pages, dmaBuf.writtenAfterFill, dmaBuf.writtenAtImport, dmaBuf.writtenByCpu, dmaBuf.staleAfterFill, state.unwatchDmaBufImports ? "are compared" : "stay watched", state.dmaBufImportsCoherent ? "" : "; dma-buf imports are not CPU-coherent and are not used");
+    decideSparseDmaBufCoherence(context, state);
     state.dmaBufSelected = state.unwatchImports && !state.unwatchDmaBufImports && state.dmaBufImportsCoherent;
 #endif
 }
@@ -1912,7 +1932,7 @@ std::pair<std::size_t, std::size_t> continuedRun(const GuestAllocations::Lease& 
     static const bool memo = std::getenv("APS5_NO_RUN_MEMO") == nullptr;
     if (!memo) return walkRun(lease, index, low, high);
     struct Memo {
-        std::weak_ptr<const GuestAllocations::Lease::Ranges> snapshot;
+        std::weak_ptr<const GuestAllocations::RangeList> snapshot;
         std::size_t index = 0;
         std::uint64_t window = 0;
         std::uint64_t low = 0;
@@ -4980,11 +5000,15 @@ void ClearImageMirrors(VkDevice device) {
     }
 }
 
-void ClearHostImports(VkDevice device) {
+void ClearHostImports(VkDevice device, bool retiringDevice) {
     clearCarriedShadows(device);
     clearPassShadows(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (retiringDevice && state.watchDevice == device) {
+        state.watchDevice = VK_NULL_HANDLE;
+        state.sparseDmaBufImportsCoherent = false;
+    }
     state.parked.erase(device);
     state.importedAtMap.clear();
 #ifdef _WIN32
@@ -5196,23 +5220,25 @@ ImportProbe ProbeImportWriteProtection(const Context& context) {
 #endif
 }
 
-ImportProbe ProbeDmaBufImportWriteProtection(const Context& context) {
+ImportProbe ProbeDmaBufImportWriteProtection(const Context& context, bool sparse) {
     ImportProbe probe;
 #ifdef _WIN32
     static_cast<void>(context);
+    static_cast<void>(sparse);
     probe.failure = "the Linux write watch";
     return probe;
 #elif defined(__APPLE__)
     static_cast<void>(context);
+    static_cast<void>(sparse);
     probe.failure = "dma-buf import support";
     return probe;
 #else
-    if (!context.dmaBufImport) {
-        probe.failure = "dma-buf import support";
+    if (!context.dmaBufImport || (sparse && !context.sparseBinding)) {
+        probe.failure = sparse ? "sparse dma-buf import support" : "dma-buf import support";
         return probe;
     }
     constexpr std::uint64_t page = 4096;
-    const std::uint64_t alignment = std::max<std::uint64_t>(context.hostImportAlignment, page);
+    const std::uint64_t alignment = std::max<std::uint64_t>(context.hostImportAlignment, sparse ? SparseBlockBytes : page);
     const std::uint64_t bytes = (4 * page + alignment - 1) / alignment * alignment;
     probe.pages = static_cast<std::uint32_t>(bytes / page);
     const int file = memfd_create("aps5-dma-buf-import-probe", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -5238,7 +5264,46 @@ ImportProbe ProbeDmaBufImportWriteProtection(const Context& context) {
             return "dup";
         }
         const GuestArena::SharedBackingRun whole{0, import.bytes};
-        return createDmaBufImport(context, import, copy, std::span<const GuestArena::SharedBackingRun>(&whole, 1), result);
+        const char* step = createDmaBufImport(context, import, copy, std::span<const GuestArena::SharedBackingRun>(&whole, 1), result);
+        if (step != nullptr || !sparse) return step;
+        const VkExternalMemoryBufferCreateInfo external{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &external};
+        bufferInfo.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+        bufferInfo.size = bytes;
+        bufferInfo.usage = SparseImportUsage;
+        ImportFamilies families;
+        shareDmaBufImport(context, bufferInfo, families, true);
+        VkBuffer buffer = VK_NULL_HANDLE;
+        if ((result = context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &bufferInfo, nullptr, &buffer)) != VK_SUCCESS) return "vkCreateBuffer";
+        VkMemoryRequirements requirements{};
+        context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
+        if (requirements.size > bytes || ((requirements.memoryTypeBits >> import.memoryType) & 1u) == 0) {
+            context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
+            result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+            return "sparse probe memory requirements";
+        }
+        context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, import.buffer, nullptr);
+        import.buffer = buffer;
+        const VkSparseMemoryBind memory{0, requirements.size, import.memory, 0, 0};
+        const VkSparseBufferMemoryBindInfo buffers{buffer, 1, &memory};
+        VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+        bind.bufferBindCount = 1;
+        bind.pBufferBinds = &buffers;
+        const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence = VK_NULL_HANDLE;
+        if ((result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &info, nullptr, &fence)) != VK_SUCCESS) return "vkCreateFence";
+        const bool ownQueue = context.sparseQueue != VK_NULL_HANDLE && context.sparseQueueMutex != nullptr;
+        {
+            std::unique_lock<std::mutex> queueLock;
+            if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
+            result = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
+            if (result == VK_SUCCESS) {
+                result = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, 10'000'000'000ull);
+                if (result != VK_SUCCESS) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(ownQueue ? context.sparseQueue : context.queue);
+            }
+        }
+        context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+        return result == VK_SUCCESS ? nullptr : "sparse probe binding";
     }, [&](std::uint32_t& pages) { return GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix() ? collectWriteWatch(base, bytes, pages) : (pages = 0, true); }, probe);
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(base), bytes);
     munmap(mapped, bytes);
@@ -5261,9 +5326,17 @@ bool DmaBufImportSelected(const Context& context) {
     return state.dmaBufSelected;
 }
 
+bool SparseDmaBufImportSelected(const Context& context) {
+    auto& state = Imports();
+    std::lock_guard lock(state.mutex);
+    decideImportWatch(context, state);
+    return state.dmaBufSelected && context.sparseBinding && state.sparseDmaBufImportsCoherent;
+}
+
 void SetImportWatch(const Context& context, ImportWatch watch) {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (state.watchDevice != context.device) state.sparseDmaBufImportsCoherent = false;
     state.watchDevice = context.device;
     state.unwatchImports = watch == ImportWatch::Unwatch;
     state.unwatchDmaBufImports = state.unwatchImports;
@@ -6705,7 +6778,7 @@ void GuestBufferMemory::AddReadable(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestBufferMemory::SpaceOnly() const {
-    return space != nullptr && lease.empty() && regions.empty() && space->sparseMirrors.empty() && space->copied.empty();
+    return space != nullptr && lease.empty() && regions.empty() && space->sparseMirrors.empty() && space->copied.empty() && shadowOverlays.empty();
 }
 
 bool GuestBufferMemory::SpaceHeld() const {
@@ -7348,6 +7421,91 @@ GuestBufferMemory::~GuestBufferMemory() {
     }
 }
 
+namespace {
+
+std::vector<ShaderRecompiler::BdaAbi::Range> applyShadowOverlays(std::span<const ShadowBdaOverlay> shadowOverlays, std::vector<ShaderRecompiler::BdaAbi::Range> ranges) {
+    if (shadowOverlays.empty() || ranges.empty()) return ranges;
+    std::vector<ShaderRecompiler::BdaAbi::Range> out;
+    out.reserve(ranges.size() + shadowOverlays.size() * 2u);
+    std::size_t first = 0;
+    for (const auto& range : ranges) {
+        if ((range.permissions & ShaderRecompiler::BdaAbi::Spill) != 0u) {
+            out.push_back(range);
+            continue;
+        }
+        while (first < shadowOverlays.size() && shadowOverlays[first].end <= range.begin) ++first;
+        auto cursor = range.begin;
+        for (auto index = first; index < shadowOverlays.size() && shadowOverlays[index].begin < range.end; ++index) {
+            const auto& ov = shadowOverlays[index];
+            if (ov.importBase > range.begin) continue;
+            if (range.deviceAddress != ov.importAddress + (range.begin - ov.importBase)) continue;
+            const auto subBegin = std::max(cursor, ov.begin);
+            const auto subEnd = std::min(range.end, ov.end);
+            if (subEnd <= subBegin) continue;
+            if (cursor < subBegin) {
+                auto prefix = range;
+                prefix.begin = cursor;
+                prefix.end = subBegin;
+                prefix.deviceAddress = range.deviceAddress + (cursor - range.begin);
+                out.push_back(prefix);
+            }
+            auto piece = range;
+            piece.begin = subBegin;
+            piece.end = subEnd;
+            piece.deviceAddress = ov.deviceAddress + (subBegin - ov.begin);
+            out.push_back(piece);
+            cursor = subEnd;
+        }
+        if (cursor < range.end) {
+            auto suffix = range;
+            suffix.begin = cursor;
+            suffix.end = range.end;
+            suffix.deviceAddress = range.deviceAddress + (cursor - range.begin);
+            out.push_back(suffix);
+        }
+    }
+    return out;
+}
+
+struct ShadowOverlayKey {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    VkDeviceAddress deviceAddress = 0;
+    bool operator==(const ShadowOverlayKey&) const = default;
+};
+
+std::uint64_t hashShadowOverlays(std::span<const ShadowBdaOverlay> overlays) {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    mix(overlays.size());
+    for (const auto& ov : overlays) {
+        mix(ov.begin);
+        mix(ov.end);
+        mix(static_cast<std::uint64_t>(ov.deviceAddress));
+    }
+    return hash;
+}
+
+struct ShadowTableCache {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint64_t spaceSerial = 0;
+    std::uint64_t overlayDigest = 0;
+    std::vector<ShadowOverlayKey> key;
+    std::uint64_t serial = 0;
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
+};
+
+ShadowTableCache& shadowTableCache() {
+    static ShadowTableCache cache;
+    return cache;
+}
+
+} // namespace
+
 bool GuestBufferMemory::gpuCopyEligible(const Region& region) const {
     if (!gpuCopiesEnabled() || region.sparse || !(region.hostBacked || region.writable)) return false;
     return region.end - region.begin <= gpuCopyLimit();
@@ -7881,9 +8039,68 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (profile) copyUs += microsecondsSince(copyStart);
     }
     if (addressable) StoreDepthExpandWrites(context);
-    if (heapsEnd > heapsBegin) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
+    if (heapsEnd > heapsBegin) {
+        const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
+        if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
+            for (const auto* descriptorRanges : {&writes, &reads}) {
+                for (const auto& [begin, end] : *descriptorRanges) {
+                    const auto from = std::max(begin, heapsBegin);
+                    const auto to = std::min(end, heapsEnd);
+                    if (to > from) StorageTexture::PublishShadowsOnly(from, static_cast<std::size_t>(to - from), PublishScope::Whole, "address-based heaps");
+                }
+            }
+            shadowOverlays = CollectShadowBdaOverlays(context.device, heapsBegin, queried, addressStores);
+            if (recorder != nullptr) {
+                for (const auto& ov : shadowOverlays) recorder->Keep(ov.slab);
+            }
+        } else {
+            StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
+        }
+    }
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
     addAddressStoreSpans();
+    if (!shadowOverlays.empty() && space != nullptr && writes.empty() && regions.empty()) {
+        const auto digest = hashShadowOverlays(shadowOverlays);
+        auto& cache = shadowTableCache();
+        {
+            std::lock_guard lock(cache.mutex);
+            if (cache.device == context.device && cache.spaceSerial == space->serial && cache.overlayDigest == digest && cache.ranges != nullptr && cache.key.size() == shadowOverlays.size()) {
+                bool match = true;
+                for (std::size_t i = 0; i < shadowOverlays.size(); ++i) {
+                    const auto& ov = shadowOverlays[i];
+                    if (cache.key[i].begin != ov.begin || cache.key[i].end != ov.end || cache.key[i].deviceAddress != ov.deviceAddress) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    tableSerial = cache.serial;
+                    tableRanges = cache.ranges;
+                }
+            }
+        }
+        if (tableRanges == nullptr) {
+            auto built = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(applyShadowOverlays(shadowOverlays, space->ranges));
+            std::vector<ShadowOverlayKey> key;
+            key.reserve(shadowOverlays.size());
+            for (const auto& ov : shadowOverlays) key.push_back({ov.begin, ov.end, ov.deviceAddress});
+            std::lock_guard lock(cache.mutex);
+            if (cache.device == context.device && cache.spaceSerial == space->serial && cache.overlayDigest == digest && cache.ranges != nullptr && cache.key == key) {
+                tableSerial = cache.serial;
+                tableRanges = cache.ranges;
+            } else {
+                const auto serial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+                cache.device = context.device;
+                cache.spaceSerial = space->serial;
+                cache.overlayDigest = digest;
+                cache.key = std::move(key);
+                cache.serial = serial;
+                cache.ranges = built;
+                tableSerial = serial;
+                tableRanges = std::move(built);
+            }
+        }
+    }
     publishIntoMirrors();
     takeHeapReferences();
     ResidentBuffer::FlushChanged(context);
@@ -9072,7 +9289,7 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         result.reserve(regions.size());
         for (const auto& region : regions) result.push_back(addressRange(region));
     }
-    if (writes.empty()) return result;
+    if (writes.empty()) return applyShadowOverlays(shadowOverlays, std::move(result));
     auto sortedWrites = writes;
     std::sort(sortedWrites.begin(), sortedWrites.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
@@ -9135,7 +9352,7 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         }
         append(range.end, false);
     }
-    return merged;
+    return applyShadowOverlays(shadowOverlays, std::move(merged));
 }
 
 std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> GuestBufferMemory::TrySnapshotAddressSpace() noexcept {
@@ -9151,8 +9368,9 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
+    if (!shadowOverlays.empty()) return std::nullopt;
+    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
     const auto& spaceRanges = space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
         auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
@@ -9354,8 +9572,18 @@ AddressStoreStats AddressStoreCounters() {
     return {tally.spanBytes.load(std::memory_order_relaxed), tally.comparedBytes.load(std::memory_order_relaxed), tally.copiedReferenceBytes.load(std::memory_order_relaxed), tally.readReferenceBytes.load(std::memory_order_relaxed), tally.gatheredBytes.load(std::memory_order_relaxed), tally.spilledBytes.load(std::memory_order_relaxed), tally.readbackBytes.load(std::memory_order_relaxed), tally.maskedBytes.load(std::memory_order_relaxed)};
 }
 
-void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages) {
+void GuestBufferMemory::FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const {
+    ::AgcDriver::Graphics::FilterShadowOverlayWrites(context.device, shadowOverlays, pages);
+}
+
+void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation, bool complete) {
     storedPages = mergeWrites(std::move(pages));
+    if (!complete && addressStores) {
+        for (const auto& ov : shadowOverlays) StorageTexture::PublishShadowsOnly(ov.begin, static_cast<std::size_t>(ov.end - ov.begin), PublishScope::Whole, "address-based heaps");
+    } else if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
+        AdvanceShadowOverlayWrites(context.device, shadowOverlays, *storedPages, generation);
+    }
+    for (auto& ov : shadowOverlays) ov.pin.reset();
 }
 
 void GuestBufferMemory::NoteStorePages(std::vector<StorePage> pages) {
@@ -9731,10 +9959,12 @@ void GuestBufferMemory::WriteBack() {
     heapReferenceCopies.clear();
     storedPages.reset();
     storePageEntries.clear();
+    for (auto& ov : shadowOverlays) ov.pin.reset();
+    shadowOverlays.clear();
 }
 
 std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {
-    if (!uploaded || committed) return std::nullopt;
+    if (!uploaded || committed || !shadowOverlays.empty()) return std::nullopt;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> result;
     if (space != nullptr) {
         for (const auto& region : space->base) {
@@ -9817,6 +10047,21 @@ bool GuestBufferMemory::InPlaceReadsOverlap(std::uint64_t address, std::size_t b
     const auto overlaps = [&](const auto& region, std::uint64_t regionEnd) { return region.direct != nullptr && address < regionEnd && region.begin < end; };
     if (space != nullptr && std::any_of(space->base.begin(), space->base.end(), [&](const auto& region) { return overlaps(region, region.end); })) return true;
     return std::any_of(regions.begin(), regions.end(), [&](const auto& region) { return overlaps(region, inPlaceEnd(region)); });
+}
+
+bool GuestBufferMemory::DescriptorRangesOverlap(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> superseded) const {
+    const auto end = address + bytes;
+    const auto overlaps = [&](const auto& range) { return address < range.second && range.first < end; };
+    if (std::any_of(writes.begin(), writes.end(), overlaps)) return true;
+    std::vector<bool> used(superseded.size(), false);
+    for (const auto& range : reads) {
+        if (!overlaps(range)) continue;
+        std::size_t match = 0;
+        while (match < superseded.size() && (used[match] || superseded[match] != range)) ++match;
+        if (match == superseded.size()) return true;
+        used[match] = true;
+    }
+    return false;
 }
 
 void GuestBufferMemory::DeviceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
