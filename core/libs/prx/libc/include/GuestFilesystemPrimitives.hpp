@@ -85,9 +85,9 @@ inline bool IsDotEntry(const char* name) {
 inline bool CurrentGet(char* target) {
     char current[CurrentCapacity];
     const bool found = getcwd_nid_postfix(current, sizeof(current)) != nullptr;
-    if (found) CopyName(target, current);
-    else target[0] = '\0';
-    return found;
+    const char* result = found ? current : "";
+    const bool written = GuestCopyOut_nid_no_patch(target, result, std::strlen(result) + 1);
+    return found && written;
 }
 
 inline char* ReadDir(char* target, void* handle, int* type, int* error = nullptr) {

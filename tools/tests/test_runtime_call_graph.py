@@ -122,6 +122,17 @@ class RuntimeCallGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
             runtime_call_graph.load_graph(self.write(document([item])))
 
+    def test_cli_applies_filters_before_limiting_json_edges(self):
+        self.write({**document([edge(calls=10, provider="other.guest.prx")]), "total_calls": 15})
+        tool = Path(runtime_call_graph.__file__)
+        run = subprocess.run([sys.executable, str(tool), str(self.path), "--json",
+                              "--provider", "libSceAudioOut.guest.prx", "--limit", "1"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        result = json.loads(run.stdout)
+        self.assertEqual(result["total_calls"], 15)
+        self.assertEqual([item["import"]["name"] for item in result["edges"]], ["sceAudioOutInit"])
+
     def test_cli_writes_markdown_and_json_and_rejects_missing_files(self):
         self.write(document())
         tool = Path(runtime_call_graph.__file__)

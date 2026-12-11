@@ -58,6 +58,20 @@ def write_trace(directory, name, items):
 
 
 class DiffTests(unittest.TestCase):
+    def test_selects_through_the_recorded_capture_end(self):
+        items = events(10000)
+        items.extend([complete(1, "Driver.Final", 25000, 1000),
+                      {"name": "present window end", "ph": "i", "ts": 32000, "pid": 7, "tid": 2, "s": "g"}])
+        a = write_trace(self.tmp.name, "a.json.gz", items)
+        b = write_trace(self.tmp.name, "b.json.gz", items)
+        result = trace_diff.compare(a, b, a_frames=(0, 1), b_frames=(1, 1))
+
+        self.assertEqual(result["frames"], {"a": 1, "b": 1})
+        self.assertEqual(result["windows"]["a"]["end_ms"], 20.0)
+        self.assertEqual(result["windows"]["b"]["end_ms"], 32.0)
+        final = next(row for row in result["slices"] if row["name"] == "Driver.Final")
+        self.assertEqual((final["a_ms_per_frame"], final["b_ms_per_frame"]), (0.0, 1.0))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

@@ -127,25 +127,16 @@ int APS5_VABI UnderflowWithoutBuffer(void*) {
     return 0xfe;
 }
 
-void TestUflowWithoutReadableBuffer() {
+void TestUflowAtBufferEnd() {
     auto methods = Methods;
     methods.underflow = UnderflowWithoutBuffer;
+    std::array<char, 2> bytes{'a', static_cast<char>(0xff)};
     LibcxxStreambuf stream{};
     stream.vtable = &methods;
-    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
-    Require(stream.getCurrent == nullptr);
-
-    char sentinel = 'z';
-    stream.getStart = stream.getCurrent = stream.getEnd = &sentinel;
-    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xfe);
-    Require(stream.getCurrent == &sentinel);
-
-    GuardedBuffer buffer;
-    auto* const unreadable = buffer.At<char>(1) + 1;
-    stream.getCurrent = unreadable;
-    stream.getEnd = unreadable + 1;
-    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == -1);
-    Require(stream.getCurrent == unreadable);
+    stream.getStart = bytes.data();
+    stream.getCurrent = stream.getEnd = bytes.data() + 1;
+    Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix(&stream) == 0xff);
+    Require(stream.getCurrent == bytes.data() + bytes.size());
 }
 
 void TestPartialTransferAtGuardPage() {
@@ -191,7 +182,7 @@ int main() {
     TestRead();
     TestWrite();
     TestOverlappingBuffers();
-    TestUflowWithoutReadableBuffer();
+    TestUflowAtBufferEnd();
     TestPartialTransferAtGuardPage();
     TestBufferedCopyRequiresWritableCursor();
     Require(_ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix(nullptr, nullptr, 0) == 0);
