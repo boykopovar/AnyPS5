@@ -5375,14 +5375,15 @@ void verifyTableDecodeReasons() {
     std::size_t rejected = 0;
     std::size_t described = 0;
     std::uint64_t memoKey = 0x7265617330000000ull;
-    for (const auto format : {TableFormat32UInt, TableFormat32SInt, TableFormat16SInt, TableFormat32_32UInt, TableFormat11_11_10UInt, TableFormat16Float, TableFormat8888UNorm, TableFormat16UNorm}) {
+    for (const auto format : {0u, TableFormat32UInt, TableFormat32SInt, TableFormat16SInt, TableFormat32_32UInt, TableFormat11_11_10UInt, TableFormat16Float, TableFormat8888UNorm, TableFormat16UNorm}) {
+        constexpr std::uint32_t typeInvalid = 1u;
         constexpr std::uint32_t type1D = 8u;
         constexpr std::uint32_t typeCube = 11u;
         constexpr std::uint32_t type1DArray = 12u;
         constexpr std::uint32_t type2DArray = 13u;
         constexpr std::uint32_t type2DMsaa = 14u;
         constexpr std::uint32_t type2DMsaaArray = 15u;
-        for (const auto type : {TableType2D, TableType3D, type1D, typeCube, type1DArray, type2DArray, type2DMsaa, type2DMsaaArray}) {
+        for (const auto type : {typeInvalid, TableType2D, TableType3D, type1D, typeCube, type1DArray, type2DArray, type2DMsaa, type2DMsaaArray}) {
             const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), format, type), 8u, 0xffu};
             const auto match = ResourceMaterializer::TryRuntimeImageMode(image, words, modes);
             ImageTableColumnSnapshot column;
@@ -5413,7 +5414,7 @@ void verifyTableDecodeReasons() {
             if (match.detail.starts_with("image descriptor is incompatible with the static runtime image interface")) ++described;
         }
     }
-    require(rejected != 0u && described != 0u, "table decode reasons: no descriptor reached the incompatible-interface rejection");
+    require(described != 0u && rejected > described, "table decode reasons: the descriptors did not reach both the descriptor and the image mode rejections");
     std::cout << "table decode reasons passed (" << rejected << " rejected, " << described << " through the full description)\n";
 }
 
