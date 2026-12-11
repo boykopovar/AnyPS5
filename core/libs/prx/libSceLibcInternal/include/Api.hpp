@@ -159,6 +159,9 @@ int APS5_VABI __kernel_rem_pio2_nid_postfix(double* x, double* y, int e0, int nx
 [[noreturn]] void APS5_VABI verrc_nid_postfix(int status, int code, const char* format, VaList* args);
 [[noreturn]] void APS5_VABI verr_nid_postfix(int status, const char* format, VaList* args);
 [[noreturn]] void APS5_VABI verrx_nid_postfix(int status, const char* format, VaList* args);
+double APS5_VABI __kernel_cos_nid_postfix(double x, double y);
+float APS5_VABI __kernel_cosdf_nid_postfix(double x);
+float APS5_VABI __kernel_sindf_nid_postfix(double x);
 [[noreturn]] void APS5_VABI errc_nid_postfix(int status, int code, const char* format, ...);
 [[noreturn]] void APS5_VABI err_nid_postfix(int status, const char* format, ...);
 [[noreturn]] void APS5_VABI _err_nid_postfix(int status, const char* format, ...);
