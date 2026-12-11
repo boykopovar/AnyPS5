@@ -661,7 +661,17 @@ struct LibreSslCertKey {
 
 struct LibreSslCert {
     LibreSslCertKey* key;
-    unsigned char rest[248];
+    int valid;
+    std::uint64_t maskKeyExchange;
+    std::uint64_t maskAuthentication;
+    void* dhTemporary;
+    void* dhTemporaryCallback;
+    int dhTemporaryAuto;
+    void* ecdhTemporary;
+    void* ecdhTemporaryCallback;
+    int ecdhTemporaryAuto;
+    LibreSslCertKey keys[7];
+    int references;
 };
 
 struct LibreSslSession {
@@ -967,6 +977,7 @@ int APS5_VABI SSL_read_nid_postfix(LibreSslSsl* ssl, void* buffer, int length);
 int APS5_VABI SSL_select_next_proto_nid_postfix(unsigned char** output, unsigned char* outputLength, const unsigned char* peer, std::uint32_t peerLength, const unsigned char* supported, std::uint32_t supportedLength);
 LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx* ctx);
 void APS5_VABI SSL_set_bio_nid_postfix(LibreSslSsl* ssl, void* rbio, void* wbio);
+void APS5_VABI SSL_set_accept_state_nid_postfix(LibreSslSsl* ssl);
 void APS5_VABI SSL_set_connect_state_nid_postfix(LibreSslSsl* ssl);
 int APS5_VABI SSL_set_ex_data_nid_postfix(LibreSslSsl* ssl, int index, void* value);
 int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd);
