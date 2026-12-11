@@ -53,7 +53,7 @@ public:
         for (const auto& [state, decoder] : decoders)
             if (decoder->context == id) fail("termination with live decoders is not implemented");
         for (const auto& [state, decoder] : multistreamDecoders)
-            if (decoder->context == id) fail("termination with live decoders is not implemented");
+            if (decoder->context == id) NotImplemented_nid_no_patch(__func__);
         contexts.erase(id);
         return 0;
     }
@@ -109,7 +109,7 @@ public:
         const auto found = decoders.find(state);
         if (found == decoders.end()) return error(1);
         auto& decoder = *found->second;
-        if (decoder.unknownFlag != 0) fail("decoding with request 4050 set is not implemented");
+        if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
         const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
             if constexpr (std::is_same_v<Sample, float>) {
@@ -220,7 +220,7 @@ public:
         case -1: {
             auto* second = arguments.second;
             if (!output || !second) return error(13);
-            if (decoder.decoded) fail("the AJM result words of the last batch are not modelled");
+            if (decoder.decoded) NotImplemented_nid_no_patch(__func__);
             *output = 0;
             *second = 0;
             return 0;
@@ -317,7 +317,7 @@ public:
         const auto found = multistreamDecoders.find(state);
         if (found == multistreamDecoders.end()) return error(1);
         auto& decoder = *found->second;
-        if (decoder.unknownFlag != 0) fail("decoding with request 4050 set is not implemented");
+        if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int sampleBytes = asFloat ? static_cast<int>(sizeof(float)) : static_cast<int>(sizeof(std::int16_t));
         const int frameBytes = decoder.channels * sampleBytes;
         const int maxFrameSamples = capacity / frameBytes;
@@ -416,7 +416,7 @@ public:
         case -1: {
             auto* second = arguments.second;
             if (!output || !second) return error(13);
-            if (decoder.decoded) fail("the AJM result words of the last batch are not modelled");
+            if (decoder.decoded) NotImplemented_nid_no_patch(__func__);
             const std::int32_t zero = 0;
             const int savedErrno = errno;
             const bool ok = GuestCopyOut_nid_no_patch(output, &zero, sizeof(zero)) && GuestCopyOut_nid_no_patch(second, &zero, sizeof(zero));
