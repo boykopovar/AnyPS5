@@ -14,7 +14,6 @@ constexpr std::int32_t ZeroError = 0;
 }
 
 int main() {
-    // ICU does not validate the platform: UCNV_UNKNOWN (-1) and UCNV_IBM (0) are both legal.
     for (const std::int32_t platform : {-1, 0}) {
         std::int32_t status = ZeroError;
         UConverter* converter = ucnv_openCCSID_nid_postfix(367, platform, &status);

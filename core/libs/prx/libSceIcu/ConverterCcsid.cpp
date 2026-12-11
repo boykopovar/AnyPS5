@@ -13,6 +13,7 @@
 #include "unicode/ucnv.h"
 #include <cerrno>
 #include <cstdint>
+#include <stdexcept>
 
 extern "C" UConverter* APS5_VABI ucnv_openCCSID_nid_postfix(std::int32_t codepage, std::int32_t platform,
     std::int32_t* status) {
@@ -20,15 +21,20 @@ extern "C" UConverter* APS5_VABI ucnv_openCCSID_nid_postfix(std::int32_t codepag
     UErrorCode local = U_ZERO_ERROR;
     {
         const int saved = errno;
-        GuestCopyIn_nid_no_patch(&local, status, sizeof(local));
+        const bool read = GuestCopyIn_nid_no_patch(&local, status, sizeof(local));
         errno = saved;
+        if (!read) throw std::runtime_error(__func__);
     }
     if (local > 0) return nullptr;
     UConverter* converter = ucnv_openCCSID(codepage, static_cast<UConverterPlatform>(platform), &local);
     {
         const int saved = errno;
-        GuestCopyOut_nid_no_patch(status, &local, sizeof(local));
+        const bool written = GuestCopyOut_nid_no_patch(status, &local, sizeof(local));
         errno = saved;
+        if (!written) {
+            ucnv_close(converter);
+            throw std::runtime_error(__func__);
+        }
     }
     return converter;
 }
