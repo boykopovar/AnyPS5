@@ -109,7 +109,7 @@ def main():
 
         elf = image(names=())
         struct.pack_into("<I", elf, HASH + 4, 0xFFFFFFFF)
-        run(relinker, work, "symbols-out-of-bounds", elf, "Invalid executable dynamic symbol table size")
+        run(relinker, work, "symbols-out-of-bounds", elf, "Dynamic symbol table: unmapped address")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x708, (5 << 32) | 7)
