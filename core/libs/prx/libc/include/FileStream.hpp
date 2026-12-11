@@ -737,10 +737,9 @@ public:
         constexpr long UcrtWriting = 0x0002;
         constexpr long UcrtUpdate = 0x0004;
         constexpr long UcrtEndOfFile = 0x0008;
-        if (randomDevice) return true;
         auto* native = reinterpret_cast<UcrtStreamState*>(GetHandle());
         std::atomic_ref<long> state(native->flags);
-        if ((state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
+        if (randomDevice || (state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
             guestError = true;
             SyncUnlockedStatus();
             return false;
@@ -752,7 +751,7 @@ public:
         SyncUnlockedStatus();
         return true;
 #else
-        if (randomDevice || OpenForWriting()) return true;
+        if (!randomDevice && OpenForWriting()) return true;
         guestError = true;
         SyncUnlockedStatus();
         return false;
