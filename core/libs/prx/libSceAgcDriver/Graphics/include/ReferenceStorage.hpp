@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -22,6 +23,7 @@ public:
     static constexpr std::chrono::milliseconds IdleLimit{2000};
 
     std::vector<std::byte> Take(std::size_t bytes, Clock::time_point now = Clock::now()) noexcept;
+    std::vector<std::byte> Copy(std::span<const std::byte> bytes, Clock::time_point now = Clock::now());
     void Return(std::vector<std::byte>&& storage, Clock::time_point now = Clock::now()) noexcept;
     std::size_t ReleaseIdle(Clock::time_point now = Clock::now()) noexcept;
     std::size_t IdleBytes() const noexcept;

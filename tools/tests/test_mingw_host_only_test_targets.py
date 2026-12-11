@@ -107,6 +107,19 @@ class HostOnlyTargets(unittest.TestCase):
         source_root = Path(self.temporary.name).resolve()
         self.assertEqual(build_mingw_host_only_tests.host_only_test_targets(source_root, {guest["id"]: guest}), [])
 
+    def test_shared_link_command_is_classified_once_per_selection(self):
+        root = Path(self.temporary.name).resolve()
+        first = self.target("first", source="core/libs/tests/First.cpp", fragment="-lfont")
+        second = self.target("second", source="core/libs/tests/Second.cpp", fragment="-lfont")
+        targets = {target["id"]: target for target in (first, second)}
+        selector = build_mingw_host_only_tests
+        with mock.patch.object(selector, "links_product_library", wraps=selector.links_product_library) as classify:
+            self.assertEqual(selector.host_only_test_targets(root, targets, ["core/libs/tests/Second.cpp"]), ["second"])
+            self.assertEqual(classify.call_count, 1)
+            targets["font"] = self.target("font", target_type="STATIC_LIBRARY", source="core/libs/src/Font.cpp")
+            self.assertEqual(selector.host_only_test_targets(root, targets), [])
+            self.assertEqual(classify.call_count, 2)
+
     def test_tests_folder_above_the_checkout_does_not_select_a_non_test_executable(self):
         source_root = (Path(self.temporary.name) / "tests" / "repo").resolve()
         utility = self.target("not_a_test", source="core/libs/nid/src/main.cpp")
@@ -456,6 +469,16 @@ class HostOnlyTargets(unittest.TestCase):
             source_root, targets, ["core/libs/tests/Second.cpp"]
         )
         self.assertEqual(selected, ["second_tests"])
+
+    def test_list_only_reads_git_nul_delimited_paths(self):
+        source = "core/libs/tests/Café.cpp"
+        build = self.fixture([self.target("host_tests", source=source)])
+        changed = Path(self.temporary.name) / "changed.txt"
+        changed.write_bytes(("docs/file.md\0" + source + "\0").encode("utf-8"))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(build_mingw_host_only_tests.main([str(build), str(changed), "--list-only"]), 0)
+        self.assertIn("host_tests", output.getvalue().splitlines())
 
     def test_list_only_reads_the_first_changed_path_after_a_bom(self):
         build = self.fixture([self.target("host_tests")])
