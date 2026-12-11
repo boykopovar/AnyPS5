@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import trace_digest
@@ -30,6 +31,14 @@ def trace_of(items):
 
 
 class TimelineTests(unittest.TestCase):
+    def test_cli_default_window_includes_the_recorded_capture_end(self):
+        path = Path(self.tmp.name) / "capture.json"
+        end = {"name": "present window end", "ph": "i", "ts": 16000, "pid": 7, "tid": 2, "s": "g"}
+        path.write_text(json.dumps(document(self.items + [end])), encoding="utf-8")
+
+        self.assertEqual(trace_timeline.main([str(path)]), 0)
+        self.assertIn("window 0.000 to 16.000 ms", path.with_suffix(".html").read_text(encoding="utf-8"))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -54,6 +63,16 @@ class TimelineTests(unittest.TestCase):
         page = path.with_suffix(".html").read_text(encoding="utf-8")
         self.assertIn("driver\ufffd\ufffd", page)
         self.assertIn("worker\ufffd &amp; queue", page)
+
+    def test_cli_saves_present_titles_with_invalid_svg_characters(self):
+        path = Path(self.tmp.name) / "capture.json"
+        event = {"name": "present", "ph": "i", "ts": 5, "tid": 2, "args": {"present": "a\u0000"}}
+        path.write_text(json.dumps(document(self.items + [event])), encoding="utf-8")
+        done = subprocess.run([sys.executable, trace_timeline.__file__, str(path)], capture_output=True, timeout=5)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("<title>Present a\ufffd at 0.005 ms</title>", page)
+        ElementTree.fromstring(page[page.index("<svg"):page.index("</svg>") + len("</svg>")])
 
     def test_window_keeps_only_the_selected_threads(self):
         slices = trace_timeline.window_slices(trace_of(self.items), 0, 10000, threads=["presenter"])
@@ -248,7 +267,7 @@ class TimelineTests(unittest.TestCase):
         slices = trace_timeline_slices(items)
         for limit in (0, 1, 2, 3, 4, 6, 8):
             with self.subTest(limit=limit):
-                laid = trace_timeline.layout(slices, 0, 10000, 1000, max_slices=limit)
+                laid = trace_timeline.layout(iter(slices), 0, 10000, 1000, max_slices=limit)
                 expected = sorted(slices, key=lambda entry: -entry["dur"])[:limit]
                 self.assertEqual([bar["name"] for bar in laid["bars"]], [entry["name"] for entry in expected])
                 self.assertEqual(laid["left_out"], len(slices) - len(expected))
