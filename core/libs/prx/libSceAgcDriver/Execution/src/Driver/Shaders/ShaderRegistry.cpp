@@ -2519,7 +2519,7 @@ private:
 
 public:
 
-    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0) {
+    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0, bool urgent = false) {
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
@@ -2528,7 +2528,7 @@ public:
                 auto owner = owned.end();
                 try {
                     if (prepared != nullptr) owner = owned.emplace(prepared, sequence);
-                    if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                    if (urgent || (prepared != nullptr && prepared->demanded.load())) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
                     else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
                 } catch (...) {
                     if (owner != owned.end()) owned.erase(owner);
@@ -2860,6 +2860,10 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
 
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
+}
+
+void SubmitUrgentLibraryPrebuild(std::function<void()> task) {
+    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, 0, true);
 }
 
 bool LibraryPrebuildsWaiting() {

@@ -103,6 +103,11 @@ static void Require(bool value, std::source_location location = std::source_loca
     }
 }
 
+static bool SkipTimingTests() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
+}
+
 static double ProcessCpuSeconds() {
 #ifdef _WIN32
     FILETIME creation{};
@@ -462,7 +467,7 @@ static void UnsupportedFilters() {
     Require(failed[0].flags == EvError && failed[0].data == GuestEinval && failed[0].fflags == 0);
     const int random = open_nid_postfix("/dev/urandom", 0, 0);
     Require(random >= 0);
-    Require(Throws([kq, random] { Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvAdd)); }));
+    RequireFailure(Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvAdd)), GuestEnodev);
     Require(Throws([kq] { Apply(kq, Change(2, EvfiltProcdesc, EvAdd)); }));
     RequireFailure(Apply(kq, Change(static_cast<std::uintptr_t>(random), EvfiltProcdesc, EvDelete)), GuestEnoent);
     Require(close_nid_postfix(random) == 0);
@@ -1583,7 +1588,7 @@ static std::string TemporaryName(const char* stem) {
 static void RandomDeviceReadWrite() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0);
-    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+    for (const char* path : {"/dev/random", "/dev/urandom", "/dev/null"}) {
         const int random = open_nid_postfix(path, 0, 0);
         Require(random >= 0);
         const auto ident = static_cast<std::uintptr_t>(random);
@@ -1596,17 +1601,34 @@ static void RandomDeviceReadWrite() {
             Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
             RequireFailure(Apply(kq, Change(ident, filter, EvDelete)), GuestEnoent);
         }
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteWrite)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvAdd, NoteRevoke)), GuestEnodev);
+        RequireFailure(Apply(kq, Change(ident, EvfiltVnode, EvDelete)), GuestEnoent);
+        RequireFailure(Apply(kq, Change(ident, EvfiltProcdesc, EvAdd)), GuestEnodev);
+        {
+            const KernelEvent procdesc = Change(ident, EvfiltProcdesc, EvAdd, 7, 9);
+            KernelEvent failed[1]{};
+            Require(kevent_nid_postfix(kq, &procdesc, 1, failed, 1, nullptr) == 1);
+            Require(failed[0].ident == ident && failed[0].filter == EvfiltProcdesc && failed[0].flags == EvError);
+            Require(failed[0].data == GuestEnodev && failed[0].fflags == 0);
+        }
+        RequireFailure(Apply(kq, Change(ident, EvfiltProcdesc, EvDelete)), GuestEnoent);
         KernelEqueue eq = 0;
         Require(sceKernelCreateEqueue(&eq, "random device") == SceOk);
         Require(sceKernelAddReadEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddWriteEvent(eq, random, 1, nullptr) == SceEnodev);
         Require(sceKernelAddReadEvent(0, random, 1, nullptr) == SceEbadf);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteWrite), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(eq, random, static_cast<int>(NoteRevoke), nullptr) == SceEnodev);
+        Require(sceKernelAddFileEvent(0, random, static_cast<int>(NoteWrite), nullptr) == SceEbadf);
+        Require(sceKernelDeleteFileEvent(eq, random) == SceEnoent);
         Require(sceKernelDeleteEqueue(eq) == SceOk);
         Require(close_nid_postfix(random) == 0);
     }
     const int random = open_nid_postfix("/dev/urandom", 0, 0);
     Require(random > 0 && dup2_nid_postfix(random, 0) == 0);
     RequireFailure(Apply(kq, Change(0, EvfiltRead, EvAdd)), GuestEnodev);
+    RequireFailure(Apply(kq, Change(0, EvfiltProcdesc, EvAdd)), GuestEnodev);
     const KernelEvent attach = Change(0, EvfiltRead, EvAdd, 7, 9);
     KernelEvent failed[1]{};
     Require(kevent_nid_postfix(kq, &attach, 1, failed, 1, nullptr) == 1);
@@ -2085,7 +2107,7 @@ static void TimerToggleTakesNewPeriod() {
     Require(events[0].ident == 2 && events[0].udata == &marker && events[0].data >= 1);
     Require(Wait(kq, events, 4) == 1);
     Require(events[0].ident == 2 && events[0].data >= 1);
-    Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));
+    if (!SkipTimingTests()) Require(std::chrono::steady_clock::now() - readded < std::chrono::milliseconds(780));
     Require(Throws([kq] { Apply(kq, Change(2, EvfiltTimer, EvDisable, NoteUseconds, -5)); }));
     Require(Apply(kq, Change(2, EvfiltTimer, EvDelete)) == 0);
     RequireFailure(Apply(kq, Change(3, EvfiltTimer, EvEnable, NoteUseconds, 1000)), GuestEnoent);

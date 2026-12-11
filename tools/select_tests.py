@@ -346,9 +346,17 @@ def select(graph, changed, reasons=None):
     if full:
         return None, full
     tests, closures = graph["tests"], {t: set(f) for t, f in graph["closures"].items()}
-    known = set().union(*closures.values(), *(t["arguments"] for t in tests.values()))
     files = set(changed)
-    dirs = tuple(f.rpartition("/")[0] + "/" for f in changed if "/" in f and (LOCAL.search(f) or f not in known))
+    unknown = {path for path in files if "/" in path and not LOCAL.search(path)}
+    for scope in closures.values():
+        if not unknown:
+            break
+        unknown.difference_update(unknown & scope)
+    for test in tests.values():
+        if not unknown:
+            break
+        unknown.difference_update(test["arguments"])
+    dirs = tuple(f.rpartition("/")[0] + "/" for f in changed if "/" in f and (LOCAL.search(f) or f in unknown))
     affected = {target for target, scope in closures.items()
                 if not files.isdisjoint(scope) or (dirs and any(path.startswith(dirs) for path in scope))}
     picked = set()

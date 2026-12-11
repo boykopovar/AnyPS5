@@ -550,6 +550,7 @@ class Check:
         for path, lines in self.files(lambda p: is_debt(p.as_posix())):
             entry_lines = {start + offset for start, entry in debt_entries(self.show(path)).items() for offset in range(len(entry.split("\n")))}
             for number, text in lines:
+                text = text.removesuffix("\r")
                 if long_debt_entry(text):
                     self.report("debt-length", path, number, f"{len(text)} characters")
                 for label in debt_labels(text) if number in entry_lines else []:
@@ -754,7 +755,7 @@ class Check:
             self.report("pr-title", "", 0, title)
         if not check_body:
             return
-        body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
+        body = re.sub(r"<!--.*?-->", "", (body or "").lstrip("\ufeff"), flags=re.S)
         sections = dict(zip(SECTION.findall(body), SECTION.split(body)[2::2]))
         for name in ("What", "Tested", "Checklist"):
             if name not in sections:

@@ -3062,6 +3062,7 @@ static std::int64_t MessageLength(const GuestMsghdr* message) {
 constexpr int GuestControlCloseOnExec = 0x40000;
 constexpr int GuestSocketLevel = 0xffff;
 constexpr int GuestRights = 1;
+constexpr int GuestMonotonicTime = 6;
 constexpr int GuestControlTruncated = 0x20;
 constexpr std::size_t GuestControlHeader = 16;
 constexpr std::size_t MostPassedDescriptors = 253;
@@ -3091,6 +3092,7 @@ int PassedDescriptors(const GuestMsghdr& message, std::vector<int>& descriptors,
         std::memcpy(&level, control + at + 4, sizeof(level));
         std::memcpy(&type, control + at + 8, sizeof(type));
         if (level != GuestSocketLevel || length > left || length < GuestControlHeader) return 22;
+        if (type < GuestRights || type > GuestMonotonicTime) return 22;
         if (type != GuestRights) throw std::runtime_error("sendmsg: control message type " + std::to_string(type) + " is not implemented");
         const std::size_t count = (length - GuestControlHeader) / sizeof(int);
         for (std::size_t index = 0; index < count; ++index) {
