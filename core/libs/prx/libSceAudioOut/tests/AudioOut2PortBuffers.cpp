@@ -531,8 +531,9 @@ void TestPcmTraceFile(const std::string& mode) {
     } else {
         Require(!std::filesystem::exists(path));
     }
-    std::filesystem::remove(path);
-    std::filesystem::remove(root);
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    std::filesystem::remove(root, ignored);
 }
 
 }
