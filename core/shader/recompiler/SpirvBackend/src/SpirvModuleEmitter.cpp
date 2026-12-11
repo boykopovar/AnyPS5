@@ -403,7 +403,7 @@ std::uint32_t EmitSubF32PreservingDenorms(SpirvEmitterState& state, std::uint32_
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
     const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
-    if (!state.float32FlushToZero) {
+    if (!state.program.Metadata().directedF32Interpolation || (state.float32DenormPreserve && !state.float32FlushToZero)) {
         return rawBits;
     }
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);

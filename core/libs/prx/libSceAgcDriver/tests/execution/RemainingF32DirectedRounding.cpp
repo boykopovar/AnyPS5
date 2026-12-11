@@ -357,7 +357,7 @@ void RunLegacyMatrix(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Sp
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     const std::uint32_t codeRound = runtimeMode ? 0u : rounding;
     for (const std::uint32_t denorm : {0u, 1u, 2u, 3u}) {
-        if ((denorm == 1u || denorm == 2u) && (!target.float32DenormPreserve || target.float32FlushToZero)) continue;
+        if (denorm != 0u && (!target.float32DenormPreserve || (denorm != 3u && target.float32FlushToZero))) continue;
         for (const bool ieee : {false, true}) {
             for (const bool dx10Clamp : {false, true}) {
                 if (runtimeMode && (denorm != 0u && denorm != 3u)) continue;

@@ -48,6 +48,7 @@ ExportFlags TranslationContext::addExportInfo(const RdnaInstruction& inst) {
 }
 
 void TranslationContext::interpolateF32(const RdnaInstruction& inst, std::uint32_t deltaParameter, IrValue& addend) {
+    if (directedF32Rounding()) program.Metadata().directedF32Interpolation = true;
     auto& rawDelta = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(deltaParameter)});
     IrValue& delta = ir.BitCastF32(flushF32Denormal(IrU32(rawDelta)).Value());
     IrValue& coordinate = *readOperand(inst.source0, IrType::F32);
