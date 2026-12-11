@@ -1938,6 +1938,42 @@ static void CheckFixedReservationChecksAfterTheLeaseWait() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page) == 0);
 }
 
+static bool reservationWaited = false;
+
+static bool RecordTheReservationWait(std::uintptr_t, std::size_t) {
+    reservationWaited = true;
+    reservationPin.clear();
+    return true;
+}
+
+static void CheckNoOverwriteReservationOverALeasedMappingRefusesWithoutWaiting() {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+    void* flexible = base + page;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base + page);
+    base[page] = 0x47;
+    reservationWaited = false;
+    reservationPin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&RecordTheReservationWait);
+    int result = 0;
+    bool threw = false;
+    void* fixed = base;
+    try {
+        result = sceKernelReserveVirtualRange(&fixed, page * 2, 0x90, 0);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    reservationPin.clear();
+    Require(!reservationWaited && !threw && result == SCE_KERNEL_ERROR_ENOMEM && fixed == base);
+    VirtualQueryInfo kept{};
+    Require(sceKernelVirtualQuery(base + page, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && base[page] == 0x47);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page), page) == 0);
+}
+
 static void CheckHintInsideReservation() {
     constexpr std::size_t page = 0x4000;
     void* reserved = nullptr;
@@ -3374,6 +3410,556 @@ static void RequireResidentMapping(const void* address) {
     Require(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
 }
 #endif
+
+using HeldRanges = std::vector<std::shared_ptr<const GuestAllocations::Range>>;
+
+struct NeighbourPin {
+    std::uint64_t source = 0;
+    std::uint64_t neighbour = 0;
+    HeldRanges held;
+    int rounds = 0;
+};
+
+static NeighbourPin* neighbourPin = nullptr;
+
+static HeldRanges RangesAt(const GuestAllocations::Lease& lease, std::uint64_t address) {
+    HeldRanges held;
+    for (const auto& range : lease) {
+        if (address >= range->address && address < range->address + range->bytes) held.push_back(range);
+    }
+    return held;
+}
+
+static HeldRanges LeaseRangeAt(std::uint64_t address) {
+    return RangesAt(GuestAllocations::GuestAllocationsAcquire_nid_postfix(), address);
+}
+
+static bool LeaseBothSidesEveryRound(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    ++state.rounds;
+    state.held = LeaseRangeAt(state.source);
+    const auto more = LeaseRangeAt(state.neighbour);
+    state.held.insert(state.held.end(), more.begin(), more.end());
+    return true;
+}
+
+#ifdef _WIN32
+static bool MovePinToTheRunNeighbour(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    state.held = state.rounds++ == 0 ? LeaseRangeAt(state.neighbour) : HeldRanges{};
+    return true;
+}
+#endif
+
+static void CheckFixedRemapKeepsTheTargetRunOutOfLeasesDuringTheAliasWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page * 2, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, sourcePhys, 0) == 0);
+    auto* neighbour = static_cast<unsigned char*>(target) + page;
+    Require(sceKernelMprotect(neighbour, page, 1) == 0);
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    Require(GuestArena::GuestArenaResidentSpan_nid_postfix(reinterpret_cast<std::uintptr_t>(target), page, &begin, &end) && begin == reinterpret_cast<std::uintptr_t>(target) && end == begin + page * 2);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(source);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(neighbour);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&MovePinToTheRunNeighbour);
+    void* fixed = target;
+    const auto result = sceKernelMapDirectMemory(&fixed, page, 3, 0x10, sourcePhys, 0);
+    const bool pinnedAfterRemap = !state.held.empty();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(result == 0 && fixed == target);
+    Require(!pinnedAfterRemap);
+    Require(state.rounds == 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page * 2) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page) == 0);
+#endif
+}
+
+#ifdef _WIN32
+static bool KeepThePinOnTheRunNeighbour(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) state.held = RangesAt(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix(), state.neighbour);
+    return false;
+}
+#endif
+
+static void CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page * 2, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, sourcePhys, 0) == 0);
+    auto* neighbour = static_cast<unsigned char*>(target) + page;
+    Require(sceKernelMprotect(neighbour, page, 1) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(source);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(neighbour);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&KeepThePinOnTheRunNeighbour);
+    void* fixed = target;
+    bool failed = false;
+    try {
+        sceKernelMapDirectMemory(&fixed, page, 3, 0x10, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    auto current = LeaseRangeAt(state.neighbour);
+    const bool sameObject = state.held.size() == 1 && current.size() == 1 && current[0] == state.held[0];
+    state.held.clear();
+    current.clear();
+    Require(failed);
+    Require(state.rounds >= 1);
+    Require(sameObject);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page * 2) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page) == 0);
+#endif
+}
+
+static void CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page * 2, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page * 2, 3, 0, sourcePhys, 0) == 0);
+    static_cast<volatile unsigned char*>(target)[8] = 0x5a;
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target) + page, page) == 0);
+    auto held = LeaseRangeAt(reinterpret_cast<std::uintptr_t>(source));
+    Require(!held.empty());
+    void* fixed = target;
+    bool failed = false;
+    try {
+        sceKernelMapDirectMemory(&fixed, page * 2, 3, 0x10, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        failed = true;
+    }
+    held.clear();
+    Require(failed);
+    MEMORY_BASIC_INFORMATION info{};
+    Require(VirtualQuery(target, &info, sizeof(info)) == sizeof(info));
+    Require(info.State == MEM_COMMIT);
+    Require(static_cast<volatile unsigned char*>(target)[8] == 0x5a);
+    Require(LeaseRangeAt(reinterpret_cast<std::uintptr_t>(target)).size() == 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page * 2) == 0);
+#endif
+}
+
+static void CheckNoOverwriteConflictRefusesWithoutWaitingForAliases() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t targetPhys = 0;
+    std::int64_t sourcePhys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &targetPhys) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &sourcePhys) == 0);
+    void* target = nullptr;
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&target, page, 3, 0, targetPhys, 0) == 0);
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, sourcePhys, 0) == 0);
+    auto held = LeaseRangeAt(reinterpret_cast<std::uintptr_t>(source));
+    Require(!held.empty());
+    void* fixed = target;
+    int result = 0;
+    bool threw = false;
+    try {
+        result = sceKernelMapDirectMemory(&fixed, page, 3, 0x90, sourcePhys, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    held.clear();
+    Require(!threw);
+    Require(result == SCE_KERNEL_ERROR_ENOMEM);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(targetPhys, page) == 0);
+    Require(sceKernelReleaseDirectMemory(sourcePhys, page) == 0);
+#endif
+}
+
+#ifdef _WIN32
+static unsigned char* MapFlexiblePageGapAndSplitRun(std::int64_t& phys) {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 4, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
+    void* flexible = base;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == base);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &phys) == 0);
+    void* run = base + page * 2;
+    Require(sceKernelMapDirectMemory(&run, page * 2, 3, 0x10, phys, 0) == 0 && run == base + page * 2);
+    Require(sceKernelMprotect(base + page * 3, page, 1) == 0);
+    std::uintptr_t begin = 0;
+    std::uintptr_t end = 0;
+    Require(GuestArena::GuestArenaResidentSpan_nid_postfix(reinterpret_cast<std::uintptr_t>(base), page * 3, &begin, &end));
+    Require(begin == reinterpret_cast<std::uintptr_t>(base + page * 2) && end == begin + page * 2);
+    return base;
+}
+
+template <typename Call>
+static void RequireTheCallFinishesWhileWorkersLeaseAcrossTheRunEdge(unsigned char* base, const Call& call) {
+    constexpr std::size_t page = 0x4000;
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(base);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(base + page * 3);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&LeaseBothSidesEveryRound);
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    const bool pinnedAfterCall = !state.held.empty();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(!threw);
+    Require(!pinnedAfterCall);
+    Require(state.rounds == 1);
+}
+#endif
+
+static void CheckMunmapFinishesWhileWorkersLeaseAcrossTheRunEdge() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* base = MapFlexiblePageGapAndSplitRun(phys);
+    int result = -1;
+    RequireTheCallFinishesWhileWorkersLeaseAcrossTheRunEdge(base, [&] { result = sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 3); });
+    Require(result == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base + page * 3), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
+}
+
+static void CheckFixedReservationFinishesWhileWorkersLeaseAcrossTheRunEdge() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* base = MapFlexiblePageGapAndSplitRun(phys);
+    void* fixed = base;
+    int result = -1;
+    RequireTheCallFinishesWhileWorkersLeaseAcrossTheRunEdge(base, [&] { result = sceKernelReserveVirtualRange(&fixed, page * 3, 0x10, 0); });
+    Require(result == 0 && fixed == base);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 4) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
+}
+
+static unsigned char* MapTwoDirectPagesAroundAGap(std::int64_t& phys) {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 3, 0, 0) == 0);
+    auto* first = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 3) == 0);
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &phys) == 0);
+    void* mapped = first;
+    Require(sceKernelMapDirectMemory(&mapped, page, 3, 0x10, phys, 0) == 0 && mapped == first);
+    mapped = first + page * 2;
+    Require(sceKernelMapDirectMemory(&mapped, page, 3, 0x10, phys + page, 0) == 0 && mapped == first + page * 2);
+    return first;
+}
+
+static int ProtectionAt(const void* address) {
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(address, 0, &info, sizeof(info)) == 0);
+    return info.protection;
+}
+
+template <typename Waiter>
+static NeighbourPin PinTheSecondSpanAndProtect(unsigned char* first, Waiter waiter, int& result, bool& threw) {
+    constexpr std::size_t page = 0x4000;
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(first);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(first + page * 2);
+    state.held = LeaseRangeAt(state.neighbour);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(waiter);
+    try {
+        result = sceKernelMprotect(first, page * 3, 1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    return state;
+}
+
+static void CheckMprotectFinishesWhileWorkersLeaseEverySpan() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* first = MapTwoDirectPagesAroundAGap(phys);
+    int result = -1;
+    bool threw = false;
+    auto state = PinTheSecondSpanAndProtect(first, &LeaseBothSidesEveryRound, result, threw);
+    const bool pinnedAfterCall = !state.held.empty();
+    state.held.clear();
+    Require(!threw && result == 0);
+    Require(!pinnedAfterCall);
+    Require(state.rounds == 1);
+    Require(ProtectionAt(first) == 1 && ProtectionAt(first + page * 2) == 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 3) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+}
+
+static bool KeepTheSecondSpanLeased(std::uintptr_t, std::size_t) {
+    ++neighbourPin->rounds;
+    return false;
+}
+
+static void CheckMprotectWhosePinWaitFailsChangesNoSpan() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* first = MapTwoDirectPagesAroundAGap(phys);
+    int result = -1;
+    bool threw = false;
+    auto state = PinTheSecondSpanAndProtect(first, &KeepTheSecondSpanLeased, result, threw);
+    state.held.clear();
+    Require(threw);
+    Require(state.rounds >= 1);
+    Require(ProtectionAt(first) == 3 && ProtectionAt(first + page * 2) == 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page * 3) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+}
+
+static bool UnmapTheFirstSpanWhileTheSecondWaits(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) {
+        state.held.clear();
+        Require(sceKernelMunmap(state.source, 0x4000) == 0);
+    }
+    return true;
+}
+
+static void CheckMprotectRebuildsItsSpansAfterTheWait() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    auto* first = MapTwoDirectPagesAroundAGap(phys);
+    int result = -1;
+    bool threw = false;
+    auto state = PinTheSecondSpanAndProtect(first, &UnmapTheFirstSpanWhileTheSecondWaits, result, threw);
+    state.held.clear();
+    Require(state.rounds == 1);
+    Require(!threw && result == 0);
+    VirtualQueryInfo gone{};
+    Require(sceKernelVirtualQuery(first, 0, &gone, sizeof(gone)) != 0);
+    Require(ProtectionAt(first + page * 2) == 1);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first + page * 2), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+}
+
+static void CheckReleaseFinishesWhileWorkersLeaseEveryView() {
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 3, 0, 0) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(range), page * 3) == 0);
+    void* first = range;
+    void* second = static_cast<unsigned char*>(range) + page * 2;
+    Require(sceKernelMapDirectMemory(&first, page, 3, 0x10, phys, 0) == 0 && first == range);
+    Require(sceKernelMapDirectMemory(&second, page, 3, 0x10, phys, 0) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(first);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(second);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&LeaseBothSidesEveryRound);
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelReleaseDirectMemory(phys, page);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    const bool pinnedAfterCall = !state.held.empty();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(!threw && result == 0);
+    Require(!pinnedAfterCall);
+    Require(state.rounds == 1);
+    Require(LeaseRangeAt(state.source).empty() && LeaseRangeAt(state.neighbour).empty());
+}
+
+static bool UnmapTheTargetTailWhileTheMapWaits(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) {
+        state.held.clear();
+        Require(sceKernelMunmap(state.neighbour, 0x4000) == 0);
+    }
+    return true;
+}
+
+static void CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait() {
+    constexpr std::size_t page = 0x4000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, page * 2, 0, 0) == 0);
+    auto* base = static_cast<unsigned char*>(range);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+    void* flexible = base;
+    Require(sceKernelMapFlexibleMemory(&flexible, page * 2, 3, 0x10) == 0 && flexible == base);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(base);
+    state.neighbour = reinterpret_cast<std::uintptr_t>(base + page);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&UnmapTheTargetTailWhileTheMapWaits);
+    void* fixed = base;
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelMapNamedSystemFlexibleMemory(&fixed, page * 2, 3, 0x10, "remap");
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(state.rounds == 1);
+    Require(!threw && result == 0 && fixed == base);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(base + page, 0, &info, sizeof(info)) == 0 && info.protection == 3);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(base), page * 2) == 0);
+}
+
+#ifdef _WIN32
+static unsigned char* hintTarget = nullptr;
+
+static bool MapIntoTheHintedReservationWhileTheAliasWaits(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) {
+        state.held.clear();
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(hintTarget), 0x4000) == 0);
+        void* flexible = hintTarget;
+        Require(sceKernelMapFlexibleMemory(&flexible, 0x4000, 3, 0x10) == 0 && flexible == hintTarget);
+        hintTarget[0] = 0x5c;
+    }
+    return true;
+}
+
+static bool ReplaceTheAliasWithALeasedMapping(std::uintptr_t, std::size_t) {
+    auto& state = *neighbourPin;
+    if (state.rounds++ == 0) {
+        state.held.clear();
+        Require(sceKernelMunmap(state.source, 0x4000) == 0);
+        void* reused = reinterpret_cast<void*>(state.source);
+        Require(sceKernelMapFlexibleMemory(&reused, 0x4000, 3, 0x10) == 0 && reused == reinterpret_cast<void*>(state.source));
+        state.held = RangesAt(GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix(), state.source);
+        Require(!state.held.empty());
+    }
+    return true;
+}
+#endif
+
+static void CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* alias = nullptr;
+    Require(sceKernelMapDirectMemory(&alias, page, 3, 0, phys, 0) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(alias);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&ReplaceTheAliasWithALeasedMapping);
+    void* mapped = nullptr;
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelMapDirectMemory(&mapped, page, 3, 0, phys, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(state.rounds == 1);
+    Require(!threw && result == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(alias), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+#endif
+}
+
+static void CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait() {
+#ifdef _WIN32
+    constexpr std::size_t page = 0x4000;
+    void* reserved = nullptr;
+    Require(sceKernelReserveVirtualRange(&reserved, page, 0, 0) == 0);
+    hintTarget = static_cast<unsigned char*>(reserved);
+    std::int64_t phys = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
+    void* source = nullptr;
+    Require(sceKernelMapDirectMemory(&source, page, 3, 0, phys, 0) == 0);
+    NeighbourPin state;
+    state.source = reinterpret_cast<std::uintptr_t>(source);
+    state.held = LeaseRangeAt(state.source);
+    Require(!state.held.empty());
+    neighbourPin = &state;
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&MapIntoTheHintedReservationWhileTheAliasWaits);
+    void* hinted = hintTarget;
+    int result = -1;
+    bool threw = false;
+    try {
+        result = sceKernelMapDirectMemory(&hinted, page, 3, 0, phys, 0);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    neighbourPin = nullptr;
+    state.held.clear();
+    Require(state.rounds == 1);
+    Require(!threw && result == 0 && hinted != hintTarget);
+    VirtualQueryInfo info{};
+    Require(sceKernelVirtualQuery(hintTarget, 0, &info, sizeof(info)) == 0 && info.is_flexible && hintTarget[0] == 0x5c);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(hinted), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(hintTarget), page) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(source), page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, page) == 0);
+    hintTarget = nullptr;
+#endif
+}
 
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
 #ifdef _WIN32
@@ -5781,6 +6367,7 @@ int main(int argc, char** argv) {
     CheckFixedVirtualReservation();
     CheckFixedReservationOverPartlyMappedRange();
     CheckFixedReservationChecksAfterTheLeaseWait();
+    CheckNoOverwriteReservationOverALeasedMappingRefusesWithoutWaiting();
     CheckReservedRangeIsNotCommitted();
     CheckHintInsideReservation();
     CheckAlignedHintInsideReservation();
@@ -5835,6 +6422,19 @@ int main(int argc, char** argv) {
     CheckMtypeprotectLeavesAReplacementAllocation();
     CheckReleaseOfManyViewsScalesLinearly();
     CheckPinnedRangeIsLeftOutOfNewLeases();
+    CheckFixedRemapKeepsTheTargetRunOutOfLeasesDuringTheAliasWait();
+    CheckFailedFixedRemapKeepsTheLeasedNeighbourVisible();
+    CheckFixedMapWhoseAliasWaitFailsKeepsTheOverlap();
+    CheckNoOverwriteConflictRefusesWithoutWaitingForAliases();
+    CheckMunmapFinishesWhileWorkersLeaseAcrossTheRunEdge();
+    CheckFixedReservationFinishesWhileWorkersLeaseAcrossTheRunEdge();
+    CheckMprotectFinishesWhileWorkersLeaseEverySpan();
+    CheckMprotectWhosePinWaitFailsChangesNoSpan();
+    CheckMprotectRebuildsItsSpansAfterTheWait();
+    CheckReleaseFinishesWhileWorkersLeaseEveryView();
+    CheckFixedSystemFlexibleMapOverAnAllocationShrunkDuringTheWait();
+    CheckDirectMapHintLeavesAMappingMadeDuringTheAliasWait();
+    CheckDirectMapStopsWaitingForAnAliasUnmappedDuringTheWait();
     CheckBreakingAResidentRunKeepsConcurrentAccesses();
     CheckRemappedDirectMemoryIsChargedOnce();
     CheckFixedRemapReprotectsHost();
