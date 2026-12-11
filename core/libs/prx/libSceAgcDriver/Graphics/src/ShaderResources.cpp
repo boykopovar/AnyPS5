@@ -620,10 +620,13 @@ bool GuestWritesQueuedIn(std::uint64_t address, std::size_t bytes) {
     return recorder != nullptr && recorder->GuestWritesPendingIn(address, bytes);
 }
 
-std::optional<bool> TakePrecompared(std::uint64_t serial) {
+std::atomic<void (*)()> precompareHookForTest{nullptr};
+
+std::optional<bool> TakePrecompared(std::uint64_t serial, std::uint64_t address, std::size_t bytes) {
     auto& precompared = Precompared();
     if (precompared.equal.empty()) return std::nullopt;
-    if (StorageTexture::PendingSerial() != precompared.pendingSerial) {
+    const bool ranged = !RuntimeSwitches::Set(RuntimeSwitch::NoPendingRangeProof);
+    if (!ranged && StorageTexture::PendingSerial() != precompared.pendingSerial) {
         precompared.equal.clear();
         return std::nullopt;
     }
@@ -631,6 +634,7 @@ std::optional<bool> TakePrecompared(std::uint64_t serial) {
     if (found == precompared.equal.end()) return std::nullopt;
     const bool equal = found->second;
     precompared.equal.erase(found);
+    if (ranged && !StorageTexture::PendingUnchangedOver(precompared.pendingSerial, address, bytes)) return std::nullopt;
     return equal;
 }
 
@@ -712,6 +716,7 @@ void PrecompareLookups(std::span<const PrecompareCandidate> candidates) {
         if (equal[index] != 2u) precompared.equal[jobs[index].serial] = equal[index] == 1u;
     }
     TextureCounts().precompared.fetch_add(jobs.size(), std::memory_order_relaxed);
+    if (const auto hook = precompareHookForTest.load(std::memory_order_acquire)) hook();
 }
 
 thread_local std::uint64_t sampledLookupKeyScans = 0;
@@ -1446,7 +1451,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (Recorder::SnapshotWriteOverlaps(address, bytes)) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::TextureCompare);
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
-                if (const auto known = TakePrecompared(it->serial); known.has_value() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !GuestWritesQueuedIn(address, bytes)) {
+                if (const auto known = TakePrecompared(it->serial, address, bytes); known.has_value() && !Recorder::SnapshotWriteOverlaps(address, bytes) && !GuestWritesQueuedIn(address, bytes)) {
                     GuestMemory::FlushGpuWrites(address, bytes);
                     if (digested) counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
                     counters.precompareUsed.fetch_add(1, std::memory_order_relaxed);
@@ -8117,6 +8122,10 @@ std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint6
         length += std::snprintf(text + length, sizeof(text) - static_cast<std::size_t>(length), "%s %s %llu %.1f MiB", miss == 0 ? "; storage view beside, by why the other image is no view of it:" : ",", misses[miss], static_cast<unsigned long long>(summary.missImages[miss]), mib(summary.misses[miss]));
     }
     return std::string(text, length > 0 ? std::min(static_cast<std::size_t>(length), sizeof(text) - 1u) : 0u);
+}
+
+void SetPrecompareHookForTest(void (*hook)()) {
+    precompareHookForTest.store(hook, std::memory_order_release);
 }
 
 ImageTableReuseCounts ImageTableReuses() {

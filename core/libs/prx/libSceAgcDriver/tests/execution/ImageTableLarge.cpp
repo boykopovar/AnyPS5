@@ -276,6 +276,73 @@ void Run(AgcDriver::VulkanDevice& device, bool parallel, bool loose) {
     Sample(device, changed, 47, block.Texels(47), "the other written entry");
 }
 
+std::uint64_t MoveAddress = 0;
+std::uint64_t MoveBytes = 0;
+bool MoveUnranged = false;
+bool MoveFired = false;
+
+void MoveDuringPass() {
+    MoveFired = true;
+    if (MoveUnranged) AgcDriver::Graphics::StorageTexture::BumpPendingSerial();
+    else if (MoveBytes != 0) AgcDriver::Graphics::StorageTexture::BumpPendingSerial(MoveAddress, MoveBytes);
+}
+
+void PendingMoveRun(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::RuntimeSwitch;
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoParallelTableCompare, false);
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPendingRangeProof, false);
+    std::printf("image table large: pending registry moves between the compare ahead and the lookups\n");
+    GuestBlock block(true);
+    for (std::uint32_t texture = 0; texture < Records + Spare; ++texture) Fill(block, texture, 0.25f);
+    for (std::uint32_t texture = 0; texture < Records; ++texture) {
+        SetRecord(block, texture, texture);
+        Keys[texture] = texture;
+    }
+    const auto srt = Buffer(block.Table(), Records * Stride);
+    const auto keys = Buffer(Keys.data(), Records * static_cast<std::uint32_t>(sizeof(std::uint32_t)));
+    std::copy(srt.begin(), srt.end(), Srt.begin());
+    std::copy(keys.begin(), keys.end(), Srt.begin() + 4);
+    const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    std::copy(output.begin(), output.end(), Srt.begin() + 8);
+    const auto result = Compile(device, block);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Sample(device, result, 5, block.Texels(5), "pending moves: the first dispatch over the table");
+    std::uint32_t record = 9;
+    const auto step = [&](const std::string& what, std::uint64_t address, std::uint64_t bytes, bool unranged) {
+        MoveAddress = address;
+        MoveBytes = bytes;
+        MoveUnranged = unranged;
+        MoveFired = false;
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        AgcDriver::Graphics::SetPrecompareHookForTest(&MoveDuringPass);
+        const auto measured = Sample(device, result, record, block.Texels(record), "pending moves: " + what);
+        AgcDriver::Graphics::SetPrecompareHookForTest(nullptr);
+        record = record == 9 ? 11 : 9;
+        Require(MoveFired, "image table large: pending moves: the compare ahead never ran for " + what);
+        return measured;
+    };
+    const auto baseline = step("no move", 0, 0, false);
+    Require(baseline.compared >= Records / 2u && baseline.used >= Records / 2u, "image table large: pending moves: the table build did not compare ahead and use most entries");
+    const auto outside = step("a move far from every texture", AddressOf(Output.data()), sizeof(Output), false);
+    Require(outside.used == baseline.used, "image table large: pending moves: a move far from the table dropped compare results");
+    const std::uint32_t target = 400;
+    const auto begin = AddressOf(block.Texels(target));
+    const auto exact = step("a move over exactly one texture", begin, TextureBytes, false);
+    Require(exact.used + 1u == baseline.used, "image table large: pending moves: a move over exactly one texture did not drop exactly that texture's result");
+    const auto inside = step("a move of one byte inside one texture", begin + TextureBytes / 2u, 1, false);
+    Require(inside.used + 1u == baseline.used, "image table large: pending moves: a one-byte move inside a texture did not drop its result");
+    const auto straddle = step("a move over the last byte of one texture and the first of the next", begin + TextureBytes - 1u, 2, false);
+    Require(straddle.used + 2u == baseline.used, "image table large: pending moves: a move over two neighbouring bytes did not drop exactly the two textures");
+    const auto wide = step("an unranged move", 0, 0, true);
+    Require(wide.used == 0u, "image table large: pending moves: an unranged move kept compare results");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPendingRangeProof, true);
+    const auto killed = step("a move far from every texture with the range proof off", AddressOf(Output.data()), sizeof(Output), false);
+    Require(killed.used == 0u, "image table large: pending moves: with the switch off a move kept compare results");
+    const auto quiet = step("no move with the range proof off", 0, 0, false);
+    Require(quiet.used == baseline.used, "image table large: pending moves: with the switch off results were dropped although nothing moved");
+    AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::NoPendingRangeProof, false);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -291,6 +358,7 @@ int main(int argc, char** argv) {
         for (const bool loose : {false, true}) {
             for (const bool parallel : {true, false}) Run(*device, parallel, loose);
         }
+        PendingMoveRun(*device);
         AgcDriver::Graphics::RuntimeSwitches::Assign(AgcDriver::Graphics::RuntimeSwitch::NoParallelTableCompare, false);
         std::puts("image table large tests passed");
         return 0;
