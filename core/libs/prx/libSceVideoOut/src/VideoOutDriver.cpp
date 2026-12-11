@@ -330,6 +330,7 @@ public:
                     earlier->replaced = true;
                     earlier->ReleaseLocked();
                     queue->parkedSlaveFlips.remove(earlier);
+                    queue->requests.remove(earlier);
                     held.push_back(std::move(earlier));
                 }
                 it = queue->uncapturedSlaveFlips.erase(it);
