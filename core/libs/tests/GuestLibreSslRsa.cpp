@@ -67,6 +67,15 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 static void TestFlags() {
     TestRsaMethod method {};
     TestRsa rsa {};
@@ -78,7 +87,7 @@ static void TestFlags() {
     method.flags = -1;
     Require(RSA_flags_nid_postfix(Rsa(&rsa)) == -1);
     rsa.meth = nullptr;
-    RequireThrows([&] { RSA_flags_nid_postfix(Rsa(&rsa)); });
+    RequireFault([&] { RSA_flags_nid_postfix(Rsa(&rsa)); }, "RSA_flags_nid_postfix");
 }
 
 static int Size(TestBignum* modulus) {
@@ -121,9 +130,9 @@ static void TestSize() {
     RequireThrows([&] { Size(&modulus); });
     modulus.top = 1;
     modulus.d = nullptr;
-    RequireThrows([&] { Size(&modulus); });
-    RequireThrows([] { Size(nullptr); });
-    RequireThrows([] { RSA_size_nid_postfix(nullptr); });
+    RequireFault([&] { Size(&modulus); }, "RSA_size_nid_postfix");
+    RequireFault([] { Size(nullptr); }, "RSA_size_nid_postfix");
+    RequireFault([] { RSA_size_nid_postfix(nullptr); }, "RSA_size_nid_postfix");
 }
 
 constexpr int BignumStaticData = 0x02;
@@ -210,7 +219,7 @@ static void TestFree() {
 
     rsa = RSA_new_nid_postfix();
     rsa->meth = nullptr;
-    RequireThrows([&] { RSA_free_nid_postfix(rsa); });
+    RequireFault([&] { RSA_free_nid_postfix(rsa); }, "RSA_free_nid_postfix");
 }
 
 using Bytes = std::vector<unsigned char>;
@@ -746,14 +755,17 @@ static void TestPublicKeyChecks() {
         Require(RSA_public_decrypt_nid_postfix(6, message.data(), out.data(), key.rsa, 8) == 77 && crypts.calls == 2 && crypts.length == 6);
         method = *defaultMethod;
         method.operations[0] = nullptr;
-        RequireThrows([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
+        RequireFault([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_encrypt_nid_postfix");
+        method.operations[1] = nullptr;
+        RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
         key.rsa->meth = nullptr;
-        RequireThrows([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
+        RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
         key.rsa->meth = defaultMethod;
         key.rsa->e = nullptr;
         RequireThrows([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
     }
-    RequireThrows([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); });
+    RequireFault([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_public_encrypt_nid_postfix");
+    RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
 }
 
 constexpr int DigestSha1 = 64;
@@ -881,10 +893,10 @@ static void TestVerify() {
     method.verify = nullptr;
     Require(Verify(DigestSha256, digest, signature, rsa) == 1 && verifies.calls == 1);
     rsa->meth = nullptr;
-    RequireThrows([&] { Verify(DigestSha256, digest, signature, rsa); });
+    RequireFault([&] { Verify(DigestSha256, digest, signature, rsa); }, "RSA_verify_nid_postfix");
     rsa->flags &= ~RsaFlagSignVerify;
     rsa->meth = defaultMethod;
-    RequireThrows([&] { Verify(DigestSha256, digest, signature, nullptr); });
+    RequireFault([&] { Verify(DigestSha256, digest, signature, nullptr); }, "RSA_verify_nid_postfix");
     RequireThrows([&] { RSA_verify_nid_postfix(DigestSha256, nullptr, 32, signature.data(), 256, rsa); });
     Require(RSA_verify_nid_postfix(DigestSha256, nullptr, 32, tampered.data(), 256, rsa) == 0);
     Require(RSA_verify_nid_postfix(DigestSha256, nullptr, 0, signature.data(), 256, rsa) == 0);

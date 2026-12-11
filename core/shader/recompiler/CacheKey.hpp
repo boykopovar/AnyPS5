@@ -412,6 +412,7 @@ private:
         append(key, value.bindlessImages);
         append(key, value.bindlessFragmentSubgroups);
         append(key, value.twoLaneSpanReadInline);
+        append(key, value.allowBdaLookupUnroll);
     }
 };
 
