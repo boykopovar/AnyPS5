@@ -176,6 +176,8 @@ private:
 void FaultBallotTests(AgcDriver::VulkanDevice& device) {
     auto target = device.Target();
     target.subgroupSize = 32;
+    target.spannedWaves = false;
+    target.spannedAnySubgroup = false;
     GuestBlock guest;
     const std::span<const std::uint32_t> code(FaultAppendCode);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
