@@ -1553,6 +1553,43 @@ void TestGet0ByCertCanonicalIssuer() {
     DrainErrors();
     nameValue->data[6] = 'A';
     FreeCrlValue(modified);
+
+    const auto requireEncodings = [](const LibreSslX509Name* encodedName, const Bytes& der, const Bytes& canonical) {
+        const auto* encodedBuffer = static_cast<const NameBuffer*>(encodedName->bytes);
+        Require(encodedName->modified == 0 && encodedBuffer->length == der.size());
+        Require(std::memcmp(encodedBuffer->data, der.data(), der.size()) == 0);
+        Require(encodedName->canonEnclen == static_cast<int>(canonical.size()));
+        Require(std::memcmp(encodedName->canonEnc, canonical.data(), canonical.size()) == 0);
+    };
+    struct ValueCase {
+        const char* parsed;
+        const char* clean;
+    };
+    for (const ValueCase& valueCase : {ValueCase{"03020780", "03020780"}, ValueCase{"0a03000001", "0a0101"}, ValueCase{"0a0100", "0a0100"}}) {
+        LibreSsl3X509Crl* clean = Parse(BuildCrl(Join({Tlv(0x02, Bytes{0x01}), SignatureAlgorithm(), CommonName(Hex(valueCase.clean)),
+            UtcTime("240101000000Z"), revokedList})));
+        LibreSsl3X509Crl* changed = Parse(CrlWithIssuer(CommonName(Hex(valueCase.parsed))));
+        Require(clean != nullptr && changed != nullptr);
+        LibreSslX509Name* changedName = changed->crl->issuer;
+        auto* changedValue = static_cast<Asn1String*>(reinterpret_cast<LibreSslX509NameEntry*>(changedName->entries->data[0])->value);
+        if (changedValue->type == 3) changedValue->data[0] = 0xff;
+        changedName->modified = 1;
+        Require(LookupWithIssuer(clean, changedName) == 1);
+        requireEncodings(changedName, CommonName(Hex(valueCase.clean)), Join({Bytes{0x31, static_cast<unsigned char>(Hex(valueCase.clean).size() + 7),
+            0x30, static_cast<unsigned char>(Hex(valueCase.clean).size() + 5)}, Oid({0x55, 0x04, 0x03}), Hex(valueCase.clean)}));
+        if (changedValue->type == 3) {
+            changedValue->flags &= ~std::int64_t{0x0f};
+            changedValue->data[0] = 0x80;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 1);
+            changedValue->data[0] = 0x00;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 0);
+            requireEncodings(changedName, CommonName(Hex("030100")), Join({Bytes{0x31, 0x0a, 0x30, 0x08}, Oid({0x55, 0x04, 0x03}), Hex("030100")}));
+        }
+        FreeCrlValue(changed);
+        FreeCrlValue(clean);
+    }
     FreeCrlValue(empty);
     FreeCrlValue(emptyCrl);
     FreeCrlValue(crl);

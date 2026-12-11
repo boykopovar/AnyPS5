@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -869,6 +870,31 @@ void AppendElement(std::vector<unsigned char>& output, unsigned char identifier,
     output.insert(output.end(), content.begin(), content.end());
 }
 
+std::vector<unsigned char> BitStringContent(std::int64_t flags, std::span<const unsigned char> data) {
+    std::size_t length = data.size();
+    int unused = 0;
+    if (flags & BitsLeftFlag) {
+        if (length > 0) unused = static_cast<int>(flags & BitsLeftMask);
+    } else {
+        while (length > 0 && data[length - 1] == 0) --length;
+        if (length > 0) unused = std::countr_zero(static_cast<unsigned>(data[length - 1]));
+    }
+    std::vector<unsigned char> content{static_cast<unsigned char>(unused)};
+    content.insert(content.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(length));
+    if (length > 0) content.back() &= static_cast<unsigned char>(0xff << unused);
+    return content;
+}
+
+std::vector<unsigned char> PositiveIntegerContent(std::span<const unsigned char> data) {
+    std::size_t first = 0;
+    while (first < data.size() && data[first] == 0) ++first;
+    if (first == data.size()) return {0};
+    std::vector<unsigned char> content;
+    if (data[first] & 0x80) content.push_back(0);
+    content.insert(content.end(), data.begin() + static_cast<std::ptrdiff_t>(first), data.end());
+    return content;
+}
+
 std::optional<std::vector<unsigned char>> CanonicalValue(const Asn1String& value) {
     if (value.length < 0) throw std::invalid_argument("X509_CRL: negative name value length");
     if (value.length > 0 && !value.data) throw std::invalid_argument("X509_CRL: null name value data");
@@ -881,14 +907,9 @@ std::optional<std::vector<unsigned char>> CanonicalValue(const Asn1String& value
     } else if (value.type == SequenceType) {
         output.assign(data.begin(), data.end());
     } else if (value.type == BitStringType) {
-        std::vector<unsigned char> content{static_cast<unsigned char>(data.empty() ? 0 : value.flags & BitsLeftMask)};
-        content.insert(content.end(), data.begin(), data.end());
-        AppendElement(output, 0, BitStringType, content);
+        AppendElement(output, 0, BitStringType, BitStringContent(value.flags, data));
     } else if (value.type == EnumeratedType) {
-        std::vector<unsigned char> content;
-        if (data.empty() || data.front() & 0x80) content.push_back(0);
-        content.insert(content.end(), data.begin(), data.end());
-        AppendElement(output, 0, EnumeratedType, content);
+        AppendElement(output, 0, EnumeratedType, PositiveIntegerContent(data));
     } else {
         if (value.type < 0) throw std::invalid_argument("X509_CRL: negative name value type");
         AppendElement(output, 0, static_cast<std::uint64_t>(value.type), data);
