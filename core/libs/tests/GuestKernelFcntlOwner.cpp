@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <source_location>
 
 namespace {
@@ -61,6 +62,8 @@ void Pipes(int process) {
     Require(ioctl_nid_postfix(ends[1], SetGroupRequest, &group) == 0 && IoctlOwner(ends[1]) == -process);
     group = process + 1;
     Require(ioctl_nid_postfix(ends[1], SetGroupRequest, &group) == -1 && Error() == Esrch && IoctlOwner(ends[1]) == -process);
+    constexpr int lowest = std::numeric_limits<int>::min();
+    Require(fcntl_nid_postfix(ends[1], SetOwner, lowest) == 0 && ioctl_nid_postfix(ends[1], GetGroupRequest, &group) == 0 && group == lowest);
     Require(close_nid_postfix(duplicate) == 0 && close_nid_postfix(ends[0]) == 0 && close_nid_postfix(ends[1]) == 0);
 }
 

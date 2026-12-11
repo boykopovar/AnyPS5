@@ -506,7 +506,7 @@ int& PipeOwner(int fd) {
 
 int File::PipeProcessGroup(int fd) {
     std::lock_guard lock(g_mutex);
-    return -PipeOwner(fd);
+    return static_cast<int>(0U - static_cast<std::uint32_t>(PipeOwner(fd)));
 }
 
 static int SetPipeOwner(int fd, int owner) {
