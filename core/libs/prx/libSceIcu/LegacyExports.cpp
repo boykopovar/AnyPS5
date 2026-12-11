@@ -321,10 +321,6 @@ int APS5_VABI _ZNK6icu_6810StringPair7isBogusEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilderD1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_06kWUyne1pI_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -387,10 +383,6 @@ int APS5_VABI _ZNK6icu_6813UnicodeString14getChar32LimitEi_nid_postfix() {
 }
 
 int APS5_VABI ucnv_fromAlgorithmic_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder25addUnicodeLocaleAttributeENS_11StringPieceE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1270,10 +1262,6 @@ int APS5_VABI _ZNK6icu_6813ICUServiceKey12isFallbackOfERKNS_13UnicodeStringE_nid
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder11setLanguageENS_11StringPieceE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_8SDSnWjCMB8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1937,10 +1925,6 @@ int APS5_VABI ucurr_getRoundingIncrementForUsage_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder14setLanguageTagENS_11StringPieceE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_DbYWYOMtcbQ_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -2254,10 +2238,6 @@ int APS5_VABI _ZN6icu_6811ICU_Utility17parseAsciiIntegerERKNS_13UnicodeStringERi
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_6813LocaleBuilder11copyErrorToER10UErrorCode_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_G6zL5dfxfyk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -2312,10 +2292,6 @@ int APS5_VABI _ZN6icu_6816ReorderingBuffer4initEiR10UErrorCode_nid_postfix() {
 }
 
 int APS5_VABI _ZN6icu_6810UnicodeSet14ensureCapacityEi_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder15clearExtensionsEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -2418,10 +2394,6 @@ int APS5_VABI _ZN6icu_685Edits8Iterator31sourceIndexFromDestinationIndexEiR10UEr
 }
 
 int APS5_VABI _ZNK6icu_6810Normalizer8hashCodeEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder28removeUnicodeLocaleAttributeENS_11StringPieceE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -2727,10 +2699,6 @@ int APS5_VABI sceIcuLegacyUnknown_K_plus_wRE7USXXg_nid_no_patch() {
 APS5_EXPORT("K+wRE7USXXg", sceIcuLegacyUnknown_K_plus_wRE7USXXg_nid_no_patch);
 
 int APS5_VABI _ZN6icu_6810Normalizer8previousEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder10setVariantENS_11StringPieceE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -3332,10 +3300,6 @@ int APS5_VABI sceIcuLegacyUnknown_PklK_minus_cEJBgM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("PklK-cEJBgM", sceIcuLegacyUnknown_PklK_minus_cEJBgM_nid_no_patch);
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder9setScriptENS_11StringPieceE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN6icu_6812ResourceSinkD1Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -4150,10 +4114,6 @@ int APS5_VABI sceIcuLegacyUnknown_XKq967nGz3k_nid_no_patch() {
 }
 APS5_EXPORT("XKq967nGz3k", sceIcuLegacyUnknown_XKq967nGz3k_nid_no_patch);
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder5clearEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_XNUmN6q2chw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -4444,10 +4404,6 @@ int APS5_VABI _ZNK6icu_6822UCharCharacterIterator8hashCodeEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder9setRegionENS_11StringPieceE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_aRlIwBiVVwk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -4467,10 +4423,6 @@ int APS5_VABI utrace_functionName_nid_postfix() {
 }
 
 int APS5_VABI _ZNK6icu_6814ResourceBundle17getDynamicClassIDEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilderD0Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -5409,10 +5361,6 @@ int APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKNS_13UnicodeStringE_nid_po
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder23setUnicodeLocaleKeywordENS_11StringPieceES1__nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_6810UnicodeSeteqERKS0__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5652,10 +5600,6 @@ int APS5_VABI _ZN6icu_6810AppendableD0Ev_nid_postfix() {
 }
 
 int APS5_VABI _ZN6icu_6810UCharsTrie15findUniqueValueEPKDsaRi_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder12setExtensionEcNS_11StringPieceE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -5973,10 +5917,6 @@ int APS5_VABI _ZN6icu_6817CanonicalIteratorD2Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilder9setLocaleERKNS_6LocaleE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_6822UCharCharacterIteratoraSERKS0__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6053,10 +5993,6 @@ int APS5_VABI _ZN6icu_6816ICULocaleService16registerInstanceEPNS_7UObjectERKNS_6
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813LocaleBuilderC1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6083,10 +6019,6 @@ int APS5_VABI sceIcuLegacyUnknown_nsQsk5TUH2M_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("nsQsk5TUH2M", sceIcuLegacyUnknown_nsQsk5TUH2M_nid_no_patch);
-
-int APS5_VABI _ZN6icu_6813LocaleBuilderC2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN6icu_6812ByteSinkUtil12appendChangeEPKhS2_PKDsiRNS_8ByteSinkEPNS_5EditsER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -6325,18 +6257,10 @@ int APS5_VABI sceIcuLegacyUnknown_q6_plus_BMQkDeq4_nid_no_patch() {
 }
 APS5_EXPORT("q6+BMQkDeq4", sceIcuLegacyUnknown_q6_plus_BMQkDeq4_nid_no_patch);
 
-int APS5_VABI _ZN6icu_6813LocaleBuilderD2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_q6fbcLPayIo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("q6fbcLPayIo", sceIcuLegacyUnknown_q6fbcLPayIo_nid_no_patch);
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder5buildER10UErrorCode_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI sceIcuLegacyUnknown_qDaMG0PKU_plus_8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -7029,10 +6953,6 @@ APS5_VABI UVoidFunction* uprv_dlsym_func_nid_postfix(void* libHandle, const char
 }
 
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EED2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_6813LocaleBuilder18copyExtensionsFromERKNS_6LocaleER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
