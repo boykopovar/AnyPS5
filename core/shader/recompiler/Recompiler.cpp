@@ -367,7 +367,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         }
         dumpIr("fold");
 
-        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize);
+        const auto readLaneStats = readLaneEliminator.Eliminate(program, translateOptions.waveSize, HostSubgroupSize(request));
         if (readLaneStats.rewrittenReads != 0u) {
             constantFolder.Fold(program);
             deadCodeEliminator.RemoveIdentities(program);
