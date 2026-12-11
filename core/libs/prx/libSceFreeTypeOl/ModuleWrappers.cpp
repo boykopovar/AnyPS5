@@ -47,6 +47,14 @@ FREETYPEOL_STUB("4to3tThESn0", sceFreeTypeOlFtaSupportFormatBdf)
 FREETYPEOL_STUB("2D3H+1nhwqQ", sceFreeTypeOlFtaSupportFormatPcf)
 FREETYPEOL_STUB("upeKra1FaQk", sceFreeTypeOlFtaSupportFormatPfr)
 FREETYPEOL_STUB("Yu7mmGCjSYM", sceFreeTypeOlFtaSupportFormatWinFonts)
+FREETYPEOL_STUB("JuzrPZClLew", sceFreeTypeOlFtaSupportFormatCid)
+FREETYPEOL_STUB("sylevnx-fqk", sceFreeTypeOlFtaSupportFormatOpenType)
+FREETYPEOL_STUB("0RSuGozMl9o", sceFreeTypeOlFtaSupportFormatOpenTypeOtf)
+FREETYPEOL_STUB("J3HnvW8FJV8", sceFreeTypeOlFtaSupportFormatOpenTypeTtf)
+FREETYPEOL_STUB("YpxR8CqGMIM", sceFreeTypeOlFtaSupportFormatTrueType)
+FREETYPEOL_STUB("83qtpn8+XnA", sceFreeTypeOlFtaSupportFormatTrueTypeGx)
+FREETYPEOL_STUB("g2p7fkJpuC0", sceFreeTypeOlFtaSupportFormatType1)
+FREETYPEOL_STUB("xqjAbn8VNGo", sceFreeTypeOlFtaSupportFormatType42)
 FREETYPEOL_STUB("oM0zMNCfXKM", sceFreeTypeOlFtaSupportModules)
 FREETYPEOL_STUB("SDPzjFN7y4E", sceFreeTypeOlFtaSupportHinterAutoFitter)
 FREETYPEOL_STUB("3dTNNBoujn0", sceFreeTypeOlFtaSupportRendererRaster1)
@@ -85,9 +93,11 @@ FREETYPEOL_STUB("LonHHN98tMI", sceFreeTypeOlAddModule)
 #include <freetype/internal/ftobjs.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <stdexcept>
 #include <vector>
 
 using namespace FreeType;
@@ -119,8 +129,17 @@ const FT_Module_Class* ModuleClass(const T& value) {
     return reinterpret_cast<const FT_Module_Class*>(&value);
 }
 
+FT_Library ReadGuestHost(void* library) {
+    if (!library || reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0) return nullptr;
+    FT_Library host = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&host, &static_cast<GuestLibrary*>(library)->host, sizeof(host));
+    errno = savedErrno;
+    return copied ? host : nullptr;
+}
+
 int AddModule(void* library, const FT_Module_Class* module) {
-    const auto host = library ? static_cast<GuestLibrary*>(library)->host : nullptr;
+    const auto host = ReadGuestHost(library);
     if (!host) return 0x21;
     if (!module) return 6;
     const auto existing = FT_Get_Module(host, module->module_name);
@@ -131,6 +150,11 @@ int AddModule(void* library, const FT_Module_Class* module) {
 int SupportModule(void* library, const FT_Module_Class* module) {
     const int error = AddModule(library, module);
     return error == 5 ? 0 : error;
+}
+
+int SupportModules(void* library, const FT_Module_Class* first, const FT_Module_Class* second) {
+    const int error = SupportModule(library, first);
+    return error != 0 ? error : SupportModule(library, second);
 }
 
 int RemoveModule(void* library, const char* name) {
@@ -271,11 +295,11 @@ const void* ExportModule(const FT_Module_Class* native) {
     for (const auto& entry : ExportedModules()) {
         if (entry.native == native) return entry.Guest();
     }
-    NotImplemented_nid_no_patch(native->module_name);
+    throw std::logic_error("sceFreeTypeOlFtaExportModule: the module class is missing from the exported list");
 }
 
 int AddGuestModule(void* library, const void* module, const char* caller) {
-    const auto host = library ? static_cast<GuestLibrary*>(library)->host : nullptr;
+    const auto host = ReadGuestHost(library);
     if (!host) return FT_Err_Invalid_Library_Handle;
     if (!module) return FT_Err_Invalid_Argument;
     for (const auto& entry : ExportedModules()) {
@@ -465,18 +489,44 @@ APS5_EXPORT("OmxJF0FvwWc", sceFreeTypeOlFtaRemoveModuleWinfonts_nid_postfix);
 
 
 int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(GuestMemoryRec* memory, std::int64_t size, void** output) {
-    if (output) *output = nullptr;
-    if (!memory || !memory->alloc || !output || size < 0) return 6;
+    if (!output) return 6;
+    const int savedErrno = errno;
+    void* initial = nullptr;
+    if (!GuestCopyOut_nid_no_patch(output, &initial, sizeof(initial))) {
+        errno = savedErrno;
+        return 6;
+    }
+    GuestMemoryRec guestMemory{};
+    const bool copiedMemory = memory && GuestCopyIn_nid_no_patch(&guestMemory, memory, sizeof(guestMemory));
+    errno = savedErrno;
+    if (!copiedMemory || !guestMemory.alloc || size < 0) return 6;
     if (size == 0) return 0;
-    *output = memory->alloc(memory, size);
-    return *output ? 0 : 64;
+    void* allocated = guestMemory.alloc(memory, size);
+    const bool copied = GuestCopyOut_nid_no_patch(output, &allocated, sizeof(allocated));
+    if (!copied) {
+        if (allocated && guestMemory.free) guestMemory.free(memory, allocated);
+        errno = savedErrno;
+        return 6;
+    }
+    errno = savedErrno;
+    return allocated ? 0 : 64;
 }
 APS5_EXPORT("Uw+BZJpflxk", sceFreeTypeOlAlloc_nid_postfix);
 
 void APS5_VABI sceFreeTypeOlFree_nid_postfix(GuestMemoryRec* memory, void** block) {
-    if (!memory || !memory->free || !block || !*block) return;
-    memory->free(memory, *block);
-    *block = nullptr;
+    if (!memory || !block) return;
+    GuestMemoryRec guestMemory{};
+    void* guestBlock = nullptr;
+    const int savedErrno = errno;
+    const bool copiedMemory = GuestCopyIn_nid_no_patch(&guestMemory, memory, sizeof(guestMemory));
+    const bool copiedBlock = GuestCopyIn_nid_no_patch(&guestBlock, block, sizeof(guestBlock));
+    errno = savedErrno;
+    if (!copiedMemory || !guestMemory.free || !copiedBlock || !guestBlock) return;
+    void* cleared = nullptr;
+    const bool clearedBlock = GuestCopyOut_nid_no_patch(block, &cleared, sizeof(cleared));
+    errno = savedErrno;
+    if (!clearedBlock) return;
+    guestMemory.free(memory, guestBlock);
 }
 APS5_EXPORT("fHMsRluEMfI", sceFreeTypeOlFree_nid_postfix);
 
@@ -525,6 +575,46 @@ int APS5_VABI sceFreeTypeOlFtaSupportFormatWinFonts_nid_postfix(void* library) {
 }
 APS5_EXPORT("Yu7mmGCjSYM", sceFreeTypeOlFtaSupportFormatWinFonts_nid_postfix);
 
+int APS5_VABI sceFreeTypeOlFtaSupportFormatCid_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(t1cid_driver_class));
+}
+APS5_EXPORT("JuzrPZClLew", sceFreeTypeOlFtaSupportFormatCid_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(void* library) {
+    return SupportModules(library, ModuleClass(cff_driver_class), ModuleClass(tt_driver_class));
+}
+APS5_EXPORT("sylevnx-fqk", sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(cff_driver_class));
+}
+APS5_EXPORT("0RSuGozMl9o", sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(tt_driver_class));
+}
+APS5_EXPORT("J3HnvW8FJV8", sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(tt_driver_class));
+}
+APS5_EXPORT("YpxR8CqGMIM", sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(void* library) {
+    return SupportModules(library, ModuleClass(tt_driver_class), ModuleClass(gxv_module_class));
+}
+APS5_EXPORT("83qtpn8+XnA", sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType1_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(t1_driver_class));
+}
+APS5_EXPORT("g2p7fkJpuC0", sceFreeTypeOlFtaSupportFormatType1_nid_postfix);
+
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType42_nid_postfix(void* library) {
+    return SupportModule(library, ModuleClass(t42_driver_class));
+}
+APS5_EXPORT("xqjAbn8VNGo", sceFreeTypeOlFtaSupportFormatType42_nid_postfix);
+
 int APS5_VABI sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(void* library) {
     return SupportModule(library, ModuleClass(autofit_module_class));
 }
@@ -541,7 +631,7 @@ int APS5_VABI sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(void* library) {
 APS5_EXPORT("b7S96aD8dkE", sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix);
 
 int APS5_VABI sceFreeTypeOlFtaSupportModules_nid_postfix(void* library) {
-    const auto host = library ? static_cast<GuestLibrary*>(library)->host : nullptr;
+    const auto host = ReadGuestHost(library);
     if (!host) return 0x21;
     FT_Add_Default_Modules(host);
     return 0;
@@ -551,9 +641,17 @@ APS5_EXPORT("oM0zMNCfXKM", sceFreeTypeOlFtaSupportModules_nid_postfix);
 
 void APS5_VABI sceFreeTypeOlDoneGlyphSlot_nid_postfix(GuestGlyphSlotRec* slot) {
     if (!slot) return;
-    auto* owner = static_cast<GuestFace*>(slot->internal);
-    if (!owner || slot != &owner->slot || !owner->host) return;
-    if (owner->host->glyph) FT_Done_GlyphSlot(owner->host->glyph);
+    void* internal = nullptr;
+    const int savedErrno = errno;
+    const bool copiedInternal = GuestCopyIn_nid_no_patch(&internal, &slot->internal, sizeof(internal));
+    errno = savedErrno;
+    if (!copiedInternal || !internal) return;
+    auto* owner = static_cast<GuestFace*>(internal);
+    FT_Face ownerHost = nullptr;
+    const bool copiedHost = GuestCopyIn_nid_no_patch(&ownerHost, &owner->host, sizeof(ownerHost));
+    errno = savedErrno;
+    if (!copiedHost || slot != &owner->slot || !ownerHost) return;
+    if (ownerHost->glyph) FT_Done_GlyphSlot(ownerHost->glyph);
 }
 APS5_EXPORT("oJm1lThZ3iQ", sceFreeTypeOlDoneGlyphSlot_nid_postfix);
 

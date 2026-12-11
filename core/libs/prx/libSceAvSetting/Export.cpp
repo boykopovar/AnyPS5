@@ -2,9 +2,7 @@
 #include "prx/libSceAvSetting/include/InventoryExports.hpp"
 #include "prx/libSceAvSetting/include/Api.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <array>
-#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -19,21 +17,11 @@ template <typename TValue>
 bool ReadAvSettingField(const void* object, std::size_t offset, TValue& value) noexcept {
     const auto address = reinterpret_cast<std::uintptr_t>(object);
     if (address == 0 || offset > std::numeric_limits<std::uintptr_t>::max() - address) return false;
-    const int savedErrno = errno;
     try {
-        const bool copied = GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address + offset), sizeof(value));
-        errno = savedErrno;
-        return copied;
+        return GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address + offset), sizeof(value));
     } catch (...) {
-        errno = savedErrno;
         return false;
     }
-}
-
-void CopyOutPreservingErrno(void* destination, const void* source, std::size_t size) {
-    const int savedErrno = errno;
-    GuestCopyOut_nid_no_patch(destination, source, size);
-    errno = savedErrno;
 }
 
 }
@@ -45,19 +33,23 @@ constexpr int Error0002 = static_cast<int>(0x802A0002u);
 constexpr int Error0007 = static_cast<int>(0x802A0007u);
 constexpr int ErrorNotInitialized = static_cast<int>(0x802A001Au);
 
+bool ProcessAttributeAccepted(std::uint32_t attribute, std::uint32_t flag) {
+    const bool known = attribute == 0x20 || attribute == 0x80 || attribute == 0x4000 || attribute == 0x2000000;
+    return known && flag <= 1;
+}
+
 bool ReadWord(const void* source, std::uint32_t& value) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyIn_nid_no_patch(&value, source, sizeof(value));
 }
 
 } // namespace
 
 extern "C" {
 
-int APS5_VABI sceAvControlGetPuTypeByMonitorInfo(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAvControlGetPuTypeByMonitorInfo(void* argument1, void* type) {
+    if (argument1 == nullptr || type == nullptr) return Error0002;
+    const std::uint32_t source = 0;
+    GuestCopyOut_nid_no_patch(type, &source, sizeof(source));
     return 0;
 }
 
@@ -71,24 +63,24 @@ int APS5_VABI sceAvControlSetDitherModeForDiag(std::uint32_t mode) {
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetLayoutModeForDiag(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetLayoutModeForDiag(std::uint32_t mode) {
+    if (mode > 2) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetMonitorFakeMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetMonitorFakeMode(std::uint32_t mode) {
+    if (mode > 2) return Error0002;
+    if (mode == 0) return 0;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlGetCurrentOutputSysMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlGetNativeHdmiMonitorInfo(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlGetNativeHdmiMonitorInfo(std::uint64_t, void* info) {
+    if (info == nullptr) return Error0001;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlGetRawMonitorInfo(std::uint64_t argument1, void* info) {
@@ -109,13 +101,12 @@ int APS5_VABI sceAvControlGetRawEdid(std::uint64_t argument1, void* edid) {
 }
 
 int APS5_VABI sceAvControlRemoveProcessOutputMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A00FF);
 }
 
-int APS5_VABI sceAvControlUpdateDriverStatus(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlUpdateDriverStatus(void* argument1) {
+    if (argument1 == nullptr) return Error0002;
+    return static_cast<int>(0x802A0011);
 }
 
 int APS5_VABI sceAvControlNotifyUmdEvent(void) {
@@ -124,33 +115,30 @@ int APS5_VABI sceAvControlNotifyUmdEvent(void) {
 }
 
 int APS5_VABI sceAvControlAddCallbacksForLnc(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Error0001;
 }
 
-int APS5_VABI sceAvControlAddCallbacksForResourceArbitrator(void) {
+int APS5_VABI sceAvControlAddCallbacksForResourceArbitrator(void* argument1) {
+    if (argument1 == nullptr) return Error0001;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAvControlRemoveCallbacks(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A0011);
 }
 
 int APS5_VABI sceAvControlCheckCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A0011);
 }
 
 int APS5_VABI sceAvControlWaitCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A0011);
 }
 
-int APS5_VABI sceAvControlSetColorMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetColorMode(std::uint32_t mode) {
+    if (mode == 1 || mode > 5) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlCheckMonitorInfoCapability(void) {
@@ -164,18 +152,16 @@ int APS5_VABI sceAvControlCheckVideoOutMode(void) {
 }
 
 int APS5_VABI sceAvControlSetCheckoutputMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetSystemVideoMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetSystemVideoMode(std::uint32_t mode) {
+    if (mode > 1) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlDebugAddCallbacks(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Error0001;
 }
 
 int APS5_VABI sceAvControlInit2() {
@@ -197,9 +183,9 @@ int APS5_VABI sceAvControlChangeOutputModeForDiag() {
     return 0;
 }
 
-int APS5_VABI sceAvControlChangeProcessAttribute() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlChangeProcessAttribute(std::uint32_t attribute, std::uint32_t flag) {
+    if (!ProcessAttributeAccepted(attribute, flag)) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlChangeScanInMode() {
@@ -213,14 +199,14 @@ int APS5_VABI sceAvControlGetCurrentDeviceId(std::uint32_t argument1, void* id) 
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlGetCurrentOutputMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlGetCurrentOutputMode(std::uint64_t, void*, void*, const void* argument4) {
+    if (argument4 != nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlGetCurrentOutputModeWithSync() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlGetCurrentOutputModeWithSync(std::uint64_t, void*, void*, const void* argument4) {
+    if (argument4 != nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlGetDetailHdcpStatus(std::uint32_t argument1, void* status) {
@@ -284,9 +270,9 @@ bool APS5_VABI sceAvControlIsDeepColorSupportedByMonitorInfo(const void* monitor
     return ReadAvSettingField(monitorInfo, 0x352, hdrFlags) && (hdrFlags & 0x03) != 0;
 }
 
-int APS5_VABI sceAvControlIsDeviceConnected() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlIsDeviceConnected(std::int32_t device) {
+    if (device != 1) return Error0002;
+    return ErrorNotInitialized;
 }
 
 bool APS5_VABI sceAvControlIsHdrSupportedByMonitorInfo(const void* monitorInfo) {
@@ -308,13 +294,11 @@ bool APS5_VABI sceAvControlIsModeSystemDefault(const void* videoOutMode) {
 }
 
 int APS5_VABI sceAvControlIsSuspendedProcessOutputModeAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A00FF);
 }
 
 int APS5_VABI sceAvControlIsVideoOutModeSupportedByMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlSet2dVrMode(std::uint32_t mode) {
@@ -332,9 +316,9 @@ int APS5_VABI sceAvControlSetAvOutputMode(std::uint32_t mode, const void* argume
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetColorEffect() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetColorEffect(std::uint32_t mode) {
+    if (mode > 1) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvControlSetDefaultAudioOutMode() {
@@ -371,14 +355,15 @@ int APS5_VABI sceAvControlSetHdmiGamutMetadata() {
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetHdrMetadata() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvControlSetHdrMetadata(std::uint64_t type) {
+    if (type != 0x7000) return Error0007;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvControlSetVideoOutSource() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+void APS5_VABI sceAvControlSetVideoOutSource(std::int32_t* out, std::int32_t source) {
+    if (out != nullptr) {
+        GuestCopyOut_nid_no_patch(out, &source, sizeof(source));
+    }
 }
 
 int APS5_VABI sceAvControlSimulateProcessOutputModeArbitration() {
@@ -391,13 +376,11 @@ int APS5_VABI sceAvSettingAddCallbacks() {
 }
 
 int APS5_VABI sceAvSettingAddCallbacksForLnc() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Error0001;
 }
 
 int APS5_VABI sceAvSettingAddCallbacksForSocialScreen() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Error0001;
 }
 
 namespace {
@@ -408,7 +391,7 @@ void InitializeCallbackFuncs_nid_no_patch(void* callbacks, std::uint32_t size) {
     for (std::uint32_t i = 0; i < sizeof(size) && i < size; ++i) {
         buffer[i] = static_cast<std::uint8_t>(size >> (8 * i));
     }
-    CopyOutPreservingErrno(callbacks, buffer.data(), size);
+    GuestCopyOut_nid_no_patch(callbacks, buffer.data(), size);
 }
 
 }
@@ -430,28 +413,24 @@ void APS5_VABI sceAvSettingCallbackFuncsInit_(void* callbacks) {
 }
 
 int APS5_VABI sceAvSettingChangeOutputMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingChangeOutputMode2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingChangeOutputMode3() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingChangeOutputModeForDiag() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingChangeProcessAttribute() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingChangeProcessAttribute(std::uint32_t attribute, std::uint32_t flag) {
+    if (!ProcessAttributeAccepted(attribute, flag)) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingCheckCallback() {
@@ -494,9 +473,9 @@ int APS5_VABI sceAvSettingDriverChangeConnectionStatus() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingDriverUpdateStatus() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingDriverUpdateStatus(void* argument1) {
+    if (argument1 == nullptr) return Error0002;
+    return static_cast<int>(0x802A0011);
 }
 
 int APS5_VABI sceAvSettingEnterAudioMuteForShutdown(std::uint32_t mute) {
@@ -504,9 +483,9 @@ int APS5_VABI sceAvSettingEnterAudioMuteForShutdown(std::uint32_t mute) {
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetCurrentDeviceInfo_() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetCurrentDeviceInfo_(std::int32_t device, void* info) {
+    if (device != 0 || info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingGetCurrentHdmiDeviceId() {
@@ -524,54 +503,55 @@ int APS5_VABI sceAvSettingGetCurrentOutputMode_() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingGetDetailedHdcpStatus() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetDetailedHdcpStatus(void* status) {
+    if (status == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetDeviceInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetDeviceInfo(std::uint64_t argument1, void* info) {
+    if (info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetHdcpStatus() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetHdcpStatus(void* status) {
+    if (status == nullptr) return Error0002;
+    const std::uint32_t source = 7;
+    GuestCopyOut_nid_no_patch(status, &source, sizeof(source));
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetHdmiConnectDisconnectNum() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetHdmiConnectDisconnectNum(void* number) {
+    if (number == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetHdmiKsvList() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetHdmiKsvList(std::uint64_t argument1, void* list) {
+    if (list == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetHdmiMonitorInfo(std::uint64_t argument1, void* info) {
+    if (info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetHdmiRawEdid() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetHdmiRawEdid(void* edid) {
+    if (edid == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetMorpheusPuStatus() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetMorpheusPuStatus(void) {
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetNativeHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetNativeHdmiMonitorInfo(std::uint64_t argument1, void* info) {
+    if (info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingGetRawHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingGetRawHdmiMonitorInfo(void* info) {
+    if (info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingInit() {
@@ -589,17 +569,16 @@ int APS5_VABI sceAvSettingIsSupportedHdcpVersionByHdmiMonitorInfo() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingIsSupportedVideoOutModeByHdmiMonitorInfo() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingIsSupportedVideoOutModeByHdmiMonitorInfo(void* info) {
+    if (info == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingIsSuspendedProcessOutputModeAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A00FF);
 }
 
-int APS5_VABI sceAvSettingIsSuspendedProcessOutputModeAvailable2() {
+int APS5_VABI sceAvSettingIsSuspendedProcessOutputModeAvailable2(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -630,13 +609,11 @@ int APS5_VABI sceAvSettingNotifyVideoOutMode(std::uint32_t, std::uint32_t, std::
 }
 
 int APS5_VABI sceAvSettingRemoveCallbacks() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A0011);
 }
 
 int APS5_VABI sceAvSettingRemoveProcessOutputMode() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(0x802A00FF);
 }
 
 int APS5_VABI sceAvSettingSet2dVrMode(std::uint32_t mode) {
@@ -650,7 +627,7 @@ void APS5_VABI sceAvSettingSetAudioOutModeAny_(void* out, std::int32_t value) {
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0xff);
     std::memcpy(buffer.data(), &value, sizeof(value));
-    CopyOutPreservingErrno(out, buffer.data(), totalBytes);
+    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
 }
 
 void APS5_VABI sceAvSettingSetAudioOutModeInvalid_(void* out, std::int32_t value) {
@@ -659,7 +636,7 @@ void APS5_VABI sceAvSettingSetAudioOutModeInvalid_(void* out, std::int32_t value
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0x00);
     std::memcpy(buffer.data(), &value, sizeof(value));
-    CopyOutPreservingErrno(out, buffer.data(), totalBytes);
+    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
 }
 
 int APS5_VABI sceAvSettingSetAvOutputMode(std::uint32_t mode, const void* argument2) {
@@ -686,8 +663,7 @@ int APS5_VABI sceAvSettingSetHdcpStatus(std::uint32_t argument1) {
 }
 
 int APS5_VABI sceAvSettingSetHdmiGamutMetadata_() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorNotInitialized;
 }
 
 void APS5_VABI sceAvSettingSetVideoOutModeAny_(void* out, std::int32_t value) {
@@ -696,7 +672,7 @@ void APS5_VABI sceAvSettingSetVideoOutModeAny_(void* out, std::int32_t value) {
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0xff);
     std::memcpy(buffer.data(), &value, sizeof(value));
-    CopyOutPreservingErrno(out, buffer.data(), totalBytes);
+    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
 }
 
 void APS5_VABI sceAvSettingSetVideoOutModeInvalid_(void* out, std::int32_t value) {
@@ -705,12 +681,12 @@ void APS5_VABI sceAvSettingSetVideoOutModeInvalid_(void* out, std::int32_t value
     const std::size_t totalBytes = std::max<std::size_t>(sizeof(value), static_cast<std::size_t>(value));
     std::vector<std::uint8_t> buffer(totalBytes, 0x00);
     std::memcpy(buffer.data(), &value, sizeof(value));
-    CopyOutPreservingErrno(out, buffer.data(), totalBytes);
+    GuestCopyOut_nid_no_patch(out, buffer.data(), totalBytes);
 }
 
 void APS5_VABI sceAvSettingSetVideoOutSource(std::int32_t* out, std::int32_t source) {
     if (out != nullptr) {
-        CopyOutPreservingErrno(out, &source, sizeof(source));
+        GuestCopyOut_nid_no_patch(out, &source, sizeof(source));
     }
 }
 
@@ -719,9 +695,10 @@ int APS5_VABI sceAvSettingSetVideoOutputColorEffect() {
     return 0;
 }
 
-int APS5_VABI sceAvSettingSimulateProcessOutputModeArbitration_() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingSimulateProcessOutputModeArbitration_(std::uint32_t argument1, std::uint32_t argument2) {
+    static_cast<void>(argument1);
+    if (argument2 != 0xffffffffu) return Error0002;
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingTerm() {
@@ -742,8 +719,9 @@ int APS5_VABI libSceAvSettingUnknown__plus_QkxEV_plus_rZws_nid_no_patch() {
 }
 APS5_EXPORT("+QkxEV+rZws", libSceAvSettingUnknown__plus_QkxEV_plus_rZws_nid_no_patch);
 
-int APS5_VABI libSceAvSettingUnknown_0BKuKlQG8zE_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI libSceAvSettingUnknown_0BKuKlQG8zE_nid_no_patch(std::int32_t kind, const void* data) {
+    if (kind != 1 || data == nullptr) return Error0002;
+    return ErrorNotInitialized;
 }
 APS5_EXPORT("0BKuKlQG8zE", libSceAvSettingUnknown_0BKuKlQG8zE_nid_no_patch);
 
@@ -763,8 +741,10 @@ int APS5_VABI libSceAvSettingUnknown_7kywfNahIbw_nid_no_patch(const void* argume
 }
 APS5_EXPORT("7kywfNahIbw", libSceAvSettingUnknown_7kywfNahIbw_nid_no_patch);
 
-int APS5_VABI libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch(void* object) {
+    if (object == nullptr) return;
+    const std::uint64_t zero = 0;
+    GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero));
 }
 APS5_EXPORT("A143jTEYkNw", libSceAvSettingUnknown_A143jTEYkNw_nid_no_patch);
 
@@ -792,7 +772,7 @@ APS5_EXPORT("Iv3zoMND6xU", libSceAvSettingUnknown_Iv3zoMND6xU_nid_no_patch);
 int APS5_VABI libSceAvSettingUnknown_JUxonNYB9xk_nid_no_patch(const void* argument1) {
     if (argument1 == nullptr) return Error0002;
     std::uint32_t value = 0;
-    if (!ReadWord(argument1, value)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadWord(argument1, value)) GuestFault_nid_no_patch(__func__);
     if (value > 2) return Error0002;
     return ErrorNotInitialized;
 }
@@ -803,8 +783,9 @@ int APS5_VABI libSceAvSettingUnknown_JlZQqZOsTMQ_nid_no_patch() {
 }
 APS5_EXPORT("JlZQqZOsTMQ", libSceAvSettingUnknown_JlZQqZOsTMQ_nid_no_patch);
 
-int APS5_VABI libSceAvSettingUnknown_MNZaRdvvdU4_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI libSceAvSettingUnknown_MNZaRdvvdU4_nid_no_patch(std::uint64_t type) {
+    if (type != 0x7005) return Error0007;
+    return ErrorNotInitialized;
 }
 APS5_EXPORT("MNZaRdvvdU4", libSceAvSettingUnknown_MNZaRdvvdU4_nid_no_patch);
 
@@ -830,15 +811,17 @@ int APS5_VABI libSceAvSettingUnknown_cANt7oF1VsA_nid_no_patch() {
 }
 APS5_EXPORT("cANt7oF1VsA", libSceAvSettingUnknown_cANt7oF1VsA_nid_no_patch);
 
-int APS5_VABI libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch(void* object) {
+    if (object == nullptr) return;
+    const std::array<std::uint64_t, 2> zero{};
+    GuestCopyOut_nid_no_patch(object, zero.data(), sizeof(zero));
 }
 APS5_EXPORT("cK+dKi9GYYA", libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch);
 
 int APS5_VABI libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(std::uint32_t argument1, const void* argument2) {
     if (argument2 == nullptr || argument1 < 1 || argument1 > 2) return Error0002;
     std::uint32_t value = 0;
-    if (!ReadWord(argument2, value)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadWord(argument2, value)) GuestFault_nid_no_patch(__func__);
     if (value > 2) return Error0002;
     return ErrorNotInitialized;
 }
@@ -846,7 +829,7 @@ APS5_EXPORT("ftQASJeHi6M", libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch);
 
 int APS5_VABI libSceAvSettingUnknown_kvYuLJa0CyU_nid_no_patch(const void* videoOutMode) {
     std::uint32_t modeFlags = 0;
-    if (!ReadAvSettingField(videoOutMode, 0x30, modeFlags)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadAvSettingField(videoOutMode, 0x30, modeFlags)) GuestFault_nid_no_patch(__func__);
     return static_cast<int>((modeFlags >> 8) & 1);
 }
 APS5_EXPORT("kvYuLJa0CyU", libSceAvSettingUnknown_kvYuLJa0CyU_nid_no_patch);
@@ -857,8 +840,10 @@ int APS5_VABI libSceAvSettingUnknown_m1Wi0Yp38v0_nid_no_patch(std::uint32_t, std
 }
 APS5_EXPORT("m1Wi0Yp38v0", libSceAvSettingUnknown_m1Wi0Yp38v0_nid_no_patch);
 
-int APS5_VABI libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch(void* object) {
+    if (object == nullptr) return;
+    const std::uint64_t zero = 0;
+    GuestCopyOut_nid_no_patch(object, &zero, sizeof(zero));
 }
 APS5_EXPORT("mp2s52Yr4pc", libSceAvSettingUnknown_mp2s52Yr4pc_nid_no_patch);
 

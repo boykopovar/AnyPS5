@@ -37,6 +37,7 @@ constexpr std::uint64_t ZeroBytes = SlabBytes;
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
 [[noreturn]] void fail(const char* step, VkResult result) {
+    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
     char text[160];
     std::snprintf(text, sizeof(text), "%s failed (%d)", step, static_cast<int>(result));
     throw std::runtime_error(text);
@@ -391,6 +392,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
         type = context.DeviceMemoryType(requirements.memoryTypeBits, SlabBytes, "a resident heap mirror slab");
         memory = residentMemory(context, type);
         slots.resize(static_cast<std::size_t>(size / BlockSize));
+        uploads.assign(slots.size(), 0);
         std::vector<bool> wanted(slots.size(), false);
         for (const auto& [first, last] : backed) {
             if (first >= last) continue;
@@ -408,7 +410,7 @@ ResidentBuffer::ResidentBuffer(const Context& context, std::uint64_t base, std::
                 continue;
             }
             auto last = index;
-            while (last < slots.size() && !wanted[last] && (last - index + 1) * BlockSize <= ZeroBytes) ++last;
+            while (last < slots.size() && !wanted[last] && last - index < ResidentBuffer::ZeroRunBlocks) ++last;
             binds.push_back({index * BlockSize, (last - index) * BlockSize, memory->Zero(), 0, 0});
             index = last;
         }
@@ -517,6 +519,13 @@ void ResidentBuffer::Read(std::uint64_t guest, std::span<std::byte> out) const {
     }
 }
 
+std::uint64_t ResidentBuffer::UploadSerial(std::uint64_t begin, std::uint64_t end) const {
+    std::uint64_t serial = 0;
+    if (begin >= end) return serial;
+    for (auto index = blockIndex(begin); index <= blockIndex(end - 1); ++index) serial = std::max(serial, uploads[index]);
+    return serial;
+}
+
 void ResidentBuffer::Store(std::uint64_t guest, std::span<const std::byte> bytes) {
     std::size_t done = 0;
     while (done < bytes.size()) {
@@ -568,6 +577,7 @@ void ResidentBuffer::flush() {
             for (auto at = std::max(first, cursor); at < last;) {
                 const auto next = std::min(last, (at / BlockSize + 1) * BlockSize);
                 if (slots[blockIndex(at)].host != nullptr) {
+                    uploads[blockIndex(at)] = ++uploadCounter;
                     if (!regions.empty() && regions.back().dstOffset + regions.back().size == at - origin) regions.back().size += next - at;
                     else regions.push_back({total, at - origin, next - at});
                     total += next - at;

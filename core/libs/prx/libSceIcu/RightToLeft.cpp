@@ -1,15 +1,32 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "loclikelysubtags.h"
 #include "unicode/uchar.h"
+#include "unicode/uloc.h"
 #include "unicode/uscript.h"
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif !defined(__EMSCRIPTEN__)
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -18,6 +35,23 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 17> Directio
     {"ara", "ar"}, {"deu", "de"}, {"eng", "en"}, {"fas", "fa"}, {"fra", "fr"}, {"heb", "he"},
     {"ita", "it"}, {"jpn", "ja"}, {"kor", "ko"}, {"nld", "nl"}, {"pol", "pl"}, {"por", "pt"},
     {"rus", "ru"}, {"spa", "es"}, {"tha", "th"}, {"tur", "tr"}, {"zho", "zh"}
+}};
+constexpr std::array<std::string_view, 28> RtlLanguages{{
+    "ar", "ara",
+    "fa", "fas", "per",
+    "he", "iw", "heb",
+    "ur", "urd",
+    "ps", "pus",
+    "sd", "snd",
+    "ug", "uig",
+    "ckb",
+    "ks", "kas",
+    "yi", "ji", "yid",
+    "dv", "div",
+    "syr",
+    "nqo",
+    "lrc",
+    "mzn"
 }};
 constexpr std::size_t LanguageLimit = 11;
 constexpr std::size_t ScriptLength = 4;
@@ -51,6 +85,13 @@ std::string Lowered(std::string_view value) {
 
 bool SameIgnoringCase(std::string_view left, std::string_view right) {
     return left.size() == right.size() && Lowered(left) == Lowered(right);
+}
+
+bool IsRightToLeftLanguage(std::string_view language) {
+    for (const auto& rtl : RtlLanguages) {
+        if (language == rtl) return true;
+    }
+    return false;
 }
 
 struct Subtags {
@@ -91,13 +132,83 @@ Subtags LanguageAndScript(std::string_view locale) {
     return subtags;
 }
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+std::size_t HostPageSize() {
+    static const std::size_t pageSize = [] {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : std::size_t{4096};
+#elif !defined(__EMSCRIPTEN__)
+        const long size = sysconf(_SC_PAGESIZE);
+        return size > 0 ? static_cast<std::size_t>(size) : std::size_t{4096};
+#else
+        return std::size_t{4096};
+#endif
+    }();
+    return pageSize;
 }
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool CopyInCString(const char* source, std::string& out) {
+    out.clear();
+    if (!source) return true;
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    const std::size_t pageSize = HostPageSize();
+    std::array<char, 4096> chunk{};
+    std::size_t offset = 0;
+    while (true) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+        const auto current = base + offset;
+        const std::size_t pageRemaining = pageSize - (current % pageSize);
+        const std::size_t toRead = std::min(pageRemaining, chunk.size());
+        if (!CopyInBytes(chunk.data(), reinterpret_cast<const void*>(current), toRead)) return false;
+        if (const void* terminator = std::memchr(chunk.data(), '\0', toRead)) {
+            out.append(chunk.data(), static_cast<const char*>(terminator) - chunk.data());
+            return true;
+        }
+        out.append(chunk.data(), toRead);
+        if (offset > std::numeric_limits<std::size_t>::max() - toRead) return false;
+        offset += toRead;
+    }
+}
+
+}
+
+#undef uloc_getCharacterOrientation
 
 extern "C" {
 
 std::int8_t APS5_VABI uloc_isRightToLeft_nid_postfix(const char* locale) {
-    if (!locale) locale = Icu::DefaultLocaleName();
-    const Subtags subtags = LanguageAndScript(locale);
+    std::string copiedLocale;
+    if (locale && !CopyInCString(locale, copiedLocale))
+        throw std::invalid_argument("uloc_isRightToLeft: unreadable locale");
+    const char* safeLocale = locale ? copiedLocale.c_str() : Icu::DefaultLocaleName();
+    const Subtags subtags = LanguageAndScript(safeLocale);
     if (subtags.failed || subtags.script.empty()) {
         const auto found = subtags.language.empty() ? std::string_view::npos : LanguageDirections.find(subtags.language);
         const std::size_t next = found + subtags.language.size();
@@ -105,10 +216,37 @@ std::int8_t APS5_VABI uloc_isRightToLeft_nid_postfix(const char* locale) {
             if (LanguageDirections[next] == '-') return 0;
             if (LanguageDirections[next] == '+') return 1;
         }
-        NotImplemented_nid_no_patch("uloc_isRightToLeft of a locale whose script comes from the likely subtags data");
+        UErrorCode status = U_ZERO_ERROR;
+        if (!icu::LikelySubtags::getSingleton(status)) {
+            NotImplemented_nid_no_patch("uloc_isRightToLeft needs the ICU likely subtags data");
+        }
+        return uloc_isRightToLeft(safeLocale);
     }
     const auto script = static_cast<UScriptCode>(u_getPropertyValueEnum(UCHAR_SCRIPT, subtags.script.c_str()));
     return uscript_isRightToLeft(script) ? 1 : 0;
+}
+
+std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::int32_t* status) {
+    if (!status) return ULOC_LAYOUT_UNKNOWN;
+    std::int32_t currentStatus = 0;
+    if (!CopyIn(status, currentStatus))
+        throw std::invalid_argument("uloc_getCharacterOrientation: unreadable status");
+    if (currentStatus > 0) return ULOC_LAYOUT_UNKNOWN;
+    std::string copiedLocale;
+    if (localeId && !CopyInCString(localeId, copiedLocale))
+        throw std::invalid_argument("uloc_getCharacterOrientation: unreadable locale");
+    const char* safeLocale = localeId ? copiedLocale.c_str() : Icu::DefaultLocaleName();
+    const Subtags subtags = LanguageAndScript(safeLocale);
+    if (subtags.failed) return ULOC_LAYOUT_UNKNOWN;
+    if (!subtags.script.empty()) {
+        const auto script = static_cast<UScriptCode>(u_getPropertyValueEnum(UCHAR_SCRIPT, subtags.script.c_str()));
+        return uscript_isRightToLeft(script) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
+    }
+    UErrorCode likelyStatus = U_ZERO_ERROR;
+    if (icu::LikelySubtags::getSingleton(likelyStatus)) {
+        return uloc_isRightToLeft(safeLocale) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
+    }
+    return IsRightToLeftLanguage(subtags.language) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
 }
 
 }

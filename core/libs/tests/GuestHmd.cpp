@@ -59,6 +59,13 @@ void CheckUnnamedConstants() {
     Require(libSceHmdUnknown_smQw6nT8PcA_nid_no_patch() == Hmd::ParameterInvalid, "smQw6nT8PcA result");
 }
 
+void Check3dAudioClose() {
+    Require(sceHmdInternal3dAudioClose(1) == Hmd::ParameterInvalid, "3D audio close accepted port 1");
+    Require(sceHmdInternal3dAudioClose(-1) == Hmd::ParameterInvalid, "3D audio close accepted a negative port");
+    Require(sceHmdInternal3dAudioClose(0) == Hmd::AudioNotOpened, "3D audio close before open");
+    Require(sceHmdInternal3dAudioClose(0) == Hmd::AudioNotOpened, "3D audio close twice before open");
+}
+
 void CheckBufferQueries() {
     Require(sceHmdDistortionGetWorkMemoryAlign() == 0x400, "distortion work memory alignment");
     Require(sceHmdGetDistortionWorkMemoryAlign() == 0x400, "distortion work memory alignment query");
@@ -187,6 +194,7 @@ int main() {
     CheckDisconnected();
     CheckBufferQueries();
     CheckUnnamedConstants();
+    Check3dAudioClose();
     Require(sceHmdTerminate() == Hmd::NotInitialized, "terminate before initialize");
     Require(sceHmdOpen(1, 0, 0, nullptr) == Hmd::NotInitialized, "open before initialize");
     Require(sceHmdClose(0) == Hmd::NotInitialized, "close before initialize");

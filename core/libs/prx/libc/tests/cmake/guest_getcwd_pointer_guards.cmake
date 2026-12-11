@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+    add_test_executable(guest_getcwd_pointer_guards_tests ${LIBS_INCLUDE_DIR}/tests/GuestGetcwdPointerGuards.cpp)
+    target_include_directories(guest_getcwd_pointer_guards_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_getcwd_pointer_guards_tests PRIVATE libc)
+    configure_windows_unwind(guest_getcwd_pointer_guards_tests)
+    add_test(NAME guest_getcwd_pointer_guards COMMAND guest_getcwd_pointer_guards_tests)
+    set_tests_properties(guest_getcwd_pointer_guards PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_getcwd_pointer_guards PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
