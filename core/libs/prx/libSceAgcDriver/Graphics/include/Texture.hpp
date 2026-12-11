@@ -94,6 +94,7 @@ struct SparseLevelBinds {
 };
 
 std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel, VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT);
+bool SparseLayersShareTail(std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t mipLevels, VkImageAspectFlags aspect);
 bool SparseImageSupported(const Context& context, const VkImageCreateInfo& info, VkImageAspectFlags aspect);
 std::vector<VkSparseImageMemoryRequirements> SparseRequirements(const Context& context, VkImage image);
 struct OwnedImage;

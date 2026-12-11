@@ -523,6 +523,12 @@ std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_
     return plan;
 }
 
+bool SparseLayersShareTail(std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t mipLevels, VkImageAspectFlags aspect) {
+    return std::any_of(requirements.begin(), requirements.end(), [&](const VkSparseImageMemoryRequirements& entry) {
+        return entry.formatProperties.aspectMask == aspect && (entry.formatProperties.flags & VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT) != 0 && entry.imageMipTailFirstLod < mipLevels;
+    });
+}
+
 std::vector<VkSparseImageMemoryRequirements> SparseRequirements(const Context& context, VkImage image) {
     std::uint32_t count = 0;
     context.Function<PFN_vkGetImageSparseMemoryRequirements>("vkGetImageSparseMemoryRequirements")(context.device, image, &count, nullptr);

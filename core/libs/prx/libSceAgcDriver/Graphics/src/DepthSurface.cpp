@@ -3067,7 +3067,9 @@ public:
                 owned = std::make_shared<OwnedImage>(context, image, VK_NULL_HANDLE);
                 VkMemoryRequirements requirements{};
                 context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
-                auto plan = PlanSparseLevels(info.extent, 1u, std::max(backed, 1u), requirements.alignment, SparseRequirements(context, image), 0u, aspect());
+                const auto sparse = SparseRequirements(context, image);
+                std::optional<SparseLevelBinds> plan;
+                if (!SparseLayersShareTail(sparse, info.mipLevels, aspect())) plan = PlanSparseLevels(info.extent, info.mipLevels, std::max(backed, 1u), requirements.alignment, sparse, 0u, aspect());
                 if (plan) {
                     imageBytes = BindSparseLevels(context, *owned, *plan, requirements);
                     memory = owned->memory;
