@@ -799,13 +799,11 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
 void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool deferFull) {
     std::size_t index = 0;
     std::size_t deferred = 0;
-    std::vector<BindlessPrepared> retried;
+    std::list<std::vector<BindlessPrepared>> retried;
     const auto keepRetried = [&] {
-        if (retried.empty()) return;
-        decltype(missPendingKeys) keys;
-        for (const auto& item : retried) keys.insert(item.key);
-        missBatches.emplace_back(std::move(retried));
-        missPendingKeys.merge(keys);
+        if (retried.empty() || retried.front().empty()) return;
+        missBatches.splice(missBatches.end(), retried);
+        for (const auto& item : missBatches.back()) missPendingKeys.insert(item.key);
     };
     try {
         for (; index < prepared.size(); ++index) {
@@ -848,7 +846,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             if (again) {
                 ++totals.deferredKeys;
                 if (deferFull) keep();
-                else if (!missPendingKeys.contains(item.key)) retried.push_back(std::move(item));
+                else if (!missPendingKeys.contains(item.key)) {
+                    if (retried.empty()) retried.emplace_back();
+                    retried.back().push_back(std::move(item));
+                }
                 continue;
             }
             const auto retry = [&] {
