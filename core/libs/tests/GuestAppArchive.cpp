@@ -108,14 +108,11 @@ void Present(const std::filesystem::path& root) {
     Require(fopen_nid_postfix("/app0/Data/New.txt", "r+") == nullptr && errno == 2, "fopen for update of a missing file in an archived directory did not report ENOENT");
     errno = 0;
     Require(fopen_nid_postfix("/app0/Readme.TXT/New.txt", "w") == nullptr && errno == 20, "fopen creating a file under an archived file did not report ENOTDIR");
-    bool refused = false;
-    try { (void)fopen_nid_postfix("/app0/Data", "r"); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
-    Require(refused, "fopen of an archived directory did not throw");
     Require(access_nid_postfix("/app0/Data/Big.bin", 0) == 0 && access_nid_postfix("/app0/Data/Big.bin", 4) == 0, "access did not find an archived file");
     Require(access_nid_postfix("/app0/Data", 5) == 0, "access did not search an archived directory");
     errno = 0;
     Require(access_nid_postfix("/app0/Data/Big.bin", 1) == -1 && errno == 13, "access granted execution of an archived file");
-    refused = false;
+    bool refused = false;
     try { (void)access_nid_postfix("/app0/Data/Big.bin", 2); } catch (const std::runtime_error& error) { refused = std::strstr(error.what(), "not implemented") != nullptr; }
     Require(refused, "access for writing to an archived file did not throw");
     errno = 0;

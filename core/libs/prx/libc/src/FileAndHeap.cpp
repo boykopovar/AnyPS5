@@ -677,7 +677,29 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("fopen: " + path.string() + " left app0.zar while opening");
     if (parsed.exclusive) { errno = 17; return nullptr; }
     if (parsed.writes) { errno = 30; return nullptr; }
-    if (node.Directory) NotImplemented_nid_no_patch(("fopen of the app0.zar directory " + path.string()).c_str());
+    if (node.Directory) {
+#ifdef _WIN32
+        return OpenDirectoryStream(path);
+#else
+        const int placeholder = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (placeholder < 0) {
+            errno = GuestErrnoFromHost_nid_no_patch(errno);
+            return nullptr;
+        }
+        std::FILE* directory = ::fdopen(placeholder, "r");
+        if (!directory) {
+            const int error = GuestErrnoFromHost_nid_no_patch(errno);
+            ::close(placeholder);
+            errno = error;
+            return nullptr;
+        }
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
+        auto stream = std::make_unique<FileStream>(handle.get(), true);
+        handle.release();
+        stream->MarkDirectory();
+        return stream.release();
+#endif
+    }
     const int descriptor = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
 #ifdef _WIN32
     std::FILE* native = ::_fdopen(descriptor, "rb");
