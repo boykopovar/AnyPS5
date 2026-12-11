@@ -74,6 +74,8 @@ constexpr int DeltaCrlNid = 140;
 constexpr int CrlReasonNid = 141;
 constexpr int IssuingDistributionPointNid = 770;
 constexpr int CertificateIssuerNid = 771;
+constexpr int BufferLibrary = 7;
+constexpr std::size_t LimitBeforeExpansion = 0x5ffffffc;
 constexpr int FreshestCrlNid = 857;
 constexpr int CrlReasonRemoveFromCrl = 8;
 constexpr int NoCrlReason = -1;
@@ -1609,18 +1611,121 @@ bool SameString(const Asn1String* first, const Asn1String* second) {
     return std::memcmp(first->data, second->data, static_cast<std::size_t>(first->length)) == 0;
 }
 
-std::span<const unsigned char> CanonicalEncoding(const LibreSslX509Name* name) {
+std::vector<unsigned char> NameValueEncoding(const Asn1String& value) {
+    if (!IsCanonicalizedType(value.type)) return *CanonicalValue(value);
+    if (value.length < 0) throw std::invalid_argument("X509_CRL: negative name value length");
+    if (value.length > 0 && !value.data) throw std::invalid_argument("X509_CRL: null name value data");
+    std::vector<unsigned char> output;
+    AppendElement(output, 0, static_cast<std::uint64_t>(value.type),
+        std::span<const unsigned char>(value.data, static_cast<std::size_t>(value.length)));
+    return output;
+}
+
+std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* name) {
+    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
+    if (!stack) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entries");
+    if (stack->num < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative name entry count");
+    std::vector<std::vector<std::vector<unsigned char>>> groups;
+    int set = -1;
+    for (int index = 0; index < stack->num; ++index) {
+        if (!stack->data) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry array");
+        const auto* entry = static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(stack->data[index]));
+        if (!entry) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry");
+        if (entry->set != set) {
+            groups.emplace_back();
+            set = entry->set;
+        }
+        if (groups.empty()) return std::nullopt;
+        const auto* object = static_cast<const LibreSslAsn1Object*>(entry->object);
+        if (!object || !entry->value) throw std::invalid_argument("X509_CRL_get0_by_cert: incomplete name entry");
+        std::vector<unsigned char> content;
+        AppendElement(content, 0, ObjectType, std::span<const unsigned char>(object->data, static_cast<std::size_t>(object->length)));
+        const std::vector<unsigned char> value = NameValueEncoding(*static_cast<const Asn1String*>(entry->value));
+        content.insert(content.end(), value.begin(), value.end());
+        std::vector<unsigned char> encoded;
+        AppendElement(encoded, Constructed, SequenceType, content);
+        groups.back().push_back(std::move(encoded));
+    }
+    std::vector<unsigned char> sets;
+    for (auto& group : groups) {
+        std::sort(group.begin(), group.end());
+        std::vector<unsigned char> members;
+        for (const auto& entry : group) members.insert(members.end(), entry.begin(), entry.end());
+        AppendElement(sets, Constructed, SetType, members);
+    }
+    std::vector<unsigned char> encoding;
+    AppendElement(encoding, Constructed, SequenceType, sets);
+    return encoding;
+}
+
+bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
+    if (buffer->max >= length) {
+        if (buffer->length >= length) std::memset(buffer->data + length, 0, buffer->length - length);
+        buffer->length = length;
+        return true;
+    }
+    if (length > LimitBeforeExpansion) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, AnyFunction, MallocFailure);
+        return false;
+    }
+    const std::size_t capacity = (length + 3) / 3 * 4;
+    auto* data = static_cast<char*>(calloc_nid_postfix(capacity, 1));
+    if (!data) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, AnyFunction, MallocFailure);
+        return false;
+    }
+    if (buffer->data) {
+        std::memcpy(data, buffer->data, buffer->max);
+        std::memset(buffer->data, 0, buffer->max);
+        free_nid_postfix(buffer->data);
+    }
+    buffer->data = data;
+    buffer->max = capacity;
+    buffer->length = length;
+    return true;
+}
+
+bool ReencodeName(LibreSslX509Name* name) {
+    const auto encoding = NameEncoding(name);
+    auto* buffer = static_cast<NameBuffer*>(name->bytes);
+    if (!encoding || !GrowNameBuffer(buffer, encoding->size())) {
+        PutError(MallocFailure);
+        return false;
+    }
+    std::memcpy(buffer->data, encoding->data(), encoding->size());
+    name->modified = 0;
+    free_nid_postfix(name->canonEnc);
+    name->canonEnc = nullptr;
+    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
+    if (stack->num == 0) {
+        name->canonEnclen = 0;
+        return true;
+    }
+    const auto canonical = CanonicalName(name);
+    if (!canonical) return true;
+    auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
+    if (!copy) return true;
+    std::memcpy(copy, canonical->data(), canonical->size());
+    name->canonEnc = copy;
+    name->canonEnclen = static_cast<int>(canonical->size());
+    return true;
+}
+
+bool RefreshCanonicalName(const LibreSslX509Name* name) {
     if (!name) throw std::invalid_argument("X509_CRL_get0_by_cert: null name");
-    if (name->modified) NotImplemented_nid_no_patch("X509_CRL_get0_by_cert: re-encoding a modified X509_NAME");
-    if (name->canonEnclen < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative canonical length");
-    if (!name->canonEnc && name->canonEnclen != 0) throw std::invalid_argument("X509_CRL_get0_by_cert: null canonical encoding");
-    return {name->canonEnc, static_cast<std::size_t>(name->canonEnclen)};
+    if (name->canonEnc && !name->modified) return true;
+    if (!name->bytes) GuestFault_nid_no_patch("X509_CRL_get0_by_cert_nid_postfix");
+    if (!name->modified) return true;
+    return ReencodeName(const_cast<LibreSslX509Name*>(name));
 }
 
 bool SameName(const LibreSslX509Name* first, const LibreSslX509Name* second) {
-    const std::span<const unsigned char> left = CanonicalEncoding(first);
-    const std::span<const unsigned char> right = CanonicalEncoding(second);
-    return std::equal(left.begin(), left.end(), right.begin(), right.end());
+    if (!RefreshCanonicalName(first) || !RefreshCanonicalName(second)) return false;
+    if (first->canonEnclen != second->canonEnclen) return false;
+    if (first->canonEnclen < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative canonical length");
+    if (first->canonEnclen == 0) return true;
+    if (!first->canonEnc || !second->canonEnc) GuestFault_nid_no_patch("X509_CRL_get0_by_cert_nid_postfix");
+    return std::memcmp(first->canonEnc, second->canonEnc, static_cast<std::size_t>(first->canonEnclen)) == 0;
 }
 
 bool IssuerMatches(const LibreSslX509Name* crlIssuer, const LibreSslX509Name* certificateIssuer,
