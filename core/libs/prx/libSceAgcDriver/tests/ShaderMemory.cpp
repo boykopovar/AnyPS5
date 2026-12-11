@@ -5805,7 +5805,19 @@ void verifyGuardedTableOffset() {
             const IrValue* counter = nullptr;
             if (scaled(arm) && stride(arm->Argument(1)->Resolve())) counter = arm->Argument(0)->Resolve();
             else if (scaled(arm) && stride(arm->Argument(0)->Resolve())) counter = arm->Argument(1)->Resolve();
-            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent(), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header");
+            const auto increments = [](const IrValue* phi) {
+                for (std::size_t operand = 0; operand < phi->ArgumentCount(); operand++) {
+                    const IrValue* next = phi->Argument(operand)->Resolve();
+                    if (!next->HasImmediate() && next->Opcode() == IrOpcode::CompositeExtractU32x2 && next->ArgumentCount() == 2u && next->Argument(1)->Resolve()->HasImmediate() && next->Argument(1)->Resolve()->ImmediateU32() == 0u) next = next->Argument(0)->Resolve();
+                    if (next->HasImmediate() || (next->Opcode() != IrOpcode::IAdd32 && next->Opcode() != IrOpcode::IAddCarry32) || next->ArgumentCount() != 2u) continue;
+                    const IrValue* left = next->Argument(0)->Resolve();
+                    const IrValue* right = next->Argument(1)->Resolve();
+                    const auto one = [](const IrValue* value) { return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == 1u; };
+                    if ((left == phi && one(right)) || (right == phi && one(left))) return true;
+                }
+                return false;
+            };
+            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent() && counter != carried && increments(counter), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header");
         }
     });
     attempt("the loop compile", [&] { compiles(loopRequest, "guarded table offset: the guarded loop table did not compile"); });
