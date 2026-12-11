@@ -9,16 +9,61 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <optional>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
 using namespace Font;
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+std::uintptr_t FieldAddress(const void* base, std::size_t offset, std::size_t bytes) {
+    if (!base) return 0;
+    const auto baseAddress = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - baseAddress) return 0;
+    const auto address = baseAddress + offset;
+    if (address == 0) return 0;
+    if (bytes != 0 && bytes - 1 > std::numeric_limits<std::uintptr_t>::max() - address) return 0;
+    return address;
+}
+
+bool ReadFieldBytes(void* destination, const void* base, std::size_t offset, std::size_t bytes) {
+    const auto address = FieldAddress(base, offset, bytes);
+    if (address == 0) return false;
+    const ErrnoGuard savedErrno;
+    return GuestCopyIn_nid_no_patch(destination, reinterpret_cast<const void*>(address), bytes);
+}
+
+struct CheckedField {
+    std::uintptr_t address = 0;
+    std::size_t bytes = 0;
+    std::optional<GuestArena::HostWrite> writeGuard;
+
+    bool Open(void* base, std::size_t offset, std::size_t size) {
+        address = FieldAddress(base, offset, size);
+        if (address == 0) return false;
+        bytes = size;
+        const ErrnoGuard savedErrno;
+        writeGuard.emplace(reinterpret_cast<void*>(address), bytes);
+        return writeGuard->Open() && GuestWritable_nid_no_patch(reinterpret_cast<void*>(address), bytes);
+    }
+
+    bool Write(const void* source) const {
+        if (address == 0 || !writeGuard || !writeGuard->Open()) return false;
+        const ErrnoGuard savedErrno;
+        return GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), source, bytes);
+    }
+};
 
 constexpr std::uint16_t GENERATE_GLYPH_DETAIL_ID = 0x0FD3;
 
@@ -326,7 +371,8 @@ int APS5_VABI sceFontGetKerning(FontHandle fontHandle, std::uint32_t preCode, st
 
 int APS5_VABI sceFontGetRenderScaledKerning(FontHandle fontHandle, std::uint32_t preCode, std::uint32_t code, FontKerning* kerning) {
     if (!kerning) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    *kerning = {};
+    FontKerning localKerning{};
+    if (!CopyOutGuest(kerning, localKerning)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     auto* font = GetNativeFont(fontHandle);
     std::uint32_t fontLock = 0;
     if (!font || font->magic != HANDLE_MAGIC || !AcquireFontLock(font, fontLock)) return SCE_FONT_ERROR_INVALID_FONT_HANDLE;
@@ -341,7 +387,10 @@ int APS5_VABI sceFontGetRenderScaledKerning(FontHandle fontHandle, std::uint32_t
         float scaleH = 0.0f;
         rc = StyleStateGetScalePixel(&font->cached_style.state, &scaleW, &scaleH);
         const FontState* state = TryGetState(fontHandle);
-        if (rc == SCE_FONT_OK && state) LoadKerning(*state, scaleW, scaleH, preCode, code, kerning);
+        if (rc == SCE_FONT_OK && state) {
+            LoadKerning(*state, scaleW, scaleH, preCode, code, &localKerning);
+            if (!CopyOutGuest(kerning, localKerning)) rc = SCE_FONT_ERROR_INVALID_PARAMETER;
+        }
     }
     ReleaseCachedStyleLock(font, cachedLock);
     ReleaseFontLock(font, fontLock);
@@ -435,16 +484,15 @@ void APS5_VABI sceFontRenderSurfaceSetScissor(FontRenderSurface* renderSurface, 
     if (!renderSurface) return;
     std::int32_t extent[2] = {};
     static_assert(offsetof(FontRenderSurface, height) == offsetof(FontRenderSurface, width) + sizeof(std::int32_t));
-    {
-        const int savedErrno = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(extent, &renderSurface->width, sizeof(extent));
-        errno = savedErrno;
-        if (!copied) return;
-    }
+    static_assert(offsetof(FontRenderSurface, sc_y0) == offsetof(FontRenderSurface, sc_x0) + sizeof(std::uint32_t));
+    static_assert(offsetof(FontRenderSurface, sc_x1) == offsetof(FontRenderSurface, sc_y0) + sizeof(std::uint32_t));
+    static_assert(offsetof(FontRenderSurface, sc_y1) == offsetof(FontRenderSurface, sc_x1) + sizeof(std::uint32_t));
+    if (!ReadFieldBytes(extent, renderSurface, offsetof(FontRenderSurface, width), sizeof(extent))) return;
     const auto surfaceW = static_cast<std::uint32_t>(extent[0]);
+    const auto surfaceH = static_cast<std::uint32_t>(extent[1]);
+    std::uint32_t left = 0;
+    std::uint32_t x1 = 0;
     if (surfaceW != 0) {
-        std::uint32_t x1;
-        std::uint32_t left;
         auto width = static_cast<std::uint32_t>(w);
         if (x0 < 0) {
             x1 = width + static_cast<std::uint32_t>(x0);
@@ -461,49 +509,75 @@ void APS5_VABI sceFontRenderSurfaceSetScissor(FontRenderSurface* renderSurface, 
                 if (surfaceW < x1) x1 = surfaceW;
             }
         }
-        Font::CopyOutGuest(&renderSurface->sc_x0, left);
-        Font::CopyOutGuest(&renderSurface->sc_x1, x1);
     }
-    const auto surfaceH = static_cast<std::uint32_t>(extent[1]);
-    if (surfaceH == 0) return;
-    std::uint32_t top;
+    std::uint32_t top = 0;
     std::uint32_t y1 = surfaceH;
-    auto height = static_cast<std::uint32_t>(h);
-    if (y0 < 0) {
-        top = 0;
-        if (height <= static_cast<std::uint32_t>(-y0)) {
-            Font::CopyOutGuest(&renderSurface->sc_y0, std::uint32_t{0});
-            Font::CopyOutGuest(&renderSurface->sc_y1, std::uint32_t{0});
-            return;
+    if (surfaceH != 0) {
+        auto height = static_cast<std::uint32_t>(h);
+        if (y0 < 0) {
+            top = 0;
+            if (height <= static_cast<std::uint32_t>(-y0)) {
+                y1 = 0;
+            } else {
+                const std::uint32_t candidate = height + static_cast<std::uint32_t>(y0);
+                if (candidate <= surfaceH) y1 = candidate;
+            }
+        } else if (surfaceH < static_cast<std::uint32_t>(y0)) {
+            top = surfaceH;
+        } else {
+            top = static_cast<std::uint32_t>(y0);
+            if (surfaceH < height) height = surfaceH;
+            const std::uint32_t candidate = height + static_cast<std::uint32_t>(y0);
+            if (candidate <= surfaceH) y1 = candidate;
         }
-    } else {
-        if (surfaceH < static_cast<std::uint32_t>(y0)) {
-            Font::CopyOutGuest(&renderSurface->sc_y0, surfaceH);
-            Font::CopyOutGuest(&renderSurface->sc_y1, y1);
-            return;
-        }
-        top = static_cast<std::uint32_t>(y0);
-        if (surfaceH < height) height = surfaceH;
     }
-    const std::uint32_t candidate = height + static_cast<std::uint32_t>(y0);
-    if (candidate <= surfaceH) y1 = candidate;
-    Font::CopyOutGuest(&renderSurface->sc_y0, top);
-    Font::CopyOutGuest(&renderSurface->sc_y1, y1);
+    if (surfaceW != 0 && surfaceH != 0) {
+        const std::uint32_t scissor[4] = {left, top, x1, y1};
+        CheckedField scissorField;
+        if (!scissorField.Open(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(scissor))) return;
+        scissorField.Write(scissor);
+        return;
+    }
+    if (surfaceW != 0) {
+        CheckedField x0Field;
+        CheckedField x1Field;
+        if (!x0Field.Open(renderSurface, offsetof(FontRenderSurface, sc_x0), sizeof(left)) ||
+            !x1Field.Open(renderSurface, offsetof(FontRenderSurface, sc_x1), sizeof(x1))) return;
+        x0Field.Write(&left);
+        x1Field.Write(&x1);
+        return;
+    }
+    if (surfaceH != 0) {
+        CheckedField y0Field;
+        CheckedField y1Field;
+        if (!y0Field.Open(renderSurface, offsetof(FontRenderSurface, sc_y0), sizeof(top)) ||
+            !y1Field.Open(renderSurface, offsetof(FontRenderSurface, sc_y1), sizeof(y1))) return;
+        y0Field.Write(&top);
+        y1Field.Write(&y1);
+    }
 }
 
 int APS5_VABI sceFontRenderSurfaceSetStyleFrame(FontRenderSurface* renderSurface, FontStyleFrame* styleFrame) {
     if (!renderSurface) return SCE_FONT_ERROR_INVALID_PARAMETER;
     std::uint8_t styleFlag = 0;
-    if (!Font::CopyInGuest(styleFlag, &renderSurface->styleFlag)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (!ReadFieldBytes(&styleFlag, renderSurface, offsetof(FontRenderSurface, styleFlag), sizeof(styleFlag))) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     std::uint16_t magic = STYLE_FRAME_MAGIC;
-    if (styleFrame && (!Font::CopyInGuest(magic, &styleFrame->magic) || magic != STYLE_FRAME_MAGIC)) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    if (styleFrame && (!ReadFieldBytes(&magic, styleFrame, offsetof(FontStyleFrame, magic), sizeof(magic)) || magic != STYLE_FRAME_MAGIC)) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     styleFlag = styleFrame ? static_cast<std::uint8_t>(styleFlag | 0x1) : static_cast<std::uint8_t>(styleFlag & ~0x1u);
     const std::uint64_t frameSlot[2] = {reinterpret_cast<std::uint64_t>(styleFrame), 0};
-    if (!Font::CopyOutGuest(&renderSurface->styleFlag, styleFlag)) return SCE_FONT_ERROR_INVALID_PARAMETER;
-    const int savedErrno = errno;
-    const bool stored = GuestCopyOut_nid_no_patch(&renderSurface->reserved_q[0], frameSlot, sizeof(frameSlot));
-    errno = savedErrno;
-    if (!stored) return SCE_FONT_ERROR_INVALID_PARAMETER;
+    CheckedField styleField;
+    CheckedField frameField;
+    if (!styleField.Open(renderSurface, offsetof(FontRenderSurface, styleFlag), sizeof(styleFlag)) ||
+        !frameField.Open(renderSurface, offsetof(FontRenderSurface, reserved_q), sizeof(frameSlot))) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
+    if (!frameField.Write(frameSlot) || !styleField.Write(&styleFlag)) {
+        return SCE_FONT_ERROR_INVALID_PARAMETER;
+    }
     return SCE_FONT_OK;
 }
 

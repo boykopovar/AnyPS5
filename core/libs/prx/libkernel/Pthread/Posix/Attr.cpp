@@ -47,6 +47,7 @@ int APS5_VABI pthread_attr_get_np_nid_postfix(Pthread thread, PthreadAttr* attr)
     p->_affinity = thread->affinity.load(std::memory_order_relaxed);
     p->_affinityExplicit = true;
     p->_scope = thread->scope;
+    p->_guardsize = thread->guardSize;
     return 0;
 }
 
@@ -72,8 +73,8 @@ int APS5_VABI pthread_attr_getschedparam_nid_postfix(const PthreadAttr* attr, Ke
     PthreadAttr handle = nullptr;
     if (const int error = LoadAttribute(attr, handle)) return error;
     if (!param) return PosixThread::GUEST_EINVAL;
-    const int priority = handle->_schedpriority;
-    return StoreOutput<int>(&param->sched_priority, priority);
+    const KernelSchedParam current{handle->_schedpriority};
+    return StoreOutput<KernelSchedParam>(param, current);
 }
 
 int APS5_VABI pthread_attr_getschedpolicy_nid_postfix(const PthreadAttr* attr, int* policy) {

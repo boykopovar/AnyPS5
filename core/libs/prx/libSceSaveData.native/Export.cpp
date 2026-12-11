@@ -571,40 +571,6 @@ bool writeGuest(void* destination, const void* source, std::size_t bytes) {
 
 extern "C" {
 
-int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
-    SaveDataBackup localBackup{};
-    if (backup == nullptr || !GuestCopyIn_nid_no_patch(&localBackup, backup, sizeof(localBackup))) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    if (localBackup.dir_name == nullptr) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    SceSaveDataDirName localDirName{};
-    if (!GuestCopyIn_nid_no_patch(&localDirName, localBackup.dir_name, sizeof(localDirName))) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    if (std::memchr(localDirName.data, '\0', sizeof(localDirName.data)) == nullptr) {
-        return SAVE_DATA_ERROR_PARAMETER;
-    }
-    SaveDataEvent event{};
-    event.type = SAVE_DATA_EVENT_TYPE_BACKUP;
-    event.error_code = SAVE_DATA_OK;
-    event.user_id = localBackup.user_id;
-    if (localBackup.title_id != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&event.title_id, localBackup.title_id, sizeof(event.title_id))) {
-            return SAVE_DATA_ERROR_PARAMETER;
-        }
-    }
-    event.dir_name = localDirName;
-    {
-        std::lock_guard lock(g_state_mutex);
-        g_events.push_back(event);
-    }
-    g_backupProgress = 1.0f;
-    DeliverEvent(event);
-    return SAVE_DATA_OK;
-}
-
 int APS5_VABI sceSaveDataCommit(const SaveDataCommitParam* param) {
     (void)param;
     return SAVE_DATA_OK;
@@ -1519,7 +1485,8 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     if (slot == -1) {
         return SAVE_DATA_ERROR_MOUNT_FULL;
     }
-    if (!exists && (create || create2) && freeSpace == FreeSpaceMode::Host) {
+    const bool newSave = !exists && (create || create2);
+    if (newSave && freeSpace == FreeSpaceMode::Host) {
         const std::uint64_t blocks = localMount.blocks == 0 ? SAVE_DATA_BLOCKS_MAX : std::min(localMount.blocks, SAVE_DATA_BLOCKS_MAX);
         const std::uint64_t required = blocks * SAVE_DATA_BLOCK_BYTES;
         std::uint64_t available = 0;
@@ -1530,16 +1497,27 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
             return SAVE_DATA_ERROR_NO_SPACE_FS;
         }
     }
-    bool keepSize = localMount.blocks != 0 && (create || (create2 && !exists));
-    if (localMount.blocks != 0 && !keepSize) {
-        keepSize = !std::filesystem::exists(blocks_path(real_path), error);
+    const bool defaultNewSave = newSave && localMount.blocks == 0;
+    bool keepSize = newSave && localMount.blocks != 0;
+    if (defaultNewSave || (localMount.blocks != 0 && !keepSize)) {
+        const bool hasSize = std::filesystem::exists(blocks_path(real_path), error);
         if (error) return SAVE_DATA_ERROR_INTERNAL;
+        keepSize = defaultNewSave ? hasSize : !hasSize;
     }
     const auto absolutePath = std::filesystem::absolute(real_path, error).string();
     if (error) return SAVE_DATA_ERROR_INTERNAL;
+    const int savedErrno = errno;
+    bool resultWritable = false;
+    {
+        const GuestArena::HostWrite access(mount_result, sizeof(*mount_result));
+        resultWritable = access.Open() && GuestWritable_nid_no_patch(mount_result, sizeof(*mount_result));
+    }
+    errno = savedErrno;
+    if (!resultWritable) return SAVE_DATA_ERROR_PARAMETER;
     const bool created = (create || create2) && std::filesystem::create_directories(real_path, error);
     if (error) return SAVE_DATA_ERROR_INTERNAL;
-    if (keepSize && !keep_save_blocks(real_path, localMount.blocks)) {
+    const auto blocksToStore = defaultNewSave ? SAVE_DATA_BLOCKS_MAX : localMount.blocks;
+    if (keepSize && !keep_save_blocks(real_path, blocksToStore)) {
         if (created) {
             std::error_code ignored;
             std::filesystem::remove(real_path, ignored);
@@ -2215,6 +2193,58 @@ int APS5_VABI sceSaveDataAbort() {
     return SAVE_DATA_OK;
 }
 
+int APS5_VABI sceSaveDataBackup(const SaveDataBackup* backup) {
+    SaveDataBackup request{};
+    SaveDataEvent event{};
+    if (!readGuest(backup, request) || !readGuest(request.dir_name, event.dir_name)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::string dirName;
+    if (!parse_dir_name(&event.dir_name, &dirName)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    if (request.title_id != nullptr && !readGuest(request.title_id, event.title_id)) {
+        return SAVE_DATA_ERROR_PARAMETER;
+    }
+    std::lock_guard slots(g_slots_mutex);
+    if (g_initializations == 0) {
+        return SAVE_DATA_ERROR_NOT_INITIALIZED;
+    }
+    const AppTitleId title = GetAppTitleId_nid_postfix();
+    if (request.title_id != nullptr) {
+        if (std::strncmp(event.title_id.data, title.value, sizeof(event.title_id.data)) != 0) {
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+    } else {
+        std::memcpy(event.title_id.data, title.value, strnlen(title.value, sizeof(event.title_id.data) - 1));
+    }
+    const std::string path = save_root() + "/" + dirName;
+    std::error_code error;
+    if (isMountedDirectory(path, error)) {
+        return SAVE_DATA_ERROR_BUSY;
+    }
+    if (error) return SAVE_DATA_ERROR_INTERNAL;
+
+    event.type = SAVE_DATA_EVENT_TYPE_BACKUP;
+    event.user_id = request.user_id;
+    event.error_code = SAVE_DATA_ERROR_INTERNAL;
+    g_backupProgress = 0.0f;
+    if (std::filesystem::is_directory(path, error)) {
+        try {
+            backupSave(dirName);
+            event.error_code = SAVE_DATA_OK;
+            g_backupProgress = 1.0f;
+        } catch (const std::exception&) {
+        }
+    }
+    {
+        std::lock_guard state(g_state_mutex);
+        g_events.push_back(event);
+    }
+    DeliverEvent(event);
+    return SAVE_DATA_OK;
+}
+
 int APS5_VABI sceSaveDataBindPsnAccount(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -2768,13 +2798,14 @@ int APS5_VABI sceSaveDataInitialize(const void* init) {
 }
 
 int APS5_VABI sceSaveDataMount(const SaveDataMountPs4* mount, SaveDataMountResult* mount_result) {
-    if (mount == nullptr || mount_result == nullptr || mount->dir_name == nullptr) return SAVE_DATA_ERROR_PARAMETER;
-    if (mount->title_id != nullptr) NotImplemented_nid_no_patch("sceSaveDataMount of another title's save data");
+    SaveDataMountPs4 localMount{};
+    if (!readGuest(mount, localMount) || mount_result == nullptr || localMount.dir_name == nullptr) return SAVE_DATA_ERROR_PARAMETER;
+    if (localMount.title_id != nullptr) NotImplemented_nid_no_patch("sceSaveDataMount of another title's save data");
     SaveDataMount3 converted{};
-    converted.user_id = mount->user_id;
-    converted.dir_name = mount->dir_name;
-    converted.blocks = mount->blocks;
-    converted.mount_mode = mount->mount_mode;
+    converted.user_id = localMount.user_id;
+    converted.dir_name = localMount.dir_name;
+    converted.blocks = localMount.blocks;
+    converted.mount_mode = localMount.mount_mode;
     return sceSaveDataMount3(&converted, mount_result);
 }
 
