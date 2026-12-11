@@ -3890,6 +3890,21 @@ struct TableKeyHash {
     std::uint64_t b() const { return round(lanes[3] ^ total, lanes[0]) + round(lanes[1], lanes[2] ^ P1); }
 };
 
+constexpr auto ContentKeyFlags = std::array{
+    &ShaderRecompiler::DescriptorBinding::imageWritten,
+    &ShaderRecompiler::DescriptorBinding::imageUintStorage,
+    &ShaderRecompiler::DescriptorBinding::samplerDepthCompare,
+    &ShaderRecompiler::DescriptorBinding::imageDepthCompare,
+    &ShaderRecompiler::DescriptorBinding::imageAtomic,
+    &ShaderRecompiler::DescriptorBinding::samplerUnnormalized,
+    &ShaderRecompiler::DescriptorBinding::samplerIntegerBorder,
+    &ShaderRecompiler::DescriptorBinding::samplerCoordinatesIgnored,
+    &ShaderRecompiler::DescriptorBinding::imageUnnormalized,
+    &ShaderRecompiler::DescriptorBinding::imageUnnormalizedBaseLevel,
+    &ShaderRecompiler::DescriptorBinding::imageExtraMipLoad,
+    &ShaderRecompiler::DescriptorBinding::bufferWritten,
+};
+
 template<typename TVisitor>
 void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableBuffers, const TVisitor& visit) {
     Require(shader.program != nullptr, "missing compiled shader");
@@ -3917,7 +3932,7 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
             hash.bytes(binding.guestDescriptor.data(), binding.guestDescriptor.size() * sizeof(std::uint32_t));
             hash.bytes(binding.imageSamplers.data(), binding.imageSamplers.size() * sizeof(binding.imageSamplers[0]));
             hash.bytes(binding.imageShapes.data(), binding.imageShapes.size() * sizeof(binding.imageShapes[0]));
-            for (const auto* set : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) hash.bits(*set);
+            for (const auto flag : ContentKeyFlags) hash.bits(binding.*flag);
             const auto first = hash.a();
             const auto second = hash.b();
             for (const auto word : {0xc0de7ab1u, static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(first >> 32u), static_cast<std::uint32_t>(second), static_cast<std::uint32_t>(second >> 32u)}) visit(word);
@@ -3940,19 +3955,7 @@ void VisitContentKey(const CompiledShader& shader, bool dataWords, bool movableB
         } else if ((dataWords && !movableBuffers) || !DataRole(binding.role)) {
             for (const auto word : binding.guestDescriptor) visit(word);
         }
-        packBits(binding.imageWritten);
-        packBits(binding.imageUintStorage);
-        packBits(binding.samplerDepthCompare);
-        packBits(binding.imageDepthCompare);
-        packBits(binding.imageAtomic);
-        packBits(binding.samplerUnnormalized);
-        packBits(binding.samplerIntegerBorder);
-        packBits(binding.samplerCoordinatesIgnored);
-        packBits(binding.imageUnnormalized);
-        packBits(binding.imageUnnormalizedBaseLevel);
-        // Read-only elements are bound without a write set: an object built for one written set
-        // must not serve a build with another (the variant implies it, this makes it explicit).
-        packBits(binding.bufferWritten);
+        for (const auto flag : ContentKeyFlags) packBits(binding.*flag);
         visit(static_cast<std::uint32_t>(binding.imageSamplers.size()));
         for (const auto sampler : binding.imageSamplers) {
             visit(static_cast<std::uint32_t>(sampler));
@@ -3981,12 +3984,15 @@ void ShaderResources::AppendContentKey(const CompiledShader& shader, bool dataWo
             addWords(13);
             continue;
         }
-        addWords(21);
+        addWords(10u + ContentKeyFlags.size());
         addWords(binding.imageSamplers.size() * 2u);
         addWords(binding.imageShapes.size());
         if (binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap && binding.guestDescriptor.size() > CompactTableKeyWords) addWords(5);
         else if ((dataWords && !movableBuffers) || !DataRole(binding.role)) addWords(binding.guestDescriptor.size());
-        for (const auto* bits : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) addWords(bits->size() / 32u + (bits->size() % 32u != 0 ? 1u : 0u));
+        for (const auto flag : ContentKeyFlags) {
+            const auto count = (binding.*flag).size();
+            addWords(count / 32u + (count % 32u != 0u ? 1u : 0u));
+        }
     }
     key.reserve(words);
     VisitContentKey(shader, dataWords, movableBuffers, [&](std::uint32_t word) { key.push_back(word); });
@@ -4022,7 +4028,7 @@ bool LabelShaderKey(std::span<const std::uint32_t> key, std::size_t at, std::siz
             labels[at + i] = static_cast<std::uint8_t>(component);
         }
         at += words;
-        for (int flags = 0; flags < 11; ++flags) {
+        for (std::size_t flags = 0; flags < ContentKeyFlags.size(); ++flags) {
             if (at >= end) return false;
             const auto count = 1 + (static_cast<std::size_t>(key[at]) + 31) / 32;
             if (!label(at, count, Component::Other)) return false;
@@ -5350,6 +5356,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                             ++textureIndex;
                             continue;
                         }
+                        if (element < binding.imageExtraMipLoad.size() && binding.imageExtraMipLoad.at(element)) return miss("sampled extra mip view", textureIndex);
                         const auto resource = DecodeTextureResource(words);
                         const VkComponentMapping components = ViewComponents(resource);
                         const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -5775,7 +5782,7 @@ bool chargeShaderKey(ChurnCounts& profile, const ResourceCache::Key& key, std::s
             return true;
         }
         at += descriptorWords;
-        for (int flags = 0; flags < 11; ++flags) {
+        for (std::size_t flags = 0; flags < ContentKeyFlags.size(); ++flags) {
             if (at >= end) {
                 ++profile.layout;
                 return true;
@@ -6964,7 +6971,15 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             if (resource.dccAddress != 0) CompletePendingCpuWrites(context, resource.dccAddress, DccKeyBytes(guestBytes));
             std::shared_ptr<Texture> texture;
             const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            if (previousSampled.texture != nullptr && previousSampled.depthCompare == depthCompare && previousSampled.multisampleViewType == multisampleViewType && previousSampled.firstSample == firstSample && previousSampled.layerRows == layerRows && words.size() == 8 && std::equal(words.begin(), words.end(), previousSampled.words.begin())) texture = previousSampled.texture;
+            const bool extraMip = element < binding.imageExtraMipLoad.size() && binding.imageExtraMipLoad.at(element);
+            if (extraMip) {
+                const auto window = ArrayLayerWindow(resource, context.limits.maxImageArrayLayers);
+                Require(window.dccAddress == 0u && window.fmaskCmaskAddress == 0u && !DepthSurfaceAt(window.baseAddress), "a sampled extra mip with compression metadata or a native depth image is not implemented");
+                const auto source = cachedStorageTexture(context, {}, window, window.baseLevel);
+                Require(source->ImageMipLevel(window.baseLevel) == 0u, "a sampled extra mip has no separate backing image");
+                texture = std::make_shared<Texture>(context, source, window, components, true);
+                texture->MarkRefreshedPerUse();
+            } else if (previousSampled.texture != nullptr && previousSampled.depthCompare == depthCompare && previousSampled.multisampleViewType == multisampleViewType && previousSampled.firstSample == firstSample && previousSampled.layerRows == layerRows && words.size() == 8 && std::equal(words.begin(), words.end(), previousSampled.words.begin())) texture = previousSampled.texture;
             if (texture == nullptr && !firstSample && record != nullptr && record->texture != nullptr) {
                 texture = fastTexture(*record);
                 if (TextureCountersReported()) (texture != nullptr ? counters.fastHits : counters.fastMisses).fetch_add(1, std::memory_order_relaxed);
@@ -6997,7 +7012,9 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                     if (!context.borderColorSwizzleFromImage && shaderSamplers[sampler]->ReadsOpaqueBlackBorder()) source.opaqueBlackPairings.push_back(pairing);
                 });
             }
-            if (words.size() == 8) {
+            if (extraMip) {
+                previousSampled = {};
+            } else if (words.size() == 8) {
                 std::copy(words.begin(), words.end(), previousSampled.words.begin());
                 previousSampled.depthCompare = depthCompare;
                 previousSampled.multisampleViewType = multisampleViewType;
@@ -7494,7 +7511,8 @@ TableVramImage tableVramImage(const Context& context, const Texture& texture, co
         image.kind = TableVramClass::StorageView;
         image.required = storage.AllocationBytes();
         image.allocated = storage.AllocationFootprint();
-        image.standalone = storage.StandaloneAllocation();
+        image.standalone = storage.StandaloneAllocationCount();
+        image.standalonePages = storage.StandaloneAllocationPages();
         return image;
     }
     image.identity = owner != nullptr ? static_cast<const void*>(owner) : &texture;
@@ -7504,6 +7522,7 @@ TableVramImage tableVramImage(const Context& context, const Texture& texture, co
     if (owner->allocation) {
         image.allocated = owner->allocation.Footprint();
         image.standalone = !owner->allocation.Slab();
+        image.standalonePages = image.standalone != 0 ? (image.allocated + 0xffffu) & ~std::uint64_t{0xffffu} : 0u;
     }
     if (IsBlockCompressed(resource.format)) image.kind = BlockCompressedView(texture.ViewFormat()) ? TableVramClass::CompressedKept : TableVramClass::Decompressed;
     else image.kind = SrgbExpandsToRgba8(context, resource.format) ? TableVramClass::Widened : TableVramClass::Uncompressed;
@@ -8062,10 +8081,8 @@ TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images) {
         summary.required += image.required;
         summary.allocated += image.allocated;
         if (image.guestBytes != 0 && (image.kind == TableVramClass::StorageView || image.storageCopy)) unviewed += static_cast<double>(image.allocated) * static_cast<double>(image.guestBytes - std::min(image.viewedGuestBytes, image.guestBytes)) / static_cast<double>(image.guestBytes);
-        if (image.standalone) {
-            ++summary.standalone;
-            summary.standalonePages += (image.allocated + 0xffffu) & ~std::uint64_t{0xffffu};
-        }
+        summary.standalone += image.standalone;
+        summary.standalonePages += image.standalonePages;
         if (base != image.base) {
             ++summary.bases;
             base = image.base;

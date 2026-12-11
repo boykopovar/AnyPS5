@@ -8,6 +8,7 @@ using namespace AgcDriver;
 using Graphics::ContentKeyComponent;
 using Graphics::ContentKeyDiff;
 using Graphics::ShaderResources;
+using ShaderRecompiler::DescriptorImageShape;
 using ShaderRecompiler::DescriptorRole;
 
 namespace {
@@ -20,22 +21,22 @@ struct Binding {
     DescriptorRole role;
     std::vector<std::uint32_t> words;
     std::uint32_t count = 1;
-    std::vector<std::uint32_t> shapes;
+    std::vector<DescriptorImageShape> shapes;
+    bool extraMipLoad = false;
 };
 
 std::vector<std::uint32_t> shaderKey(bool dataWords, bool movable, const std::vector<Binding>& bindings) {
-    std::vector<std::uint32_t> key{dataWords ? 1u : 0u, 0u, 7u, 0u, static_cast<std::uint32_t>(bindings.size())};
+    ShaderRecompiler::RecompileResult program{};
+    program.variantId = 7;
     for (const auto& binding : bindings) {
-        const bool data = binding.role == DescriptorRole::ShaderData || binding.role == DescriptorRole::FlattenedSrt;
-        for (const auto word : {0u, static_cast<std::uint32_t>(binding.role), 0u, 0u, binding.count, 0u, 0u, static_cast<std::uint32_t>(binding.words.size())}) key.push_back(word);
-        const bool emitted = (movable && binding.role == DescriptorRole::GuestBuffers && binding.words.size() == binding.count * 4u) || (dataWords && !movable) || !data;
-        if (emitted) key.insert(key.end(), binding.words.begin(), binding.words.end());
-        for (int flags = 0; flags < 11; ++flags) key.push_back(0u);
-        key.push_back(0u);
-        key.push_back(static_cast<std::uint32_t>(binding.shapes.size()));
-        key.insert(key.end(), binding.shapes.begin(), binding.shapes.end());
+        auto& descriptor = program.bindings.emplace_back();
+        descriptor.role = binding.role;
+        descriptor.count = binding.count;
+        descriptor.guestDescriptor = binding.words;
+        descriptor.imageShapes = binding.shapes;
+        if (binding.role == DescriptorRole::GuestImages) descriptor.imageExtraMipLoad = {binding.extraMipLoad};
     }
-    return key;
+    return ShaderResources::ContentKey({ShaderRecompiler::ShaderStage::Compute, &program, 0}, dataWords, movable);
 }
 
 std::vector<std::uint32_t> drawKey(std::uint32_t device, const std::vector<std::uint32_t>& stage, std::uint32_t target) {
@@ -74,6 +75,10 @@ void testDispatchKey() {
     change(1, 5, ContentKeyComponent::Image, "image descriptor word");
     change(2, 1, ContentKeyComponent::Sampler, "sampler word");
     change(3, 2, ContentKeyComponent::ShaderData, "shader data word");
+    auto extraMip = bindings();
+    extraMip[1].extraMipLoad = true;
+    check(ShaderResources::DiffContentKeys(base, shaderKey(true, false, extraMip), false, diff), "extra mip load flag was not comparable");
+    expectOnly(diff, ContentKeyComponent::Other, "extra mip load flag");
     auto two = bindings();
     two[0].words[0] += 1;
     two[0].words[3] += 1;
@@ -88,14 +93,14 @@ void testDispatchKey() {
     changedData[3].words[0] += 1;
     check(ShaderResources::DiffContentKeys(noData, shaderKey(false, false, changedData), false, diff), "data words left out");
     expectOnly(diff, std::nullopt, "data words are not part of the key without dataWords");
-    std::vector<Binding> table{{DescriptorRole::ImageTable, {50, 51, 52, 53, 54, 55, 56, 57}, 1, {1}}, {DescriptorRole::SamplerTable, {60, 61, 62, 63}}};
+    std::vector<Binding> table{{DescriptorRole::ImageTable, {50, 51, 52, 53, 54, 55, 56, 57}, 1, {DescriptorImageShape::Image2D}}, {DescriptorRole::SamplerTable, {60, 61, 62, 63}}};
     const auto tableBase = shaderKey(true, false, table);
     auto tableWord = table;
     tableWord[0].words[2] += 1;
     check(ShaderResources::DiffContentKeys(tableBase, shaderKey(true, false, tableWord), false, diff), "image table word");
     expectOnly(diff, ContentKeyComponent::Image, "image table word");
     auto tableShape = table;
-    tableShape[0].shapes[0] += 1;
+    tableShape[0].shapes[0] = DescriptorImageShape::Image2DArray;
     check(ShaderResources::DiffContentKeys(tableBase, shaderKey(true, false, tableShape), false, diff), "image table shape");
     expectOnly(diff, ContentKeyComponent::Image, "image table shape");
     auto samplerWord = table;
@@ -145,6 +150,7 @@ void testRealContentKey() {
     table.samplerCoordinatesIgnored.assign(table.count, false);
     table.imageUnnormalized.assign(table.count, false);
     table.imageUnnormalizedBaseLevel.assign(table.count, false);
+    table.imageExtraMipLoad.assign(table.count, false);
     table.bufferWritten.assign(table.count, false);
     table.imageSamplers.assign(table.count, 0x12345678u);
     table.imageShapes.assign(table.count, DescriptorImageShape::Image2D);
@@ -165,9 +171,9 @@ void testRealContentKey() {
     const auto packedWords = [](std::size_t bits) { return (bits + 31u) / 32u; };
     std::size_t expectedWords = 5u;
     for (const auto& binding : program.bindings) {
-        expectedWords += 8u + binding.guestDescriptor.size() + 11u + 1u + binding.imageSamplers.size() * 2u + 1u + binding.imageShapes.size();
-        for (const auto* flags : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.bufferWritten}) {
-            expectedWords += packedWords(flags->size());
+        expectedWords += 8u + binding.guestDescriptor.size() + 1u + binding.imageSamplers.size() * 2u + 1u + binding.imageShapes.size();
+        for (const auto* flags : {&binding.imageWritten, &binding.imageUintStorage, &binding.samplerDepthCompare, &binding.imageDepthCompare, &binding.imageAtomic, &binding.samplerUnnormalized, &binding.samplerIntegerBorder, &binding.samplerCoordinatesIgnored, &binding.imageUnnormalized, &binding.imageUnnormalizedBaseLevel, &binding.imageExtraMipLoad, &binding.bufferWritten}) {
+            expectedWords += 1u + packedWords(flags->size());
         }
     }
     check(base.size() == expectedWords, "real content key serialized a different word count than expected");
@@ -188,6 +194,7 @@ void testRealContentKey() {
     };
     changed([&] { program.bindings[0].imageWritten[32] = false; }, ContentKeyComponent::Other, "real imageWritten word");
     changed([&] { program.bindings[0].imageUintStorage[32] = true; }, ContentKeyComponent::Other, "real imageUintStorage word");
+    changed([&] { program.bindings[0].imageExtraMipLoad[32] = true; }, ContentKeyComponent::Other, "real imageExtraMipLoad word");
     changed([&] { program.bindings[0].bufferWritten[32] = true; }, ContentKeyComponent::Other, "real table bufferWritten word");
     changed([&] { program.bindings[0].imageSamplers[32] += 1u; }, ContentKeyComponent::Sampler, "real sampler association");
     changed([&] { program.bindings[0].imageShapes[32] = DescriptorImageShape::Image3D; }, ContentKeyComponent::Image, "real image shape");
