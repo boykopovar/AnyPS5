@@ -30,12 +30,13 @@ enum class ColorTileMode : std::uint32_t {
     GcnDisplayPrt = 0x105,
     GcnDisplay2DPrt = 0x106,
     GcnThinPrt = 0x107,
-    GcnThin2DPrt = 0x108
+    GcnThin2DPrt = 0x108,
+    GcnThick1D = 0x10a
 };
 
 constexpr bool ColorTileModeIsGcn(ColorTileMode mode) {
     return mode == ColorTileMode::GcnThin1D || mode == ColorTileMode::GcnDisplay1D || mode == ColorTileMode::GcnDisplay2D || mode == ColorTileMode::GcnThin2D || mode == ColorTileMode::GcnLinear
-        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt;
+        || mode == ColorTileMode::GcnDisplayPrt || mode == ColorTileMode::GcnDisplay2DPrt || mode == ColorTileMode::GcnThinPrt || mode == ColorTileMode::GcnThin2DPrt || mode == ColorTileMode::GcnThick1D;
 }
 
 constexpr bool ColorTileModeIsLinear(ColorTileMode mode) {
@@ -55,6 +56,7 @@ constexpr TextureTileMode ColorTextureTileMode(ColorTileMode mode) {
     if (mode == ColorTileMode::GcnDisplay1D) return TextureTileMode::kGcnDisplay1D;
     if (mode == ColorTileMode::GcnDisplay2D) return TextureTileMode::kGcnDisplay2D;
     if (mode == ColorTileMode::GcnThin2D) return TextureTileMode::kGcnThin2D;
+    if (mode == ColorTileMode::GcnThick1D) return TextureTileMode::kGcnThick1D;
     if (mode == ColorTileMode::GcnDisplayPrt) return TextureTileMode::kGcnDisplayPrt;
     if (mode == ColorTileMode::GcnDisplay2DPrt) return TextureTileMode::kGcnDisplay2DPrt;
     if (mode == ColorTileMode::GcnThinPrt) return TextureTileMode::kGcnThinPrt;
@@ -99,6 +101,7 @@ private:
     std::size_t blockBytes = 0;
     std::uint32_t pipeBankXor = 0;
     bool gcn = false;
+    bool thick = false;
     std::array<std::uint32_t, 16> gcnEquation{};
     // The XOR swizzle is linear over GF(2), so a block offset is xOffsets[x] ^ yOffsets[y].
     const std::uint32_t* xOffsets = nullptr;

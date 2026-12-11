@@ -718,10 +718,12 @@ void CheckCondattrClock() {
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Realtime);
     Require(scePthreadCondattrSetclock(&attr, Monotonic) == 0);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Monotonic);
-    Require(scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    bool getclockThrew = false;
-    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::invalid_argument&) { getclockThrew = true; }
-    Require(getclockThrew);
+    bool unwritableFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    bool nullFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error& error) { nullFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(nullFaulted);
     Require(scePthreadCondattrDestroy(&attr) == 0 && attr == nullptr);
     clock = -1;
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);

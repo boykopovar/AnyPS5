@@ -21,6 +21,7 @@
 namespace {
 
 constexpr std::uint32_t PoolDwords = 514u;
+constexpr std::uint32_t SplitLoadDwords = 2048u;
 constexpr std::uint32_t PoolHeader = 2u;
 
 using namespace ShaderRecompiler;
@@ -42,9 +43,22 @@ struct LoadCase {
 
 constexpr std::uint32_t FixtureBufferWord3 = 0x30001000u;
 
-std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true, std::uint32_t misalignment = 0) {
+using Coordinates = std::array<std::uint32_t, 3>;
+
+struct SplitWaveLoad {
+    Coordinates threads;
+    std::uint32_t axis;
+};
+
+struct Invocation {
+    Coordinates chunkBase;
+    Coordinates hostGroup;
+    std::uint32_t lane;
+};
+
+std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint32_t offset, std::uint32_t records, bool robust, bool exact = false, bool valid = true, std::uint32_t misalignment = 0, const SplitWaveLoad* split = nullptr) {
     IrProgram program;
-    program.SetWaveSize(32);
+    program.SetWaveSize(split ? 64u : 32u);
     program.Resources().stage = test.stage;
     program.Resources().srtPlanComplete = true;
     program.Resources().resourceTrackingComplete = true;
@@ -90,19 +104,22 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
         auto& base = constant(valid ? 0x100u + misalignment : 0u);
         auto& format = constant(FixtureBufferWord3);
         auto& handle = emit(IrOpcode::GetBufferResource, IrType::BufferResource, {&base, &zero, &size, &format});
-        emit(test.opcode, test.type, {&handle, &zero, &address, &zero, &enabled});
+        auto* byteOffset = &address;
+        if (split) {
+            auto& global = emit(IrOpcode::GetBuiltin, IrType::U32, {&constant(static_cast<std::uint32_t>(StageInputKind::GlobalInvocationId)), &constant(split->axis)});
+            byteOffset = &emit(IrOpcode::IMul32, IrType::U32, {&global, &constant(4u)});
+        }
+        emit(test.opcode, test.type, {&handle, &zero, byteOffset, &zero, &enabled});
     } else {
         if (test.kind == ResourceKind::Gds) program.Metadata().bindings.descriptors.push_back({DescriptorBindingKind::Gds, {0}});
         emit(test.opcode, test.type, {&address, &enabled});
     }
     ShaderComputeInputInfo compute;
-    compute.threadsNum[0] = 32;
-    compute.threadsNum[1] = 1;
-    compute.threadsNum[2] = 1;
-    compute.ldsSizeDwords = 16;
-    compute.scratchSizeDwords = 16;
+    std::ranges::copy(split ? split->threads : Coordinates{32, 1, 1}, compute.threadsNum);
+    compute.ldsSizeDwords = split ? 0u : 16u;
+    compute.scratchSizeDwords = split ? 0u : 16u;
     compute.hostSubgroupSize = 32;
-    compute.waveSize = 32;
+    compute.waveSize = program.WaveSize();
     ShaderStageInputInfo inputs;
     ShaderPixelInputInfo pixel;
     if (test.stage == IrShaderStage::Pixel) inputs.pixel = &pixel;
@@ -115,13 +132,18 @@ std::vector<std::uint32_t> emitLoad(const LoadCase& test, bool active, std::uint
     target.subgroupSize = 32;
     target.robustBufferAccess2 = robust;
     target.exactRobustLoads = exact;
-    return SpirvEmitter().Emit(program, inputs, bindings, target);
+    target.spannedWaves = split != nullptr;
+    target.splitWaveGroups = split != nullptr;
+    SpirvEmitInfo info;
+    auto module = SpirvEmitter().Emit(program, inputs, bindings, target, &info);
+    if (split) require(info.groupMultiplier == split->threads[0] * split->threads[1] * split->threads[2] / 64u, "expected a split-wave load");
+    return module;
 }
 
 class AccessTrace {
 public:
-    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0)
-        : words(module), misalignment(misalignment) {
+    AccessTrace(const std::vector<std::uint32_t>& module, std::uint32_t misalignment = 0, const Invocation* invocation = nullptr)
+        : words(module), misalignment(misalignment), invocation(invocation) {
         require(words.size() >= 5, "SPIR-V module header is missing");
         for (std::size_t offset = 5; offset < words.size();) {
             const auto count = words[offset] >> 16;
@@ -134,6 +156,8 @@ public:
             if (result) definitions.emplace(instruction[type ? 2 : 1], instruction);
             if (opcode == spv::OpName) names.emplace(instruction[1], std::string(reinterpret_cast<const char*>(instruction.data() + 2)));
             if (opcode == spv::OpDecorate && instruction[2] == spv::DecorationSpecId) specializations.emplace(instruction[1], instruction[3]);
+            if (invocation && opcode == spv::OpDecorate && instruction[2] == spv::DecorationBuiltIn)
+                require(instruction[3] != spv::BuiltInGlobalInvocationId, "split-wave load declared the host global invocation ID");
             if (opcode == spv::OpLabel) labels.emplace(instruction[1], offset);
             if (opcode == spv::OpEntryPoint) entryFunction = instruction[2];
             offset += count;
@@ -230,6 +254,8 @@ private:
         case spv::OpConstant: return instruction[3];
         case spv::OpSpecConstant: {
             const auto spec = specializations.at(id);
+            if (invocation && PipelineSpecialization::IsWorkgroupOffset(spec))
+                return invocation->chunkBase.at(spec - PipelineSpecialization::WorkgroupOffsetBase);
             if (spec == PipelineSpecialization::BufferBase) return 0;
             if (spec == PipelineSpecialization::BufferBase + 1) return FixtureBufferWord3;
             if (spec == PipelineSpecialization::BufferBase + 2) return 0;
@@ -265,10 +291,18 @@ private:
         case spv::OpLogicalNot: return !argument(3);
         case spv::OpArrayLength:
             require(isGuestPointer(instruction[3]), "unknown array length in access fixture");
+            if (invocation && rootName(instruction[3]).starts_with("buffers")) return SplitLoadDwords;
             return rootName(instruction[3]) == "scratch_pool" ? PoolDwords : 16;
+        case spv::OpUMod: return argument(3) % argument(4);
         case spv::OpUDiv: return argument(3) / argument(4);
         case spv::OpAtomicIDecrement: return 0;
         case spv::OpLoad:
+            if (invocation) {
+                const auto name = rootName(instruction[3]);
+                if (name == "gl_WorkGroupID") return invocation->hostGroup.at(value(definition(instruction[3]).back()));
+                if (name == "gl_SubgroupID") return invocation->lane / 32u;
+                if (name == "gl_SubgroupInvocationID") return invocation->lane % 32u;
+            }
             require(!isGuestPointer(instruction[3]), "guest data unexpectedly controls a fixture access");
             require(rootName(instruction[3]) == "vsharp" || rootName(instruction[3]) == "scratch_pool_slot" || rootName(instruction[3]) == "gl_LocalInvocationIndex" || rootName(instruction[3]).find("subgroup") != std::string::npos, "unknown input to access condition");
             return 0;
@@ -278,6 +312,7 @@ private:
 
     const std::vector<std::uint32_t>& words;
     std::uint32_t misalignment;
+    const Invocation* invocation;
     std::uint32_t entryFunction = 0;
     std::map<std::uint32_t, std::span<const std::uint32_t>> definitions;
     std::map<std::uint32_t, std::string> names;
@@ -319,6 +354,26 @@ void expectReads(const LoadCase& test, bool robust, bool active, std::uint32_t o
     }
 }
 
+void splitWaveGlobalIds() {
+    const LoadCase test{ResourceKind::Buffer, IrOpcode::LoadBufferU32, IrType::U32};
+    for (const Coordinates threads : {Coordinates{256, 1, 1}, Coordinates{16, 16, 1}, Coordinates{8, 8, 4}}) {
+        const auto waves = threads[0] * threads[1] * threads[2] / 64u;
+        for (std::uint32_t axis = 0; axis < 3u; ++axis) {
+            const SplitWaveLoad split{threads, axis};
+            const auto module = emitLoad(test, true, 0, SplitLoadDwords * 4u, false, false, true, 0, &split);
+            for (const Coordinates base : {Coordinates{}, Coordinates{3, 5, 7}}) {
+                for (std::uint32_t linear : {0u, 63u, 64u, 127u, 149u, 192u, 255u}) {
+                    const Invocation invocation{base, {waves + linear / 64u, 2u, 3u}, linear % 64u};
+                    const Coordinates local{linear % threads[0], linear / threads[0] % threads[1], linear / (threads[0] * threads[1])};
+                    const Coordinates group{base[0] + 1u, base[1] + 2u, base[2] + 3u};
+                    const auto expected = group[axis] * threads[axis] + local[axis];
+                    require(AccessTrace(module, 0, &invocation).Run() == std::vector<std::uint32_t>{expected}, "split-wave global invocation ID addressed the wrong buffer word on axis " + std::to_string(axis));
+                }
+            }
+        }
+    }
+}
+
 void ldsLoads(IrOpcode opcode, IrType type, std::uint32_t bits, std::uint32_t components) {
     const LoadCase test{ResourceKind::Lds, opcode, type, bits, components};
     require(ldsLength(emitLoad(test, true, 8, 64, false)) == 16u, "LDS array declares more than the program's dwords");
@@ -345,6 +400,7 @@ int main() {
             std::cout << "guarded memory loads: " << name << ": " << error.what() << '\n';
         }
     };
+    run("split-wave global invocation ID", splitWaveGlobalIds);
     run("LDS word keeps its branch", [] { ldsLoads(IrOpcode::LoadSharedU32, IrType::U32, 32, 1); });
     run("LDS subword keeps its branch", [] {
         ldsLoads(IrOpcode::LoadSharedU8, IrType::U8, 8, 1);
