@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -152,8 +153,10 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(label.address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(label.address, bytes);
         }
         noteLabelStore(label.address, bytes, stamp, queue);
     }

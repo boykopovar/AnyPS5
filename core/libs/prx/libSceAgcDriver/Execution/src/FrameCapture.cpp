@@ -3,10 +3,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstring>
 #include <future>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -201,9 +203,8 @@ std::string_view FrameCallName(FrameCallKind kind) {
     throw std::runtime_error("frame capture: unknown call kind " + std::to_string(static_cast<std::uint32_t>(kind)));
 }
 
-FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint32_t callsFormat) : directory(directory), level(level) {
-    requireCapture(callsFormat == 2 || callsFormat == CallsVersionResumed, "calls format " + std::to_string(callsFormat) + " cannot be written");
-    const auto callsMagic = callsFormat == CallsVersionResumed ? CallsMagicResumed : CallsMagic;
+FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, int level, std::uint64_t cacheBudget, std::uint32_t callsFormat) : directory(directory), level(level), cacheBudget(cacheBudget) {
+    requireCapture(callsFormat == CallsVersion, "calls format " + std::to_string(callsFormat) + " cannot be written");
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     requireCapture(!error && std::filesystem::is_directory(directory), "cannot create the directory " + directory.string());
@@ -211,8 +212,9 @@ FrameCaptureWriter::FrameCaptureWriter(const std::filesystem::path& directory, i
     calls.open(directory / CallsName, std::ios::binary | std::ios::trunc);
     memory.open(directory / MemoryName, std::ios::binary | std::ios::trunc);
     requireCapture(calls.is_open() && memory.is_open(), "cannot create the capture files in " + directory.string());
-    calls.write(callsMagic.data(), static_cast<std::streamsize>(callsMagic.size()));
+    calls.write(CallsMagic.data(), static_cast<std::streamsize>(CallsMagic.size()));
     memory.write(MemoryMagic.data(), static_cast<std::streamsize>(MemoryMagic.size()));
+    memoryOffset = MemoryMagic.size();
     requireCapture(calls.good() && memory.good(), "cannot write the capture files in " + directory.string());
 }
 
@@ -241,8 +243,12 @@ std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64
     std::lock_guard lock(mutex);
     if (replace >= 0) memory.seekp(replace);
     const std::streamoff offset = memory.tellp();
+    const auto end = memoryOffset;
     writeChunk(chunk, {});
-    if (replace >= 0) memory.seekp(0, std::ios::end);
+    if (replace >= 0) {
+        memory.seekp(0, std::ios::end);
+        memoryOffset = end;
+    }
     return offset;
 }
 
@@ -287,16 +293,41 @@ std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span
 void FrameCaptureWriter::WriteDelta(std::uint64_t group, std::uint64_t completed, std::uint64_t address, std::span<const std::byte> bytes) {
     for (std::size_t at = 0; at < bytes.size(); at += ChunkBytes) {
         const auto part = bytes.subspan(at, std::min(ChunkBytes, bytes.size() - at));
-        const auto payload = compress(part);
         FrameMemoryChunk chunk;
         chunk.kind = FrameMemoryKind::Delta;
         chunk.group = group;
         chunk.completed = completed;
         chunk.address = address + at;
         chunk.bytes = part.size();
+        const DeltaKey key{chunk.address, chunk.bytes};
+        std::optional<DeltaPayload> earlier;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = deltaPayloads.find(key); found != deltaPayloads.end()) {
+                deltaUses.splice(deltaUses.end(), deltaUses, found->second.use);
+                earlier = found->second;
+            }
+        }
+        if (earlier) {
+            const auto compared = std::chrono::steady_clock::now();
+            const bool same = std::memcmp(earlier->bytes->data(), part.data(), part.size()) == 0;
+            const auto compareSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - compared).count();
+            std::lock_guard lock(mutex);
+            ++costs.compared;
+            costs.compareSeconds += compareSeconds;
+            if (same) {
+                chunk.compressedBytes = earlier->compressedBytes;
+                writeChunk(chunk, {}, earlier->offset);
+                sharedBytes += chunk.bytes;
+                continue;
+            }
+        }
+        earlier.reset();
+        const auto payload = compress(part);
         chunk.compressedBytes = payload.size();
+        auto cached = part.size() <= cacheBudget ? std::make_shared<const std::vector<std::byte>>(part.begin(), part.end()) : nullptr;
         std::lock_guard lock(mutex);
-        writeChunk(chunk, payload);
+        cacheDelta(key, writeChunk(chunk, payload), payload.size(), std::move(cached));
     }
 }
 
@@ -337,11 +368,21 @@ std::uint64_t FrameCaptureWriter::StoredBytes() const {
     return storedBytes;
 }
 
+std::uint64_t FrameCaptureWriter::SharedBytes() const {
+    std::lock_guard lock(mutex);
+    return sharedBytes;
+}
+
+FrameCaptureWriter::DeltaCosts FrameCaptureWriter::Costs() const {
+    std::lock_guard lock(mutex);
+    return costs;
+}
+
 const std::filesystem::path& FrameCaptureWriter::Directory() const {
     return directory;
 }
 
-void FrameCaptureWriter::writeChunk(const FrameMemoryChunk& chunk, std::span<const std::byte> payload) {
+std::uint64_t FrameCaptureWriter::writeChunk(const FrameMemoryChunk& chunk, std::span<const std::byte> payload, std::uint64_t sharedOffset) {
     requireCapture(!finished, "memory written after the capture finished");
     Encoder encoder;
     encoder.Put(static_cast<std::uint32_t>(chunk.kind));
@@ -353,12 +394,33 @@ void FrameCaptureWriter::writeChunk(const FrameMemoryChunk& chunk, std::span<con
     encoder.Put(chunk.address);
     encoder.Put(chunk.bytes);
     encoder.Put(static_cast<std::uint64_t>(payload.size()));
-    encoder.Put(std::uint64_t{0});
+    encoder.Put(sharedOffset);
     memory.write(reinterpret_cast<const char*>(encoder.bytes.data()), static_cast<std::streamsize>(encoder.bytes.size()));
     memory.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
     requireCapture(memory.good(), "cannot write " + (directory / MemoryName).string());
     if (chunk.kind != FrameMemoryKind::Range) rawBytes += chunk.bytes;
     storedBytes += payload.size();
+    const auto payloadOffset = memoryOffset + ChunkHeaderBytes;
+    memoryOffset = payloadOffset + payload.size();
+    return payloadOffset;
+}
+
+void FrameCaptureWriter::cacheDelta(const DeltaKey& key, std::uint64_t offset, std::uint64_t compressedBytes, std::shared_ptr<const std::vector<std::byte>> bytes) {
+    if (const auto found = deltaPayloads.find(key); found != deltaPayloads.end()) {
+        cachedBytes -= key.second;
+        deltaUses.erase(found->second.use);
+        deltaPayloads.erase(found);
+    }
+    if (!bytes) return;
+    while (cachedBytes + key.second > cacheBudget) {
+        cachedBytes -= deltaUses.front().second;
+        deltaPayloads.erase(deltaUses.front());
+        deltaUses.pop_front();
+        ++costs.evicted;
+    }
+    cachedBytes += key.second;
+    deltaUses.push_back(key);
+    deltaPayloads.emplace(key, DeltaPayload{offset, compressedBytes, std::move(bytes), std::prev(deltaUses.end())});
 }
 
 std::vector<std::byte> FrameCaptureWriter::compress(std::span<const std::byte> bytes) const {
@@ -383,7 +445,8 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     const auto callsPath = directory / FrameCaptureWriter::CallsName;
     const auto callBytes = readFile(callsPath);
     if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV1)) version = 1;
-    else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicResumed)) version = FrameCaptureWriter::CallsVersionResumed;
+    else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV2)) version = 2;
+    else if (hasMagic(callBytes, FrameCaptureWriter::CallsMagicV5)) version = 5;
     else requireMagic(callBytes, FrameCaptureWriter::CallsMagic, callsPath);
     std::size_t at = FrameCaptureWriter::CallsMagic.size();
     while (at < callBytes.size()) {
@@ -411,7 +474,9 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
     std::string magic(FrameCaptureWriter::MemoryMagic.size(), '\0');
     memory.seekg(0);
     memory.read(magic.data(), static_cast<std::streamsize>(magic.size()));
-    requireCapture(memory.good() && magic == FrameCaptureWriter::MemoryMagic, memoryPath.string() + " is not a frame capture file");
+    requireCapture(memory.good() && (magic == FrameCaptureWriter::MemoryMagic || magic == FrameCaptureWriter::MemoryMagicV1), memoryPath.string() + " is not a frame capture file");
+    const bool sharing = magic == FrameCaptureWriter::MemoryMagic;
+    std::map<std::uint64_t, std::size_t> payloads;
     std::uint64_t offset = magic.size();
     std::map<std::tuple<std::uint64_t, std::uint64_t, FrameRangeKind>, std::size_t> rangeChunks;
     while (offset < size) {
@@ -436,7 +501,19 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
         chunk.completed = decoder.Take<std::uint64_t>("completed serial");
         chunk.address = decoder.Take<std::uint64_t>("address");
         chunk.bytes = decoder.Take<std::uint64_t>("bytes");
-        chunk.compressedBytes = decoder.Take<std::uint64_t>("compressed bytes");
+        const auto stored = decoder.Take<std::uint64_t>("compressed bytes");
+        const auto shared = sharing ? decoder.Take<std::uint64_t>("shared payload") : 0;
+        if (shared != 0) {
+            const auto found = payloads.find(shared);
+            requireCapture(chunk.kind == FrameMemoryKind::Delta && found != payloads.end() && chunks[found->second].address == chunk.address && chunks[found->second].bytes == chunk.bytes && stored == 0,
+                           memoryPath.string() + ": chunk at byte " + std::to_string(offset) + " shares no earlier delta of its address and size");
+            chunk.offset = shared;
+            chunk.compressedBytes = chunks[found->second].compressedBytes;
+            chunks.push_back(chunk);
+            offset += ChunkHeaderBytes;
+            continue;
+        }
+        chunk.compressedBytes = stored;
         requireCapture((chunk.kind == FrameMemoryKind::Range) == (chunk.compressedBytes == 0), memoryPath.string() + ": chunk payload does not match its kind at byte " + std::to_string(offset));
         chunk.offset = offset + ChunkHeaderBytes;
         if (size - chunk.offset < chunk.compressedBytes) {
@@ -451,6 +528,7 @@ FrameCaptureReader::FrameCaptureReader(const std::filesystem::path& directory) :
                 continue;
             }
         }
+        if (chunk.kind == FrameMemoryKind::Delta) payloads[chunk.offset] = chunks.size();
         chunks.push_back(chunk);
     }
 

@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -198,7 +199,7 @@ std::vector<std::byte> dmaSourceBytes(std::span<const std::uint32_t> packet) {
 void copyMemory(std::uint64_t source, std::uint64_t destination, std::size_t bytes, bool immediate) {
     if (bytes == 0) return;
     GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
-    GuestMemory::Write(destination, copySource(source, bytes, immediate));
+    FrameRecorder::StoreGpuBytes(destination, copySource(source, bytes, immediate));
 }
 
 constexpr std::uint32_t CopyDataRegisterSource = 0;
@@ -799,7 +800,7 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
 
 std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
     auto label = DecodeLabelWrite(packet);
-    if (label) GuestMemory::Write(label->address, label->Bytes(), label->Bytes().size());
+    if (label) FrameRecorder::StoreGpuBytes(label->address, label->Bytes(), label->Bytes().size());
     return label;
 }
 
@@ -1321,8 +1322,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 prepare();
                 const bool set = (packet[3] & 0x100000u) != 0;
                 GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
-                    if (set) shared.store(1, std::memory_order_release);
-                    else shared.fetch_add(1, std::memory_order_acq_rel);
+                    std::uint64_t stored = 1;
+                    if (set) shared.store(stored, std::memory_order_release);
+                    else stored = shared.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                 });
                 return;
             }
@@ -1338,9 +1341,12 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     bool taken = false;
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
+                        if (!taken) return;
+                        const auto stored = value - 1;
+                        FrameRecorder::NoteGpuStore(semaphore, std::as_bytes(std::span(&stored, 1)));
                     });
-                    if (taken) return;
-                    continue;
+                    if (!taken) continue;
+                    return;
                 }
                 PreciseSleepUs(50);
                 if (!warned && std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
@@ -1370,7 +1376,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             return;
         case 0x83: {
             const auto dump = DecodeConstantRamDump(packet);
-            GuestMemory::Write(dump.destination, std::as_bytes(queue.ConstantRam().subspan(dump.offset / 4, dump.words)), 4);
+            FrameRecorder::StoreGpuBytes(dump.destination, std::as_bytes(queue.ConstantRam().subspan(dump.offset / 4, dump.words)), 4);
             return;
         }
         case 0x45: {
@@ -1392,7 +1398,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
                 return;
             }
-            if (waitCompares(packet, false, value)) GuestMemory::Write(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
+            if (waitCompares(packet, false, value)) FrameRecorder::StoreGpuBytes(write.destination, std::as_bytes(std::span(&write.value, 1)), 4);
             return;
         }
         case 0x37: {
@@ -1403,8 +1409,8 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             }
             const auto destination = address(packet[2], packet[3]);
             if ((packet[1] & 0x10000u) != 0) {
-                for (const auto& value : packet.subspan(4)) GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)), 4);
-            } else GuestMemory::Write(destination, std::as_bytes(packet.subspan(4)), 4);
+                for (const auto& value : packet.subspan(4)) FrameRecorder::StoreGpuBytes(destination, std::as_bytes(std::span(&value, 1)), 4);
+            } else FrameRecorder::StoreGpuBytes(destination, std::as_bytes(packet.subspan(4)), 4);
             return;
         }
         case 0x40: {
@@ -1419,7 +1425,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             const auto destination = CopyDataDestination(packet) == CopyDataSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             const auto data = copyDataSource(packet, queue, CopyDataBytes(packet));
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), data.size(), 1, true);
-            GuestMemory::Write(destination, data);
+            FrameRecorder::StoreGpuBytes(destination, data);
             return;
         }
         case 0x28: case 0x5d: case 0x8e: return;
@@ -1429,7 +1435,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             auto data = dmaSourceBytes(packet);
             const auto destination = dmaDestination(packet) == DmaSelectGds ? GdsAddress() + packet[4] : address(packet[4], packet[5]);
             GuestMemory::CheckRange(reinterpret_cast<void*>(destination), bytes, 1, true);
-            GuestMemory::Write(destination, data);
+            FrameRecorder::StoreGpuBytes(destination, data);
             return;
         }
         default: throw std::runtime_error("packet requires driver execution");
