@@ -1100,13 +1100,13 @@ bool ReadGeneralSubtrees(std::span<const unsigned char>& body, std::uint32_t tag
     std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> list(allocated, FreeGeneralSubtrees);
     while (!content.empty()) {
         if (EndsDefiniteContent(content)) return false;
-        GeneralSubtreeValue* subtree = NewGeneralSubtree(content);
+        std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(NewGeneralSubtree(content), FreeGeneralSubtree);
         if (!subtree) return false;
-        if (sk_push_nid_postfix(list.get(), subtree) == 0) {
-            FreeGeneralSubtree(subtree);
+        if (sk_push_nid_postfix(list.get(), subtree.get()) == 0) {
             PutError(MallocFailure);
             return false;
         }
+        subtree.release();
     }
     subtrees = list.release();
     return true;
