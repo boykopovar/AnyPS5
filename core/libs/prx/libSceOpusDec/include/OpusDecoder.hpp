@@ -386,6 +386,7 @@ public:
             decoder.gain = 0;
             decoder.unknownFlag = 0;
             decoder.phaseInversionDisabled = 0;
+            decoder.finalRange = 0;
             if (opus_multistream_decoder_ctl(decoder.codec.get(), OPUS_RESET_STATE) != OPUS_OK) fail("libopus did not reset");
             applyMultistream(decoder);
             return 0;
