@@ -56,12 +56,14 @@
 /* Adapted from FreeBSD release/11.4.0 lib/libc/uuid: https://github.com/freebsd/freebsd-src/tree/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/uuid */
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -70,6 +72,8 @@ constexpr std::uint32_t UuidStatusBadVersion = 1;
 constexpr std::uint32_t UuidStatusInvalidString = 2;
 constexpr std::uint32_t UuidStatusNoMemory = 3;
 constexpr std::size_t UuidStringBytes = 37;
+
+std::atomic<UuidgenFn_nid_no_patch> registeredUuidgen{nullptr};
 
 void SetStatus(std::uint32_t* status, std::uint32_t value) {
     if (status != nullptr) *status = value;
@@ -141,10 +145,17 @@ extern "C" std::int32_t APS5_VABI uuid_compare_nid_postfix(const GuestUuid* a, c
     return 0;
 }
 
+extern "C" void RegisterUuidgen_nid_no_patch(UuidgenFn_nid_no_patch fn) {
+    registeredUuidgen.store(fn, std::memory_order_release);
+}
+
 extern "C" void APS5_VABI uuid_create_nid_postfix(GuestUuid* uuid, std::uint32_t* status) {
-    (void)uuid;
-    (void)status;
-    NotImplemented_nid_no_patch(__func__);
+    const auto generate = registeredUuidgen.load(std::memory_order_acquire);
+    if (generate == nullptr) {
+        throw std::runtime_error("uuid_create: uuidgen is not registered");
+    }
+    if (status != nullptr) WriteGuestBytes(status, &UuidStatusOk, sizeof(UuidStatusOk), __func__);
+    generate(uuid, 1);
 }
 
 extern "C" void APS5_VABI uuid_create_nil_nid_postfix(GuestUuid* uuid, std::uint32_t* status) {

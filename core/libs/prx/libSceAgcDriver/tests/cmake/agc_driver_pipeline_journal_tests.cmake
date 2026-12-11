@@ -8,6 +8,8 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pipeline_journal_graphics_input_admission COMMAND agc_driver_pipeline_journal_tests --graphics-input-admission)
     add_test(NAME agc_driver_pipeline_journal_graphics_input_stage_retry COMMAND agc_driver_pipeline_journal_tests --graphics-input-stage-retry)
     set_tests_properties(agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_graphics_input agc_driver_pipeline_journal_graphics_input_admission agc_driver_pipeline_journal_graphics_input_stage_retry PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_pipeline_journal_fingerprint COMMAND agc_driver_pipeline_journal_tests --fingerprint)
+    set_tests_properties(agc_driver_pipeline_journal_fingerprint PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
     add_test(NAME agc_driver_pipeline_journal_compile_only COMMAND agc_driver_pipeline_journal_tests --compile-only)
     if(APPLE AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
@@ -34,17 +36,6 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_undecodable_module agc_driver_pipeline_journal_compile_only agc_driver_pipeline_journal_compute_bench agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_graphics_input agc_driver_pipeline_journal_graphics_input_admission agc_driver_pipeline_journal_graphics_input_stage_retry agc_driver_compute_pipeline_background_fallback PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-endif()
-
-if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
-    target_sources(agc_driver_pipeline_journal_tests PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/tools/PipelineInputsCheck.cpp")
-    add_test(NAME agc_driver_pipeline_journal_compute_inputs COMMAND agc_driver_pipeline_journal_tests --verify-compute-inputs)
-    set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES
-        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
-    if(WIN32)
-        set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-    endif()
     add_test(NAME agc_driver_pipeline_journal_bindless_switch COMMAND agc_driver_pipeline_journal_tests --bindless-switch)
     set_tests_properties(agc_driver_pipeline_journal_bindless_switch PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
@@ -55,6 +46,17 @@ if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIS
     set_tests_properties(agc_driver_pipeline_journal_cache_switches PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
         set_tests_properties(agc_driver_pipeline_journal_cache_switches PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    target_sources(agc_driver_pipeline_journal_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/PipelineInputsCheck.cpp")
+    add_test(NAME agc_driver_pipeline_journal_compute_inputs COMMAND agc_driver_pipeline_journal_tests --verify-compute-inputs)
+    set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_journal_compute_inputs PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
     add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}

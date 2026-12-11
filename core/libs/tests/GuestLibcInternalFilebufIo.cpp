@@ -51,15 +51,15 @@ void Require(bool condition, const char* message) {
 }
 
 template <typename TCall>
-void RequireNotImplemented(TCall call) {
+void RequireGuestFault(TCall call) {
     try {
         call();
     } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()).find("not implemented") != std::string::npos,
+        Require(std::string(error.what()).find("faults on") != std::string::npos,
             "filebuf sync threw an unexpected runtime error");
         return;
     }
-    Require(false, "filebuf sync returned instead of throwing NotImplemented");
+    Require(false, "filebuf sync returned instead of faulting");
 }
 
 unsigned overflowCalls = 0;
@@ -206,13 +206,13 @@ void CheckSyncFailingFlush() {
 void CheckSyncNullVtableAndOverflow() {
     FileStream stream(TemporaryFile::Open());
     auto nullVtableObject = MakeObject(&stream, nullptr);
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nullVtableObject);
     });
 
     FakeVtable nullOverflowVtable{};
     auto nullOverflowObject = MakeObject(&stream, nullOverflowVtable.slots.data());
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nullOverflowObject);
     });
 }
@@ -260,29 +260,29 @@ void CheckSyncGuardedPointers() {
     FileStream stream(TemporaryFile::Open());
     errno = EAGAIN;
 
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(nullptr);
     });
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(pages.Guard());
     });
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(pages.Guard() - 0xa8);
     });
 
     auto guardedVtableObject = MakeObject(&stream, pages.Guard());
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&guardedVtableObject);
     });
 
     auto straddlingVtableObject = MakeObject(&stream, pages.Guard() - offsetof(GuestLocale::StreambufVtable, overflow));
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&straddlingVtableObject);
     });
 
     FakeVtable nonExecVtable{{0, 0, 0, 0, reinterpret_cast<std::uintptr_t>(pages.ReadOnly())}};
     auto nonExecObject = MakeObject(&stream, nonExecVtable.slots.data());
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nonExecObject);
     });
     Require(errno == EAGAIN, "guarded sync checks preserve errno");
