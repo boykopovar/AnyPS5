@@ -1018,15 +1018,49 @@ def concurrency_times(trace, frames, budget, top):
             "phases": phase_deltas(trace, costs, counts, top), "waits": wait_context(trace, waits, top)}
 
 
+def batch_delays(trace, frames, top):
+    recorded = {}
+    batches = {}
+    duplicates = set()
+    starts = [frame[1] for frame in frames]
+    for tid, ts, duration, name, batch in trace.batched:
+        if trace.name(tid) != "gpu":
+            if batch not in recorded or ts + duration > recorded[batch][0]:
+                recorded[batch] = (ts + duration, tid, name)
+        elif name == "batch":
+            if batch in batches:
+                duplicates.add(batch)
+            batches[batch] = ts
+    pairs = []
+    unmatched = 0
+    for batch, start in batches.items():
+        if batch in duplicates:
+            continue
+        if batch not in recorded:
+            unmatched += 1
+            continue
+        finish, tid, name = recorded[batch]
+        cpu = bisect.bisect_right(starts, finish) - 1
+        gpu = bisect.bisect_right(starts, start) - 1
+        inside = min(cpu, gpu) >= 0 and max(start, finish) < frames[-1][2]
+        pairs.append({"batch": batch, "thread": trace.name(tid), "tid": tid, "name": name,
+                      "cpu_end_ms": finish / 1000, "gpu_start_ms": start / 1000,
+                      "gap_ms": (start - finish) / 1000, "frame_shift": gpu - cpu if inside else None})
+    return {"matched": len(pairs), "gpu_only": unmatched, "cpu_only": len(recorded.keys() - batches.keys()),
+            "ambiguous": len(duplicates), "negative": sum(pair["gap_ms"] < 0 for pair in pairs),
+            "gaps": heapq.nlargest(top, pairs, key=lambda pair: abs(pair["gap_ms"]))}
+
+
 def frame_diagnostics(trace, end, budget, top):
     frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
     if not frames:
         raise ValueError("--budget-ms needs at least one positive frame interval")
     return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
-            **concurrency_times(trace, frames, budget, top)}
+            **concurrency_times(trace, frames, budget, top), "batches": batch_delays(trace, frames, top)}
 
 
 def diagnostic_markdown(report):
+    batches = report["batches"]
     lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
              f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
              "Only retained slices are measured. Gaps do not establish idle time.", ""]
@@ -1038,9 +1072,15 @@ def diagnostic_markdown(report):
          ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
         ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms")),
         ("Wait time by concurrent activity (GPU takes priority)", report["waits"],
-         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms"))]
+         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms")),
+        ("Last CPU slice end to GPU batch start across the capture", batches["gaps"],
+         ("batch", "thread", "tid", "name", "cpu_end_ms", "gpu_start_ms", "gap_ms", "frame_shift"))]
     for title, rows, fields in sections:
         lines.extend(["", f"### {title}", ""])
+        if rows is batches["gaps"]:
+            lines.extend([f"{batches['matched']} matched, {batches['negative']} negative gaps, "
+                          f"{batches['cpu_only']} CPU only, {batches['gpu_only']} GPU only, "
+                          f"{batches['ambiguous']} duplicate GPU IDs. Gaps do not measure submission latency.", ""])
         if rows:
             lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
                           "|" + "---|" * len(fields)])
@@ -1073,7 +1113,7 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
-    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame budget overruns")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame overruns, exclusive costs, overlap, waits and batch gaps")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
     if options.budget_ms is not None and interval_input:

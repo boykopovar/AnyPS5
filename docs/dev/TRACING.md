@@ -142,6 +142,11 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
    CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
+   CPU slice carrying that ID. The signed gap is GPU start minus CPU end, ranked by absolute size.
+   A negative value indicates overlap. Frame shift counts the difference in frame indices when both
+   timestamps fall inside known frames. CPU slice ends are only a proxy for submission. Duplicate GPU IDs
+   are excluded and counted separately, as are IDs present on just one side.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.

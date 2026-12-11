@@ -101,6 +101,19 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
                           for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
 
+    def test_batch_delays(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    *EVENTS])
+        trace.batched = [(1, 0, 6000, "work", 7), (1, 0, 8000, "last", 7), (3, 10000, 200, "batch", 7),
+                         (1, 10000, 2000, "more", "7"), (3, 9000, 500, "batch", "7"),
+                         (3, 0, 10, "batch", 8), (3, 0, 20, "batch", 8), (3, 0, 5, "batch", 9),
+                         (1, 0, 20, "work", 10), (3, 11000, 20, "draw", 7)]
+        result = trace_digest.batch_delays(trace, trace.frames(None), 10)
+        self.assertEqual([result[key] for key in ("matched", "negative", "ambiguous", "gpu_only", "cpu_only")],
+                         [2, 1, 1, 1, 1])
+        self.assertEqual([(row["batch"], row["gap_ms"], row["frame_shift"]) for row in result["gaps"]],
+                         [("7", -3, -1), (7, 2, 1)])
+
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
             trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
