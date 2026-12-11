@@ -6506,9 +6506,17 @@ std::optional<std::size_t> ShaderResources::shaderDataAllocation(const CompiledS
     return std::nullopt;
 }
 
-VkBuffer ShaderResources::shaderDataBuffer(const CompiledShader& shader) const {
+std::optional<ShaderResources::BoundData> ShaderResources::boundShaderData(const CompiledShader& shader, const DrawBindings* overlay) const {
     const auto allocation = shaderDataAllocation(shader);
-    return allocation.has_value() ? allocations[*allocation].buffer->Handle() : VK_NULL_HANDLE;
+    if (!allocation.has_value()) return std::nullopt;
+    if (overlay != nullptr) {
+        const auto snapshot = std::ranges::find_if(overlay->snapshots, [&](const DrawBindings::Snapshot& entry) { return entry.allocation == *allocation; });
+        if (snapshot != overlay->snapshots.end()) {
+            Require(snapshot->buffer != nullptr, "an overlay binds the shader data outside a buffer of its own");
+            return BoundData{snapshot->buffer->Handle(), snapshot->offset, &*snapshot};
+        }
+    }
+    return BoundData{allocations[*allocation].buffer->Handle(), 0, nullptr};
 }
 
 void ShaderResources::forgetShaderDataWords(const CompiledShader& shader) {
@@ -8332,6 +8340,19 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             if (inPlace) ++proof.inPlace;
             else proof.bytes += bytes;
         }
+    }
+    const auto told = [&](std::size_t data) {
+        return std::any_of(moved.begin(), moved.end(), [&](const MovedBuffer& entry) { return entry.inPlace != VK_NULL_HANDLE && allocations[entry.allocation].pushByte < 0 && allocations[entry.allocation].dataAllocation == static_cast<std::int64_t>(data); });
+    };
+    for (const auto& binding : shader.program->bindings) {
+        if (!DataRole(binding.role)) continue;
+        const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+        if (kept == bindings.end() || kept->allocations.size() != 1) continue;
+        const auto index = kept->allocations.front();
+        if (!told(index)) continue;
+        const auto& item = allocations[index];
+        if (item.guest || item.buffer == nullptr || item.size != binding.guestDescriptor.size() * sizeof(std::uint32_t)) return refuse(MoveRefusal::Shape);
+        moved.push_back({index, 0, item.size, binding.guestDescriptor});
     }
     return moved;
 }

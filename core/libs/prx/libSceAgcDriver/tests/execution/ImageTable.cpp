@@ -198,6 +198,20 @@ alignas(256) constexpr std::array<std::uint32_t, 25> ReadTableCutCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 25> ReadTablePartialCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0x7da800ffu, 0x00000025u,
+    0xf0008f08u, 0x00090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 26> ReadTableBarrierCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf0008f08u, 0x00090401u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf060100u, 0xbf850001u,
+    0xbf8a0000u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 23> ReadTableD16Code{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf000a388u, 0x80090401u,
@@ -751,6 +765,7 @@ struct Outcome {
     std::uint32_t imageTableFaults = 0;
     std::uint32_t poisonedSrtReads = 0;
     bool cacheable = false;
+    bool fullSubgroups = false;
     bool bindlessHeap = false;
     std::vector<ShaderRecompiler::BindlessImageAbi::TableRegistration> bindlessTables;
     std::vector<std::array<std::uint32_t, 4>> samplers;
@@ -787,6 +802,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.imageTableFaults = result.imageTableFaults;
     outcome.poisonedSrtReads = result.poisonedSrtReads;
     outcome.cacheable = AgcDriver::DriverDetail::CacheableResult(result);
+    outcome.fullSubgroups = result.fullSubgroups;
     outcome.imageTableRanges = result.imageTableRanges;
     outcome.imageTableReadRanges = result.imageTableReadRanges;
     outcome.bindlessHeap = result.bindlessHeap;
@@ -1558,6 +1574,66 @@ void RunModeTests(AgcDriver::VulkanDevice& device) {
     SetWideRecord(1, {plain[0], plain[1], plain[2], plain[3]});
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 0, volume, "image table mode: a 3D T# read by a 2D image_load");
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 1, plain, "image table mode: an r256 2D T#");
+    SetClassRecords();
+}
+
+alignas(256) std::array<std::uint32_t, Width * Height> PackedTexels{};
+
+void FillPackedTexels() {
+    std::uint32_t seed = 0x12345678u;
+    for (auto& texel : PackedTexels) {
+        seed = seed * 1664525u + 1013904223u;
+        texel = seed;
+    }
+    constexpr std::array<std::uint32_t, 16> edges{0u, 0xffffffffu, 0x7ff003ffu, 0x0007ffffu, 0x001fffe0u, 0xffc00000u, 0x3ff003ffu, 0x80000000u, 0x000007c0u, 0x003e07c0u, 0x00000001u, 0x7c1f07ffu, 0x0000003fu, 0x00000fc0u, 0xc0000000u, 0x3fffffffu};
+    std::copy(edges.begin(), edges.end(), PackedTexels.begin());
+}
+
+std::array<std::uint32_t, 4> Swizzled(std::array<std::uint32_t, 4> image, std::uint32_t pattern) {
+    constexpr std::array<std::uint32_t, 6> valid{0u, 1u, 4u, 5u, 6u, 7u};
+    std::uint32_t selectors = 0u;
+    for (std::uint32_t component = 0; component < 4u; ++component) selectors |= valid[(pattern + component) % valid.size()] << (component * 3u);
+    image[3] = (image[3] & ~0xfffu) | selectors;
+    return image;
+}
+
+void RunConversionModeTests(AgcDriver::VulkanDevice& device, std::uint32_t group) {
+    FillPackedTexels();
+    struct Conversion {
+        std::uint32_t format;
+        const char* name;
+    };
+    constexpr std::array<Conversion, 9> conversions{{{34u, "11_11_10 UINT"}, {41u, "10_11_11 UINT"}, {48u, "2_10_10_10 UINT"}, {30u, "11_11_10 UNORM"}, {37u, "10_11_11 UNORM"}, {44u, "2_10_10_10 UNORM"}, {36u, "11_11_10 FLOAT"}, {43u, "10_11_11 FLOAT"}, {131u, "6E4 FLOAT"}}};
+    for (std::uint32_t index = group * 3u; index < group * 3u + 3u; ++index) {
+        const auto& conversion = conversions.at(index);
+        const std::string name = std::string("image table conversion: ") + conversion.name;
+        for (std::uint32_t pattern = 0; pattern < 6u; ++pattern) {
+            const auto image = Swizzled(Image(PackedTexels.data(), conversion.format), pattern);
+            SetRecord(0, PointClamp, image);
+            RequireModeEntry(device, ReadTableCode, ReadDirectCode, 0, image, name + " image_load with swizzle pattern " + std::to_string(pattern));
+        }
+        const auto image = Swizzled(Image(PackedTexels.data(), conversion.format), 3u);
+        SetRecord(0, PointClamp, image);
+        RequireModeEntry(device, ReadTableD16Code, ReadDirectD16Code, 0, image, name + " d16 image_load");
+        Keys = {};
+        const auto full = Run(device, ReadTableCode, 1, Lanes, 64);
+        const auto cut = Run(device, ReadTablePartialCode, 1, Lanes, 64);
+        const auto guarded = Run(device, ReadTableBarrierCode, 1, Lanes, 64);
+        Require(guarded.fullSubgroups == full.fullSubgroups, name + ": a read followed by a barrier in a scalar branch " + (guarded.fullSubgroups ? "spans" : "does not span") + " host subgroups where the read alone " + (full.fullSubgroups ? "does" : "does not"));
+        if (Faulted(full)) {
+            Require(Zeros(cut), name + ": a refused entry read with part of EXEC clear returned texels:\n" + cut.log);
+            Require(Zeros(guarded), name + ": a refused entry read followed by a barrier in a scalar branch returned texels:\n" + guarded.log);
+            continue;
+        }
+        Require(!Faulted(guarded) && guarded.words == full.words, name + ": a read followed by a barrier in a scalar branch differs from the read alone:\n" + guarded.log);
+        Require(!Faulted(cut), name + ": a read with part of EXEC clear faulted:\n" + cut.log);
+        constexpr std::uint32_t ActiveLanes = 37u;
+        for (std::size_t word = 0; word < full.words.size(); ++word) {
+            const bool active = word / 4u < ActiveLanes;
+            const auto expected = active ? full.words[word] : 0xdeadbeefu;
+            Require(cut.words[word] == expected, name + ": word " + std::to_string(word) + " of a read with lanes " + std::to_string(ActiveLanes) + " to 63 clear in EXEC is " + Hex(cut.words[word]) + ", expected " + (active ? "the full read's " : "the untouched ") + Hex(expected));
+        }
+    }
     SetClassRecords();
 }
 
@@ -4450,6 +4526,12 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--pointer-vsharp-fixed-offset") == 0) {
             RunPointerFixedVsharpTests(*device, 0x40u);
             return 0;
+        }
+        for (const auto& [option, group] : {std::pair{"--conversion-uint", 0u}, std::pair{"--conversion-unorm", 1u}, std::pair{"--conversion-float", 2u}}) {
+            if (argc == 2 && std::strcmp(argv[1], option) == 0) {
+                RunConversionModeTests(*device, group);
+                return 0;
+            }
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
