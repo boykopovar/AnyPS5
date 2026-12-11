@@ -343,6 +343,7 @@ bool RunEntryMemo(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     const auto program = Compile(device, block, srt, keys);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const AgcDriver::Graphics::CompiledShader shader{ShaderStage::Compute, &program, 0};
+    GuestBlock imported;
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     struct Built {
         std::shared_ptr<ShaderResources> resources;
@@ -382,6 +383,17 @@ bool RunEntryMemo(AgcDriver::VulkanDevice& device, const GuestBlock& block, cons
     const auto third = build(1, 1, "the next build, with no cache entry erased since the first reuse");
     Require(AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits == proofHits + 1u, "image table entry memo: the next use in the same epoch rechecked every tracked entry");
     Require(third->SampledTextures() == second->SampledTextures(), "image table entry memo: the build through the memo holds other textures than the reuse that checked the cache by key");
+    const auto imports = AgcDriver::Graphics::HostImportSetGeneration();
+    if (context.hostImportAlignment != 0 && AgcDriver::Graphics::HostImportFor(context, AddressOf(imported.Texels(0)), TextureBytes) != nullptr) {
+        Require(AgcDriver::Graphics::HostImportSetGeneration() != imports, "image table entry memo: a new host import left the import set generation unchanged");
+        const auto importedHits = AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits;
+        const auto afterImport = make("the reuse after the host import set changed");
+        Require(afterImport.reused == 1u && AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits == importedHits, "image table entry memo: the tracked proof memo answered after the host import set changed");
+        const auto proved = make("the reuse after the tracked proof was taken again");
+        Require(proved.reused == 1u && AgcDriver::Graphics::ImageTableReuses().trackedProofMemoHits == importedHits + 1u, "image table entry memo: the tracked proof was not memoized again under the new host import set");
+    } else {
+        std::puts("host imports are unavailable: the tracked proof memo is not checked across a host import set change");
+    }
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
     const auto cleared = build(0, 0, "the build after the sampled-texture cache was cleared");
     for (std::size_t texture = 0; texture < Records; ++texture) Require(cleared->SampledTextures()[texture] != first->SampledTextures()[texture], "image table entry memo: the build after the cache was cleared kept texture " + std::to_string(texture) + " of the erased entries");
