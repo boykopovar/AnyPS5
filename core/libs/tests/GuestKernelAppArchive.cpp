@@ -345,7 +345,13 @@ void ArchivedDirectoryStream() {
     auto* stream = fopen_nid_postfix("/app0/Data", "r");
     Check(stream != nullptr);
     char data[4]{};
+    errno = 0;
     Check(fread_nid_postfix(data, 1, sizeof(data), stream) == 0);
+    Check(errno == 21 && ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
+    clearerr_nid_postfix(stream);
+    errno = 0;
+    Check(fgetc_nid_postfix(stream) == EOF);
+    Check(errno == 21 && ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
     Check(fflush_nid_postfix(stream) == 0);
     Check(fclose_nid_postfix(stream) == 0);
     stream = fopen_nid_postfix("/APP0/data/", "rb");

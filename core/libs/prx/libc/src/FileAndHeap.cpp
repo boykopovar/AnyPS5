@@ -679,7 +679,9 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     if (parsed.writes) { errno = 30; return nullptr; }
     if (node.Directory) {
 #ifdef _WIN32
-        return OpenDirectoryStream(path);
+        FileStream* stream = OpenDirectoryStream(path);
+        if (stream) stream->MarkArchivedDirectory();
+        return stream;
 #else
         const int placeholder = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (placeholder < 0) {
@@ -696,7 +698,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
         auto stream = std::make_unique<FileStream>(handle.get(), true);
         handle.release();
-        stream->MarkDirectory();
+        stream->MarkArchivedDirectory();
         return stream.release();
 #endif
     }
