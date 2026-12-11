@@ -1186,14 +1186,14 @@ IpChoiceValue* NewIpAddressChoice(std::span<const unsigned char>& input, int nes
             PutNestedErrors(1 + nesting);
             return nullptr;
         }
-        IpChoiceValue* entry = NewIpAddressOrRange(content, 2 + nesting);
+        std::unique_ptr<IpChoiceValue, void (*)(IpChoiceValue*)> entry(NewIpAddressOrRange(content, 2 + nesting), FreeIpAddressOrRange);
         if (!entry) return nullptr;
-        if (sk_push_nid_postfix(entries.get(), entry) == 0) {
-            FreeIpAddressOrRange(entry);
+        if (sk_push_nid_postfix(entries.get(), entry.get()) == 0) {
             PutError(MallocFailure);
             PutNestedErrors(1 + nesting);
             return nullptr;
         }
+        entry.release();
     }
     choice->value = entries.release();
     choice->type = IpRangeOrList;
@@ -1253,13 +1253,13 @@ void* NewIpAddrBlocks(std::span<const unsigned char> value) {
     std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> families(allocated, FreeIpAddrBlocks);
     while (!body.empty()) {
         if (EndsDefiniteContent(body)) return nullptr;
-        IpFamilyValue* family = NewIpFamily(body);
+        std::unique_ptr<IpFamilyValue, void (*)(IpFamilyValue*)> family(NewIpFamily(body), FreeIpFamily);
         if (!family) return nullptr;
-        if (sk_push_nid_postfix(families.get(), family) == 0) {
-            FreeIpFamily(family);
+        if (sk_push_nid_postfix(families.get(), family.get()) == 0) {
             PutError(MallocFailure);
             return nullptr;
         }
+        family.release();
     }
     return families.release();
 }
