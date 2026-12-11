@@ -1,12 +1,20 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKitRequirements::GuestZStream;
 
@@ -16,6 +24,7 @@ constexpr int Z_OK = 0;
 constexpr int Z_STREAM_END = 1;
 constexpr int Z_STREAM_ERROR = -2;
 constexpr int Z_DATA_ERROR = -3;
+constexpr int Z_MEM_ERROR = -4;
 constexpr int Z_BUF_ERROR = -5;
 constexpr int Z_VERSION_ERROR = -6;
 constexpr int Z_NO_FLUSH = 0;
@@ -41,6 +50,45 @@ void* APS5_VABI CountingAlloc(void* opaque, std::uint32_t items, std::uint32_t s
 
 void APS5_VABI CountingFree(void* opaque, void* address) {
     ++static_cast<Allocations*>(opaque)->freed;
+    std::free(address);
+}
+
+struct FaultyAllocations {
+    int allocated;
+    int freed;
+    int live;
+    int failOnCall;
+    int calls;
+    bool opaqueMismatch;
+    void* expectedOpaque;
+};
+
+void* APS5_VABI FaultyAlloc(void* opaque, std::uint32_t items, std::uint32_t size) {
+    auto* state = static_cast<FaultyAllocations*>(opaque);
+    if (!state || opaque != state->expectedOpaque) {
+        if (state) state->opaqueMismatch = true;
+        return nullptr;
+    }
+    ++state->calls;
+    if (state->calls == state->failOnCall) return nullptr;
+    void* ptr = std::calloc(items, size);
+    if (ptr) {
+        ++state->allocated;
+        ++state->live;
+    }
+    return ptr;
+}
+
+void APS5_VABI FaultyFree(void* opaque, void* address) {
+    auto* state = static_cast<FaultyAllocations*>(opaque);
+    if (!state || opaque != state->expectedOpaque) {
+        if (state) state->opaqueMismatch = true;
+        return;
+    }
+    if (address) {
+        ++state->freed;
+        --state->live;
+    }
     std::free(address);
 }
 
@@ -219,9 +267,79 @@ void Uncompress() {
     Require(uncompress_nid_postfix(output.data(), &length, compressed.data(), compressed.size() - 6) == Z_DATA_ERROR, "truncated");
     Require(length > 0 && length < data.size(), "truncated length");
 
-    bool threw = false;
-    try { uncompress_nid_postfix(output.data(), nullptr, compressed.data(), compressed.size()); } catch (const std::runtime_error&) { threw = true; }
-    Require(threw, "null length throws");
+    const auto faults = [&](std::uint64_t* lengthAddress) {
+        errno = 71;
+        bool faulted = false;
+        try {
+            uncompress_nid_postfix(output.data(), lengthAddress, compressed.data(), compressed.size());
+        } catch (const std::runtime_error& error) {
+            faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return faulted && errno == 71;
+    };
+    Require(faults(nullptr), "a null length faults and keeps errno");
+    Require(faults(reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10})), "an unreadable length faults and keeps errno");
+
+    for (const std::uint64_t initial : {std::uint64_t{output.size()}, std::uint64_t{0}}) {
+#ifdef _WIN32
+        void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page != nullptr, "map a length page");
+#else
+        void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED, "map a length page");
+#endif
+        auto* readOnlyLength = static_cast<std::uint64_t*>(page);
+        *readOnlyLength = initial;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0, "make the length page read-only");
+#else
+        Require(mprotect(page, 4096, PROT_READ) == 0, "make the length page read-only");
+#endif
+        std::fill(output.begin(), output.end(), std::uint8_t{0xA5});
+        if (initial) {
+            Require(faults(readOnlyLength), "a read-only nonzero length faults and keeps errno");
+            Require(std::all_of(output.begin(), output.end(), [](std::uint8_t byte) { return byte == 0xA5; }), "a faulting uncompress must not inflate");
+        } else {
+            Require(uncompress_nid_postfix(output.data(), readOnlyLength, compressed.data(), compressed.size()) == Z_DATA_ERROR, "a read-only zero length is never written");
+        }
+        Require(*readOnlyLength == initial, "a read-only length keeps its value");
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, 4096);
+#endif
+    }
+}
+
+void InflateAllocatorRetry() {
+    const auto data = Sample();
+    GuestZStream deflater{};
+    Require(deflateInit2__nid_postfix(&deflater, 6, Z_DEFLATED, 15, 8, 0, "1.3.1", STREAM_SIZE) == Z_OK, "deflate init for inflate retry");
+    const auto compressed = Compress(deflater, data, 4096);
+    Require(deflateEnd_nid_postfix(&deflater) == Z_OK, "deflate end for inflate retry");
+
+    FaultyAllocations alloc{};
+    alloc.failOnCall = 1;
+    alloc.expectedOpaque = &alloc;
+
+    GuestZStream inflater{};
+    inflater.zalloc = FaultyAlloc;
+    inflater.zfree = FaultyFree;
+    inflater.opaque = &alloc;
+    Require(inflateInit2__nid_postfix(&inflater, 15, "1.3.1", STREAM_SIZE) == Z_MEM_ERROR, "inflate init oom");
+    Require(inflater.state == nullptr, "inflate init oom leaves null state");
+    Require(alloc.calls == 1 && alloc.allocated == 0 && alloc.freed == 0 && alloc.live == 0 && !alloc.opaqueMismatch, "inflate init oom leaves zero live allocations");
+
+    alloc.failOnCall = 0;
+    Require(inflateInit2__nid_postfix(&inflater, 15, "1.3.1", STREAM_SIZE) == Z_OK, "inflate init retry");
+    Require(inflater.state != nullptr && inflater.opaque == &alloc, "inflate init retry sets state and keeps opaque");
+    Require(alloc.allocated > 0 && alloc.live == alloc.allocated && !alloc.opaqueMismatch, "inflate init retry allocates");
+    Require(Decompress(inflater, compressed, 4096) == data, "inflate retry restores data");
+    Require(inflater.total_in == compressed.size() && inflater.total_out == data.size(), "inflate retry totals");
+    Require(inflateEnd_nid_postfix(&inflater) == Z_OK, "inflate end after retry");
+    Require(inflater.state == nullptr, "inflate end after retry clears state");
+    Require(alloc.allocated > 0 && alloc.freed == alloc.allocated && alloc.live == 0 && !alloc.opaqueMismatch, "inflate end frees all live blocks with matching opaque");
 }
 
 }
@@ -233,5 +351,6 @@ int main() {
     Errors();
     StaleChecksum();
     Uncompress();
+    InflateAllocatorRetry();
     return 0;
 }

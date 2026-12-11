@@ -47,10 +47,21 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(row["unit"], "ms")
         self.assertEqual([float(row[key]) for key in ("baseline", "candidate", "change", "change_pct")], [20, 10, -10, -50])
         report = performance_compare.compare(self.before, self.after)
-        for row in (row for row in rows if row["kind"] == "metric"):
+        metrics = [row for row in rows if row["kind"] == "metric"]
+        self.assertCountEqual([row["name"] for row in metrics], list(report["metrics_ms"]))
+        for row in metrics:
             for field in ("baseline", "candidate", "change", "change_pct"):
                 expected = report["metrics_ms"][row["name"]][field]
                 self.assertEqual(None if row[field] == "" else float(row[field]), expected)
+
+    def test_gpu_busy_metric_uses_milliseconds_per_present(self):
+        self.before["gpu_busy_ms_per_present"] = 5.0
+        self.after["gpu_busy_ms_per_present"] = 3.0
+        rows = self.rows(self.run_csv())
+        gpu = next(row for row in rows if row["kind"] == "metric" and row["name"] == "gpu_busy_ms_per_present")
+        self.assertEqual(gpu["unit"], "ms/present")
+        self.assertEqual([float(gpu[field]) for field in ("baseline", "candidate", "change", "change_pct")],
+                         [5.0, 3.0, -2.0, -40.0])
 
     def test_graphics_track_rates_are_not_lost_by_csv_export(self):
         self.before["graphics_track"] = {"Graphics.RenderPass": 8, "Graphics.RenderPass.Continued": 40,
@@ -114,9 +125,9 @@ class PerformanceCsvTests(unittest.TestCase):
         self.before["top_phases_ms_per_frame"] = {"before": 1}
         self.after["top_phases_ms_per_frame"] = {"after": 2}
         rows = self.rows(self.run_csv())
-        for row in (row for row in rows if row["kind"] == "phase"):
-            self.assertEqual((row["change"], row["change_pct"]), ("", ""))
-            self.assertTrue(row["baseline"] == "" or row["candidate"] == "")
+        phases = [(row["name"], row["baseline"], row["candidate"], row["change"], row["change_pct"])
+                  for row in rows if row["kind"] == "phase"]
+        self.assertCountEqual(phases, [("before", "1", "", "", ""), ("after", "", "2", "", "")])
         gpu = next(row for row in rows if row["name"] == "gpu_busy_ms_per_present")
         self.assertEqual(gpu["change_pct"], "")
 
@@ -130,6 +141,13 @@ class PerformanceCsvTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, b"")
         self.assertIn(b"recorded configuration differs", result.stderr)
+
+    def test_trace_output_directory_does_not_block_csv_export(self):
+        self.before["env"]["APS5_TRACE_DIR"] = "baseline"
+        self.after["env"]["APS5_TRACE_DIR"] = "candidate"
+        rows = self.rows(self.run_csv("--require-matching-context"))
+        self.assertTrue(any(row["kind"] == "metric" for row in rows))
+        self.assertFalse(any(row["kind"] == "configuration" for row in rows))
 
     def test_missing_and_empty_context_values_stay_distinct(self):
         self.before.pop("cpu", None)
@@ -179,6 +197,18 @@ class PerformanceCsvTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
                                  "--baseline-trace", self.before["trace"], "--candidate-trace", self.after["trace"]],
                                 capture_output=True, timeout=5)
+        rows = self.rows(result)
+        commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
+        self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))
+
+    def test_line_selector_can_be_combined_with_trace_selector_for_the_other_input(self):
+        self.before["trace"] = ""
+        other = dict(self.after, trace="")
+        self.baseline.write_text(json.dumps(other) + "\n\n" + json.dumps(self.before) + "\n", encoding="utf-8")
+        self.candidate.write_text(json.dumps(self.after) + "\n", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(Path(performance_csv.__file__)), str(self.baseline), str(self.candidate),
+             "--baseline-line", "3", "--candidate-trace", self.after["trace"]], capture_output=True, timeout=5)
         rows = self.rows(result)
         commit = next(row for row in rows if row["kind"] == "capture" and row["name"] == "commit")
         self.assertEqual((commit["baseline"], commit["candidate"]), (self.before["commit"], self.after["commit"]))

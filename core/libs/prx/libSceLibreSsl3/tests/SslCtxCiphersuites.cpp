@@ -1,5 +1,10 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -68,13 +73,23 @@ void* APS5_VABI UnexpectedAlign_nid_no_patch(std::size_t, std::size_t) { throw s
 void* APS5_VABI UnexpectedRealign_nid_no_patch(void*, std::size_t, std::size_t) { throw std::runtime_error("unexpected aligned reallocation"); }
 int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 
-constexpr std::array<std::pair<const char*, std::uint64_t>, 5> Suites{{
+constexpr std::array<std::pair<const char*, std::uint64_t>, 3> Suites{{
     {"TLS_AES_128_GCM_SHA256", 0x03001301u},
     {"TLS_AES_256_GCM_SHA384", 0x03001302u},
-    {"TLS_CHACHA20_POLY1305_SHA256", 0x03001303u},
-    {"TLS_AES_128_CCM_SHA256", 0x03001304u},
-    {"TLS_AES_128_CCM_8_SHA256", 0x03001305u}
+    {"TLS_CHACHA20_POLY1305_SHA256", 0x03001303u}
 }};
+
+constexpr std::array<const char*, 4> UnsupportedSuites{
+    "TLS_AES_128_CCM_SHA256", "AEAD-AES128-CCM-SHA256", "TLS_AES_128_CCM_8_SHA256", "AEAD-AES128-CCM-8-SHA256"};
+
+void RequireNoError(std::source_location location = std::source_location::current()) {
+    Require(ERR_get_error_nid_postfix() == 0, location);
+}
+
+void RequireNoCipherMatch(std::source_location location = std::source_location::current()) {
+    Require(ERR_get_error_nid_postfix() == 0x14fff0b9u, location);
+    Require(ERR_get_error_nid_postfix() == 0, location);
+}
 
 LibreSslStack* Stored(const LibreSsl3SslCtx& context) {
     return static_cast<LibreSslStack*>(context.cipherListTls13);
@@ -85,120 +100,183 @@ std::uint64_t StoredId(const LibreSslStack* stack, int index) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stack->data[index]));
 }
 
+class MappedContext {
+public:
+    MappedContext() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        _size = info.dwPageSize != 0 ? info.dwPageSize : 4096u;
+        _page = VirtualAlloc(nullptr, _size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(_page != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        _size = pageSize > 0 ? static_cast<std::size_t>(pageSize) : 4096u;
+        _page = mmap(nullptr, _size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(_page != MAP_FAILED);
+#endif
+        std::memset(_page, 0, sizeof(LibreSsl3SslCtx));
+    }
+
+    ~MappedContext() {
+        if (!_page) return;
+#ifdef _WIN32
+        VirtualFree(_page, 0, MEM_RELEASE);
+#else
+        munmap(_page, _size);
+#endif
+    }
+
+    MappedContext(const MappedContext&) = delete;
+    MappedContext& operator=(const MappedContext&) = delete;
+
+    LibreSsl3SslCtx* Get() const { return static_cast<LibreSsl3SslCtx*>(_page); }
+    void* Page() const { return _page; }
+    std::size_t PageSize() const { return _size; }
+    const LibreSsl3SslCtx& Ref() const { return *Get(); }
+
+private:
+    void* _page = nullptr;
+    std::size_t _size = 0;
+};
+
+std::uintptr_t g_cipherHostWriteAddr = 0;
+std::size_t g_cipherHostWriteHits = 0;
+
+void CipherHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_cipherHostWriteAddr && bytes == sizeof(void*)) ++g_cipherHostWriteHits;
+    errno = EIO;
+}
+
 void SingleSuites() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     const std::size_t before = liveAllocations;
     for (const auto& [name, id] : Suites) {
-        Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, name) == 1);
+        Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), name) == 1);
         Require(liveAllocations == before + 2);
-        const auto* stack = Stored(context);
+        const auto* stack = Stored(context.Ref());
         Require(stack != nullptr && stack->num == 1);
         Require(StoredId(stack, 0) == id);
     }
-    sk_free_nid_postfix(Stored(context));
+    for (const char* name : UnsupportedSuites) {
+        Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), name) == 1);
+        Require(liveAllocations == before + 2);
+        const auto* stack = Stored(context.Ref());
+        Require(stack != nullptr && stack->num == 0);
+    }
+    RequireNoError();
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == before);
 }
 
 void MixedList() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     const std::size_t before = liveAllocations;
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context,
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(),
         "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_CCM_8_SHA256:TLS_AES_128_GCM_SHA256") == 1);
-    const auto* stack = Stored(context);
-    Require(stack != nullptr && stack->num == 3);
+    const auto* stack = Stored(context.Ref());
+    Require(stack != nullptr && stack->num == 2);
     Require(StoredId(stack, 0) == 0x03001303u);
-    Require(StoredId(stack, 1) == 0x03001305u);
-    Require(StoredId(stack, 2) == 0x03001301u);
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context,
+    Require(StoredId(stack, 1) == 0x03001301u);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(),
         "TLS_AES_256_GCM_SHA384:TLS_AES_256_GCM_SHA384") == 1);
-    stack = Stored(context);
+    stack = Stored(context.Ref());
     Require(stack != nullptr && stack->num == 2);
     Require(StoredId(stack, 0) == 0x03001302u);
     Require(StoredId(stack, 1) == 0x03001302u);
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context,
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(),
         "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
         "TLS_AES_128_CCM_SHA256:TLS_AES_128_CCM_8_SHA256") == 1);
-    stack = Stored(context);
-    Require(stack != nullptr && stack->num == 5);
+    stack = Stored(context.Ref());
+    Require(stack != nullptr && stack->num == 3);
     for (int index = 0; index < stack->num; ++index) Require(StoredId(stack, index) == Suites[index].second);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(),
+        "AEAD-AES128-CCM-SHA256:TLS_AES_128_CCM_8_SHA256:AEAD-AES256-GCM-SHA384:TLS_AES_128_CCM_SHA256") == 1);
+    stack = Stored(context.Ref());
+    Require(stack != nullptr && stack->num == 1 && StoredId(stack, 0) == 0x03001302u);
+    RequireNoError();
     Require(liveAllocations == before + 2);
-    sk_free_nid_postfix(Stored(context));
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == before);
 }
 
 void UnmatchedLists() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     const std::size_t before = liveAllocations;
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, "TLS_AES_128_GCM_SHA256") == 1);
-    const auto* stack = Stored(context);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), "TLS_AES_128_GCM_SHA256") == 1);
+    const auto* stack = Stored(context.Ref());
     Require(stack != nullptr && stack->num == 1 && StoredId(stack, 0) == 0x03001301u);
     for (const char* list : {":", "::", "TLS_AES_128_SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
                              "junk", "TLS_AES_128_GCM_SHA256:junk", "junk:TLS_AES_128_GCM_SHA256",
                              "TLS_AES_128_GCM_SHA256_", "tls_aes_128_gcm_sha256", " TLS_AES_128_GCM_SHA256",
-                             "TLS_AES_128_GCM_SHA256 ", "TLS_AES_128_GCM_SHA256;TLS_AES_256_GCM_SHA384"}) {
-        Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, list) == 0);
-        Require(Stored(context) == stack && stack->num == 1 && StoredId(stack, 0) == 0x03001301u);
+                             "TLS_AES_128_GCM_SHA256 ", "TLS_AES_128_GCM_SHA256;TLS_AES_256_GCM_SHA384",
+                             "TLS_AES_128_CCM_SHA256:junk", "junk:TLS_AES_128_CCM_SHA256", "TLS_AES_128_CCM_SHA256:",
+                             "TLS_AES_128_CCM_SHA25", "tls_aes_128_ccm_sha256"}) {
+        Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), list) == 0);
+        RequireNoCipherMatch();
+        Require(Stored(context.Ref()) == stack && stack->num == 1 && StoredId(stack, 0) == 0x03001301u);
         Require(liveAllocations == before + 2);
     }
-    sk_free_nid_postfix(Stored(context));
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == before);
 }
 
 void EmptyList() {
-    LibreSsl3SslCtx context{};
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, "TLS_AES_128_GCM_SHA256") == 1);
+    MappedContext context;
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), "TLS_AES_128_GCM_SHA256") == 1);
     const std::size_t before = liveAllocations;
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, "") == 1);
-    const auto* stack = Stored(context);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), "") == 1);
+    const auto* stack = Stored(context.Ref());
     Require(stack != nullptr && stack->num == 0);
+    RequireNoError();
     Require(liveAllocations == before);
-    sk_free_nid_postfix(Stored(context));
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == 0);
 }
 
 void AliasNames() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     const std::size_t before = liveAllocations;
-    constexpr std::array<std::pair<const char*, std::uint64_t>, 5> aliases{{
+    constexpr std::array<std::pair<const char*, std::uint64_t>, 3> aliases{{
         {"AEAD-AES128-GCM-SHA256", 0x03001301u},
         {"AEAD-AES256-GCM-SHA384", 0x03001302u},
-        {"AEAD-CHACHA20-POLY1305-SHA256", 0x03001303u},
-        {"AEAD-AES128-CCM-SHA256", 0x03001304u},
-        {"AEAD-AES128-CCM-8-SHA256", 0x03001305u}
+        {"AEAD-CHACHA20-POLY1305-SHA256", 0x03001303u}
     }};
     for (const auto& [name, id] : aliases) {
-        Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, name) == 1);
-        const auto* stack = Stored(context);
+        Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), name) == 1);
+        const auto* stack = Stored(context.Ref());
         Require(stack != nullptr && stack->num == 1);
         Require(StoredId(stack, 0) == id);
     }
     Require(liveAllocations == before + 2);
-    sk_free_nid_postfix(Stored(context));
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == 0);
 }
 
 void NullArguments() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     Require(SSL_CTX_set_ciphersuites_nid_postfix(nullptr, "TLS_AES_128_GCM_SHA256") == 0);
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, nullptr) == 0);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), nullptr) == 0);
     Require(SSL_CTX_set_ciphersuites_nid_postfix(nullptr, nullptr) == 0);
-    Require(context.cipherListTls13 == nullptr);
+    RequireNoError();
+    Require(context.Ref().cipherListTls13 == nullptr);
     Require(liveAllocations == 0);
 }
 
 void ReallocationFailure() {
-    LibreSsl3SslCtx context{};
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context, "TLS_AES_128_GCM_SHA256") == 1);
-    auto* stack = Stored(context);
+    MappedContext context;
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), "TLS_AES_128_GCM_SHA256") == 1);
+    auto* stack = Stored(context.Ref());
     const std::size_t before = liveAllocations;
     failReallocation = true;
-    Require(SSL_CTX_set_ciphersuites_nid_postfix(&context,
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(),
         "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:"
-        "TLS_AES_128_CCM_SHA256:TLS_AES_128_CCM_8_SHA256") == 0);
+        "AEAD-AES128-GCM-SHA256:AEAD-AES256-GCM-SHA384") == 0);
+    RequireNoCipherMatch();
     failReallocation = false;
-    Require(Stored(context) == stack && stack->num == 1 && StoredId(stack, 0) == 0x03001301u);
+    Require(Stored(context.Ref()) == stack && stack->num == 1 && StoredId(stack, 0) == 0x03001301u);
     Require(liveAllocations == before);
-    sk_free_nid_postfix(Stored(context));
+    sk_free_nid_postfix(Stored(context.Ref()));
     Require(liveAllocations == 0);
 }
 
@@ -244,16 +322,16 @@ private:
 };
 
 void UnreadableList() {
-    LibreSsl3SslCtx context{};
+    MappedContext context;
     errno = 71;
     bool thrown = false;
     try {
-        SSL_CTX_set_ciphersuites_nid_postfix(&context, reinterpret_cast<const char*>(0x10));
+        SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), reinterpret_cast<const char*>(0x10));
     } catch (const std::runtime_error&) {
         thrown = errno == 71;
     }
     Require(thrown);
-    Require(context.cipherListTls13 == nullptr);
+    Require(context.Ref().cipherListTls13 == nullptr);
     Require(liveAllocations == 0);
 }
 
@@ -271,16 +349,49 @@ void UnreadableAndReadOnlyContext() {
     LibreSsl3SslCtx sentinelPrototype{};
     std::memset(&sentinelPrototype, 0xa5, sizeof(sentinelPrototype));
     const ReadOnlyPage sentinelPage(&sentinelPrototype, sizeof(sentinelPrototype));
+    auto* const sentinelCtx = sentinelPage.As<LibreSsl3SslCtx>();
+    g_cipherHostWriteAddr = reinterpret_cast<std::uintptr_t>(&sentinelCtx->cipherListTls13);
+    g_cipherHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CipherHostWriteHook);
     errno = 71;
     thrown = false;
     try {
-        SSL_CTX_set_ciphersuites_nid_postfix(sentinelPage.As<LibreSsl3SslCtx>(), "TLS_AES_128_GCM_SHA256");
+        SSL_CTX_set_ciphersuites_nid_postfix(sentinelCtx, "TLS_AES_128_GCM_SHA256");
     } catch (const std::runtime_error&) {
         thrown = errno == 71;
     }
-    Require(thrown);
+    Require(thrown && g_cipherHostWriteHits == 1);
     Require(std::memcmp(sentinelPage.As<void>(), &sentinelPrototype, sizeof(sentinelPrototype)) == 0);
     Require(liveAllocations == 0);
+
+    MappedContext writableContext;
+    g_cipherHostWriteAddr = reinterpret_cast<std::uintptr_t>(&writableContext.Get()->cipherListTls13);
+    g_cipherHostWriteHits = 0;
+    errno = 71;
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(writableContext.Get(), "TLS_AES_128_GCM_SHA256") == 1);
+    Require(errno == 71 && g_cipherHostWriteHits == 2);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    sk_free_nid_postfix(Stored(writableContext.Ref()));
+    writableContext.Get()->cipherListTls13 = nullptr;
+    Require(liveAllocations == 0);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writableContext.Page(), writableContext.PageSize());
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContext.Page()), writableContext.PageSize())) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContext.Page()), writableContext.PageSize(), ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContext.Page()), writableContext.PageSize(), ignore, nullptr);
+            Require(SSL_CTX_set_ciphersuites_nid_postfix(writableContext.Get(), "TLS_AES_128_GCM_SHA256") == 1);
+            const auto* trackedStack = Stored(writableContext.Ref());
+            Require(trackedStack != nullptr && trackedStack->num == 1 && StoredId(trackedStack, 0) == 0x03001301u);
+            sk_free_nid_postfix(Stored(writableContext.Ref()));
+            writableContext.Get()->cipherListTls13 = nullptr;
+            Require(liveAllocations == 0);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writableContext.Page(), writableContext.PageSize());
+    }
+#endif
 
     auto* const existingStack = sk_new_nid_postfix(nullptr);
     Require(existingStack != nullptr);

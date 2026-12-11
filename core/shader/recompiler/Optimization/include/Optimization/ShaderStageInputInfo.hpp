@@ -88,6 +88,7 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
     std::uint32_t provokingVertex = 0;
     std::uint32_t esgsItemSize = 0;
     std::uint32_t outputPrimitiveSize = 3;
+    std::uint32_t verticesPerPrimitive = 0;
     bool capturedInput = false;
 
     [[nodiscard]] std::uint32_t InputPrimitiveSize() const {
@@ -188,6 +189,7 @@ struct ShaderPixelInputInfo {
     bool psAlphaToCoverage = false;
     bool psDitheredAlphaToCoverage = false;
     std::uint8_t psDitheredAlphaSamples = 8;
+    SingleSampleDither psSingleSampleDither = SingleSampleDither::None;
     std::uint8_t quadPixelMask = 0xf;
     std::array<std::uint16_t, 4> quadSampleMask{0xffffu, 0xffffu, 0xffffu, 0xffffu};
     bool psIteratesSamples = false;

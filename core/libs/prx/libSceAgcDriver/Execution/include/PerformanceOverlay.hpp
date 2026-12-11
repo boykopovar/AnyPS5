@@ -44,6 +44,9 @@ public:
     static void AddGpuNanoseconds(std::uint64_t nanoseconds);
     static void AddDriverNanoseconds(std::uint64_t nanoseconds);
     static void CountPipeline();
+    static void AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds);
+    static std::uint64_t DrawPacketNanoseconds();
+    static std::uint64_t DispatchPacketNanoseconds();
     static std::uint64_t GpuNanoseconds();
     static std::uint64_t DriverNanoseconds();
     static std::uint64_t Pipelines();
@@ -159,6 +162,7 @@ struct OverlayMemory {
 struct OverlayDetails {
     std::optional<OverlayMemory> vram;
     std::optional<std::uint64_t> ram;
+    std::optional<int> cpuCelsius;
     VkExtent2D display{};
     VkExtent2D window{};
 };

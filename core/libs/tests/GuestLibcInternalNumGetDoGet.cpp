@@ -3,6 +3,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -34,6 +35,7 @@ constexpr std::int32_t FailBit = 0x2;
 constexpr std::int32_t DecFlag = 0x10;
 constexpr std::int32_t OctFlag = 0x20;
 constexpr std::int32_t HexFlag = 0x40;
+constexpr std::int32_t BoolAlphaFlag = 0x8000;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -295,12 +297,12 @@ GuestLocale::IosBase MakeIos(std::int32_t flags, GuestLocale::Implementation** l
 }
 
 template<typename TValue, typename TFn>
-GuestLocale::InputIterator RunCharGet(TFn fn, const std::string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true) {
+GuestLocale::InputIterator RunCharGet(TFn fn, const std::string& text, std::int32_t flags, GuestLocale::Implementation** locale, std::int32_t& state, TValue& value, bool buffered = true, const GuestLocale::Facet* facet = nullptr) {
     auto sb = MakeCharStreambuf(text, buffered);
     AttachCharStreambuf(sb);
     auto ios = MakeIos(flags, locale);
     GuestLocale::Facet dummy{};
-    return fn(&dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+    return fn(facet != nullptr ? facet : &dummy, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
 }
 
 template<typename TValue, typename TFn>
@@ -475,6 +477,56 @@ void CheckCharIntegers() {
         RunCharGet(_ZNKSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateERl_nid_postfix,
             "1,,234", DecFlag, &customPtr, state, val);
         Require(val == 1234 && state == (FailBit | EofBit), "adjacent char separators fail");
+    }
+
+    {
+        GuestLocale::Facet* pointerFacet = nullptr;
+        const GuestLocale::Implementation* pointerLocale = *classic;
+        Require(_ZNSt7num_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(
+                    &pointerFacet, &pointerLocale)
+                == 4
+                && pointerFacet != nullptr
+                && pointerFacet->vtable != nullptr,
+            "num_get::get(pointer) obtains a callable facet");
+
+        const auto getPointer = Export<NumGetExport<void*>>("my9ujasm6-0");
+        std::int32_t state = 0;
+        void* value = nullptr;
+        auto result = RunCharGet(getPointer, "1f", DecFlag, classic, state, value, true, pointerFacet);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1f && state == EofBit,
+            "num_get::get(pointer) always parses hexadecimal");
+
+        state = 0;
+        value = nullptr;
+        result = RunCharGet(getPointer, "0x1F ", 0, classic, state, value, true, pointerFacet);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x1f && state == 0
+                && ViewOf<char>(result).buffer != nullptr && ViewOf<char>(result).value == ' ',
+            "num_get::get(pointer) accepts a prefix and stops before trailing text");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "zz", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == FailBit,
+            "num_get::get(pointer) rejects input without hexadecimal digits");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "0x", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "num_get::get(pointer) rejects a bare hexadecimal prefix");
+
+        state = 0;
+        value = reinterpret_cast<void*>(0x1234);
+        RunCharGet(getPointer, "10000000000000000", HexFlag, classic, state, value, true, pointerFacet);
+        Require(value == nullptr && state == (FailBit | EofBit),
+            "num_get::get(pointer) rejects values above uintptr_t");
+
+        const auto doGetPointer = Export<NumGetExport<void*>>("VKdXFE7ualw");
+        state = 0;
+        value = nullptr;
+        result = RunCharGet(doGetPointer, "2a", DecFlag, classic, state, value);
+        Require(reinterpret_cast<std::uintptr_t>(value) == 0x2a && state == EofBit,
+            "num_get::do_get(pointer) is callable directly and parses hexadecimal");
     }
 }
 
@@ -820,8 +872,170 @@ void CheckGetcat() {
     _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(&copy, facet, id);
     Require(copy.facetCount > id && copy.facets[id] == facet, "facet registered in locale _Locimp");
 
+    CustomCharNumpunct boolPunct{{{&g_customCharNumpunctVtable.facet, 1, 0}, "", '.', ',', "false", "true"}};
+    _ZNSt6locale7_Locimp7_AddfacEPNS_5facetEm_nid_postfix(
+        &copy, &boolPunct.base.base, _ZNSt8numpunctIcE2idE_nid_postfix);
+    Require(
+        copy.facetCount > _ZNSt8numpunctIcE2idE_nid_postfix &&
+            copy.facets[_ZNSt8numpunctIcE2idE_nid_postfix] == &boolPunct.base.base,
+        "bool tests register the numpunct facet");
+
     GuestLocale::Implementation* copyPtr = &copy;
     auto ios = MakeIos(DecFlag, &copyPtr);
+
+    {
+        auto sb = MakeCharStreambuf("0", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+        Require(!value && state == EofBit, "num_get::get(bool) parses numeric false");
+    }
+    {
+        auto sb = MakeCharStreambuf("1", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+        Require(value && state == EofBit, "num_get::get(bool) parses numeric true");
+    }
+    {
+        auto sb = MakeCharStreambuf("2", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+        Require(value && state == (FailBit | EofBit), "num_get::get(bool) rejects numeric values above one");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("false", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == EofBit, "num_get::get(bool) parses boolalpha false");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("true", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(value && state == EofBit, "num_get::get(bool) parses boolalpha true");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("truX", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        const auto result = Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == FailBit && ViewOf<char>(result).value == 'X',
+            "num_get::get(bool) stops at a failed boolalpha match");
+    }
+
+    {
+        auto sb = MakeCharStreambuf("-1", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+        Require(value && state == (FailBit | EofBit),
+            "num_get::get(bool) rejects numeric minus one");
+    }
+    {
+        auto sb = MakeCharStreambuf("X", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        const auto result = Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &ios, &state, &value);
+        Require(!value && state == FailBit && ViewOf<char>(result).value == 'X',
+            "num_get::get(bool) leaves invalid numeric input unread");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("true!", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        const auto result = Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(value && state == 0 && ViewOf<char>(result).value == '!',
+            "num_get::get(bool) leaves text after boolalpha true unread");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("false", false);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == EofBit,
+            "num_get::get(bool) parses boolalpha through virtual stream reads");
+    }
+    {
+        boolPunct.base.falsename = "a";
+        boolPunct.base.truename = "ab";
+
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("ab", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = false;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(value && state == EofBit,
+            "num_get::get(bool) prefers the continuing true name");
+    }
+    {
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("aX", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        const auto result = Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == 0 && ViewOf<char>(result).value == 'X',
+            "num_get::get(bool) accepts a completed false prefix");
+    }
+    {
+        boolPunct.base.falsename = "";
+        boolPunct.base.truename = "yes";
+
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == EofBit,
+            "num_get::get(bool) accepts an empty false name");
+    }
+    {
+        boolPunct.base.falsename = "same";
+        boolPunct.base.truename = "same";
+
+        auto boolIos = MakeIos(BoolAlphaFlag, &copyPtr);
+        auto sb = MakeCharStreambuf("same", true);
+        AttachCharStreambuf(sb);
+        std::int32_t state = 0;
+        bool value = true;
+        Export<NumGetExport<bool>>("OWO5cpNw3NA")(
+            facet, BeginIterator(&sb.base), EndIterator(), &boolIos, &state, &value);
+        Require(!value && state == (FailBit | EofBit),
+            "num_get::get(bool) rejects ambiguous equal names");
+
+        boolPunct.base.falsename = "false";
+        boolPunct.base.truename = "true";
+    }
+
     {
         auto sb = MakeCharStreambuf("65535", true);
         AttachCharStreambuf(sb);
@@ -1256,7 +1470,7 @@ void CheckAdditionalEdgeCases() {
 int main(int argc, char** argv) {
     Require(argc == 2, "expected libSceLibcInternal path");
 #ifdef _WIN32
-    g_library = LoadLibraryA(argv[1]);
+    g_library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     g_library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
 #endif
