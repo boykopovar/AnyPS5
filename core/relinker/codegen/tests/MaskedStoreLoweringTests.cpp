@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 #if (defined(__linux__) || defined(__APPLE__)) && defined(__x86_64__)
+#include <setjmp.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -283,6 +284,45 @@ const std::array kAddressings{
     Addressing{{0x05, 0x00, 0x00, 0x00, 0x00}, 0, 6, 11},
 };
 
+sigjmp_buf wrapProbe;
+
+void onWrapProbeFault(int, siginfo_t*, void*) {
+    siglongjmp(wrapProbe, 1);
+}
+
+bool hostWraps32BitAddresses(std::uint8_t* boundary, std::uint8_t* code, std::uint8_t* stack) {
+    if (!LoweringExecution::HostExecutes(maskedStore(kForms[0], true, 1, 2, 0, {0x07})))
+        return false;
+    auto site = maskedStore(kForms[0], true, 1, 2, 0, {0x03}, {0x67});
+    site.push_back(0xC3);
+    std::memcpy(code, site.data(), site.size());
+    Machine machine{};
+    std::memset(machine.Ymm[1], 0xFF, sizeof(machine.Ymm[1]));
+    std::memset(machine.Ymm[2], kSentinel, sizeof(machine.Ymm[2]));
+    machine.Gpr[Rbx] = 0xFFFFFFFFFFFFFFF0ull;
+    machine.Flags = 0x002;
+    machine.Stack = reinterpret_cast<std::uint64_t>(stack);
+    machine.Code = reinterpret_cast<std::uint64_t>(code);
+    auto* const upper = boundary + 0x10000;
+    std::memset(upper, kFill, 16);
+    struct sigaction action {};
+    action.sa_sigaction = onWrapProbeFault;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    struct sigaction previousSegv {};
+    struct sigaction previousBus {};
+    sigaction(SIGSEGV, &action, &previousSegv);
+    sigaction(SIGBUS, &action, &previousBus);
+    volatile bool wraps = true;
+    if (sigsetjmp(wrapProbe, 1) == 0) {
+        run(machine);
+        wraps = std::memcmp(upper, machine.Ymm[2] + 16, 16) != 0;
+    }
+    sigaction(SIGSEGV, &previousSegv, nullptr);
+    sigaction(SIGBUS, &previousBus, nullptr);
+    return wraps;
+}
+
 void boundaryExecution() {
     constexpr std::uintptr_t kBoundaryBase = 0xFFFF0000;
     constexpr std::size_t kBoundaryBytes = 0x20000;
@@ -305,6 +345,12 @@ void boundaryExecution() {
     auto* const code = static_cast<std::uint8_t*>(mmap(nullptr, 2 * kPage, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     require(code != MAP_FAILED, "Cannot map boundary masked store code page");
     auto* const stack = code + 2 * kPage - 128;
+    if (hostWraps32BitAddresses(boundary, code, stack)) {
+        munmap(code, 2 * kPage);
+        munmap(boundary, kBoundaryBytes);
+        std::cout << "skipped: 4 GiB boundary masked store execution, the host wraps 32-bit addresses\n";
+        return;
+    }
     protectedPage = boundary + 0x10000;
     struct sigaction action {};
     action.sa_sigaction = onFault;
