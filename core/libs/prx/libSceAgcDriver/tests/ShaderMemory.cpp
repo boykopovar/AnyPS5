@@ -543,6 +543,22 @@ void verifySpecializedModuleDisk() {
     after = SpecializedWordsTotals();
     require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past a mismatched entry did not rewrite it");
 
+    auto oversized = file;
+    oversized.insert(oversized.end(), sizeof(std::uint32_t), std::byte{0});
+    const std::uint64_t oversizedBytes = payloadBytes + sizeof(std::uint32_t);
+    std::memcpy(oversized.data() + payloadBytesOffset, &oversizedBytes, sizeof(oversizedBytes));
+    const auto oversizedHash = HashBytes(std::span(oversized).last(static_cast<std::size_t>(oversizedBytes)));
+    std::memcpy(oversized.data() + payloadHashOffset, &oversizedHash, sizeof(oversizedHash));
+    require(WriteFileAtomically(entry, oversized), "specialized module disk: cannot write the oversized entry");
+    before = after;
+    again("specialized module disk: a module rebuilt past an oversized entry has other words or another specialization ID");
+    after = SpecializedWordsTotals();
+    require(after.diskMisses == before.diskMisses + 1 && after.rebuilt == before.rebuilt + 1 && after.reloaded == before.reloaded, "specialized module disk: an entry one word longer than its module was not counted as a miss and specialized again");
+    before = after;
+    again("specialized module disk: a module loaded from a rewritten entry has other words");
+    after = SpecializedWordsTotals();
+    require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past an oversized entry did not rewrite it");
+
     const std::vector<std::byte> queuedKey{std::byte{0x71}, std::byte{0x75}, std::byte{0x65}, std::byte{0x75}, std::byte{0x65}};
     const auto queued = [&](std::uint32_t round) {
         auto key = queuedKey;

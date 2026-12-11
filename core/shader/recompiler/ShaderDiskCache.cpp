@@ -1839,7 +1839,7 @@ public:
             words.resize(payload.size() / sizeof(std::uint32_t));
             std::memcpy(words.data(), payload.data(), payload.size());
             return LoadStatus::Loaded;
-        }, specializedHits, specializedMisses, specializedLoadFailures);
+        }, specializedHits, specializedMisses, specializedLoadFailures, expectedWords != 0 ? PayloadOffset(key.size()) + expectedWords * sizeof(std::uint32_t) : 0);
     }
 
     void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
@@ -2016,7 +2016,7 @@ private:
     }
 
     template<typename TDecode>
-    bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount) {
+    bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount, std::uint64_t expectedBytes = 0) {
         const auto started = std::chrono::steady_clock::now();
         const auto name = EntryName(key);
         thread_local std::vector<std::byte>* fileSlot = nullptr;
@@ -2024,15 +2024,21 @@ private:
         bool loaded = false;
         std::span<const std::byte> bytes;
         std::shared_ptr<const void> owner;
-        if (auto mapped = MapFile(directory / name)) {
+        std::error_code sizeError;
+        const auto size = expectedBytes != 0 ? std::filesystem::file_size(directory / name, sizeError) : 0;
+        const bool sized = expectedBytes == 0 || sizeError || size == expectedBytes;
+        if (!sized) {
+            const auto failures = failureCount.fetch_add(1, std::memory_order_relaxed);
+            if (failures < 8) std::fprintf(stderr, "[shader-disk-cache] rejected %s (%llu bytes): its module needs %llu bytes; recompiling\n", name.c_str(), static_cast<unsigned long long>(size), static_cast<unsigned long long>(expectedBytes));
+        } else if (auto mapped = MapFile(directory / name)) {
             bytes = mapped->Bytes();
             owner = std::move(mapped);
         }
-        const bool present = owner != nullptr || ReadWholeFile(directory / name, file);
+        const bool present = sized && (owner != nullptr || ReadWholeFile(directory / name, file));
         if (owner == nullptr) bytes = file;
-        if (!present) {
+        if (sized && !present) {
             missCount.fetch_add(1, std::memory_order_relaxed);
-        } else {
+        } else if (present) {
             switch (decode(bytes, std::move(owner))) {
                 case LoadStatus::Loaded:
                     hitCount.fetch_add(1, std::memory_order_relaxed);
