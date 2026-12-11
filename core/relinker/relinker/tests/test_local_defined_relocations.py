@@ -243,7 +243,7 @@ def main():
                 assert (WINDOWS_LOAD_RVA + SLOT) in pe_base_relocations(data)
 
         for label, value, addend in (("pc32-forward", 0x200, 0x18), ("pc32-backward", 0x240, -0x10),
-                                     ("pc32-crosses-nothing", 0x1000, 0x20)):
+                                     ("pc32-crosses-nothing", 0x800, 0x20)):
             image = build_image(2, 0, 0, value=value, addend=addend)
             expected = struct.pack("<i", value + addend - SLOT)
             for target, options, magic in TARGETS:
