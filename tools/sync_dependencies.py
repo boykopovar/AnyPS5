@@ -5,6 +5,11 @@ Use string IDs. owner may be null. For semaphore, condition, event, equeue
 or GPU waits it denotes a possible producer only. Use recursive for recursive
 mutexes. Capture one blocking relationship per thread at the same instant.
 --wait-log reads aggregate waits independently. --dot writes Graphviz DOT.
+--operations accepts JSON rows in an array with name, lane, start_us,
+end_us and optional signals and waits arrays. Each synchronization token
+must identify one generation (e.g. fence:7:4). Signals occur at completion
+and waits before start. The longest linked path sums operation durations.
+Only explicit links count. Missing producers remain external.
 Recording links use batch IDs. Timestamps alone never establish ownership.
 """
 
@@ -76,8 +81,63 @@ def dependency_graph(trace):
                 losses=trace.losses, last_present=trace.presents[-1] if trace.presents else None)
 
 
+def linked_operations(rows):
+    producers = {}
+    for index, row in enumerate(rows):
+        if not all(isinstance(row[k], str) and row[k] for k in ("lane", "name")):
+            raise ValueError("invalid operation label")
+        if not all(type(row[k]) in (int, float) and math.isfinite(row[k]) for k in ("start_us", "end_us")):
+            raise ValueError("invalid operation time")
+        if row["end_us"] <= row["start_us"]:
+            raise ValueError("expected positive operation duration")
+        for field in ("signals", "waits"):
+            tokens = row.get(field, [])
+            if not isinstance(tokens, list) or not all(isinstance(t, str) and t for t in tokens):
+                raise ValueError("invalid synchronization tokens")
+        for token in row.get("signals", []):
+            if token in producers:
+                raise ValueError("ambiguous signal generation")
+            producers[token] = index
+    costs = {}
+    previous = {}
+    links = []
+    external = []
+    for index in sorted(range(len(rows)), key=lambda i: rows[i]["start_us"]):
+        row = rows[index]
+        costs[index] = row["end_us"] - row["start_us"]
+        for token in row.get("waits", []):
+            if token not in producers:
+                external.append(dict(waiter=index, token=token))
+                continue
+            source = producers[token]
+            gap = row["start_us"] - rows[source]["end_us"]
+            if gap < 0:
+                raise ValueError("wait precedes producer completion")
+            links.append(dict(source=source, target=index, token=token, gap_us=gap))
+            if index not in previous or costs[source] > costs[previous[index]]:
+                previous[index] = source
+        if index in previous:
+            costs[index] += costs[previous[index]]
+    path = []
+    if costs:
+        current = max(costs, key=costs.get)
+        while current is not None:
+            path.append(current)
+            current = previous.get(current)
+    return dict(operations=rows, links=links, external=external, critical_path=path[::-1],
+                path_work_us=max(costs.values(), default=0))
+
+
 def dot(result):
     lines = ["digraph dependencies {"]
+    graph = result.get("synchronization", {})
+    path = set(graph.get("critical_path", []))
+    for i, operation in enumerate(graph.get("operations", [])):
+        label = json.dumps(operation["lane"] + " " + operation["name"])
+        colour = "red" if i in path else "black"
+        lines.append(f"  op{i} [label={label},color={colour}];")
+    for edge in graph.get("links", []):
+        lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"])}];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
         lines.append(f'  b{i} [label={json.dumps(label)}];')
@@ -104,13 +164,16 @@ def hotspots(lines):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
-    for name in ("snapshot", "dot", "wait-log"):
+    for name in ("snapshot", "dot", "wait-log", "operations"):
         parser.add_argument("--" + name, type=Path)
     args = parser.parse_args()
     try:
         result = dependency_graph(load_trace(args.trace))
         snapshot = json.loads(args.snapshot.read_text(encoding="utf-8")) if args.snapshot else []
         result.update(snapshot=snapshot, cycles=wait_cycles(snapshot))
+        if args.operations:
+            operations = json.loads(args.operations.read_text(encoding="utf-8"))
+            result["synchronization"] = linked_operations(operations)
         if args.wait_log:
             with args.wait_log.open(encoding="utf-8", errors="replace") as source:
                 result["hotspots"] = hotspots(source)
