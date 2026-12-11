@@ -1,3 +1,4 @@
+#include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/HostEnumeration.hpp"
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "unicode/uloc.h"
@@ -7,9 +8,31 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
+namespace {
+
+constexpr std::size_t LocaleIdLimit = 0x10000;
+
+}
+
 extern "C" {
+
+UEnumeration* APS5_VABI uloc_openKeywords_nid_postfix(const char* localeId, std::int32_t* status) {
+    if (!status) return nullptr;
+    return Icu::OpenHostEnumeration(
+        status,
+        [localeId](UErrorCode* local) -> UEnumeration* {
+            std::string locale;
+            const int savedErrno = errno;
+            const int error = localeId ? CopyGuestString_nid_no_patch(localeId, LocaleIdLimit, locale) : 0;
+            errno = savedErrno;
+            if (error != 0) throw std::invalid_argument("uloc_openKeywords: unreadable or oversized locale ID");
+            return uloc_openKeywords(localeId ? locale.c_str() : Icu::DefaultLocaleName(), local);
+        },
+        __func__);
+}
 
 UEnumeration* APS5_VABI uloc_openKeywordList_nid_postfix(const char* keywordList, std::int32_t keywordListSize,
                                                          std::int32_t* status) {
@@ -25,7 +48,8 @@ UEnumeration* APS5_VABI uloc_openKeywordList_nid_postfix(const char* keywordList
                 if (keywords.back() != '\0')
                     throw std::invalid_argument("uloc_openKeywordList: keyword list does not end with a NUL");
             }
-            return uloc_openKeywordList(keywords.data(), keywordListSize, local);
+            static constexpr char empty[1] = {};
+            return uloc_openKeywordList(keywords.empty() ? empty : keywords.data(), keywordListSize, local);
         },
         __func__);
 }

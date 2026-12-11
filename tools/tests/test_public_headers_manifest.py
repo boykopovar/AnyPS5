@@ -3,8 +3,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = 'public_headers_manifest.py'
 TOOLS = Path(__file__).resolve().parents[1]
@@ -46,6 +48,42 @@ class Tests(unittest.TestCase):
     def test_manifest_matches_recursive_package_bytes(self):
         self.fixture()
         self.assert_manifest_matches_recursive_package_bytes()
+
+    def test_hash_rejects_a_file_that_grows_while_it_is_being_read(self):
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.pop, 0)
+        import public_headers_manifest
+        path = self.fixture() / "Api.hpp"
+        before = path.stat()
+        path.write_bytes(path.read_bytes() + b"\nstruct New {};\n")
+        after = path.stat()
+        with patch.object(public_headers_manifest.os, "fstat", side_effect=[before, after]):
+            with self.assertRaisesRegex(ValueError, "changed while hashing"):
+                public_headers_manifest.hash_input(path)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX inode change time")
+    def test_hash_rejects_changes_that_preserve_file_size_and_mtime(self):
+        sys.path.insert(0, str(TOOLS))
+        self.addCleanup(sys.path.pop, 0)
+        import public_headers_manifest
+        path = self.fixture() / "Api.hpp"
+        old = path.stat()
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns - 2_000_000_000))
+        before = path.stat()
+        path.write_bytes(b"x" * before.st_size)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
+        for _ in range(1000):
+            if after.st_ctime_ns != before.st_ctime_ns:
+                break
+            time.sleep(0.001)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            after = path.stat()
+        self.assertNotEqual(after.st_ctime_ns, before.st_ctime_ns)
+        self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+        with patch.object(public_headers_manifest.os, "fstat", side_effect=[before, after]):
+            with self.assertRaisesRegex(ValueError, "changed while hashing"):
+                public_headers_manifest.hash_input(path)
 
     def test_bom_prefixed_umbrella_and_nested_header_keep_manifest_sizes_and_hashes(self):
         directory = self.fixture()
@@ -138,6 +176,23 @@ class Tests(unittest.TestCase):
                 finally:
                     link.unlink()
                     target.rename(link)
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        self.fixture()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(TOOLS / SCRIPT), "--root", str(self.root)],
+                                       stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
 
 
 if __name__ == "__main__":

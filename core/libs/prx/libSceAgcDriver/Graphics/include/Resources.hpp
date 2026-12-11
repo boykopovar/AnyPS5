@@ -2,10 +2,16 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_RESOURCES_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
 #include <span>
+#include <vector>
 
 namespace AgcDriver::Graphics {
 
+class TextureDetiler;
 class Buffer {
 public:
     Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -18,6 +24,7 @@ public:
     // Host-visible buffers only: a device-local one (properties without HOST_VISIBLE, the staging
     // shadows of GuestBufferMemory) has no mapping and its bytes move by GPU copies alone.
     std::span<std::byte> Bytes();
+    std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
     void Invalidate();
 
@@ -38,6 +45,7 @@ private:
     VkDeviceSize allocationBytes = 0;
     VkDeviceSize offset = 0;
     bool slab = false;
+    std::uint32_t memoryType = 0;
     VkBufferUsageFlags usage;
     VkMemoryPropertyFlags properties;
     std::shared_ptr<BufferPool> cache;
@@ -64,6 +72,7 @@ private:
     std::size_t capacity;
     VkDeviceSize allocationBytes = 0;
     VkBufferUsageFlags usage;
+    std::uint32_t memoryType = 0;
     std::shared_ptr<BufferPool> cache;
     bool hostPlaced = false;
     bool ready = false;
@@ -109,6 +118,10 @@ public:
     void SubmitAndWait();
     void Submit();
     void Wait();
+    using Validation = std::function<void()>;
+    void OnValidated(Validation validation);
+    void Keep(std::shared_ptr<void> object);
+    void ReleaseStandalone() noexcept;
 
 private:
     void release() noexcept;
@@ -117,7 +130,19 @@ private:
     VkFence fence = VK_NULL_HANDLE;
     bool pending = false;
     bool submitted = false;
+    std::vector<Validation> validations;
+    std::exception_ptr validationFailure;
+    bool validationChecked = false;
+    std::vector<std::shared_ptr<void>> kept;
+    TextureDetiler* detiler = nullptr;
 };
+
+struct CommandBatchStalls {
+    std::uint64_t waits = 0;
+    std::uint64_t slices = 0;
+};
+
+CommandBatchStalls CommandBatchWaitStalls();
 
 }
 
