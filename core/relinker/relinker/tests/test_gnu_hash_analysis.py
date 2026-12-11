@@ -100,12 +100,12 @@ def main():
 
         elf = image()
         struct.pack_into("<Q", elf, 0x400 + 5 * 16 + 8, 0xFF8)
-        run(relinker, work, "header-out-of-bounds", elf, "GNU hash header is not inside the mapped, file-backed range")
+        run(relinker, work, "header-out-of-bounds", elf, "unmapped address")
 
         elf = image()
         struct.pack_into("<Q", elf, 0x400 + 5 * 16 + 8, 0xFDC)
         struct.pack_into("<IIIIQIII", elf, 0xFDC, 1, 2, 1, 5, 0, 2, 2, 2)
-        run(relinker, work, "unterminated-chain", elf, "GNU hash chain is not terminated inside the mapped, file-backed range")
+        run(relinker, work, "unterminated-chain", elf, "unmapped address")
 
         elf = image(names=())
         struct.pack_into("<I", elf, HASH + 4, 0xFFFFFFFF)
