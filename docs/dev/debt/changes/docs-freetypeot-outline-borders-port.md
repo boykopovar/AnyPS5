@@ -1,0 +1,5 @@
+# libSceFreeTypeOt
+
+## change [FT_Outline_GetInsideBorder, FT_Outline_GetOutsideBorder]
+
+- [FT_Outline_GetInsideBorder, FT_Outline_GetOutsideBorder](../../../core/libs/prx/libSceFreeTypeOt/CMakeLists.txt) (libSceFreeTypeOl, libSceFreeTypeOt) - console prototypes, enum/layout equivalence, FreeType configuration and module/library versions are unverified. Both come from a FreeType 2.13.3 port, [OutlineBorders.cpp](../../../core/libs/prx/libSceFreeType/src/OutlineBorders.cpp), not bundled 2.15.0, whose 64-bit orientation neither shifts nor limits: LP64 outlines, 16-bit unsigned counts, [ftstroke.c](https://github.com/freetype/freetype/blob/42608f77f20749dd6ddc9e0536788eaad70ea4b5/src/base/ftstroke.c) border choice and the [ftoutln.c](https://github.com/freetype/freetype/blob/42608f77f20749dd6ddc9e0536788eaad70ea4b5/src/base/ftoutln.c) orientation: a collapsed box or one past ±0x1000000 is not TrueType, else a shifted 64-bit area sum. Null nonempty arrays and out-of-range or non-increasing contour ends throw when reached; console behavior unknown. Tags and flags are not read.
