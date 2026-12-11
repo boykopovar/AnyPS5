@@ -1,8 +1,13 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports2.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +19,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 extern "C" {
@@ -270,6 +277,24 @@ void CheckConstructorsAndLifetime() {
     CheckConstructedOperations(FacetPtr(s4));
     CheckConstructedLayout(s4, 2);
 
+    FacetStorage s5 = FilledStorage();
+    _ZNSt7collateIcEC2Em_nid_postfix(FacetPtr(s5), 3);
+    CheckConstructedOperations(FacetPtr(s5));
+    CheckConstructedLayout(s5, 3);
+
+    FacetStorage s6 = FilledStorage();
+    _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(FacetPtr(s6), &locinfo, wideRefs);
+    CheckConstructedOperations(FacetPtr(s6));
+    CheckConstructedLayout(s6, wideRefs);
+    Require(std::memcmp(&locinfo, &locinfoSnapshot, sizeof(locinfo)) == 0, "the base _Locinfo constructor does not mutate borrowed _Locinfo");
+
+    auto* deleting = static_cast<GuestLocale::CollateFacet*>(_Znwm_nid_postfix(sizeof(GuestLocale::CollateFacet)));
+    _ZNSt7collateIcEC2Em_nid_postfix(deleting, 0);
+    const long freesBeforeDeleting = totalFrees;
+    _ZNSt7collateIcED0Ev_nid_postfix(deleting);
+    Require(totalFrees == freesBeforeDeleting + 1 && liveAllocations == beforeAll, "the deleting destructor frees the facet");
+    Reject([] { _ZNSt7collateIcED0Ev_nid_postfix(nullptr); }, "the deleting destructor rejects a null facet");
+
     const long freesBeforeDestroy = totalFrees;
     FacetPtr(s3)->base.vtable->destroy(&FacetPtr(s3)->base);
     Require(totalFrees == freesBeforeDestroy && liveAllocations == beforeAll, "destroy on stack facet frees nothing");
@@ -305,6 +330,8 @@ void CheckErrorBranches() {
     Reject([] { _ZNSt7collateIcEC1EPKcm_nid_postfix(nullptr, "C", 0); }, "C1(const char*, size_t) rejects null this");
     Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(nullptr, &locinfo, 0); }, "C1(const _Locinfo&, size_t) rejects null this");
     Reject([] { _ZNSt7collateIcEC2EPKcm_nid_postfix(nullptr, "C", 0); }, "C2(const char*, size_t) rejects null this");
+    Reject([] { _ZNSt7collateIcEC2Em_nid_postfix(nullptr, 0); }, "C2(size_t) rejects null this");
+    Reject([&] { _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(nullptr, &locinfo, 0); }, "C2(const _Locinfo&, size_t) rejects null this");
 
     FacetStorage sentinel = FilledStorage();
     Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(FacetPtr(sentinel), nullptr, 1); }, "C1(const _Locinfo&, size_t) rejects null _Locinfo");
@@ -325,11 +352,11 @@ void CheckErrorBranches() {
     Require(liveAllocations == before, "error branches leak zero allocations");
 }
 
-void* LoadShared(const char* path) {
+void* LoadShared(const std::filesystem::path& path) {
 #ifdef _WIN32
-    return LoadLibraryA(path);
+    return LoadLibraryW(path.c_str());
 #else
-    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    return dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 #endif
 }
 
@@ -355,7 +382,7 @@ struct SharedLibraryGuard {
     ~SharedLibraryGuard() { CloseShared(handle); }
 };
 
-void CheckLibraryDispatch(const char* libraryPath, bool patchedNids) {
+void CheckLibraryDispatch(const std::filesystem::path& libraryPath, bool patchedNids) {
     const long before = liveAllocations;
     SharedLibraryGuard library{LoadShared(libraryPath)};
     Require(library.handle != nullptr, "libSceLibcInternal loads via dlopen/LoadLibrary");
@@ -419,6 +446,207 @@ void CheckLibraryDispatch(const char* libraryPath, bool patchedNids) {
     Require(liveAllocations == before, "library dispatch frees all allocations");
 }
 
+void CheckLStrcoll() {
+    static_assert(std::is_same_v<decltype(&_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix),
+                                 int (APS5_VABI*)(const char*, const char*, const char*, const char*, const void*)>);
+    const char empty[] = "";
+    const char alpha[] = "alpha";
+    const char beta[] = "beta";
+    const char embeddedLeft[] = {'a', '\0', 'b'};
+    const char embeddedRight[] = {'a', '\0', 'c'};
+    const unsigned char highByte[] = {0x80};
+    const char asciiByte[] = {'a'};
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(empty, empty, empty, empty, nullptr) == 0, "_LStrcoll<char> empty ranges are equal");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, alpha, alpha + 5, nullptr) == 0, "_LStrcoll<char> equal ranges return zero");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, beta, beta + 4, nullptr) == -1, "_LStrcoll<char> orders alpha before beta");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(beta, beta + 4, alpha, alpha + 5, nullptr) == 1, "_LStrcoll<char> orders beta after alpha");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 2, alpha, alpha + 3, &alpha) == -1, "_LStrcoll<char> orders shorter prefix before longer string");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 3, alpha, alpha + 2, &alpha) == 1, "_LStrcoll<char> orders longer string after shorter prefix");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(embeddedLeft, embeddedLeft + 3, embeddedRight, embeddedRight + 3, nullptr) == -1, "_LStrcoll<char> compares past embedded nul bytes");
+    Require(_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(reinterpret_cast<const char*>(highByte), reinterpret_cast<const char*>(highByte) + 1, asciiByte, asciiByte + 1, nullptr) == 1, "_LStrcoll<char> compares bytes unsigned");
+    Reject([&] { (void)_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(nullptr, alpha, alpha, alpha + 5, nullptr); }, "_LStrcoll<char> rejects null first1");
+    Reject([&] { (void)_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha + 2, alpha, alpha, alpha + 5, nullptr); }, "_LStrcoll<char> rejects inverted first range");
+    Reject([&] { (void)_ZSt9_LStrcollIcEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(alpha, alpha + 5, beta + 2, beta, nullptr); }, "_LStrcoll<char> rejects inverted second range");
+}
+
+void CheckStrcollx() {
+    static_assert(std::is_same_v<decltype(&_Strcollx_nid_postfix),
+                                int (APS5_VABI*)(const char*, const char*, LibcCollationState*)>);
+    const unsigned char highByte[] = {0x80, 0};
+    Require(_Strcollx_nid_postfix("", "", nullptr) == 0, "_Strcollx empty strings are equal");
+    Require(_Strcollx_nid_postfix("alpha", "alpha", nullptr) == 0, "_Strcollx equal strings return zero");
+    Require(_Strcollx_nid_postfix("alpha", "beta", nullptr) == -1, "_Strcollx orders alpha before beta");
+    Require(_Strcollx_nid_postfix("beta", "alpha", nullptr) == 1, "_Strcollx orders beta after alpha");
+    Require(_Strcollx_nid_postfix("al", "alpha", nullptr) == -1, "_Strcollx orders a prefix first");
+    Require(_Strcollx_nid_postfix(reinterpret_cast<const char*>(highByte), "a", nullptr) == 1, "_Strcollx compares bytes unsigned");
+    Require(_Strcollx_nid_postfix("alpha", "alpha", _Getpcostate_nid_postfix()) == 0, "_Strcollx accepts the narrow collation state");
+    Require(_Strcollx_nid_postfix("a\0z", "a", nullptr) == 0, "_Strcollx stops at the first nul");
+    Reject([] { (void)_Strcollx_nid_postfix(nullptr, "a", nullptr); }, "_Strcollx rejects null s1");
+    Reject([] { (void)_Strcollx_nid_postfix("a", nullptr, nullptr); }, "_Strcollx rejects null s2");
+}
+
+void CheckLStrxfrm() {
+    static_assert(std::is_same_v<decltype(&libSceLibcInternalInventory_252_nid_no_patch),
+                                 std::size_t (APS5_VABI*)(char*, char*, const char*, const char*, const void*)>);
+    static_assert(std::is_same_v<decltype(&libSceLibcInternalInventory_253_nid_no_patch),
+                                 std::size_t (APS5_VABI*)(char16_t*, char16_t*, const char16_t*, const char16_t*, const void*)>);
+    const char source[] = {'b', '\0', 'a', '\xff'};
+    std::array<char, 6> output{'x', 'x', 'x', 'x', 'x', 'x'};
+    Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + output.size(), source, source + 4, nullptr) == 4, "_LStrxfrm<char> returns the source length");
+    Require(std::memcmp(output.data(), source, 4) == 0 && output[4] == 'x' && output[5] == 'x', "_LStrxfrm<char> copies the source unchanged, embedded nul and high bytes included, and writes nothing more");
+    output.fill('x');
+    Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 4, source, source + 4, &output) == 4 && std::memcmp(output.data(), source, 4) == 0,
+        "_LStrxfrm<char> fills an exact-size buffer");
+    Require(output[4] == 'x', "_LStrxfrm<char> stays within an exact-size buffer");
+    output.fill('x');
+    Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 3, source, source + 4, nullptr) == 4, "_LStrxfrm<char> reports the length a short buffer needs");
+    Require(output == std::array<char, 6>{'x', 'x', 'x', 'x', 'x', 'x'}, "_LStrxfrm<char> leaves a short buffer untouched");
+    Require(libSceLibcInternalInventory_252_nid_no_patch(nullptr, nullptr, source, source + 4, nullptr) == 4, "_LStrxfrm<char> measures with an empty buffer");
+    Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + output.size(), source, source, nullptr) == 0, "_LStrxfrm<char> transforms an empty source to nothing");
+    Require(libSceLibcInternalInventory_252_nid_no_patch(nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "_LStrxfrm<char> accepts null empty ranges");
+    Require(output == std::array<char, 6>{'x', 'x', 'x', 'x', 'x', 'x'}, "_LStrxfrm<char> writes nothing for an empty source");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(nullptr, output.data(), source, source + 4, nullptr); }, "_LStrxfrm<char> rejects a null buffer start");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data() + 2, output.data(), source, source + 4, nullptr); }, "_LStrxfrm<char> rejects an inverted buffer");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, nullptr, source + 4, nullptr); }, "_LStrxfrm<char> rejects a null source start");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, source + 2, source, nullptr); }, "_LStrxfrm<char> rejects an inverted source");
+    auto* const unmapped = reinterpret_cast<char*>(std::uintptr_t{0x10});
+    Require(libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 3, unmapped, unmapped + 4, nullptr) == 4, "_LStrxfrm<char> does not read a source that does not fit");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(output.data(), output.data() + 6, unmapped, unmapped + 4, nullptr); }, "_LStrxfrm<char> rejects an unreadable source");
+    Reject([&] { (void)libSceLibcInternalInventory_252_nid_no_patch(unmapped, unmapped + 6, source, source + 4, nullptr); }, "_LStrxfrm<char> rejects an unwritable buffer");
+
+    const char16_t wideSource[] = {u'b', u'\0', u'a', u'\xffff'};
+    std::array<char16_t, 6> wideOutput{u'x', u'x', u'x', u'x', u'x', u'x'};
+    Require(libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + wideOutput.size(), wideSource, wideSource + 4, nullptr) == 4, "_LStrxfrm<wchar_t> returns the source length in characters");
+    Require(std::memcmp(wideOutput.data(), wideSource, sizeof(wideSource)) == 0 && wideOutput[4] == u'x' && wideOutput[5] == u'x', "_LStrxfrm<wchar_t> copies the source unchanged and writes nothing more");
+    wideOutput.fill(u'x');
+    Require(libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 4, wideSource, wideSource + 4, nullptr) == 4
+            && std::memcmp(wideOutput.data(), wideSource, sizeof(wideSource)) == 0,
+        "_LStrxfrm<wchar_t> fills an exact-size buffer");
+    Require(wideOutput[4] == u'x', "_LStrxfrm<wchar_t> stays within an exact-size buffer");
+    wideOutput.fill(u'x');
+    Require(libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 3, wideSource, wideSource + 4, nullptr) == 4, "_LStrxfrm<wchar_t> reports the length a short buffer needs");
+    Require(wideOutput == std::array<char16_t, 6>{u'x', u'x', u'x', u'x', u'x', u'x'}, "_LStrxfrm<wchar_t> leaves a short buffer untouched");
+    Require(libSceLibcInternalInventory_253_nid_no_patch(nullptr, nullptr, wideSource, wideSource + 4, nullptr) == 4, "_LStrxfrm<wchar_t> measures with an empty buffer");
+    Require(libSceLibcInternalInventory_253_nid_no_patch(nullptr, nullptr, nullptr, nullptr, nullptr) == 0, "_LStrxfrm<wchar_t> accepts null empty ranges");
+    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data() + 2, wideOutput.data(), wideSource, wideSource + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an inverted buffer");
+    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideSource + 2, wideSource, nullptr); }, "_LStrxfrm<wchar_t> rejects an inverted source");
+    auto* const wideUnmapped = reinterpret_cast<char16_t*>(std::uintptr_t{0x10});
+    Require(libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 3, wideUnmapped, wideUnmapped + 4, nullptr) == 4, "_LStrxfrm<wchar_t> does not read a source that does not fit");
+    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideOutput.data(), wideOutput.data() + 6, wideUnmapped, wideUnmapped + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an unreadable source");
+    Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideUnmapped, wideUnmapped + 6, wideSource, wideSource + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an unwritable buffer");
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "VirtualAlloc guarded pages");
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "VirtualProtect read-only");
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "mmap guarded pages");
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0, "mprotect read-only");
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "mprotect guard");
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    const long beforeAllocations = liveAllocations;
+    const long beforeFrees = totalFrees;
+    errno = EAGAIN;
+
+    auto* guardFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.Guard());
+    auto* roFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.ReadOnly());
+    auto* straddlingFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.Guard() - sizeof(void*));
+    GuestLocale::LocinfoStorage validLocinfo{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&validLocinfo, "C");
+
+    for (GuestLocale::CollateFacet* invalid : {guardFacet, roFacet, straddlingFacet}) {
+        Reject([&] { _ZNSt7collateIcEC1Em_nid_postfix(invalid, 0); }, "C1(size_t) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC1EPKcm_nid_postfix(invalid, "C", 0); }, "C1(name) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(invalid, &validLocinfo, 0); }, "C1(_Locinfo) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2Em_nid_postfix(invalid, 0); }, "C2(size_t) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2EPKcm_nid_postfix(invalid, "C", 0); }, "C2(name) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(invalid, &validLocinfo, 0); }, "C2(_Locinfo) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcED0Ev_nid_postfix(invalid); }, "D0Ev rejects unwritable facet");
+    }
+
+    FacetStorage validStorage = FilledStorage();
+    Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(FacetPtr(validStorage), reinterpret_cast<const GuestLocale::LocinfoStorage*>(pages.Guard()), 0); },
+        "C1(_Locinfo) rejects guarded locinfo");
+    Require(UntouchedStorage(validStorage), "guarded locinfo leaves facet storage untouched");
+
+    _ZNSt7collateIcEC1Em_nid_postfix(FacetPtr(validStorage), 0);
+    auto* guardChars = reinterpret_cast<const char*>(pages.Guard());
+    char* nearGuard = reinterpret_cast<char*>(pages.Guard() - 3);
+    nearGuard[0] = 'a';
+    nearGuard[1] = 'b';
+    nearGuard[2] = '\0';
+    Require(_Strcollx_nid_postfix(nearGuard, "ab", nullptr) == 0, "_Strcollx reads NUL-terminated string right before guard page");
+    nearGuard[2] = 'c';
+    Reject([&] { (void)_Strcollx_nid_postfix(guardChars, "a", nullptr); }, "_Strcollx rejects guarded s1");
+    Reject([&] { (void)_Strcollx_nid_postfix("a", guardChars, nullptr); }, "_Strcollx rejects guarded s2");
+    Reject([&] { (void)_Strcollx_nid_postfix(nearGuard, "a", nullptr); }, "_Strcollx rejects unterminated string running into guard page");
+
+    Reject([&] { (void)sceLibcInternalCollateDoCompare_nid_no_patch(FacetPtr(validStorage), guardChars, guardChars + 2, "a", "a" + 1); },
+        "do_compare rejects guarded first range");
+    Reject([&] { (void)sceLibcInternalCollateDoCompare_nid_no_patch(FacetPtr(validStorage), "a", "a" + 1, guardChars, guardChars + 2); },
+        "do_compare rejects guarded second range");
+    Reject([&] { (void)sceLibcInternalCollateDoHash_nid_no_patch(FacetPtr(validStorage), guardChars, guardChars + 2); },
+        "do_hash rejects guarded range");
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(reinterpret_cast<GuestLocale::String*>(pages.Guard()), FacetPtr(validStorage), "a", "a" + 1); },
+        "do_transform rejects guarded result");
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(reinterpret_cast<GuestLocale::String*>(pages.ReadOnly()), FacetPtr(validStorage), "a", "a" + 1); },
+        "do_transform rejects read-only result");
+    GuestLocale::String validResult{};
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(&validResult, FacetPtr(validStorage), guardChars, guardChars + 2); },
+        "do_transform rejects guarded range");
+
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(guardFacet, "a", "a" + 1, "b", "b" + 1); }, "compare rejects guarded facet");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(guardFacet, "a", "a" + 1); }, "hash rejects guarded facet");
+
+    GuestLocale::CollateFacet badVtable{};
+    badVtable.base.vtable = reinterpret_cast<const GuestLocale::FacetVtable*>(pages.Guard());
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(&badVtable, "a", "a" + 1, "b", "b" + 1); }, "compare rejects guarded vtable");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(&badVtable, "a", "a" + 1); }, "hash rejects guarded vtable");
+
+    GuestLocale::CollateVtable nonExecVtable = *reinterpret_cast<const GuestLocale::CollateVtable*>(&_ZTVSt7collateIcE_nid_postfix[2]);
+    nonExecVtable.compare = reinterpret_cast<decltype(nonExecVtable.compare)>(pages.ReadOnly());
+    nonExecVtable.hash = reinterpret_cast<decltype(nonExecVtable.hash)>(pages.ReadOnly());
+    GuestLocale::CollateFacet nonExecFacet{};
+    nonExecFacet.base.vtable = &nonExecVtable.facet;
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(&nonExecFacet, "a", "a" + 1, "b", "b" + 1); }, "compare rejects non-executable vtable entry");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(&nonExecFacet, "a", "a" + 1); }, "hash rejects non-executable vtable entry");
+
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&validLocinfo);
+    Require(liveAllocations == beforeAllocations && totalFrees == beforeFrees && errno == EAGAIN, "guarded pointer checks leak nothing and preserve errno");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -437,7 +665,11 @@ int main(int argc, char** argv) {
     CheckDerivedFacet();
     CheckConstructorsAndLifetime();
     CheckErrorBranches();
-    if (argc >= 2) CheckLibraryDispatch(argv[1], argc >= 3 && std::strcmp(argv[2], "patched") == 0);
+    CheckLStrcoll();
+    CheckStrcollx();
+    CheckLStrxfrm();
+    CheckGuardedPointers();
+    if (argc >= 2) CheckLibraryDispatch(ArgumentPath(argv, 1), argc >= 3 && std::strcmp(argv[2], "patched") == 0);
 
     std::puts("libc internal collate<char> member and constructor checks passed");
     return 0;

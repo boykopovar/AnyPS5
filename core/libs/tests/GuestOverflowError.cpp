@@ -61,7 +61,8 @@ int main() {
     Require(table.destroy == runtimeTable.destroy && table.deleteObject == runtimeTable.deleteObject && table.what == runtimeTable.what);
 
     LibcException::ExceptionObject object{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&object, "value too large");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&object, "value too large");
+    Require(object.vtable == &table.destroy);
     Require(object.message != nullptr && std::strcmp(object.message, "value too large") == 0);
     Require(std::strcmp(table.what(&object), "value too large") == 0);
     Require(std::strcmp(_ZNKSt13runtime_error4whatEv_nid_postfix(&object), "value too large") == 0);
@@ -72,13 +73,15 @@ int main() {
     Require(object.message == nullptr);
 
     LibcException::ExceptionObject emptyMessage{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&emptyMessage, "");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&emptyMessage, "");
+    Require(emptyMessage.vtable == &table.destroy);
     Require(emptyMessage.message != nullptr && std::strcmp(table.what(&emptyMessage), "") == 0);
     _ZNSt14overflow_errorD1Ev_nid_postfix(&emptyMessage);
     Require(emptyMessage.message == nullptr);
 
     LibcException::ExceptionObject nullMessage{};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(&nullMessage, nullptr);
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(&nullMessage, nullptr);
+    Require(nullMessage.vtable == &table.destroy);
     Require(nullMessage.message != nullptr && std::strcmp(table.what(&nullMessage), "") == 0);
     table.destroy(&nullMessage);
     Require(nullMessage.message == nullptr);
@@ -86,20 +89,35 @@ int main() {
     auto* allocated = static_cast<LibcException::ExceptionObject*>(std::malloc(sizeof(LibcException::ExceptionObject)));
     Require(allocated != nullptr);
     *allocated = {};
-    _ZNSt13runtime_errorC1EPKc_nid_postfix(allocated, "heap overflow");
+    _ZNSt14overflow_errorC1EPKc_nid_postfix(allocated, "heap overflow");
+    Require(allocated->vtable == &table.destroy);
     Require(std::strcmp(table.what(allocated), "heap overflow") == 0);
     table.deleteObject(allocated);
 
+    const auto nextPrime = _ZNSt3__112__next_primeEm_nid_postfix;
+    Require(nextPrime(0) == 0 && nextPrime(1) == 2 && nextPrime(2) == 2);
+    Require(nextPrime(210) == 211 && nextPrime(211) == 211 && nextPrime(212) == 223);
+    Require(nextPrime(4'294'967'296ull) == 4'294'967'311ull);
+    constexpr std::uint64_t Pseudoprime = 3'825'123'056'546'413'051ull;
+    Require(nextPrime(Pseudoprime) > Pseudoprime);
+    constexpr std::uint64_t LargestPrime = 18'446'744'073'709'551'557ull;
+    Require(nextPrime(LargestPrime - 1) == LargestPrime && nextPrime(LargestPrime) == LargestPrime);
+
+    const auto plainOverflow = [] { LibcThrowOverflowError_nid_no_patch("arith overflow"); };
+    const auto primeOverflow = [] { _ZNSt3__112__next_primeEm_nid_postfix(LargestPrime + 1); };
 #ifdef __APPLE__
-    Require(TerminateSeesType([] { LibcThrowOverflowError_nid_no_patch("arith overflow"); }, type.name));
+    Require(TerminateSeesType(plainOverflow, type.name));
+    Require(TerminateSeesType(primeOverflow, type.name));
 #else
-    const std::type_info* caught = nullptr;
-    try {
-        LibcThrowOverflowError_nid_no_patch("arith overflow");
-    } catch (...) {
-        caught = __cxa_current_exception_type_nid_postfix();
+    for (auto call : {+plainOverflow, +primeOverflow}) {
+        const std::type_info* caught = nullptr;
+        try {
+            call();
+        } catch (...) {
+            caught = __cxa_current_exception_type_nid_postfix();
+        }
+        Require(caught != nullptr && caught->name() != nullptr && std::strcmp(caught->name(), type.name) == 0);
     }
-    Require(caught != nullptr && caught->name() != nullptr && std::strcmp(caught->name(), type.name) == 0);
 #endif
     return 0;
 }

@@ -2,6 +2,7 @@
 #include "SpirvBackend/SpirvSpannedUniformity.hpp"
 #include <algorithm>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -10,6 +11,8 @@ namespace ShaderRecompiler {
 namespace {
 
 using Instruction = std::vector<std::uint32_t>;
+using SpirvInstructions::IdOnlyExtInstImports;
+using SpirvInstructions::InstructionWordCount;
 using SpirvInstructions::Opcode;
 using SpirvInstructions::Result;
 using SpirvInstructions::VisitIdOperands;
@@ -26,25 +29,31 @@ struct Function {
 };
 
 struct Module {
+    std::uint32_t bound = 0u;
+    IdOnlyExtInstImports extInstImports;
     std::unordered_map<std::uint32_t, std::uint32_t> builtins;
     std::unordered_map<std::uint32_t, std::uint32_t> storageClasses;
     std::unordered_map<std::uint32_t, std::uint32_t> pointerClasses;
     std::unordered_map<std::uint32_t, std::uint32_t> constants;
     std::unordered_set<std::uint32_t> nonWritable;
+    std::unordered_set<std::uint32_t> specConstants;
     std::vector<Function> functions;
 };
 
 Module Parse(std::span<const std::uint32_t> words) {
     if (words.size() < 5u) throw std::runtime_error("SPIR-V module has no header");
     Module module;
+    module.bound = words[3];
     Function* function = nullptr;
     Block* block = nullptr;
     for (std::size_t cursor = 5u; cursor < words.size();) {
-        const auto count = words[cursor] >> 16u;
-        if (count == 0u || cursor + count > words.size()) throw std::runtime_error("SPIR-V instruction runs past the module");
+        const auto count = InstructionWordCount(words, cursor);
         Instruction instruction(words.begin() + static_cast<std::ptrdiff_t>(cursor), words.begin() + static_cast<std::ptrdiff_t>(cursor + count));
         cursor += count;
         switch (Opcode(instruction)) {
+        case spv::OpExtInstImport:
+            module.extInstImports.Add(instruction);
+            break;
         case spv::OpDecorate:
             if (instruction.size() >= 4u && instruction[2] == spv::DecorationBuiltIn) module.builtins[instruction[1]] = instruction[3];
             if (instruction.size() >= 3u && instruction[2] == spv::DecorationNonWritable) module.nonWritable.insert(instruction[1]);
@@ -54,6 +63,9 @@ Module Parse(std::span<const std::uint32_t> words) {
             break;
         case spv::OpConstant:
             if (instruction.size() >= 4u) module.constants[instruction[2]] = instruction[3];
+            break;
+        case spv::OpSpecConstant:
+            if (instruction.size() >= 3u) module.specConstants.insert(instruction[2]);
             break;
         case spv::OpVariable:
             if (instruction.size() >= 4u) module.storageClasses[instruction[2]] = instruction[3];
@@ -83,6 +95,103 @@ Module Parse(std::span<const std::uint32_t> words) {
     return module;
 }
 
+bool Inlinable(const Function& function) {
+    if (function.blocks.empty()) return false;
+    for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+        const auto& body = function.blocks[index].body;
+        if (body.empty()) return false;
+        const auto op = Opcode(body.back());
+        const bool returns = op == spv::OpReturn || op == spv::OpReturnValue;
+        if (returns != (index + 1u == function.blocks.size())) return false;
+    }
+    return true;
+}
+
+template<typename TVisitor>
+void VisitIds(const IdOnlyExtInstImports& imports, Instruction& instruction, const TVisitor& visit) {
+    std::unordered_set<std::size_t> indices;
+    if (!VisitIdOperands(instruction, 1u, imports, [&](std::size_t index) { indices.insert(index); })) throw std::runtime_error("an outlined SPIR-V function holds an instruction whose id operands are not known");
+    bool hasResult = false;
+    bool hasType = false;
+    spv::HasResultAndType(Opcode(instruction), &hasResult, &hasType);
+    if (hasResult) indices.insert(hasType ? 2u : 1u);
+    for (const auto index : indices) {
+        if (index < instruction.size()) visit(instruction[index]);
+    }
+}
+
+bool InlineInto(Module& module, Function& caller, const std::unordered_map<std::uint32_t, std::size_t>& callees) {
+    const auto calls = [&](const Instruction& instruction) { return Opcode(instruction) == spv::OpFunctionCall && instruction.size() > 3u && callees.contains(instruction[3]); };
+    if (std::none_of(caller.blocks.begin(), caller.blocks.end(), [&](const Block& block) { return std::any_of(block.body.begin(), block.body.end(), calls); })) return false;
+    std::vector<Block> blocks;
+    std::vector<std::pair<std::size_t, std::size_t>> callerPhis;
+    std::unordered_map<std::uint32_t, std::uint32_t> moved;
+    for (auto& block : caller.blocks) {
+        blocks.push_back({block.label, {}});
+        for (auto& instruction : block.body) {
+            if (!calls(instruction)) {
+                if (Opcode(instruction) == spv::OpPhi) callerPhis.emplace_back(blocks.size() - 1u, blocks.back().body.size());
+                blocks.back().body.push_back(std::move(instruction));
+                continue;
+            }
+            const auto& function = module.functions[callees.at(instruction[3])];
+            if (instruction.size() != 4u + function.parameters.size()) throw std::runtime_error("SPIR-V call passes the wrong number of arguments");
+            std::unordered_map<std::uint32_t, std::uint32_t> rename;
+            for (std::size_t index = 0u; index < function.parameters.size(); ++index) rename[function.parameters[index]] = instruction[4u + index];
+            rename[function.blocks.front().label] = blocks.back().label;
+            for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+                if (index != 0u) rename[function.blocks[index].label] = module.bound++;
+                for (const auto& body : function.blocks[index].body) {
+                    if (const auto result = Result(body); result != 0u) rename[result] = module.bound++;
+                }
+            }
+            for (std::size_t index = 0u; index < function.blocks.size(); ++index) {
+                if (index != 0u) blocks.push_back({rename.at(function.blocks[index].label), {}});
+                for (const auto& body : function.blocks[index].body) {
+                    auto copy = body;
+                    VisitIds(module.extInstImports, copy, [&](std::uint32_t& id) {
+                        if (const auto found = rename.find(id); found != rename.end()) id = found->second;
+                    });
+                    if (Opcode(copy) == spv::OpReturn) continue;
+                    if (Opcode(copy) == spv::OpReturnValue) {
+                        blocks.back().body.push_back({(4u << 16u) | spv::OpCopyObject, instruction[1], instruction[2], copy.at(1)});
+                        continue;
+                    }
+                    if (Opcode(copy) == spv::OpVariable && copy.size() >= 4u) module.storageClasses[copy[2]] = copy[3];
+                    blocks.back().body.push_back(std::move(copy));
+                }
+            }
+        }
+        if (blocks.back().label != block.label) moved[block.label] = blocks.back().label;
+    }
+    for (const auto [block, position] : callerPhis) {
+        auto& phi = blocks[block].body[position];
+        for (std::size_t operand = 4u; operand < phi.size(); operand += 2u) {
+            if (const auto found = moved.find(phi[operand]); found != moved.end()) phi[operand] = found->second;
+        }
+    }
+    caller.blocks = std::move(blocks);
+    return true;
+}
+
+void InlineCalls(Module& module, std::span<const std::uint32_t> inlined) {
+    std::unordered_map<std::uint32_t, std::size_t> callees;
+    for (std::size_t index = 0u; index < module.functions.size(); ++index) {
+        const auto& function = module.functions[index];
+        if (std::find(inlined.begin(), inlined.end(), function.id) != inlined.end() && Inlinable(function)) callees.emplace(function.id, index);
+    }
+    if (callees.empty()) return;
+    for (std::size_t pass = 0u;; ++pass) {
+        if (pass > callees.size()) throw std::runtime_error("SPIR-V functions to inline call each other in a cycle");
+        bool changed = false;
+        for (auto& function : module.functions) {
+            if (!callees.contains(function.id)) changed = InlineInto(module, function, callees) || changed;
+        }
+        if (!changed) break;
+    }
+    std::erase_if(module.functions, [&](const Function& function) { return callees.contains(function.id); });
+}
+
 bool VaryingBuiltin(std::uint32_t builtin) {
     switch (builtin) {
     case spv::BuiltInLocalInvocationId:
@@ -98,6 +207,22 @@ bool VaryingBuiltin(std::uint32_t builtin) {
         return true;
     default:
         return false;
+    }
+}
+
+std::string BuiltinName(std::uint32_t builtin) {
+    switch (builtin) {
+    case spv::BuiltInLocalInvocationId: return "LocalInvocationId";
+    case spv::BuiltInGlobalInvocationId: return "GlobalInvocationId";
+    case spv::BuiltInLocalInvocationIndex: return "LocalInvocationIndex";
+    case spv::BuiltInSubgroupId: return "SubgroupId";
+    case spv::BuiltInSubgroupLocalInvocationId: return "SubgroupLocalInvocationId";
+    case spv::BuiltInSubgroupEqMask: return "SubgroupEqMask";
+    case spv::BuiltInSubgroupGeMask: return "SubgroupGeMask";
+    case spv::BuiltInSubgroupGtMask: return "SubgroupGtMask";
+    case spv::BuiltInSubgroupLeMask: return "SubgroupLeMask";
+    case spv::BuiltInSubgroupLtMask: return "SubgroupLtMask";
+    default: return std::to_string(builtin);
     }
 }
 
@@ -150,7 +275,7 @@ bool ImageRead(spv::Op op) {
 
 class Analysis {
 public:
-    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables) : module(module) {
+    Analysis(const Module& module, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits) : module(module), unreachableExits(unreachableExits) {
         for (const auto variable : snapshotVariables) {
             if (module.nonWritable.contains(variable)) snapshots.insert(variable);
         }
@@ -286,6 +411,11 @@ private:
         return nonUniform.contains(id);
     }
 
+    std::string RootOf(std::uint32_t id) const {
+        const auto found = roots.find(id);
+        return found != roots.end() && !found->second.empty() ? found->second : "a per-invocation value";
+    }
+
     static std::vector<std::uint32_t> Successors(const Block& block) {
         if (block.body.empty()) return {};
         const auto& terminator = block.body.back();
@@ -355,8 +485,8 @@ private:
         return flow;
     }
 
-    static bool Exits(spv::Op op) {
-        return op == spv::OpReturn || op == spv::OpReturnValue || op == spv::OpKill || op == spv::OpTerminateInvocation || op == spv::OpUnreachable;
+    bool Exits(spv::Op op) const {
+        return op == spv::OpReturn || op == spv::OpReturnValue || op == spv::OpKill || op == spv::OpTerminateInvocation || (unreachableExits && op == spv::OpUnreachable);
     }
 
     static std::vector<std::uint32_t> Reachable(const Flow& flow, std::uint32_t from) {
@@ -411,7 +541,10 @@ private:
             }
         }
         const auto fencedEntries = FencedEntries(function, flow, blocks);
-        for (const auto parameter : function.parameters) nonUniform.insert(parameter);
+        for (const auto parameter : function.parameters) {
+            nonUniform.insert(parameter);
+            roots.emplace(parameter, "a parameter of function %" + std::to_string(function.id));
+        }
         std::unordered_set<std::uint32_t> divergent;
         std::unordered_set<std::uint32_t> divergentMerges;
         for (auto position = flow.order.size(); position-- > 0u;) {
@@ -425,6 +558,7 @@ private:
             const auto& terminator = body.back();
             const auto terminatorOp = Opcode(terminator);
             bool split = (terminatorOp == spv::OpBranchConditional || terminatorOp == spv::OpSwitch) && NonUniform(terminator.at(1));
+            std::pair<std::uint32_t, std::uint32_t> decider{header, split ? terminator.at(1) : 0u};
             const auto construct = Construct(flow, header, merge);
             if (mergeOp == spv::OpLoopMerge && !split) {
                 for (const auto node : construct) {
@@ -434,6 +568,7 @@ private:
                     const auto exitOp = Opcode(exit);
                     if (divergent.contains(node) || ((exitOp == spv::OpBranchConditional || exitOp == spv::OpSwitch) && NonUniform(exit.at(1)))) {
                         split = true;
+                        decider = {node, (exitOp == spv::OpBranchConditional || exitOp == spv::OpSwitch) && NonUniform(exit.at(1)) ? exit.at(1) : 0u};
                         break;
                     }
                 }
@@ -450,11 +585,14 @@ private:
                     const auto& successors = flow.successors.at(node);
                     if (std::find(successors.begin(), successors.end(), merge) != successors.end() || (continueTarget != 0u && std::find(successors.begin(), successors.end(), continueTarget) != successors.end())) {
                         split = true;
+                        decider = {node, exit.at(1)};
                         break;
                     }
                 }
             }
             if (!split) continue;
+            for (const auto node : construct) decidedBy.try_emplace(node, decider);
+            if (mergeOp == spv::OpLoopMerge) decidedBy.try_emplace(header, decider);
             divergent.insert(construct.begin(), construct.end());
             if (mergeOp == spv::OpLoopMerge) divergent.insert(header);
             divergentMerges.insert(merge);
@@ -484,42 +622,88 @@ private:
                 if (op == spv::OpStore && instruction.size() >= 3u) {
                     const auto variable = BaseVariable(instruction[1], chains);
                     const auto storage = module.storageClasses.find(variable);
-                    if (storage != module.storageClasses.end() && PrivateStorage(storage->second) && (inDivergentFlow || NonUniform(instruction[1]) || NonUniform(instruction[2]))) storedNonUniform.insert(variable);
+                    if (storage != module.storageClasses.end() && PrivateStorage(storage->second) && (inDivergentFlow || NonUniform(instruction[1]) || NonUniform(instruction[2]))) {
+                        storedNonUniform.insert(variable);
+                        if (NonUniform(instruction[2])) storedWhy.try_emplace(variable, "is stored %" + std::to_string(instruction[2]) + ", which comes from " + RootOf(instruction[2]));
+                        else if (NonUniform(instruction[1])) storedWhy.try_emplace(variable, "is stored through a per-invocation pointer");
+                        else storedWhy.try_emplace(variable, "is stored in divergent flow in block %" + std::to_string(label));
+                    }
                     continue;
                 }
                 if (inDivergentFlow && !report && (op == spv::OpControlBarrier || (op == spv::OpFunctionCall && instruction.size() > 3u && barriers.contains(instruction[3])))) {
                     report = std::string(op == spv::OpControlBarrier ? "an OpControlBarrier" : "a call reaching an OpControlBarrier") + " in block %" + std::to_string(label) + " of function %" + std::to_string(function.id) + " sits in control flow a per-invocation value decides";
+                    if (const auto found = decidedBy.find(label); found != decidedBy.end()) {
+                        const auto [branch, condition] = found->second;
+                        *report += condition != 0u ? "; the branch at the end of block %" + std::to_string(branch) + " on %" + std::to_string(condition) + " decides it, and %" + std::to_string(condition) + " comes from " + RootOf(condition)
+                                                   : "; an exit at the end of block %" + std::to_string(branch) + " leaves from divergent flow";
+                    }
                 }
                 const auto result = Result(instruction);
                 if (result == 0u || NonUniform(result)) continue;
                 bool varying = false;
+                std::string root;
+                const auto inherit = [&](std::uint32_t operand) {
+                    if (varying || !NonUniform(operand)) return;
+                    varying = true;
+                    root = RootOf(operand);
+                };
                 switch (op) {
                 case spv::OpLoad: {
                     const auto variable = BaseVariable(instruction.at(3), chains);
                     const auto builtin = module.builtins.find(variable);
                     const auto storage = module.storageClasses.find(variable);
-                    varying = NonUniform(instruction[3]) || (builtin != module.builtins.end() && VaryingBuiltin(builtin->second)) || storedNonUniform.contains(variable) ||
-                        (storage != module.storageClasses.end() && storage->second == spv::StorageClassInput && builtin == module.builtins.end()) || (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore));
+                    inherit(instruction[3]);
+                    if (varying) break;
+                    if (builtin != module.builtins.end() && VaryingBuiltin(builtin->second)) root = "a load of the " + BuiltinName(builtin->second) + " built-in";
+                    else if (storedNonUniform.contains(variable)) {
+                        const auto why = storedWhy.find(variable);
+                        root = "a load of %" + std::to_string(variable) + ", which " + (why != storedWhy.end() ? why->second : std::string("is stored a per-invocation value or in divergent flow"));
+                    }
+                    else if (storage != module.storageClasses.end() && storage->second == spv::StorageClassInput && builtin == module.builtins.end()) root = "a load of the Input variable %" + std::to_string(variable);
+                    else if (!snapshots.contains(variable) && Racy(instruction[3], fencedBefore)) root = "a load of %" + std::to_string(variable) + ", memory the shader writes, with no barrier before the load";
+                    varying = !root.empty();
                     break;
                 }
                 case spv::OpAtomicLoad:
-                    varying = NonUniform(instruction.at(3)) || Racy(instruction[3], fencedBefore);
+                    inherit(instruction.at(3));
+                    if (!varying && Racy(instruction[3], fencedBefore)) {
+                        varying = true;
+                        root = "an atomic load of memory the shader writes, with no barrier before it";
+                    }
                     break;
                 case spv::OpPhi:
-                    varying = inDivergentFlow || divergentMerges.contains(label);
-                    for (std::size_t operand = 3u; !varying && operand < instruction.size(); operand += 2u) varying = NonUniform(instruction[operand]);
+                    if (inDivergentFlow || divergentMerges.contains(label)) {
+                        varying = true;
+                        root = "a phi of block %" + std::to_string(label) + ", where divergent flow merges";
+                    }
+                    for (std::size_t operand = 3u; operand < instruction.size(); operand += 2u) inherit(instruction[operand]);
                     break;
                 case spv::OpFunctionCall:
-                    varying = instruction.size() > 3u && varyingFunctions.contains(instruction[3]);
-                    for (std::size_t operand = 4u; !varying && operand < instruction.size(); ++operand) varying = NonUniform(instruction[operand]);
+                    if (instruction.size() > 3u && varyingFunctions.contains(instruction[3])) {
+                        varying = true;
+                        root = "a call to function %" + std::to_string(instruction[3]) + ", which computes a per-invocation value";
+                    }
+                    for (std::size_t operand = 4u; operand < instruction.size(); ++operand) inherit(instruction[operand]);
                     break;
                 default:
-                    varying = PerInvocationResult(op) || (ImageRead(op) && Written(spv::StorageClassImage));
-                    if (!varying) VisitIdOperands(instruction, 1u, [&](std::size_t operand) { varying = varying || NonUniform(instruction[operand]); });
+                    if (PerInvocationResult(op)) {
+                        varying = true;
+                        root = "an atomic or subgroup instruction (opcode " + std::to_string(static_cast<std::uint32_t>(op)) + ")";
+                    } else if (ImageRead(op) && Written(spv::StorageClassImage)) {
+                        varying = true;
+                        root = "a read of an image the shader writes";
+                    }
+                    if (!varying) {
+                        const auto use = [&](std::size_t operand) { inherit(instruction[operand]); };
+                        if (!VisitIdOperands(instruction, 1u, module.extInstImports, use)) {
+                            for (std::size_t operand = 1u; operand < instruction.size(); ++operand) use(operand);
+                        }
+                    }
                     break;
                 }
                 if (!varying) continue;
                 nonUniform.insert(result);
+                roots.emplace(result, root);
                 if (op != spv::OpFunctionCall) varyingFunctions.insert(function.id);
             }
         }
@@ -528,6 +712,7 @@ private:
     static constexpr std::uint32_t UnknownClass = 0xffffffffu;
 
     const Module& module;
+    bool unreachableExits = true;
     std::unordered_map<std::uint32_t, std::uint32_t> types;
     std::unordered_set<std::uint32_t> written;
     std::unordered_set<std::uint32_t> barriers;
@@ -535,6 +720,9 @@ private:
     std::unordered_set<std::uint32_t> storedNonUniform;
     std::unordered_set<std::uint32_t> snapshots;
     std::unordered_set<std::uint32_t> varyingFunctions;
+    std::unordered_map<std::uint32_t, std::string> roots;
+    std::unordered_map<std::uint32_t, std::string> storedWhy;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> decidedBy;
     std::optional<std::string> report;
 };
 
@@ -544,12 +732,41 @@ bool SpannedSnapshotLoadsEnabled(const char* optOut) {
     return optOut == nullptr;
 }
 
-std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables) {
+std::optional<std::string> SpannedBarrierInDivergentFlow(std::span<const std::uint32_t> words, std::span<const std::uint32_t> snapshotVariables, bool unreachableExits, std::span<const std::uint32_t> inlinedFunctions) {
     bool barrier = false;
-    for (std::size_t cursor = 5u; !barrier && cursor < words.size(); cursor += std::max(words[cursor] >> 16u, 1u)) barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+    for (std::size_t cursor = 5u; !barrier && cursor < words.size();) {
+        const auto count = InstructionWordCount(words, cursor);
+        barrier = (words[cursor] & 0xffffu) == spv::OpControlBarrier;
+        cursor += count;
+    }
     if (!barrier) return std::nullopt;
+    auto module = Parse(words);
+    InlineCalls(module, inlinedFunctions);
+    return Analysis(module, snapshotVariables, unreachableExits).Run();
+}
+
+std::optional<std::string> SpannedUnreachableOutsideSpecializedSwitch(std::span<const std::uint32_t> words) {
     const auto module = Parse(words);
-    return Analysis(module, snapshotVariables).Run();
+    for (const auto& function : module.functions) {
+        std::unordered_set<std::uint32_t> defaults;
+        std::unordered_set<std::uint32_t> others;
+        for (const auto& block : function.blocks) {
+            if (block.body.empty()) continue;
+            const auto& terminator = block.body.back();
+            const auto op = Opcode(terminator);
+            if (op == spv::OpBranch && terminator.size() >= 2u) others.insert(terminator[1]);
+            if (op == spv::OpBranchConditional && terminator.size() >= 4u) others.insert({terminator[2], terminator[3]});
+            if (op != spv::OpSwitch || terminator.size() < 3u) continue;
+            (module.specConstants.contains(terminator[1]) ? defaults : others).insert(terminator[2]);
+            for (std::size_t operand = 4u; operand < terminator.size(); operand += 2u) others.insert(terminator[operand]);
+        }
+        for (const auto& block : function.blocks) {
+            if (block.body.empty() || Opcode(block.body.back()) != spv::OpUnreachable) continue;
+            if (defaults.contains(block.label) && !others.contains(block.label)) continue;
+            return "the OpUnreachable in block %" + std::to_string(block.label) + " of function %" + std::to_string(function.id) + " is not the default of a switch on a specialization constant";
+        }
+    }
+    return std::nullopt;
 }
 
 }

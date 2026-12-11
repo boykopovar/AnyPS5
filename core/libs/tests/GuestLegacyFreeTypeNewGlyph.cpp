@@ -2,6 +2,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libkernel/libkernel.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include FT_GLYPH_H
 #include FT_MODULE_H
@@ -37,13 +38,13 @@ void Require(bool condition, const char* message, std::source_location location 
 
 class Module {
 public:
-    explicit Module(const char* path) {
+    explicit Module(const std::filesystem::path& path) {
 #ifdef _WIN32
-        handle = LoadLibraryW(std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(path))).c_str());
-        if (!handle) std::fprintf(stderr, "LoadLibraryW failed for %s: %lu\n", path, GetLastError());
+        handle = LoadLibraryW(path.c_str());
+        if (!handle) std::fprintf(stderr, "LoadLibraryW failed for %s: %lu\n", path.string().c_str(), GetLastError());
 #else
-        handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) std::fprintf(stderr, "dlopen failed for %s: %s\n", path, dlerror());
+        handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!handle) std::fprintf(stderr, "dlopen failed for %s: %s\n", path.c_str(), dlerror());
 #endif
         Require(handle != nullptr, "load legacy module");
     }
@@ -125,13 +126,25 @@ void Arguments(NewGlyph call, GuestLibrary* library, FT_Library host) {
         Require(call(library, format, nullptr) == FT_New_Glyph(host, format, nullptr), "null output error");
         output.Guards();
     }
-    for (const auto format : {FT_GLYPH_FORMAT_NONE, FT_GLYPH_FORMAT_COMPOSITE, FT_GLYPH_FORMAT_PLOTTER,
-                              static_cast<FT_Glyph_Format>(0x12345678), static_cast<FT_Glyph_Format>(0xFFFFFFFFu)}) {
+    for (const auto format : {FT_GLYPH_FORMAT_NONE, FT_GLYPH_FORMAT_COMPOSITE, FT_GLYPH_FORMAT_PLOTTER, static_cast<FT_Glyph_Format>(0x12345678)}) {
         Output output;
         const auto original = output.glyph;
         FT_Glyph native = reinterpret_cast<FT_Glyph>(original);
         Require(call(library, format, &output.glyph) == FT_New_Glyph(host, format, &native), "unsupported format error");
         Require(output.glyph == original && native == reinterpret_cast<FT_Glyph>(original), "unsupported format preserves output");
+        output.Guards();
+    }
+    FT_Glyph unknown = nullptr;
+    Require(FT_New_Glyph(host, static_cast<FT_Glyph_Format>(0x12345678), &unknown) == FT_Err_Invalid_Glyph_Format && !unknown,
+            "a format no glyph class or renderer handles");
+    for (const std::uint32_t format : {0x80000000u, 0xFFFFFFFFu}) {
+        Output output;
+        const auto original = output.glyph;
+        Require(call(library, format, &output.glyph) == FT_Err_Invalid_Glyph_Format, "format outside FT_Glyph_Format error");
+        Require(output.glyph == original, "format outside FT_Glyph_Format preserves output");
+        Require(call(library, format, nullptr) == FT_Err_Invalid_Argument, "format outside FT_Glyph_Format null output error");
+        Require(call(nullptr, format, &output.glyph) == FT_Err_Invalid_Argument && output.glyph == original,
+                "format outside FT_Glyph_Format null library error");
         output.Guards();
     }
     GuestLibrary empty;
@@ -250,25 +263,31 @@ struct Allocator {
 
 void AllocationFailure(NewGlyph call) {
     Allocator allocator;
-    GuestLibrary library;
-    Require(FT_New_Library(&allocator.memory, &library.host) == 0, "create recording allocator library");
+    GuestLibrary* library = nullptr;
+    Require(FT_Init_FreeType_nid_postfix(&library) == 0, "register guest library for allocation failure");
+    const auto defaultHost = library->host;
+    FT_Library recordingHost = nullptr;
+    Require(FT_New_Library(&allocator.memory, &recordingHost) == 0, "create recording allocator library");
+    library->host = recordingHost;
     for (const auto format : {FT_GLYPH_FORMAT_BITMAP, FT_GLYPH_FORMAT_OUTLINE}) {
         allocator.fail = true;
         const auto live = allocator.live;
         const auto attempts = allocator.attempts;
         Output output;
         FT_Glyph native = reinterpret_cast<FT_Glyph>(output.glyph);
-        const auto expected = FT_New_Glyph(library.host, format, &native);
+        const auto expected = FT_New_Glyph(recordingHost, format, &native);
         Require(expected == FT_Err_Out_Of_Memory && native == nullptr, "native allocation failure clears output");
-        Require(call(&library, format, &output.glyph) == expected, "allocation failure error");
+        Require(call(library, format, &output.glyph) == expected, "allocation failure error");
         Require(output.glyph == nullptr && allocator.live == live && allocator.attempts >= attempts + 2, "failed allocation clears output and leaks no native glyph");
         output.Guards();
         allocator.fail = false;
-        Require(call(&library, format, &output.glyph) == 0, "creation succeeds after allocation failure");
+        Require(call(library, format, &output.glyph) == 0, "creation succeeds after allocation failure");
         FT_Done_Glyph_nid_postfix(output.glyph);
         Require(allocator.live == live, "successful glyph released through native allocator");
     }
-    Require(FT_Done_Library(library.host) == 0, "destroy recording allocator library");
+    library->host = defaultHost;
+    Require(FT_Done_Library(recordingHost) == 0, "destroy recording allocator library");
+    Require(FT_Done_FreeType_nid_postfix(library) == 0, "destroy registered guest library");
     Require(allocator.live == 0, "all native allocations released");
 }
 
@@ -314,7 +333,7 @@ int main(int argc, char** argv) {
     Require(argc == 3, "module and variant arguments");
     const std::string_view variant = argv[2];
     Require(variant == "unpatched" || variant == "nid", "known variant");
-    Module module(argv[1]);
+    Module module(ArgumentPath(argv, 1));
     const auto call = module.Import(variant == "nid" ? "sZq9oSwMGSs" : "sZq9oSwMGSs_nid_no_patch_cut");
     GuestLibrary* library = nullptr;
     FT_Library host = nullptr;

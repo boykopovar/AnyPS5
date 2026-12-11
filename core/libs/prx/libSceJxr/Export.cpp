@@ -45,6 +45,7 @@
 #include "prx/libc/include/General.hpp"
 
 extern "C" std::int64_t PKImageEncode_Transcode_impl_nid_no_patch(void* encoder, void* converter, void* rectangle);
+extern "C" std::int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourcePF, std::uint32_t index, const void** targetPF);
 
 namespace {
 constexpr std::int64_t WmpErrSuccess = 0;
@@ -52,6 +53,7 @@ constexpr std::int64_t WmpErrAbstractMethod = -3;
 constexpr std::int64_t WmpErrOutOfMemory = -101;
 constexpr std::int64_t WmpErrUnsupportedFormat = -106;
 constexpr std::int64_t WmpErrBufferOverflow = -103;
+constexpr std::int64_t WmpErrFileIo = -102;
 constexpr std::size_t MemoryBuffer = 0;
 constexpr std::size_t MemorySize = 1;
 constexpr std::size_t MemoryPosition = 2;
@@ -95,13 +97,46 @@ TSlot Slot(TFunction* function) {
     return reinterpret_cast<TSlot>(function);
 }
 
-std::int64_t AllocateZeroed(void** out, std::size_t size) {
-    *out = calloc_nid_postfix(1, size);
-    return *out ? WmpErrSuccess : WmpErrOutOfMemory;
+std::int64_t AllocateZeroed(void** out, std::size_t size, void** createdOut = nullptr) {
+    if (!out) APS5_INVALID_ARG_EX;
+    void* existing = nullptr;
+    const int probeErrno = errno;
+    const bool probed = GuestCopyIn_nid_no_patch(&existing, out, sizeof(existing)) &&
+        GuestCopyOut_nid_no_patch(out, &existing, sizeof(existing));
+    errno = probeErrno;
+    if (!probed) APS5_INVALID_ARG_EX;
+    void* allocated = calloc_nid_postfix(1, size);
+    const int writeErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(out, &allocated, sizeof(allocated));
+    errno = writeErrno;
+    if (!written) {
+        free_nid_postfix(allocated);
+        APS5_INVALID_ARG_EX;
+    }
+    if (createdOut) *createdOut = allocated;
+    return allocated ? WmpErrSuccess : WmpErrOutOfMemory;
 }
 
-std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream**, const char*, const char*) {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI CloseWS_File_nid_no_patch(Jxr::Stream** stream) {
+    if (!stream || !*stream) APS5_INVALID_ARG_EX;
+    auto* file = reinterpret_cast<FileStream*>((*stream)->state[0]);
+    if (file) fclose_nid_postfix(file);
+    return WMPFree_nid_postfix(reinterpret_cast<void**>(stream));
+}
+
+std::int64_t APS5_VABI CreateStreamFromFilename_nid_no_patch(Jxr::Stream** stream, const char* filename, const char* mode) {
+    const auto result = WMPAlloc_nid_postfix(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream));
+    if (result < 0) return result;
+    auto* created = *stream;
+    created->close = CloseWS_File_nid_no_patch;
+    created->end = EOSWS_File_nid_postfix;
+    created->read = ReadWS_File_nid_postfix;
+    created->write = WriteWS_File_nid_postfix;
+    created->setPosition = SetPosWS_File_nid_postfix;
+    created->getPosition = GetPosWS_File_nid_postfix;
+    auto* file = fopen_nid_postfix(filename, mode);
+    created->state[0] = reinterpret_cast<std::uintptr_t>(file);
+    return file ? WmpErrSuccess : WmpErrFileIo;
 }
 
 std::int64_t APS5_VABI CloseWS_Memory_nid_no_patch(Jxr::Stream** stream) {
@@ -114,54 +149,108 @@ extern "C" {
 APS5_DUMMY_FUN
 std::int64_t APS5_VABI PKFree_nid_postfix(void** memory) {
     if (memory != nullptr) {
-        free_nid_postfix(*memory);
-
-        *memory = nullptr;
+        void* target = nullptr;
+        const int readErrno = errno;
+        const bool readOk = GuestCopyIn_nid_no_patch(&target, memory, sizeof(target));
+        errno = readErrno;
+        if (!readOk) APS5_INVALID_ARG_EX;
+        void* cleared = nullptr;
+        const int writeErrno = errno;
+        const bool writeOk = GuestCopyOut_nid_no_patch(memory, &cleared, sizeof(cleared));
+        errno = writeErrno;
+        if (!writeOk) APS5_INVALID_ARG_EX;
+        free_nid_postfix(target);
     }
     return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI readIS_nid_postfix(void*, Jxr::BitIo* io) {
     if (!io) APS5_INVALID_ARG_EX;
+    Jxr::BitIo guestIo{};
+    const int ioErrno = errno;
+    const bool ioCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = ioErrno;
+    if (!ioCopied) APS5_INVALID_ARG_EX;
     constexpr std::uintptr_t packetSize = 4096;
-    const auto start = reinterpret_cast<std::uintptr_t>(io->start);
-    if (((start ^ reinterpret_cast<std::uintptr_t>(io->current)) & packetSize) == 0) return WmpErrSuccess;
-    auto* stream = io->stream;
-    if (!stream || !stream->setPosition) APS5_INVALID_ARG_EX;
-    stream->setPosition(stream, io->referenceOffset);
-    if (!stream->read) APS5_INVALID_ARG_EX;
+    const auto start = reinterpret_cast<std::uintptr_t>(guestIo.start);
+    if (((start ^ reinterpret_cast<std::uintptr_t>(guestIo.current)) & packetSize) == 0) return WmpErrSuccess;
+    auto* stream = guestIo.stream;
+    Jxr::Stream guestStream{};
+    const int streamErrno = errno;
+    const bool streamCopied = stream && GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = streamErrno;
+    if (!streamCopied || !guestStream.setPosition) APS5_INVALID_ARG_EX;
+    guestStream.setPosition(stream, guestIo.referenceOffset);
+    const int afterSeekErrno = errno;
+    const bool afterSeekIo = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    const bool afterSeekStream = GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = afterSeekErrno;
+    if (!afterSeekIo || !afterSeekStream || !guestStream.read) APS5_INVALID_ARG_EX;
     {
-        GuestArena::HostWrite access(io->start, packetSize);
+        GuestArena::HostWrite access(guestIo.start, packetSize);
         if (!access.Open()) APS5_INVALID_ARG_EX;
-        stream->read(stream, io->start, packetSize);
+        guestStream.read(stream, guestIo.start, packetSize);
     }
-    io->referenceOffset += packetSize;
-    if (!io->start) APS5_INVALID_ARG_EX;
-    std::memcpy(&io->shadow, io->start, sizeof(io->shadow));
-    const auto mask = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(io->mask));
-    io->start = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(io->start) + packetSize) & mask);
+    const int afterReadErrno = errno;
+    const bool afterReadIo = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = afterReadErrno;
+    if (!afterReadIo) APS5_INVALID_ARG_EX;
+    const std::size_t nextOffset = guestIo.referenceOffset + packetSize;
+    const int offsetErrno = errno;
+    const bool wroteOffset = GuestCopyOut_nid_no_patch(&io->referenceOffset, &nextOffset, sizeof(nextOffset));
+    errno = offsetErrno;
+    if (!wroteOffset || !guestIo.start) APS5_INVALID_ARG_EX;
+    std::uint32_t shadow = 0;
+    const int shadowErrno = errno;
+    const bool shadowCopied = GuestCopyIn_nid_no_patch(&shadow, guestIo.start, sizeof(shadow));
+    errno = shadowErrno;
+    if (!shadowCopied) APS5_INVALID_ARG_EX;
+    const auto mask = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(guestIo.mask));
+    auto* nextStart = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(guestIo.start) + packetSize) & mask);
+    const int writeErrno = errno;
+    const bool wrote = GuestCopyOut_nid_no_patch(&io->shadow, &shadow, sizeof(shadow)) &&
+        GuestCopyOut_nid_no_patch(&io->start, &nextStart, sizeof(nextStart));
+    errno = writeErrno;
+    if (!wrote) APS5_INVALID_ARG_EX;
     return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI writeIS_nid_postfix(void*, Jxr::BitIo* io) {
     if (!io) APS5_INVALID_ARG_EX;
+    Jxr::BitIo guestIo{};
+    const int ioErrno = errno;
+    const bool ioCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = ioErrno;
+    if (!ioCopied) APS5_INVALID_ARG_EX;
     constexpr std::uintptr_t packetSize = 4096;
-    const auto start = reinterpret_cast<std::uintptr_t>(io->start);
-    if (((start ^ reinterpret_cast<std::uintptr_t>(io->current)) & packetSize) == 0) return WmpErrSuccess;
-    if (!io->stream || !io->stream->write) APS5_INVALID_ARG_EX;
-    const auto result = io->stream->write(io->stream, io->start, packetSize);
+    const auto start = reinterpret_cast<std::uintptr_t>(guestIo.start);
+    if (((start ^ reinterpret_cast<std::uintptr_t>(guestIo.current)) & packetSize) == 0) return WmpErrSuccess;
+    Jxr::Stream guestStream{};
+    const int streamErrno = errno;
+    const bool streamCopied = guestIo.stream && GuestCopyIn_nid_no_patch(&guestStream, guestIo.stream, sizeof(guestStream));
+    errno = streamErrno;
+    if (!streamCopied || !guestStream.write) APS5_INVALID_ARG_EX;
+    const auto result = guestStream.write(guestIo.stream, guestIo.start, packetSize);
     if (result < 0) return result;
-    if (!io->start) APS5_INVALID_ARG_EX;
-    const auto mask = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(io->mask));
-    io->start = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(io->start) + packetSize) & mask);
+    const int afterWriteErrno = errno;
+    const bool afterWriteIo = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = afterWriteErrno;
+    if (!afterWriteIo || !guestIo.start) APS5_INVALID_ARG_EX;
+    const auto mask = static_cast<std::uintptr_t>(static_cast<std::intptr_t>(guestIo.mask));
+    auto* nextStart = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(guestIo.start) + packetSize) & mask);
+    const int writeErrno = errno;
+    const bool wroteStart = GuestCopyOut_nid_no_patch(&io->start, &nextStart, sizeof(nextStart));
+    errno = writeErrno;
+    if (!wroteStart) APS5_INVALID_ARG_EX;
     return result;
 }
 
 std::int64_t APS5_VABI CreateWS_Memory_nid_postfix(Jxr::Stream** stream, void* buffer, std::size_t size) {
     if (!stream) APS5_INVALID_ARG_EX;
-    const auto result = WMPAlloc_nid_postfix(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream), &raw);
     if (result < 0) return result;
-    auto* created = *stream;
+    auto* created = static_cast<Jxr::Stream*>(raw);
     created->state[MemoryBuffer] = reinterpret_cast<std::uintptr_t>(buffer);
     created->state[MemorySize] = size;
     created->state[MemoryPosition] = 0;
@@ -201,11 +290,18 @@ std::int64_t APS5_VABI GetPosWS_Memory_nid_postfix(Jxr::Stream* stream, std::siz
 
 std::int64_t APS5_VABI PKCodecFactory_CreateCodec_nid_postfix(const std::uint32_t* iid, void** codec) {
     if (!iid || !codec) APS5_INVALID_ARG_EX;
-    if (*iid == JxrGuest_IID_PKImageWmpEncode_nid_no_patch) {
-        return reinterpret_cast<std::int64_t (APS5_VABI*)(void**)>(&PKImageEncode_Create_WMP_nid_postfix)(codec);
+    std::uint32_t guestIid = 0;
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&guestIid, iid, sizeof(guestIid));
+        errno = savedErrno;
+        if (!copied) APS5_INVALID_ARG_EX;
     }
-    if (*iid == JxrGuest_IID_PKImageWmpDecode_nid_no_patch) {
-        return reinterpret_cast<std::int64_t (APS5_VABI*)(void**)>(&PKImageDecode_Create_WMP_nid_postfix)(codec);
+    if (guestIid == IID_PKImageWmpEncode_nid_no_patch) {
+        return PKImageEncode_Create_WMP_nid_postfix(reinterpret_cast<Jxr::ImageEncode**>(codec));
+    }
+    if (guestIid == IID_PKImageWmpDecode_nid_no_patch) {
+        return PKImageDecode_Create_WMP_nid_postfix(codec);
     }
     return WmpErrUnsupportedFormat;
 }
@@ -216,9 +312,10 @@ int APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix() {
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {
     if (!converter) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(converter, sizeof(Jxr::FormatConverter));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(converter, sizeof(Jxr::FormatConverter), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::FormatConverter*>(*converter);
+    auto* value = static_cast<Jxr::FormatConverter*>(raw);
     value->initialize = Slot<decltype(value->initialize)>(&PKFormatConverter_Initialize_nid_postfix);
     value->initializeConvert = Slot<decltype(value->initializeConvert)>(&PKFormatConverter_InitializeConvert_nid_postfix);
     value->getPixelFormat = Slot<decltype(value->getPixelFormat)>(&PKFormatConverter_GetPixelFormat_nid_postfix);
@@ -237,9 +334,10 @@ std::int64_t APS5_VABI PKCreateCodecFactory_Release_nid_postfix(void** factory) 
 
 std::int64_t APS5_VABI PKCreateCodecFactory_nid_postfix(void** factory, std::uint32_t) {
     if (!factory) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::CodecFactory*>(*factory);
+    auto* value = static_cast<Jxr::CodecFactory*>(raw);
     value->createCodec = &PKCodecFactory_CreateCodec_nid_postfix;
     value->createDecoderFromFile = Slot<decltype(value->createDecoderFromFile)>(&PKCodecFactory_CreateDecoderFromFile_nid_postfix);
     value->createFormatConverter = &PKCodecFactory_CreateFormatConverter_nid_postfix;
@@ -258,9 +356,10 @@ std::int64_t APS5_VABI PKCreateFactory_Release_nid_postfix(void** factory) {
 
 std::int64_t APS5_VABI PKCreateFactory_nid_postfix(void** factory, std::uint32_t) {
     if (!factory) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(factory, sizeof(Jxr::Factory));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(factory, sizeof(Jxr::Factory), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::Factory*>(*factory);
+    auto* value = static_cast<Jxr::Factory*>(raw);
     value->createStream = Slot<decltype(value->createStream)>(&PKCreateFactory_CreateStream_nid_postfix);
     value->createStreamFromFilename = &CreateStreamFromFilename_nid_no_patch;
     value->createStreamFromMemory = Slot<decltype(value->createStreamFromMemory)>(&CreateWS_Memory_nid_postfix);
@@ -305,8 +404,15 @@ std::int64_t APS5_VABI PKFormatConverter_Copy_nid_postfix(JxrGuestFormatConverte
     return result;
 }
 
-int APS5_VABI PKFormatConverter_EnumConversions_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::int64_t APS5_VABI PKFormatConverter_EnumConversions_nid_postfix(const JxrGuestGuid* sourcePF, std::uint32_t index, const JxrGuestGuid** targetPF) {
+    if (!sourcePF || !targetPF) APS5_INVALID_ARG_EX;
+    JxrGuestGuid localSource{};
+    if (!GuestCopyIn_nid_no_patch(&localSource, sourcePF, sizeof(localSource))) APS5_INVALID_ARG_EX;
+    const void* nativeTarget = nullptr;
+    const auto result = JxrFormatConverterEnumConversions_nid_no_patch(&localSource, index, &nativeTarget);
+    const auto* guestTarget = reinterpret_cast<const JxrGuestGuid*>(nativeTarget);
+    if (!GuestCopyOut_nid_no_patch(targetPF, &guestTarget, sizeof(guestTarget))) APS5_INVALID_ARG_EX;
+    return result;
 }
 
 std::int64_t APS5_VABI PKFormatConverter_GetPixelFormat_nid_postfix(JxrGuestFormatConverter* converter, JxrGuestGuid* pixelFormat) {
@@ -385,20 +491,12 @@ std::int64_t APS5_VABI PKImageDecode_Copy_nid_postfix(void*, const void*, std::u
     return WmpErrAbstractMethod;
 }
 
-int APS5_VABI PKImageDecode_Create_WMP_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI PKImageDecode_SelectFrame_nid_postfix(void* decoder, std::uint32_t frame) {
     return WmpErrSuccess;
 }
 
 std::int64_t APS5_VABI PKImageEncode_CreateNewFrame_nid_postfix(void* encoder, void* param, std::size_t paramSize) {
     return WmpErrSuccess;
-}
-
-int APS5_VABI PKImageEncode_Create_WMP_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 std::int64_t APS5_VABI PKImageEncode_SetEXIFMetadata_WMP_nid_postfix(
@@ -432,19 +530,27 @@ std::int64_t APS5_VABI PKImageEncode_SetPhotoshopMetadata_WMP_nid_postfix(
 std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEncode* encoder,
                                                                    const std::uint8_t* metadata, std::uint32_t size) {
     if (!encoder) throw std::invalid_argument("XMP metadata setter requires an encoder");
-    auto* prefix = reinterpret_cast<Jxr::ImageEncodeMetadataPrefix*>(encoder);
-    if (prefix->headerDone != 0) {
-        prefix->xmpMetadataByteCount = 0;
+    const auto headerDoneAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, headerDone), sizeof(std::int32_t), __func__);
+    const auto storedAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadata), sizeof(std::uint8_t*), __func__);
+    const auto storedSizeAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadataByteCount), sizeof(std::uint32_t), __func__);
+    if (Jxr::CopyInGuestField<std::int32_t>(headerDoneAddress, __func__) != 0) {
+        static_cast<void>(Jxr::CopyInGuestField<std::uint32_t>(storedSizeAddress, __func__));
+        const std::uint32_t zeroSize = 0;
+        Jxr::CopyOutGuestField(storedSizeAddress, zeroSize, __func__);
         return Jxr::WmpErrOutOfSequence;
     }
 
-    auto* record = reinterpret_cast<std::byte*>(encoder);
-    auto** stored = reinterpret_cast<std::uint8_t**>(record + offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadata));
-    auto* storedSize = reinterpret_cast<std::uint32_t*>(record + offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadataByteCount));
-    void* previous = *stored;
+    auto* previousPointer = Jxr::CopyInGuestField<std::uint8_t*>(storedAddress, __func__);
+    static_cast<void>(Jxr::CopyInGuestField<std::uint32_t>(storedSizeAddress, __func__));
+    Jxr::RequireWritableGuestField(storedAddress, sizeof(std::uint8_t*), __func__);
+    Jxr::RequireWritableGuestField(storedSizeAddress, sizeof(std::uint32_t), __func__);
+
+    void* previous = previousPointer;
     PKFree_nid_postfix(&previous);
-    *stored = static_cast<std::uint8_t*>(previous);
-    *storedSize = 0;
+    auto* clearedPointer = static_cast<std::uint8_t*>(previous);
+    const std::uint32_t zeroSize = 0;
+    Jxr::CopyOutGuestField(storedAddress, clearedPointer, __func__);
+    Jxr::CopyOutGuestField(storedSizeAddress, zeroSize, __func__);
 
     constexpr char format[] = "<dc:format>image/vnd.ms-photo</dc:format>";
     constexpr char opening[] = "<dc:format>";
@@ -463,7 +569,10 @@ std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEn
         throw std::invalid_argument("XMP metadata setter requires input bytes");
     }
     auto* temporary = static_cast<char*>(allocation);
-    if (size != 0) std::memcpy(temporary, metadata, size);
+    if (size != 0 && !Jxr::CopyInGuestBytes(temporary, metadata, size)) {
+        PKFree_nid_postfix(&allocation);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     temporary[size] = '\0';
     const auto inputSize = std::strlen(temporary);
     auto* formatBegin = std::strstr(temporary, opening);
@@ -480,12 +589,29 @@ std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEn
         const auto endOffset = static_cast<std::size_t>(formatEnd - temporary);
         outputSize = inputSize - (endOffset - beginOffset) + sizeof(format) - 1;
         const auto tailSize = inputSize - endOffset;
-        const auto* originalTail = metadata + endOffset;
-        std::memcpy(formatBegin, format, sizeof(format));
-        std::memcpy(formatBegin + sizeof(format) - 1, originalTail, tailSize);
+        if (tailSize != 0) std::memmove(formatBegin + sizeof(format) - 1, temporary + endOffset, tailSize);
+        std::memcpy(formatBegin, format, tailSize == 0 ? sizeof(format) : sizeof(format) - 1);
     }
-    *stored = static_cast<std::uint8_t*>(allocation);
-    *storedSize = static_cast<std::uint32_t>(outputSize);
+    auto* storedPointer = static_cast<std::uint8_t*>(allocation);
+    const auto storedOutputSize = static_cast<std::uint32_t>(outputSize);
+    const int ptrErrno = errno;
+    const bool ptrOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedAddress), &storedPointer, sizeof(storedPointer));
+    errno = ptrErrno;
+    if (!ptrOk) {
+        PKFree_nid_postfix(&allocation);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    const int sizeErrno = errno;
+    const bool sizeOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedSizeAddress), &storedOutputSize, sizeof(storedOutputSize));
+    errno = sizeErrno;
+    if (!sizeOk) {
+        PKFree_nid_postfix(&allocation);
+        auto* nullPointer = static_cast<std::uint8_t*>(allocation);
+        const int rollbackErrno = errno;
+        static_cast<void>(GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedAddress), &nullPointer, sizeof(nullPointer)));
+        errno = rollbackErrno;
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     return allocationResult;
 }
 
@@ -538,15 +664,22 @@ std::int64_t APS5_VABI SetPosWS_Memory_nid_postfix(Jxr::Stream* stream, std::siz
 
 std::int64_t APS5_VABI WMPAlloc_nid_postfix(void** memory, std::size_t size) {
     if (!memory) APS5_INVALID_ARG_EX;
-    *memory = calloc_nid_postfix(1, size);
-    return *memory ? WmpErrSuccess : WmpErrOutOfMemory;
+    void* allocated = calloc_nid_postfix(1, size);
+    if (!GuestCopyOut_nid_no_patch(memory, &allocated, sizeof(allocated))) {
+        if (allocated != nullptr) free_nid_postfix(allocated);
+        APS5_INVALID_ARG_EX;
+    }
+    return allocated ? WmpErrSuccess : WmpErrOutOfMemory;
 }
 
 std::int64_t APS5_VABI WMPFree_nid_postfix(void** memory) {
     if (!memory) APS5_INVALID_ARG_EX;
-    if (*memory) {
-        free_nid_postfix(*memory);
-        *memory = nullptr;
+    void* ptr = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&ptr, memory, sizeof(ptr))) APS5_INVALID_ARG_EX;
+    if (ptr != nullptr) {
+        void* nullPtr = nullptr;
+        if (!GuestCopyOut_nid_no_patch(memory, &nullPtr, sizeof(nullPtr))) APS5_INVALID_ARG_EX;
+        free_nid_postfix(ptr);
     }
     return WmpErrSuccess;
 }
@@ -573,41 +706,80 @@ std::int64_t APS5_VABI WriteWS_Memory_nid_postfix(Jxr::Stream* stream, const voi
 }
 
 std::int64_t APS5_VABI detachISRead_nid_postfix(void* codec, Jxr::BitIo* io) {
-    if (!io || !io->stream) APS5_INVALID_ARG_EX;
-    auto* stream = io->stream;
+    if (!io) APS5_INVALID_ARG_EX;
+    Jxr::BitIo guestIo{};
+    const int initialErrno = errno;
+    const bool initialCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = initialErrno;
+    if (!initialCopied || !guestIo.stream) APS5_INVALID_ARG_EX;
+    auto* stream = guestIo.stream;
+    const int flushWriteErrno = errno;
+    const bool ioWritable = GuestCopyOut_nid_no_patch(io, &guestIo, sizeof(guestIo));
+    errno = flushWriteErrno;
+    if (!ioWritable) APS5_INVALID_ARG_EX;
     flushToByte_nid_postfix(io);
-    if ((io->bitsUsed & 7) != 0) APS5_INVALID_ARG_EX;
+    const int afterFlushErrno = errno;
+    const bool afterFlushCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = afterFlushErrno;
+    if (!afterFlushCopied || (guestIo.bitsUsed & 7) != 0) APS5_INVALID_ARG_EX;
     const auto result = readIS_nid_postfix(codec, io);
     if (result < 0) return result;
+    const int afterReadErrno = errno;
+    const bool afterReadCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = afterReadErrno;
+    if (!afterReadCopied || !guestIo.start || !guestIo.current) APS5_INVALID_ARG_EX;
     constexpr std::uintptr_t packetSize = 8192;
-    if (!io->start || !io->current) APS5_INVALID_ARG_EX;
-    const auto start = reinterpret_cast<std::uintptr_t>(io->start);
-    const auto current = reinterpret_cast<std::uintptr_t>(io->current);
-    const auto byteOffset = static_cast<std::uintptr_t>(io->bitsUsed / 8);
+    const auto start = reinterpret_cast<std::uintptr_t>(guestIo.start);
+    const auto current = reinterpret_cast<std::uintptr_t>(guestIo.current);
+    const auto byteOffset = static_cast<std::uintptr_t>(guestIo.bitsUsed / 8);
     if (start > UINTPTR_MAX - packetSize || current > UINTPTR_MAX - byteOffset) APS5_INVALID_ARG_EX;
     const auto end = start + packetSize;
     const auto position = current + byteOffset;
     const auto remaining = end - position;
-    if (!stream->setPosition) APS5_INVALID_ARG_EX;
-    stream->setPosition(stream, io->referenceOffset - remaining);
-    io->stream = nullptr;
+    Jxr::Stream guestStream{};
+    const int streamErrno = errno;
+    const bool streamCopied = GuestCopyIn_nid_no_patch(&guestStream, stream, sizeof(guestStream));
+    errno = streamErrno;
+    if (!streamCopied || !guestStream.setPosition) APS5_INVALID_ARG_EX;
+    guestStream.setPosition(stream, guestIo.referenceOffset - remaining);
+    Jxr::Stream* clearedStream = nullptr;
+    const int clearErrno = errno;
+    const bool cleared = GuestCopyOut_nid_no_patch(&io->stream, &clearedStream, sizeof(clearedStream));
+    errno = clearErrno;
+    if (!cleared) APS5_INVALID_ARG_EX;
     return result;
 }
 
 std::int64_t APS5_VABI detachISWrite_nid_postfix(void* codec, Jxr::BitIo* io) {
     if (!io) APS5_INVALID_ARG_EX;
-    if ((io->bitsUsed & 7) != 0) APS5_INVALID_ARG_EX;
+    Jxr::BitIo guestIo{};
+    const int initialErrno = errno;
+    const bool initialCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = initialErrno;
+    if (!initialCopied || (guestIo.bitsUsed & 7) != 0) APS5_INVALID_ARG_EX;
     const auto result = writeIS_nid_postfix(codec, io);
     if (result < 0) return result;
-    if (!io->stream || !io->stream->write || !io->start || !io->current) APS5_INVALID_ARG_EX;
-    const auto start = reinterpret_cast<std::uintptr_t>(io->start);
-    const auto current = reinterpret_cast<std::uintptr_t>(io->current);
-    const auto byteCount = static_cast<std::uintptr_t>(io->bitsUsed / 8);
+    const int afterWriteErrno = errno;
+    const bool afterWriteCopied = GuestCopyIn_nid_no_patch(&guestIo, io, sizeof(guestIo));
+    errno = afterWriteErrno;
+    if (!afterWriteCopied || !guestIo.stream || !guestIo.start || !guestIo.current) APS5_INVALID_ARG_EX;
+    Jxr::Stream guestStream{};
+    const int streamErrno = errno;
+    const bool streamCopied = GuestCopyIn_nid_no_patch(&guestStream, guestIo.stream, sizeof(guestStream));
+    errno = streamErrno;
+    if (!streamCopied || !guestStream.write) APS5_INVALID_ARG_EX;
+    const auto start = reinterpret_cast<std::uintptr_t>(guestIo.start);
+    const auto current = reinterpret_cast<std::uintptr_t>(guestIo.current);
+    const auto byteCount = static_cast<std::uintptr_t>(guestIo.bitsUsed / 8);
     if (current > UINTPTR_MAX - byteCount) APS5_INVALID_ARG_EX;
     const auto end = current + byteCount;
-    const auto writeResult = io->stream->write(io->stream, io->start, end - start);
+    const auto writeResult = guestStream.write(guestIo.stream, guestIo.start, end - start);
     if (writeResult < 0) return writeResult;
-    io->stream = nullptr;
+    Jxr::Stream* clearedStream = nullptr;
+    const int clearErrno = errno;
+    const bool cleared = GuestCopyOut_nid_no_patch(&io->stream, &clearedStream, sizeof(clearedStream));
+    errno = clearErrno;
+    if (!cleared) APS5_INVALID_ARG_EX;
     return writeResult;
 }
 

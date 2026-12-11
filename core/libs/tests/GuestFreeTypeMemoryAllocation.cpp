@@ -1,10 +1,14 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/MemoryAllocation.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <bit>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
@@ -46,6 +50,27 @@ void* APS5_VABI TestRealloc(FreeType::GuestMemoryRec* memory, std::int64_t curre
     return grown;
 }
 
+using SetHostWriteHookFn = void (*)(void (*)(std::uintptr_t, std::size_t));
+SetHostWriteHookFn g_setHostWriteHook = nullptr;
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        g_setHostWriteHook(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        g_setHostWriteHook(nullptr);
+    }
+};
+
 }
 
 template <typename TCall>
@@ -76,13 +101,14 @@ int main(int count, char** arguments) {
     const char* const qReallocSymbol = patched ? "KVbmKCGGowg" : "FT_QRealloc_nid_postfix";
     const char* const freeSymbol = patched ? "fHMsRluEMfI" : "FT_Free_nid_postfix";
 #ifdef _WIN32
-    const auto module = LoadLibraryW(std::filesystem::path(arguments[1]).c_str());
+    const auto module = LoadLibraryW(ArgumentPath(arguments, 1).c_str());
     Check(module != nullptr);
     const auto allocAddress = GetProcAddress(module, allocSymbol);
     const auto qAllocAddress = GetProcAddress(module, qAllocSymbol);
     const auto reallocAddress = GetProcAddress(module, reallocSymbol);
     const auto qReallocAddress = GetProcAddress(module, qReallocSymbol);
     const auto freeAddress = GetProcAddress(module, freeSymbol);
+    g_setHostWriteHook = &GuestArena::GuestArenaSetHostWriteHook_nid_no_patch;
 #else
     const auto module = dlopen(arguments[1], RTLD_NOW | RTLD_LOCAL);
     if (module == nullptr) std::fprintf(stderr, "%s\n", dlerror());
@@ -92,6 +118,8 @@ int main(int count, char** arguments) {
     const auto reallocAddress = dlsym(module, reallocSymbol);
     const auto qReallocAddress = dlsym(module, qReallocSymbol);
     const auto freeAddress = dlsym(module, freeSymbol);
+    g_setHostWriteHook = std::bit_cast<SetHostWriteHookFn>(dlsym(module, "GuestArenaSetHostWriteHook_nid_no_patch"));
+    Check(g_setHostWriteHook != nullptr);
 #endif
     Check(allocAddress != nullptr);
     Check(qAllocAddress != nullptr);
@@ -106,7 +134,8 @@ int main(int count, char** arguments) {
 
     FreeType::GuestMemoryRec memory{nullptr, TestAlloc, TestFree, TestRealloc};
 
-    void* block = reinterpret_cast<void*>(0x12345678);
+    auto blockPtr = std::make_unique<void*>(reinterpret_cast<void*>(0x12345678));
+    void*& block = *blockPtr;
     Check(alloc(&memory, 64, &block) == 0);
     Check(block != nullptr);
     for (int index = 0; index < 64; ++index)
@@ -243,7 +272,15 @@ int main(int count, char** arguments) {
             block = reinterpret_cast<void*>(0x12345678);
             Check(Throws([&] { allocate(unmappedMemory, 32, &block); }) && block == reinterpret_cast<void*>(0x12345678));
             Check(Throws([&] { allocate(&memory, 32, unmappedBlock); }));
-            Check(Throws([&] { allocate(&memory, 32, readOnly); }));
+            {
+                const ScopedHostWriteHook hook;
+                g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+                g_expectedHostWriteSize = sizeof(void*);
+                g_expectedHostWriteHits = 0;
+                errno = 0x55;
+                Check(Throws([&] { allocate(&memory, 32, readOnly); }));
+                Check(g_expectedHostWriteHits == 1 && errno == 0x55);
+            }
         }
         for (const auto reallocate : {resize, qResize}) {
             block = nullptr;
