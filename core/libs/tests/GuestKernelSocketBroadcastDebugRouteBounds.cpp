@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 namespace {
 
@@ -134,23 +135,13 @@ void TestSetsockoptLengthBoundaries() {
                 Require(_setsockopt_nid_postfix(fd, SolSocket, opt, &val, shortLen) == -1 && *__error_nid_postfix() == PosixEinval);
             }
 
-            if (fd == stream && opt == SoBroadcast) {
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, &val, sizeof(val)) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), 8) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-                Require(_setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
+            Require(setsockopt_nid_postfix(fd, SolSocket, opt, &val, sizeof(val)) == 0);
+            Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), 8) == 0);
+            Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == 0);
+            Require(_setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == 0);
 
-                const int zero = 0;
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, &zero, sizeof(zero)) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-            } else {
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, &val, sizeof(val)) == 0);
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), 8) == 0);
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == 0);
-                Require(_setsockopt_nid_postfix(fd, SolSocket, opt, wideBuffer.data(), wideBuffer.size()) == 0);
-
-                const int zero = 0;
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, &zero, sizeof(zero)) == 0);
-            }
+            const int zero = 0;
+            Require(setsockopt_nid_postfix(fd, SolSocket, opt, &zero, sizeof(zero)) == 0);
         }
     }
 
@@ -244,17 +235,7 @@ void TestOptionTogglingAndReadback() {
 
     for (int i = 0; i < count; ++i) {
         const int fd = descriptors[i];
-        const bool isStream = (i % 2 == 0);
         for (const int opt : {SoDebug, SoDontRoute, SoBroadcast}) {
-            if (isStream && opt == SoBroadcast) {
-                int readValue = -1;
-                std::uint32_t len = sizeof(readValue);
-                Require(getsockopt_nid_postfix(fd, SolSocket, opt, &readValue, &len) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-                const int enableOne = 1;
-                Require(setsockopt_nid_postfix(fd, SolSocket, opt, &enableOne, sizeof(enableOne)) == -1 && *__error_nid_postfix() == PosixEnoprotoopt);
-                continue;
-            }
-
             int readValue = -1;
             std::uint32_t len = sizeof(readValue);
 
@@ -355,6 +336,27 @@ void TestIndependentOptionStates() {
     Require(close_nid_postfix(sock) == 0);
 }
 
+void TestAcceptedStreamInheritsBroadcast() {
+    const int listener = socket_nid_postfix(AfInet, SockStream, 0);
+    const int client = socket_nid_postfix(AfInet, SockStream, 0);
+    Require(listener >= 0 && client >= 0);
+    const int on = 1;
+    Require(setsockopt_nid_postfix(listener, SolSocket, SoBroadcast, &on, sizeof(on)) == 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 1) == 0);
+    Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+    Require(connect_nid_postfix(client, address.data(), size) == 0);
+    const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    for (const auto [fd, expected] : {std::pair{listener, SoBroadcast}, std::pair{accepted, SoBroadcast}, std::pair{client, 0}}) {
+        int value = -1;
+        std::uint32_t length = sizeof(value);
+        Require(getsockopt_nid_postfix(fd, SolSocket, SoBroadcast, &value, &length) == 0 && length == sizeof(int) && value == expected);
+    }
+    for (const int fd : {accepted, client, listener}) Require(close_nid_postfix(fd) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -363,5 +365,6 @@ int main() {
     TestGetsockoptLengthAndTruncation();
     TestOptionTogglingAndReadback();
     TestIndependentOptionStates();
+    TestAcceptedStreamInheritsBroadcast();
     return 0;
 }

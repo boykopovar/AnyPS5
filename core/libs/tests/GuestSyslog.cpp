@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,7 +33,7 @@ static void RedirectStderr(int descriptor) {
 }
 #ifdef SYSLOG_RELOAD_TEST
 using Module = HMODULE;
-static Module LoadKernel(const char* path) { return LoadLibraryW(std::filesystem::path(path).c_str()); }
+static Module LoadKernel(const std::filesystem::path& path) { return LoadLibraryW(path.c_str()); }
 static const char** ProgramName(Module module) { return reinterpret_cast<const char**>(GetProcAddress(module, "__progname_nid_postfix")); }
 static void UnloadKernel(Module module) { Require(FreeLibrary(module) != 0); }
 #endif
@@ -58,7 +59,7 @@ int main(int argc, char** argv) {
 #ifdef SYSLOG_RELOAD_TEST
     const auto loadKernel = [&] {
         RedirectStderr(saved);
-        auto module = LoadKernel(argv[1]);
+        auto module = LoadKernel(ArgumentPath(argv, 1));
         RedirectStderr(captureDescriptor);
         Require(module != nullptr);
         return module;
@@ -176,6 +177,8 @@ int main(int argc, char** argv) {
     closelog_nid_postfix();
     releasedName.reset();
     syslog_nid_postfix(6, "after close and storage release");
+    syslog_nid_postfix(6, "embedded%ctail\n", 0);
+    syslog_nid_postfix(6, "after embedded nul");
     closelog_nid_postfix();
 #ifdef SYSLOG_RELOAD_TEST
     auto transientName = std::make_unique<char[]>(10);
@@ -254,7 +257,9 @@ int main(int argc, char** argv) {
         "[syslog:14] Explicit: explicit identity pointer\n"
         "[syslog:14] [" + pid + "]: empty explicit identity\n"
         "[syslog:14] released: before cached storage release\n"
-        "[syslog:14] replacement: after close and storage release\n";
+        "[syslog:14] replacement: after close and storage release\n"
+        "[syslog:14] replacement: embedded\n"
+        "[syslog:14] replacement: after embedded nul\n";
 #ifdef SYSLOG_RELOAD_TEST
     const std::string reload =
         "[syslog:14] transient: before kernel unload\n"

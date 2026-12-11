@@ -138,23 +138,17 @@ LibreSslCtxInternal& Internal(LibreSslCtx* ctx, const char* function) {
 }
 
 void CopyGuestBytesInPreservingErrno(void* hostAddress, const void* guestAddress, std::size_t size, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(hostAddress, guestAddress, size);
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void CopyGuestBytesOutPreservingErrno(void* guestAddress, const void* hostAddress, std::size_t size, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(guestAddress, hostAddress, size);
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t size, const char* caller) {
-    const int savedErrno = errno;
     const bool ok = GuestWritable_nid_no_patch(guestAddress, size);
-    errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
@@ -198,6 +192,16 @@ LibreSslCtxInternal* GuestInternal(const LibreSslCtx* ctx, const char* function)
     auto* internal = ReadField(ctx, &LibreSslCtx::internal, function);
     if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
     return internal;
+}
+
+std::int64_t SetCertificateAuto(LibreSslCtxInternal* internal, int LibreSslCert::* field, std::int64_t larg, const char* caller) {
+    auto* const certificate = static_cast<LibreSslCert*>(ReadField(internal, &LibreSslCtxInternal::cert, caller));
+    const int value = static_cast<int>(larg);
+    const int savedErrno = errno;
+    const bool written = certificate && GuestCopyOut_nid_no_patch(&(certificate->*field), &value, sizeof(value));
+    errno = savedErrno;
+    if (!written) GuestFault_nid_no_patch(caller);
+    return 1;
 }
 
 [[noreturn]] void UnsupportedCommand(const char* function, int cmd) {
@@ -410,15 +414,15 @@ std::int64_t APS5_VABI SSL_CTX_ctrl_nid_postfix(LibreSslCtx* ctx, int cmd, std::
         CopyGuestBytesOutPreservingErrno(parg, &extraCerts, sizeof(extraCerts), __func__);
         return 1;
     }
+    case SetDhAuto: return SetCertificateAuto(internal, &LibreSslCert::dhTemporaryAuto, larg, __func__);
+    case SetEcdhAuto: return SetCertificateAuto(internal, &LibreSslCert::ecdhTemporaryAuto, larg, __func__);
     case SetTmpDh:
     case SetTmpEcdh:
     case ExtraChainCert:
     case SessNumber:
     case ClearExtraChainCerts:
     case SetGroups:
-    case SetGroupsList:
-    case SetEcdhAuto:
-    case SetDhAuto: UnsupportedCommand(__func__, cmd);
+    case SetGroupsList: UnsupportedCommand(__func__, cmd);
     default: return 0;
     }
 }

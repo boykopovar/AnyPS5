@@ -175,19 +175,27 @@ State drawState(const ColorTarget& color, const DrawOptions& options) {
     return state;
 }
 
-void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, const DrawOptions& options = {}) {
+struct CoverShaders {
     ShaderRecompiler::RecompileResult vertex;
-    vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
     ShaderRecompiler::RecompileResult fragment;
-    fragment.spirv = std::vector<std::uint32_t>(std::begin(COVER_FRAG_SPV), std::end(COVER_FRAG_SPV));
-    const std::array<CompiledShader, 2> shaders{{
+    const std::array<CompiledShader, 2> stages{{
         {ShaderRecompiler::ShaderStage::Vertex, &vertex, 0},
         {ShaderRecompiler::ShaderStage::Fragment, &fragment, 0}
     }};
+    CoverShaders() {
+        vertex.spirv = std::vector<std::uint32_t>(std::begin(COVER_VERT_SPV), std::end(COVER_VERT_SPV));
+        vertex.variantId = 1;
+        fragment.spirv = std::vector<std::uint32_t>(std::begin(COVER_FRAG_SPV), std::end(COVER_FRAG_SPV));
+        fragment.variantId = 2;
+    }
+};
+
+void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color, const DrawOptions& options = {}) {
+    const CoverShaders cover;
     const auto state = drawState(color, options);
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     if (options.prepareOnly) SetDrawStopAfterResolveForTest(DrawStopForTest::ReturnAfterResolve);
-    device.Draw(state, {0, 3, 0, 1, 0, false}, shaders);
+    device.Draw(state, {0, 3, 0, 1, 0, false}, cover.stages);
 }
 
 bool memoSwitchedOff() {
@@ -1114,6 +1122,15 @@ void cachedDepthOverlap(AgcDriver::VulkanDevice& device) {
     };
     Require(hitsWith(small) == 1, "the memo did not hit the depth it was armed with (extent)");
     Require(hitsWith(grown) == 0, "a depth plane grown over the color by its extent alone hit the memo proved against the smaller plane");
+    auto ps4 = small;
+    ps4.samples = 2u;
+    ps4.gcn = true;
+    ps4.gcnSliceTiles = 1u;
+    auto ps4Grown = ps4;
+    ps4Grown.gcnSliceTiles = 16384u / 8u * (16384u / 8u);
+    Require(!DepthTargetOverlaps(ps4, higher.address, higher.bytes) && DepthTargetOverlaps(ps4Grown, higher.address, higher.bytes), "the PS4 depth plane at the lower block does not reach the higher block only by its slice size");
+    Require(hitsWith(ps4) == 1, "the memo did not hit a disjoint PS4 multisampled depth");
+    Require(hitsWith(ps4Grown) == 0, "a PS4 depth plane grown over the color by its slice size alone hit the memo proved against the smaller plane");
 }
 
 void colorMetadataDepthAlias(AgcDriver::VulkanDevice& device) {
@@ -1517,7 +1534,7 @@ void descriptorFields() {
     }
     {
         using Target = DepthTarget;
-        const std::array<FieldChange<Target>, 21> changes{{
+        const std::array<FieldChange<Target>, 26> changes{{
             {"address", [](Target& target) { ++target.address; }},
             {"stencilAddress", [](Target& target) { ++target.stencilAddress; }},
             {"extent.width", [](Target& target) { ++target.extent.width; }},
@@ -1538,7 +1555,12 @@ void descriptorFields() {
             {"htileDepthOnly", [](Target& target) { target.htileDepthOnly = !target.htileDepthOnly; }},
             {"gcn", [](Target& target) { target.gcn = !target.gcn; }},
             {"depthPartiallyResident", [](Target& target) { target.depthPartiallyResident = !target.depthPartiallyResident; }},
-            {"stencilPartiallyResident", [](Target& target) { target.stencilPartiallyResident = !target.stencilPartiallyResident; }}
+            {"stencilPartiallyResident", [](Target& target) { target.stencilPartiallyResident = !target.stencilPartiallyResident; }},
+            {"gcnSliceTiles", [](Target& target) { ++target.gcnSliceTiles; }},
+            {"gcnDepthTileIndex", [](Target& target) { ++target.gcnDepthTileIndex; }},
+            {"gcnStencilTileIndex", [](Target& target) { ++target.gcnStencilTileIndex; }},
+            {"gcnDepthTileSplit", [](Target& target) { ++target.gcnDepthTileSplit; }},
+            {"gcnStencilTileSplit", [](Target& target) { ++target.gcnStencilTileSplit; }}
         }};
         requireEveryFieldCounts(depthTarget(false), changes, "depth");
     }
@@ -1618,8 +1640,139 @@ void memoOrder(AgcDriver::VulkanDevice& device) {
     expect(device, color, [](std::uint32_t x) { return leftOver(x, Old); }, "repeats served by either memo");
 }
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 17> R3Scenarios{{
+void recipeViews(AgcDriver::VulkanDevice& device) {
+    Require(LookupOutcomes::Profiled() && memoCounted(), "the recipe views test needs APS5_PROFILE_DRAW");
+    const bool pass = passMemoServes();
+    const auto colorA = colorTarget();
+    auto colorB = colorTarget();
+    colorB.address = address(OuterStorage.data());
+    colorB.surfaceAddress = colorB.address;
+    reset(device, colorA);
+    reset(device, colorB);
+    const CoverShaders cover;
+    const auto& shaders = cover.stages;
+    const auto stateA = drawState(colorA, {});
+    const auto stateB = drawState(colorB, {});
+    const AgcDriver::Pm4::DrawParameters params{0, 3, 0, 1, 0, false};
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipeA;
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipeB;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        for (int attempt = 0; attempt < 3 && recipeA == nullptr; ++attempt) {
+            device.Draw(stateA, params, shaders, {}, &recipeA);
+        }
+    }
+    Require(recipeA != nullptr, "the initial draw did not produce a recipe");
+    const auto replay = [&](const State& state, const std::shared_ptr<const AgcDriver::DrawRecipe>& recipe, bool expectMemoHit, const std::string& what) {
+        const auto before = lookups();
+        const MemoEvents events;
+        AgcDriver::RecipeOutcome outcome;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            outcome = device.DrawFromRecipe(state, params, shaders, {}, recipe);
+        }
+        Require(outcome == AgcDriver::RecipeOutcome::Recorded, what + ": recipe draw did not record");
+        if (pass) {
+            Require((lookups() == before) == expectMemoHit, what + ": unexpected full lookup count");
+            requireMemoEvent(events, TargetMemoEvent::Lookup, 0u, what);
+        }
+    };
+    replay(stateA, recipeA, true, "first recipe repeat on initial views");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        for (int attempt = 0; attempt < 3 && recipeB == nullptr; ++attempt) {
+            device.Draw(stateB, params, shaders, {}, &recipeB);
+        }
+    }
+    Require(recipeB != nullptr, "the second target draw did not produce a recipe");
+    replay(stateB, recipeB, true, "recipe repeat after switching to second target views");
+    replay(stateA, recipeA, false, "recipe draw after memo views changed");
+    replay(stateA, recipeA, true, "second recipe draw hitting reused memo after view change");
+    std::cout << "recipe views: pass attachment memo " << (pass ? "on" : "off") << '\n';
+    expect(device, colorA, [](std::uint32_t x) { return leftOver(x, Old); }, "recipe draw after view change");
+}
+
+void multisampleRecipe(AgcDriver::VulkanDevice& device) {
+    auto color = colorTarget();
+    color.address = address(MultisampleStorage.data());
+    color.surfaceAddress = color.address;
+    color.samples = color.coverageSamples = 4;
+    const auto bytes = MultisampledColorBytes(color);
+    Require(bytes <= MultisampleStorage.size(), "multisample recipe storage is too small");
+    AgcDriver::GuestMemory::Write(color.address, std::vector<std::byte>(bytes));
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto state = drawState(color, {});
+    state.blend.blendEnable = VK_TRUE;
+    state.blend.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    state.blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    state.blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    state.blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    state.blends = {state.blend};
+    state.blendConstants.fill(32.0f / 255.0f);
+    state.quadSampleMask.fill(0x5u);
+
+    const CoverShaders cover;
+    const AgcDriver::Pm4::DrawParameters draw{0, 3, 0, 1, 0, false};
+    std::shared_ptr<const AgcDriver::DrawRecipe> recipe;
+    unsigned draws = 0;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        while (recipe == nullptr && draws < 3) {
+            device.Draw(state, draw, cover.stages, {}, &recipe);
+            ++draws;
+        }
+        Require(recipe != nullptr, "the native multisample color draw did not build a recipe");
+        Require(device.DrawFromRecipe(state, draw, cover.stages, {}, recipe) == AgcDriver::RecipeOutcome::Recorded,
+                "the native multisample color draw did not replay");
+        ++draws;
+        device.WaitIdle();
+    }
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    const auto samples = ReadMultisampleTargetSamples_nid_no_patch(context, color);
+    Require(samples.size() == Width * Height * color.samples * 4u, "multisample recipe readback size");
+    for (unsigned pixel = 0; pixel < Width * Height; ++pixel) {
+        for (unsigned sample = 0; sample < color.samples; ++sample) {
+            std::uint32_t value;
+            std::memcpy(&value, samples.data() + (pixel * color.samples + sample) * sizeof(value), sizeof(value));
+            const auto expected = pixel % Width < LeftWidth && (sample == 0 || sample == 2) ? 32u * draws * 0x01010101u : 0u;
+            Require(value == expected, "multisample recipe changed sample " + std::to_string(sample) + " at pixel " + std::to_string(pixel));
+        }
+    }
+    const auto destination = colorTarget();
+    reset(device, destination);
+    ColorMetadataPass resolve{};
+    resolve.mode = ColorMetadataPass::Mode::Resolve;
+    resolve.source = color;
+    resolve.targets = {destination};
+    device.ColorMetadataPass(resolve);
+    expect(device, destination, [&](unsigned x) { return x < LeftWidth ? 16u * draws * 0x01010101u : 0u; }, "multisample recipe resolve");
+
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    device.WaitIdle();
+    const auto alias = MultisampleColorTargetOver(color.address, static_cast<std::size_t>(bytes));
+    Require(alias.has_value(), "the multisample test target has no live owner");
+    RetireMultisampleColorTarget(alias->active);
+    Require(device.DrawFromRecipe(state, draw, cover.stages, {}, recipe) == AgcDriver::RecipeOutcome::Rebuild,
+            "a recipe replayed a retired multisample attachment");
+    std::shared_ptr<const AgcDriver::DrawRecipe> replacement;
+    device.Draw(state, draw, cover.stages, {}, &replacement);
+    Require(replacement != nullptr, "the new multisample owner did not produce a replacement recipe");
+    Require(device.DrawFromRecipe(state, draw, cover.stages, {}, recipe) == AgcDriver::RecipeOutcome::Rebuild,
+            "a recipe replayed a replacement owner at the same guest address");
+    Require(device.DrawFromRecipe(state, draw, cover.stages, {}, replacement) == AgcDriver::RecipeOutcome::Recorded,
+            "the replacement owner's recipe did not record");
+    device.WaitIdle();
+    std::shared_ptr<void> heldOwner;
+    MultisampleTargetView(context, color, heldOwner);
+    ClearMultisampleTargets(context.device);
+    Require(device.DrawFromRecipe(state, draw, cover.stages, {}, replacement) == AgcDriver::RecipeOutcome::Rebuild,
+            "a live framebuffer owner remained replayable after the target list was cleared");
+}
+
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 19> R3Scenarios{{
     {"memo-order", memoOrder},
+    {"multisample-recipe", multisampleRecipe},
+    {"recipe-views", recipeViews},
     {"untracked-dcc", untrackedDccClear},
     {"untracked-cmask", untrackedCmaskClear},
     {"untracked-stencil", untrackedStencilWrite},
@@ -1638,8 +1791,35 @@ const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 17>
     {"eviction", colorMemoResidentEviction}
 }};
 
-const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 33> Scenarios{{
+void volumeSlicesReuseMemo(AgcDriver::VulkanDevice& device) {
+    ColorTarget slice0{};
+    slice0.address = address(OuterStorage.data());
+    slice0.surfaceAddress = slice0.address;
+    slice0.extent = {Width, Height};
+    slice0.surfaceExtent = slice0.extent;
+    slice0.format = VK_FORMAT_R8G8B8A8_UNORM;
+    slice0.elementBytes = 4;
+    slice0.tileMode = ColorTileMode::RenderTarget;
+    slice0.volume = true;
+    slice0.depth = 4;
+    slice0.depthSlice = 0;
+    slice0.layers = 1;
+    slice0.bytes = OuterStorage.size();
+    slice0.componentMapping = 0xe4u;
+    slice0.clearWords = {Clear, 0};
+    auto slice1 = slice0;
+    slice1.depthSlice = 1;
+    reset(device, slice0);
+    arm(device, slice0);
+    mustRepeat(device, slice1, "a 3D volume draw stepping depthSlice missed TargetMemo");
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(slice0.address, slice0.bytes, nullptr, "test");
+    device.WaitIdle();
+}
+
+const std::array<std::pair<const char*, void (*)(AgcDriver::VulkanDevice&)>, 34> Scenarios{{
     {"repeated draws", repeatedDraws},
+    {"volume slices reuse memo", volumeSlicesReuseMemo},
     {"CPU write", cpuWrite},
     {"driver store", driverStore},
     {"driver store over pending results", driverStoreOverPendingResults},

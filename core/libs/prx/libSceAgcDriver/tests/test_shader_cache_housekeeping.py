@@ -20,8 +20,9 @@ def snapshot(directory):
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2]
-    assert mode in ('plain', 'plain-long', 'extended', 'extended-long', 'device')
-    assert os.name == 'nt' or mode in ('plain', 'plain-long')
+    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'extended', 'extended-long', 'device', 'device-long')
+    assert os.name == 'nt' or mode.startswith('plain')
+    no_prune = mode == 'plain-no-prune'
     sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
     temporary = Path(tempfile.gettempdir()).resolve()
     try:
@@ -30,6 +31,7 @@ def main():
         environment = dict(os.environ, ANYPS5_NO_SHADER_CACHE='0',
                            ANYPS5_SHADER_CACHE_DIR=str(sandbox / 'bootstrap'),
                            TZ='AAA+12' if time.localtime().tm_gmtoff >= 0 else 'AAA-12')
+        environment.pop('APS5_SHADER_CACHE_NO_PRUNE', None)
 
         def run():
             return subprocess.run([executable, '--housekeeping-safety'], cwd=outside,
@@ -63,6 +65,12 @@ def main():
                 os.utime(folder, (old, old))
         (outside / 'outside.tmp.1').write_bytes(b'not a cache temporary')
         os.utime(outside / 'outside.tmp.1', (old, old))
+        if os.name == 'nt':
+            import _winapi
+            try:
+                _winapi.CreateJunction(str(outside), str(root / siblings[0] / 'outside-link'))
+            except PermissionError:
+                print('junction creation unavailable in this environment')
         for name in ('shader.bin', 'old.tmp.1', 'fresh.tmp.1', 'last-used'):
             (current / name).write_bytes(b'cached bytes')
         for name in ('shader.bin', 'old.tmp.1', 'last-used'):
@@ -70,10 +78,14 @@ def main():
         before = snapshot(outside)
         if mode.startswith('extended'):
             environment['ANYPS5_SHADER_CACHE_DIR'] = str(root)
-        elif mode == 'device':
+        elif mode.startswith('device'):
             environment['ANYPS5_SHADER_CACHE_DIR'] = '\\\\.\\' + str(root)[4:]
         else:
             environment['ANYPS5_SHADER_CACHE_DIR'] = str(root)[4:] if os.name == 'nt' else str(root)
+        if no_prune:
+            environment['APS5_SHADER_CACHE_NO_PRUNE'] = 'yes'
+        elif mode == 'plain-long':
+            environment['APS5_SHADER_CACHE_NO_PRUNE'] = ''
         started = time.time()
         try:
             result = run()
@@ -84,14 +96,24 @@ def main():
         assert result.returncode == 0, result.stdout
         assert 'housekeeping version ' + version in result.stdout, result.stdout
         assert (current / 'last-used').stat().st_mtime >= started - 2, 'active cache stamp was not refreshed'
-        skipped = mode.startswith('extended') or mode == 'device'
         for name in siblings[:2]:
-            assert (root / name).exists() == skipped, 'unexpected stale cache directory eviction'
+            if no_prune:
+                assert (root / name / 'sentinel').read_bytes() == b'preserve outside the cache root'
+            else:
+                assert not (root / name).exists(), 'stale cache directory was not removed'
         assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
-        assert (current / 'old.tmp.1').exists() == skipped, 'unexpected old temporary removal'
+        assert not (current / 'old.tmp.1').exists(), 'old temporary file was not removed'
         assert (current / 'fresh.tmp.1').read_bytes() == b'cached bytes'
         assert (current / 'shader.bin').read_bytes() == b'cached bytes'
         print(mode + ': returned, active stamp refreshed, outside tree intact, eviction policy verified')
+        if no_prune:
+            environment['APS5_SHADER_CACHE_NO_PRUNE'] = '0'
+            result = run()
+            assert snapshot(outside) == before, 'housekeeping changed files outside its root'
+            assert result.returncode == 0, result.stdout
+            for name in siblings[:2]:
+                assert not (root / name).exists(), 'a stale cache directory was kept with the switch set to 0'
+            assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))

@@ -78,11 +78,18 @@ int main() try {
     Require(fixture.Read().size() == 2 && fixture.Read().at(0x400) == 0xd00);
     fixture.SetWords({0x800, 0x202});
     Require(fixture.Read().size() == 2 && fixture.Read().at(0x202) == 0x0b08000000000000ull);
+    fixture.SetWords({0x800, 0x204});
+    Require(fixture.Read().size() == 2 && fixture.Read().at(0x204) == 0x00000b0800000000ull);
+    fixture.SetWords({0x800, 0x206});
+    Require(fixture.Read().size() == 2 && fixture.Read().at(0x206) == 0x000000000b080000ull);
     fixture.SetWords({0x2000});
     Require(fixture.Read().at(0x2000) == 0);
     fixture.SetWords({0x1ffc});
     Io::WriteU32(fixture.Bytes, 0x1ffc, 0x12345678);
     Require(fixture.Read().at(0x1ffc) == 0x12345678);
+    fixture.SetWords({});
+    Require(fixture.Read().empty());
+    fixture.Tags[0].Value = 0;
     fixture.SetWords({});
     Require(fixture.Read().empty());
     fixture.Tags.clear();
@@ -100,6 +107,7 @@ int main() try {
     for (std::size_t index = 0; index < 3; ++index) {
         Reject([&](auto& input) { auto tag = input.Tags[index]; ++tag.Value; input.Tags.push_back(tag); }, "Conflicting duplicate");
     }
+    Reject([](auto& input) { input.Tags[0].Value = 0; }, "DT_RELR address is zero");
     Reject([](auto& input) { input.SetWords({3}); }, "bitmap precedes address");
     Reject([](auto& input) { input.SetWords({0x200, 0x200}); }, "Overlapping RELR targets");
     Reject([](auto& input) { input.SetWords({0x200, 0x206}); }, "Overlapping RELR targets");
@@ -118,6 +126,81 @@ int main() try {
         input.Headers.push_back({1, 6, 0, address, 0, 0, 0x38, 1});
         input.SetWords({address, 1});
     }, "bitmap address overflow");
+    {
+        Fixture negativeAddendFixture;
+        Io::WriteU64(negativeAddendFixture.Bytes, 0x200, std::numeric_limits<std::uint64_t>::max());
+        try {
+            Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(negativeAddendFixture.Bytes);
+            throw std::runtime_error("Negative addend in relative relocation index was accepted");
+        } catch (const Domain::RelinkerException& error) {
+            Require(std::string_view(error.what()).find("Relative relocation target address is negative") != std::string_view::npos);
+        }
+    }
+    Reject([](auto& input) {
+        input.Headers[0].MemorySize = 0x2000;
+        input.Headers.push_back({1, 7, 0x2000, 0x2100, 0x2100, 0x1000, 0x1000, 0x1000});
+        input.Bytes.resize(0x3000);
+        input.Tags[0].Value = 0x1ffc;
+    }, "table exceeds file-backed");
+    Reject([](auto& input) {
+        input.Headers[0].MemorySize = 0x2000;
+        input.Headers.push_back({1, 7, 0x2000, 0x2000, 0x2000, 0, 0x1000, 0x1000});
+        input.Tags[0].Value = 0x1ffc;
+    }, "table exceeds file-backed");
+    {
+        Fixture crossTable;
+        crossTable.Headers[0].MemorySize = 0x2000;
+        crossTable.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        crossTable.Bytes.resize(0x3100);
+        crossTable.SetWords({0x2000});
+        crossTable.Tags[0].Value = 0x1ffc;
+        Io::WriteU32(crossTable.Bytes, 0x1ffc, 0x2000);
+        Require(crossTable.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x2000, 0}});
+    }
+    {
+        Fixture crossTarget;
+        crossTarget.Headers[0].MemorySize = 0x2000;
+        crossTarget.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        crossTarget.Bytes.resize(0x3100);
+        crossTarget.SetWords({0x1ffc});
+        Io::WriteU32(crossTarget.Bytes, 0x1ffc, 0x11223344);
+        Io::WriteU32(crossTarget.Bytes, 0x2100, 0xaabbccdd);
+        Require(crossTarget.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x1ffc, 0xaabbccdd11223344ull}});
+    }
+    {
+        Fixture crossBss;
+        crossBss.Headers[0].MemorySize = 0x2000;
+        crossBss.Headers.push_back({1, 7, 0x2000, 0x2000, 0x2000, 0, 0x1000, 0x1000});
+        crossBss.SetWords({0x1ffc});
+        Io::WriteU32(crossBss.Bytes, 0x1ffc, 0x11223344);
+        Require(crossBss.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x1ffc, 0x11223344}});
+    }
+    {
+        Fixture overlapOwner;
+        overlapOwner.Headers[0] = {1, 7, 0, 0, 0, 0x2000, 0x3000, 0x1000};
+        overlapOwner.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        overlapOwner.Bytes.resize(0x3100);
+        overlapOwner.SetWords({0x2000});
+        Io::WriteU64(overlapOwner.Bytes, 0x2100, 0xaabbccdd11223344ull);
+        Require(overlapOwner.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x2000, 0xaabbccdd11223344ull}});
+    }
+    {
+        Fixture wrappingTarget;
+        wrappingTarget.Headers[0].MemorySize = std::numeric_limits<std::uint64_t>::max();
+        wrappingTarget.SetWords({std::numeric_limits<std::uint64_t>::max() - 3});
+        try {
+            wrappingTarget.Read();
+            throw std::runtime_error("A RELR target range that wraps the address space was accepted");
+        } catch (const Domain::RelinkerException& error) {
+            Require(std::string_view(error.what()).find("RELR target exceeds load segment") != std::string_view::npos);
+        }
+    }
+    {
+        Fixture lastBoundary;
+        lastBoundary.Headers[0].MemorySize = std::numeric_limits<std::uint64_t>::max();
+        lastBoundary.SetWords({std::numeric_limits<std::uint64_t>::max() - 9});
+        Require(lastBoundary.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{std::numeric_limits<std::uint64_t>::max() - 9, 0}});
+    }
     std::cout << "RELR address, bitmap, bounds, addend and reachability tests passed\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
