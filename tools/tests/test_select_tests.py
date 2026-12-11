@@ -1251,6 +1251,39 @@ class CTestIndexFileTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotRegex(result.stdout, r"Start\s+\d+:")
 
+    def test_rerun_failed_runs_setup_and_cleanup_for_the_selected_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = Path(sys.executable).as_posix()
+            scripts = {
+                "setup": "from pathlib import Path; Path('ready').touch()",
+                "retry": "from pathlib import Path; assert Path('ready').is_file(); "
+                         "Path('retried').touch(); raise SystemExit(1)",
+                "unselected": "from pathlib import Path; Path('unselected-ran').touch(); raise SystemExit(1)",
+                "cleanup": "from pathlib import Path; Path('ready').unlink()",
+            }
+            tests = "".join(f'add_test({name} "{python}" -c {json.dumps(script)})\n'
+                            for name, script in scripts.items())
+            (root / "CTestTestfile.cmake").write_text(
+                tests + 'set_tests_properties(setup PROPERTIES FIXTURES_SETUP probe)\n'
+                'set_tests_properties(retry PROPERTIES FIXTURES_REQUIRED probe)\n'
+                'set_tests_properties(cleanup PROPERTIES FIXTURES_CLEANUP probe)\n',
+                encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True, timeout=15)
+            self.assertIn("2 tests failed out of 4", history.stdout)
+            (root / "retried").unlink()
+            (root / "unselected-ran").unlink()
+            self.assertFalse((root / "ready").exists())
+            (root / "select.tests").write_text('{"1": "setup", "2": "retry", "4": "cleanup"}\n', encoding="utf-8")
+
+            result = subprocess.run([sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+            self.assertIn("1 tests failed out of 3", result.stdout)
+            self.assertTrue((root / "retried").is_file(), result.stdout + result.stderr)
+            self.assertFalse((root / "ready").exists())
+            self.assertFalse((root / "unselected-ran").exists())
+
     def test_legacy_nonempty_selection_must_be_regenerated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
