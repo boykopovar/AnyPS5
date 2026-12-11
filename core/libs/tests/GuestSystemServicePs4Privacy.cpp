@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -101,6 +102,14 @@ int main() {
     Require(sceKernelPollEventFlag(flag, 0x3, 0x01, &pattern) == 0);
     Require(pattern == 0x3);
     Require(sceKernelDeleteEventFlag(flag) == 0);
+
+    bool faulted = false;
+    try {
+        sceSystemServiceGetPlatformPrivacySetting(nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    Require(faulted);
 
     setting = kFill;
     Require(sceSystemServiceGetPlatformPrivacySetting(&setting) == 0);

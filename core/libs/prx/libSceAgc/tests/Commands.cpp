@@ -368,6 +368,14 @@ void testJumpTargetPatch() {
     expectFailure([&] { sceAgcJumpPatchSetTarget(packet, target(0x3000u), 1); });
     packet[0] = before[0];
     check(storage.words == before, "a refused jump target patch modified the packet");
+    const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    expectFailure([&] { sceAgcJumpPatchSetTarget(unmapped, target(0x3000u), 1); });
+    expectFailure([&] { sceAgcJumpPatchSetTarget_0300(unmapped, 0, target(0x3000u), 1); });
+    static const std::uint32_t readOnly[4] = {0xc0023f00u, 0, 0, 0};
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly);
+    expectFailure([&] { sceAgcJumpPatchSetTarget(readOnlyPacket, target(0x3000u), 1); });
+    expectFailure([&] { sceAgcJumpPatchSetTarget_0300(readOnlyPacket, 1, target(0x3000u), 1); });
+    check(readOnly[1] == 0 && readOnly[2] == 0 && readOnly[3] == 0, "a jump target patch of a read-only packet changed it");
 }
 
 void testMarkers() {
@@ -437,6 +445,20 @@ void testEndOfPipeAddressPatch() {
     event[0] = Agc::Command::Header(0x47u, 5);
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(event.data(), label(0x1000u)); });
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nullptr, label(0x1000u)); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), label(0x1000u)); });
+    static const std::uint32_t readOnlyRelease[8] = {0xc0064900u, 0, 1u << 29u, 0, 0, 0, 0, 0};
+    static const std::uint32_t readOnlyEvent[6] = {0xc0044700u, 0, 0, 1u << 29u, 0, 0};
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyRelease), label(0x1000u)); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(const_cast<std::uint32_t*>(readOnlyEvent), label(0x1000u)); });
+    check(readOnlyRelease[3] == 0 && readOnlyRelease[4] == 0 && readOnlyEvent[2] == 0 && readOnlyEvent[3] == (1u << 29u), "an address patch of a read-only packet changed it");
+    std::array<std::uint32_t, 6> foreign{Agc::Command::Header(0x37u, 6), 0, 0, 1u << 29u, 0, 0};
+    const auto foreignBefore = foreign;
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(foreign.data(), label(0x1000u)); });
+    check(foreign == foreignBefore, "a six-dword non-EVENT_WRITE_EOP packet was patched");
+    std::array<std::uint32_t, 8> nop{Agc::Command::Header(0x10u, 8), 0, 0, 0, 0, 0, 0, 0};
+    const auto nopBefore = nop;
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchAddress(nop.data(), label(0x1000u)); });
+    check(nop == nopBefore, "a NOP packet was patched");
 }
 
 void testWorkloads() {
@@ -1084,6 +1106,16 @@ void testEndOfPipePatches() {
     expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(packet.data(), 1); });
     packet[0] = before[0];
     check(packet == before, "a data or GCR control patch of another packet changed it");
+    const auto unmapped = reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10});
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(unmapped, 0); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(unmapped, 0); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchType(unmapped, 0); });
+    static const std::uint32_t readOnly[8] = {0xc0064900u, 0, 2u << 29u, 0, 0, 0, 0, 0};
+    auto* readOnlyPacket = const_cast<std::uint32_t*>(readOnly);
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchData(readOnlyPacket, 1); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchGcrCntl(readOnlyPacket, 0x0a5u); });
+    expectFailure([&] { sceAgcQueueEndOfPipeActionPatchType(readOnlyPacket, 0x28); });
+    check(readOnly[1] == 0 && readOnly[5] == 0 && readOnly[6] == 0, "a patch of a read-only packet changed it");
 }
 
 struct AtomicGdsAllocation {
@@ -1193,14 +1225,13 @@ void testCopyDataAndComputeEvents() {
     sceAgcAcbCopyData(&compute.buffer, 2, 0, 0x4000, 5, 0, 7, 0, 0);
     const std::array<std::uint32_t, 6> computeExpected{0xc0044000u, 0x205u, 7, 0, 0x4000u, 0};
     check(std::equal(computeExpected.begin(), computeExpected.end(), compute.words.begin()), "compute COPY_DATA packet mismatch");
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcAcbCopyData(&rejected.buffer, 2, 0, 0x4000, 5, 0, 1, 2, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbCopyData(&rejected.buffer, 2, 0, 0x4000, 5, 0, 1, 0, 2); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    const std::array<std::uint32_t, 6> maskedExpected{0xc0044000u, 0x205u, 1, 0, 0x4000u, 0};
+    Storage maskedItemSize;
+    const auto* maskedItemSizePacket = sceAgcAcbCopyData(&maskedItemSize.buffer, 2, 0, 0x4000, 5, 0, 1, 2, 0);
+    check(maskedItemSizePacket == maskedItemSize.words.data() && std::equal(maskedExpected.begin(), maskedExpected.end(), maskedItemSize.words.begin()) && maskedItemSize.buffer.cursor_up == maskedItemSize.words.data() + maskedExpected.size(), "an ACB item size of 2 did not keep one bit");
+    Storage maskedWriteConfirm;
+    const auto* maskedWriteConfirmPacket = sceAgcAcbCopyData(&maskedWriteConfirm.buffer, 2, 0, 0x4000, 5, 0, 1, 0, 2);
+    check(maskedWriteConfirmPacket == maskedWriteConfirm.words.data() && std::equal(maskedExpected.begin(), maskedExpected.end(), maskedWriteConfirm.words.begin()) && maskedWriteConfirm.buffer.cursor_up == maskedWriteConfirm.words.data() + maskedExpected.size(), "an ACB write confirm of 2 did not keep one bit");
     check(sceAgcDcbCopyDataGetSize() == 24 && sceAgcAcbCopyDataGetSize() == 24, "COPY_DATA packet sizes");
     Storage events;
     sceAgcAcbEventWrite(&events.buffer, 7, nullptr);

@@ -87,14 +87,17 @@ def _cell(value):
     return " ".join(str(value).split()).replace("|", r"\|")
 
 
-def report(graph, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
+def _select_edges(graph, limit, consumer, provider, library, unresolved_only):
     edges = [edge for edge in graph["edges"]
              if (consumer is None or edge["consumer"]["module"] == consumer)
              and (provider is None or edge["provider"]["module"] == provider)
              and (library is None or edge["import"]["library"] == library)
              and (not unresolved_only or edge["consumer"]["module"] is None or edge["provider"]["module"] is None)]
-    if limit is not None:
-        edges = edges[:limit]
+    return edges if limit is None else edges[:limit]
+
+
+def report(graph, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
+    edges = _select_edges(graph, limit, consumer, provider, library, unresolved_only)
     calls = sum(edge["calls"] for edge in edges)
     lines = ["# Runtime import provider graph", "",
              f"{calls} calls across {len(edges)} shown edges; {graph['dropped_callsite_events']} callsite events were not recorded.", "",
@@ -121,10 +124,12 @@ def main(argv=None):
         parser.error("--limit must be non-negative")
     try:
         graph = load_graph(args.graph)
+        selection = (args.limit, args.consumer, args.provider, args.library, args.unresolved)
         if args.json:
+            graph["edges"] = _select_edges(graph, *selection)
             sys.stdout.write(json.dumps(graph, ensure_ascii=False, indent=2) + "\n")
         else:
-            sys.stdout.write(report(graph, args.limit, args.consumer, args.provider, args.library, args.unresolved))
+            sys.stdout.write(report(graph, *selection))
     except (OSError, ValueError) as error:
         print(f"runtime_call_graph: {error}", file=sys.stderr)
         return 2
