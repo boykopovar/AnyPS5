@@ -81,8 +81,14 @@ if(BUILD_TESTING)
     add_test(NAME agc_gpu_timing_incomplete COMMAND agc_driver_recorder_tests --gpu-timing-incomplete-only)
     set_tests_properties(agc_gpu_timing_complete agc_gpu_timing_incomplete PROPERTIES
         ENVIRONMENT "APS5_PROFILE_GPU=1" TIMEOUT 15 SKIP_RETURN_CODE 77)
+    add_test(NAME agc_gpu_timing_every_present COMMAND agc_driver_recorder_tests --gpu-timing-sampled-only)
+    add_test(NAME agc_gpu_timing_sampled COMMAND agc_driver_recorder_tests --gpu-timing-sampled-only)
+    set_tests_properties(agc_gpu_timing_every_present PROPERTIES ENVIRONMENT "APS5_PROFILE_GPU=1" TIMEOUT 15 SKIP_RETURN_CODE 77)
+    set_tests_properties(agc_gpu_timing_sampled PROPERTIES ENVIRONMENT "APS5_PROFILE_GPU_EVERY=3" TIMEOUT 15 SKIP_RETURN_CODE 77)
+    add_test(NAME agc_gpu_timing_period_invalid COMMAND agc_driver_recorder_tests --gpu-timing-period-invalid-only)
+    set_tests_properties(agc_gpu_timing_period_invalid PROPERTIES ENVIRONMENT "APS5_PROFILE_GPU_EVERY=0" TIMEOUT 15 SKIP_RETURN_CODE 77)
     if(WIN32)
-        set_tests_properties(agc_recorder_device_selection agc_gpu_timing_key agc_gpu_draw_stage_timing_key agc_gpu_timing_complete agc_gpu_timing_incomplete PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_device_selection agc_gpu_timing_key agc_gpu_draw_stage_timing_key agc_gpu_timing_complete agc_gpu_timing_incomplete agc_gpu_timing_every_present agc_gpu_timing_sampled agc_gpu_timing_period_invalid PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_command_memory_reuse COMMAND agc_driver_recorder_tests --command-reuse-only)
@@ -681,12 +687,16 @@ if(BUILD_TESTING)
     set_tests_properties(agc_graphics_state_recorder_unsuppressed PROPERTIES ENVIRONMENT "APS5_NO_STATE_SUPPRESSION=1")
     add_test(NAME agc_pass_contents COMMAND agc_driver_recorder_tests --pass-contents-only)
     set_tests_properties(agc_pass_contents PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_pass_close_reasons COMMAND agc_driver_recorder_tests --pass-close-reasons-only)
+    set_tests_properties(agc_pass_close_reasons PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_draw_descriptors COMMAND agc_driver_recorder_tests --draw-descriptors-only)
     set_tests_properties(agc_draw_descriptors PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)
-        set_tests_properties(agc_pending_key_stores agc_shadowed_key_stores agc_sample_dumps agc_snapshot_read_into_staging agc_uncounted_passes agc_graphics_state_recorder agc_graphics_state_recorder_unsuppressed agc_pass_contents agc_draw_descriptors PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_pending_key_stores agc_shadowed_key_stores agc_sample_dumps agc_snapshot_read_into_staging agc_uncounted_passes agc_graphics_state_recorder agc_graphics_state_recorder_unsuppressed agc_pass_contents agc_pass_close_reasons agc_draw_descriptors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_pass_close_reasons APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:" "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
     set_property(TEST agc_snapshot_read_into_staging APPEND PROPERTY ENVIRONMENT_MODIFICATION
         "APS5_SYNC_TEXTURE_UPLOAD=unset:" "APS5_DUMP_TEXTURE=unset:" "APS5_NO_TEXTURE_CACHE=unset:"
         "APS5_BUFFER_POOL_SLOTS=unset:" "APS5_BUFFER_POOL_SHARED=unset:" "APS5_NO_BUFFER_CLASSES=unset:" "APS5_STAGING_POOL_MIB=unset:")

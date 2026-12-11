@@ -43,6 +43,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_SAMPLED_LOOKUP_MEMO",
     "APS5_NO_DCC_MIP_FAST_CLEAR",
     "APS5_NO_TABLE_ENTRY_MEMO",
+    "APS5_NO_CAPTURE_KNOWN_LABELS",
     "APS5_PASS_STAGING",
     "APS5_NO_PENDING_WRITE_BLOCKS",
     "APS5_VERIFY_PENDING_WRITE_BLOCKS",
@@ -50,6 +51,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_HASHED_RECORD_INDICES",
     "APS5_WINDOW_SELECTS",
     "APS5_BINDLESS_KEEP_RECENT",
+    "APS5_SPLIT_WAVE_GROUPS",
 };
 
 struct SwitchValues {
@@ -81,6 +83,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_SAMPLED_LOOKUP_MEMO") != nullptr,
             std::getenv("APS5_NO_DCC_MIP_FAST_CLEAR") != nullptr,
             std::getenv("APS5_NO_TABLE_ENTRY_MEMO") != nullptr,
+            std::getenv("APS5_NO_CAPTURE_KNOWN_LABELS") != nullptr,
             std::getenv("APS5_PASS_STAGING") != nullptr,
             std::getenv("APS5_NO_PENDING_WRITE_BLOCKS") != nullptr,
             std::getenv("APS5_VERIFY_PENDING_WRITE_BLOCKS") != nullptr,
@@ -88,6 +91,7 @@ struct SwitchValues {
             std::getenv("APS5_NO_HASHED_RECORD_INDICES") != nullptr,
             std::getenv("APS5_WINDOW_SELECTS") != nullptr,
             std::getenv("APS5_BINDLESS_KEEP_RECENT") != nullptr,
+            std::getenv("APS5_SPLIT_WAVE_GROUPS") != nullptr,
         };
         for (std::size_t index = 0; index < SwitchCount; ++index) set[index].store(environment[index], std::memory_order_relaxed);
     }

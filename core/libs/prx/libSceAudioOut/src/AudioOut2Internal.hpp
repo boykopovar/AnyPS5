@@ -112,6 +112,7 @@ struct AudioOut2Context {
     // Mixed stereo frames the device has not played yet; it plays silence until the cushion is mixed.
     std::deque<float> output;
     bool priming = true;
+    std::chrono::steady_clock::time_point lastPush{};
     bool advancedMode = false;
     std::condition_variable_any grainReady;
     std::deque<AudioOut2Grain> advancedGrains;
