@@ -688,8 +688,6 @@ RelinkResult RelinkerPipeline::Relink() {
                     throw RelinkerException(
                         "R_X86_64_PC32 against an absolute defined local, hidden or internal symbol: "
                         "S + A - P depends on the final load base: " + name, pos);
-                if (section != SHN_ABS)
-                    validateDefinedSymbolMapping(value, symbolType, name, symOff);
                 if (relType == R_X86_64_PC32) {
                     if (rOffset > std::numeric_limits<std::uint64_t>::max() - 4)
                         throw RelinkerException("Relocation target address overflow", pos);
@@ -715,6 +713,7 @@ RelinkResult RelinkerPipeline::Relink() {
                     const auto result = delta + rAddend;
                     if (result < std::numeric_limits<std::int32_t>::min() || result > std::numeric_limits<std::int32_t>::max())
                         throw RelinkerException("R_X86_64_PC32 relocation result exceeds the signed 32-bit range: " + name, pos);
+                    validateDefinedSymbolMapping(value, symbolType, name, symOff);
                     std::uint32_t word = 0;
                     std::memcpy(&word, &result, sizeof(word));
                     localWordRelocations.push_back({rOffset, *target, word});
@@ -748,6 +747,7 @@ RelinkResult RelinkerPipeline::Relink() {
                         throw RelinkerException("Absolute defined symbol relocation target is not inside a writable file-backed PT_LOAD segment", pos);
                     localAbsoluteRelocations.push_back({rOffset, *targetFileOffset, resolved});
                 } else {
+                    validateDefinedSymbolMapping(value, symbolType, name, symOff);
                     if (resolved > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                         throw RelinkerException("Defined symbol relocation address exceeds signed 64-bit range", pos);
                     localRelativeRelocations.push_back({rOffset, static_cast<std::int64_t>(resolved)});
