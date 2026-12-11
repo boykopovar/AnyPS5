@@ -912,8 +912,12 @@ RelinkResult RelinkerPipeline::Relink() {
                 throw RelinkerException("Empty executable export name", entryOffset);
             if ((symbol[4] >> 4) > STB_WEAK || (symbol[5] & ~3) != 0 || (type != STT_NOTYPE && type != STT_OBJECT && type != STT_FUNC && type != STT_TLS))
                 throw RelinkerException("Unsupported executable export attributes: " + name, entryOffset);
-            if (const auto [previous, inserted] = exportEntries.emplace(name, symbol); !inserted && std::memcmp(previous->second + 4, symbol + 4, symEntSize - 4) != 0)
-                throw RelinkerException("Conflicting executable exports after stripping #: " + name, entryOffset);
+            const auto [previous, inserted] = exportEntries.emplace(name, symbol);
+            if (!inserted) {
+                if (std::memcmp(previous->second + 4, symbol + 4, symEntSize - 4) != 0)
+                    throw RelinkerException("Conflicting executable exports after stripping #: " + name, entryOffset);
+                continue;
+            }
             std::uint64_t value = 0;
             std::uint64_t size = 0;
             std::memcpy(&value, symbol + 8, sizeof(value));
