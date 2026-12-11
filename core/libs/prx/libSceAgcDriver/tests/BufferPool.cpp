@@ -1513,6 +1513,22 @@ void ImageMemoryReuse() {
     Expect(mock.frees == 35 && context.bufferPool->RetainedImages() == 1, "the pool retains image memory again after a trim");
 }
 
+void RetainedImageRelease() {
+    mock = MockDevice{};
+    auto context = mockContext();
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = 4 * MiB;
+    allocation.memoryTypeIndex = 0;
+    std::uint32_t type = 0;
+    std::vector<VkDeviceMemory> held;
+    for (int i = 0; i < 3; ++i) held.push_back(AllocateImageMemory(context, allocation, 1u, "test image", &type));
+    for (const auto memory : held) ReleaseImageMemory(context, memory, 4 * MiB, 0);
+    Expect(mock.frees == 0 && context.bufferPool->RetainedImages() == 3, "three released image allocations are not all retained");
+    Expect(context.bufferPool->ReleaseRetainedImages(6 * MiB) == 8 * MiB && mock.frees == 2 && context.bufferPool->RetainedImages() == 1 && !mock.memoryBytes.contains(held[0]) && !mock.memoryBytes.contains(held[1]) && mock.memoryBytes.contains(held[2]), "a release of 6 MiB of retained image memory did not free the two oldest 4 MiB allocations");
+    Expect(context.bufferPool->ReleaseRetainedImages(64 * MiB) == 4 * MiB && mock.frees == 3 && context.bufferPool->RetainedImages() == 0, "a release larger than the retained image memory did not free all of it");
+    Expect(context.bufferPool->ReleaseRetainedImages(4 * MiB) == 0 && mock.frees == 3, "a release from an empty image pool freed memory");
+}
+
 void IdleReclaimPreservesImages() {
     mock = MockDevice{};
     {
@@ -1887,6 +1903,7 @@ int main(int argc, char** argv) {
         CacheReclaimRecovery();
         ImageCacheReclaim();
         ImageMemoryReuse();
+        RetainedImageRelease();
         ImageMemoryReclaim();
         RenderTargetMemoryReuse();
         ImageMemoryOverBudget();

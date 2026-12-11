@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1498,6 +1499,94 @@ void storageMemoryTests(Context context) {
     std::printf("reported heap budget %llu MiB with %llu MiB in use: storage image cache budget %llu MiB\n", static_cast<unsigned long long>(ReportedBudget >> 20u), static_cast<unsigned long long>(PressedUsage >> 20u), static_cast<unsigned long long>(pressed >> 20u));
 }
 
+std::uint64_t usageBesideSampled = 0;
+
+void VKAPI_PTR ReportSampledUse(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = ReportedBudget;
+        reported->heapUsage[heap] = usageBesideSampled + SampledTextureMemory();
+    }
+}
+
+void storageReclaimTests(Context context) {
+    constexpr std::size_t Count = 8;
+    constexpr std::uint64_t Left = (512ull << 20u) + (1ull << 20u);
+    constexpr std::uint64_t MiB = 1ull << 20u;
+    const auto release = [](std::uint64_t available, std::uint64_t sampled, std::uint64_t needed, bool demand) {
+        StorageTextureBudgetSnapshot snapshot;
+        snapshot.sampledBytes = sampled;
+        snapshot.available = available;
+        snapshot.ceiling = 4096 * MiB;
+        snapshot.selectedBudget = std::min(snapshot.ceiling, std::max(512 * MiB, available));
+        const auto amounts = SampledReleaseForStorage(snapshot, needed, demand);
+        return std::pair{amounts.unmoved / MiB, amounts.whole / MiB};
+    };
+    Require(release(900 * MiB, 1024 * MiB, 1000 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 100}, "a 100 MiB shortfall of a budget above its floor does not need 100 MiB of sampled textures released");
+    Require(release(195 * MiB, 1994 * MiB, 620 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{317, 425}, "a budget on its 512 MiB floor with 195 MiB available does not need 317 MiB released before it moves and 425 MiB to reach 620 MiB");
+    Require(release(1000 * MiB, 3072 * MiB, 1384 * MiB, true) == std::pair<std::uint64_t, std::uint64_t>{1024, 1408}, "with the demand budget, 1 GiB of sampled textures above the sampled floor does not count as released without effect");
+    Require(release(1000 * MiB, 3072 * MiB, 1384 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 384}, "without the demand budget the sampled floor changed the release");
+    Require(release(900 * MiB, 0, 800 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 0}, "a request inside the budget asked for a release");
+    Require(release(4000 * MiB, 0, 8192 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 96}, "a request past the ceiling was not cut at the ceiling");
+    {
+        auto memory = context.memory;
+        const auto local = LargestDeviceLocalHeap(memory);
+        Require(local.has_value(), "the device has no device-local heap");
+        memory.memoryHeaps[*local].size = 8192 * MiB;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        for (std::uint32_t index = 0; index < VK_MAX_MEMORY_HEAPS; ++index) {
+            reported.heapBudget[index] = 4096 * MiB;
+            reported.heapUsage[index] = 3712 * MiB;
+        }
+        const auto over = CalculateStorageTextureBudget(memory, &reported, 1024 * MiB, 0);
+        const auto amounts = SampledReleaseForStorage(over, 600 * MiB, false);
+        Require(over.available == 0 && over.deficit == 128 * MiB && amounts.unmoved == 640 * MiB && amounts.whole == 728 * MiB, "a reservation 128 MiB over the heap budget does not need 640 MiB released before the 512 MiB floor moves and 728 MiB to reach 600 MiB, but " + std::to_string(amounts.unmoved / MiB) + " and " + std::to_string(amounts.whole / MiB) + " MiB");
+    }
+    ClearCachedTextures(context.device);
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the device has no device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
+    Block block(context);
+    Recorder::CountPresent();
+    std::vector<std::weak_ptr<Texture>> made;
+    for (std::size_t surface = 0; surface < Count; ++surface) made.push_back(Sampled(context, block.Surface(surface)));
+    const auto use = TextureCacheUsage();
+    Require(use.sampledEntries == Count && use.sampledBytes != 0 && use.sampledBytes % Count == 0, "the eight test textures are not eight snapshots of one size in the sampled cache");
+    const auto each = use.sampledBytes / Count;
+    const auto alive = [&] {
+        std::string text;
+        for (const auto& texture : made) text += texture.expired() ? '-' : 'x';
+        return text;
+    };
+    usageBesideSampled = ReportedBudget - ReportedBudget / (demandBudgetForTest() ? 16u : 8u) - SampledTextureMemory() - Left;
+    context.memoryProperties2 = &ReportSampledUse;
+    const auto before = ReadStorageBudget(context);
+    Require(before == Left + use.storageBytes, "the storage image cache budget is " + std::to_string(before >> 10u) + " KiB, not the " + std::to_string((Left + use.storageBytes) >> 10u) + " KiB the reported use leaves it");
+    Require(StorageTextureCacheBudget(context, before + 2u * each) == before && alive() == "xxxxxxxx", "a storage image that evicts no image of the last two presents released sampled textures (" + alive() + ")");
+    Require(StorageTextureCacheBudget(context, before + 2u * each, true) == before && alive() == "xxxxxxxx", "sampled textures used in this present were released for a storage image (" + alive() + ")");
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    const auto heldOldest = made[0].lock();
+    Sampled(context, block.Surface(Count - 1u));
+    const auto below = (1ull << 20u) + 6u * each;
+    usageBesideSampled += below;
+    const auto floored = ReadStorageBudget(context);
+    Require(floored == std::max<std::uint64_t>(512ull << 20u, before - below), "the storage image cache budget is " + std::to_string(floored >> 10u) + " KiB with six textures less than its floor left");
+    Require(StorageTextureCacheBudget(context, floored + each, true) == floored && alive() == "xxxxxxxx", "idle sampled textures were released although all six of them only bring the storage image cache budget back to its floor (" + alive() + ")");
+    usageBesideSampled -= below;
+    Require(ReadStorageBudget(context) == before, "the storage image cache budget did not return to its value above the floor");
+    Require(context.bufferPool != nullptr, "the test context has no buffer pool");
+    context.bufferPool->ReleaseRetainedImages(std::numeric_limits<VkDeviceSize>::max());
+    const auto grown = StorageTextureCacheBudget(context, before + 2u * each, true);
+    Require(context.bufferPool->RetainedImages() == 0, "the image pool kept " + std::to_string(context.bufferPool->RetainedImages()) + " allocations of the sampled textures released for a storage image");
+    Require(alive() == "x--xxxxx","a storage image two textures short did not release exactly the two least recently used idle textures nobody else holds (" + alive() + ")");
+    Require(grown == before + 2u * each, "the storage image cache budget is " + std::to_string(grown >> 10u) + " KiB after the release, not the " + std::to_string((before + 2u * each) >> 10u) + " KiB it was short of");
+    const auto last = StorageTextureCacheBudget(context, grown + 100u * each, true);
+    Require(alive() == "x------x", "a shortfall larger than the idle textures released a held texture or one used in this present, or kept an idle one (" + alive() + ")");
+    Require(last == grown + 4u * each && TextureCacheUsage().sampledEntries == 2, "the storage image cache budget did not grow by the four idle textures released");
+    std::printf("storage image cache budget %llu KiB: +%llu KiB for a 2-texture shortfall, +%llu KiB when every idle texture is released; held and current textures stayed\n", static_cast<unsigned long long>(before >> 10u), static_cast<unsigned long long>((grown - before) >> 10u), static_cast<unsigned long long>((last - grown) >> 10u));
+}
+
 struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
     std::uint64_t released = 0;
@@ -2123,6 +2212,7 @@ int main(int argc, char** argv) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             memoryTests(context);
             storageMemoryTests(context);
+            storageReclaimTests(context);
             ClearCachedTextures(context.device);
             std::puts("sampled texture memory budget tests passed");
             return 0;

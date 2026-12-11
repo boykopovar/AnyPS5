@@ -321,6 +321,21 @@ std::size_t BufferPool::RetainedImages() {
     return imageSlots;
 }
 
+VkDeviceSize BufferPool::ReleaseRetainedImages(VkDeviceSize bytes) {
+    std::vector<BufferAllocation> evicted;
+    {
+        std::lock_guard lock(mutex);
+        evicted.reserve(imageOrder.size());
+        for (VkDeviceSize taken = 0; taken < bytes && !imageOrder.empty();) {
+            taken += imageOrder.front()->allocation.allocationBytes;
+            evictImageSlot(imageOrder.begin(), evicted);
+        }
+    }
+    VkDeviceSize released = 0;
+    for (const auto& gone : evicted) released += destroy(gone, true);
+    return released;
+}
+
 VkDeviceSize BufferPool::ReclaimTarget(VkDeviceSize bytes) {
     const auto reserve = std::max<VkDeviceSize>(bytes, VkDeviceSize{256} << 20u);
     const auto limit = std::numeric_limits<VkDeviceSize>::max();
