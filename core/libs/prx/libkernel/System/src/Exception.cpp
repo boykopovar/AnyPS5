@@ -25,6 +25,7 @@
 #include <mutex>
 #include <stdexcept>
 #ifdef _WIN32
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <string_view>
 #include <windows.h>
 #else
@@ -954,7 +955,7 @@ thread_local PendingFault pendingFault;
 
 std::int32_t SegvCode(ULONG_PTR address) {
     MEMORY_BASIC_INFORMATION info{};
-    return VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info) && info.State == MEM_COMMIT ? 2 : 1;
+    return (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == sizeof(info) && info.State == MEM_COMMIT) || FileMappingPastEnd(address) ? 2 : 1;
 }
 
 bool Committed(ULONG_PTR address) {
@@ -1559,12 +1560,18 @@ int APS5_VABI sceKernelRaiseException(Pthread thread, int signum) {
 #endif
 }
 
-void APS5_VABI sceKernelDebugRaiseException(int c1, int c2) {
+int APS5_VABI sceKernelDebugRaiseException(int c1, int c2) {
     APS5_LOG_OUT("sceKernelDebugRaiseException c1=0x%08x c2=0x%08x caller=%p", static_cast<unsigned>(c1), static_cast<unsigned>(c2), __builtin_return_address(0));
+    if (c2 != 0) return SCE_KERNEL_ERROR_EINVAL;
+    return 0;
 }
 
-void APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
+int APS5_VABI sceKernelDebugRaiseExceptionOnReleaseMode(int c1, int c2) {
     APS5_LOG_OUT("sceKernelDebugRaiseExceptionOnReleaseMode c1=0x%08x c2=0x%08x caller=%p", static_cast<unsigned>(c1), static_cast<unsigned>(c2), __builtin_return_address(0));
+    if (c2 != 0) return SCE_KERNEL_ERROR_EINVAL;
+    char code[9];
+    *AppendHex(code, static_cast<std::uint32_t>(c1), 8) = '\0';
+    throw std::runtime_error(std::string("sceKernelDebugRaiseExceptionOnReleaseMode c1=0x") + code + ": an unconsumed debug exception terminates the process");
 }
 
 }

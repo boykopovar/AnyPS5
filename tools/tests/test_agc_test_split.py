@@ -13,6 +13,7 @@ TOOL = Path(__file__).resolve().parents[1] / "agc_test_split.py"
 LISTS = agc_test_split.LISTS
 EXECUTION = ["agc_driver_image_tests"]
 FRAGMENTS = agc_test_split.FRAGMENTS
+AGC_TEST_SPLIT_TEST_SHARDS = 4
 
 ALPHA = """    add_test_executable(agc_alpha_tests tests/Alpha.cpp)
     target_link_libraries(agc_alpha_tests PRIVATE libc)
@@ -167,6 +168,17 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(arguments, ["A", "x"])
         self.assertEqual(end, len(text) - 1)
 
+    def test_commands_skip_the_lines_of_a_multiline_bracket_comment(self):
+        found = agc_test_split.commands("#[[ disabled\nadd_test(NAME ghost COMMAND x)\n#]]\nadd_test(NAME real COMMAND y)\n")
+        self.assertEqual([command.arguments for command in found], [["NAME", "real", "COMMAND", "y"]])
+
+    def test_commands_find_a_second_bracket_comment_on_the_same_line(self):
+        for opener, closer in (("#[[first]] #[[", "]]"), ("#[==[first]==] #[=[", "]=]")):
+            with self.subTest(opener=opener):
+                found = agc_test_split.commands(f"{opener}\nadd_test(NAME ghost COMMAND x)\n{closer}\n"
+                                                "add_test(NAME real COMMAND y)\n")
+                self.assertEqual([command.arguments for command in found], [["NAME", "real", "COMMAND", "y"]])
+
     def test_unterminated_quoted_and_bracket_arguments_are_split_errors(self):
         for text in ('set(A "unfinished', 'set(A [=[unfinished', 'set(A #[=[unfinished'):
             with self.subTest(text=text), self.assertRaisesRegex(agc_test_split.SplitError, "line 1: unterminated"):
@@ -243,7 +255,7 @@ class ResolveTests(unittest.TestCase):
         self.git("add", "-A")
         self.git("commit", "-qm", message)
 
-    def rebase(self, change, after_split=None, delete=()):
+    def rebase(self, change, after_split=None, delete=(), before_resolve=None):
         self.git("checkout", "-qb", "change")
         self.write(LISTS, change)
         for path in delete:
@@ -258,6 +270,8 @@ class ResolveTests(unittest.TestCase):
             self.commit("test(agc): change a fragment")
         self.git("checkout", "-q", "change")
         self.assertNotEqual(self.git("rebase", "main", check=False).returncode, 0)
+        if before_resolve:
+            before_resolve()
         return self.tool("resolve")
 
     @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
@@ -322,6 +336,30 @@ class ResolveTests(unittest.TestCase):
         self.git("rebase", "--continue")
         self.assertFalse((self.root / FRAGMENTS / "agc_driver_image_tests.cmake").exists())
         self.assertNotIn("agc_driver_image", self.read(LISTS))
+
+    def test_resolve_preserves_a_fragment_deleted_on_both_sides(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+
+        def later():
+            alpha.unlink()
+
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, later)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.git("rebase", "--continue")
+        self.assertFalse(alpha.exists())
+        self.assertIn("TIMEOUT 50", self.read(f"{FRAGMENTS}/agc_beta_tests.cmake"))
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
+
+    def test_resolve_stages_a_tracked_fragment_deleted_during_the_rebase(self):
+        alpha = self.root / FRAGMENTS / "agc_alpha_tests.cmake"
+        change = original(blocks=(BETA.replace("TIMEOUT 40", "TIMEOUT 50"),))
+        result = self.rebase(change, before_resolve=alpha.unlink)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        staged = self.git("diff", "--cached", "--name-only", "--diff-filter=D").stdout.splitlines()
+        self.assertEqual(staged, [f"{FRAGMENTS}/agc_alpha_tests.cmake"])
+        self.git("rebase", "--continue")
+        self.assertEqual(self.git("status", "--porcelain").stdout, "")
 
     def test_resolve_stages_nothing_when_every_file_conflicts(self):
         def later():
@@ -490,5 +528,48 @@ class CommandErrorTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def agc_test_split_test_shard(shard, shard_count=AGC_TEST_SPLIT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(AGC_TEST_SPLIT_TEST_SHARDS)
+                   for test in iter_test_cases(agc_test_split_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(agc_test_split_test_shard(shard)))) > 0
+                            for shard in range(AGC_TEST_SPLIT_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_agc_test_split.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = agc_test_split_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

@@ -1,18 +1,22 @@
 #ifndef PRX_LIBC_INCLUDE_SPECIFICS_LINUX_HOSTMAPPING_HPP
 #define PRX_LIBC_INCLUDE_SPECIFICS_LINUX_HOSTMAPPING_HPP
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <fstream>
+#include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <stdexcept>
 #include <string>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <vector>
 #if __has_include(<linux/fs.h>)
 #include <linux/fs.h>
 #endif
@@ -58,52 +62,139 @@ struct Mapping {
     std::uint64_t inode = 0;
 };
 
-inline int QueryFd() {
-    static const int fd = [] {
-        if (std::getenv("APS5_NO_PROCMAP_QUERY") != nullptr) return -1;
+inline void CloseInheritedMaps(std::uint32_t opener, int fd) {
+    char link[32];
+    char expected[32];
+    char target[32];
+    std::snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    const auto bytes = static_cast<std::size_t>(std::snprintf(expected, sizeof(expected), "/proc/%u/maps", opener));
+    const ssize_t got = readlink(link, target, sizeof(target));
+    if (got >= 0 && static_cast<std::size_t>(got) >= bytes && std::memcmp(target, expected, bytes) == 0) close(fd);
+}
+
+inline int MapsFd() {
+    static std::atomic<std::uint64_t> held{0};
+    const auto self = static_cast<std::uint32_t>(getpid());
+    auto current = held.load(std::memory_order_acquire);
+    while (static_cast<std::uint32_t>(current >> 32) != self) {
         const int opened = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
         if (opened < 0) return -1;
+        const auto mine = (std::uint64_t{self} << 32) | static_cast<std::uint32_t>(opened);
+        if (held.compare_exchange_strong(current, mine, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (current != 0) CloseInheritedMaps(static_cast<std::uint32_t>(current >> 32), static_cast<int>(static_cast<std::uint32_t>(current)));
+            return opened;
+        }
+        close(opened);
+    }
+    return static_cast<int>(static_cast<std::uint32_t>(current));
+}
+
+inline bool QueryAvailable() {
+    static const bool available = [] {
+        if (std::getenv("APS5_NO_PROCMAP_QUERY") != nullptr) return false;
+        const int fd = MapsFd();
+        if (fd < 0) return false;
         procmap_query probe{};
         probe.size = sizeof(probe);
         probe.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
-        if (ioctl(opened, PROCMAP_QUERY, &probe) == 0 || errno == ENOENT) return opened;
-        close(opened);
-        return -1;
+        return ioctl(fd, PROCMAP_QUERY, &probe) == 0 || errno == ENOENT;
     }();
-    return fd;
+    return available;
 }
 
-inline std::optional<Mapping> ParseMapsLine(const std::string& line) {
+inline int QueryFd() {
+    return QueryAvailable() ? MapsFd() : -1;
+}
+
+inline std::mutex& ScanLock() {
+    static std::mutex lock;
+    [[maybe_unused]] static const bool forkSafe = [] {
+        if (pthread_atfork([] { lock.lock(); }, [] { lock.unlock(); }, [] { lock.unlock(); }) != 0)
+            throw std::runtime_error("HostMapping: pthread_atfork failed for the /proc/self/maps scan lock");
+        return true;
+    }();
+    return lock;
+}
+
+inline constexpr std::size_t ScanBufferBytes = 16384;
+
+inline char* ScanBuffer() {
+    static char buffer[ScanBufferBytes];
+    return buffer;
+}
+
+template <typename Line>
+void ScanLines(const char* caller, Line&& line) {
+    const std::lock_guard guard(ScanLock());
+    const int fd = MapsFd();
+    if (fd < 0) throw std::runtime_error(std::string(caller) + ": failed to open /proc/self/maps");
+    char* const buffer = ScanBuffer();
+    std::size_t held = 0;
+    for (off_t offset = 0;;) {
+        if (held == ScanBufferBytes - 1) throw std::runtime_error(std::string(caller) + ": /proc/self/maps line longer than the scan buffer");
+        const ssize_t got = pread(fd, buffer + held, ScanBufferBytes - 1 - held, offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) throw std::runtime_error(std::string(caller) + ": failed to read /proc/self/maps");
+        if (got == 0) break;
+        offset += got;
+        held += static_cast<std::size_t>(got);
+        std::size_t begin = 0;
+        while (auto* newline = static_cast<char*>(std::memchr(buffer + begin, '\n', held - begin))) {
+            const auto bytes = static_cast<std::size_t>(newline - (buffer + begin));
+            *newline = '\0';
+            if (!line(buffer + begin, bytes)) return;
+            begin += bytes + 1;
+        }
+        std::memmove(buffer, buffer + begin, held - begin);
+        held -= begin;
+    }
+    if (held != 0) {
+        buffer[held] = '\0';
+        line(buffer, held);
+    }
+}
+
+struct MapsLine {
     std::uint64_t start = 0;
     std::uint64_t end = 0;
     char perms[8] = {};
+    std::uint64_t inode = 0;
+    const char* path = nullptr;
+    std::size_t pathBytes = 0;
+};
+
+inline bool ParseMapsLine(const char* text, std::size_t bytes, MapsLine& line) {
     std::uint64_t offset = 0;
     unsigned int devMajor = 0;
     unsigned int devMinor = 0;
-    std::uint64_t inode = 0;
     int prefix = 0;
-    const int parsed = std::sscanf(line.c_str(), "%llx-%llx %7s %llx %x:%x %llu%n",
-        (unsigned long long*)&start, (unsigned long long*)&end, perms,
-        (unsigned long long*)&offset, &devMajor, &devMinor, (unsigned long long*)&inode, &prefix);
-    if (parsed < 7 || std::strlen(perms) < 4) return std::nullopt;
-    std::string path;
-    if (prefix > 0 && static_cast<std::size_t>(prefix) < line.size()) {
-        const std::size_t begin = line.find_first_not_of(" \t", static_cast<std::size_t>(prefix));
-        if (begin != std::string::npos) path = line.substr(begin, 4095);
+    const int parsed = std::sscanf(text, "%llx-%llx %7s %llx %x:%x %llu%n",
+        (unsigned long long*)&line.start, (unsigned long long*)&line.end, line.perms,
+        (unsigned long long*)&offset, &devMajor, &devMinor, (unsigned long long*)&line.inode, &prefix);
+    if (parsed < 7 || std::strlen(line.perms) < 4) return false;
+    auto begin = static_cast<std::size_t>(prefix > 0 ? prefix : 0);
+    while (begin < bytes && (text[begin] == ' ' || text[begin] == '\t')) ++begin;
+    if (prefix > 0 && begin < bytes) {
+        line.path = text + begin;
+        line.pathBytes = std::min<std::size_t>(bytes - begin, 4095);
     }
-    return Mapping{start, end, path, perms[0] == 'r', perms[1] == 'w', perms[2] == 'x', perms[3] == 's', inode};
+    return true;
+}
+
+inline Mapping FromLine(const MapsLine& line) {
+    return Mapping{line.start, line.end, line.path != nullptr ? std::string(line.path, line.pathBytes) : std::string(), line.perms[0] == 'r',
+        line.perms[1] == 'w', line.perms[2] == 'x', line.perms[3] == 's', line.inode};
 }
 
 inline std::optional<Mapping> ScanMaps(std::uint64_t address, const char* caller) {
-    std::ifstream maps("/proc/self/maps");
-    if (!maps) throw std::runtime_error(std::string(caller) + ": failed to open /proc/self/maps");
-    std::string line;
-    while (std::getline(maps, line)) {
-        auto mapping = ParseMapsLine(line);
-        if (!mapping || address < mapping->start || address >= mapping->end) continue;
-        return mapping;
-    }
-    return std::nullopt;
+    std::optional<Mapping> found;
+    ScanLines(caller, [&](const char* text, std::size_t bytes) {
+        MapsLine line;
+        if (!ParseMapsLine(text, bytes, line) || address < line.start || address >= line.end) return true;
+        found = FromLine(line);
+        return false;
+    });
+    return found;
 }
 
 inline Mapping FromQuery(const procmap_query& query, const char* name) {
@@ -133,50 +224,14 @@ struct Protection {
     bool writable;
 };
 
-inline int HexDigit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
 inline std::optional<Protection> ScanProtection(std::uint64_t address, const char* caller) {
-    const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(std::string(caller) + ": failed to open /proc/self/maps");
-    char buffer[4096];
-    std::uint64_t bounds[2] = {};
-    int field = 0;
-    int column = 0;
     std::optional<Protection> found;
-    while (!found) {
-        const ssize_t count = read(fd, buffer, sizeof(buffer));
-        if (count == 0) break;
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            throw std::runtime_error(std::string(caller) + ": failed to read /proc/self/maps");
-        }
-        for (ssize_t index = 0; index < count && !found; ++index) {
-            const char c = buffer[index];
-            const int digit = HexDigit(c);
-            if (c == '\n') {
-                bounds[0] = 0;
-                bounds[1] = 0;
-                field = 0;
-                column = 0;
-            } else if (field < 2 && digit >= 0) {
-                bounds[field] = (bounds[field] << 4) | static_cast<std::uint64_t>(digit);
-            } else if ((field == 0 && c == '-') || (field == 1 && c == ' ')) {
-                ++field;
-            } else if (field < 2) {
-                field = 3;
-            } else if (field == 2 && ++column == 2) {
-                if (bounds[0] <= address && address < bounds[1]) found = Protection{bounds[1], c == 'w'};
-                field = 3;
-            }
-        }
-    }
-    close(fd);
+    ScanLines(caller, [&](const char* text, std::size_t bytes) {
+        MapsLine line;
+        if (!ParseMapsLine(text, bytes, line) || address < line.start || address >= line.end) return true;
+        found = Protection{line.end, line.perms[1] == 'w'};
+        return false;
+    });
     return found;
 }
 
@@ -213,16 +268,16 @@ void Walk(std::uint64_t begin, std::uint64_t end, const char* caller, Visit&& vi
         }
         return;
     }
-    std::ifstream maps("/proc/self/maps");
-    if (!maps) throw std::runtime_error(std::string(caller) + ": failed to open /proc/self/maps");
-    std::string line;
-    while (std::getline(maps, line)) {
-        const auto mapping = ParseMapsLine(line);
-        if (!mapping) throw std::runtime_error(std::string(caller) + ": unexpected /proc/self/maps line: " + line);
-        if (mapping->end <= begin) continue;
-        if (mapping->start >= end) return;
-        visit(*mapping);
-    }
+    std::vector<Mapping> mappings;
+    ScanLines(caller, [&](const char* text, std::size_t bytes) {
+        MapsLine line;
+        if (!ParseMapsLine(text, bytes, line)) throw std::runtime_error(std::string(caller) + ": unexpected /proc/self/maps line: " + text);
+        if (line.end <= begin) return true;
+        if (line.start >= end) return false;
+        mappings.push_back(FromLine(line));
+        return true;
+    });
+    for (const auto& mapping : mappings) visit(mapping);
 }
 
 }
