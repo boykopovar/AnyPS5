@@ -2956,12 +2956,12 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
         }
         try {
             std::lock_guard lock(prepared->mutex);
-            std::erase(prepared->speculating, codeOffset);
             if (handle == nullptr) {
                 prepared->speculationFailed.push_back(codeOffset);
             } else if (std::ranges::none_of(prepared->entries, [&](const auto& entry) { return entry.codeOffset == codeOffset && entry.handle->artifact == handle->artifact; })) {
                 prepared->entries.push_back({codeOffset, std::move(handle)});
             }
+            std::erase(prepared->speculating, codeOffset);
         } catch (...) {
         }
     };
