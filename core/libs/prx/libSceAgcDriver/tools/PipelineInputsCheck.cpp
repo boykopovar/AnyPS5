@@ -1,6 +1,7 @@
 #include "PipelineInputsCheck.hpp"
 #include "Optimization/RequestMemoryView.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include <algorithm>
@@ -54,6 +55,10 @@ DecodedPipelineInput DecodePipelineInput(const Graphics::PipelineInputRequest& i
     bool gcnGuestShaders = false;
     if (auto error = Graphics::ApplyPipelineInputTarget(input.target, decoded.request.target, gcnGuestShaders); !error.empty()) {
         throw std::invalid_argument(std::move(error));
+    }
+    if (gcnGuestShaders != ShaderRecompiler::GcnGuestShaders()) {
+        throw std::invalid_argument(std::string("incompatible: target gcnGuestShaders was ") + (gcnGuestShaders ? "1" : "0") +
+            " when the input was recorded and is " + (ShaderRecompiler::GcnGuestShaders() ? "1" : "0") + " here");
     }
     if (auto error = Graphics::ApplyPipelineInputContext(input.context, decoded.request.context); !error.empty()) {
         throw std::invalid_argument(std::move(error));

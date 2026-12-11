@@ -1460,6 +1460,17 @@ int main(int argc, char** argv) {
                     refused = std::string_view(error.what()).find("APS5_SPIRV_OPT") != std::string_view::npos;
                 }
                 Require(refused, "an input recorded under another translation switch was restored without naming the switch");
+                auto otherProfile = input;
+                const auto gcn = std::ranges::find(otherProfile.target, std::string("gcnGuestShaders"), &std::pair<std::string, std::uint64_t>::first);
+                Require(gcn != otherProfile.target.end(), "the recorded target omitted gcnGuestShaders");
+                gcn->second ^= 1u;
+                bool profileRefused = false;
+                try {
+                    static_cast<void>(AgcDriver::Tools::DecodePipelineInput(otherProfile));
+                } catch (const std::invalid_argument& error) {
+                    profileRefused = std::string_view(error.what()).find("gcnGuestShaders") != std::string_view::npos;
+                }
+                Require(profileRefused, "an input recorded under another guest shader profile was restored without naming gcnGuestShaders");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);
