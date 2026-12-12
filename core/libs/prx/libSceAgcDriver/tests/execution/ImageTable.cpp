@@ -33,7 +33,9 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -4814,29 +4816,39 @@ int main(int argc, char** argv) {
             else std::cout << "runtime image address pixel coverage needs fragment ballot and quad support\n";
             return 0;
         }
-        RunTests(*device);
-        RunBorderSwizzleTests(*device);
-        RunAnisoOverrideTests(*device);
-        RunReadTests(*device);
-        RunOutsideSamplerTests(*device);
-        RunIndirectThreadDimensionTests(*device);
-        RunLoopKeyTests(*device);
-        RunGuardedTableTests(*device);
-        RunSelectedRecordTests(*device);
-        RunModeTests(*device);
-        RunStoreTests(*device);
-        RunStoreUintViewTests(*device);
-        RunDepthStorageTableTests(*device);
-        RunAtomicTests(*device);
-        RunAtomic64Tests(*device);
-        RunSelectedStoreTests(*device);
-        RunPointerTests(*device);
-        RunPointerRecordTests(*device);
-        RunPointerChainRecordTests(*device);
-        RunSplitRecordTests(*device);
-        RunPointerStorageWriteTests(*device);
-        RunGraphicsTests(*device);
-        if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
+        const std::string_view only = argc == 2 ? std::string_view(argv[1]) : std::string_view();
+        constexpr std::array<std::string_view, 4> Groups{"--table-reads", "--table-stores", "--table-pointers", "--table-graphics"};
+        if (!only.empty() && std::ranges::find(Groups, only) == Groups.end()) throw std::invalid_argument("image table: unknown option " + std::string(only));
+        const auto runs = [&](std::string_view group) { return only.empty() || only == group; };
+        if (runs(Groups[0])) {
+            RunTests(*device);
+            RunBorderSwizzleTests(*device);
+            RunAnisoOverrideTests(*device);
+            RunReadTests(*device);
+            RunOutsideSamplerTests(*device);
+            RunIndirectThreadDimensionTests(*device);
+            RunLoopKeyTests(*device);
+            RunGuardedTableTests(*device);
+            RunSelectedRecordTests(*device);
+            RunModeTests(*device);
+            if (BindlessHeap()) Require(device->BindlessService() != nullptr && device->BindlessService()->Totals().entries != 0u, "image table: the bindless run put no entry into the texture service");
+        }
+        if (runs(Groups[1])) {
+            RunStoreTests(*device);
+            RunStoreUintViewTests(*device);
+            RunDepthStorageTableTests(*device);
+            RunAtomicTests(*device);
+            RunAtomic64Tests(*device);
+            RunSelectedStoreTests(*device);
+            RunPointerStorageWriteTests(*device);
+        }
+        if (runs(Groups[2])) {
+            RunPointerTests(*device);
+            RunPointerRecordTests(*device);
+            RunPointerChainRecordTests(*device);
+            RunSplitRecordTests(*device);
+        }
+        if (runs(Groups[3])) RunGraphicsTests(*device);
         std::puts("image table tests passed");
         return 0;
     } catch (const std::exception& error) {
