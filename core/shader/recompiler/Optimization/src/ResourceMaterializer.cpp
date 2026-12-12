@@ -2386,7 +2386,7 @@ void mixResolutionView(Mix& mix, const ImageResource& image) {
     mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
     std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
     std::uint32_t bit = 8u;
-    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
+    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.cubeTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
     mix(flags);
 }
 
@@ -2920,7 +2920,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
-    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
+    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.cubeTexelOffsetsOnly ? 256u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.shortCubeCompatible ? 1u : 0u);
@@ -3387,8 +3387,12 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         modes = std::move(split);
     }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
-    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; })) {
-        std::erase_if(modes, [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) != nullptr; });
+    const auto unnormalized = [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; };
+    const auto takesOffsets = [&](const ImageResource& mode) { return mode.cube || (!image.cubeTexelOffsetsOnly && unnormalized(mode)); };
+    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, takesOffsets)) {
+        std::erase_if(modes, [&](const ImageResource& mode) { return !takesOffsets(mode); });
+    } else if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, unnormalized)) {
+        std::erase_if(modes, [&](const ImageResource& mode) { return !unnormalized(mode); });
     }
     return modes;
 }
@@ -3452,7 +3456,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     if (decoded.mipCount > (image.mipMode == ImageMipMode::DynamicStorage ? RuntimeAbi::StorageMipSlots : 1u)) return reject(PoisonReason::InvalidFormat, "runtime storage image mip capacity exceeded");
     if ((descriptorImageSwizzle(descriptor) & 06666u) == 0u && !decoded.fmask && !decoded.depthBits && decoded.conversionFormat == IrBufferFormat::Invalid && !decoded.srgbDecode) {
         for (std::uint32_t index = 0u; index < modes.size(); ++index) {
-            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass) {
+            if (modes[index].constantSwizzle && modes[index].numericClass == decoded.numericClass && !image.cubeTexelOffsetsOnly) {
                 result.mode = index;
                 return result;
             }
@@ -3463,7 +3467,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
     }
     for (std::uint32_t index = 0u; index < modes.size(); ++index) {
         const auto& mode = modes[index];
-        if (mode.constantSwizzle) continue;
+        if (mode.constantSwizzle || (image.cubeTexelOffsetsOnly && !mode.cube)) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
         if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
@@ -3471,7 +3475,8 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         }
     }
     if (image.dimension == RdnaImageDimension::Dim1D && decoded.dimension != RdnaImageDimension::Dim1D) return reject(PoisonReason::Dimension, "image address has too few coordinate components");
-    if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample without VK_KHR_maintenance8 and shaderImageGatherExtended");
+    if (image.cubeTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample or gather with a texel offset that is not a constant takes only cube images, whose texel offsets RDNA2 ignores, without VK_KHR_maintenance8 and shaderImageGatherExtended");
+    if (image.foldTexelOffsetsOnly) return reject(PoisonReason::UnsupportedOperation, "image sample with a texel offset that is not a constant takes only images an unnormalized S# can sample or cube images without VK_KHR_maintenance8 and shaderImageGatherExtended");
     const auto describe = [](IrTextureNumericClass numeric, RdnaImageDimension dimension, IrBufferFormat conversion, IrBufferFormat packed, bool cube, bool depthBits, bool depthUnorm16, bool srgb) {
         return "{class " + std::to_string(static_cast<int>(numeric)) + ", dim " + std::to_string(static_cast<int>(dimension)) + ", conversion " + std::to_string(static_cast<int>(conversion)) + ", packed " + std::to_string(static_cast<int>(packed)) + ", cube " + std::to_string(cube) + ", depthBits " + std::to_string(depthBits) + ", unorm16 " + std::to_string(depthUnorm16) + ", srgb " + std::to_string(srgb) + "}";
     };

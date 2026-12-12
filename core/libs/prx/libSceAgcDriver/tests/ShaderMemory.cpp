@@ -11911,6 +11911,32 @@ void verifyUnnormalizedSamplers() {
         const auto masks = sampleMasks(recompile(computed, userData(normalized), 0u, true).spirv.Words());
         require(!masks.empty() && std::ranges::all_of(masks, [](std::uint32_t mask) { return (mask & spv::ImageOperandsOffsetMask) != 0u; }), "unnormalized texel offsets: a normalized computed offset lost its Offset operand");
     }
+    const auto offsetOperands = [](std::span<const std::uint32_t> words) {
+        std::uint32_t accesses = 0u;
+        std::uint32_t offsets = 0u;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "cube texel offsets: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            const std::size_t mask = op == spv::OpImageSampleExplicitLod ? 5u : op == spv::OpImageGather ? 6u : 0u;
+            if (mask != 0u) {
+                ++accesses;
+                if (count > mask && (words[cursor + mask] & (spv::ImageOperandsOffsetMask | spv::ImageOperandsConstOffsetMask)) != 0u) ++offsets;
+            }
+            cursor += count;
+        }
+        return std::pair{accesses, offsets};
+    };
+    const auto cubeSample = offsetProgram(0xf0dc0f18u, 0x100u, 0u);
+    const auto cube = recompile(cubeSample, imageData(normalized, TypeCube, Format8888UNorm, 5u));
+    const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
+    require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
+    expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
+    auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
+    lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
+    for (const auto& sampler : {normalized, unnormalized}) {
+        expectFailure([&] { static_cast<void>(recompile(lineSampleGather, imageData(sampler, Type1D, Format8888UNorm, 0u))); }, "texel offset that is not a constant", "cube texel offsets: a computed offset through a 1D T#, whose S# also serves a gather, was accepted without maintenance8");
+    }
 
     const auto gradient = program(0xf0880f08u);
     const auto gradientAddress = nextAddress += 0x1000u;

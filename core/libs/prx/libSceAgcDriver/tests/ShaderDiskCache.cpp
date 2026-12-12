@@ -378,6 +378,7 @@ CompiledVariant sampleVariant() {
     image.dimensionQueryOnly = false;
     image.sampledOnly = false;
     image.foldTexelOffsetsOnly = true;
+    image.cubeTexelOffsetsOnly = true;
     image.remappedDepth1D = true;
     image.gathered = true;
     image.layerRowsCompatible = false;
