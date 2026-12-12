@@ -16,6 +16,12 @@ using namespace Jsc::WtfAbi;
 
 namespace {
 
+struct BorrowedString {
+    String value;
+    explicit BorrowedString(StringImpl* impl) : value{impl} {}
+    ~BorrowedString() { value.Release(); }
+};
+
 void Check(bool value, int line) {
     if (!value) {
         std::fprintf(stderr, "Inspector lineEndings check failed at line %d\n", line);
@@ -77,16 +83,16 @@ Result Call(const String& string) {
 
 Result Call8(const std::string& text) {
     StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), StringImplFlag8Bit};
-    const String string{&impl};
-    const Result result = Call(string);
+    BorrowedString string{&impl};
+    const Result result = Call(string.value);
     Require(impl.refCount == 2);
     return result;
 }
 
 Result Call16(const std::u16string& text) {
     StringImpl impl{2, static_cast<unsigned>(text.size()), text.data(), 0};
-    const String string{&impl};
-    return Call(string);
+    BorrowedString string{&impl};
+    return Call(string.value);
 }
 
 std::string Lines(unsigned count) {
@@ -152,24 +158,24 @@ void TestCapacity() {
 void TestFailures() {
     const std::string text = "a\nb";
     StringImpl impl{2, 3, text.data(), StringImplFlag8Bit};
-    const String string{&impl};
+    BorrowedString string{&impl};
     SizeVector vector = Garbage();
 
-    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(nullptr, &string); }));
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(nullptr, &string.value); }));
     Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, nullptr); }));
 
     StringImpl missing{2, 3, nullptr, StringImplFlag8Bit};
-    const String missingString{&missing};
-    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &missingString); }));
+    BorrowedString missingString{&missing};
+    Require(Throws<std::invalid_argument>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &missingString.value); }));
 
     const unsigned allocations = allocateCalls;
     failNext = true;
-    Require(Throws<std::bad_alloc>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string); }));
+    Require(Throws<std::bad_alloc>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value); }));
     Require(allocateCalls == allocations + 1);
     Require(vector.buffer == Garbage().buffer && vector.capacity == 77 && vector.size == 99);
 
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
-    Require(Throws<std::runtime_error>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string); }));
+    Require(Throws<std::runtime_error>([&] { _ZN9Inspector22ContentSearchUtilities11lineEndingsERKN3WTF6StringE(&vector, &string.value); }));
     Require(allocateCalls == allocations + 1);
     Require(vector.buffer == Garbage().buffer && vector.capacity == 77 && vector.size == 99);
     RegisterPersistenceAllocator_nid_no_patch(&allocator);
