@@ -3858,10 +3858,14 @@ float APS5_VABI coshf_nid_postfix(float x) {
     const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
     if (magnitude >= 0x7f800000u) return x * x;
     const float absolute = std::fabs(x);
+    if (magnitude < 0x39800000u) {
+        const volatile float sum = 1.0f + (magnitude < 0x33000000u ? absolute : SinhfExpm1(absolute));
+        static_cast<void>(sum);
+        return 1.0f;
+    }
     if (magnitude < 0x3eb17218u) {
         const float t = SinhfExpm1(absolute);
         const float w = 1.0f + t;
-        if (magnitude < 0x39800000u) return 1.0f;
         return 1.0f + (t * t) / (w + w);
     }
     if (magnitude < 0x41100000u) {
