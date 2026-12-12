@@ -304,7 +304,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         return InputWriteResult{observeInputStore(path, {index.stamp, index.size}, false)};
     };
     const auto computeKey = compute ? ComputeKey{compute->id, compute->output, compute->pushConstants} : ComputeKey{};
-    if (compute && index.compute.contains(computeKey)) return duplicate();
+    const bool addCompute = compute && !index.compute.contains(computeKey);
     const auto recipe = graphics ? PipelineInputRecipeId(graphics->recipe) : PipelineInputId{};
     const bool addGraphics = graphics && !index.graphics.contains({graphics->id, recipe});
     const auto recordedGraphics = index.graphicsByRecipe.find(recipe);
@@ -313,7 +313,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         return refuse("a draw's stage inputs exceeded the pipeline input limit");
     }
     const bool firstPipeline = (addGraphics && graphicsCount == 0) ||
-        (compute && !index.computePipelines.contains({compute->output, compute->pushConstants}));
+        (addCompute && !index.computePipelines.contains({compute->output, compute->pushConstants}));
     std::vector<std::vector<std::byte>> records;
     std::vector<const PipelineInputRequest*> additions;
     bool firstModule = false;
@@ -338,10 +338,10 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     })) {
         return refuse("a graphics recipe refers to a stage input the writer did not store");
     }
-    if (additions.empty() && !compute && !addGraphics) return duplicate();
+    if (additions.empty() && !addCompute && !addGraphics) return duplicate();
     if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader());
     for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
-    if (compute) records.push_back(EncodePipelineInputCompute(*compute));
+    if (addCompute) records.push_back(EncodePipelineInputCompute(*compute));
     if (addGraphics) records.push_back(EncodePipelineInputGraphics(*graphics));
     std::uint64_t bytesToWrite = 0;
     for (const auto& record : records) bytesToWrite += record.size();
@@ -368,7 +368,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         index.requests.insert(requestKey(*request));
         ++index.requestsByModule[request->output];
     }
-    if (compute) {
+    if (addCompute) {
         index.compute.insert(computeKey);
         index.computePipelines.emplace(compute->output, compute->pushConstants);
     }

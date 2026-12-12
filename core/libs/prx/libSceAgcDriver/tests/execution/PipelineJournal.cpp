@@ -1540,6 +1540,22 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                {
+                    auto foreign = input;
+                    ++foreign.sourceVersion;
+                    std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
+                        rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    }
+                    rewritten.close();
+                    Require(rewritten.good(), "could not rewrite the input store with another source version's request");
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, true));
+                FlushPipelineInputs();
+                const auto current = ReadPipelineInputs(path);
+                Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
+                        std::ranges::count(current.requests, input.sourceVersion, &PipelineInputRequest::sourceVersion) == 1,
+                        "a compute pipeline already in the store did not record its current source version's request");
                 Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
                 device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
                 device->WaitIdle();
