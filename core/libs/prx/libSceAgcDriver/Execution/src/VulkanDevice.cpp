@@ -3119,6 +3119,10 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
                     } else {
                         for (const auto& line : DeviceFaultReport(device, faultInfo, queue, checkpointData, submitSerial, &AgcDriver::SubmissionSnapshots::DeviceSnapshots(), bracket, AgcDriver::FaultTokenRing::Instance())) std::fprintf(stderr, "%s\n", line.c_str());
                     }
+                    if (owner->recorder != nullptr && AgcDriver::DeviceFaultEffectiveBracket(queue, checkpointData, submitSerial, &AgcDriver::SubmissionSnapshots::DeviceSnapshots(), bracket, AgcDriver::FaultTokenRing::Instance()).submitSerial == 0) {
+                        const auto& recorder = *owner->recorder;
+                        for (const auto& line : AgcDriver::DeviceFaultLastWorkLines(AgcDriver::FaultTokenRing::Instance(), recorder.FaultBatchProgress(), recorder.Id())) std::fprintf(stderr, "%s\n", line.c_str());
+                    }
                     const VkQueue extraQueues[] = {present, settle, sparse};
                     for (VkQueue extra : extraQueues) {
                         if (extra == VK_NULL_HANDLE || extra == queue) continue;
@@ -7178,51 +7182,52 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     if (reportingDispatch) recorder.NoteGuestWork(commands);
     const auto gpuTiming = recorder.BeginGpuTiming(record.programAddress != 0 ? record.programAddress : record.shader->program->variantId);
     AgcDriver::FaultToken faultToken = 0;
-    if (state->checkpointMarker != nullptr || state->bufferMarker != nullptr) {
+    static const bool dispatchFaultTokens = std::getenv("APS5_GPU_CHECKPOINTS") != nullptr;
+    if (dispatchFaultTokens) {
         faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken != 0) {
             if (checkedArguments.expired()) LostDeviceCheckedDispatchArguments::Instance().Clear(faultToken);
             else LostDeviceCheckedDispatchArguments::Instance().Note(faultToken, std::move(checkedArguments));
-            if (auto* entry = AgcDriver::FaultTokenRing::Instance().Mutable(faultToken)) {
-                entry->submitSerial = recorder.OpenSerial();
-                entry->programAddress = record.programAddress;
-                entry->variantId = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0;
-                entry->stage = static_cast<std::uint32_t>(AgcDriver::FaultStage::compute);
-                entry->argBuffer = 0;
-                entry->argOffset = 0;
-                entry->argStride = 0;
-                entry->argCount = 0;
-                for (auto& word : entry->argWords) word = 0;
-                if (record.arguments != 0) {
-                    entry->argBuffer = record.arguments;
-                    entry->argOffset = 0;
-                    std::array<std::uint32_t, 3> groups{};
-                    entry->argStride = static_cast<std::uint32_t>(sizeof(groups));
-                    try {
-                        GuestMemory::ReadCommittedUnsynced(record.arguments, std::as_writable_bytes(std::span(groups)));
-                        entry->argWords[0] = groups[0];
-                        entry->argWords[1] = groups[1];
-                        entry->argWords[2] = groups[2];
-                        entry->argCount = static_cast<std::uint32_t>(groups.size());
-                    } catch (...) {
-                        entry->argCount = 0;
-                    }
-                } else if (record.cpuArguments != 0) {
-                    constexpr std::uint32_t groupDwords = 3;
-                    entry->argBuffer = record.cpuArguments;
-                    entry->argOffset = 0;
-                    entry->argStride = static_cast<std::uint32_t>(sizeof(std::uint32_t) * groupDwords);
-                    entry->argWords[0] = record.x;
-                    entry->argWords[1] = record.y;
-                    entry->argWords[2] = record.z;
-                    entry->argCount = groupDwords;
+            AgcDriver::FaultTokenEntry entry;
+            entry.submitSerial = recorder.OpenSerial();
+            entry.programAddress = record.programAddress;
+            entry.variantId = record.shader != nullptr && record.shader->program != nullptr ? record.shader->program->variantId : 0;
+            entry.stage = static_cast<std::uint32_t>(AgcDriver::FaultStage::compute);
+            entry.queue = GuestMemory::GpuLockThreadTag();
+            entry.recorderId = recorder.Id();
+            entry.argBuffer = 0;
+            entry.argOffset = 0;
+            entry.argStride = 0;
+            entry.argCount = 0;
+            for (auto& word : entry.argWords) word = 0;
+            if (record.arguments != 0) {
+                entry.argBuffer = record.arguments;
+                entry.argOffset = 0;
+                std::array<std::uint32_t, 3> groups{};
+                entry.argStride = static_cast<std::uint32_t>(sizeof(groups));
+                try {
+                    GuestMemory::ReadCommittedUnsynced(record.arguments, std::as_writable_bytes(std::span(groups)));
+                    entry.argWords[0] = groups[0];
+                    entry.argWords[1] = groups[1];
+                    entry.argWords[2] = groups[2];
+                    entry.argCount = static_cast<std::uint32_t>(groups.size());
+                } catch (...) {
+                    entry.argCount = 0;
                 }
-                if (split) std::snprintf(entry->desc, sizeof(entry->desc), "split part, slice at group %u", splitSlice->groupBase);
-                else if (record.arguments != 0) std::snprintf(entry->desc, sizeof(entry->desc), "dispatch indirect");
-                else std::snprintf(entry->desc, sizeof(entry->desc), "dispatch %ux%ux%u", record.x, record.y, record.z);
-                recorder.NoteFaultToken(faultToken);
-                std::atomic_ref<AgcDriver::FaultToken>(entry->token).store(faultToken, std::memory_order_release);
+            } else if (record.cpuArguments != 0) {
+                constexpr std::uint32_t groupDwords = 3;
+                entry.argBuffer = record.cpuArguments;
+                entry.argOffset = 0;
+                entry.argStride = static_cast<std::uint32_t>(sizeof(std::uint32_t) * groupDwords);
+                entry.argWords[0] = record.x;
+                entry.argWords[1] = record.y;
+                entry.argWords[2] = record.z;
+                entry.argCount = groupDwords;
             }
+            if (split) std::snprintf(entry.desc, sizeof(entry.desc), "split part, slice at group %u", splitSlice->groupBase);
+            else if (record.arguments != 0) std::snprintf(entry.desc, sizeof(entry.desc), "dispatch indirect");
+            else std::snprintf(entry.desc, sizeof(entry.desc), "dispatch %ux%ux%u", record.x, record.y, record.z);
+            if (AgcDriver::FaultTokenRing::Instance().Publish(faultToken, entry)) recorder.NoteFaultToken(faultToken);
         }
     }
     if (state->checkpointMarker != nullptr) {

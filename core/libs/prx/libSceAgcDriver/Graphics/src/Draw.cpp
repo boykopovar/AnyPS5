@@ -86,40 +86,40 @@ void noteDrawFaultToken(const Context& context, Recorder& recorder, VkCommandBuf
         if (queue != 0) return;
         const auto faultToken = AgcDriver::FaultTokenRing::Instance().Claim();
         if (faultToken == 0) return;
-        if (auto* entry = AgcDriver::FaultTokenRing::Instance().Mutable(faultToken)) {
-            entry->submitSerial = recorder.OpenSerial();
-            entry->programAddress = 0;
-            std::uint64_t variant = 0;
-            for (const auto& shader : shaders) {
-                if (shader.program != nullptr && (variant == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) variant = shader.program->variantId;
-            }
-            entry->variantId = variant;
-            entry->stage = stage;
-            entry->argBuffer = 0;
-            entry->argOffset = 0;
-            entry->argStride = 0;
-            entry->argCount = 0;
-            for (auto& word : entry->argWords) word = 0;
-            if (args != nullptr) {
-                entry->argBuffer = args->arguments;
-                entry->argOffset = 0;
-                entry->argStride = args->stride;
-                try {
-                    constexpr std::uint32_t argWordLimit = 4;
-                    const auto first = Pm4::ReadDrawArgumentsUnsynced(*args, 0);
-                    entry->argWords[0] = first.count;
-                    entry->argWords[1] = first.instances;
-                    entry->argWords[2] = first.firstVertexOrIndex;
-                    entry->argWords[3] = draw.indexed ? first.vertexOffset : first.firstInstance;
-                    entry->argCount = argWordLimit;
-                } catch (...) {
-                    entry->argCount = 0;
-                }
-            }
-            std::snprintf(entry->desc, sizeof(entry->desc), "draw%s%s c=%u i=%u", draw.indexed ? " indexed" : "", args != nullptr ? " indirect" : "", draw.indexCount, draw.instanceCount);
-            recorder.NoteFaultToken(faultToken);
-            std::atomic_ref<AgcDriver::FaultToken>(entry->token).store(faultToken, std::memory_order_release);
+        AgcDriver::FaultTokenEntry entry;
+        entry.submitSerial = recorder.OpenSerial();
+        entry.programAddress = 0;
+        std::uint64_t variant = 0;
+        for (const auto& shader : shaders) {
+            if (shader.program != nullptr && (variant == 0 || shader.stage == ShaderRecompiler::ShaderStage::Fragment)) variant = shader.program->variantId;
         }
+        entry.variantId = variant;
+        entry.stage = stage;
+        entry.queue = queue;
+        entry.recorderId = recorder.Id();
+        entry.argBuffer = 0;
+        entry.argOffset = 0;
+        entry.argStride = 0;
+        entry.argCount = 0;
+        for (auto& word : entry.argWords) word = 0;
+        if (args != nullptr) {
+            entry.argBuffer = args->arguments;
+            entry.argOffset = 0;
+            entry.argStride = args->stride;
+            try {
+                constexpr std::uint32_t argWordLimit = 4;
+                const auto first = Pm4::ReadDrawArgumentsUnsynced(*args, 0);
+                entry.argWords[0] = first.count;
+                entry.argWords[1] = first.instances;
+                entry.argWords[2] = first.firstVertexOrIndex;
+                entry.argWords[3] = draw.indexed ? first.vertexOffset : first.firstInstance;
+                entry.argCount = argWordLimit;
+            } catch (...) {
+                entry.argCount = 0;
+            }
+        }
+        std::snprintf(entry.desc, sizeof(entry.desc), "draw%s%s c=%u i=%u", draw.indexed ? " indexed" : "", args != nullptr ? " indirect" : "", draw.indexCount, draw.instanceCount);
+        if (AgcDriver::FaultTokenRing::Instance().Publish(faultToken, entry)) recorder.NoteFaultToken(faultToken);
         WriteCheckpointMarker(context, commands, faultToken, queue);
         WriteNvCheckpointToken(context, commands, faultToken, queue);
     } catch (...) {
