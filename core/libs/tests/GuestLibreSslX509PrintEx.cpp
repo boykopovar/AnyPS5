@@ -206,6 +206,8 @@ constexpr unsigned char OidRsaEncryption[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d
 constexpr unsigned char OidEcPublicKey[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
 constexpr unsigned char OidPrime256v1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 constexpr unsigned char OidSecp224k1[] = {0x2b, 0x81, 0x04, 0x00, 0x20};
+constexpr unsigned char OidDsaEncryption[] = {0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01};
+constexpr unsigned char OidDhKeyAgreement[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x03, 0x01};
 constexpr unsigned char OidDsaWithSha1[] = {0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x03};
 constexpr unsigned char OidDsaWithSha256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x02};
 constexpr unsigned char OidRsaSsaPss[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a};
@@ -556,6 +558,66 @@ void CheckDsaSignature() {
     Require(printed == expectedDsa256, "DSA-SHA256 DER signature r/s literal mismatch");
 }
 
+void CheckRsaPssSignature() {
+    CertificateFixture fixture;
+    std::memcpy(fixture.sigAlgOid, OidRsaSsaPss, sizeof(OidRsaSsaPss));
+    fixture.sigAlgObj.length = sizeof(OidRsaSsaPss);
+    CaptureBio bio;
+    const std::uint64_t sigOnly =
+        X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial | X509FlagNoSigName |
+        X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject | X509FlagNoPubkey |
+        X509FlagNoExtensions | X509FlagNoAux;
+    const std::uint64_t nameOnly = (sigOnly & ~X509FlagNoSigName) | X509FlagNoSigDump;
+    const std::string invalidLine = "    Signature Algorithm: rsassaPss (INVALID PSS PARAMETERS)\n";
+    const std::string dump =
+        "\n"
+        "         30:45:02:21:00:83:08:a4:a1:7a:2e:64:c3:69:09:5e:fa:fd:\n"
+        "         74:6f\n";
+
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + dump, "RSA-PSS null parameter dump mismatch");
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
+    Require(printed == invalidLine, "RSA-PSS null parameter name mismatch");
+
+    TestAsn1Type nullParam{5, 0, nullptr};
+    fixture.sigAlg.parameter = &nullParam;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + dump, "RSA-PSS NULL-type parameter mismatch");
+    TestAsn1Type oidParam{6, 0, &fixture.sigAlgObj};
+    fixture.sigAlg.parameter = &oidParam;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
+    Require(printed == invalidLine, "RSA-PSS OID-type parameter mismatch");
+
+    fixture.signature.length = 0;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + "\n", "RSA-PSS empty signature mismatch");
+    fixture.signature.length = sizeof(SignatureBytes);
+
+    fixture.sigAlg.parameter = nullptr;
+    std::string expectedFull = ExpectedRsaFull();
+    const std::string rsaName = "sha256WithRSAEncryption";
+    const std::size_t header = expectedFull.find(rsaName);
+    Require(header != std::string::npos);
+    expectedFull.replace(header, rsaName.size(), "rsassaPss (INVALID PSS PARAMETERS)");
+    const std::size_t trailing = expectedFull.find(rsaName);
+    Require(trailing != std::string::npos);
+    expectedFull.replace(trailing, rsaName.size(), "rsassaPss (INVALID PSS PARAMETERS)\n");
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
+    Require(printed == expectedFull, "RSA-PSS full certificate mismatch");
+
+    Asn1String sequence{0, 16, nullptr, 0};
+    TestAsn1Type sequenceParam{16, 0, &sequence};
+    fixture.sigAlg.parameter = &sequenceParam;
+    RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly); }, "RSA-PSS SEQUENCE parameters");
+    Require(liveBlocks == 0);
+}
+
 void CheckFlagsAndNameFormats() {
     CertificateFixture fixture;
     CaptureBio bio;
@@ -693,6 +755,29 @@ void CheckSerialVersionTimeAndUnloadableKey() {
         "            Public Key Algorithm: rsaEncryption\n"
         "            Unable to load Public Key\n");
 
+    const struct {
+        const unsigned char* oid;
+        std::size_t length;
+        const char* name;
+    } nullKeyAlgs[] = {
+        {OidDsaEncryption, sizeof(OidDsaEncryption), "dsaEncryption"},
+        {OidDhKeyAgreement, sizeof(OidDhKeyAgreement), "dhKeyAgreement"},
+        {OidRsaEncryption, sizeof(OidRsaEncryption), "rsaEncryption"},
+        {OidEcPublicKey, sizeof(OidEcPublicKey), "id-ecPublicKey"},
+    };
+    for (const auto& alg : nullKeyAlgs) {
+        CertificateFixture nullKey;
+        std::memcpy(nullKey.pubKeyAlgOid, alg.oid, alg.length);
+        nullKey.pubAlgObj.length = static_cast<int>(alg.length);
+        nullKey.pubkey.publicKey = nullptr;
+        nullKey.pubkey.pkey = nullptr;
+        printed.clear();
+        Require(X509_print_ex_nid_postfix(&bio.bio, &nullKey.cert, X509FlagCompat, pubOnly) == 1);
+        Require(printed ==
+            std::string("        Subject Public Key Info:\n            Public Key Algorithm: ") + alg.name +
+            "\n            Unable to load Public Key\n");
+    }
+
     fixture.notAfter.length = 2;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoSerial) == 0);
@@ -812,12 +897,6 @@ void CheckErrorsAndGuardPages() {
         CertificateFixture bad;
         bad.info.key = nullptr;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null pubkey");
-    }
-    {
-        CertificateFixture bad;
-        std::memcpy(bad.sigAlgOid, OidRsaSsaPss, sizeof(OidRsaSsaPss));
-        bad.sigAlgObj.length = sizeof(OidRsaSsaPss);
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "RSA-PSS");
     }
 
 #ifdef _WIN32
@@ -944,6 +1023,7 @@ int main() {
     CheckFullRsaAndAttachedPkey();
     CheckEcCertificate();
     CheckDsaSignature();
+    CheckRsaPssSignature();
     CheckFlagsAndNameFormats();
     CheckSerialVersionTimeAndUnloadableKey();
     CheckErrorsAndGuardPages();

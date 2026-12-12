@@ -172,7 +172,7 @@ void CheckHeadroomIsReadLive() {
         const CompileBudget::Hold hold(budget, 1);
         secondRan = true;
     });
-    std::this_thread::sleep_for(50ms);
+    while (budget.Waiting() == 0 && !secondRan) std::this_thread::sleep_for(1ms);
     const bool early = secondRan;
     free = 10 * GiB;
     for (int waited = 0; waited < 2000 && !secondRan; ++waited) std::this_thread::sleep_for(1ms);
@@ -474,11 +474,12 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
         const CompileMemory::Background admission(memory, Module / 2);
         admitted = admission.Admitted();
     });
-    std::this_thread::sleep_for(50ms);
+    const bool reached = Eventually([&] { return memory.BackgroundWaiting() == 1 || admitted.load(); });
     const bool early = admitted.load();
     releaseForeground = true;
     foreground.join();
     background.join();
+    Require(reached, "the background compile never reached admission");
     Require(!early, "a background compile that fits beside a foreground compile only by using the reserve started");
     Require(admitted.load(), "a background compile that leaves the reserve once the foreground compile ended was not admitted");
 }
@@ -507,11 +508,12 @@ void CheckBackgroundWaitsForForeground() {
         const CompileMemory::Background admission(memory, Module);
         admitted = admission.Admitted();
     });
-    std::this_thread::sleep_for(50ms);
+    const bool reached = Eventually([&] { return memory.BackgroundWaiting() == 1 || admitted.load(); });
     const bool early = admitted.load();
     releaseForeground = true;
     foreground.join();
     background.join();
+    Require(reached, "the background compile never reached admission");
     Require(!early, "a background compile started while a foreground compile held the headroom it needed");
     Require(admitted.load(), "a background compile that fits once the foreground compile ended was not admitted");
 }
@@ -526,10 +528,11 @@ void CheckBackgroundWaitsForHeadroom() {
         const CompileMemory::Background admission(memory, Module);
         admitted = admission.Admitted();
     });
-    std::this_thread::sleep_for(30ms);
+    const bool reached = Eventually([&] { return memory.BackgroundWaiting() == 1 || admitted.load(); });
     const bool early = admitted.load();
     headroom = ModuleCost * 2;
     second.join();
+    Require(reached, "the second background compile never reached admission");
     Require(!early, "a second background compile started without headroom for both");
     Require(admitted.load(), "a background compile was not admitted once the headroom grew");
 }
