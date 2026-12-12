@@ -721,7 +721,10 @@ In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content chang
 retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
 outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
 fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
-noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps. Use
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps.
+Candidate failures and errors come first, with changed or newly observed outcomes before unchanged ones.
+Other state changes follow, then remaining observations. Names break ties. This order does not establish
+a regression when the contexts differ. Use
 `--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts
