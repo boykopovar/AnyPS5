@@ -249,7 +249,7 @@ private:
     std::size_t size;
 };
 
-std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
+std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path, std::uint64_t expectedBytes = 0) {
 #ifdef _WIN32
     std::error_code error;
     const auto filename = NativeCachePath_nid_no_patch(path, error);
@@ -257,7 +257,8 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
     const HANDLE file = CreateFileW(filename.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return nullptr;
     LARGE_INTEGER length{};
-    if (!GetFileSizeEx(file, &length) || length.QuadPart <= 0 || static_cast<unsigned long long>(length.QuadPart) > std::numeric_limits<std::size_t>::max()) {
+    if (!GetFileSizeEx(file, &length) || length.QuadPart <= 0 || static_cast<unsigned long long>(length.QuadPart) > std::numeric_limits<std::size_t>::max() ||
+        (expectedBytes != 0 && static_cast<std::uint64_t>(length.QuadPart) != expectedBytes)) {
         CloseHandle(file);
         return nullptr;
     }
@@ -278,7 +279,7 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
     if (descriptor < 0) return nullptr;
     struct stat status{};
     void* data = MAP_FAILED;
-    if (fstat(descriptor, &status) == 0 && status.st_size > 0) data = mmap(nullptr, static_cast<std::size_t>(status.st_size), PROT_READ, MAP_PRIVATE, descriptor, 0);
+    if (fstat(descriptor, &status) == 0 && status.st_size > 0 && (expectedBytes == 0 || static_cast<std::uint64_t>(status.st_size) == expectedBytes)) data = mmap(nullptr, static_cast<std::size_t>(status.st_size), PROT_READ, MAP_PRIVATE, descriptor, 0);
     close(descriptor);
     if (data == MAP_FAILED) return nullptr;
     try {
@@ -2027,14 +2028,15 @@ private:
         std::error_code sizeError;
         const auto size = expectedBytes != 0 ? std::filesystem::file_size(directory / name, sizeError) : 0;
         const bool sized = expectedBytes == 0 || sizeError || size == expectedBytes;
+        const bool readable = sized && !sizeError;
         if (!sized) {
             const auto failures = failureCount.fetch_add(1, std::memory_order_relaxed);
             if (failures < 8) std::fprintf(stderr, "[shader-disk-cache] rejected %s (%llu bytes): its module needs %llu bytes; recompiling\n", name.c_str(), static_cast<unsigned long long>(size), static_cast<unsigned long long>(expectedBytes));
-        } else if (auto mapped = MapFile(directory / name)) {
+        } else if (auto mapped = readable ? MapFile(directory / name, expectedBytes) : nullptr) {
             bytes = mapped->Bytes();
             owner = std::move(mapped);
         }
-        const bool present = sized && (owner != nullptr || ReadWholeFile(directory / name, file));
+        const bool present = readable && (owner != nullptr || ReadWholeFile(directory / name, file, expectedBytes));
         if (owner == nullptr) bytes = file;
         if (sized && !present) {
             missCount.fetch_add(1, std::memory_order_relaxed);
