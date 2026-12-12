@@ -28,6 +28,7 @@ float SonyStrtofHost_nid_no_patch(const char* str, char** end);
 long double SonyStrtoldHost_nid_no_patch(const char* str, char** end);
 long long SonyStrtollHost_nid_no_patch(const char* str, char** end, int base);
 unsigned long long SonyStrtoullHost_nid_no_patch(const char* str, char** end, int base);
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine);
 extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 extern "C" int WideToMultibyteChecked_nid_no_patch(std::size_t* result, char* destination, std::size_t capacity, const std::uint16_t* source, std::size_t limit);
