@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
@@ -9866,6 +9867,7 @@ struct ModuleShape {
     bool terminateInvocation = false;
     bool omitTerminateExtension = false;
     bool noPosition = false;
+    std::vector<ShaderRecompiler::PipelineSpecializationConstant> specialization;
 };
 
 void emit(std::vector<std::uint32_t>& out, spv::Op op, std::initializer_list<std::uint32_t> operands) {
@@ -9896,6 +9898,11 @@ std::vector<std::uint32_t> makeModule(const ModuleShape& shape) {
     emit(declarations, spv::OpTypeFloat, {floatType, 32});
     emit(declarations, spv::OpTypeVector, {vectorType, floatType, 4});
     emit(declarations, spv::OpTypeInt, {uintType, 32, 0});
+    for (const auto& constant : shape.specialization) {
+        const auto specialized = id();
+        emit(declarations, spv::OpSpecConstant, {uintType, specialized, constant.value});
+        emit(annotations, spv::OpDecorate, {specialized, spv::DecorationSpecId, constant.id});
+    }
     emit(declarations, spv::OpTypePointer, {outputPointer, spv::StorageClassOutput, vectorType});
     emit(declarations, spv::OpVariable, {outputPointer, output, spv::StorageClassOutput});
     if (shape.parameterOutput) {
@@ -15814,6 +15821,201 @@ void pipelineStoreTouchTests() {
     Require(mock.live == 0, "pipeline store touch tests leaked Vulkan objects");
 }
 
+void pipelineIdentityClampTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 411;
+    fragment.variantId = 412;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State built{};
+    built.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    built.depthTest = true;
+    built.depthCompare = VK_COMPARE_OP_LESS;
+    built.depthBias = true;
+    built.depthBiasConstant = 4.0f;
+    built.depthBiasClamp = 0.5f;
+    auto served = built;
+    served.depthBiasClamp = 1.0f;
+    const auto builtId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    const auto servedId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    Require(std::string_view(builtId.data()) != std::string_view(servedId.data()), "two depth bias clamps gave one pipeline ID");
+    bool created = false;
+    {
+        const auto first = CachedPipeline(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(created, "the first draw did not build its pipeline");
+        const auto second = CachedPipeline(context, served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(!created && second == first, "a draw that differs only in its depth bias clamp did not share the stored pipeline");
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-clamp] built %s served %s\n", builtId.data(), servedId.data());
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    ClearCachedPipelines(context.device);
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "pipeline identity clamp tests leaked Vulkan objects");
+}
+
+void pipelineIdentityDeferredClampTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 421;
+    fragment.variantId = 422;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State built{};
+    built.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    built.depthTest = true;
+    built.depthCompare = VK_COMPARE_OP_LESS;
+    built.depthBias = true;
+    built.depthBiasConstant = 4.0f;
+    built.depthBiasClamp = 0.5f;
+    auto served = built;
+    served.depthBiasClamp = 1.0f;
+    const auto builtId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    const auto servedId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    Require(std::string_view(builtId.data()) != std::string_view(servedId.data()), "two depth bias clamps gave one pipeline ID");
+    Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    Require(ResidentPipelineOrDeferredBuild(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr) == nullptr, "a cold deferred pipeline was returned before its build");
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    Require(ResidentPipelineOrDeferredBuild(context, served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr) == nullptr, "a draw that differs only in its depth bias clamp was served before the queued build finished");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    std::shared_ptr<Pipeline> resident;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while ((resident = ResidentPipelineOrDeferredBuild(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr)) == nullptr) {
+        Require(std::chrono::steady_clock::now() < deadline, "a deferred pipeline build never became resident");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-clamp] built %s served %s\n", builtId.data(), servedId.data());
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    ClearCachedPipelines(context.device);
+    ClearPipelineLibraries(context.device);
+    resident.reset();
+    Require(mock.live == 0, "deferred pipeline identity clamp tests leaked Vulkan objects");
+}
+
+void pipelineIdentityReplayWaitTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-identity-wait-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 431;
+    fragment.variantId = 432;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0003ull;
+    {
+        auto absent = StartPipelineJournalReplay(context, fingerprint, {});
+        Require(absent != nullptr, "the first replay did not start");
+        absent->Wait();
+    }
+    static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
+    FlushPipelineJournal();
+    ClearCachedPipelines(context.device);
+    Require(PipelineStoreTotals().cached == 0, "clearing the device left pipelines in the store");
+    const auto id = GraphicsPipelineId(MakeGraphicsPipelineRecipe(State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-wait] replay %s\n", id.data());
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    auto replay = StartPipelineJournalReplay(context, fingerprint, {});
+    Require(replay != nullptr, "the replay did not start");
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::shared_ptr<Pipeline> joined;
+    std::thread draw([&] { joined = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    draw.join();
+    replay->Wait();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+    }
+    Require(joined != nullptr && PipelineStoreTotals().cached == 1, "the draw did not share the replayed pipeline");
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-wait] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    joined.reset();
+    replay.reset();
+    ClearCachedPipelines(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    Require(mock.live == 0, "pipeline identity replay wait tests leaked Vulkan objects");
+}
+
 // A journal longer than the store's starting bound: 1032 recorded pipelines replayed into an empty
 // store all stay resident (the replay grows the bound instead of dropping what does not fit).
 void pipelineStoreReplayGrowthTests() {
@@ -15977,7 +16179,7 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
-void pipelineJournalTests(bool longPath = false, bool extended = false) {
+void pipelineJournalTests(bool longPath = false, bool extended = false, bool privateGraphics = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-mock-" + std::to_string(std::random_device{}()));
@@ -16382,14 +16584,20 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             ++computeCalls;
             received = shader;
             receivedPush = pushConstants;
-            return true;
+            return PipelineReplayOutcome::Built;
         }};
+        const auto createdBeforeReplay = mock.pipelineCreateCount;
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
+        if (privateGraphics) {
+            Require(mock.pipelineCreateCount == createdBeforeReplay + 1 && PipelineStoreTotals().cached == storeBefore.cached, "the replay did not build a private graphics pipeline");
+            Require(totals.replayRejected == 1 && totals.replayPresent == 0 && totals.replayedGraphics == 0 && totals.replayFailed == 0, "a private graphics replay must count as rejected");
+            return;
+        }
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
         replayedComputeIdentityLow = received.Identity().low;
@@ -17112,6 +17320,176 @@ void commandStateTests() {
     statePipelines.clear();
 }
 
+std::uint64_t specializationTraceHash(std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> constants) {
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    for (const auto& [id, value] : constants) {
+        for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{value}}) hash = (hash ^ word) * 0x100000001b3ull;
+    }
+    return hash;
+}
+
+ShaderRecompiler::RecompileResult specializedTraceShader(std::span<const ShaderRecompiler::PipelineSpecializationConstant> constants) {
+    std::vector<std::uint32_t> words{spv::MagicNumber, 0x00010000u, 0u, 2u + static_cast<std::uint32_t>(constants.size()), 0u, (4u << 16u) | spv::OpTypeInt, 1u, 32u, 0u};
+    for (std::uint32_t index = 0; index < constants.size(); ++index) {
+        words.insert(words.end(), {(4u << 16u) | spv::OpSpecConstant, 1u, 2u + index, constants[index].value});
+        words.insert(words.end(), {(4u << 16u) | spv::OpDecorate, 2u + index, spv::DecorationSpecId, constants[index].id});
+    }
+    ShaderRecompiler::RecompileResult shader;
+    shader.spirv = ShaderRecompiler::SharedSpirv(std::move(words));
+    shader.specialization.assign(constants.begin(), constants.end());
+    return shader;
+}
+
+struct HandedStage {
+    VkShaderStageFlagBits stage;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> constants;
+};
+
+std::vector<HandedStage> handedStages;
+
+VKAPI_ATTR VkResult VKAPI_CALL handoffCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+    for (std::uint32_t pipeline = 0; pipeline < count; ++pipeline) {
+        for (std::uint32_t index = 0; index < infos[pipeline].stageCount; ++index) {
+            const auto& stage = infos[pipeline].pStages[index];
+            HandedStage handed{stage.stage, {}};
+            if (const auto* info = stage.pSpecializationInfo; info != nullptr) {
+                for (std::uint32_t entry = 0; entry < info->mapEntryCount; ++entry) {
+                    const auto& map = info->pMapEntries[entry];
+                    Require(map.size == sizeof(std::uint32_t) && map.offset + map.size <= info->dataSize, "a specialization entry handed to Vulkan lies outside its data");
+                    std::uint32_t value = 0;
+                    std::memcpy(&value, static_cast<const std::byte*>(info->pData) + map.offset, sizeof(value));
+                    handed.constants.emplace_back(map.constantID, value);
+                }
+            }
+            handedStages.push_back(std::move(handed));
+        }
+    }
+    return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+}
+
+void tracedStageHandoffTests() {
+    using namespace AgcDriver::Graphics;
+    namespace S = ShaderRecompiler::PipelineSpecialization;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::string_view(name) == "vkCreateGraphicsPipelines") return reinterpret_cast<PFN_vkVoidFunction>(handoffCreateGraphicsPipelines);
+        return mockProc(device, name);
+    };
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.atomicLockTable = 0x0000001234560000ull;
+    const auto functions = CommandStateLog::stateFunctions();
+    context.functions = &functions;
+    context.limits.maxColorAttachments = 1;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.limits.maxFramebufferWidth = 64;
+    context.limits.maxFramebufferHeight = 64;
+    context.limits.maxFramebufferLayers = 1;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.specialization = {{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}};
+    fragment.specialization = {{S::PushDataOffset, 16u}};
+    vertex.spirv = makeModule({.specialization = vertex.specialization});
+    fragment.spirv = makeModule({.fragment = true, .specialization = fragment.specialization});
+    vertex.variantId = 351;
+    fragment.variantId = 352;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State state{};
+    state.viewport = {0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    state.scissor = {{0, 0}, {64, 64}};
+    state.color = {0, {64, 64}, VK_FORMAT_R8G8B8A8_UNORM, 64u * 64u * 4u, 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    const auto describe = [](const std::vector<HandedStage>& stages) {
+        std::string text;
+        for (const auto& stage : stages) {
+            text += " " + std::to_string(stage.stage) + ":";
+            for (const auto& [id, value] : stage.constants) text += " " + std::to_string(id) + "=" + std::to_string(value);
+        }
+        return text;
+    };
+    const auto handedTrace = [&](const std::vector<HandedStage>& stages) {
+        std::string text;
+        for (const auto& stage : stages) {
+            const auto& shader = stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? vertex : fragment;
+            std::uint64_t hash = 0;
+            if (!stage.constants.empty()) {
+                hash = 0xcbf29ce484222325ull;
+                for (const auto& [id, value] : stage.constants) {
+                    const auto traced = S::IsAtomicLockTable(id) ? 0u : value;
+                    for (const std::uint64_t word : {std::uint64_t{id}, std::uint64_t{traced}}) hash = (hash ^ word) * 0x100000001b3ull;
+                }
+            }
+            char entry[64];
+            std::snprintf(entry, sizeof(entry), " %s=m%016llx/s%016llx", stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? "vs" : stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT ? "ps" : "??", static_cast<unsigned long long>(shader.spirv.ContentHash().low), static_cast<unsigned long long>(hash));
+            text += entry;
+        }
+        return text.empty() ? text : " stages" + text;
+    };
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> lockTable{{S::AtomicLockTableBase, 0x34560000u}, {S::AtomicLockTableBase + 1u, 0x12u}};
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> pushOffset{{S::PushDataOffset, 16u}};
+    for (const bool discard : {false, true}) {
+        auto drawn = state;
+        drawn.rasterizerDiscard = discard;
+        handedStages.clear();
+        {
+            Pipeline pipeline(context, drawn, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_GENERAL);
+        }
+        const auto handed = handedStages;
+        const auto traced = TracedGraphicsStages(context, drawn, shaders);
+        const auto kind = std::string(discard ? "a pipeline that discards rasterization" : "a pipeline that rasterizes");
+        Require(handed.size() == (discard ? 1u : 2u) && handed[0].stage == VK_SHADER_STAGE_VERTEX_BIT && handed[0].constants == lockTable && (discard || (handed[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT && handed[1].constants == pushOffset)), kind + " handed Vulkan the stages" + describe(handed));
+        Require(traced == handedTrace(handed), kind + " traced its stages as \"" + traced + "\", but handed Vulkan \"" + handedTrace(handed) + "\"");
+        Require(!discard || traced.find(" ps=") == std::string::npos, kind + " traced a pixel stage Vulkan never received: \"" + traced + "\"");
+        const auto infos = GraphicsStageInfos(context, drawn, shaders);
+        Require(infos.stages.size() == handed.size(), kind + " described " + std::to_string(infos.stages.size()) + " stages, but handed Vulkan " + std::to_string(handed.size()));
+    }
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "traced stage handoff tests leaked Vulkan objects");
+}
+
+void tracedStagesTests() {
+    using AgcDriver::Graphics::TracedGraphicsStages;
+    namespace S = ShaderRecompiler::PipelineSpecialization;
+    const std::array<ShaderRecompiler::PipelineSpecializationConstant, 3> meshConstants{{{S::MeshLayerBase, 0u}, {S::MeshLayerCount, 0xffffffffu}, {S::PushDataOffset, 16u}}};
+    const std::array<ShaderRecompiler::PipelineSpecializationConstant, 2> atomicConstants{{{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}}};
+    const auto mesh = specializedTraceShader(meshConstants);
+    const auto atomic = specializedTraceShader(atomicConstants);
+    const auto pixel = specializedTraceShader({});
+    const auto module = [](const ShaderRecompiler::RecompileResult& shader) { return shader.spirv.ContentHash().low; };
+    const auto expected = [](const char* stage, std::uint64_t moduleHash, std::uint64_t specialization) {
+        char text[64];
+        std::snprintf(text, sizeof(text), " %s=m%016llx/s%016llx", stage, static_cast<unsigned long long>(moduleHash), static_cast<unsigned long long>(specialization));
+        return std::string(text);
+    };
+    AgcDriver::Graphics::Context context{};
+    context.atomicLockTable = 0x0000001234560000ull;
+    AgcDriver::Graphics::State state{};
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> meshPair{{{ShaderRecompiler::ShaderStage::Mesh, &mesh, 0}, {ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}}};
+    const auto whole = TracedGraphicsStages(context, state, meshPair);
+    const auto wholeHash = specializationTraceHash({{S::MeshLayerBase, 0u}, {S::MeshLayerCount, 0xffffffffu}, {S::PushDataOffset, 16u}});
+    Require(wholeHash != 0u && whole == " stages" + expected("ms", module(mesh), wholeHash) + expected("ps", module(pixel), 0u), "the traced stages of a mesh draw over every layer were \"" + whole + "\"");
+    auto windowed = state;
+    windowed.meshLayerBase = 2048u;
+    windowed.meshLayerCount = 32u;
+    const auto window = TracedGraphicsStages(context, windowed, meshPair);
+    const auto windowHash = specializationTraceHash({{S::MeshLayerBase, 2048u}, {S::MeshLayerCount, 32u}, {S::PushDataOffset, 16u}});
+    Require(windowHash != wholeHash && window == " stages" + expected("ms", module(mesh), windowHash) + expected("ps", module(pixel), 0u), "the traced stages of a mesh draw over a layer window were \"" + window + "\", the whole draw's \"" + whole + "\"");
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> atomicPair{{{ShaderRecompiler::ShaderStage::Vertex, &atomic, 0}, {ShaderRecompiler::ShaderStage::Fragment, &pixel, 0}}};
+    const auto first = TracedGraphicsStages(context, state, atomicPair);
+    auto moved = context;
+    moved.atomicLockTable = 0x0000002000000000ull;
+    const auto second = TracedGraphicsStages(moved, state, atomicPair);
+    Require(first == " stages" + expected("vs", module(atomic), specializationTraceHash({{S::AtomicLockTableBase, 0u}, {S::AtomicLockTableBase + 1u, 0u}})) + expected("ps", module(pixel), 0u), "the traced stages of a vertex stage with 64-bit atomics were \"" + first + "\"");
+    Require(second == first, "the traced stages of a vertex stage with 64-bit atomics changed with the lock table's address: \"" + first + "\", then \"" + second + "\"");
+    tracedStageHandoffTests();
+    std::cout << "graphics traced stage tests passed\n";
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_PIN_WAIT_MS", "200");
@@ -17121,6 +17499,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--traced-stages") {
+            tracedStagesTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
@@ -17207,6 +17589,10 @@ int main(int argc, char** argv) {
             commandBatchFenceFailureTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-private-graphics") {
+            pipelineJournalTests(false, false, true);
+            return 0;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
             pipelineJournalTests(std::string_view(argv[1]) != "--pipeline-journal", std::string_view(argv[1]) == "--pipeline-journal-extended-paths");
             std::cout << "pipeline journal recipe, record and replay tests passed\n";
@@ -17253,6 +17639,21 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
             pipelineDeferredBuildTests();
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-clamp") {
+            pipelineIdentityClampTests();
+            std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-deferred-clamp") {
+            pipelineIdentityDeferredClampTests();
+            std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-replay-wait") {
+            pipelineIdentityReplayWaitTests();
+            std::cout << "pipeline identity replay wait test passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {

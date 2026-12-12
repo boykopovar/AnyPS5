@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    add_test_executable(agc_profile_output_tests tests/ProfileOutput.cpp)
+    add_test_executable(agc_profile_output_tests tests/ProfileOutput.cpp Execution/src/ProfileOutput.cpp)
     target_include_directories(agc_profile_output_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(agc_profile_output_tests PRIVATE libc)
     configure_windows_unwind(agc_profile_output_tests)
