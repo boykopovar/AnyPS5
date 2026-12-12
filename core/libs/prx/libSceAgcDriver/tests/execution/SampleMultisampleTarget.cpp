@@ -803,6 +803,38 @@ void CheckOverwrittenTarget(AgcDriver::VulkanDevice& device) {
     std::puts("a drawn 4x target in watched memory stays guarded until the title writes over its color memory; the next guarded read then retires it, and a later draw guards the new target");
 }
 
+void CheckKnownZeroInitialTarget(AgcDriver::VulkanDevice& device) {
+    Block fresh(4u * BlockBytes, true, false);
+    if (!AgcDriver::GuestMemory::Watched(fresh.Address(), fresh.bytes)) {
+        std::puts("known-zero initial target not tested: the guest block is not write-watched");
+        return;
+    }
+    const auto color = DecodeTarget(fresh);
+    const auto colorBytes = static_cast<std::size_t>(AgcDriver::Graphics::MultisampledColorBytes(color));
+    Require(colorBytes >= 4096u && colorBytes <= fresh.bytes, "the fresh 4x target's color memory does not fit its block");
+#ifdef _WIN32
+    std::size_t marked = 0;
+    GuestArena::GuestArenaKnownZero_nid_no_patch(static_cast<std::uintptr_t>(fresh.Address()), colorBytes, [](void* context, std::uintptr_t begin, std::uintptr_t end) {
+        *static_cast<std::size_t*>(context) += static_cast<std::size_t>(end - begin);
+    }, &marked);
+    if (marked == 0) {
+        std::puts("known-zero initial target not tested: the fresh arena block has no known-zero pages");
+        return;
+    }
+#endif
+    Draw(device, TargetState(color));
+    device.WaitIdle();
+    for (std::size_t offset = 0; offset < colorBytes; offset += 4096u) static_cast<void>(*reinterpret_cast<const volatile std::uint8_t*>(fresh.data + offset));
+    std::string refusal;
+    try {
+        AgcDriver::Graphics::RequireNoMultisampleTarget(fresh.Address(), 64u, "a read of a drawn target over memory the title only read");
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("whose samples are only on the host") != std::string::npos, "a guest read of a target drawn over never-touched memory retired it: " + refusal);
+    std::puts("a 4x target drawn over never-touched watched memory stays guarded after the title reads its pages");
+}
+
 bool Refused(std::uint64_t address, std::size_t bytes, const char* access) {
     try {
         AgcDriver::Graphics::RequireNoMultisampleTarget(address, bytes, access);
@@ -3028,6 +3060,7 @@ int main(int argc, char** argv) {
             std::puts("DIM 2D reads of a drawn 4x 8_8_8_8_UINT target and of 8_8_8_8_SINT color memory no draw rendered to return each pixel's sample 0 bit for bit");
         }
         CheckOverwrittenTarget(*device);
+        CheckKnownZeroInitialTarget(*device);
         CheckClaimedTargets(*device);
         if (!FormatlessMultisampleWrites(AgcDriver::VulkanDeviceTestAccess::ContextOf(*device))) {
             std::puts("multisampled target fills, stores and swizzle modes skipped, the device does not enable multisampled formatless storage writes");
