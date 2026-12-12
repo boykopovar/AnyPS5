@@ -1,5 +1,6 @@
 #include "TypeInfoVtable.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstring>
 #include <stdexcept>
@@ -284,4 +285,20 @@ extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
 };
 
+const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", 0, 1,
+    {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__18ios_baseE_nid_postfix {
+    0, &_ZTINSt3__18ios_baseE_nid_postfix,
+    {_ZNSt3__18ios_baseD1Ev_nid_postfix, _ZNSt3__18ios_baseD0Ev_nid_postfix},
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
+    0, &_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix,
+    {_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+     _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix},
+};
 }
