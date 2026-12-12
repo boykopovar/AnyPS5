@@ -742,6 +742,8 @@ int APS5_VABI execlp_nid_postfix(const char* file, const char* arg, ...);
 int APS5_VABI sceKernelGetCurrentCpu(void);
 int APS5_VABI sceKernelGetMainSocId(void);
 int APS5_VABI sceKernelGetCpumode(void);
+int KernelGetCpumodeGame_nid_no_patch();
+void KernelSetCpumodeGame_nid_no_patch(int mode);
 std::uint64_t APS5_VABI sceKernelGetGPI(void);
 void APS5_VABI sceKernelSetGPO(std::uint32_t bits);
 int APS5_VABI sceKernelGetOpenPsId(void* openPsIdOutput);

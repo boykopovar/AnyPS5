@@ -92,6 +92,9 @@ constexpr int errnoNotDir = 20;
 constexpr int freebsdGroupsMax = 1023;
 std::mutex supplementaryGroupsMutex;
 std::vector<std::uint32_t> supplementaryGroups{0};
+constexpr int cpumodeForGameMode0 = 1;
+constexpr int cpumodeForGameMode1 = 5;
+std::atomic<int> gameCpumode{1};
 std::mutex processPropertiesMutex;
 std::map<std::array<char, 32>, std::array<std::int64_t, 4>> processProperties;
 constexpr unsigned freebsdWaitOptions = 0x8000003Fu;
@@ -1088,7 +1091,15 @@ int APS5_VABI sceKernelGetMainSocId(void) {
 }
 
 int APS5_VABI sceKernelGetCpumode(void) {
-    return 0;
+    return gameCpumode.load(std::memory_order_relaxed) == 0 ? cpumodeForGameMode0 : cpumodeForGameMode1;
+}
+
+int KernelGetCpumodeGame_nid_no_patch() {
+    return gameCpumode.load(std::memory_order_relaxed);
+}
+
+void KernelSetCpumodeGame_nid_no_patch(int mode) {
+    gameCpumode.store(mode, std::memory_order_relaxed);
 }
 
 std::uint64_t APS5_VABI sceKernelGetGPI(void) {
