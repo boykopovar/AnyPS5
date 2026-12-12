@@ -7,7 +7,7 @@
 #include <cstring>
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -290,7 +290,7 @@ int main() {
     errno = savedErrno;
     Require(unreadableSource(sceCesUtf8ToUtf32(last, 2, &size, &utf32)));
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const long page = sysconf(_SC_PAGESIZE);
     auto* pages = static_cast<uint8_t*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     Require(pages != MAP_FAILED && mprotect(pages + page, page, PROT_NONE) == 0);

@@ -98,6 +98,8 @@ Text in the repository is dry, strict and concise. Record known gaps, unknown NI
 
 A link to a Markdown file with a `#fragment` must name a heading of that file, as GitHub writes its anchor: the text of the heading in lowercase, with punctuation removed and spaces turned into hyphens. The check reports a fragment that matches no heading (`doc-anchor`) in the lines a pull request adds; it does not check fragments that were already there. A debt entry (a `- ` line in a debt file or fragment) longer than 1000 characters is reported as a warning (`debt-length`): shorten it to the gap, what is unverified, and what throws.
 
+A comment that reports a test run on a pull request follows the [test report format](docs/dev/TEST_REPORTS.md).
+
 ## Maintainer scripts
 
 - `python3 tools/pr_ready.py --explain 1234` checks a single pull request. Use `python3 tools/pr_ready.py --author LOGIN`

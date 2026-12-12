@@ -80,10 +80,21 @@ struct SpirvTableImageVariable {
     std::uint32_t variable = 0;
 };
 
+struct SpirvSwizzleSelector {
+    std::uint32_t selector = 0;
+    std::uint32_t index = 0;
+    std::uint32_t channel = 0;
+    std::uint32_t one = 0;
+};
+
 struct SpirvTableAccess {
     std::uint32_t element = 0;
     std::uint32_t dword3 = 0;
+    std::array<SpirvSwizzleSelector, 4> swizzle{};
+    std::uint32_t modeSelector = 0;
+    std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
     std::uint32_t samplerElement = 0;
+    std::uint32_t samplerHasIntegerBorder = 0;
     bool active = false;
     bool uniform = false;
     bool bindless = false;
@@ -101,9 +112,24 @@ struct SpirvBindlessProbe {
     std::uint32_t unreadable = 0;
 };
 
+struct SpirvInlineSite {
+    std::size_t offset = 0;
+    std::size_t words = 0;
+    std::uint32_t result = 0;
+    std::uint32_t merge = 0;
+    std::vector<std::uint32_t> arguments;
+    std::vector<std::uint32_t> defined;
+};
+
+struct SpirvOutlinedRegion {
+    std::uint32_t function = 0;
+    std::vector<SpirvInlineSite> sites;
+};
+
 struct SpirvEmitterState {
     const ImageResource* runtimeImage = nullptr;
     SpirvTableAccess tableAccess;
+    std::map<std::vector<std::uint32_t>, SpirvOutlinedRegion> outlinedRegions;
     SpirvEmitterState(const IrProgram& program, const ShaderStageInputInfo& inputInfo);
 
     SpirvModule module;
@@ -124,6 +150,8 @@ struct SpirvEmitterState {
     bool usedNarrowReadFirstLaneExchange = false;
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
+    std::uint32_t splitWaves = 1;
+    bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -212,8 +240,9 @@ struct SpirvEmitterState {
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::array<std::uint32_t, 8> fmaScaleF32Functions{};
-    std::uint32_t reciprocalCorrectionFunction = 0;
-    std::array<std::uint32_t, 3> reciprocalTables {};
+    std::array<std::uint32_t, 3> datapathTables {};
+    std::array<std::uint32_t, 3> transcendentalTables {};
+    std::array<std::uint32_t, 4> transcendentalFunctions {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
     bool integerInterpolation = false;
