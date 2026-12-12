@@ -11,6 +11,7 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -55,7 +57,7 @@ constexpr std::size_t ShiftedCalleeOffset = 0x1f800;
 constexpr std::uint32_t FirstTargets = 40;
 constexpr std::uint32_t DisjointTargets = 60;
 
-enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore };
+enum class Mode { Loop, Wide, StraightOver, StraightAt, MisalignedCallee, LongCallees, TableSequence, TargetsAt, TargetsOver, WrittenBefore, Async };
 
 struct Callee {
     std::vector<std::uint32_t> code;
@@ -209,6 +211,16 @@ std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<
             stages.push_back(std::exchange(entries, {}));
             return stages;
         }
+        case Mode::Async: {
+            std::vector<std::vector<std::uint64_t>> stages;
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(targets[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(shifted[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            for (std::uint32_t entry = 0; entry < Lanes; ++entry) entries.push_back(entry % 3u == 0u ? targets[0] : shifted[entry % 3u]);
+            stages.push_back(std::exchange(entries, {}));
+            return stages;
+        }
         case Mode::TargetsAt: {
             loopEntries(targets);
             auto* code = NewBlock();
@@ -248,11 +260,18 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else if (argument == "--async") mode = Mode::Async;
+            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before | --async]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
+        const bool asynchronous = mode == Mode::Async;
+        if (asynchronous) {
+            setenv("APS5_ASYNC_DRAW_COMPILE", "1", 1);
+            setenv("APS5_ASYNC_COMPUTE_WORDS", "1", 1);
+            setenv("APS5_ASYNC_COMPUTE_WAIT_MS", "0", 1);
+        }
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
         auto* block = NewBlock();
         const auto caller = LoopCaller(loops);
@@ -317,9 +336,28 @@ int main(int argc, char** argv) {
                 AppendDispatch(packet, Address(block + WriterOffset), writerData);
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
-            AppendDispatch(packet, Address(block + CallerOffset), userData);
-            Submit(packet);
-            AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
+            const auto untouched = [&] {
+                for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
+                    if (output[index] != 0xdeadbeefu) return false;
+                }
+                return true;
+            };
+            std::uint32_t skipped = 0;
+            for (std::uint32_t attempt = 0;; ++attempt) {
+                AppendDispatch(packet, Address(block + CallerOffset), userData);
+                Submit(packet);
+                AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
+                if (!asynchronous || !untouched()) break;
+                ++skipped;
+                Require(attempt < 600u, "split table call driver: the dispatch was still skipped after 600 attempts");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (asynchronous) {
+                if (stage == 0u) Require(skipped != 0u, "split table call driver: the first dispatch ran before its part pipelines were built");
+                else if (stage == 1u) Require(skipped != 0u, "split table call driver: a dispatch ran its entry part and then built the pipeline of a new callee part that its first round serves in the dispatch");
+                else Require(skipped == 0u, "split table call driver: a new table whose entry, resume and callee part pipelines were all built had its dispatch skipped");
+                std::printf("split table call driver: table %zu: %u dispatches skipped while the part pipelines built\n", stage + 1u, skipped);
+            }
             if (mode == Mode::WrittenBefore) {
                 AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));
                 for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
