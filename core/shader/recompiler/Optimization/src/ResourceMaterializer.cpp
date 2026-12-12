@@ -381,19 +381,21 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
     const bool alphaFloat = format == IrBufferFormat::Format6E4Float;
     decoded.conversionFormat = remappedFormat != format && !nativeRepacked ? format : IrBufferFormat::Invalid;
-    if (IsConvertedUnormTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
+    if (IsConvertedScaledTextureFormat(format) && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a converted scaled image, which is not implemented");
+    if (IsConvertedFilteredTextureFormat(format) || alphaFloat || ((format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !nativeRepacked)) {
         const bool floating = alphaFloat || format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float;
+        const std::string kind = IsConvertedScaledTextureFormat(format) ? "converted scaled image" : "converted unorm image";
         if (alphaFloat && (base.written || base.packed)) return rejectImage(PoisonReason::Conversion, "writes or packs a 10_10_10_2 float image, which is not implemented");
         if (!base.srgbDecodeCompatible) {
             if (floating) return rejectImage(PoisonReason::Conversion, "samples or gathers a converted float image, or queries its LOD, which is not implemented");
-            if (storage || base.depthCompare || (base.emulatedCompare & EmulatedCompare::ConvertedSampleUnsupported) != 0u) return rejectImage(PoisonReason::Conversion, "sampling, gathering or querying LOD of a converted unorm image is not implemented");
-            if (base.table != NoTable) return rejectImage(PoisonReason::Conversion, "samples a converted unorm image selected through an image table, which is not implemented");
-            if (decoded.cube || (decoded.dimension != RdnaImageDimension::Dim2D && decoded.dimension != RdnaImageDimension::Dim2DArray)) return rejectImage(PoisonReason::Conversion, "samples a converted unorm image that is not a 2D or 2D array view, which is not implemented");
-            if ((base.emulatedCompare & EmulatedCompare::ConvertedSampleRequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) return rejectImage(PoisonReason::Conversion, "samples a converted unorm image with several mip levels at a LOD that is not 0, which is not implemented");
-            if (!base.depthBitsCompatible) return rejectImage(PoisonReason::Conversion, "samples a converted unorm image with 16-bit data, which is not implemented");
+            if (storage || base.depthCompare || (base.emulatedCompare & EmulatedCompare::ConvertedSampleUnsupported) != 0u) return rejectImage(PoisonReason::Conversion, "sampling, gathering or querying LOD of a " + kind + " is not implemented");
+            if (base.table != NoTable) return rejectImage(PoisonReason::Conversion, "samples a " + kind + " selected through an image table, which is not implemented");
+            if (decoded.cube || (decoded.dimension != RdnaImageDimension::Dim2D && decoded.dimension != RdnaImageDimension::Dim2DArray)) return rejectImage(PoisonReason::Conversion, "samples a " + kind + " that is not a 2D or 2D array view, which is not implemented");
+            if ((base.emulatedCompare & EmulatedCompare::ConvertedSampleRequiresSingleLevel) != 0u && ((descriptor.dwords[3] >> 12u) & 0xfu) != ((descriptor.dwords[3] >> 16u) & 0xfu)) return rejectImage(PoisonReason::Conversion, "samples a " + kind + " with several mip levels at a LOD that is not 0, which is not implemented");
+            if (!base.depthBitsCompatible) return rejectImage(PoisonReason::Conversion, "samples a " + kind + " with 16-bit data, which is not implemented");
         }
         for (std::uint32_t component = 0; component < 4u; ++component) {
-            if (format != IrBufferFormat::Format2_10_10_10UNorm && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && descriptorImageSwizzle(descriptor) == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
+            if (format != IrBufferFormat::Format2_10_10_10UNorm && !IsConvertedScaledTextureFormat(format) && !alphaFloat && !(storage && component == 3u) && !(format == IrBufferFormat::Format10_11_11UNorm && descriptorImageSwizzle(descriptor) == ShaderImageIdentitySwizzle && base.srgbDecodeCompatible) && ((descriptorImageSwizzle(descriptor) >> (component * 3u)) & 7u) == 7u) return rejectImage(PoisonReason::Conversion, "selects a channel the converted image format does not have");
         }
     }
     if (decoded.fmask && format != IrBufferFormat::Fmask32_S8_F8) decoded.conversionFormat = FmaskExpansion;
@@ -2040,7 +2042,7 @@ void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snap
 
 std::uint32_t colorCompareReference(IrBufferFormat format) {
     const auto value = static_cast<std::uint32_t>(format);
-    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedUnormTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
+    if (((value >= 1u && value <= 77u) || (value >= 128u && value <= 130u)) && (SampledTextureNumericClass(format) == IrTextureNumericClass::Float || format == IrBufferFormat::Format11_11_10Float) && !IsConvertedFilteredTextureFormat(format) && format != IrBufferFormat::Format10_11_11Float) return EmulatedCompare::ReferenceZero;
     throw std::runtime_error("comparison sampling of a color texture is implemented only for floating-point, UNORM and SNORM formats (format " + std::to_string(value) + ")");
 }
 
@@ -2054,7 +2056,7 @@ std::uint32_t convertedSampleState(const ShaderInfo& info, const ResourceSnapsho
     const auto& descriptor = snapshot.images[index];
     if (descriptor.dwordCount != 8u || nullImageDescriptor(image, descriptor)) return 0u;
     const auto format = rawImageFormat(descriptor);
-    if (!IsConvertedUnormTextureFormat(format)) return 0u;
+    if (!IsConvertedFilteredTextureFormat(format)) return 0u;
     std::optional<std::uint32_t> samplerState;
     for (const auto& pair : info.sampledPairs) {
         if (pair.image != index) continue;
@@ -2208,8 +2210,11 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
             std::fill(snapshot.images.at(i).dwords.begin(), snapshot.images.at(i).dwords.begin() + 8, 0u);
         }
         const auto& descriptor = snapshot.images.at(i);
-        if (!image.convertedSamples && !image.srgbDecodeCompatible && convertedSampleCompatible(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
-            if (IsConvertedUnormTextureFormat(rawImageFormat(descriptor))) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
+        if (!image.convertedSamples && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
+            const auto format = rawImageFormat(descriptor);
+            const bool unormSample = IsConvertedUnormTextureFormat(format) && !image.srgbDecodeCompatible && convertedSampleCompatible(image);
+            const bool scaledSample = IsConvertedScaledTextureFormat(format) && !image.depthCompare && image.resourceClass != ImageResourceClass::Storage && !image.written && (image.srgbDecodeCompatible || convertedSampleCompatible(image));
+            if (unormSample || scaledSample) throw ConvertedSampleRequired("samples a converted image through a shader prepared without converted-sample modes");
         }
         if (image.maxArrayLayers == 0u && plan.maxImageArrayLayers != 0u && layerRowsCandidate(image) && descriptor.dwordCount == 8u && !nullImageDescriptor(image, descriptor)) {
             auto rows = image;
@@ -3293,6 +3298,9 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format11_11_10UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format10_11_11UInt, IrBufferFormat::Invalid, false, false);
             append(IrTextureNumericClass::Uint, IrBufferFormat::Format2_10_10_10UInt, IrBufferFormat::Invalid, false, false);
+            if (!storage && !image.written && image.convertedSamples && (image.srgbDecodeCompatible || convertedSampleCompatible(image))) {
+                for (const auto format : {IrBufferFormat::Format11_11_10UScaled, IrBufferFormat::Format11_11_10SScaled, IrBufferFormat::Format10_11_11UScaled, IrBufferFormat::Format10_11_11SScaled, IrBufferFormat::Format2_10_10_10UScaled, IrBufferFormat::Format2_10_10_10SScaled}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+            }
             if (image.srgbDecodeCompatible || (image.convertedSamples && convertedSampleCompatible(image))) {
                 for (const auto format : {IrBufferFormat::Format11_11_10UNorm, IrBufferFormat::Format10_11_11UNorm, IrBufferFormat::Format2_10_10_10UNorm}) append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
             }
