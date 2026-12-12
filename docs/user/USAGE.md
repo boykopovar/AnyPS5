@@ -771,6 +771,11 @@ APS5_TRACE_CALLS=all APS5_TRACE_CALLS_GRAPH_FILE=call-graph.json ./app
 python tools/runtime_call_graph.py call-graph.json --provider libSceAudioOut.guest.prx
 ```
 
+Use `--consumer` or `--provider` for an exact loaded module name, and `--library` for the guest import library.
+`--unresolved` keeps edges where either image could not be resolved. `--limit` caps the result after filtering, with
+the highest call counts first. The Markdown call count covers only the displayed edges. In `--json` output,
+`total_calls` and `dropped_callsite_events` retain their capture-wide values even when `edges` is filtered or capped.
+
 Limits are listed in the [libc](../dev/debt/libc.md) and [relinker](../dev/debt/relinker.md) technical debt.
 
 ### Performance overlay
