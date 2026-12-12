@@ -138,8 +138,6 @@ int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void*
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
         return 0;
-    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType)
-        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS and EC");
     value.type = baseType;
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);

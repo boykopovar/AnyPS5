@@ -288,6 +288,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -383,6 +384,158 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
     key->key = nullptr;
 }
 
+struct DsaLayout {
+    int pad;
+    std::int64_t version;
+    void* p;
+    void* q;
+    void* g;
+    void* publicKey;
+    void* privateKey;
+    void* kinv;
+    void* r;
+    int flags;
+    void* montgomery;
+    std::int32_t references;
+    void* exData;
+    const void* method;
+};
+static_assert(sizeof(DsaLayout) == sizeof(LibreSsl3Dsa));
+
+struct DhLayout {
+    int pad;
+    int version;
+    void* p;
+    void* g;
+    std::int64_t length;
+    void* publicKey;
+    void* privateKey;
+    int flags;
+    void* montgomery;
+    void* q;
+    void* j;
+    void* seed;
+    int seedLength;
+    void* counter;
+    std::int32_t references;
+    void* exData;
+    const void* method;
+};
+static_assert(sizeof(DhLayout) == sizeof(LibreSsl3Dh));
+
+struct KeyMethodLayout {
+    const char* name;
+    void* operations[3];
+    int (APS5_VABI* init)(void* key);
+    int (APS5_VABI* finish)(void* key);
+};
+
+struct ExDataLayout {
+    int classIndex;
+    void** slots;
+    std::size_t slotCount;
+};
+
+struct EcxKeyLayout {
+    int nid;
+    int keyLength;
+    unsigned char* privateKey;
+    std::size_t privateKeyLength;
+    unsigned char* publicKey;
+    std::size_t publicKeyLength;
+};
+
+void RequireWritableBytes(void* address, std::size_t length, const char* function, const char* what) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(address, length);
+    errno = savedErrno;
+    if (!writable) throw std::invalid_argument(std::string(function) + ": " + what);
+}
+
+void FreeZero(void* address, std::size_t length, const char* function, const char* what) {
+    if (!address) return;
+    if (length) {
+        RequireWritableBytes(address, length, function, what);
+        auto* bytes = static_cast<volatile unsigned char*>(address);
+        for (std::size_t i = 0; i < length; ++i) bytes[i] = 0;
+    }
+    free_nid_postfix(address);
+}
+
+void FreeExData(void* exData, const char* function) {
+    if (!exData) return;
+    const auto data = ReadGuestValue(static_cast<const ExDataLayout*>(exData), function, "unreadable ex_data");
+    if (data.slotCount > SIZE_MAX / sizeof(void*)) throw std::invalid_argument(std::string(function) + ": ex_data slot count overflows");
+    FreeZero(data.slots, data.slotCount * sizeof(void*), function, "unwritable ex_data slots");
+    FreeZero(exData, sizeof(ExDataLayout), function, "unwritable ex_data");
+}
+
+template<typename TLayout>
+bool DropReference(TLayout* key, TLayout& copy, const char* function) {
+    copy = ReadGuestValue(key, function, "unreadable key payload");
+    RequireWritableGuest(key, function, "unwritable key payload");
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(key, sizeof(*key));
+    if (!write.Open()) throw std::invalid_argument(std::string(function) + ": unwritable key payload");
+    return std::atomic_ref<std::int32_t>(key->references).fetch_sub(1, std::memory_order_acq_rel) - 1 <= 0;
+}
+
+template<typename TLayout>
+void FinishKey(TLayout* key, const TLayout& copy, const char* function) {
+    if (copy.method) {
+        const auto method = ReadGuestValue(static_cast<const KeyMethodLayout*>(copy.method), function, "unreadable key method");
+        if (method.finish) method.finish(key);
+    }
+    FreeExData(ReadGuestValue(&key->exData, function, "unreadable ex_data pointer"), function);
+}
+
+void FreeBignum(void* number) {
+    BN_free_nid_postfix(static_cast<Bignum*>(number));
+}
+
+void FreeDsa(DsaLayout* dsa, const char* function) {
+    DsaLayout copy{};
+    if (!DropReference(dsa, copy, function)) return;
+    FinishKey(dsa, copy, function);
+    copy = ReadGuestValue(dsa, function, "unreadable DSA");
+    for (void* number : {copy.p, copy.q, copy.g, copy.publicKey, copy.privateKey, copy.kinv, copy.r}) FreeBignum(number);
+    free_nid_postfix(dsa);
+}
+
+void FreeDh(DhLayout* dh, const char* function) {
+    DhLayout copy{};
+    if (!DropReference(dh, copy, function)) return;
+    FinishKey(dh, copy, function);
+    copy = ReadGuestValue(dh, function, "unreadable DH");
+    FreeBignum(copy.p);
+    FreeBignum(copy.g);
+    FreeBignum(copy.q);
+    FreeBignum(copy.j);
+    free_nid_postfix(copy.seed);
+    FreeBignum(copy.counter);
+    FreeBignum(copy.publicKey);
+    FreeBignum(copy.privateKey);
+    free_nid_postfix(dh);
+}
+
+void FreeEcxKey(EcxKeyLayout* key, const char* function) {
+    const auto copy = ReadGuestValue(key, function, "unreadable X25519 or Ed25519 key");
+    RequireWritableGuest(key, function, "unwritable X25519 or Ed25519 key");
+    FreeZero(copy.privateKey, copy.privateKeyLength, function, "unwritable private key");
+    FreeZero(copy.publicKey, copy.publicKeyLength, function, "unwritable public key");
+    FreeZero(key, sizeof(*key), function, "unwritable X25519 or Ed25519 key");
+}
+
+void FreeHmacKey(Asn1String* octets, const char* function) {
+    const auto copy = ReadGuestValue(octets, function, "unreadable HMAC key");
+    if (copy.data && copy.length > 0) {
+        RequireWritableBytes(copy.data, static_cast<std::size_t>(copy.length), function, "unwritable HMAC key bytes");
+        auto* bytes = static_cast<volatile unsigned char*>(static_cast<void*>(copy.data));
+        for (int i = 0; i < copy.length; ++i) bytes[i] = 0;
+    }
+    ASN1_OCTET_STRING_free_nid_postfix(octets);
+}
+
 } // namespace
 
 bool PkeyPayloadHasRelease_nid_no_patch(const LibreSsl3EvpPkey& copy, const char* function) {
@@ -391,7 +544,21 @@ bool PkeyPayloadHasRelease_nid_no_patch(const LibreSsl3EvpPkey& copy, const char
         return (IsNativePkeyMethod_nid_no_patch(method) ? method->keyFree
                                                         : ReadGuestValue(method, function, "unreadable key method").keyFree) != nullptr;
     }
-    return copy.key && (copy.type == EcType || copy.type == RsaType || copy.type == LibreSsl3PkeyRsaPss);
+    if (!copy.key) return false;
+    switch (copy.type) {
+    case EcType:
+    case RsaType:
+    case LibreSsl3PkeyRsaPss:
+    case DsaType:
+    case DhType:
+    case X25519Type:
+    case Ed25519Type:
+    case CmacType:
+    case LibreSsl3PkeyHmac:
+        return true;
+    default:
+        return false;
+    }
 }
 
 bool ReleasePkeyPayload_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& copy, const char* function) {
@@ -417,7 +584,26 @@ bool ReleasePkeyPayload_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPk
         RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(copy.key));
         return true;
     }
-    return false;
+    switch (copy.type) {
+    case DsaType:
+        FreeDsa(static_cast<DsaLayout*>(copy.key), function);
+        return true;
+    case DhType:
+        FreeDh(static_cast<DhLayout*>(copy.key), function);
+        return true;
+    case X25519Type:
+    case Ed25519Type:
+        FreeEcxKey(static_cast<EcxKeyLayout*>(copy.key), function);
+        return true;
+    case CmacType:
+        CMAC_CTX_free_nid_postfix(static_cast<LibreSslCmac*>(copy.key));
+        return true;
+    case LibreSsl3PkeyHmac:
+        FreeHmacKey(static_cast<Asn1String*>(copy.key), function);
+        return true;
+    default:
+        return false;
+    }
 }
 
 extern "C" {
