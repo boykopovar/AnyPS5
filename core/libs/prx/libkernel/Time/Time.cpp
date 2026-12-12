@@ -772,7 +772,6 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
         return 0;
     }
     if (clockId == SLOW_CLOCK_ID) {
-        // console fw 13.60: 1:1 with MONOTONIC, 1/32768 s step (3 x 65 s, ratio 0.999997).
         KernelTimespec monotonic{};
         if (ReadClock(4, &monotonic) != 0) return -1;
         constexpr std::int64_t ticksPerSecond = 32768;

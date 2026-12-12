@@ -197,16 +197,16 @@ static void ResolutionsAreTheConsoles() {
     Read(GUEST_CLOCK_PROCESS_CPUTIME_ID);
 }
 
-static void Clock20UsesScaledMonotonicTime() {
+static void Clock20UsesMonotonicTime() {
     constexpr int clockId = 20;
     constexpr std::int64_t tickCeilingNanos = 30518;
     constexpr std::int64_t microsecondTruncationNanos = 1000;
-    const auto before = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto before = Nanos(GUEST_CLOCK_MONOTONIC);
     const auto posix = Nanos(clockId);
     KernelTimespec sceTime{-1, -1};
     Require(sceKernelClockGettime(clockId, &sceTime) == SCE_OK);
     const auto sce = sceTime.tv_sec * NANOS_PER_SECOND + sceTime.tv_nsec;
-    const auto after = Nanos(GUEST_CLOCK_MONOTONIC) / 64;
+    const auto after = Nanos(GUEST_CLOCK_MONOTONIC);
     Require(before - tickCeilingNanos - microsecondTruncationNanos <= posix && posix <= sce && sce <= after);
     Require(posix % 1000 == 0 && sce % 1000 == 0);
 }
@@ -541,7 +541,7 @@ int main() {
     BadTimePointersFault();
     InvalidClockIdFailsGettime();
     ClockIoErrorIds();
-    Clock20UsesScaledMonotonicTime();
+    Clock20UsesMonotonicTime();
     SettimeFollowsTheMeasuredConsoleModel();
     SettimeofdayFollowsTheMeasuredConsoleModel();
     CalendarConversionsInitializeTheirState();
