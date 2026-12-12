@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <condition_variable>
 #include <limits>
 #include <map>
 #include <memory>
@@ -80,7 +81,22 @@ struct OpenFile {
     AppArchiveNode node;
     std::uint64_t position = 0;
     std::mutex mutex;
+    std::mutex lockMutex;
+    int lock = 0;
+
+    ~OpenFile() {
+        if (lock != 0) AppArchiveLock_nid_no_patch(node.Handle, &lock, 8);
+    }
 };
+
+struct LockHolders {
+    int shared = 0;
+    bool exclusive = false;
+};
+
+std::mutex g_lockMutex;
+std::condition_variable g_lockChanged;
+std::map<std::uint32_t, LockHolders> g_locks;
 
 std::mutex g_descriptorMutex;
 std::map<int, std::shared_ptr<OpenFile>> g_descriptors;
@@ -334,6 +350,52 @@ bool AppArchiveDescriptorSeek_nid_no_patch(int descriptor, std::int64_t offset, 
     }
     file->position = static_cast<std::uint64_t>(base + offset);
     *position = base + offset;
+    return true;
+}
+
+int AppArchiveLock_nid_no_patch(std::uint32_t handle, int* held, int operation) {
+    constexpr int shared = 1;
+    constexpr int exclusive = 2;
+    constexpr int nonblocking = 4;
+    constexpr int unlock = 8;
+    const int mode = (operation & unlock) != 0 ? unlock : (operation & exclusive) != 0 ? exclusive : shared;
+    std::unique_lock lock(g_lockMutex);
+    const auto release = [&] {
+        const auto found = g_locks.find(handle);
+        if (found != g_locks.end()) {
+            if (*held == exclusive) found->second.exclusive = false;
+            else if (*held == shared) --found->second.shared;
+            if (!found->second.exclusive && found->second.shared == 0) g_locks.erase(found);
+        }
+        *held = 0;
+    };
+    const auto busy = [&] {
+        const auto found = g_locks.find(handle);
+        if (found == g_locks.end()) return false;
+        const int others = found->second.shared - (*held == shared ? 1 : 0);
+        return (found->second.exclusive && *held != exclusive) || (mode == exclusive && others != 0);
+    };
+    if (mode != unlock && busy()) {
+        if ((operation & nonblocking) != 0) return 35;
+        if (*held != 0) {
+            release();
+            g_lockChanged.notify_all();
+        }
+        g_lockChanged.wait(lock, [&] { return !busy(); });
+    }
+    release();
+    if (mode == exclusive) g_locks[handle].exclusive = true;
+    else if (mode == shared) ++g_locks[handle].shared;
+    if (mode != unlock) *held = mode;
+    g_lockChanged.notify_all();
+    return 0;
+}
+
+bool AppArchiveDescriptorLock_nid_no_patch(int descriptor, int operation, int* error) {
+    const auto file = Attached(descriptor);
+    if (!file) return false;
+    std::lock_guard lock(file->lockMutex);
+    *error = AppArchiveLock_nid_no_patch(file->node.Handle, &file->lock, operation);
     return true;
 }
 
