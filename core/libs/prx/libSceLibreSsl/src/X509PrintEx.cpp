@@ -101,7 +101,16 @@ struct BignumWords {
     std::int32_t flags;
 };
 
-static_assert(sizeof(LibreSslX509) == 32);
+struct X509PrintFields {
+    decltype(LibreSslX509::certificateInfo) certificateInfo;
+    decltype(LibreSslX509::signatureAlgorithm) signatureAlgorithm;
+    decltype(LibreSslX509::signature) signature;
+};
+
+static_assert(sizeof(X509PrintFields) == 24);
+static_assert(offsetof(LibreSslX509, certificateInfo) == offsetof(X509PrintFields, certificateInfo));
+static_assert(offsetof(LibreSslX509, signatureAlgorithm) == offsetof(X509PrintFields, signatureAlgorithm));
+static_assert(offsetof(LibreSslX509, signature) == offsetof(X509PrintFields, signature));
 static_assert(sizeof(LibreSslX509CertInfo) == 104);
 static_assert(offsetof(LibreSslX509CertInfo, key) == 48);
 static_assert(offsetof(LibreSslX509CertInfo, extensions) == 72);
@@ -813,7 +822,7 @@ int APS5_VABI X509_print_ex_nid_postfix(LibreSsl::Bio* bio, const LibreSslX509* 
     std::uint64_t nameFlags, std::uint64_t certFlags) {
     if (!bio) return 0;
     if (!certificate) throw std::invalid_argument("X509_print_ex: null certificate");
-    const LibreSslX509 cert = CopyIn(certificate, __func__);
+    const auto cert = CopyIn(reinterpret_cast<const X509PrintFields*>(certificate), __func__);
     if (!cert.certificateInfo) throw std::invalid_argument("X509_print_ex: null certificate info");
     const LibreSslX509CertInfo info = CopyIn(static_cast<const LibreSslX509CertInfo*>(cert.certificateInfo), __func__);
 

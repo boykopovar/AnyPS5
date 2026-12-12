@@ -65,28 +65,6 @@ constexpr std::uint64_t XnFlagRfc2253 = XnFlagRfc2253Strings | XnFlagSepCommaPlu
 constexpr std::uint64_t XnFlagOneline = XnFlagRfc2253Strings | XnFlagEscQuote | XnFlagSepCplusSpc | XnFlagSpcEq;
 constexpr std::uint64_t XnFlagMultiline = XnFlagEscCtrl | XnFlagEscMsb | XnFlagSepMultiline | XnFlagSpcEq | XnFlagFnLn | XnFlagFnAlign;
 
-struct TestAsn1Type {
-    std::int32_t type;
-    std::int32_t padding;
-    const void* value;
-};
-
-struct TestX509Algor {
-    const LibreSslAsn1Object* algorithm;
-    const TestAsn1Type* parameter;
-};
-
-struct TestX509Validity {
-    const Asn1String* notBefore;
-    const Asn1String* notAfter;
-};
-
-struct TestX509Pubkey {
-    const TestX509Algor* algor;
-    const Asn1String* publicKey;
-    const void* pkey;
-};
-
 struct TestEvpPkey {
     std::int32_t type;
     std::int32_t saveType;
@@ -284,11 +262,11 @@ struct CertificateFixture {
     LibreSslAsn1Object commonNameObj{nullptr, nullptr, 13, sizeof(OidCommonName), OidCommonName, 0};
     LibreSslAsn1Object countryObj{nullptr, nullptr, 14, sizeof(OidCountry), OidCountry, 0};
 
-    TestAsn1Type pubParam{6, 0, &curveObj};
-    TestX509Algor sigAlg{&sigAlgObj, nullptr};
-    TestX509Algor pubAlg{&pubAlgObj, nullptr};
-    TestX509Pubkey pubkey{&pubAlg, &pubKeyBits, nullptr};
-    TestX509Validity validity{&notBefore, &notAfter};
+    LibreSslAsn1Type pubParam{6, &curveObj};
+    LibreSslX509Algorithm sigAlg{&sigAlgObj, nullptr};
+    LibreSslX509Algorithm pubAlg{&pubAlgObj, nullptr};
+    LibreSslX509PublicKey pubkey{&pubAlg, &pubKeyBits, nullptr};
+    LibreSslX509Validity validity{&notBefore, &notAfter};
 
     Asn1String issuerCn{9, 12, const_cast<unsigned char*>(IssuerCommonNameBytes), 0};
     Asn1String subjectCn{13, 12, const_cast<unsigned char*>(CommonNameBytes), 0};
@@ -356,11 +334,11 @@ struct CertificateFixture {
         extPtrs[1] = &extList[1];
         extStack = LibreSslStack{2, reinterpret_cast<char**>(extPtrs), 0, 2, nullptr};
 
-        sigAlg = TestX509Algor{&sigAlgObj, nullptr};
+        sigAlg = LibreSslX509Algorithm{&sigAlgObj, nullptr};
         pubAlg.algorithm = &pubAlgObj;
-        pubkey.algor = &pubAlg;
+        pubkey.algorithm = &pubAlg;
         pubkey.publicKey = &pubKeyBits;
-        validity = TestX509Validity{&notBefore, &notAfter};
+        validity = LibreSslX509Validity{&notBefore, &notAfter};
 
         info = LibreSslX509CertInfo{
             &version, &serial, &sigAlg, &issuer, &validity, &subject, &pubkey,
@@ -416,7 +394,7 @@ void CheckFullRsaAndAttachedPkey() {
     rsa.e = &eBn;
     TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
     fixture.pubkey.publicKey = nullptr;
-    fixture.pubkey.pkey = &pkey;
+    fixture.pubkey.key = &pkey;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
     Require(printed == ExpectedRsaFull(), "attached EVP_PKEY RSA certificate literal mismatch");
@@ -915,7 +893,7 @@ void CheckErrorsAndGuardPages() {
     Require(errno == 33, "errno preserved on null BIO with unmapped cert");
     {
         CertificateFixture badSerial;
-        badSerial.info.serialNumber = guardPage;
+        badSerial.info.serialNumber = static_cast<Asn1String*>(guardPage);
         Require(X509_print_ex_nid_postfix(nullptr, &badSerial.cert, X509FlagCompat, X509FlagNoHeader | X509FlagNoVersion) == 0);
     }
 
@@ -927,14 +905,14 @@ void CheckErrorsAndGuardPages() {
 
     {
         CertificateFixture bad;
-        bad.info.issuer = guardPage;
+        bad.info.issuer = static_cast<LibreSslX509Name*>(guardPage);
         errno = 77;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped issuer");
         Require(errno == 77, "errno preserved on guard page issuer");
     }
     {
         CertificateFixture bad;
-        bad.pubkey.publicKey = static_cast<const Asn1String*>(guardPage);
+        bad.pubkey.publicKey = static_cast<Asn1String*>(guardPage);
         errno = 99;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped spk");
         Require(errno == 99, "errno preserved on guard page publicKey");
@@ -968,7 +946,7 @@ void CheckErrorsAndGuardPages() {
         rsa.e = &eBn;
         TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
         bad.pubkey.publicKey = nullptr;
-        bad.pubkey.pkey = &pkey;
+        bad.pubkey.key = &pkey;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "bn top > dmax");
         nBn.top = -1;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative bn top");
@@ -1008,7 +986,7 @@ void CheckErrorsAndGuardPages() {
         rsa.e = &eBn;
         TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
         bad.pubkey.publicKey = nullptr;
-        bad.pubkey.pkey = &pkey;
+        bad.pubkey.key = &pkey;
         errno = 53;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge bn guard");
         Require(errno == 53, "errno preserved on huge bn guard");
