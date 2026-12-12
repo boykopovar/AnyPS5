@@ -3,8 +3,12 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
+#include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
+#else
+#include <sys/mman.h>
 #endif
 #include <algorithm>
 #include <cstdint>
@@ -222,17 +226,34 @@ Context mockContext() {
     return context;
 }
 
+bool watchHeaps = false;
+
 struct Heap {
     std::byte* base = nullptr;
+    void* raw = nullptr;
+    bool watched = watchHeaps;
     bool first = false;
     bool second = false;
 
     Heap() {
+        if (watched) {
 #ifdef _WIN32
-        base = static_cast<std::byte*>(VirtualAlloc(nullptr, 4 * RangeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+            raw = GuestArena::GuestArenaAllocate_nid_postfix(4 * RangeBytes, Alignment);
+            if (raw != nullptr) GuestArena::GuestArenaCommit_nid_postfix(raw, 4 * RangeBytes, PAGE_READWRITE, 4 * RangeBytes);
+            base = static_cast<std::byte*>(raw);
 #else
-        base = static_cast<std::byte*>(std::aligned_alloc(Alignment, 4 * RangeBytes));
+            raw = mmap(nullptr, 4 * RangeBytes + Alignment, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (raw == MAP_FAILED) raw = nullptr;
+            base = raw != nullptr ? reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(raw) + Alignment - 1) / Alignment * Alignment) : nullptr;
 #endif
+            if (base != nullptr) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, 4 * RangeBytes);
+        } else {
+#ifdef _WIN32
+            base = static_cast<std::byte*>(VirtualAlloc(nullptr, 4 * RangeBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+            base = static_cast<std::byte*>(std::aligned_alloc(Alignment, 4 * RangeBytes));
+#endif
+        }
         if (base == nullptr) throw std::runtime_error("cannot allocate the test heap");
         GuestAllocations::Mutation mutation;
         mutation.Add(base, RangeBytes, true, true, true);
@@ -255,6 +276,16 @@ struct Heap {
             if (second) mutation.Remove(base + RangeBytes);
             if (first) mutation.Remove(base);
         } catch (...) {
+        }
+        if (watched) {
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, 4 * RangeBytes);
+#ifdef _WIN32
+            GuestArena::GuestArenaReset_nid_postfix(raw, 4 * RangeBytes);
+            GuestArena::GuestArenaRelease_nid_postfix(raw, 4 * RangeBytes);
+#else
+            munmap(raw, 4 * RangeBytes + Alignment);
+#endif
+            return;
         }
 #ifdef _WIN32
         VirtualFree(base, 0, MEM_RELEASE);
@@ -491,11 +522,11 @@ struct ReleaseOutcome {
     std::uint64_t rebuiltGrowthRelease = 0;
     std::uint64_t releasesWithoutRoom = 0;
     bool laterRange = false;
+    bool piece = false;
 };
 
 template <std::size_t Heaps>
-ReleaseOutcome ReleaseBesideARefusedRun(bool retireCredit = true) {
-    constexpr std::uint64_t budget = 5 * RangeBytes;
+ReleaseOutcome ReleaseBesideARefusedRun(bool retireCredit = true, std::uint64_t budget = 5 * RangeBytes, std::uint64_t pieceWindow = 0) {
     const RestoreBudget restore;
     struct RestoreCredit {
         ~RestoreCredit() { SetImportRetireCredit(true); }
@@ -528,11 +559,12 @@ ReleaseOutcome ReleaseBesideARefusedRun(bool retireCredit = true) {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Expect(HostImportCounters().retiredPinnedBytes == 0, "the retired bytes were not released when the recorder completed");
         SetImportRetireCredit(retireCredit);
+        if (pieceWindow != 0) SetHostImportRangeWindow(pieceWindow);
         const auto before = AddressSpaceCounters();
         PromoteThroughBuild(context);
         PromoteThroughBuild(context);
         const auto after = AddressSpaceCounters();
-        outcome = {imported(heaps[1]), after.hits - before.hits, after.rebuiltGrowth - before.rebuiltGrowth, after.rebuiltGrowthRelease - before.rebuiltGrowthRelease, after.releasesWithoutRoom - before.releasesWithoutRoom, ExistingHostImportFor(context, heaps[1].Address(RangeBytes), RangeBytes) != nullptr};
+        outcome = {imported(heaps[1]), after.hits - before.hits, after.rebuiltGrowth - before.rebuiltGrowth, after.rebuiltGrowthRelease - before.rebuiltGrowthRelease, after.releasesWithoutRoom - before.releasesWithoutRoom, ExistingHostImportFor(context, heaps[1].Address(RangeBytes), RangeBytes) != nullptr, ExistingHostImportFor(context, heaps[1].Address(RangeBytes), Alignment) != nullptr};
         Expect(HostImportCounters().liveBytes <= budget, "the live imports exceed the budget after the release");
     }
     ClearHostImports(context.device);
@@ -549,6 +581,37 @@ void ReleaseThatFitsOnlyALaterRangeRebuilds() {
     const auto counted = ReleaseBesideARefusedRun<3>(false);
     Expect(!counted.promoted, "a grown run that fits only with credit for the import it replaces was imported with the retire credit off");
     Expect(counted.laterRange && counted.rebuiltGrowth == 1 && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that left room for the run's new range alone did not wake one growth rebuild that imports it: range imported " + std::to_string(counted.laterRange) + ", " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
+}
+
+void ReleaseThatFitsOnlyAPieceRebuilds() {
+    struct RestoreWindow {
+        ~RestoreWindow() { SetHostImportRangeWindow(std::uint64_t{64} << 20u); }
+    } restoreWindow;
+    struct WatchHeaps {
+        WatchHeaps() { watchHeaps = true; }
+        ~WatchHeaps() { watchHeaps = false; }
+    };
+#ifdef _WIN32
+    const bool watchable = GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+    const bool watchable = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+#endif
+    if (!watchable) {
+        std::printf("skipped the piece release case: guest memory is not write-watched here\n");
+        return;
+    }
+    {
+        const WatchHeaps watching;
+        Heap probe;
+        if (!AgcDriver::GuestMemory::Watched(probe.Address(), RangeBytes)) {
+            std::printf("skipped the piece release case: guest memory is not write-watched here\n");
+            return;
+        }
+    }
+    const WatchHeaps watching;
+    const auto counted = ReleaseBesideARefusedRun<4>(true, 5 * RangeBytes + RangeBytes / 2, Alignment);
+    Expect(!counted.laterRange, "a range larger than the room beside the pinned bytes was imported whole");
+    Expect(counted.piece && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that left room for one import window of a watched range did not wake one growth rebuild that imports it: window imported " + std::to_string(counted.piece) + ", " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
 }
 
 void ReleaseThatFitsTheRunWithItsOwnImportRebuilds() {
@@ -662,6 +725,7 @@ int main() {
         ReleaseWithoutRoomKeepsTheSpace();
         ReleaseThatFitsTheRunWithItsOwnImportRebuilds();
         ReleaseThatFitsOnlyALaterRangeRebuilds();
+        ReleaseThatFitsOnlyAPieceRebuilds();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();
