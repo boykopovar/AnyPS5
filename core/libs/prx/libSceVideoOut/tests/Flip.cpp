@@ -1529,6 +1529,11 @@ void testOneDevice() {
     check(next.Serial() == 2, "the GPU work and the flip used more than one device");
 }
 
+constexpr int unsupportedOperation = static_cast<int>(0x8029001Cu);
+constexpr int invalidFlipMode = static_cast<int>(0x80290006u);
+constexpr int slaveMode = 8;
+constexpr int masterMode = 9;
+
 void testFreshHandleCalls() {
     static_assert(sizeof(VideoOutFlipStatus) == 128);
     const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
@@ -1566,11 +1571,12 @@ void testFreshHandleCalls() {
     VideoOutBufferAttribute2 attribute{};
     sceVideoOutSetBufferAttribute2(&attribute, 0x8000000000000000ull, 0, 64, 64, 0, 0, 0);
     check(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffer, 1, &attribute, 0, nullptr) == 0, "buffer registration failed");
-    check(expectFailure([&] { sceVideoOutSetFlipMaster(handle, 0); }).find("not implemented") != std::string::npos, "a handle with registered buffers was answered as a fresh one by SetFlipMaster");
-    check(expectFailure([&] { sceVideoOutClearFlipMaster(handle); }).find("not implemented") != std::string::npos, "a handle with registered buffers was answered as a fresh one by ClearFlipMaster");
+    check(sceVideoOutSetFlipMaster(handle, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a handle with registered buffers was made flip master of handle 0");
+    check(sceVideoOutSetFlipMaster(handle, handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a handle with registered buffers was made its own flip master");
+    check(sceVideoOutClearFlipMaster(handle) == unsupportedOperation, "a handle with registered buffers and no flip master had it cleared");
     check(sceVideoOutUnregisterBuffers(handle, 0) == 0, "buffer unregistration failed");
-    check(expectFailure([&] { sceVideoOutSetFlipMaster(handle, 0); }).find("not implemented") != std::string::npos, "a handle whose buffers were unregistered was answered as a fresh one by SetFlipMaster");
-    check(expectFailure([&] { sceVideoOutClearFlipMaster(handle); }).find("not implemented") != std::string::npos, "a handle whose buffers were unregistered was answered as a fresh one by ClearFlipMaster");
+    check(sceVideoOutSetFlipMaster(handle, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a handle whose buffers were unregistered was made flip master of handle 0");
+    check(sceVideoOutClearFlipMaster(handle) == unsupportedOperation, "a handle whose buffers were unregistered and has no flip master had it cleared");
 
     std::array<std::byte, 128> untouched;
     untouched.fill(std::byte{0xaa});
@@ -1598,6 +1604,102 @@ void testFreshHandleCalls() {
     check(sceVideoOutGetFlipStatus(handle, reinterpret_cast<VideoOutFlipStatus*>(raw.data())) == VIDEO_OUT_ERROR_INVALID_HANDLE, "closed handle flip status was accepted");
     check(sceVideoOutIsFlipPending(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "closed handle pending flip was accepted");
     expectFailure([&] { sceVideoOutSubmitFlip(handle, 0, 1, 0); });
+    LibcRunShutdown_nid_postfix();
+}
+
+void testFlipMaster() {
+    const int mainHandle = sceVideoOutOpen(255, 0, 0, nullptr);
+    const int overlayHandle = sceVideoOutOpen(255, 1, 0, nullptr);
+    const int subHandle = sceVideoOutOpen(255, 2, 0, nullptr);
+    auto mainCfg = VideoOutDriver::Get().GetConfig(mainHandle);
+    auto overlayCfg = VideoOutDriver::Get().GetConfig(overlayHandle);
+    auto subCfg = VideoOutDriver::Get().GetConfig(subHandle);
+    const auto status = [](const std::shared_ptr<VideoOutConfig>& cfg) {
+        std::lock_guard lock(cfg->mutex);
+        return cfg->flipStatus;
+    };
+    const auto waitFor = [](const std::shared_ptr<VideoOutConfig>& cfg, std::uint64_t count, std::int64_t argument) {
+        std::unique_lock lock(cfg->mutex);
+        const bool reached = cfg->vblankCond.wait_for(lock, std::chrono::seconds(15), [&] { return cfg->failure || (cfg->flipStatus.count == count && cfg->flipStatus.flipPendingNum == 0); });
+        if (cfg->failure) std::rethrow_exception(cfg->failure);
+        return reached && cfg->flipStatus.flipArg == argument;
+    };
+    const auto blank = VIDEO_OUT_BUFFER_INDEX_BLANK;
+
+    check(sceVideoOutSetFlipMaster(mainHandle, mainHandle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "a port was made its own flip master");
+    check(sceVideoOutSetFlipMaster(overlayHandle, 0) == VIDEO_OUT_ERROR_INVALID_HANDLE, "handle 0 was made a flip master");
+    check(sceVideoOutSetFlipMaster(overlayHandle, mainHandle) == 0, "the overlay port was not made a slave of the main port");
+    check(sceVideoOutSetFlipMaster(subHandle, mainHandle) == 0, "the sub port was not made a second slave of the main port");
+    check(sceVideoOutSetFlipMaster(overlayHandle, subHandle) == unsupportedOperation, "a slave port was given a second flip master");
+    check(sceVideoOutSetFlipMaster(mainHandle, overlayHandle) == unsupportedOperation, "a flip master was made a slave");
+
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 0) == invalidFlipMode, "a slave port flipped without the slave mode");
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, masterMode, 0) == invalidFlipMode, "a slave port flipped in the master mode");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 0) == invalidFlipMode, "a flip master flipped without the master mode");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, slaveMode, 0) == invalidFlipMode, "a flip master flipped in the slave mode");
+    std::uint32_t token = 0;
+    check(sceVideoOutSubmitEopFlip(overlayHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 0, &token) == invalidFlipMode, "a slave port reserved an EOP flip without the slave mode");
+    check(sceVideoOutSubmitEopFlip(mainHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 0, &token) == invalidFlipMode, "a flip master reserved an EOP flip without the master mode");
+
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 10) == 0, "the first overlay slave flip was not accepted");
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 11) == 0, "the second overlay slave flip was not accepted");
+    check(sceVideoOutIsFlipPending(overlayHandle) == 1, "a newer slave flip did not replace the one no master flip had taken");
+    check(sceVideoOutSubmitFlip(subHandle, blank, slaveMode, 30) == 0, "the sub slave flip was not accepted");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(status(overlayCfg).count == 0 && sceVideoOutIsFlipPending(overlayHandle) == 1, "an overlay slave flip completed before any master flip");
+    check(status(subCfg).count == 0 && sceVideoOutIsFlipPending(subHandle) == 1, "a sub slave flip completed before any master flip");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, masterMode, 20) == 0, "the first master flip was not accepted");
+    check(waitFor(mainCfg, 1, 20), "the first master flip did not complete");
+    check(waitFor(overlayCfg, 1, 11), "the newest overlay slave flip did not complete with the master flip");
+    check(waitFor(subCfg, 1, 30), "the sub slave flip did not complete with the master flip");
+
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 12) == 0, "a later overlay slave flip was not accepted");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    check(status(overlayCfg).count == 1 && sceVideoOutIsFlipPending(overlayHandle) == 1, "a slave flip completed with a master flip submitted before it");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, masterMode, 21) == 0, "the second master flip was not accepted");
+    check(waitFor(mainCfg, 2, 21), "the second master flip did not complete");
+    check(waitFor(overlayCfg, 2, 12), "the later overlay slave flip did not complete with the next master flip");
+    check(status(subCfg).count == 1, "a sub port with no new slave flip flipped again");
+
+    constexpr std::int64_t eopArgument = 14;
+    check(sceVideoOutSubmitEopFlip(overlayHandle, blank, slaveMode, eopArgument, &token) == 0, "the overlay slave EOP flip was not reserved");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, masterMode, 22) == 0, "a master flip after a slave EOP reservation was not accepted");
+    check(waitFor(mainCfg, 3, 22), "a master flip after a slave EOP reservation did not complete");
+    check(status(overlayCfg).count == 2 && sceVideoOutIsFlipPending(overlayHandle) == 1, "a slave EOP flip completed before its release packet");
+    alignas(8) std::uint64_t label = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(&label);
+    std::array<std::uint32_t, 8> release{0xc0064900u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u, 0u, token};
+    Packet packet{release.data(), static_cast<std::uint32_t>(release.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "the slave EOP release packet was rejected");
+    check(waitFor(overlayCfg, 3, eopArgument), "a slave EOP flip taken by a master flip that finished first did not complete");
+
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, slaveMode, 15) == 0, "a slave flip before a skipped master flip was not accepted");
+    std::uint32_t masterToken = 0;
+    check(sceVideoOutSubmitEopFlip(mainHandle, blank, masterMode, 25, &masterToken) == 0, "a master EOP flip was not reserved");
+    alignas(16) std::uint64_t predicate = 0;
+    const auto predicateAddress = reinterpret_cast<std::uintptr_t>(&predicate);
+    std::array<std::uint32_t, 16> skipped{0xc0022000u, 0x30100u, static_cast<std::uint32_t>(predicateAddress), static_cast<std::uint32_t>(predicateAddress >> 32u), 0xc0064901u, 0x06200504u, 0x42010000u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 2u, 0u, masterToken, 0xc0022000u, 0u, 0u, 0u};
+    Packet skippedPacket{skipped.data(), static_cast<std::uint32_t>(skipped.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&skippedPacket) == 0, "the predicated master EOP release was rejected");
+    AgcDriverWaitIdle_nid_postfix();
+    check(waitFor(mainCfg, 3, 22), "a master EOP flip whose release the GPU skipped flipped or stayed pending");
+    check(waitFor(overlayCfg, 3, eopArgument), "a slave flip taken by a master flip that never flipped stayed pending or flipped");
+
+    check(sceVideoOutClearFlipMaster(overlayHandle) == 0, "the overlay port's flip master was not cleared");
+    check(sceVideoOutClearFlipMaster(overlayHandle) == unsupportedOperation, "a port without a flip master had it cleared");
+    check(sceVideoOutClearFlipMaster(mainHandle) == unsupportedOperation, "a flip master without its own master had it cleared");
+    check(sceVideoOutSubmitFlip(overlayHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 13) == 0, "an unlinked overlay port's flip was not accepted");
+    check(waitFor(overlayCfg, 4, 13), "an unlinked overlay port's flip did not complete on its own");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, masterMode, 23) == 0, "a master flip with one slave left was not accepted");
+    check(waitFor(mainCfg, 4, 23), "a master flip with one slave left did not complete");
+
+    check(sceVideoOutSubmitFlip(subHandle, blank, slaveMode, 31) == 0, "a sub slave flip before closing was not accepted");
+    check(sceVideoOutClose(subHandle) == 0, "the slave port was not closed");
+    check(sceVideoOutSubmitFlip(mainHandle, blank, VIDEO_OUT_FLIP_MODE_VSYNC, 24) == 0, "the main port still required the master mode after its last slave closed");
+    check(waitFor(mainCfg, 5, 24), "the main port's flip after its last slave closed did not complete");
+
+    check(sceVideoOutClose(overlayHandle) == 0, "the overlay port was not closed");
+    check(sceVideoOutClose(mainHandle) == 0, "the main port was not closed");
     LibcRunShutdown_nid_postfix();
 }
 
@@ -1737,6 +1839,7 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "resolution") testOutputResolution();
         else if (argc == 2 && std::string(argv[1]) == "resolution_override") testOutputResolutionOverride();
         else if (argc == 2 && std::string(argv[1]) == "fresh") testFreshHandleCalls();
+        else if (argc == 2 && std::string(argv[1]) == "flipmaster") testFlipMaster();
         else testLifetime(argc == 2 && std::string(argv[1]) == "reopen");
         std::puts("VideoOut flip tests passed");
         return 0;

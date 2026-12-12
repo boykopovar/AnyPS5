@@ -336,17 +336,13 @@ static bool isFreshHandle(int handle) {
 }
 
 int APS5_VABI sceVideoOutSetFlipMaster(std::int32_t handle, std::int32_t masterHandle) try {
-    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if ((masterHandle == 0 || masterHandle == 1) && isFreshHandle(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    NotImplemented_nid_no_patch(__func__);
+    return VideoOutDriver::Get().SetFlipMaster(handle, masterHandle);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
 
 int APS5_VABI sceVideoOutClearFlipMaster(std::int32_t handle) try {
-    if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (isFreshHandle(handle)) return VIDEO_OUT_ERROR_0x8029001C;
-    NotImplemented_nid_no_patch(__func__);
+    return VideoOutDriver::Get().ClearFlipMaster(handle);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
