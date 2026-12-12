@@ -4656,6 +4656,19 @@ static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     static_cast<volatile unsigned char*>(second)[small] = 4;
     Require(CollectPages(first, 0, page) == PagesOf({{first, small}, {second, small}}));
     void* remapped = second;
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page).empty() && CollectPages(second, 0, page).empty());
+    Require(static_cast<volatile unsigned char*>(second)[small] == 4);
+    static_cast<volatile unsigned char*>(second)[small] = 4;
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page, &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix) == PagesOf({{first, small}, {second, small}}));
+    Require(CollectPages(second, 0, page).empty());
+    Require(sceKernelMprotect(second, page, 1) == 0);
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page) == Joined(PagesOfRange(first, 0, page), PagesOfRange(second, 0, page)));
+    Require(CollectPages(second, 0, page).empty());
+    static_cast<volatile unsigned char*>(second)[small] = 4;
+    Require(CollectPages(first, 0, page) == PagesOf({{first, small}, {second, small}}));
     Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys + page, 0) == 0 && remapped == second);
     Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(second), page));
     Require(CollectPages(first, 0, page).empty());
@@ -4668,6 +4681,16 @@ static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     Require(CollectPages(second, 0, page) == PagesOf({{second, small * 3}}));
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(second), page) == 0);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page) == 0);
+    void* split = nullptr;
+    Require(sceKernelMapDirectMemory(&split, page * 2, 3, 0, phys, 0) == 0);
+    Require(CollectPages(split, 0, page * 2) == PagesOfRange(split, 0, page * 2));
+    void* splitPrefix = split;
+    Require(sceKernelMapDirectMemory(&splitPrefix, page, 3, 0x10, phys, 0) == 0 && splitPrefix == split);
+    Require(CollectPages(split, 0, page * 2).empty());
+    void* splitFull = split;
+    Require(sceKernelMapDirectMemory(&splitFull, page * 2, 3, 0x10, phys, 0) == 0 && splitFull == split);
+    Require(CollectPages(split, 0, page * 2).empty());
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(split), page * 2) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
 }
 

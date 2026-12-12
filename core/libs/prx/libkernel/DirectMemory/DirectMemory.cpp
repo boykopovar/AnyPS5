@@ -1132,6 +1132,21 @@ bool InMapperWindow(const void* addr, size_t len) {
     return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
 }
 
+#if defined(__linux__)
+bool HasContiguousNativeProtection(std::uintptr_t start, std::uintptr_t end, int nativeProtection) {
+    auto it = g_protections.upper_bound(start);
+    if (it == g_protections.begin()) return false;
+    --it;
+    std::uintptr_t cursor = start;
+    while (cursor < end && it != g_protections.end() && it->first <= cursor) {
+        if (it->second.end <= cursor || LinuxProtFromSce(it->second.prot) != nativeProtection) return false;
+        cursor = std::min(end, it->second.end);
+        ++it;
+    }
+    return cursor == end;
+}
+#endif
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     constexpr int GuestMapFixed = 0x10;
     constexpr int GuestMapNoOverwrite = 0x80;
@@ -1154,6 +1169,16 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             const auto phys = static_cast<std::uint64_t>(physStart);
             auto existing = g_directMappings.upper_bound(address);
             if (existing != g_directMappings.begin() && (--existing)->first <= address && existing->second.end >= address + len && existing->second.phys + (address - existing->first) == phys && existing->second.nativeProtection == nativeProtection) {
+#if defined(__linux__)
+                if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address, len)) {
+                    std::lock_guard protectionLock(g_protectionLock);
+                    if (HasContiguousNativeProtection(address, address + len, nativeProtection)) {
+                        ValidatePhysicalRange(phys, len);
+                        RequireNotReleasing(phys, len);
+                        return;
+                    }
+                }
+#endif
                 AddMapping(address, len, phys, nativeProtection, false);
                 return;
             }
