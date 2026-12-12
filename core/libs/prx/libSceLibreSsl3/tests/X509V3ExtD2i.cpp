@@ -1339,6 +1339,23 @@ void TestPolicyMappings() {
         Require(!queue.empty());
 }
 
+void TestCertificateIssuerAndAcceptableResponses() {
+    LibreSslStack* names = DecodeGeneralNames(771, FromHex("3003820161"));
+    Require(sk_num_nid_postfix(names) == 1);
+    RequireString(GeneralNameAt(names, 0, 2)->value, 22, {'a'});
+    FreeGeneralNames(names);
+    Require(allocations.empty());
+    RequireMalformed(771, {{FromHex("30020500"), {143, 58}}});
+    auto* responses = static_cast<LibreSslStack*>(DecodeValue(368, FromHex("300b06092b0601050507300101")));
+    Require(responses != nullptr && sk_num_nid_postfix(responses) == 1);
+    RequireQueue({});
+    const auto* basic = static_cast<const Asn1Object_nid_no_patch*>(sk_value_nid_postfix(responses, 0));
+    Require(basic->length == 9 && std::memcmp(basic->data, FromHex("2b0601050507300101").data(), 9) == 0);
+    FreeExtendedKeyUsage(responses);
+    Require(allocations.empty());
+    RequireMalformed(368, {{FromHex("30020500"), {168, 58, 58}}});
+}
+
 void FreeAuthorityInfoAccess(void* value) {
     sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(value), +[](void* pointer) APS5_VABI {
         auto* description = static_cast<AccessDescription*>(pointer);
@@ -2832,6 +2849,7 @@ int main() {
     TestGeneralNames();
     TestPolicyConstraints();
     TestPolicyMappings();
+    TestCertificateIssuerAndAcceptableResponses();
     TestAuthorityInfoAccess();
     TestCrlDistPoints();
     TestCertificatePolicies();

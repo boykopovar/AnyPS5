@@ -433,6 +433,7 @@ bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers
 }
 
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id) {
+    if (id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN) return PS4_LIBRARY ? SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_ID : SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
     if (rack.numModules == 0) return SCE_NGS2_OK;
     if ((id & 0xffff00e0u) == 0x40000000u) {
         const auto index = id & 0x1fu;

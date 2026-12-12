@@ -51,9 +51,6 @@ APS5_EXPORT("2zQOpCZREJk", SSL_CTX_set_next_proto_select_cb_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_set_cipher_list_nid_no_patch") "jmp *__imp_SSL_CTX_set_cipher_list_nid_postfix(%rip)\n");
 APS5_EXPORT("3-QFdzPv6W0", SSL_CTX_set_cipher_list_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_CIPHER_get_bits_nid_no_patch") "jmp *__imp_SSL_CIPHER_get_bits_nid_postfix(%rip)\n");
-APS5_EXPORT("3KeAc1cF8EY", SSL_CIPHER_get_bits_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_load_verify_mem_nid_no_patch") "jmp *__imp_SSL_CTX_load_verify_mem_nid_postfix(%rip)\n");
 APS5_EXPORT("3Tmjg+pNxC4", SSL_CTX_load_verify_mem_nid_no_patch);
 
