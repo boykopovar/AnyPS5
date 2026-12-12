@@ -1,0 +1,157 @@
+#include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
+#include "prx/libScePad/include/Pad.hpp"
+#include "prx/libScePad/include/PadState.hpp"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+
+namespace {
+
+constexpr int kInvalidArg = static_cast<int>(0x80920001u);
+constexpr int kInvalidHandle = static_cast<int>(0x80920003u);
+constexpr int kNotInitialized = static_cast<int>(0x80920005u);
+constexpr std::uint8_t kFill = 0x5a;
+constexpr std::uint32_t kLastSdkWithThreeVibrationModes = 0x07ffffff;
+constexpr std::uint32_t kFirstSdkWithFiveVibrationModes = 0x08000000;
+
+alignas(16) std::array<std::byte, 0x40> process{};
+
+void Require(bool condition) {
+    if (!condition) {
+        std::abort();
+    }
+}
+
+void InstallProcessParameters() {
+    const std::uint64_t size = process.size();
+    const std::uint32_t magic = 0x4942524f;
+    std::memcpy(process.data(), &size, sizeof(size));
+    std::memcpy(process.data() + 8, &magic, sizeof(magic));
+    Require(ProcessParametersFixture::Install(process.data(), process.size()));
+}
+
+void SetCompiledSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+}
+
+template <std::size_t Size>
+bool Filled(const std::array<std::uint8_t, Size>& bytes) {
+    for (std::uint8_t byte : bytes) {
+        if (byte != kFill) return false;
+    }
+    return true;
+}
+
+bool RestRecord(const std::array<std::uint8_t, sizeof(PadVrControllerData)>& bytes) {
+    std::array<std::uint8_t, sizeof(PadVrControllerData)> expected{};
+    expected[4] = 0x80;
+    expected[5] = 0x80;
+    const float one = 1.0f;
+    std::memcpy(expected.data() + 0x18, &one, sizeof(one));
+    return bytes == expected;
+}
+
+std::array<std::uint8_t, 120> Effects(std::uint8_t mask) {
+    std::array<std::uint8_t, 120> effects{};
+    effects[0] = mask;
+    return effects;
+}
+
+void RequireAnswers(int handle, int status) {
+    Require(scePadVrControllerSetVibration(handle, 0) == status);
+    Require(scePadVrControllerSetVibration(handle, 0xff) == status);
+
+    for (std::uint32_t mode : {0u, 6u, 0xffffffffu}) {
+        Require(scePadVrControllerSetVibrationMode(handle, mode) == kInvalidArg);
+    }
+    for (std::uint32_t mode : {1u, 2u, 3u}) {
+        Require(scePadVrControllerSetVibrationMode(handle, mode) == status);
+    }
+
+    std::array<std::uint8_t, sizeof(PadVrControllerData) * 2> samples{};
+    samples.fill(kFill);
+    auto* data = reinterpret_cast<PadVrControllerData*>(samples.data());
+    Require(scePadVrControllerRead(handle, nullptr, 1) == kInvalidArg);
+    for (std::int32_t count : {-1, 0, 65}) {
+        Require(scePadVrControllerRead(handle, data, count) == kInvalidArg);
+    }
+    for (std::int32_t count : {1, 2, 64}) {
+        Require(scePadVrControllerRead(handle, data, count) == status);
+    }
+    Require(Filled(samples));
+
+    std::array<std::uint8_t, sizeof(PadVrControllerData)> state{};
+    state.fill(kFill);
+    Require(scePadVrControllerReadState(handle, nullptr) == kInvalidArg);
+    Require(scePadVrControllerReadState(handle, reinterpret_cast<PadVrControllerData*>(state.data())) == status);
+    Require(RestRecord(state));
+
+    std::array<std::uint8_t, sizeof(PadTriggerEffectStateInformation)> trigger{};
+    trigger.fill(kFill);
+    auto* states = reinterpret_cast<PadTriggerEffectStateInformation*>(trigger.data());
+    Require(scePadVrControllerGetTriggerEffectState(handle, handle, nullptr) == kInvalidArg);
+    Require(scePadVrControllerGetTriggerEffectStates(handle, handle, nullptr) == kInvalidArg);
+    Require(scePadVrControllerGetTriggerEffectState(handle, handle, states) == status);
+    Require(scePadVrControllerGetTriggerEffectStates(handle, handle, states) == status);
+    Require(Filled(trigger));
+
+    Require(scePadVrControllerSetTriggerEffects(handle, handle, nullptr) == kInvalidArg);
+    for (std::uint8_t mask : {0, 4, 0xff}) {
+        const auto effects = Effects(mask);
+        Require(scePadVrControllerSetTriggerEffects(handle, handle, reinterpret_cast<const PadVrTriggerEffects*>(effects.data())) == kInvalidArg);
+    }
+    for (std::uint8_t mask : {1, 2, 3}) {
+        const auto effects = Effects(mask);
+        Require(scePadVrControllerSetTriggerEffects(handle, handle, reinterpret_cast<const PadVrTriggerEffects*>(effects.data())) == status);
+    }
+}
+
+void TestVibrationModeBySdk(int handle) {
+    SetCompiledSdkVersion(kLastSdkWithThreeVibrationModes);
+    Require(scePadVrControllerSetVibrationMode(handle, 3) == kInvalidHandle);
+    Require(scePadVrControllerSetVibrationMode(handle, 4) == kInvalidArg);
+    Require(scePadVrControllerSetVibrationMode(handle, 5) == kInvalidArg);
+
+    SetCompiledSdkVersion(kFirstSdkWithFiveVibrationModes);
+    Require(scePadVrControllerSetVibrationMode(handle, 4) == kInvalidHandle);
+    Require(scePadVrControllerSetVibrationMode(handle, 5) == kInvalidHandle);
+    Require(scePadVrControllerSetVibrationMode(handle, 6) == kInvalidArg);
+}
+
+}
+
+int main() {
+    InstallProcessParameters();
+    SetCompiledSdkVersion(kFirstSdkWithFiveVibrationModes);
+
+    for (int handle : {-1, 0, 1, PAD_REMOTE_HANDLE, PAD_SPECIAL_HANDLE, 0x3710704, 0x3770705}) {
+        RequireAnswers(handle, kNotInitialized);
+    }
+
+    Require(scePadInit_nid_postfix() == PAD_OK);
+    Require(scePadOpen_nid_postfix(0x10000000, 3, 0, nullptr) == kInvalidArg);
+    Require(scePadOpen_nid_postfix(0x10000000, 4, 0, nullptr) == kInvalidArg);
+
+    const int standard = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(standard == PAD_HANDLE_BASE);
+    const int special = scePadOpen_nid_postfix(0x10000000, PAD_PORT_TYPE_SPECIAL, 0, nullptr);
+    Require(special == PAD_SPECIAL_HANDLE);
+    const int remote = scePadOpen_nid_postfix(PAD_USER_ID_SYSTEM, PAD_PORT_TYPE_REMOTE, 0, nullptr);
+    Require(remote == PAD_REMOTE_HANDLE);
+
+    for (int handle : {standard, special, remote, -1, 0, 9999, 0x3710704, 0x3770705}) {
+        RequireAnswers(handle, kInvalidHandle);
+    }
+
+    TestVibrationModeBySdk(standard);
+    TestVibrationModeBySdk(0x3710704);
+
+    Require(scePadClose_nid_postfix(remote) == PAD_OK);
+    Require(scePadClose_nid_postfix(special) == PAD_OK);
+    Require(scePadClose_nid_postfix(standard) == PAD_OK);
+    return 0;
+}
