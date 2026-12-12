@@ -90,6 +90,8 @@ struct Push {
     std::uint32_t iterations;
     std::uint32_t listMask;
     std::uint32_t pc;
+    std::uint32_t samplerClass;
+    std::array<std::uint32_t, 4> samplerWords;
 };
 
 class Device {
@@ -751,7 +753,7 @@ struct Fixture {
     }
 
     void Dispatch(Recorder& recorder, std::uint32_t pc) {
-        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc};
+        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc, samplerClass, samplerWords};
         pipeline->Record(recorder.Commands(), table->Heap(), push, Groups);
         recorder.OweHostRead();
     }
@@ -785,6 +787,8 @@ struct Fixture {
     std::shared_ptr<TestResolver> resolver;
     std::vector<Record> records;
     std::uint32_t mask = Records - 1u;
+    std::uint32_t samplerClass = 0;
+    std::array<std::uint32_t, 4> samplerWords{};
 };
 
 std::uint32_t DistinctPages(std::uint64_t first, std::uint64_t last) {
@@ -1358,6 +1362,61 @@ void retryTests(const Device& device) {
     Require(evicted > 16u, "the window was opened without retiring one of its own keys: " + std::to_string(evicted) + " entries evicted");
     recorder.Sync();
     std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
+}
+
+void tableSamplerProducerTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register({fixture.Address(0u), 2u, 32u, {BindlessUse{InterfaceId, Abi::TableSamplerClass, {}}}})};
+    service.Serve(served, recorder);
+    const std::array<std::uint32_t, 4> runtimeSampler{0x11u, 0x22u, 0x33u, 0x44u};
+    const auto runtimeKey = [&](std::uint32_t record) {
+        const auto words = Descriptor(fixture.records[record].image, fixture.records[record].mode, fixture.records[record].salt);
+        return Abi::MakeKey(words, InterfaceId, Abi::TableSamplerClass, runtimeSampler);
+    };
+    fixture.samplerClass = Abi::TableSamplerClass;
+    fixture.samplerWords = runtimeSampler;
+    fixture.mask = 1u;
+    const auto all = [](std::uint32_t) { return true; };
+    fixture.table->ForgetReportedMisses();
+    fixture.Dispatch(recorder, 0xc10u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    const auto first = service.Find(runtimeKey(0u));
+    const auto control = service.Find(runtimeKey(1u));
+    Require(first && first->fault == 0u && control && control->fault == 0u, "the sampler words read from the table were not installed from their misses");
+    fixture.Dispatch(recorder, 0xc11u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler lookup", all) == 0u, "the GPU lookup with sampler words from the table did not read the texels");
+
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    fixture.resolver->refuseWhilePending = false;
+    service.Serve(served, recorder);
+    const auto blocked = service.Find(runtimeKey(0u));
+    Require(blocked && blocked->fault != 0u, "a pending producer left a resident key with sampler words from the table visible");
+    Require(service.Find(runtimeKey(1u)) == control, "an unrelated key with sampler words from the table changed when the producer was examined");
+    fixture.Dispatch(recorder, 0xc12u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler producer lookup", [](std::uint32_t record) { return record == 1u; }) == 0u, "the GPU lookup after the producer refusal did not read zero for the blocked key and the texel for the control");
+
+    fixture.resolver->producer.reset();
+    fixture.resolver->reused.insert(fixture.records[0].image);
+    service.Serve(served, recorder);
+    const auto recovered = service.Find(runtimeKey(0u));
+    Require(recovered && recovered->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, recovered->slot), "the next serve did not retry the key refused for its producer");
+    fixture.Dispatch(recorder, 0xc13u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler recovered lookup", all) == 0u, "the GPU lookup after the producer cleared did not read the replaced texel");
+    fixture.mask = Fixture::Records - 1u;
+    fixture.samplerClass = 0u;
+    fixture.samplerWords = {};
+    recorder.Sync();
+    std::cout << "table sampler producer: a resident key with sampler words from the table refused while its producer was pending and retried on the next serve\n";
 }
 
 void pendingProducerTests(const Device& device) {
@@ -2544,6 +2603,7 @@ int main(int argc, char** argv) {
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
             producerSettlesDuringServeTests(*device);
+            tableSamplerProducerTests(*device);
             return 0;
         }
         serviceTests(*device);
