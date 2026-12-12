@@ -407,6 +407,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
 }
 
 void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission, std::uint64_t indirectArguments) {
+    const bool behindWait = unsatisfiedWaitPending();
     PerformanceTimer timing("Driver.Dispatch");
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
     if (SkippedShader(address) || RefusedDispatch(address)) return;
@@ -635,6 +636,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
     std::shared_ptr<ShaderMemory> shaderMemory;
     std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
+    const auto compareRequired = [&] { return behindWait || snapshot.header.empty() || (shaderMemory != nullptr && shaderMemory->ServedKnownValues()); };
     std::vector<ShaderRecompiler::MemoryRegion> captured;
 
     std::vector<std::uint32_t> liveWords;
@@ -1035,7 +1037,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     if (pipelined) {
         runCaptureCheckHook();
-        if (capturedMemoryChanged(captured, {}, captureLinking)) {
+        if (capturedMemoryChanged(captured, {}, captureLinking, compareRequired())) {
             const RecaptureScope recapture;
             dispatch(queue, packet, submission, indirectArguments);
             return;
@@ -1162,7 +1164,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (!captureChecked) {
             captureChecked = true;
             runCaptureCheckHook();
-            if (capturedMemoryChanged(captured, snapshots, captureLinking)) {
+            if (capturedMemoryChanged(captured, snapshots, captureLinking, compareRequired())) {
                 gpuLock.unlock();
                 const RecaptureScope recapture;
                 dispatch(queue, packet, submission, indirectArguments);

@@ -92,7 +92,7 @@ struct DriverTestAccess {
     static bool Final(std::span<const ShaderRecompiler::MemoryRegion> captured, bool pipelined, const PreparedShaderState::UserDataLink* linking) {
         std::vector<Graphics::GuestMemorySnapshot> snapshots;
         if (!pipelined) for (const auto& region : captured) snapshots.push_back({region.guestAddress, region.bytes});
-        const bool current = !Driver::capturedMemoryChanged(captured, snapshots, linking);
+        const bool current = !Driver::capturedMemoryChanged(captured, snapshots, linking, true);
         if (current && !pipelined && std::any_of(snapshots.begin(), snapshots.end(), [](const auto& snapshot) { return !snapshot.compared; })) throw std::runtime_error("a final proof did not mark its snapshot current");
         return current;
     }
