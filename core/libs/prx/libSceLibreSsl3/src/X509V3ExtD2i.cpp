@@ -101,6 +101,7 @@ constexpr int InvalidBitStringBitsLeft = 220;
 constexpr int TypeNotPrimitive = 231;
 constexpr int TypeNotConstructed = 156;
 constexpr int NullIsWrongLength = 144;
+constexpr int FieldMissing = 121;
 
 constexpr std::uint32_t IntegerTag = 2;
 constexpr std::uint32_t BitStringTag = 3;
@@ -139,6 +140,7 @@ enum class Decoder {
     OcspNonce,
     AuthorityKeyId,
     GeneralNames,
+    AsIdentifiers,
     AuthorityInfoAccess,
     CrlDistPoints,
     CertificatePolicies,
@@ -175,7 +177,7 @@ constexpr Method Methods[] = {
     {142, Decoder::GeneralizedTime},
     {177, Decoder::AuthorityInfoAccess},
     {290, Decoder::Unsupported},
-    {291, Decoder::Unsupported},
+    {291, Decoder::AsIdentifiers},
     {366, Decoder::OcspNonce},
     {367, Decoder::Unsupported},
     {368, Decoder::Unsupported},
@@ -682,7 +684,6 @@ bool EndsDefiniteContent(std::span<const unsigned char> body) {
     return true;
 }
 
-constexpr int FieldMissing = 121;
 constexpr int NoMatchingChoiceType = 143;
 constexpr int ExplicitTagNotConstructed = 120;
 constexpr int MaxStringNest = 5;
@@ -2057,6 +2058,277 @@ void* NewUsagePeriod(std::span<const unsigned char> value) {
     return period.release();
 }
 
+struct AsRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+static_assert(sizeof(AsRangeValue) == 16 && offsetof(AsRangeValue, max) == 8);
+
+struct AsChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+static_assert(sizeof(AsChoiceValue) == 16 && offsetof(AsChoiceValue, value) == 8);
+
+struct AsIdentifiersValue {
+    AsChoiceValue* asnum;
+    AsChoiceValue* rdi;
+};
+
+static_assert(sizeof(AsIdentifiersValue) == 16 && offsetof(AsIdentifiersValue, rdi) == 8);
+
+constexpr std::int32_t AsChoiceUnset = -1;
+constexpr std::int32_t AsIdOrInherit = 0;
+constexpr std::int32_t AsRangeOrList = 1;
+
+void FreeAsRange(AsRangeValue* range) {
+    ASN1_INTEGER_free_nid_postfix(range->min);
+    ASN1_INTEGER_free_nid_postfix(range->max);
+    free_nid_postfix(range);
+}
+
+void FreeAsIdOrRange(AsChoiceValue* entry) {
+    if (entry->type == AsIdOrInherit) ASN1_INTEGER_free_nid_postfix(static_cast<Asn1String*>(entry->value));
+    if (entry->type == AsRangeOrList) FreeAsRange(static_cast<AsRangeValue*>(entry->value));
+    free_nid_postfix(entry);
+}
+
+void FreeAsIdOrRanges(LibreSslStack* entries) {
+    for (int index = 0; index < entries->num; ++index)
+        FreeAsIdOrRange(reinterpret_cast<AsChoiceValue*>(entries->data[index]));
+    sk_free_nid_postfix(entries);
+}
+
+void FreeAsIdentifierChoice(AsChoiceValue* choice) {
+    if (!choice) return;
+    if (choice->type == AsRangeOrList) FreeAsIdOrRanges(static_cast<LibreSslStack*>(choice->value));
+    free_nid_postfix(choice);
+}
+
+void FreeAsIdentifiers(AsIdentifiersValue* identifiers) {
+    FreeAsIdentifierChoice(identifiers->asnum);
+    FreeAsIdentifierChoice(identifiers->rdi);
+    free_nid_postfix(identifiers);
+}
+
+AsChoiceValue* NewAsChoice(int nesting) {
+    auto* choice = static_cast<AsChoiceValue*>(calloc_nid_postfix(1, sizeof(AsChoiceValue)));
+    if (!choice) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    choice->type = AsChoiceUnset;
+    return choice;
+}
+
+Asn1String* ReadAsInteger(std::span<const unsigned char>& body, const Header& header, int nesting) {
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    Asn1String* value = NewImplicitInteger(body.first(header.length));
+    if (!value) {
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    body = body.subspan(header.length);
+    return value;
+}
+
+AsRangeValue* NewAsRange(std::span<const unsigned char>& input, const Header& header, int nesting) {
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASRange indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<AsRangeValue*>(calloc_nid_postfix(1, sizeof(AsRangeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<AsRangeValue, void (*)(AsRangeValue*)> range(allocated, FreeAsRange);
+    Asn1String** const bounds[] = {&range->min, &range->max};
+    for (Asn1String** bound : bounds) {
+        if (EndsDefiniteContent(body)) {
+            PutNestedErrors(nesting);
+            return nullptr;
+        }
+        if (body.empty()) {
+            PutError(FieldMissing);
+            PutNestedErrors(nesting);
+            return nullptr;
+        }
+        Header field;
+        if (CheckTag(body, IntegerTag, 0, false, field) != TagCheck::Present) {
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        *bound = ReadAsInteger(body, field, nesting);
+        if (!*bound) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    return range.release();
+}
+
+AsChoiceValue* NewAsIdOrRange(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> entry(NewAsChoice(nesting), FreeAsIdOrRange);
+    if (!entry) return nullptr;
+    Header header;
+    switch (CheckTag(input, IntegerTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        entry->value = ReadAsInteger(input, header, 1 + nesting);
+        if (!entry->value) return nullptr;
+        entry->type = AsIdOrInherit;
+        return entry.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    entry->value = NewAsRange(input, header, 2 + nesting);
+    if (!entry->value) return nullptr;
+    entry->type = AsRangeOrList;
+    return entry.release();
+}
+
+AsChoiceValue* NewAsIdentifierChoice(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> choice(NewAsChoice(nesting), FreeAsIdentifierChoice);
+    if (!choice) return nullptr;
+    Header header;
+    switch (CheckTag(input, NullTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        if (header.constructed) {
+            PutError(TypeNotPrimitive);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        if (header.length != 0) {
+            PutError(NullIsWrongLength);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        choice->type = AsIdOrInherit;
+        choice->value = reinterpret_cast<void*>(std::uintptr_t{1});
+        return choice.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(2 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASIdOrRanges indefinite length");
+    std::span<const unsigned char> content = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> entries(allocated, FreeAsIdOrRanges);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) {
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        std::unique_ptr<AsChoiceValue, void (*)(AsChoiceValue*)> entry(NewAsIdOrRange(content, 2 + nesting), FreeAsIdOrRange);
+        if (!entry) return nullptr;
+        if (sk_push_nid_postfix(entries.get(), entry.get()) == 0) {
+            PutError(MallocFailure);
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        entry.release();
+    }
+    choice->value = entries.release();
+    choice->type = AsRangeOrList;
+    return choice.release();
+}
+
+bool ReadAsIdentifierChoice(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, AsChoiceValue*& choice) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("ASIdentifiers indefinite explicit tag");
+    std::span<const unsigned char> element = body.first(header.length);
+    body = body.subspan(header.length);
+    choice = NewAsIdentifierChoice(element, 2);
+    if (!choice) return false;
+    if (!element.empty()) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
+void* NewAsIdentifiers(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ASIdentifiers indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<AsIdentifiersValue*>(calloc_nid_postfix(1, sizeof(AsIdentifiersValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<AsIdentifiersValue, void (*)(AsIdentifiersValue*)> identifiers(allocated, FreeAsIdentifiers);
+    AsChoiceValue** const choices[] = {&identifiers->asnum, &identifiers->rdi};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return identifiers.release();
+        if (!ReadAsIdentifierChoice(body, tag, tag == 0, *choices[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return identifiers.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -2098,6 +2370,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityKeyId(value);
     case Decoder::GeneralNames:
         return NewGeneralNamesExtension(value);
+    case Decoder::AsIdentifiers:
+        return NewAsIdentifiers(value);
     case Decoder::AuthorityInfoAccess:
         return NewAuthorityInfoAccess(value);
     case Decoder::CrlDistPoints:
