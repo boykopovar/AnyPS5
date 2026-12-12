@@ -353,3 +353,4 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePad>")
     endif()
 endif()
+# SPDX-License-Identifier: GPL-2.0-only
