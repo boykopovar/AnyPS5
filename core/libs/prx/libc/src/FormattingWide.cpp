@@ -594,7 +594,7 @@ int APS5_VABI fputwc_nid_postfix(char16_t value, FileStream* stream) {
     stream->Orientation(1);
     try {
         const std::string bytes = ToUtf8(std::u16string(1, value));
-        auto* native = GetNativeStream(stream);
+        auto* native = GetStreamHandle(stream);
         if (!stream->SwitchToWriting()) return -1;
         if (std::fwrite(bytes.data(), 1, bytes.size(), native) != bytes.size()) {
             const int error = GuestErrnoFromHost_nid_no_patch(errno);
@@ -618,7 +618,7 @@ int APS5_VABI fputws_nid_postfix(const char16_t* str, FileStream* stream) {
     stream->Orientation(1);
     try {
         const std::string bytes = ToUtf8(text);
-        auto* native = GetNativeStream(stream);
+        auto* native = GetStreamHandle(stream);
         if (!stream->SwitchToWriting()) return -1;
         if (std::fwrite(bytes.data(), 1, bytes.size(), native) != bytes.size()) {
             const int error = GuestErrnoFromHost_nid_no_patch(errno);

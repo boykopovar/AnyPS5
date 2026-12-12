@@ -369,7 +369,7 @@ int APS5_VABI getchar_unlocked_nid_postfix() { return getc_unlocked_nid_postfix(
 int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
     const bool writable = stream->OpenForWriting();
@@ -385,7 +385,7 @@ int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
 int APS5_VABI putc_nid_postfix(int value, FileStream* stream) { return fputc_nid_postfix(value, stream); }
 int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     if (!stream->SwitchToWritingUnlocked()) return -1;
     const bool writable = stream->OpenForWriting();
     const int previousError = errno;
