@@ -305,7 +305,7 @@ int APS5_VABI sceVideoOutGetResolutionStatus(int handle, VideoOutResolutionStatu
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     VideoOutResolutionStatus value{};
-    const bool uhd = VideoOutDriver::Get().GetDisplayResolution() == VIDEO_OUT_RESOLUTION_2160P;
+    const bool uhd = VideoOutDriver::Get().GetDisplayResolution() == VIDEO_OUT_RESOLUTION_1440P;
     value.fullWidth  = uhd ? 3840 : 1920;
     value.fullHeight = uhd ? 2160 : 1080;
     value.paneWidth  = value.fullWidth;
