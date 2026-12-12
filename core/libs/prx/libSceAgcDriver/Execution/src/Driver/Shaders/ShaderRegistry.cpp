@@ -1394,6 +1394,7 @@ struct SplitTableCallParts {
     std::vector<std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram>> programs;
     std::uint32_t vectorCount = 0;
     bool continuation = false;
+    bool repeats = false;
     std::shared_ptr<const ShaderRecompiler::TableCallContinuationFrame> frame;
     std::vector<ShaderRecompiler::TableCallee> callees;
     std::unordered_map<std::uint64_t, std::size_t> partOf;
@@ -1492,6 +1493,8 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         auto built = ShaderRecompiler::BuildSplitTableCallPrograms(program, call, callees, *split, vectorCount);
         parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.entry)));
         for (auto& callee : built.callees) parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(callee)));
+        parts->repeats = !built.repeat.code.empty();
+        if (parts->repeats) parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.repeat)));
         parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.resume)));
         parts->vectorCount = built.stateVectors;
         parts->continuation = built.continuation;
@@ -1540,6 +1543,11 @@ bool SplitTableCallContinues(const SplitTableCallParts& parts) {
     return parts.continuation;
 }
 
+std::optional<std::size_t> SplitTableCallRepeatPart(const SplitTableCallParts& parts) {
+    if (!parts.repeats) return std::nullopt;
+    return parts.programs.size() - 2u;
+}
+
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target) {
     const auto found = parts.partOf.find(target);
     if (found == parts.partOf.end()) return std::nullopt;
@@ -1574,6 +1582,7 @@ ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTab
     source.shader.code = program->code;
     source.context.splitState = program->plan;
     source.context.linkedCallFallbacks = {};
+    if (program->shared && source.context.compute.has_value()) source.context.compute->ldsSizeDwords = 0;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     {
         std::lock_guard lock(parts.mutex);

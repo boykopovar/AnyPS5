@@ -232,9 +232,10 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             }
         });
     };
+    const auto repeat = SplitTableCallRepeatPart(split);
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
-        if (part == 0 || part + 1u == partCount) first.push_back(part);
+        if (part == 0 || part + 1u == partCount || part == repeat) first.push_back(part);
     }
     compile(first);
     std::array<std::uint32_t, 3> groups{packet[1], packet[2], packet[3]};
@@ -372,8 +373,9 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             const auto servedRuns = targetRuns;
             const auto resumeRuns = callingRuns;
             for (std::size_t index = 0; index < targets.size(); ++index) static_cast<void>(run(served[index], slice, false, &servedRuns.at(targets[index])));
-            if (!continues) break;
-            targets = run(partCount - 1u, slice, true, &resumeRuns);
+            if (!continues && !repeat) break;
+            const auto closingPart = continues ? partCount - 1u : *repeat;
+            targets = run(closingPart, slice, true, &resumeRuns);
             const bool selectable = base.listTargets != 0u && !targets.empty() && targets.size() <= base.listTargets && std::ranges::all_of(targets, [&](const auto target) {
                 const auto part = SplitTableCallPartOf(split, target);
                 return part && parts[*part].result != nullptr;
@@ -384,7 +386,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
             for (std::uint32_t gpuRound = 0; gpuRound < rounds; ++gpuRound) {
                 for (std::size_t index = 0; index < selected.size(); ++index) static_cast<void>(run(*SplitTableCallPartOf(split, selected[index]), slice, false, nullptr, static_cast<std::int32_t>(index), index == 0u ? &selected : nullptr, index == 0u && gpuRound == 0u));
                 const bool last = gpuRound + 1u == rounds;
-                auto read = run(partCount - 1u, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
+                auto read = run(closingPart, slice, last, nullptr, static_cast<std::int32_t>(selected.size()));
                 if (last) targets = std::move(read);
             }
             const auto ran = std::min(localDevice->SplitTargets()[ShaderRecompiler::SplitStateAbi::RoundDword], rounds);
