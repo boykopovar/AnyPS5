@@ -2781,6 +2781,58 @@ static void CheckStreamAddressLengths() {
     for (const int descriptor : {second, accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
+static void CheckExactAddressLengths() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+        const std::uint32_t size = family == 2 ? 16 : 28;
+        std::array<std::uint8_t, 64> address{};
+        address[0] = static_cast<std::uint8_t>(size);
+        address[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            address[4] = 127;
+            address[7] = 1;
+        } else {
+            address[23] = 1;
+        }
+        auto wrong = address;
+        wrong[1] = static_cast<std::uint8_t>(family == 2 ? 28 : 2);
+        for (const int type : {1, 2}) {
+            const int socket = sceNetSocket("exact-length", family, type, 0);
+            Require(socket >= 0);
+            for (const std::uint32_t length : {2u, size - 1, size + 1, 32u, 64u}) {
+                Require(Failed(sceNetBind_nid_postfix(socket, address.data(), length), 22));
+                Require(Failed(sceNetConnect(socket, address.data(), length), 22));
+                if (type == 2) Require(Failed(sceNetSendto(socket, "x", 1, 0, address.data(), length), 22));
+            }
+            Require(Failed(sceNetBind_nid_postfix(socket, wrong.data(), size), 47));
+            Require(Failed(sceNetConnect(socket, wrong.data(), size), 47));
+            if (type == 2) Require(Failed(sceNetSendto(socket, "x", 1, 0, wrong.data(), size), 47));
+            Require(sceNetSocketClose(socket) == 0);
+        }
+    }
+    const int dissolving = sceNetSocket("exact-length-unspec", 2, 2, 17);
+    const int peer = sceNetSocket("exact-length-peer", 2, 2, 17);
+    std::array<std::uint8_t, 16> peerAddress{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t peerSize = peerAddress.size();
+    Require(dissolving >= 0 && peer >= 0 && sceNetBind_nid_postfix(peer, peerAddress.data(), peerAddress.size()) == 0);
+    Require(sceNetGetsockname(peer, peerAddress.data(), &peerSize) == 0 && sceNetConnect(dissolving, peerAddress.data(), peerSize) == 0);
+    const std::array<std::uint8_t, 2> unspecified{2, 0};
+    Require(Failed(sceNetConnect(dissolving, unspecified.data(), unspecified.size()), 22));
+    Require(sceNetSocketClose(dissolving) == 0 && sceNetSocketClose(peer) == 0);
+    if (ipv6Unavailable) return;
+    const int dual = sceNetSocket("exact-length-mapped", 28, 2, 17);
+    const int off = 0;
+    Require(dual >= 0 && sceNetSetsockopt(dual, 41, 27, &off, sizeof(off)) == 0);
+    std::array<std::uint8_t, 32> mapped{28, 28};
+    mapped[18] = 0xff;
+    mapped[19] = 0xff;
+    mapped[20] = 127;
+    mapped[23] = 1;
+    Require(Failed(sceNetSendto(dual, "x", 1, 0, mapped.data(), mapped.size()), 22));
+    Require(sceNetBind_nid_postfix(dual, mapped.data(), mapped.size()) == 0);
+    Require(sceNetSocketClose(dual) == 0);
+}
+
 static void CheckAddressTooLong() {
     for (const int family : {2, 28}) {
         if (family == 28 && ipv6Unavailable) continue;
@@ -4023,6 +4075,7 @@ int main(int argc, char** argv) {
     CheckReceiveAfterShutdown();
     CheckKernelSocketOption();
     CheckAddressTooLong();
+    CheckExactAddressLengths();
     CheckEpollKernelSocket();
 
     const int epoll = sceNetEpollCreate("guest-sce-net", 0);
