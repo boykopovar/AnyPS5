@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
@@ -15814,6 +15815,201 @@ void pipelineStoreTouchTests() {
     Require(mock.live == 0, "pipeline store touch tests leaked Vulkan objects");
 }
 
+void pipelineIdentityClampTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 411;
+    fragment.variantId = 412;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State built{};
+    built.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    built.depthTest = true;
+    built.depthCompare = VK_COMPARE_OP_LESS;
+    built.depthBias = true;
+    built.depthBiasConstant = 4.0f;
+    built.depthBiasClamp = 0.5f;
+    auto served = built;
+    served.depthBiasClamp = 1.0f;
+    const auto builtId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    const auto servedId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    Require(std::string_view(builtId.data()) != std::string_view(servedId.data()), "two depth bias clamps gave one pipeline ID");
+    bool created = false;
+    {
+        const auto first = CachedPipeline(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(created, "the first draw did not build its pipeline");
+        const auto second = CachedPipeline(context, served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created);
+        Require(!created && second == first, "a draw that differs only in its depth bias clamp did not share the stored pipeline");
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-clamp] built %s served %s\n", builtId.data(), servedId.data());
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    ClearCachedPipelines(context.device);
+    ClearPipelineLibraries(context.device);
+    Require(mock.live == 0, "pipeline identity clamp tests leaked Vulkan objects");
+}
+
+void pipelineIdentityDeferredClampTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.depthBiasClamp = true;
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 421;
+    fragment.variantId = 422;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), VK_NULL_HANDLE, false, {}, {}};
+    State built{};
+    built.depth = DepthTarget{0, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    built.depthTest = true;
+    built.depthCompare = VK_COMPARE_OP_LESS;
+    built.depthBias = true;
+    built.depthBiasConstant = 4.0f;
+    built.depthBiasClamp = 0.5f;
+    auto served = built;
+    served.depthBiasClamp = 1.0f;
+    const auto builtId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    const auto servedId = GraphicsPipelineId(MakeGraphicsPipelineRecipe(served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    Require(std::string_view(builtId.data()) != std::string_view(servedId.data()), "two depth bias clamps gave one pipeline ID");
+    Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    Require(ResidentPipelineOrDeferredBuild(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr) == nullptr, "a cold deferred pipeline was returned before its build");
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    Require(ResidentPipelineOrDeferredBuild(context, served, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr) == nullptr, "a draw that differs only in its depth bias clamp was served before the queued build finished");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    std::shared_ptr<Pipeline> resident;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while ((resident = ResidentPipelineOrDeferredBuild(context, built, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, nullptr)) == nullptr) {
+        Require(std::chrono::steady_clock::now() < deadline, "a deferred pipeline build never became resident");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-clamp] built %s served %s\n", builtId.data(), servedId.data());
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    ClearCachedPipelines(context.device);
+    ClearPipelineLibraries(context.device);
+    resident.reset();
+    Require(mock.live == 0, "deferred pipeline identity clamp tests leaked Vulkan objects");
+}
+
+void pipelineIdentityReplayWaitTests() {
+    using namespace AgcDriver::Graphics;
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-identity-wait-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(root);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            ShaderRecompiler::ShaderDiskCache::Shutdown();
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{root};
+#ifdef _WIN32
+    _putenv_s("ANYPS5_NO_SHADER_CACHE", "0");
+    _wputenv_s(L"ANYPS5_SHADER_CACHE_DIR", root.c_str());
+    _putenv_s("APS5_PIPELINE_JOURNAL_THREADS", "1");
+    _putenv_s("APS5_NO_PIPELINE_JOURNAL", "");
+#else
+    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1);
+    setenv("ANYPS5_SHADER_CACHE_DIR", root.string().c_str(), 1);
+    setenv("APS5_PIPELINE_JOURNAL_THREADS", "1", 1);
+    unsetenv("APS5_NO_PIPELINE_JOURNAL");
+#endif
+    Require(PipelineJournalEnabled(), "the journal is disabled with a shader cache directory set");
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 431;
+    fragment.variantId = 432;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    auto cache = std::make_unique<DescriptorCache>(context);
+    context.descriptorCache = cache.get();
+    const auto layouts = DescribeSetLayouts(context, shaders);
+    const auto resources = layouts.View();
+    constexpr std::uint64_t fingerprint = 0x5eed'0000'0000'0003ull;
+    {
+        auto absent = StartPipelineJournalReplay(context, fingerprint, {});
+        Require(absent != nullptr, "the first replay did not start");
+        absent->Wait();
+    }
+    static_cast<void>(CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders));
+    FlushPipelineJournal();
+    ClearCachedPipelines(context.device);
+    Require(PipelineStoreTotals().cached == 0, "clearing the device left pipelines in the store");
+    const auto id = GraphicsPipelineId(MakeGraphicsPipelineRecipe(State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-wait] replay %s\n", id.data());
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    auto replay = StartPipelineJournalReplay(context, fingerprint, {});
+    Require(replay != nullptr, "the replay did not start");
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::shared_ptr<Pipeline> joined;
+    std::thread draw([&] { joined = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    draw.join();
+    replay->Wait();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+    }
+    Require(joined != nullptr && PipelineStoreTotals().cached == 1, "the draw did not share the replayed pipeline");
+    AgcDriver::ProfilePrint_nid_no_patch("[identity-wait] end\n");
+    AgcDriver::ProfileOutput_nid_no_patch().Flush();
+    joined.reset();
+    replay.reset();
+    ClearCachedPipelines(context.device);
+    context.descriptorCache = nullptr;
+    cache.reset();
+    Require(mock.live == 0, "pipeline identity replay wait tests leaked Vulkan objects");
+}
+
 // A journal longer than the store's starting bound: 1032 recorded pipelines replayed into an empty
 // store all stay resident (the replay grows the bound instead of dropping what does not fit).
 void pipelineStoreReplayGrowthTests() {
@@ -15977,7 +16173,7 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
-void pipelineJournalTests(bool longPath = false, bool extended = false) {
+void pipelineJournalTests(bool longPath = false, bool extended = false, bool privateGraphics = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-mock-" + std::to_string(std::random_device{}()));
@@ -16382,14 +16578,20 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             ++computeCalls;
             received = shader;
             receivedPush = pushConstants;
-            return true;
+            return PipelineReplayOutcome::Built;
         }};
+        const auto createdBeforeReplay = mock.pipelineCreateCount;
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
+        if (privateGraphics) {
+            Require(mock.pipelineCreateCount == createdBeforeReplay + 1 && PipelineStoreTotals().cached == storeBefore.cached, "the replay did not build a private graphics pipeline");
+            Require(totals.replayRejected == 1 && totals.replayPresent == 0 && totals.replayedGraphics == 0 && totals.replayFailed == 0, "a private graphics replay must count as rejected");
+            return;
+        }
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
         replayedComputeIdentityLow = received.Identity().low;
@@ -17207,6 +17409,10 @@ int main(int argc, char** argv) {
             commandBatchFenceFailureTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-private-graphics") {
+            pipelineJournalTests(false, false, true);
+            return 0;
+        }
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
             pipelineJournalTests(std::string_view(argv[1]) != "--pipeline-journal", std::string_view(argv[1]) == "--pipeline-journal-extended-paths");
             std::cout << "pipeline journal recipe, record and replay tests passed\n";
@@ -17253,6 +17459,21 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
             pipelineDeferredBuildTests();
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-clamp") {
+            pipelineIdentityClampTests();
+            std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-deferred-clamp") {
+            pipelineIdentityDeferredClampTests();
+            std::cout << "pipeline identity clamp test passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-identity-replay-wait") {
+            pipelineIdentityReplayWaitTests();
+            std::cout << "pipeline identity replay wait test passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {
