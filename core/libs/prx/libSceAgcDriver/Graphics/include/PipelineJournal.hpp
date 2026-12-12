@@ -119,6 +119,7 @@ using PipelineIdText = std::array<char, 40>;
 [[nodiscard]] PipelineIdText ComputePipelineId(std::uint64_t high, std::uint64_t low, bool pushConstants) noexcept;
 [[nodiscard]] PipelineIdText GraphicsPipelineId(const GraphicsPipelineRecipe& recipe) noexcept;
 void TracePipelineId(const char* site, const char* id, const char* outcome, const char* detail = "") noexcept;
+
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 
