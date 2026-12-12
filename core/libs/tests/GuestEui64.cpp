@@ -119,17 +119,18 @@ static void CheckGuestPointers(int only) {
     }
     if (selected(12)) Require(eui64_ntoa_nid_postfix(&wanted, reinterpret_cast<char*>(frozen + page), 0) == -1);
     if (selected(13)) {
-        std::string longest(1000, ' ');
-        longest += identifier;
-        Require(longest.size() == 1023);
+        std::string spaced(1002, ' ');
+        spaced += identifier;
         GuestEui64 parsed{};
-        Require(eui64_aton_nid_postfix(longest.c_str(), &parsed) == 0);
+        Require(eui64_aton_nid_postfix(spaced.c_str(), &parsed) == 0);
         Require(std::memcmp(parsed.octet, canonical, sizeof(canonical)) == 0);
-        std::string tooLong(1001, ' ');
-        tooLong += identifier;
-        GuestEui64 untouched{{1, 2, 3, 4, 5, 6, 7, 8}};
-        Require(eui64_aton_nid_postfix(tooLong.c_str(), &untouched) == -1);
-        Require(untouched.octet[0] == 1 && untouched.octet[7] == 8);
+    }
+    if (selected(14)) {
+        std::string spaced(5000, ' ');
+        spaced += identifier;
+        GuestEui64 parsed{};
+        Require(eui64_aton_nid_postfix(spaced.c_str(), &parsed) == 0);
+        Require(std::memcmp(parsed.octet, canonical, sizeof(canonical)) == 0);
     }
 }
 

@@ -82,16 +82,23 @@
 namespace {
 
 constexpr std::size_t Eui64TextBytes = 23;
-constexpr std::size_t Eui64ScanBytes = 1024;
 
 bool ReadGuestText(const char* text, const char* name, std::string& copy) {
-    for (std::size_t i = 0; i < Eui64ScanBytes; ++i) {
-        char byte = 0;
-        if (!GuestCopyIn_nid_no_patch(&byte, text + i, 1)) GuestFault_nid_no_patch(name);
-        if (byte == '\0') return true;
-        copy.push_back(byte);
+    char chunk[4096];
+    for (std::size_t offset = 0;;) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + offset;
+        const std::size_t count = sizeof(chunk) - address % sizeof(chunk);
+        if (!GuestCopyIn_nid_no_patch(chunk, text + offset, count)) GuestFault_nid_no_patch(name);
+        const void* end = std::memchr(chunk, 0, count);
+        const std::size_t used = end != nullptr ? static_cast<std::size_t>(static_cast<const char*>(end) - chunk) : count;
+        try {
+            copy.append(chunk, used);
+        } catch (const std::exception&) {
+            return false;
+        }
+        if (end != nullptr) return true;
+        offset += count;
     }
-    return false;
 }
 
 }
