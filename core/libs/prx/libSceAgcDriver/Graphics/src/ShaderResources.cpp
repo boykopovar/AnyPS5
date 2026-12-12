@@ -2480,6 +2480,16 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     return freed;
 }
 
+void UpdateStorageImageBudget(const StorageTexture& image) {
+    auto& cache = StorageTextures();
+    std::lock_guard lock(cache.mutex);
+    const auto it = findStorageByImage(cache, image.Device(), &image);
+    if (it == cache.entries.end()) return;
+    const auto updated = heldBytes(image);
+    cache.bytes += updated - it->accounted;
+    it->accounted = updated;
+}
+
 bool StorageImageCached(const Context& context, const StorageTexture* image) {
     auto& cache = StorageTextures();
     std::lock_guard lock(cache.mutex);
@@ -9090,6 +9100,14 @@ bool ShaderResources::ReadsImageRange(std::uint64_t address, std::size_t bytes) 
         return overlap(address, bytes, range.address, range.bytes) ||
                (range.dccAddress != 0 && overlap(address, bytes, range.dccAddress, DccKeyBytes(range.bytes)));
     });
+}
+
+bool ShaderResources::StoresImageRange(std::uint64_t address, std::size_t bytes) const {
+    for (std::size_t index = 0; index < storageTextures.size(); ++index) {
+        const auto& image = storageTextures[index];
+        if (image != nullptr && storageWritten[index] && overlap(address, bytes, image->Descriptor().baseAddress, static_cast<std::size_t>(image->GuestBytes()))) return true;
+    }
+    return false;
 }
 
 bool ShaderResources::ReadsImage(const StorageTexture* image) const {

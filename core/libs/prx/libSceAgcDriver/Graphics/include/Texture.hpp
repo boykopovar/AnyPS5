@@ -367,9 +367,9 @@ public:
     // buffer's format and mark the image dirty like a storage write.
     bool Attachable() const { return attachable; }
     VkImageView AttachmentView(VkFormat format, std::uint32_t mip = 0, std::uint32_t depthSlice = 0, std::uint32_t layers = 1, std::uint32_t layer = 0);
-    VkImageView AttachmentProxyView();
-    void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
-    void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const;
+    VkImageView AttachmentProxyView(std::uint8_t blendMapping = 0);
+    void RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout, std::uint8_t blendMapping = 0) const;
+    void RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout, std::uint8_t blendMapping = 0) const;
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
     void MarkDirty();
@@ -1075,6 +1075,10 @@ private:
     VkImage proxyImage = VK_NULL_HANDLE;
     ImageAllocation proxyAllocation;
     VkImageView proxyView = VK_NULL_HANDLE;
+    std::map<std::uint8_t, VkImageView> blendProxyViews;
+    std::map<std::uint8_t, std::pair<VkDescriptorSet, VkDescriptorSet>> blendProxySets;
+    VkDescriptorPool blendProxyPool = VK_NULL_HANDLE;
+    VkImageView blendProxyView(std::uint8_t mapping);
     VkFormat storageFormat = VK_FORMAT_UNDEFINED;
     VkFormat imageFormat = VK_FORMAT_UNDEFINED;
     VkFormat guestTypedStorageViewFormat = VK_FORMAT_UNDEFINED;

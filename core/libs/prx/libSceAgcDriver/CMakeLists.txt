@@ -187,6 +187,24 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcBlendProxyShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/BlendProxy.comp)
+set(agcBlendProxyShaderHeaders)
+foreach(agcBlendProxyStep IN ITEMS Unpack Pack)
+    string(TOUPPER "${agcBlendProxyStep}" agcBlendProxyStepUpper)
+    set(agcBlendProxySpv ${agcTextureDetileGeneratedDir}/BlendProxy${agcBlendProxyStep}.spv)
+    set(agcBlendProxyHeader ${agcTextureDetileGeneratedDir}/BlendProxy${agcBlendProxyStep}_spv.h)
+    add_custom_command(
+            OUTPUT "${agcBlendProxyHeader}"
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTextureDetileGeneratedDir}"
+            COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -D${agcBlendProxyStepUpper}=1 -o "${agcBlendProxySpv}" "${agcBlendProxyShaderSource}"
+            COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBlendProxySpv} -DOUTPUT=${agcBlendProxyHeader}
+            -DSYMBOL=BLEND_PROXY_${agcBlendProxyStepUpper}_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+            DEPENDS "${agcBlendProxyShaderSource}" glslang-standalone
+            VERBATIM
+    )
+    list(APPEND agcBlendProxyShaderHeaders "${agcBlendProxyHeader}")
+endforeach()
+
 set(agcStagingCopyBackShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/shaders/StagingCopyBack.comp)
 set(agcStagingCopyBackShaderSpv ${agcTextureDetileGeneratedDir}/StagingCopyBack.spv)
 set(agcStagingCopyBackShaderHeader ${agcTextureDetileGeneratedDir}/StagingCopyBack_spv.h)
@@ -571,6 +589,7 @@ set(agcDriverSources
         ${agcMultisampleUploadFragHeader}
         ${agcCmaskClearShaderHeader}
         ${agcPackedMergeShaderHeader}
+        ${agcBlendProxyShaderHeaders}
         ${agcMeshArgumentsShaderHeader}
         ${agcStagingCopyBackShaderHeader}
         ${agcTextureDetileImageShaderHeader}

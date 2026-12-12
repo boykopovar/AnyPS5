@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/StagedMerge.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -2874,7 +2875,62 @@ VkImageView StorageTexture::AttachmentView(VkFormat format, std::uint32_t mip, s
     return created;
 }
 
-VkImageView StorageTexture::AttachmentProxyView() {
+VkImageView StorageTexture::blendProxyView(std::uint8_t mapping) {
+    if (const auto found = blendProxyViews.find(mapping); found != blendProxyViews.end()) return found->second;
+    Require(storageFormat == VK_FORMAT_R16_UINT && descriptor.dimension == TextureDimension::k2D && descriptor.mipCount == 1 && geometry.imageLayers == 1, "a 4_4_4_4 unorm blend proxy is only modeled for a single-mip 2D R16_UINT surface");
+    Require(mapping == 0xe4u || mapping == 0xc6u || mapping == 0x1bu || mapping == 0x93u, "a 4_4_4_4 unorm blend proxy needs a component mapping that permutes the four nibbles");
+    if (proxyImage == VK_NULL_HANDLE) {
+        VkFormatProperties properties{};
+        context.formatProperties(context.physical, BlendProxyFormat, &properties);
+        constexpr VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+        Require((properties.optimalTilingFeatures & needed) == needed, "blending into a 4_4_4_4 unorm color target needs an R32G32B32A32_SFLOAT image the device can blend into and store to");
+        try {
+            VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            imageInfo.imageType = VK_IMAGE_TYPE_2D;
+            imageInfo.format = BlendProxyFormat;
+            imageInfo.extent = {descriptor.width, descriptor.height, 1};
+            imageInfo.mipLevels = 1;
+            imageInfo.arrayLayers = 1;
+            imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+            imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+            imageInfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+            imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &imageInfo, nullptr, &proxyImage), "vkCreateImage blend proxy");
+            proxyAllocation = AllocateImageMemory(context, proxyImage, imageInfo, "vkAllocateMemory blend proxy");
+            Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, proxyImage, proxyAllocation.Memory(), proxyAllocation.Offset()), "vkBindImageMemory blend proxy");
+        } catch (...) {
+            if (proxyImage) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, proxyImage, nullptr);
+            proxyAllocation.Reset();
+            proxyImage = VK_NULL_HANDLE;
+            throw;
+        }
+        if (Cached()) UpdateStorageImageBudget(*this);
+    }
+    if (blendProxyPool == VK_NULL_HANDLE) blendProxyPool = CreateBlendProxyPool(context);
+    const auto packed = StorageView(0, false, true);
+    VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    viewInfo.image = proxyImage;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = BlendProxyFormat;
+    viewInfo.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView created = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &created), "vkCreateImageView blend proxy");
+    BlendProxySets sets;
+    try {
+        sets = AllocateBlendProxySets(context, blendProxyPool, packed, created);
+    } catch (...) {
+        context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, created, nullptr);
+        throw;
+    }
+    blendProxySets.emplace(mapping, std::pair{sets.unpack, sets.pack});
+    blendProxyViews.emplace(mapping, created);
+    return created;
+}
+
+VkImageView StorageTexture::AttachmentProxyView(std::uint8_t blendMapping) {
+    if (blendMapping != 0) return blendProxyView(blendMapping);
     if (proxyView != VK_NULL_HANDLE) return proxyView;
     Require(storageFormat == VK_FORMAT_R8_UNORM && descriptor.dimension == TextureDimension::k2D && descriptor.mipCount == 1 && geometry.imageLayers == 1, "an RGBA8_SRGB attachment proxy is only modeled for a single-mip 2D R8 surface");
     try {
@@ -2936,7 +2992,13 @@ VkImageMemoryBarrier proxyBarrier(VkImage image, VkAccessFlags source, VkAccessF
 
 }
 
-void StorageTexture::RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout) const {
+void StorageTexture::RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImageLayout attachmentLayout, std::uint8_t blendMapping) const {
+    if (blendMapping != 0) {
+        const auto found = blendProxySets.find(blendMapping);
+        Require(found != blendProxySets.end(), "the storage image has no blend proxy of this component mapping");
+        RecordBlendProxyUnpack(context, commands, {found->second.first, found->second.second}, proxyImage, {descriptor.width, descriptor.height}, blendMapping, attachmentLayout);
+        return;
+    }
     Require(proxyView != VK_NULL_HANDLE, "the storage image has no attachment proxy");
     const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
     const VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
@@ -2947,7 +3009,13 @@ void StorageTexture::RecordAttachmentProxyLoad(VkCommandBuffer commands, VkImage
     barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &attach);
 }
 
-void StorageTexture::RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout) const {
+void StorageTexture::RecordAttachmentProxyStore(VkCommandBuffer commands, VkImageLayout attachmentLayout, std::uint8_t blendMapping) const {
+    if (blendMapping != 0) {
+        const auto found = blendProxySets.find(blendMapping);
+        Require(found != blendProxySets.end(), "the storage image has no blend proxy of this component mapping");
+        RecordBlendProxyPack(context, commands, {found->second.first, found->second.second}, proxyImage, {descriptor.width, descriptor.height}, blendMapping, attachmentLayout);
+        return;
+    }
     Require(proxyView != VK_NULL_HANDLE, "the storage image has no attachment proxy");
     const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
     const auto detach = proxyBarrier(proxyImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, attachmentLayout, VK_IMAGE_LAYOUT_GENERAL);
@@ -9675,6 +9743,11 @@ void StorageTexture::release() noexcept {
     for (const auto& [format, attachment] : attachmentViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, attachment, nullptr);
     attachmentViews.clear();
     if (proxyView) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, proxyView, nullptr);
+    for (const auto& [mapping, blendView] : blendProxyViews) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, blendView, nullptr);
+    blendProxyViews.clear();
+    blendProxySets.clear();
+    if (blendProxyPool) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, blendProxyPool, nullptr);
+    blendProxyPool = VK_NULL_HANDLE;
     if (proxyImage) context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, proxyImage, nullptr);
     proxyAllocation.Reset();
     if (view) context.Function<PFN_vkDestroyImageView>("vkDestroyImageView")(context.device, view, nullptr);
@@ -9687,7 +9760,7 @@ std::uint64_t StorageTexture::GuestBytes() const {
 }
 
 std::uint64_t StorageTexture::BudgetBytes() const {
-    return std::max<std::uint64_t>(AllocationBytes(), GuestBytes());
+    return std::max<std::uint64_t>(AllocationBytes(), GuestBytes()) + proxyAllocation.Size();
 }
 
 VkImageView StorageTexture::View() const {
