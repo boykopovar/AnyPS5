@@ -11668,6 +11668,11 @@ bool mapGateDisjointTests(const Device& device, Recorder& recorder) {
 
 std::atomic<int> exclusionStage{0};
 std::atomic<bool> exclusionSelected{false};
+std::atomic<bool> tiledFlushSelectedWithGpuLock{false};
+
+void TiledFlushSelectedLockHook() {
+    tiledFlushSelectedWithGpuLock.store(GpuMutex().HeldByThisThread(), std::memory_order_release);
+}
 
 void ExclusionSelectedBeforeHook() {
     exclusionStage.store(1, std::memory_order_release);
@@ -11699,6 +11704,13 @@ bool flushExclusionTests(const Device& device, Recorder& recorder) {
         images.back()->MarkDirty();
         Require(pendingOver(index), "(x) a dirty image is not pending");
     }
+    auto* tiledBlock = fixture.Allocate(1 << 20, 65536);
+    Require(tiledBlock != nullptr, "(x) cannot allocate the tiled selection-lock block");
+    const auto tiledAddress = tiledBlock->Address() + 0x1000;
+    auto tiledImage = fixture.Image(tiledAddress, 256);
+    recorder.Keep(tiledImage);
+    tiledImage->MarkDirty();
+    tiledImage->MarkDirty();
     Require(GpuMutex().DepthOnThisThread() == 1, "the test thread holds the GPU mutex more than once");
     struct Released {
         Released() { GpuMutex().unlock(); }
@@ -11759,6 +11771,15 @@ bool flushExclusionTests(const Device& device, Recorder& recorder) {
         flusher.join();
         StorageTexture::SetFlushSelectedHookForTest(nullptr);
         Require(!selectedInside, "(x) another thread selected pending images inside an exclusion after an overlapping exclusion ended");
+    }
+    {
+        GateWatchdog watchdog("(x) a tiled flush selected an image without the GPU mutex", 20);
+        tiledFlushSelectedWithGpuLock.store(false, std::memory_order_release);
+        StorageTexture::SetFlushSelectedHookForTest(&TiledFlushSelectedLockHook);
+        std::thread flusher([&] { StorageTexture::FlushPending(tiledAddress, 256u * 256u * 4u); });
+        flusher.join();
+        StorageTexture::SetFlushSelectedHookForTest(nullptr);
+        Require(tiledFlushSelectedWithGpuLock.load(std::memory_order_acquire), "(x) a tiled image in the label-readback size range was selected before the flush acquired the GPU mutex");
     }
     released.reset();
     const auto keptBegin = range(2).first;
