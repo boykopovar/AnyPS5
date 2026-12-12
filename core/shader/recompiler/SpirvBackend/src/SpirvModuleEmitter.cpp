@@ -653,7 +653,8 @@ std::uint32_t BlendGlsl(SpirvEmitterState& state, GLSLstd450 operation, std::uin
 std::uint32_t BlendFactor(SpirvEmitterState& state, const TargetBlend& blend, std::uint32_t kind, std::uint32_t channel, bool alpha, const std::array<std::uint32_t, 4>& source, const std::array<std::uint32_t, 4>& destination) {
     const auto one = ConstantF32(state, std::bit_cast<std::uint32_t>(1.0f));
     const auto complement = [&](std::uint32_t value) { return BlendArithmetic(state, spv::OpFSub, one, value); };
-    const std::uint32_t index = alpha ? 3u : channel;
+    const std::uint32_t a = blend.alphaChannel;
+    const std::uint32_t index = alpha ? a : channel;
     switch (kind) {
         case 0u: return ConstantF32(state, std::bit_cast<std::uint32_t>(0.0f));
         case 1u: return one;
@@ -661,15 +662,15 @@ std::uint32_t BlendFactor(SpirvEmitterState& state, const TargetBlend& blend, st
         case 3u: return complement(source[index]);
         case 4u: return destination[index];
         case 5u: return complement(destination[index]);
-        case 6u: return source[3];
-        case 7u: return complement(source[3]);
-        case 8u: return destination[3];
-        case 9u: return complement(destination[3]);
+        case 6u: return source[a];
+        case 7u: return complement(source[a]);
+        case 8u: return destination[a];
+        case 9u: return complement(destination[a]);
         case 10u: return ConstantF32(state, blend.constants[index]);
         case 11u: return complement(ConstantF32(state, blend.constants[index]));
         case 12u: return ConstantF32(state, blend.constants[3]);
         case 13u: return complement(ConstantF32(state, blend.constants[3]));
-        case 14u: return alpha ? one : BlendGlsl(state, GLSLstd450FMin, source[3], complement(destination[3]));
+        case 14u: return alpha ? one : BlendGlsl(state, GLSLstd450FMin, source[a], complement(destination[a]));
         default: FailEmit("a color target blend names an unsupported blend factor");
     }
 }
@@ -699,7 +700,7 @@ void MergeBlendTarget(SpirvEmitterState& state, std::size_t entry, std::uint32_t
     const auto high = ConstantF32(state, std::bit_cast<std::uint32_t>(1.0f));
     std::array<std::uint32_t, 4> result{};
     for (std::uint32_t channel = 0; channel < 4u; ++channel) {
-        const bool alpha = channel == 3u;
+        const bool alpha = channel == blend.alphaChannel;
         const auto sourceFactor = BlendFactor(state, blend, alpha ? blend.alphaSource : blend.colorSource, channel, alpha, source, destination);
         const auto destinationFactor = BlendFactor(state, blend, alpha ? blend.alphaDestination : blend.colorDestination, channel, alpha, source, destination);
         const auto value = BlendEquation(state, alpha ? blend.alphaOperation : blend.colorOperation, sourceFactor, destinationFactor, source[channel], destination[channel]);

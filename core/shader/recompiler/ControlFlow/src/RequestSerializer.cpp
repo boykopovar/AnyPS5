@@ -10,6 +10,7 @@ constexpr std::uint32_t TargetMergeFlagShift = 16u;
 constexpr std::uint32_t TargetBlendFlag = 1u;
 constexpr std::uint32_t FurtherMergeShift = 1u;
 constexpr std::uint32_t FurtherMergeMask = 7u << FurtherMergeShift;
+constexpr std::uint32_t TargetBlendAlphaChannelFlag = 1u << 4u;
 
 constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -381,7 +382,8 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
         for (const std::uint32_t word : merge.descriptor) writer.WriteU32(word);
         writer.WriteBool(merge.depthStencilWrites);
         writer.WriteBool(merge.depthStencilTests);
-        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
+        const bool movedAlpha = merge.blend.enabled && merge.blend.alphaChannel != 3u;
+        writer.WriteU8(static_cast<std::uint8_t>((merge.blend.enabled ? TargetBlendFlag : 0u) | (movedAlpha ? TargetBlendAlphaChannelFlag : 0u) | (index == 0u ? further << FurtherMergeShift : 0u)));
         if (merge.blend.enabled) {
             const auto& blend = merge.blend;
             writer.WriteBool(blend.snorm);
@@ -393,6 +395,7 @@ void writePixelInfo(Writer& writer, const ShaderPixelStageInfo& info) {
             writer.WriteU8(blend.alphaOperation);
             writer.WriteU8(blend.writeMask);
             for (const std::uint32_t word : blend.constants) writer.WriteU32(word);
+            if (movedAlpha) writer.WriteU8(blend.alphaChannel);
         }
         writer.WriteU8(static_cast<std::uint8_t>(merge.packing));
         writer.WriteU32(merge.blendControl);
@@ -491,7 +494,7 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
         merge.depthStencilWrites = reader.ReadBool();
         merge.depthStencilTests = reader.ReadBool();
         const std::uint32_t flags = version < 55u ? word >> TargetMergeFlagShift : reader.ReadU8();
-        if ((flags & ~(TargetBlendFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u) throw std::runtime_error("invalid recompile request target merge mask");
+        if ((flags & ~(TargetBlendFlag | TargetBlendAlphaChannelFlag | (index == 0u ? FurtherMergeMask : 0u))) != 0u || ((flags & TargetBlendAlphaChannelFlag) != 0u && (flags & TargetBlendFlag) == 0u)) throw std::runtime_error("invalid recompile request target merge mask");
         count += (flags & FurtherMergeMask) >> FurtherMergeShift;
         if ((flags & TargetBlendFlag) != 0u) {
             auto& blend = merge.blend;
@@ -505,6 +508,7 @@ ShaderPixelStageInfo readPixelInfo(Reader& reader, std::uint32_t version) {
             blend.alphaOperation = reader.ReadU8();
             blend.writeMask = reader.ReadU8();
             for (std::uint32_t& constant : blend.constants) constant = reader.ReadU32();
+            if ((flags & TargetBlendAlphaChannelFlag) != 0u) blend.alphaChannel = reader.ReadU8();
         }
         if (version >= 55u) {
             merge.packing = readColorExportPacking(reader);
