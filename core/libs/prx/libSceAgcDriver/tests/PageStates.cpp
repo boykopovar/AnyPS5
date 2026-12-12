@@ -447,6 +447,54 @@ void CheckForgetStamps() {
         mutation.UnregisterImage(other);
     }
     {
+        constexpr std::size_t Writers = 4u;
+        constexpr std::size_t Iterations = 4000u;
+        constexpr std::uint64_t Total = Writers * Iterations;
+        const auto baseline = ForgetSerial();
+        Require((baseline & 1u) == 0, "forget serial was odd before concurrent invalidations");
+        std::atomic<std::uint64_t> completed{0};
+        std::atomic<bool> failed{false};
+        {
+            std::vector<std::jthread> writers;
+            writers.reserve(Writers);
+            for (std::size_t worker = 0; worker < Writers; ++worker) {
+                writers.emplace_back([&] {
+                    for (std::size_t i = 0; i < Iterations; ++i) {
+                        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(address, Unit);
+                        completed.fetch_add(1, std::memory_order_release);
+                    }
+                });
+            }
+            auto prevEven = baseline;
+            for (;;) {
+                const auto s1 = ForgetSerial();
+                const auto doneBefore = completed.load(std::memory_order_acquire);
+                if (doneBefore + Writers + 1u > Total) break;
+                if ((s1 & 1u) != 0) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                if (s1 < prevEven) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+                prevEven = s1;
+                const auto target = doneBefore + Writers + 1u;
+                while (completed.load(std::memory_order_acquire) < target) std::this_thread::yield();
+                if (ForgetStamp(address, Unit) <= s1) {
+                    failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        Require(!failed.load(std::memory_order_relaxed), "concurrent ForgetPages produced a backwards even serial or failed to advance ForgetStamp");
+        const auto afterConcurrent = ForgetSerial();
+        Require((afterConcurrent & 1u) == 0, "forget serial stayed odd after concurrent invalidations finished");
+        Require(afterConcurrent >= baseline + 2u * Total, "concurrent ForgetPages lost a serial advance");
+        Require(ForgetStamp(address, Unit) > baseline && ForgetStamp(address, Unit) <= afterConcurrent, "concurrent ForgetPages left ForgetStamp out of bounds");
+        Require(ForgetStamp(address + 2 * Unit, Unit) <= baseline, "concurrent ForgetPages stamped an unrelated range");
+    }
+    {
         GuestAllocations::Mutation mutation;
         mutation.Remove(block);
     }
