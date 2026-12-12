@@ -278,6 +278,8 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
     const bool stream;
 #ifdef _WIN32
     GuestSockets::LingerValue udpLinger;
+#else
+    std::atomic<int> datagramAbortError{0};
 #endif
     std::atomic<bool> nonblock{false};
     std::mutex statusMutex;
@@ -298,6 +300,34 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
         if (value != INVALID_NATIVE_SOCKET) close_socket(value);
     }
 };
+
+void ShutdownSocket_nid_no_patch(const std::shared_ptr<NativeSocketHandle>& native, int type) {
+    if (!native) return;
+#ifdef _WIN32
+    ::shutdown(native->value, SD_BOTH);
+#else
+    if (::shutdown(native->value, SHUT_RDWR) == 0) return;
+#ifdef __APPLE__
+    if (errno != ENOTCONN || type != NET_SOCK_DGRAM) return;
+    sockaddr_storage address{};
+    NativeLength length = sizeof(address);
+    if (::getsockname(native->value, reinterpret_cast<sockaddr*>(&address), &length) != 0) return;
+    if (address.ss_family == AF_INET) {
+        auto& ipv4 = reinterpret_cast<sockaddr_in&>(address);
+        if (ipv4.sin_addr.s_addr == htonl(INADDR_ANY)) ipv4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (ipv4.sin_port == 0) ipv4.sin_port = htons(9);
+    } else if (address.ss_family == AF_INET6) {
+        auto& ipv6 = reinterpret_cast<sockaddr_in6&>(address);
+        if (IN6_IS_ADDR_UNSPECIFIED(&ipv6.sin6_addr)) ipv6.sin6_addr = in6addr_loopback;
+        if (ipv6.sin6_port == 0) ipv6.sin6_port = htons(9);
+    } else {
+        return;
+    }
+    if (::connect(native->value, reinterpret_cast<sockaddr*>(&address), length) == 0)
+        ::shutdown(native->value, SHUT_RDWR);
+#endif
+#endif
+}
 
 int ReadGuestAddress(const void* address, std::uint32_t length,
                      std::array<std::uint8_t, sizeof(sockaddr_storage)>& snapshot) {
@@ -1118,8 +1148,7 @@ int wait_for_local_address(int, const Sock& socket, bool empty, int) {
 }
 #endif
 
-#if defined(_WIN32) || defined(__APPLE__)
-#ifdef __APPLE__
+#ifndef _WIN32
 bool has_local_address(NativeSocket native) {
     sockaddr_storage local{};
     NativeLength local_length = sizeof(local);
@@ -1136,6 +1165,7 @@ bool has_local_address(NativeSocket native) {
 }
 #endif
 
+#if defined(_WIN32) || defined(__APPLE__)
 void note_local_address(int s, const Sock& socket) {
     if (socket.type == NET_SOCK_STREAM || socket.bound || !has_local_address(socket.native->value)) return;
     std::lock_guard lk(g_mutex);
@@ -1670,12 +1700,14 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
 
 int APS5_VABI sceNetSocketClose(int s) {
     std::shared_ptr<NativeSocketHandle> native;
+    int type = 0;
     bool found = false;
     {
         std::lock_guard lk(g_mutex);
         const auto it = g_socks.find(s);
         if (it != g_socks.end()) {
             native = it->second.native;
+            type = it->second.type;
             g_socks.erase(it);
             for (auto& epoll : g_epoll_socks) epoll.second.erase(s);
             found = true;
@@ -1686,13 +1718,7 @@ int APS5_VABI sceNetSocketClose(int s) {
         return close_nid_postfix(s) == 0 ? 0 : fail(*__error_nid_postfix());
     }
     KernelReleaseSocketNumber_nid_no_patch(s);
-    if (native) {
-#ifdef _WIN32
-        ::shutdown(native->value, SD_BOTH);
-#else
-        ::shutdown(native->value, SHUT_RDWR);
-#endif
-    }
+    ShutdownSocket_nid_no_patch(native, type);
     g_cv.NotifyAll();
     return 0;
 }
@@ -1700,18 +1726,20 @@ int APS5_VABI sceNetSocketClose(int s) {
 int APS5_VABI sceNetSocketAbort(int s, int flags) {
     (void)flags;
     std::shared_ptr<NativeSocketHandle> native;
+    int type = 0;
     {
         std::lock_guard lk(g_mutex);
         auto it = g_socks.find(s);
         if (it == g_socks.end()) return fail(NET_EBADF);
         it->second.aborted = true;
         native = it->second.native;
-    }
-#ifdef _WIN32
-    if (native) ::shutdown(native->value, SD_BOTH);
-#else
-    if (native) ::shutdown(native->value, SHUT_RDWR);
+        type = it->second.type;
+#ifndef _WIN32
+        if (type == NET_SOCK_DGRAM && !native->datagramAbortError)
+            native->datagramAbortError = has_local_address(native->value) ? NET_EPIPE : NET_EINVAL;
 #endif
+    }
+    ShutdownSocket_nid_no_patch(native, type);
     g_cv.NotifyAll();
     return 0;
 }
@@ -2227,6 +2255,9 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
+#ifndef _WIN32
+    if (const int error = socket.native->datagramAbortError) return fail(error);
+#endif
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) return wait == RECEIVE_NOTHING ? 0 : fail(wait);
     const GuestArena::HostWrite destination(len == 0 ? nullptr : buf, len);
     if (!destination.Open()) return fail(NET_EFAULT);
@@ -2238,6 +2269,8 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
     if (result < 0 && receive_shut_down(socket)) return 0;
+#else
+    if (const int error = socket.native->datagramAbortError) return fail(error);
 #endif
     return result >= 0 ? result : fail(native_error());
 }
@@ -2268,6 +2301,9 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     std::uint32_t capacity = 0;
     if (from && (!GuestCopyIn_nid_no_patch(&capacity, fromlen, sizeof(capacity)) ||
         !GuestCopyOut_nid_no_patch(fromlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
+#ifndef _WIN32
+    if (const int error = socket.native->datagramAbortError) return fail(error);
+#endif
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) {
         if (wait != RECEIVE_NOTHING) return fail(wait);
         constexpr std::uint32_t empty = 0;
@@ -2301,6 +2337,8 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
         if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
         return 0;
     }
+#else
+    if (const int error = socket.native->datagramAbortError) return fail(error);
 #endif
     if (result < 0) return fail(native_error());
     if (from) {
