@@ -550,6 +550,23 @@ class FingerprintTests(BundleFixture, unittest.TestCase):
 
 
 class CliTests(BundleFixture, unittest.TestCase):
+    def test_failure_priority(self):
+        existing = [failure(f"existing-{i:02}") for i in range(50)]
+        baseline = self.bundle(existing + [{"name": "a-missing"}, {"name": "z-failure"}, {"name": "y-timeout"}])
+        candidate = self.bundle(existing + [failure("z-failure"), failure("y-timeout", message="Timeout"),
+                                            failure("x-added")])
+        report = self.compare(baseline, candidate)
+        original = copy.deepcopy(report)
+        text = subject.render_ctest_bundle_comparison(report)
+        self.assertEqual(report, original)
+        self.assertIn("showing 50 of 54", text)
+        rows = [line.split(";")[0] for line in text.splitlines() if "retained diagnostics equal:" in line]
+        self.assertEqual(len(rows), 50)
+        self.assertEqual(rows[:4], ['  "x-added": missing -> failed', '  "y-timeout": passed -> error',
+                                    '  "z-failure": passed -> failed', '  "existing-00": failed -> failed'])
+        self.assertIn("passed -> missing: 1", text)
+        self.assertEqual(len(report["cases"]), 54)
+
     def test_json_report_generation_zero_is_not_a_test_pass(self):
         baseline, candidate = self.paired_bundles([failure()])
         code, out, err = self.cli(baseline, candidate, "--json")

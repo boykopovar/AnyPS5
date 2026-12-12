@@ -506,6 +506,14 @@ def compare_ctest_bundles(baseline, candidate):
             "gaps": gaps, "notes": list(NOTES)}
 
 
+def observation_priority(item):
+    name, row = item
+    candidate = row["candidate"]
+    if candidate is not None and candidate["state"] in ("failed", "error"):
+        return (1 if row["state_equal"] else 0, name)
+    return (3 if row["state_equal"] else 2, name)
+
+
 def render_ctest_bundle_comparison(report):
     summary = report["summary"]
     lines = ["Pinned CTest bundle observations", ""]
@@ -529,6 +537,7 @@ def render_ctest_bundle_comparison(report):
                   if row["transition"] != "passed -> passed" or row["diagnostics_equal"] is not True]
     if noteworthy:
         lines += ["", f"Case observations (showing {min(50, len(noteworthy))} of {len(noteworthy)}; JSON retains all):"]
+        noteworthy.sort(key=observation_priority)
         for name, row in noteworthy[:50]:
             lines.append(f"  {json.dumps(name, ensure_ascii=False)}: {row['transition']}; "
                          f"retained diagnostics equal: {row['diagnostics_equal']}")
