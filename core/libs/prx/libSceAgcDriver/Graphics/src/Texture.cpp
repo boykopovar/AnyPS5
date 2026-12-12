@@ -2789,14 +2789,16 @@ void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue valu
     context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
 }
 
-VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered) const {
+VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered, LayerWindow layers) const {
     if (!AllowsViewFormat(format)) {
         NotImplemented_nid_no_patch(("storage image view format " + std::to_string(format) + " for backing format " + std::to_string(imageFormat)).c_str());
     }
     Require(mip < descriptor.mipCount, "storage texture mip level is outside the texture");
     Require(!firstLayer || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::k1DArray, "a first-layer storage view needs a 1D or 2D array surface");
     Require(!layered || (descriptor.dimension == TextureDimension::k2D && geometry.imageLayers == 1), "a 2D array storage view of a 2D surface needs a one-layer surface");
-    const auto viewLayerCount = firstLayer || layered ? 1u : geometry.imageLayers - descriptor.baseArray;
+    const auto baseLayer = layers.second != 0 ? layers.first : descriptor.baseArray;
+    Require(layers.second == 0 || (descriptor.dimension == TextureDimension::k2DArray && layers.first < geometry.imageLayers && layers.second <= geometry.imageLayers - layers.first), "a storage view's array layers lie outside the image");
+    const auto viewLayerCount = firstLayer || layered ? 1u : layers.second != 0 ? layers.second : geometry.imageLayers - descriptor.baseArray;
     VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     const bool packed = PackedStorageViewFormat(storageFormat) != VK_FORMAT_UNDEFINED;
     usage.usage = packed && format == storageFormat ? VK_IMAGE_USAGE_SAMPLED_BIT | (attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u) : VK_IMAGE_USAGE_STORAGE_BIT;
@@ -2807,7 +2809,7 @@ VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFor
     viewInfo.viewType = firstLayer ? (descriptor.dimension == TextureDimension::k1DArray ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D) : layered ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : descriptor.dimension == TextureDimension::k1D ? VK_IMAGE_VIEW_TYPE_1D : descriptor.dimension == TextureDimension::k2D ? VK_IMAGE_VIEW_TYPE_2D : descriptor.dimension == TextureDimension::k3D ? VK_IMAGE_VIEW_TYPE_3D : descriptor.dimension == TextureDimension::k1DArray ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     viewInfo.format = format;
     viewInfo.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
-    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, descriptor.baseArray, viewLayerCount};
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, mip, 1u, baseLayer, viewLayerCount};
     VkImageView created = VK_NULL_HANDLE;
     Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &created), "vkCreateImageView storage");
     return created;
@@ -2957,20 +2959,22 @@ void StorageTexture::RecordAttachmentProxyStore(VkCommandBuffer commands, VkImag
     barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &stored, 0, nullptr, 0, nullptr);
 }
 
-VkImageView StorageTexture::View(std::uint32_t mip) {
-    if (mip == defaultMip) return view;
-    const auto found = extraViews.find(mip);
+VkImageView StorageTexture::View(std::uint32_t mip, LayerWindow layers) {
+    if (mip == defaultMip && layers.second == 0) return view;
+    const ViewKey key{mip, false, false, layers.first, layers.second};
+    const auto found = extraViews.find(key);
     if (found != extraViews.end()) return found->second;
-    const auto created = createView(mip, false, storageFormat);
-    extraViews.emplace(mip, created);
+    const auto created = createView(mip, false, storageFormat, false, layers);
+    extraViews.emplace(key, created);
     return created;
 }
 
-VkImageView StorageTexture::FirstLayerView(std::uint32_t mip) {
-    const auto found = firstLayerViews.find(mip);
+VkImageView StorageTexture::FirstLayerView(std::uint32_t mip, LayerWindow layers) {
+    const ViewKey key{mip, true, false, layers.first, layers.second};
+    const auto found = firstLayerViews.find(key);
     if (found != firstLayerViews.end()) return found->second;
-    const auto created = createView(mip, true, storageFormat);
-    firstLayerViews.emplace(mip, created);
+    const auto created = createView(mip, true, storageFormat, false, layers);
+    firstLayerViews.emplace(key, created);
     return created;
 }
 
@@ -2982,34 +2986,35 @@ VkImageView StorageTexture::layeredView(std::uint32_t mip) {
     return created;
 }
 
-VkImageView StorageTexture::StorageView(std::uint32_t mip, bool firstLayer, bool uintStorage, bool layered) {
+VkImageView StorageTexture::StorageView(std::uint32_t mip, bool firstLayer, bool uintStorage, bool layered, LayerWindow layers) {
+    const ViewKey key{mip, firstLayer, layered, layers.first, layers.second};
     if (rawUINTViewFormat != VK_FORMAT_UNDEFINED) {
         if (!uintStorage) {
             Require(guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED, "raw depth storage has no typed shader view");
-            if (guestTypedStorageViewFormat == storageFormat) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip) : View(mip);
-            const auto found = typedViews.find({mip, firstLayer, layered});
+            if (guestTypedStorageViewFormat == storageFormat) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip, layers) : View(mip, layers);
+            const auto found = typedViews.find(key);
             if (found != typedViews.end()) return found->second;
             Require(StorageFormatOrUndefined(context, guestTypedStorageViewFormat) == guestTypedStorageViewFormat, "raw depth storage has no typed storage view of format " + std::to_string(guestTypedStorageViewFormat));
-            const auto created = createView(mip, firstLayer, guestTypedStorageViewFormat, layered);
-            typedViews.emplace(std::tuple{mip, firstLayer, layered}, created);
+            const auto created = createView(mip, firstLayer, guestTypedStorageViewFormat, layered, layers);
+            typedViews.emplace(key, created);
             return created;
         }
-        if (rawUINTViewFormat == storageFormat) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip) : View(mip);
-        const auto found = uintViews.find({mip, firstLayer, layered});
+        if (rawUINTViewFormat == storageFormat) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip, layers) : View(mip, layers);
+        const auto found = uintViews.find(key);
         if (found != uintViews.end()) return found->second;
-        const auto created = createView(mip, firstLayer, rawUINTViewFormat, layered);
-        uintViews.emplace(std::tuple{mip, firstLayer, layered}, created);
+        const auto created = createView(mip, firstLayer, rawUINTViewFormat, layered, layers);
+        uintViews.emplace(key, created);
         return created;
     }
     const auto packed = PackedStorageViewFormat(storageFormat);
     const auto format = packed != VK_FORMAT_UNDEFINED ? packed : uintStorage ? UintStorageViewFormat(storageFormat) : VK_FORMAT_UNDEFINED;
-    if (format == VK_FORMAT_UNDEFINED) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip) : View(mip);
-    if (format == VK_FORMAT_R32_UINT) return AtomicView(mip, firstLayer, layered);
-    const auto found = uintViews.find({mip, firstLayer, layered});
+    if (format == VK_FORMAT_UNDEFINED) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip, layers) : View(mip, layers);
+    if (format == VK_FORMAT_R32_UINT) return AtomicView(mip, firstLayer, layered, layers);
+    const auto found = uintViews.find(key);
     if (found != uintViews.end()) return found->second;
     Require(StorageFormatOrUndefined(context, format) == format, "storage image of format " + std::to_string(storageFormat) + " has no storage view of its UINT format " + std::to_string(format));
-    const auto created = createView(mip, firstLayer, format, layered);
-    uintViews.emplace(std::tuple{mip, firstLayer, layered}, created);
+    const auto created = createView(mip, firstLayer, format, layered, layers);
+    uintViews.emplace(key, created);
     return created;
 }
 
@@ -3023,24 +3028,26 @@ VkImageView StorageTexture::ElementView() {
     return elementView;
 }
 
-VkImageView StorageTexture::AtomicView(std::uint32_t mip, bool firstLayer, bool layered) {
-    if (storageFormat == VK_FORMAT_R32_UINT) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip) : View(mip);
+VkImageView StorageTexture::AtomicView(std::uint32_t mip, bool firstLayer, bool layered, LayerWindow layers) {
+    if (storageFormat == VK_FORMAT_R32_UINT) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip, layers) : View(mip, layers);
     Require(storageFormat == VK_FORMAT_R32_SINT || storageFormat == VK_FORMAT_R32_SFLOAT, "storage image atomics need a surface of one 32-bit component");
-    const auto found = atomicViews.find({mip, firstLayer, layered});
+    const std::pair key{ViewKey{mip, firstLayer, layered, layers.first, layers.second}, VK_FORMAT_R32_UINT};
+    const auto found = atomicViews.find(key);
     if (found != atomicViews.end()) return found->second;
-    const auto created = createView(mip, firstLayer, VK_FORMAT_R32_UINT, layered);
-    atomicViews.emplace(std::tuple{mip, firstLayer, layered}, created);
+    const auto created = createView(mip, firstLayer, VK_FORMAT_R32_UINT, layered, layers);
+    atomicViews.emplace(key, created);
     return created;
 }
 
-VkImageView StorageTexture::Atomic64View(std::uint32_t mip, bool firstLayer, bool layered) {
+VkImageView StorageTexture::Atomic64View(std::uint32_t mip, bool firstLayer, bool layered, LayerWindow layers) {
     const auto format = context.imageInt64Atomics ? VK_FORMAT_R64_UINT : VK_FORMAT_R32G32_UINT;
-    if (storageFormat == format) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip) : View(mip);
+    if (storageFormat == format) return layered ? layeredView(mip) : firstLayer ? FirstLayerView(mip, layers) : View(mip, layers);
     Require(storageFormat == VK_FORMAT_R32G32_UINT || storageFormat == VK_FORMAT_R32G32_SINT || storageFormat == VK_FORMAT_R32G32_SFLOAT, "64-bit storage image atomics need a surface of two 32-bit components");
-    const auto found = atomicViews.find({mip, firstLayer, layered});
+    const std::pair key{ViewKey{mip, firstLayer, layered, layers.first, layers.second}, format};
+    const auto found = atomicViews.find(key);
     if (found != atomicViews.end()) return found->second;
-    const auto created = createView(mip, firstLayer, format, layered);
-    atomicViews.emplace(std::tuple{mip, firstLayer, layered}, created);
+    const auto created = createView(mip, firstLayer, format, layered, layers);
+    atomicViews.emplace(key, created);
     return created;
 }
 

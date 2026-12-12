@@ -357,12 +357,13 @@ public:
     VkImageView View() const;
     // The image holds every mip of the surface; one storage view per written mip is made on demand,
     // so successive mip writes of a chain share one image and one write-back.
-    VkImageView View(std::uint32_t mip);
-    VkImageView FirstLayerView(std::uint32_t mip);
-    VkImageView StorageView(std::uint32_t mip, bool firstLayer, bool uintStorage = false, bool layered = false);
+    using LayerWindow = std::pair<std::uint32_t, std::uint32_t>;
+    VkImageView View(std::uint32_t mip, LayerWindow layers = {});
+    VkImageView FirstLayerView(std::uint32_t mip, LayerWindow layers = {});
+    VkImageView StorageView(std::uint32_t mip, bool firstLayer, bool uintStorage = false, bool layered = false, LayerWindow layers = {});
     VkImageView ElementView();
-    VkImageView AtomicView(std::uint32_t mip, bool firstLayer, bool layered = false);
-    VkImageView Atomic64View(std::uint32_t mip, bool firstLayer, bool layered = false);
+    VkImageView AtomicView(std::uint32_t mip, bool firstLayer, bool layered = false, LayerWindow layers = {});
+    VkImageView Atomic64View(std::uint32_t mip, bool firstLayer, bool layered = false, LayerWindow layers = {});
     // Render targets live in the same images: draws attach mip 0 through a view of the color
     // buffer's format and mark the image dirty like a storage write.
     bool Attachable() const { return attachable; }
@@ -970,7 +971,7 @@ private:
     std::vector<MirrorPublishMemo> mirrorMemos;
     bool storesWhole() const;
     void appendStoredLayers(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
-    VkImageView createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered = false) const;
+    VkImageView createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered = false, LayerWindow layers = {}) const;
     VkImageView layeredView(std::uint32_t mip);
     bool singlePass();
     VkImageView elementLayerView(std::uint32_t level, std::uint32_t layer);
@@ -1061,12 +1062,13 @@ private:
     VkDeviceSize memoryBytes = 0;
     VkImageView view = VK_NULL_HANDLE;
     std::uint32_t defaultMip = 0;
-    std::map<std::uint32_t, VkImageView> extraViews;
-    std::map<std::uint32_t, VkImageView> firstLayerViews;
+    using ViewKey = std::tuple<std::uint32_t, bool, bool, std::uint32_t, std::uint32_t>;
+    std::map<ViewKey, VkImageView> extraViews;
+    std::map<ViewKey, VkImageView> firstLayerViews;
     std::map<std::uint32_t, VkImageView> layeredViews;
-    std::map<std::tuple<std::uint32_t, bool, bool>, VkImageView> atomicViews;
-    std::map<std::tuple<std::uint32_t, bool, bool>, VkImageView> uintViews;
-    std::map<std::tuple<std::uint32_t, bool, bool>, VkImageView> typedViews;
+    std::map<std::pair<ViewKey, VkFormat>, VkImageView> atomicViews;
+    std::map<ViewKey, VkImageView> uintViews;
+    std::map<ViewKey, VkImageView> typedViews;
     VkImageView elementView = VK_NULL_HANDLE;
     std::map<std::uint32_t, VkImageView> elementLayerViews;
     std::int8_t singlePassState = -1;
