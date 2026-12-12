@@ -1787,6 +1787,20 @@ int main(int argc, char** argv) {
             std::puts("pipeline journal device fingerprint passed");
             return 0;
         }
+        if (argc == 4 && std::string_view(argv[1]) == "--retag-journal") {
+            const std::string_view field = argv[3];
+            Require(field == "source" || field == "device", "--retag-journal takes source or device");
+            std::fstream file(argv[2], std::ios::binary | std::ios::in | std::ios::out);
+            std::array<std::uint64_t, JournalHeaderBytes / sizeof(std::uint64_t)> header{};
+            file.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+            Require(static_cast<bool>(file), "could not read the journal header to retag");
+            header[field == "source" ? 2u : 3u] ^= 1u;
+            file.seekp(0);
+            file.write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+            file.close();
+            Require(static_cast<bool>(file), "could not write the retagged journal header");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
