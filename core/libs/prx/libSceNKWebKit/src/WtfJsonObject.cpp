@@ -1,4 +1,5 @@
-// Derived from Source/WTF/wtf/JSONValues.cpp@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
+// Derived from https://github.com/neonmodder123/PS5-WebKit-11.x/blob/80f77e94c63ee7202eec3d4b5b1a021dd89011ba/Source/WTF/wtf/JSONValues.cpp
+// Derived from https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/JSONValues.cpp
 /*
  * Copyright (C) 2010 Google Inc. All rights reserved.
  * Copyright (C) 2014 University of Washington. All rights reserved.
@@ -251,8 +252,21 @@ RefPtr<Array> APS5_VABI ObjectAsArray(Value* self) {
     return RefPtr<Array>(nullptr);
 }
 
-void APS5_VABI ObjectWriteJSON(const Value*, StringBuilder&) {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI ObjectWriteJSON(const Value* self, StringBuilder& output) {
+    const auto& object = static_cast<const ObjectBase&>(Checked(self));
+    if (object.order.size > object.order.capacity || (object.order.size && !object.order.buffer))
+        throw std::invalid_argument("invalid WTF JSON object order");
+
+    NKWebKit::WtfAbi::AppendCharacter(output, '{');
+    for (unsigned i = 0; i < object.order.size; ++i) {
+        const auto* entry = Find(object.map, object.order.buffer[i]);
+        if (!entry) throw std::invalid_argument("missing WTF JSON object key");
+        if (i) NKWebKit::WtfAbi::AppendCharacter(output, ',');
+        NKWebKit::JsonAbi::WriteQuotedString_nid_no_patch(entry->key.impl, output);
+        NKWebKit::WtfAbi::AppendCharacter(output, ':');
+        NKWebKit::JsonAbi::WriteValue_nid_no_patch(entry->value.Get(), output);
+    }
+    NKWebKit::WtfAbi::AppendCharacter(output, '}');
 }
 
 std::size_t APS5_VABI ObjectVtableMemoryCost(const Value* self) {

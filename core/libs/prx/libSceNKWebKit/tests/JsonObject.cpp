@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +22,7 @@ static void Check(bool condition, int line) {
 using NKWebKit::JsonAbi::Object;
 using NKWebKit::JsonAbi::ObjectBase;
 using NKWebKit::JsonAbi::Ref;
+using NKWebKit::JsonAbi::StringBuilder;
 using NKWebKit::JsonAbi::StringValuePair;
 using NKWebKit::JsonAbi::Value;
 using NKWebKit::JsonAbi::ValueType;
@@ -30,6 +33,11 @@ static StringImpl* const DeletedKey = reinterpret_cast<StringImpl*>(~std::uintpt
 
 static String Make(const char* text) {
     return _ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(text), static_cast<unsigned>(std::char_traits<char>::length(text)));
+}
+
+static std::string Bytes(const String& text) {
+    Require(text.impl && (text.impl->hashAndFlags & 4U));
+    return std::string(static_cast<const char*>(text.impl->data), text.impl->length);
 }
 
 static unsigned* Meta(StringValuePair* table) {
@@ -236,6 +244,8 @@ static void TestRemoveCollisions() {
     Require(object->order.size == 2U);
     Require(object->order.buffer[0].impl == keys[0].impl);
     Require(object->order.buffer[1].impl == keys[2].impl);
+    const auto expected = "{\"" + Bytes(keys[0]) + "\":\"v0\",\"" + Bytes(keys[2]) + "\":\"v2\"}";
+    Require(Bytes(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get())) == expected);
 
     String out;
     Require(!GetString(*object, keys[1], out));
@@ -324,6 +334,80 @@ static void TestRemoveShrinks() {
     Require(_ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(object.Get()) == expected);
 }
 
+static void TestNestedSerialization() {
+    const std::string payload(620, 'x');
+    String saved;
+    {
+        auto root = _ZN3WTF8JSONImpl6Object6createEv();
+        Require(Bytes(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(root.Get())) == "{}");
+        auto entries = _ZN3WTF8JSONImpl5Array6createEv();
+        auto child = _ZN3WTF8JSONImpl6Object6createEv();
+        const auto key = _ZN3WTF10StringImpl6createEPKDsj(u"\u2603<\"\n", 4);
+        Set(*child, key, _ZN3WTF8JSONImpl5Value6createERKNS_6StringE(Make(payload.c_str())));
+        _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(entries.Get(), 0);
+        entries->elements.buffer[0] = Ref<Value>(child);
+        _ZN3WTF8JSONImpl9ArrayBase10pushDoubleEd(entries.Get(), std::numeric_limits<double>::infinity());
+        _ZN3WTF8JSONImpl9ArrayBase11pushBooleanEb(entries.Get(), true);
+        Set(*root, Make("rows"), Ref<Value>(entries));
+        Set(*root, Make("count"), _ZN3WTF8JSONImpl5Value6createEi(3));
+        const unsigned keyRefs = key.impl->refCount;
+        saved = _ZNK3WTF8JSONImpl5Value12toJSONStringEv(root.Get());
+        Require(root->refCount == 1U && child->refCount == 2U && entries->refCount == 2U);
+        Require(key.impl->refCount == keyRefs);
+        _ZN3WTF8JSONImpl10ObjectBase6removeERKNS_6StringE(root.Get(), Make("rows"));
+        Require(entries->refCount == 1U);
+        Require(Bytes(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(root.Get())) == "{\"count\":3}");
+    }
+    Require(Bytes(saved) == "{\"rows\":[{\"\\u2603\\u003C\\\"\\n\":\"" + payload + "\"},null,true],\"count\":3}");
+    Require(saved.impl->refCount == 2U);
+}
+
+static void APS5_VABI WriteOverride(const Value* self, StringBuilder& output) {
+    Require(self->valueType == ValueType::Boolean);
+    Require(output.buffer && output.buffer->length == 512U && output.length == 0);
+    const unsigned char text[] = "42";
+    _ZN3WTF13StringBuilder16appendCharactersEPKhj(&output, text, 2);
+}
+
+static void TestWriterDispatch() {
+    NKWebKit::JsonAbi::ValueVtable custom{};
+    custom.writeJSON = WriteOverride;
+    Value value{};
+    value.vptr = &custom;
+    value.valueType = ValueType::Boolean;
+    value.data.boolean = false;
+    Require(Bytes(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(&value)) == "42");
+
+    auto array = _ZN3WTF8JSONImpl5Array6createEv();
+    _ZN3WTF8JSONImpl9ArrayBase11pushIntegerEi(array.Get(), 0);
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*object, Make("test"), _ZN3WTF8JSONImpl5Value4nullEv());
+    array->elements.buffer[0] = Ref<Value>(object);
+    StringBuilder output{String(), nullptr, nullptr, false, true, 0, true};
+    _ZN3WTF13StringBuilder16appendCharactersEPKDsj(&output, u"\u03c0=", 2);
+    _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(&value, output);
+    _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(array.Get(), output);
+    Require(!output.is8Bit && !output.overflowed && output.length > 0);
+    Require(std::u16string_view(output.characters16, static_cast<unsigned>(output.length)) == u"\u03c0=false[{\"test\":null}]");
+    NKWebKit::WtfAbi::Release(output.buffer);
+}
+
+static void TestMissingOrderedKey() {
+    auto object = _ZN3WTF8JSONImpl6Object6createEv();
+    Set(*object, Make("one"), _ZN3WTF8JSONImpl5Value6createEi(1));
+    String other = Make("other");
+    std::swap(object->order.buffer[0].impl, other.impl);
+    bool threw = false;
+    try {
+        _ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get());
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+    std::swap(object->order.buffer[0].impl, other.impl);
+    Require(Bytes(_ZNK3WTF8JSONImpl5Value12toJSONStringEv(object.Get())) == "{\"one\":1}");
+}
+
 static void TestRelease() {
     String key = Make("held");
     String text = Make("text");
@@ -377,6 +461,9 @@ int main() {
     TestGetStringAndMemoryCost();
     TestRemoveCollisions();
     TestRemoveShrinks();
+    TestNestedSerialization();
+    TestWriterDispatch();
+    TestMissingOrderedKey();
     TestRelease();
     TestNullObject();
     return 0;

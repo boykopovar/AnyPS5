@@ -42,12 +42,15 @@ void APS5_VABI _ZN3WTF8JSONImpl9ArrayBaseD1Ev(NKWebKit::JsonAbi::ArrayBase* self
 std::size_t APS5_VABI _ZNK3WTF8JSONImpl10ObjectBase10memoryCostEv(const NKWebKit::JsonAbi::ObjectBase* self);
 bool APS5_VABI _ZNK3WTF8JSONImpl10ObjectBase9getStringERKNS_6StringERS2_(const NKWebKit::JsonAbi::ObjectBase* self, const NKWebKit::WtfAbi::String& name, NKWebKit::WtfAbi::String& output);
 std::size_t APS5_VABI _ZNK3WTF8JSONImpl5Value10memoryCostEv(const NKWebKit::JsonAbi::Value* self);
+NKWebKit::WtfAbi::String APS5_VABI _ZNK3WTF8JSONImpl5Value12toJSONStringEv(const NKWebKit::JsonAbi::Value* self);
 NKWebKit::JsonAbi::ValueType APS5_VABI _ZNK3WTF8JSONImpl5Value4typeEv(const NKWebKit::JsonAbi::Value* self);
 bool APS5_VABI _ZNK3WTF8JSONImpl5Value6isNullEv(const NKWebKit::JsonAbi::Value* self);
 bool APS5_VABI _ZNK3WTF8JSONImpl5Value8asDoubleERd(const NKWebKit::JsonAbi::Value* self, double& output);
 bool APS5_VABI _ZNK3WTF8JSONImpl5Value9asIntegerERi(const NKWebKit::JsonAbi::Value* self, int& output);
+void APS5_VABI _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(const NKWebKit::JsonAbi::Value* self, NKWebKit::JsonAbi::StringBuilder& output);
 std::size_t APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase10memoryCostEv(const NKWebKit::JsonAbi::ArrayBase* self);
 NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value> APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase3getEm(const NKWebKit::JsonAbi::ArrayBase* self, std::size_t index);
 const NKWebKit::JsonAbi::Ref<NKWebKit::JsonAbi::Value>* APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase5beginEv(const NKWebKit::JsonAbi::ArrayBase* self);
+void APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(const NKWebKit::JsonAbi::ArrayBase* self, NKWebKit::JsonAbi::StringBuilder& output);
 
 }

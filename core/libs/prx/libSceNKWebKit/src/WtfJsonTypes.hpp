@@ -27,6 +27,8 @@ enum class ValueType : int {
 };
 
 void Deref(const Value* value);
+void WriteValue_nid_no_patch(const Value* value, StringBuilder& output);
+void WriteQuotedString_nid_no_patch(const NKWebKit::WtfAbi::StringImpl* string, StringBuilder& output);
 
 template<typename T>
 struct Ref {

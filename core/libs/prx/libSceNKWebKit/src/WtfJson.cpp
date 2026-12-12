@@ -1,4 +1,4 @@
-/* Derived from Source/WTF/wtf/JSONValues.cpp@c55364d53f971f63a709976f168d932d558b8909 */
+/* Derived from https://github.com/WebKit/WebKit/blob/c55364d53f971f63a709976f168d932d558b8909/Source/WTF/wtf/JSONValues.cpp */
 /*
  * Copyright (C) 2010 Google Inc. All rights reserved.
  * Copyright (C) 2014 University of Washington. All rights reserved.
@@ -109,7 +109,34 @@ void EscapeString(StringBuilder& builder, const StringImpl* string) {
     }
 }
 
-void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& output) {
+struct JsonOutput {
+    StringBuilder builder{String(), nullptr, nullptr, false, true, 0, true};
+
+    ~JsonOutput() { NKWebKit::WtfAbi::Clear(builder); }
+};
+
+}
+
+void NKWebKit::JsonAbi::WriteQuotedString_nid_no_patch(const StringImpl* string, StringBuilder& output) {
+    NKWebKit::WtfAbi::AppendCharacter(output, '"');
+    EscapeString(output, string);
+    NKWebKit::WtfAbi::AppendCharacter(output, '"');
+}
+
+void NKWebKit::JsonAbi::WriteValue_nid_no_patch(const Value* value, StringBuilder& output) {
+    if (!value || !value->vptr || !value->vptr->writeJSON)
+        throw std::invalid_argument("invalid WTF JSON writer");
+    value->vptr->writeJSON(value, output);
+}
+
+String APS5_VABI _ZNK3WTF8JSONImpl5Value12toJSONStringEv(const Value* self) {
+    JsonOutput output;
+    NKWebKit::WtfAbi::ReserveCapacity(output.builder, 512);
+    NKWebKit::JsonAbi::WriteValue_nid_no_patch(self, output.builder);
+    return NKWebKit::WtfAbi::ToString(output.builder);
+}
+
+void APS5_VABI _ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE(const Value* self, StringBuilder& output) {
     const auto& value = Checked(self);
     switch (value.valueType) {
     case ValueType::Null:
@@ -126,12 +153,9 @@ void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& output) {
         }
         NKWebKit::WtfAbi::AppendCString(output, NKWebKit::WtfAbi::NumberToString(value.data.number).c_str());
         return;
-    case ValueType::String: {
-        NKWebKit::WtfAbi::AppendCharacter(output, '"');
-        EscapeString(output, value.data.string);
-        NKWebKit::WtfAbi::AppendCharacter(output, '"');
+    case ValueType::String:
+        NKWebKit::JsonAbi::WriteQuotedString_nid_no_patch(value.data.string, output);
         return;
-    }
     case ValueType::Object:
     case ValueType::Array:
         throw std::invalid_argument("JSON composite value requires its derived writeJSON implementation");
@@ -139,20 +163,23 @@ void APS5_VABI ValueWriteJSON(const Value* self, StringBuilder& output) {
     throw std::invalid_argument("unknown WTF JSON value type");
 }
 
-void APS5_VABI ArrayWriteJSON(const Value* self, StringBuilder& output) {
-    const auto& array = static_cast<const ArrayBase&>(Checked(self));
+void APS5_VABI _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(const ArrayBase* self, StringBuilder& output) {
+    const auto& array = Checked(self);
     if (array.elements.size > array.elements.capacity || (array.elements.size && !array.elements.buffer))
         throw std::invalid_argument("invalid WTF JSON array storage");
 
     NKWebKit::WtfAbi::AppendCharacter(output, '[');
     for (unsigned i = 0; i < array.elements.size; ++i) {
         if (i) NKWebKit::WtfAbi::AppendCharacter(output, ',');
-        const auto* value = array.elements.buffer[i].ptr;
-        if (!value || !value->vptr || !value->vptr->writeJSON)
-            throw std::invalid_argument("invalid WTF JSON array value");
-        value->vptr->writeJSON(value, output);
+        NKWebKit::JsonAbi::WriteValue_nid_no_patch(array.elements.buffer[i].Get(), output);
     }
     NKWebKit::WtfAbi::AppendCharacter(output, ']');
+}
+
+namespace {
+
+void APS5_VABI ArrayWriteJSON(const Value* self, StringBuilder& output) {
+    _ZNK3WTF8JSONImpl9ArrayBase9writeJSONERNS_13StringBuilderE(static_cast<const ArrayBase*>(self), output);
 }
 
 RefPtr<Object> APS5_VABI ValueAsObject(Value* self) {
@@ -198,7 +225,7 @@ const ValueVtableStorage ValueVtableInstance = {
         &ValueAsObject,
         &ValueAsObjectConst,
         &ValueAsArray,
-        &ValueWriteJSON,
+        &_ZNK3WTF8JSONImpl5Value9writeJSONERNS_13StringBuilderE,
         &_ZNK3WTF8JSONImpl5Value10memoryCostEv,
     },
 };
