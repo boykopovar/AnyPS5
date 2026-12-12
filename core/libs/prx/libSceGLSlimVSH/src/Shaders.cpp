@@ -2,6 +2,7 @@
 #include <glslang/Public/ShaderLang.h>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 
 #if defined(__MINGW32__) && defined(__GLIBCXX__)
