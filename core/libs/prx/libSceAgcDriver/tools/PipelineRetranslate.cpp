@@ -443,11 +443,12 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     std::vector<GraphicsBuild> carriedGraphics;
     for (auto& build : graphics) {
         const auto& result = build.result;
-        if (result.outcome == BuildOutcome::Cancelled || result.outcome == BuildOutcome::Refused ||
+        if (result.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
+        if (result.outcome == BuildOutcome::Cancelled || result.outcome == BuildOutcome::MemoryRefused || result.outcome == BuildOutcome::Refused ||
             !journal || !journal->graphics.contains(result.graphicsRecipe)) {
             ++report.graphicsUncovered;
             const auto* reason = result.outcome == BuildOutcome::Cancelled ? "build cancelled" :
-                result.outcome == BuildOutcome::Refused ? result.reason.c_str() : "the target journal did not retain the graphics recipe";
+                !result.reason.empty() ? result.reason.c_str() : "the target journal did not retain the graphics recipe";
             std::fprintf(stderr, "[pipeline-retranslate] graphics input uncovered: %s\n", reason);
             continue;
         }
