@@ -39,6 +39,7 @@ struct MockDevice {
     std::set<VkFence> fences;
     std::vector<VkDeviceMemory> allocations;
     std::map<VkBuffer, std::vector<std::vector<Bind>>> submissions;
+    VkResult bindResult = VK_SUCCESS;
 };
 
 MockDevice mock;
@@ -83,6 +84,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const 
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockQueueBindSparse(VkQueue, std::uint32_t count, const VkBindSparseInfo* infos, VkFence) {
+    if (mock.bindResult != VK_SUCCESS) return mock.bindResult;
     for (std::uint32_t i = 0; i < count; ++i) {
         for (std::uint32_t b = 0; b < infos[i].bufferBindCount; ++b) {
             const auto& buffer = infos[i].pBufferBinds[b];
@@ -206,11 +208,32 @@ void ZeroRunTests() {
     Expect(deepest < ResidentBuffer::ZeroRunBlocks, "binding block by block splits one mapping " + std::to_string(deepest) + " times, at most " + std::to_string(ResidentBuffer::ZeroRunBlocks - 1) + " expected");
 }
 
+void LostBindTest() {
+    const auto context = mockContext();
+    auto resident = ResidentBuffer::Create(context, Base, 4 * Block, {});
+    Expect(resident != nullptr, "a resident buffer is created before the device is lost");
+    if (resident == nullptr) return;
+    int reports = 0;
+    SetDeviceLostHook([&reports] { ++reports; });
+    mock.bindResult = VK_ERROR_DEVICE_LOST;
+    bool failed = false;
+    try {
+        resident->Bind({{Base, Base + Block}});
+    } catch (const std::exception& error) {
+        failed = std::string_view(error.what()).find("vkQueueBindSparse") != std::string_view::npos;
+    }
+    mock.bindResult = VK_SUCCESS;
+    SetDeviceLostHook({});
+    Expect(failed, "a sparse bind on a lost device did not fail");
+    Expect(reports == 1, "a device loss seen by a sparse bind was not reported");
+}
+
 }
 
 int main() {
     try {
         ZeroRunTests();
+        LostBindTest();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         ++failures;
