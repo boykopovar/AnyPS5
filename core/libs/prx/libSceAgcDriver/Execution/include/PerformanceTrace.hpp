@@ -95,6 +95,40 @@ inline SubmitWaitCounts SubmitWaitCountsSince(const SubmitWaitCounts& now, const
     return result;
 }
 
+enum class TransferReason : std::size_t {
+    BufferUpload,
+    InputMirror,
+    ResidentMirror,
+    ResidentMirrorReadback,
+    StagingCopyIn,
+    StagingCopyBack,
+    BufferWriteBack,
+    StorageImageWriteBack,
+    DetileUpload,
+    HostImportBound,
+    DrawInput,
+    DrawInputMirror,
+    ColorTargetUpload,
+    ColorTargetWriteBack,
+    PresentUpload,
+};
+
+inline constexpr std::array<std::string_view, 15> TransferReasonNames{
+    "buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
+    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload",
+};
+
+static_assert(TransferReasonNames.size() == static_cast<std::size_t>(TransferReason::PresentUpload) + 1);
+
+using TransferBytes = std::array<std::uint64_t, TransferReasonNames.size()>;
+
+inline TransferBytes TransferBytesSince(const TransferBytes& now, const TransferBytes& before) {
+    TransferBytes result{};
+    for (std::size_t index = 0; index < result.size(); ++index) result[index] = now[index] - before[index];
+    return result;
+}
+
 class TraceWindow {
 public:
     using Clock = std::chrono::steady_clock;
@@ -402,6 +436,7 @@ struct TraceSummary {
     std::uint64_t ownedDrawUnbound = 0;
     std::optional<Allocations> allocations;
     std::optional<SubmitWaitCounts> submitWaits;
+    std::optional<TransferBytes> transferBytes;
     std::string trace;
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
@@ -903,6 +938,23 @@ public:
             output += ",\"gpu_write_waits\":{\"count\":" + std::to_string(counts.gpuWriteWaits) + ",\"ms\":" + number(waitMs) + '}';
             output += ",\"gpu_write_waits_per_present\":{\"count\":" + number(static_cast<double>(counts.gpuWriteWaits) * perPresent) + ",\"ms\":" + number(waitMs * perPresent) + '}';
         }
+        if (summary.transferBytes) {
+            const auto& bytes = *summary.transferBytes;
+            std::uint64_t total = 0;
+            for (const auto value : bytes) total += value;
+            const auto emitTransfers = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < bytes.size(); ++index) {
+                    AppendString(output, TransferReasonNames[index]);
+                    output += ':' + format(bytes[index]) + ',';
+                }
+                output += "\"total\":" + format(total) + '}';
+            };
+            emitTransfers("transfer_bytes", [](std::uint64_t value) { return std::to_string(value); });
+            emitTransfers("transfer_bytes_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
+        }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
         if (!droppedList.empty()) {
@@ -1091,6 +1143,16 @@ public:
     }
 
     static Allocations AllocationTotals();
+    static void Transferred(TransferReason reason, std::uint64_t bytes) {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddTransferred(reason, bytes);
+#else
+        static_cast<void>(reason);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static TransferBytes TransferredBytes();
 
     class SubmitCauseScope {
     public:
@@ -1137,9 +1199,10 @@ private:
     static SubmitCause ExchangeSubmitCause(SubmitCause cause);
     static void AddSubmitted();
     static void AddGpuWriteWait(std::chrono::steady_clock::duration waited);
+    static void AddTransferred(TransferReason reason, std::uint64_t bytes);
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
-    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations, const TransferBytes& transfers);
+    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device, const TransferBytes& transfers);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
@@ -1148,6 +1211,7 @@ private:
     static std::atomic<std::uint64_t> gpuWriteWaits;
     static std::atomic<std::uint64_t> gpuWriteWaitNs;
     static thread_local SubmitCause submitCause;
+    static std::array<std::atomic<std::uint64_t>, TransferReasonNames.size()> transferred;
     static std::atomic<bool> buffering;
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;

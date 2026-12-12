@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -638,7 +639,27 @@ void CheckCapturedInputRanges(Fixture& fixture) {
     Require(rejected, "selecting the excessive index must still reject the draw");
 }
 
+#ifdef _WIN32
+constexpr bool TransfersCounted = true;
+#else
+constexpr bool TransfersCounted = false;
+#endif
+
+struct TransferRecording {
+    TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(true); }
+    ~TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    TransferRecording(const TransferRecording&) = delete;
+    TransferRecording& operator=(const TransferRecording&) = delete;
+};
+
+std::uint64_t Moved(const AgcDriver::TransferBytes& before, AgcDriver::TransferReason reason) {
+    const auto index = static_cast<std::size_t>(reason);
+    return AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
+}
+
 std::string Run(Fixture& fixture) {
+    const TransferRecording recording;
+    std::optional<std::uint64_t> recordBytes;
     CheckCapturedInputRanges(fixture);
     std::string failures = Analysis(fixture);
     const std::array<std::uint32_t, Vertices> autoIndices{0, 1, 2};
@@ -771,11 +792,22 @@ std::string Run(Fixture& fixture) {
         const auto vertex = fixture.Vertex(VertexCode, userData);
         const std::array<std::uint32_t, Vertices> raised{RaisedIndices[0], RaisedIndices[1], RaisedIndices[2]};
         const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(guestIndices), Vertices, 2, Instances, 0, true, 0, 0});
+        std::array<AgcDriver::TransferBytes, 2> passes{};
+        std::size_t passIndex = 0;
         for (const auto* pass : {"first", "second"}) {
             fixture.Place(baseVertex, raised, startInstance);
+            const auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
             fixture.Draw(vertex, draw);
+            passes[passIndex++] = AgcDriver::TransferBytesSince(AgcDriver::PerformanceTrace::TransferredBytes(), transfers);
             failures += fixture.Check(std::string("indexed draw from write-watched indices whose lowest index is 3, s16 1000, s17 40, ") + pass + " time", raised, baseVertex, startInstance, true);
         }
+        const auto drawInput = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInput);
+        const auto mirrored = static_cast<std::size_t>(AgcDriver::TransferReason::DrawInputMirror);
+        const std::uint64_t indexBytes = TransfersCounted ? Vertices * sizeof(std::uint16_t) : 0u;
+        if (passes[0][drawInput] - passes[1][drawInput] != indexBytes || passes[0][mirrored] != 0 || passes[1][mirrored] != indexBytes) {
+            failures += "indexed draw from write-watched indices: draw_input counted " + std::to_string(passes[0][drawInput]) + " then " + std::to_string(passes[1][drawInput]) + " bytes and draw_input_mirror " + std::to_string(passes[0][mirrored]) + " then " + std::to_string(passes[1][mirrored]) + "; the " + std::to_string(indexBytes) + " index bytes are copied by the first draw only and mirrored into device memory when the second reuses them\n";
+        }
+        recordBytes = passes[1][drawInput];
     } else {
         std::cout << "write watching unavailable: indices kept between draws not tested\n";
     }
@@ -791,7 +823,11 @@ std::string Run(Fixture& fixture) {
         const auto draw = FoldedDraw(vertex, userData, {reinterpret_cast<std::uintptr_t>(QuadIndices.data()), static_cast<std::uint32_t>(QuadIndices.size()), 2, Instances, 0, true, 0, 0});
         fixture.Place(baseVertex, autoIndices, startInstance);
         try {
+            const auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
             fixture.Draw(vertex, draw, false, false, true);
+            const auto counted = Moved(transfers, AgcDriver::TransferReason::DrawInput);
+            const std::uint64_t expandedBytes = TransfersCounted ? 6u * sizeof(std::uint32_t) : 0u;
+            if (recordBytes && counted != *recordBytes + expandedBytes) failures += what + ": draw_input counted " + std::to_string(counted) + " bytes, expected the " + std::to_string(*recordBytes) + " of the vertex and instance records and " + std::to_string(expandedBytes) + " of the quad's six expanded indices\n";
             failures += fixture.Check(what, autoIndices, baseVertex, startInstance, true);
         } catch (const std::exception& error) {
             failures += what + ": rejected: " + error.what() + "\n";

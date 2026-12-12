@@ -41,6 +41,9 @@ ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_
 ALLOCATION_FIELDS = ("allocations", "allocated_bytes", "frees", "freed_bytes")
 MIB = 1024 * 1024
 COUNTER_MAX = 2 ** 64 - 1
+TRANSFER_REASONS = ("buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
+                    "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+                    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload")
 
 
 def allocation_maps(record, field):
@@ -121,6 +124,48 @@ def submit_wait_text(record):
     if waits is not None:
         parts.append(f"waits for GPU writes {waits['count']:.1f} per present, {waits['ms']:.2f} ms per present")
     return "; ".join(parts) or None
+
+
+def validate_transfer_bytes(record):
+    if "transfer_bytes" not in record:
+        return
+    transfers = record["transfer_bytes"]
+    if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in transfers.items()):
+        raise ValueError(f"transfer_bytes must map names to integers from 0 to {COUNTER_MAX}")
+    unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
+    if unknown:
+        raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(map(repr, unknown))}")
+    if "total" not in transfers:
+        raise ValueError("transfer_bytes has no total")
+    if transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
+        raise ValueError("transfer_bytes total must equal the sum of its reasons")
+
+
+def transfer_mib_per_present(record):
+    validate_transfer_bytes(record)
+    transfers = record.get("transfer_bytes")
+    if transfers is None:
+        return None
+    presents = record.get("presents")
+    if type(presents) is not int or presents < 0:
+        raise ValueError("presents must be a non-negative integer")
+    scale = 1.0 / (presents * MIB) if presents else 0.0
+    result = {name: value * scale for name, value in transfers.items() if name != "total"}
+    result["total"] = sum(value for name, value in transfers.items() if name != "total") * scale
+    return result
+
+
+def transfer_reasons(rates):
+    return [name for name in TRANSFER_REASONS if any(rate and rate.get(name) for rate in rates)]
+
+
+def transfer_text(record):
+    rates = transfer_mib_per_present(record)
+    if rates is None:
+        return None
+    largest = sorted(((name, value) for name, value in rates.items() if name != "total" and value), key=metric_rank)[:3]
+    detail = ", ".join(f"{markdown_text(name)} {value:.2f}" for name, value in largest)
+    return f"bytes moved {rates['total']:.2f} MiB per present" + (f" ({detail})" if detail else "")
 
 
 def is_wait(name):
@@ -488,6 +533,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         submits_per_present(summary)
         gpu_write_waits_per_present(summary)
         validate_cpu(summary)
+        validate_transfer_bytes(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -645,6 +691,9 @@ def markdown(result):
         submitted = submit_wait_text(summary)
         if submitted:
             lines.append(submitted[0].upper() + submitted[1:])
+        moved = transfer_text(summary)
+        if moved:
+            lines.append(moved[0].upper() + moved[1:])
         lines.append(f"{markdown_text(summary['gpu'])}, {markdown_text(summary['driver'])}, {markdown_text(summary['os'])}, {markdown_text(summary['resolution'])}, commit {markdown_text(summary['commit'])}"
                      f"{' (dirty)' if summary.get('dirty') else ''}, dropped: {'yes' if summary['trace_dropped'] else 'no'}")
         lines.append("")
@@ -773,6 +822,7 @@ def validate_interval(record):
     submits_per_present(record)
     gpu_write_waits_per_present(record)
     validate_cpu(record)
+    validate_transfer_bytes(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     for field in INTERVAL_IDENTITY_STRINGS:
@@ -810,7 +860,9 @@ def digest_intervals(lines):
                "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
                "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
                "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
-               "gpu_write_waits_per_present": gpu_write_waits_per_present(line)}
+               "gpu_write_waits_per_present": gpu_write_waits_per_present(line),
+               "transfer_bytes": line.get("transfer_bytes"),
+               "transfer_mib_per_present": transfer_mib_per_present(line)}
         row.update({field: line[field] for field in CPU_FIELDS if field in line})
         rows.append(row)
     first = lines[0] if lines else {}
@@ -881,6 +933,14 @@ def markdown_intervals(result):
         for index, (rate, wait) in enumerate(zip(rates, waits), 1):
             cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.1f}", *(f"{rate.get(name, 0.0):.1f}" for name in names)]
             cells += ["-", "-"] if wait is None else [f"{wait['count']:.1f}", f"{wait['ms']:.2f}"]
+            lines.append("| " + " | ".join([str(index), *cells]) + " |")
+    rates = [row["transfer_mib_per_present"] for row in rows]
+    if any(rate is not None for rate in rates):
+        names = transfer_reasons(rates)
+        lines += ["", "| " + " | ".join(["#", "moved MiB per present", *(table_cell(name) for name in names)]) + " |",
+                  "|---|---|" + "---|" * len(names)]
+        for index, rate in enumerate(rates, 1):
+            cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.2f}", *(f"{rate.get(name, 0.0):.2f}" for name in names)]
             lines.append("| " + " | ".join([str(index), *cells]) + " |")
     p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
