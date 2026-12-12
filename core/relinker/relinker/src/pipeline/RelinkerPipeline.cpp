@@ -1174,10 +1174,17 @@ RelinkResult RelinkerPipeline::Relink() {
         entries.push_back(std::move(entry));
     }
 
+    std::vector<CallSiteTargetRange> callSiteTargets;
+    callSiteTargets.reserve(entries.size());
+    for (const auto& entry : entries)
+        callSiteTargets.push_back({entry.TargetOffset, 8});
+
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         const auto& segmentVAddr = std::get<1>(executableSegments[index]);
-        for (auto& entry : entries) {
-            auto segmentSites = callSiteResolver->ResolveCallSites(scanSegments[index], segmentVAddr, entry.TargetOffset, 8, segmentUnwindRanges[index]);
+        auto batchSites = callSiteResolver->ResolveCallSitesBatch(scanSegments[index], segmentVAddr, callSiteTargets, segmentUnwindRanges[index]);
+        for (std::size_t entryIndex = 0; entryIndex < entries.size(); ++entryIndex) {
+            auto& segmentSites = batchSites[entryIndex];
+            auto& entry = entries[entryIndex];
             entry.CallSites.insert(entry.CallSites.end(), segmentSites.begin(), segmentSites.end());
             entry.CallSitesResolved = !entry.CallSites.empty();
         }
