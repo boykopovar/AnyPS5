@@ -28,7 +28,8 @@ char16_t* Find(const char16_t* text, std::int32_t count, const char16_t* needle,
         throw std::invalid_argument(std::string(caller) + ": unreadable operand");
     }
     if (count >= 0 && units.Empty()) return nullptr;
-    if (sub.Size() > units.Size()) return nullptr;
+    const bool singleNulNeedle = sub.Size() == 1 && sub.Data()[0] == 0;
+    if (sub.Size() > units.Size() && !(count < 0 && singleNulNeedle)) return nullptr;
     if (count < 0) {
         units.EnsureCapacityBytes(units.Size() + 1, units.Size() * sizeof(char16_t));
         units.Data()[units.Size()] = 0;
