@@ -130,11 +130,14 @@ class Window:
                     tree.data[key] = row
 
     def selection(self):
+        if self.tabs.index("current") == 2:
+            return getattr(self, "evidence_rows", [])
         tree = self.extra if self.tabs.index("current") == 3 else self.table
         return [tree.data[k] for k in tree.selection()]
 
     def show_selection(self):
-        self.display(self.details, self.selection())
+        self.evidence_rows = self.selection()
+        self.display(self.details, self.evidence_rows)
         self.tabs.select(2)
 
     def display(self, widget, data):
@@ -151,7 +154,7 @@ class Window:
     def copy_row(self, function=False):
         rows = self.selection()
         if rows:
-            self.copy([x.get("evidence", {}).get("name", x.get("subject")) for x in rows] if function else rows)
+            self.copy([x.get("evidence", {}).get("name", x.get("subject", x.get("name"))) for x in rows] if function else rows)
 
     def export(self):
         data = self.tools if self.tabs.index("current") == 3 else self.report
@@ -165,6 +168,7 @@ class Window:
                 self.status.set(str(error))
 
     def show_section(self):
+        self.evidence_rows = []
         key = self.section.get()
         if key == "all":
             data = self.report
@@ -201,7 +205,7 @@ class Window:
             self.start("analyze", self.path.get(), *self.budget())
 
     def summary(self):
-        if getattr(self, "analyzed", None) == (self.path.get(), self.budget()):
+        if not self.report.get("omitted") and getattr(self, "analyzed", None) == (self.path.get(), self.budget()):
             self.copy(engine.bounded(engine.overview(self.report), 3))
         elif self.path.get():
             self.start("summary", self.path.get(), *self.budget())
@@ -275,6 +279,7 @@ class Window:
             return
         self.status.set(str(data.get("errors") or data.get("reason") or data["status"])[:180])
         if data["status"] == "error":
+            self.evidence_rows = []
             self.display(self.details, data)
             self.tabs.select(2)
             return
@@ -286,6 +291,7 @@ class Window:
         elif self.operation == "timeline":
             webbrowser.open(Path(data["timeline"]).resolve().as_uri())
         else:
+            self.evidence_rows = []
             self.report = data
             self.analyzed = self.source
             self.section.current(0)
