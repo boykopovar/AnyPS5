@@ -1,60 +1,26 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libSceIcu/UtfBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
-#include <string>
-#include <vector>
 
 namespace {
 
 constexpr std::int32_t NoSubstitution = -1;
 
-bool Basic(std::int32_t value) {
-    return (value >= 0 && value < 0xd800) || (value >= 0xe000 && value <= 0xffff);
-}
-
 template <typename Unit>
-bool CopySource(const Unit* source, std::int32_t sourceLength, std::vector<Unit>& units) {
-    if (sourceLength >= 0) {
-        units.clear();
-        const auto total = static_cast<std::size_t>(sourceLength);
-        for (std::size_t offset = 0; offset < total;) {
-            const auto address = reinterpret_cast<std::uintptr_t>(source + offset);
-            const std::size_t count = (std::min)(total - offset, (std::max)(std::size_t{1}, (0x1000 - address % 0x1000) / sizeof(Unit)));
-            units.resize(offset + count);
-            if (!GuestCopyIn_nid_no_patch(units.data() + offset, source + offset, count * sizeof(Unit))) return false;
-            offset += count;
-        }
-        return true;
-    }
-    units.clear();
-    for (std::size_t offset = 0;;) {
-        Unit chunk[256];
-        const auto address = reinterpret_cast<std::uintptr_t>(source + offset);
-        const std::size_t count = (std::min)(std::size(chunk), (std::max)(std::size_t{1}, (0x1000 - address % 0x1000) / sizeof(Unit)));
-        if (!GuestCopyIn_nid_no_patch(chunk, source + offset, count * sizeof(Unit))) return false;
-        for (std::size_t index = 0; index < count; ++index) {
-            if (chunk[index] == 0) return true;
-            units.push_back(chunk[index]);
-        }
-        offset += count;
-    }
-}
-
-template <typename Unit>
-bool Finish(Unit* destination, std::int32_t capacity, std::vector<Unit>& written, std::int32_t required, std::int32_t* destinationLength,
-            std::int32_t* substitutions, std::int32_t replaced, std::int32_t* status) {
+bool Finish(Unit* destination, std::int32_t capacity, Unit* outBuf, std::size_t units, std::int32_t required,
+            std::int32_t* destinationLength, std::int32_t* substitutions, std::int32_t replaced, std::int32_t* status) {
     if (destinationLength && !GuestCopyOut_nid_no_patch(destinationLength, &required, sizeof(required))) return false;
     if (substitutions && !GuestCopyOut_nid_no_patch(substitutions, &replaced, sizeof(replaced))) return false;
-    const std::size_t units = written.size();
-    written.push_back(0);
-    Icu::Terminate(written.data(), capacity, required, status);
-    const std::size_t total = (std::min)(static_cast<std::size_t>(capacity), units + (required < capacity ? 1 : 0));
-    return total == 0 || GuestCopyOut_nid_no_patch(destination, written.data(), total * sizeof(Unit));
+    if (*status <= 0 && required < capacity) outBuf[units] = 0;
+    Icu::Terminate(outBuf, capacity, required, status);
+    const std::size_t total = (std::min)(static_cast<std::size_t>(capacity), units + (required < capacity ? 1u : 0u));
+    return total == 0 || GuestCopyOut_nid_no_patch(destination, outBuf, total * sizeof(Unit));
 }
 
 bool ValidArguments(const void* source, std::int32_t sourceLength, const void* destination, std::int32_t capacity, std::int32_t substitution) {
@@ -91,43 +57,76 @@ char16_t* FromUtf32(char16_t* destination, std::int32_t capacity, std::int32_t* 
         return nullptr;
     }
     const std::int32_t none = 0;
-    std::vector<std::int32_t> input;
-    if ((substitutions && !GuestCopyOut_nid_no_patch(substitutions, &none, sizeof(none))) || !CopySource(source, sourceLength, input)) {
+    Icu::SmallBuffer<std::int32_t> input;
+    if ((substitutions && !GuestCopyOut_nid_no_patch(substitutions, &none, sizeof(none))) ||
+        !Icu::ReadGuestSource(source, sourceLength, input)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }
-    std::vector<char16_t> output;
+    const std::size_t maxOut = capacity > 0
+        ? (std::min)(static_cast<std::size_t>(capacity), input.Size() * 2u + 1u)
+        : 0u;
+    Icu::SmallBuffer<char16_t> output;
+    output.ReserveForWrite(maxOut);
+    char16_t* const outBase = output.Data();
+    char16_t* out = outBase;
+    char16_t* const outEnd = outBase + maxOut;
+    const std::int32_t* in = input.Data();
+    const std::int32_t* const inEnd = in + input.Size();
     std::int64_t overflow = 0;
     std::int32_t replaced = 0;
-    const auto put = [&](char16_t unit) {
-        if (static_cast<std::int64_t>(output.size()) < capacity) output.push_back(unit);
-        else ++overflow;
-    };
-    for (const std::int32_t unit : input) {
-        auto value = unit;
-        for (;;) {
-            if (Basic(value)) {
-                put(static_cast<char16_t>(value));
-            } else if (value >= 0x10000 && value <= 0x10ffff) {
-                if (static_cast<std::int64_t>(output.size()) + 2 <= capacity) {
-                    output.push_back(static_cast<char16_t>(0xd7c0 + (value >> 10)));
-                    output.push_back(static_cast<char16_t>(0xdc00 + (value & 0x3ff)));
-                } else {
-                    overflow += 2;
-                }
-            } else if ((value = substitution) < 0) {
+
+    while (in < inEnd && out < outEnd) {
+        std::uint32_t u = static_cast<std::uint32_t>(*in++);
+        if (u < 0xd800u || (u >= 0xe000u && u <= 0xffffu)) {
+            *out++ = static_cast<char16_t>(u);
+            continue;
+        }
+        if (u < 0x10000u || u > 0x10ffffu) {
+            if (substitution < 0) {
                 *status = Icu::InvalidCharacter;
-                if (!output.empty()) GuestCopyOut_nid_no_patch(destination, output.data(), output.size() * sizeof(char16_t));
+                const std::size_t written = static_cast<std::size_t>(out - outBase);
+                if (written != 0) GuestCopyOut_nid_no_patch(destination, outBase, written * sizeof(char16_t));
                 return nullptr;
-            } else {
-                ++replaced;
+            }
+            ++replaced;
+            u = static_cast<std::uint32_t>(substitution);
+            if (u <= 0xffffu) {
+                *out++ = static_cast<char16_t>(u);
                 continue;
             }
-            break;
+        }
+        if (out + 2 <= outEnd) {
+            out[0] = static_cast<char16_t>(0xd7c0u + (u >> 10));
+            out[1] = static_cast<char16_t>(0xdc00u + (u & 0x3ffu));
+            out += 2;
+        } else {
+            overflow += 2;
         }
     }
-    const auto required = Icu::Checked(static_cast<std::int64_t>(output.size()) + overflow);
-    if (!Finish(destination, capacity, output, required, destinationLength, substitutions, replaced, status)) {
+
+    const std::size_t written = static_cast<std::size_t>(out - outBase);
+    while (in < inEnd) {
+        std::uint32_t u = static_cast<std::uint32_t>(*in++);
+        if (u < 0xd800u || (u >= 0xe000u && u <= 0xffffu)) {
+            ++overflow;
+            continue;
+        }
+        if (u >= 0x10000u && u <= 0x10ffffu) {
+            overflow += 2;
+            continue;
+        }
+        if (substitution < 0) {
+            *status = Icu::InvalidCharacter;
+            if (written != 0) GuestCopyOut_nid_no_patch(destination, outBase, written * sizeof(char16_t));
+            return nullptr;
+        }
+        ++replaced;
+        overflow += substitution <= 0xffff ? 1 : 2;
+    }
+
+    const auto required = Icu::Checked(static_cast<std::int64_t>(written) + overflow);
+    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions, replaced, status)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }
@@ -141,34 +140,62 @@ std::int32_t* ToUtf32(std::int32_t* destination, std::int32_t capacity, std::int
         return nullptr;
     }
     const std::int32_t none = 0;
-    std::vector<char16_t> input;
-    if ((substitutions && !GuestCopyOut_nid_no_patch(substitutions, &none, sizeof(none))) || !CopySource(source, sourceLength, input)) {
+    Icu::SmallBuffer<char16_t> input;
+    if ((substitutions && !GuestCopyOut_nid_no_patch(substitutions, &none, sizeof(none))) ||
+        !Icu::ReadGuestSource(source, sourceLength, input)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }
-    const auto length = static_cast<std::int64_t>(input.size());
-    std::vector<std::int32_t> output;
+    const std::size_t maxOut = capacity > 0
+        ? (std::min)(static_cast<std::size_t>(capacity), input.Size() + 1u)
+        : 0u;
+    Icu::SmallBuffer<std::int32_t> output;
+    output.ReserveForWrite(maxOut);
+    std::int32_t* const outBase = output.Data();
+    std::int32_t* out = outBase;
+    std::int32_t* const outEnd = outBase + maxOut;
+    const char16_t* in = input.Data();
+    const char16_t* const inEnd = in + input.Size();
     std::int64_t overflow = 0;
     std::int32_t replaced = 0;
-    for (std::int64_t index = 0; index < length; ++index) {
-        std::int32_t value = input[index];
+
+    while (in < inEnd && out < outEnd) {
+        std::int32_t value = *in++;
         if (Icu::Surrogate(value)) {
-            if (value < 0xdc00 && index + 1 < length && input[index + 1] >= 0xdc00 && input[index + 1] <= 0xdfff) {
-                value = 0x10000 + ((value - 0xd800) << 10) + (input[index + 1] - 0xdc00);
-                ++index;
-            } else if ((value = substitution) < 0) {
+            if (value < 0xdc00 && in < inEnd && *in >= 0xdc00 && *in <= 0xdfff) {
+                value = 0x10000 + ((value - 0xd800) << 10) + (*in++ - 0xdc00);
+            } else if (substitution >= 0) {
+                value = substitution;
+                ++replaced;
+            } else {
                 *status = Icu::InvalidCharacter;
-                if (!output.empty()) GuestCopyOut_nid_no_patch(destination, output.data(), output.size() * sizeof(std::int32_t));
+                const std::size_t written = static_cast<std::size_t>(out - outBase);
+                if (written != 0) GuestCopyOut_nid_no_patch(destination, outBase, written * sizeof(std::int32_t));
+                return nullptr;
+            }
+        }
+        *out++ = value;
+    }
+
+    const std::size_t written = static_cast<std::size_t>(out - outBase);
+    while (in < inEnd) {
+        const std::int32_t value = *in++;
+        if (Icu::Surrogate(value)) {
+            if (value < 0xdc00 && in < inEnd && *in >= 0xdc00 && *in <= 0xdfff) {
+                ++in;
+            } else if (substitution < 0) {
+                *status = Icu::InvalidCharacter;
+                if (written != 0) GuestCopyOut_nid_no_patch(destination, outBase, written * sizeof(std::int32_t));
                 return nullptr;
             } else {
                 ++replaced;
             }
         }
-        if (static_cast<std::int64_t>(output.size()) < capacity) output.push_back(value);
-        else ++overflow;
+        ++overflow;
     }
-    const auto required = Icu::Checked(static_cast<std::int64_t>(output.size()) + overflow);
-    if (!Finish(destination, capacity, output, required, destinationLength, substitutions, replaced, status)) {
+
+    const auto required = Icu::Checked(static_cast<std::int64_t>(written) + overflow);
+    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions, replaced, status)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }

@@ -1,15 +1,13 @@
 #include "prx/libSceIcu/Utf16Search.hpp"
+#include "prx/libSceIcu/UtfBuffer.hpp"
 #include "unicode/ustring.h"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -17,51 +15,28 @@ bool Lead(char16_t value) { return value >= 0xd800 && value <= 0xdbff; }
 bool Trail(char16_t value) { return value >= 0xdc00 && value <= 0xdfff; }
 bool Surrogate(char16_t value) { return value >= 0xd800 && value <= 0xdfff; }
 
-std::vector<char16_t> ReadOperand(const char16_t* operand, std::int32_t count, const char* caller) {
-    constexpr std::uintptr_t Chunk = 0x1000;
-    const auto address = reinterpret_cast<std::uintptr_t>(operand);
-    const std::size_t limit = count >= 0 ? static_cast<std::size_t>(count) * sizeof(char16_t) : 0;
-    std::vector<unsigned char> bytes;
-    bool done = false;
-    while (!done) {
-        const std::size_t offset = bytes.size();
-        std::size_t amount = Chunk - (address + offset) % Chunk;
-        if (count >= 0) {
-            amount = (std::min)(amount, limit - offset);
-            if (!amount) break;
-        }
-        bytes.resize(offset + amount);
-        const int saved = errno;
-        const bool copied = GuestCopyIn_nid_no_patch(bytes.data() + offset, reinterpret_cast<const void*>(address + offset), amount);
-        errno = saved;
-        if (!copied) throw std::invalid_argument(std::string(caller) + ": unreadable operand");
-        if (count >= 0) {
-            done = bytes.size() == limit;
-            continue;
-        }
-        for (std::size_t scanned = offset & ~std::size_t{1}; scanned + sizeof(char16_t) <= bytes.size(); scanned += sizeof(char16_t)) {
-            char16_t unit = 0;
-            std::memcpy(&unit, bytes.data() + scanned, sizeof(unit));
-            if (unit != 0) continue;
-            bytes.resize(scanned + sizeof(char16_t));
-            done = true;
-            break;
-        }
-    }
-    std::vector<char16_t> units(bytes.size() / sizeof(char16_t) + (bytes.empty() ? 1 : 0));
-    if (!bytes.empty()) std::memcpy(units.data(), bytes.data(), bytes.size());
-    return units;
-}
-
 char16_t* Find(const char16_t* text, std::int32_t count, const char16_t* needle, std::int32_t needleCount,
                bool last, const char* caller) {
-    const auto sub = ReadOperand(needle, needleCount, caller);
-    const auto subLength = needleCount >= 0 ? needleCount : static_cast<std::int32_t>(sub.size() - 1);
-    if (subLength == 0) return const_cast<char16_t*>(text);
-    const auto units = ReadOperand(text, count, caller);
-    const char16_t* found = last ? u_strFindLast(units.data(), count, sub.data(), needleCount)
-                                 : u_strFindFirst(units.data(), count, sub.data(), needleCount);
-    return found ? const_cast<char16_t*>(text) + (found - units.data()) : nullptr;
+    Icu::SmallBuffer<char16_t> sub;
+    if (!Icu::ReadGuestSource(needle, needleCount, sub)) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable operand");
+    }
+    if (sub.Empty()) return const_cast<char16_t*>(text);
+    Icu::SmallBuffer<char16_t> units;
+    if (!Icu::ReadGuestSource(text, count, units)) {
+        throw std::invalid_argument(std::string(caller) + ": unreadable operand");
+    }
+    if (count >= 0 && units.Empty()) return nullptr;
+    if (count < 0) {
+        units.EnsureCapacityBytes(units.Size() + 1, units.Size() * sizeof(char16_t));
+        units.Data()[units.Size()] = 0;
+    }
+    const auto textLength = count < 0 ? -1 : count;
+    const auto subLength = static_cast<std::int32_t>(sub.Size());
+    const char16_t* found = last
+        ? u_strFindLast(units.Data(), textLength, sub.Data(), subLength)
+        : u_strFindFirst(units.Data(), textLength, sub.Data(), subLength);
+    return found ? const_cast<char16_t*>(text) + (found - units.Data()) : nullptr;
 }
 
 bool Paired(const char16_t* text, std::size_t position, std::int32_t count) {
