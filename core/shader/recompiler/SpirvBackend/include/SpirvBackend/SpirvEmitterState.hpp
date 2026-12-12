@@ -231,7 +231,6 @@ struct SpirvEmitterState {
     std::uint32_t bdaWritePointerFunction = 0;
     std::uint32_t bdaWriteProbeFunction = 0;
     std::uint32_t bdaAtomicPointerFunction = 0;
-    std::uint32_t bdaNoteWriteFunction = 0;
     std::uint32_t bdaStorePageFunction = 0;
     std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};

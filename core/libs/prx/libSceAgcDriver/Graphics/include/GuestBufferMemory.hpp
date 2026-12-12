@@ -449,7 +449,7 @@ public:
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
-    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse = {}, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -721,6 +721,7 @@ private:
     std::vector<ShadowBdaOverlay> shadowOverlays;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseStoredPages;
     std::vector<StorePage> storePageEntries;
     GuestAllocations::Lease lease;
     // The cached address space this build maps through (its lease pins the ranges); `regions` then

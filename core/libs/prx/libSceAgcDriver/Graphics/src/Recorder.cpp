@@ -3247,12 +3247,14 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
         std::uint64_t base;
         std::uint32_t count;
         std::uint32_t slots;
-        std::uint32_t writtenCountWord;
-        std::uint32_t writtenSlotsWord;
-        std::uint32_t writtenListWord;
+        std::uint32_t writtenDirtyWord;
+        std::uint32_t writtenPageMapWord;
+        std::uint32_t writtenPageMapWords;
         std::uint32_t overflowWord;
+        std::uint32_t writtenBlockBits;
+        std::uint32_t padding;
     };
-    static_assert(sizeof(Parameters) == 56);
+    static_assert(sizeof(Parameters) == 64);
     if (storePageGatherPipeline == VK_NULL_HANDLE) {
         VkShaderModule module = VK_NULL_HANDLE;
         try {
@@ -3277,7 +3279,7 @@ void Recorder::RecordStorePageGather(VkCommandBuffer commands, const StorePageGa
     }
     recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.BindComputePipeline(commands, storePageGatherPipeline);
-    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenCountWord, Abi::WrittenSlotsWord, Abi::WrittenListWord, Abi::StorePageOverflowWord};
+    const Parameters parameters{gather.fault, gather.pages, gather.targets, gather.base, gather.count, gather.slots, Abi::WrittenDirtyWord, Abi::WrittenPageMapWord, Abi::WrittenPageMapWords, Abi::StorePageOverflowWord, Abi::WrittenBlockBits, 0};
     function(cmdPushConstants, "vkCmdPushConstants")(commands, storePageGatherLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters), &parameters);
     function(cmdDispatch, "vkCmdDispatch")(commands, 64, 1, 1);
     recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);

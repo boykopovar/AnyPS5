@@ -5011,7 +5011,7 @@ std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64
     key.reserve(writes.size() * 2u + 1u + own.size() * 4u);
     for (const auto& [begin, end] : writes) key.insert(key.end(), {begin, end});
     key.push_back(std::numeric_limits<std::uint64_t>::max());
-    for (const auto& range : own) key.insert(key.end(), {range.begin, range.end, range.deviceAddress, (static_cast<std::uint64_t>(range.reserved) << 32u) | range.permissions});
+    for (const auto& range : own) key.insert(key.end(), {range.begin, range.end, range.deviceAddress, (static_cast<std::uint64_t>(range.written) << 32u) | range.permissions});
     return key;
 }
 
@@ -9632,8 +9632,9 @@ void GuestBufferMemory::FilterShadowOverlayWrites(std::span<const std::pair<std:
     ::AgcDriver::Graphics::FilterShadowOverlayWrites(context.device, shadowOverlays, pages);
 }
 
-void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation, bool complete) {
+void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse, std::uint64_t generation, bool complete) {
     storedPages = mergeWrites(std::move(pages));
+    coarseStoredPages = mergeWrites(std::move(coarse));
     if (!complete && addressStores) {
         for (const auto& ov : shadowOverlays) StorageTexture::PublishShadowsOnly(ov.begin, static_cast<std::size_t>(ov.end - ov.begin), PublishScope::Whole, "address-based heaps");
     } else if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
@@ -9843,6 +9844,10 @@ std::span<const std::byte> GuestBufferMemory::heapReference(std::uint64_t begin)
 }
 
 void GuestBufferMemory::WriteBack() {
+    const auto coarselyMarked = [this](std::uint64_t address) {
+        const auto run = std::upper_bound(coarseStoredPages.begin(), coarseStoredPages.end(), address, [](std::uint64_t at, const std::pair<std::uint64_t, std::uint64_t>& candidate) { return at < candidate.second; });
+        return run != coarseStoredPages.end() && run->first < address + ShaderRecompiler::BdaAbi::StorePageBytes;
+    };
     Require(uploaded && !committed, "guest memory cannot be committed twice or before upload");
     const auto merged = mergeWrites(writes);
     const auto declared = addressStores ? mergeWrites(Pieces(writes.begin(), writes.begin() + static_cast<std::ptrdiff_t>(declaredWrites))) : Pieces{};
@@ -9919,7 +9924,10 @@ void GuestBufferMemory::WriteBack() {
                             std::vector<std::byte> current(static_cast<std::size_t>(last - first));
                             if (found) std::memcpy(current.data(), entry->data.data() + (first - at), current.size());
                             if (resident.Block(first) == nullptr) {
-                                Require(found, "a page stored through an address into an unbound heap mirror block has no store page");
+                                if (!found) {
+                                    Require(coarselyMarked(at), "a page stored through an address into an unbound heap mirror block has no store page");
+                                    continue;
+                                }
                                 store(first, current, maskedOriginal(*entry, at, first, current));
                                 tally.spilledBytes.fetch_add(current.size(), std::memory_order_relaxed);
                                 tally.comparedBytes.fetch_add(current.size(), std::memory_order_relaxed);
@@ -9950,7 +9958,10 @@ void GuestBufferMemory::WriteBack() {
                             const auto first = std::max(at, from);
                             const auto last = std::min(at + page, to);
                             const auto entry = std::lower_bound(storePageEntries.begin(), storePageEntries.end(), at, [](const StorePage& candidate, std::uint64_t address) { return candidate.address < address; });
-                            Require(entry != storePageEntries.end() && entry->address == at, "a page stored through an address into a copy-backed heap mirror has no store mask");
+                            if (entry == storePageEntries.end() || entry->address != at) {
+                                Require(coarselyMarked(at), "a page stored through an address into a copy-backed heap mirror has no store mask");
+                                continue;
+                            }
                             const auto current = mapped(first, last);
                             store(first, current, maskedOriginal(*entry, at, first, current));
                             tally.maskedBytes.fetch_add(current.size(), std::memory_order_relaxed);
@@ -10014,6 +10025,7 @@ void GuestBufferMemory::WriteBack() {
     releaseHeapReferences();
     heapReferenceCopies.clear();
     storedPages.reset();
+    coarseStoredPages.clear();
     storePageEntries.clear();
     for (auto& ov : shadowOverlays) ov.pin.reset();
     shadowOverlays.clear();

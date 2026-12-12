@@ -12,19 +12,18 @@ layout(push_constant) uniform Parameters {
     uint64_t base;
     uint count;
     uint slots;
-    uint writtenCountWord;
-    uint writtenSlotsWord;
-    uint writtenListWord;
+    uint writtenDirtyWord;
+    uint writtenPageMapWord;
+    uint writtenPageMapWords;
     uint overflowWord;
+    uint writtenBlockBits;
+    uint padding;
 } parameters;
 
 const uint PageShift = 12u;
 const uint PageWords = 1024u;
 const uint MaskWords = 128u;
 const uint Probes = 16u;
-const uint ChunkShift = 17u;
-const uint ChunkPages = 32u;
-const uint SlotLimit = 2048u;
 const uint None = 0xffffffffu;
 
 shared uint claimed;
@@ -42,39 +41,58 @@ uint claimPage(uint64_t address) {
     return None;
 }
 
+void gatherPage(uint64_t address) {
+    uint first = parameters.count;
+    uint last = 0u;
+    for (uint index = 0u; index < parameters.count; ++index) {
+        u64vec4 span = parameters.targets.targets[2u * index];
+        if (address + (1u << PageShift) <= span.x || address >= span.y) continue;
+        first = min(first, index);
+        last = index;
+    }
+    if (first == parameters.count) return;
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) claimed = claimPage(address);
+    barrier();
+    uint slot = claimed;
+    if (slot == None) return;
+    uint data = parameters.slots * (1u + MaskWords) + slot * PageWords;
+    for (uint word = gl_LocalInvocationIndex; word < PageWords; word += gl_WorkGroupSize.x) {
+        uint64_t at = address + uint64_t(word) * 4u;
+        for (uint index = first; index <= last; ++index) {
+            u64vec4 span = parameters.targets.targets[2u * index];
+            if (at < span.x || at + 4u > span.y) continue;
+            Words source = Words(span.z + (at - span.x));
+            parameters.pages.words[data + word] = source.words[0];
+            break;
+        }
+    }
+}
+
 void main() {
-    uint claims = min(parameters.fault.words[parameters.writtenCountWord], SlotLimit);
-    for (uint claim = gl_WorkGroupID.x; claim < claims; claim += gl_NumWorkGroups.x) {
-        uint record = parameters.fault.words[parameters.writtenListWord + claim];
-        uint key = parameters.fault.words[parameters.writtenSlotsWord + 2u * record];
-        uint mask = parameters.fault.words[parameters.writtenSlotsWord + 2u * record + 1u];
-        uint64_t chunk = uint64_t(key - 1u) << ChunkShift;
-        for (uint page = 0u; page < ChunkPages; ++page) {
-            if ((mask & (1u << page)) == 0u) continue;
-            uint64_t address = chunk + (uint64_t(page) << PageShift);
-            uint first = parameters.count;
-            uint last = 0u;
-            for (uint index = 0u; index < parameters.count; ++index) {
-                u64vec4 span = parameters.targets.targets[index];
-                if (address + (1u << PageShift) <= span.x || address >= span.y) continue;
-                first = min(first, index);
-                last = index;
-            }
-            if (first == parameters.count) continue;
-            barrier();
-            if (gl_LocalInvocationIndex == 0u) claimed = claimPage(address);
-            barrier();
-            uint slot = claimed;
-            if (slot == None) continue;
-            uint data = parameters.slots * (1u + MaskWords) + slot * PageWords;
-            for (uint word = gl_LocalInvocationIndex; word < PageWords; word += gl_WorkGroupSize.x) {
-                uint64_t at = address + uint64_t(word) * 4u;
-                for (uint index = first; index <= last; ++index) {
-                    u64vec4 span = parameters.targets.targets[index];
-                    if (at < span.x || at + 4u > span.y) continue;
-                    Words source = Words(span.z + (at - span.x));
-                    parameters.pages.words[data + word] = source.words[0];
-                    break;
+    if (parameters.fault.words[parameters.writtenDirtyWord] == 0u) return;
+    uint64_t period = uint64_t(parameters.writtenPageMapWords) * 32u;
+    for (uint mapWord = gl_WorkGroupID.x; mapWord < parameters.writtenPageMapWords; mapWord += gl_NumWorkGroups.x) {
+        uint bits = parameters.fault.words[parameters.writtenPageMapWord + mapWord];
+        while (bits != 0u) {
+            uint bit = uint(findLSB(bits));
+            bits &= bits - 1u;
+            uint64_t residue = uint64_t(mapWord) * 32u + uint64_t(bit);
+            for (uint target = 0u; target < parameters.count; ++target) {
+                u64vec4 span = parameters.targets.targets[2u * target];
+                uint written = uint(parameters.targets.targets[2u * target + 1u].x);
+                if (span.y <= span.x) continue;
+                uint block = written & ((1u << parameters.writtenBlockBits) - 1u);
+                uint shift = written >> parameters.writtenBlockBits;
+                uint64_t firstPage = span.x >> PageShift;
+                uint64_t lastPage = (span.y - 1u) >> PageShift;
+                for (uint64_t page = firstPage + (residue + period - firstPage % period) % period; page <= lastPage; page += period) {
+                    uint64_t address = page << PageShift;
+                    if (written != 0u) {
+                        uint64_t granule = (max(address, span.x) >> shift) - (span.w >> shift);
+                        if (((parameters.fault.words[block + uint(granule >> 5u)] >> uint(granule & 31u)) & 1u) == 0u) continue;
+                    }
+                    gatherPage(address);
                 }
             }
         }

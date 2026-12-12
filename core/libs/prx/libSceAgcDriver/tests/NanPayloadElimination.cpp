@@ -1,3 +1,4 @@
+#include "BdaAbi.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/NanPayloadEliminator.hpp"
 #include "Recompiler.hpp"
@@ -201,7 +202,7 @@ std::vector<std::uint32_t> Recompiled(std::span<const std::uint32_t> code, bool 
     request.target.spirvVersion = 0x00010600u;
     request.target.subgroupSize = 32u;
     request.target.float32DenormPreserve = true;
-    request.target.bdaAbiVersion = 1;
+    request.target.bdaAbiVersion = ShaderRecompiler::BdaAbi::Version;
     if (nativeF16) request.target.supportedCapabilities = f16Capabilities;
     else request.target.supportedCapabilities = baseCapabilities;
     request.target.supportedExtensions = extensions;
