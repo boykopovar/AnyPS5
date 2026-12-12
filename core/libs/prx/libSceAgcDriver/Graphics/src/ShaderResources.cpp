@@ -2352,7 +2352,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
         const CacheHold held(storageCacheHeld);
         for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it) {
             const auto& image = it->texture;
-            if (it->key.device != context.device || !image->Dirty() || !image->CanReclaimCompleted(recorder)) continue;
+            if (it->key.device != context.device || (image->Dirty() && !image->CanReclaimCompleted(recorder))) continue;
             if (image.use_count() == 1) {
                 evicted = evictStorage(cache, std::prev(it.base()));
                 break;
@@ -2371,7 +2371,7 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
         if (!lock.owns_lock()) return true;
         const CacheHold held(storageCacheHeld);
         const auto found = cache.byImage.find(image.get());
-        if (found != cache.byImage.end() && image.use_count() == 2 && image->Dirty() && image->CanReclaimCompleted(recorder)) {
+        if (found != cache.byImage.end() && image.use_count() == 2 && (!image->Dirty() || image->CanReclaimCompleted(recorder))) {
             evicted = evictStorage(cache, found->second);
         }
     }
