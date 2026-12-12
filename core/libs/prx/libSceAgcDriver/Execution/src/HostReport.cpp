@@ -2,20 +2,47 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstddef>
 #include <exception>
+#include <fstream>
 #include <stdexcept>
 #include <string_view>
 #ifdef _WIN32
+#include <cwchar>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#else
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif !defined(__linux__)
+extern char** environ;
+#endif
 #endif
 
 namespace AgcDriver {
 
 namespace {
 
+char asciiUpper(const char value) {
+    return value >= 'a' && value <= 'z' ? static_cast<char>(value - 'a' + 'A') : value;
+}
+
 #ifdef _WIN32
 
 constexpr UINT Latin1Codepage = 28591;
+
+struct EnvironmentBlock {
+    EnvironmentBlock() = default;
+    EnvironmentBlock(const EnvironmentBlock&) = delete;
+    EnvironmentBlock& operator=(const EnvironmentBlock&) = delete;
+    ~EnvironmentBlock() {
+        if (block != nullptr) ::FreeEnvironmentStringsW(block);
+    }
+    wchar_t* block = ::GetEnvironmentStringsW();
+};
 
 struct Decoded {
     std::wstring text;
@@ -141,6 +168,127 @@ bool hardwareAddress(const std::string& token) {
         }
     }
     return true;
+}
+
+bool bootFeatureName(std::string_view name) {
+    return name.starts_with("APS5_") || name.starts_with("ANYPS5_");
+}
+
+bool asciiEqual(std::string_view left, std::string_view right) {
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), [](char a, char b) { return asciiUpper(a) == asciiUpper(b); });
+}
+
+std::vector<std::string> nameLabels(const std::string& name) {
+    std::vector<std::string> labels;
+    std::string label;
+    for (const char character : name) {
+        if (character == '_' || character == '-' || character == '.' || character == ' ') {
+            if (!label.empty()) labels.push_back(std::move(label));
+            label.clear();
+        } else {
+            label += asciiUpper(character);
+        }
+    }
+    if (!label.empty()) labels.push_back(std::move(label));
+    return labels;
+}
+
+bool printableName(std::string_view name, const std::vector<std::string>& redactions) {
+    if (name.empty() || name.size() > 64) return false;
+    if (!std::all_of(name.begin(), name.end(), [](char value) { return (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9') || value == '_'; })) return false;
+    std::vector<std::string_view> tokens;
+    for (std::size_t begin = 0; begin <= name.size();) {
+        const auto end = std::min(name.find('_', begin), name.size());
+        tokens.push_back(name.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    for (const auto& redaction : redactions) {
+        const auto labels = nameLabels(redaction);
+        if (labels.empty()) continue;
+        if (std::search(tokens.begin(), tokens.end(), labels.begin(), labels.end(), [](std::string_view token, const std::string& label) { return token == label; }) != tokens.end()) return false;
+        for (const auto& label : labels)
+            if (label.size() >= 3 && std::find(tokens.begin(), tokens.end(), label) != tokens.end()) return false;
+    }
+    return true;
+}
+
+bool asciiSpace(const char value) {
+    return value == ' ' || value == '\t' || value == '\n' || value == '\r' || value == '\f' || value == '\v';
+}
+
+std::string_view trimmedValue(std::string_view value) {
+    while (!value.empty() && asciiSpace(value.front())) value.remove_prefix(1);
+    while (!value.empty() && asciiSpace(value.back())) value.remove_suffix(1);
+    return value;
+}
+
+bool decimalDigit(const char value) {
+    return value >= '0' && value <= '9';
+}
+
+bool hexDigit(const char value) {
+    return decimalDigit(value) || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F');
+}
+
+bool decimalItem(std::string_view item) {
+    std::size_t at = 0;
+    const auto sign = [&] {
+        if (at < item.size() && (item[at] == '+' || item[at] == '-')) ++at;
+    };
+    const auto digits = [&](const std::size_t most) {
+        const auto begin = at;
+        while (at < item.size() && decimalDigit(item[at])) ++at;
+        return at > begin && at - begin <= most;
+    };
+    sign();
+    if (!digits(12)) return false;
+    if (at < item.size() && item[at] == '.') {
+        ++at;
+        if (!digits(9)) return false;
+    }
+    if (at < item.size() && (item[at] == 'e' || item[at] == 'E')) {
+        ++at;
+        sign();
+        if (!digits(3)) return false;
+    }
+    return at == item.size();
+}
+
+bool hexItem(std::string_view item) {
+    return item.size() >= 3 && item.size() <= 18 && item[0] == '0' && (item[1] == 'x' || item[1] == 'X') && std::all_of(item.begin() + 2, item.end(), hexDigit);
+}
+
+bool booleanItem(std::string_view item) {
+    for (const std::string_view word : {"true", "false", "yes", "no", "on", "off"})
+        if (asciiEqual(item, word)) return true;
+    return false;
+}
+
+bool printableValue(std::string_view value) {
+    if (value.size() > 32) return false;
+    std::size_t items = 0;
+    for (std::size_t begin = 0;;) {
+        const auto end = std::min(value.find(',', begin), value.size());
+        const auto item = value.substr(begin, end - begin);
+        if (++items > 4 || !(decimalItem(item) || hexItem(item) || booleanItem(item))) return false;
+        if (end == value.size()) return true;
+        begin = end + 1;
+    }
+}
+
+bool kindNames(std::string_view kind, std::string_view word) {
+    for (std::size_t begin = 0; begin <= kind.size();) {
+        const auto end = std::min(kind.find_first_of(" ,", begin), kind.size());
+        if (kind.substr(begin, end - begin) == word) return true;
+        begin = end + 1;
+    }
+    return false;
+}
+
+std::string hexDigits(const std::uint64_t value, const int width) {
+    char buffer[24];
+    std::snprintf(buffer, sizeof(buffer), "%0*llx", width, static_cast<unsigned long long>(value));
+    return buffer;
 }
 
 std::string tokenPlaceholder(const std::string& token) {
@@ -339,6 +487,98 @@ std::vector<std::pair<std::string, std::string>> FilterHostEnvironment(const std
     }
     std::sort(result.begin(), result.end());
     return result;
+}
+
+std::string UppercaseEnvironmentName(std::string entry) {
+    const auto equals = std::min(entry.find('='), entry.size());
+    std::transform(entry.begin(), entry.begin() + static_cast<std::ptrdiff_t>(equals), entry.begin(), asciiUpper);
+    return entry;
+}
+
+std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redactions) {
+    std::vector<std::string> entries;
+#ifndef __linux__
+    static_cast<void>(redactions);
+#endif
+#ifdef _WIN32
+    const EnvironmentBlock environment;
+    if (environment.block == nullptr) throw std::runtime_error("cannot read the process environment");
+    for (const wchar_t* variable = environment.block; *variable != L'\0'; variable += std::wcslen(variable) + 1) {
+        auto entry = UppercaseEnvironmentName(encodeNarrow(variable, CP_UTF8));
+        if (bootFeatureName(entry)) entries.push_back(std::move(entry));
+    }
+#elif defined(__linux__)
+    std::ifstream environment("/proc/self/environ", std::ios::binary);
+    if (!environment) throw std::runtime_error("cannot open the initial process environment");
+    std::string user, login, home;
+    for (std::string entry; std::getline(environment, entry, '\0');) {
+        if (bootFeatureName(entry)) entries.push_back(std::move(entry));
+        else if (entry.starts_with("USER=")) user = entry.substr(5);
+        else if (entry.starts_with("LOGNAME=")) login = entry.substr(8);
+        else if (entry.starts_with("HOME=")) home = entry.substr(5);
+    }
+    if (!environment.eof()) throw std::runtime_error("cannot read the initial process environment");
+    if (redactions != nullptr) {
+        char host[256]{};
+        if (::gethostname(host, sizeof(host) - 1) != 0) host[0] = '\0';
+        *redactions = HostRedactionNames(user.empty() ? login : user, host, home);
+    }
+#else
+#if defined(__APPLE__)
+    char** variables = *_NSGetEnviron();
+#else
+    char** variables = environ;
+#endif
+    for (char** variable = variables; variable != nullptr && *variable != nullptr; ++variable)
+        if (bootFeatureName(*variable)) entries.emplace_back(*variable);
+#endif
+    return entries;
+}
+
+std::string FormatBootFeatureManifest(const std::vector<std::string>& environment, std::span<const BootFeatureSwitch> known, const std::vector<std::string>& redactions) {
+    std::vector<std::pair<std::string_view, std::string_view>> set;
+    for (const auto& entry : environment) {
+        const std::string_view text = entry;
+        const auto equals = text.find('=');
+        if (equals == std::string_view::npos || !bootFeatureName(text)) continue;
+        set.emplace_back(text.substr(0, equals), text.substr(equals + 1));
+    }
+    std::stable_sort(set.begin(), set.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    set.erase(std::unique(set.begin(), set.end(), [](const auto& left, const auto& right) { return left.first == right.first; }), set.end());
+    const auto kindOf = [&](std::string_view name) -> const char* {
+        const auto found = std::lower_bound(known.begin(), known.end(), name, [](const BootFeatureSwitch& entry, std::string_view key) { return std::string_view(entry.name) < key; });
+        return found != known.end() && std::string_view(found->name) == name ? found->kind : nullptr;
+    };
+    std::string report;
+    std::size_t unknown = 0;
+    for (const auto& [name, value] : set) {
+        report += "[features] ";
+        const char* kind = kindOf(name);
+        if (kind == nullptr) {
+            report += printableName(name, redactions) ? std::string(name) : std::string("<unknown name>");
+            report += "=<set> unknown\n";
+            ++unknown;
+            continue;
+        }
+        report += name;
+        const auto shown = trimmedValue(value);
+        if (kindNames(kind, "identifier")) report += "=<set>";
+        else if (!kindNames(kind, "path") && printableValue(shown)) report += "=\"" + std::string(shown) + '"';
+        else report += "=<set> length=" + std::to_string(value.size());
+        report += '\n';
+    }
+    std::uint64_t knownHash = 0xcbf29ce484222325ull;
+    const auto hash = [&](const char* text, const char end) {
+        for (const char* cursor = text; *cursor != '\0'; ++cursor) knownHash = (knownHash ^ static_cast<unsigned char>(*cursor)) * 0x100000001b3ull;
+        knownHash = (knownHash ^ static_cast<unsigned char>(end)) * 0x100000001b3ull;
+    };
+    for (const auto& entry : known) {
+        hash(entry.name, '\t');
+        hash(entry.kind, '\n');
+    }
+    report += "[features] known=" + std::to_string(known.size()) + " set=" + std::to_string(set.size()) + " unknown=" + std::to_string(unknown) +
+        " known_hash=" + hexDigits((knownHash ^ (knownHash >> 32u)) & 0xffffffffu, 8) + "\n";
+    return report;
 }
 
 std::vector<std::string> HostRedactionNames(const std::string& user, const std::string& hostName, const std::string& homeDirectory) {

@@ -403,6 +403,46 @@ class EnvReferenceTests(unittest.TestCase):
                 name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
                 self.assertEqual(found.get(name), [(source.as_posix(), index + 1, kind, default)])
 
+    def test_number_readers_with_a_fallback_argument_are_reads(self):
+        root = self.fixture()
+        source = root / "core" / "Sample.cpp"
+        lines = (('EnvironmentNumber("ANYPS5_A", options.chunk)', "integer", ""),
+                 ('std::max<std::uint64_t>(1u, EnvironmentNumber("ANYPS5_B", 64u))', "integer", "64"),
+                 ('environmentCount("ANYPS5_C", DefaultWords, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_D", 16u, Maximum, "message")', "integer", "16"),
+                 ('EnvironmentNumber("ANYPS5_G", 1u << 20u)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_H", 64 * DefaultPageCount)', "integer", ""),
+                 ('EnvironmentNumber("ANYPS5_I", 0x40 )', "integer", "0x40"),
+                 ('environmentCount("ANYPS5_J", 8u * Kib, Maximum, "message")', "integer", ""),
+                 ('environmentCount("ANYPS5_K", 4 - 1, Maximum, "message")', "integer", ""),
+                 ('MyEnvironmentNumber("ANYPS5_E", 1)', None, None),
+                 ('EnvironmentNumberOf("ANYPS5_F", 1)', None, None))
+        source.write_text("".join(f"static auto value{index} = {line[0]};\n" for index, line in enumerate(lines)), encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        for index, (line, kind, default) in enumerate(lines):
+            with self.subTest(line=line):
+                name = line[line.index('"') + 1:line.index('"', line.index('"') + 1)]
+                expected = [(source.as_posix(), index + 1, kind, default)] if kind is not None else None
+                self.assertEqual(found.get(name), expected)
+
+    def test_a_generated_header_must_list_exactly_the_names_read(self):
+        found = {"APS5_A": [("core/A.cpp", 1, "string", "")], "ANYPS5_B": [("core/B.cpp", 2, "string", "")]}
+        with tempfile.TemporaryDirectory() as directory:
+            header = Path(directory) / "Names.hpp"
+            for rows, code, text in (
+                    (['    {"ANYPS5_B", "string"},', '\t{"APS5_A", "presence"},', '    "APS5_BARE",'], 0, "2 name(s), all listed\n"),
+                    (['    {"APS5_A", "string"},'], 1, f"error: ANYPS5_B is read at core/B.cpp:2 but is not listed in {header}\n"
+                                         "1 name(s) unlisted, 0 listed but not read\n"),
+                    (['    {"APS5_A", "string"},', '    {"ANYPS5_B", "integer"},', '    {"APS5_GONE", "path"},'], 1,
+                     f"error: APS5_GONE is listed in {header} but the code does not read it\n"
+                     "0 name(s) unlisted, 1 listed but not read\n")):
+                with self.subTest(rows=rows):
+                    header.write_text("inline constexpr BootFeatureSwitch Names[] = {\n" + "\n".join(rows) + "\n};\n", encoding="utf-8")
+                    out = io.StringIO()
+                    self.assertEqual((env_reference.check_header(found, header, BOTH, out), out.getvalue()), (code, text))
+            out = io.StringIO()
+            self.assertEqual(env_reference.check_header(found, Path(directory) / "missing.hpp", BOTH, out), 1)
+
     def test_long_multiline_reads_are_checked_and_keep_their_locations(self):
         root = self.fixture()
         source = root / "core" / "Sample.cpp"
@@ -707,6 +747,18 @@ class EnvReferenceTests(unittest.TestCase):
                 found = env_reference.reads([root / "core"])
                 self.assertIn(name, found)
                 self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
+
+    def test_reads_resolve_a_constant_passed_to_read_variable(self):
+        root = self.fixture()
+        (root / "core" / "LogLimits.cpp").write_text(
+            'constexpr const char KeepName[] = "APS5_LOG_LIMIT_KEEP";\n'
+            "bool keep(std::string& text) {\n"
+            "    const bool set = ReadVariable(KeepName, text);\n"
+            "    return set;\n"
+            "}\n", encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual(found.get("APS5_LOG_LIMIT_KEEP"), [(
+            (root / "core" / "LogLimits.cpp").as_posix(), 3, "string", "")])
 
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
