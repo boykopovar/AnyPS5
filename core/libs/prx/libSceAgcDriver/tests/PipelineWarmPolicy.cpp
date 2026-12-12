@@ -52,6 +52,9 @@ void ParseTests() {
     Require(inputFile.inputs == std::filesystem::path("seed/pipelines.inputs") && !inputFile.retranslateFrom, "--inputs did not select the named store");
     Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--retranslate", "1"}), "two retranslation sources are accepted");
     Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--probe"}), "retranslation accepted a read-only mode");
+    Require(inputFile.batch == 256 && Parse({"--cache-root", "cache", "--inputs", "seed", "--batch", "1"}).batch == 1, "--batch did not set the retranslation batch");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--batch", "0"}) && Throws({"--cache-root", "cache", "--inputs", "seed", "--batch", "1", "--batch", "2"}), "a zero or repeated --batch is accepted");
+    Require(Throws({"--cache-root", "cache", "--batch", "4"}), "--batch without a retranslation source is accepted");
     Require(Parse({"--help"}).help, "--help without a root is refused");
     Require(Throws({}), "a missing --cache-root is accepted");
     Require(Throws({"--cache-root"}), "--cache-root without a value is accepted");
