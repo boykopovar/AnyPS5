@@ -1865,6 +1865,14 @@ private:
         out.stride = column.stride;
         out.offset = column.offset;
         out.dwords = column.dwordCount;
+        const bool linear = column.address && !column.indirect && column.pointerHops.empty() && !records.nested && column.foldedCarry == 0u && column.stride != 0u && (column.stride & 3u) == 0u && (column.addend & 3u) == 0u;
+        if (linear && static_cast<std::uint64_t>(column.addend) + static_cast<std::uint64_t>(records.keys) * column.stride <= 0xffffffffull) {
+            if (const auto start = ImageTableAbi::ScalarAddressDword(records.base, column.addend, column.offset)) {
+                out.recordStart = *start;
+                out.recordStride = column.stride;
+                out.recordBytes = column.dwordCount * 4u;
+            }
+        }
         for (std::uint32_t resource = 0; resource < plan.info.images.size(); ++resource) {
             const auto& image = plan.info.images[resource];
             if (image.table != table || !registeredSampledArrayCandidate(image) || runtime.normalizeImageView == nullptr) continue;
