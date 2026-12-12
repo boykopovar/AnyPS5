@@ -15067,12 +15067,12 @@ public:
         return continued;
     }
 
-    bool DrawWith(Recorder& recorder, const PassAccess& access) const {
+    bool DrawWith(Recorder& recorder, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, access);
         if (!start.continued) begin(start.commands);
         recorder.GraphicsState().BindPipeline(context, pipeline, 0);
         context.Function<PFN_vkCmdDraw>("vkCmdDraw")(start.commands, 3, 1, 0, 0);
-        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access, std::move(afterPass));
         return start.continued;
     }
 
@@ -15746,6 +15746,11 @@ void deferPastPassTests(const Device& device) {
     Require(recorder.DeferPastPass(unrelated, count), "a write was not deferred past a new pass after the previous pass reached the per-pass limit");
     recorder.Submit();
     Require(ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "deferred work did not run when its batch was submitted");
+    int finished = 0;
+    Require(!cover.DrawWith(recorder, reading, [&](CommandState&) { ++finished; }), "the first draw of a batch continued a pass");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass with a finalizer");
+    recorder.Submit();
+    Require(finished == 1 && ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "work that was not deferred ran, or the pass finalizer did not run once");
     recorder.Sync();
 }
 
