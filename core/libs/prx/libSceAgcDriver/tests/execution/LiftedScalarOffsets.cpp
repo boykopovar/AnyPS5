@@ -255,8 +255,13 @@ void VerifyRefusals(AgcDriver::VulkanDevice& device, GuestBlock& guest) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        const std::string part = argc == 2 ? argv[1] : "push";
+        if (part != "push" && part != "shader-data" && part != "refusals") {
+            std::cerr << "lifted scalar offsets: unknown part " << part << '\n';
+            return 1;
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         GuestBlock guest;
@@ -265,10 +270,10 @@ int main() {
             const std::uint32_t value = 0xa0000000u | i;
             std::memcpy(guest.Data() + i * 4u, &value, sizeof(value));
         }
-        VerifyLayout(*device, guest, 128u);
-        VerifyLayout(*device, guest, 0u);
-        VerifyRefusals(*device, guest);
-        std::puts("lifted scalar offset tests passed");
+        if (part == "push") VerifyLayout(*device, guest, 128u);
+        if (part == "shader-data") VerifyLayout(*device, guest, 0u);
+        if (part == "refusals") VerifyRefusals(*device, guest);
+        std::printf("lifted scalar offset tests passed (%s)\n", part.c_str());
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
