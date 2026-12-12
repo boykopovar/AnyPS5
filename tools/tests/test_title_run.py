@@ -2018,8 +2018,9 @@ class PreparationTests(unittest.TestCase):
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
 
+        machine = {"os": "Linux", "gpu": "GPU A", "driver": "1.0", "cpu": "CPU A"}
         results = iter([{"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0, "first_error": "", "warnings": {},
-                         "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}, KeyboardInterrupt()])
+                         "frames": [], "report": None, **machine}, KeyboardInterrupt()])
 
         def run_title(*args, **kwargs):
             result = next(results)
@@ -2031,6 +2032,8 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(result, title_run.CANCELLED_EXIT)
         self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": 2})
         self.assertEqual([run["outcome"] for run in summary["titles"]["PPSA00001"]["runs"]], ["exited"])
+        self.assertEqual(summary["titles"]["PPSA00001"]["runs"][0]["machine"], machine)
+        self.assertEqual(summary["machine"], machine)
         self.assertIn("Cancelled: Game (PPSA00001) during run 2", markdown)
         self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
 

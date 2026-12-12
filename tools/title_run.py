@@ -1963,6 +1963,11 @@ def run_cli(argv, capture_resources):
     capture_console = None
     current = {}
 
+    def save_summary():
+        if args.profile == "smoke":
+            summary["machine"] = common_machine(summary["titles"])
+        write_summary(output, summary)
+
     def record_cancellation(kind, error, trace):
         if kind is None or not issubclass(kind, KeyboardInterrupt) or "title" not in current:
             return False
@@ -1971,7 +1976,7 @@ def run_cli(argv, capture_resources):
             summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": current["seconds"],
                                            "missing_content": current["missing"], "runs": current["runs"]}
         summary["cancelled"] = {"title": title_id, "name": found[title_id]["name"], "run": number}
-        write_summary(output, summary)
+        save_summary()
         if args.profile != "performance":
             (output / "summary.md").write_text(render_markdown(summary, previous), encoding="utf-8")
         print(f"{title_id} {f'run{number}' if number else 'preparation'}: cancelled", file=progress, flush=True)
@@ -2042,11 +2047,9 @@ def run_cli(argv, capture_resources):
             runs.append({"run": number, "cache": "cold" if number == 1 else "warm", **result})
             print(f"{title_id} run{number}: {result['outcome']}", file=progress, flush=True)
         summary["titles"][title_id] = {"name": found[title_id]["name"], "version": found[title_id]["version"], "seconds": seconds, "missing_content": missing, "runs": runs}
-        if args.profile == "smoke":
-            summary["machine"] = common_machine(summary["titles"])
-        write_summary(output, summary)
+        save_summary()
         current.clear()
-    write_summary(output, summary)
+    save_summary()
     if args.profile == "performance":
         print(f"written to {output}", file=progress)
         return 0 if all(run.get("state") == "complete" for title in summary["titles"].values()
