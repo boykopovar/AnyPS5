@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -121,12 +122,15 @@ struct HostImportCounts {
     std::uint64_t credited = 0;
     std::uint64_t creditedBytes = 0;
     std::uint64_t labelBytes = 0;
+    std::uint64_t idleReleased = 0;
+    std::uint64_t idleReleasedBytes = 0;
 };
 
 const char* ImportRequesterName(ImportRequester requester);
 HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
+void SetHostImportIdle(std::chrono::steady_clock::duration idle);
 
 struct HostImportUse {
     bool measured = false;
@@ -395,6 +399,11 @@ struct AddressCopy {
     bool overBudget = false;
 };
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit);
+struct AddressCopyBudgetCounts {
+    std::uint64_t lastResortImports = 0;
+    std::uint64_t overflows = 0;
+};
+AddressCopyBudgetCounts AddressCopyBudgetCounters();
 
 class AddressCopyCounters {
 public:
