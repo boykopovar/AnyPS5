@@ -180,7 +180,7 @@ def compare_series(options):
             before = runs[index - 1]
             reasons = []
             for field in ("version", "stage"):
-                if not before[field] or before[field] != run[field]:
+                if not before[field] or before[field] == "unknown" or before[field] != run[field]:
                     reasons.append(f"changed or unknown {field}")
             if any(r["warnings"] or not r["coverage"] for r in (before, run)):
                 reasons.append("partial coverage")

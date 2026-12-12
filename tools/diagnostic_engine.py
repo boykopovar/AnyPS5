@@ -344,6 +344,9 @@ def trace_data(item, data, options, summary):
                   and len(value) == options.top}
         if len(item["waits"]) == options.top:
             ranked["waits"] = options.top
+        batches = item.get("gpu", {}).get("largest_gpu_batches", [])
+        if len(batches) >= options.top:
+            ranked["largest_gpu_batches"] = len(batches)
         if ranked:
             quality["rankings_at_limit"] = ranked
     if options.budget_ms is not None and count:
@@ -501,7 +504,10 @@ def comparison_context(item):
     if item["kind"] == "summary":
         if len(meta) != 1:
             raise ValueError("select a single summary row for comparison")
-        return meta[0]
+        row = meta[0]
+        if "interval_start_s" in row and isinstance(row.get("env"), dict):
+            return {**row, "env": {k: v for k, v in row["env"].items() if k != "APS5_TRACE_DIR"}}
+        return row
     return meta.get("summary") or {}
 
 

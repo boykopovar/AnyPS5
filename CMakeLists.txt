@@ -1024,7 +1024,7 @@ if(BUILD_TESTING)
         foreach(test_case IN LISTS diagnostics_cases)
             string(REGEX MATCH "test_[a-z0-9_]+" case_name "${test_case}")
             add_test(NAME diagnostics_${case_name} COMMAND ${Python3_EXECUTABLE}
-                "${diagnostics_test_source}" DiagnosticsTests.${case_name})
+                "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py" DiagnosticsTests.${case_name})
         endforeach()
         add_test(NAME trace_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py)
