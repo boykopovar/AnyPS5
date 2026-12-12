@@ -953,21 +953,6 @@ int APS5_VABI __atomic_store_n_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI libSceLibcInternalInventory_263_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("-m7FIvSBbMM", libSceLibcInternalInventory_263_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_264_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("7ruwcMCJVGI", libSceLibcInternalInventory_264_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_265_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("2Lvc7KWtErs", libSceLibcInternalInventory_265_nid_no_patch);
-
 
 void APS5_VABI libSceLibcInternalInventory_268_nid_no_patch(void) {
 }
