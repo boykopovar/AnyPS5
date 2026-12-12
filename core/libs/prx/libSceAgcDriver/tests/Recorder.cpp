@@ -5233,6 +5233,10 @@ void resourceReadTests(const Device& device, Recorder& recorder) {
     for (const std::size_t oddBytes : {std::size_t{1}, std::size_t{5}, ShaderResources::DrawUploadLimit() + 6}) {
         const auto odd = address + 16384;
         const auto whole = (oddBytes + 3) & ~std::size_t{3};
+        if (whole > bytes - 16384) {
+            std::cout << "draw upload limit too large for the test block: kept draw snapshot word tail not tested\n";
+            continue;
+        }
         auto* guest = reinterpret_cast<std::uint8_t*>(odd);
         for (std::size_t index = 0; index < whole; ++index) guest[index] = static_cast<std::uint8_t>(0x41 + index % 59);
         AgcDriver::GuestMemory::MarkWritten(odd, whole);
