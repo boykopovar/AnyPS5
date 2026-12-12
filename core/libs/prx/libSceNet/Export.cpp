@@ -2151,6 +2151,10 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     if (began) {
         if (const auto hook = g_connectStartForTests.load()) hook(s);
     }
+#else
+    if (socket.type == NET_SOCK_STREAM) {
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
+    }
 #endif
     if (::connect(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length) == 0) {
 #ifdef _WIN32

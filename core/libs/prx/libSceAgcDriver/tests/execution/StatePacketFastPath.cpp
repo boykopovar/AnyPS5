@@ -75,7 +75,7 @@ public:
         check((queue == 0 ? sceAgcDriverSubmitDcb(&packet) : sceAgcDriverSubmitAcb(queue, &packet)) == 0, "submit failed");
         AgcDriverWaitIdle_nid_postfix();
         const auto used = fastPackets() - before;
-        const auto want = killSwitch() ? 0u : expected;
+        const auto want = APS5_ENABLE_TIMING_LOG || killSwitch() ? 0u : expected;
         check(used == want, "the fast path took " + std::to_string(used) + " packets, expected " + std::to_string(want));
     }
 
