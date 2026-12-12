@@ -10,12 +10,18 @@
 template<typename TValue, typename TTag>
 TValue& HostThreadLocal() {
 #ifdef _WIN32
-    static const DWORD slot = FlsAlloc(+[](void* value) { delete static_cast<TValue*>(value); });
-    if (slot == FLS_OUT_OF_INDEXES) throw std::runtime_error("host thread-local slot allocation failed");
-    auto* value = static_cast<TValue*>(FlsGetValue(slot));
+    struct Slot {
+        DWORD index;
+        Slot() : index(FlsAlloc(+[](void* value) { delete static_cast<TValue*>(value); })) {
+            if (index == FLS_OUT_OF_INDEXES) throw std::runtime_error("host thread-local slot allocation failed");
+        }
+        ~Slot() { FlsFree(index); }
+    };
+    static const Slot slot;
+    auto* value = static_cast<TValue*>(FlsGetValue(slot.index));
     if (value == nullptr) {
         auto created = std::make_unique<TValue>();
-        if (!FlsSetValue(slot, created.get())) throw std::runtime_error("host thread-local value registration failed");
+        if (!FlsSetValue(slot.index, created.get())) throw std::runtime_error("host thread-local value registration failed");
         value = created.release();
     }
     return *value;

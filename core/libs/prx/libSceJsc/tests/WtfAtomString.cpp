@@ -15,6 +15,9 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 using Jsc::WtfAbi::OptionalString;
 using Jsc::WtfAbi::PersistenceAllocator;
@@ -275,9 +278,44 @@ void DecodeAtoms(TestAllocatorState& state) {
     }
 }
 
+#ifdef _WIN32
+void DecodeAfterFlsExhaustion() {
+    TestAllocatorState state;
+    activeAllocatorState = &state;
+    const PersistenceAllocator allocator{&TestAllocate, &TestDeallocate};
+    RegisterPersistenceAllocator_nid_no_patch(&allocator);
+    std::vector<DWORD> slots;
+    for (;;) {
+        const DWORD slot = FlsAlloc(nullptr);
+        if (slot == FLS_OUT_OF_INDEXES) break;
+        slots.push_back(slot);
+    }
+    Check(!slots.empty(), __LINE__);
+    const auto bytes = Stream({Word(5), {1}, Bytes("hello")});
+    auto decoder = Decoder(bytes);
+    Check(ThrowsException<std::runtime_error>([&] { Decode(decoder); }), __LINE__);
+    Check(state.allocateCalls == 1 && state.deallocateCalls == 1 && state.liveAllocations.empty(), __LINE__);
+    Check(FlsFree(slots.back()), __LINE__);
+    slots.pop_back();
+    decoder = Decoder(bytes);
+    const auto result = Decode(decoder);
+    Check(result.hasValue && result.value && result.value->length == 5, __LINE__);
+    Check((result.value->hashAndFlags & FlagAtom) != 0, __LINE__);
+    Check(std::memcmp(result.value->data, "hello", 5) == 0, __LINE__);
+    Check(state.allocateCalls == 2 && state.deallocateCalls == 1 && state.liveAllocations.size() == 1, __LINE__);
+    for (DWORD slot : slots) Check(FlsFree(slot), __LINE__);
+}
+#endif
+
 }
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    if (argc == 2 && std::strcmp(argv[1], "fls-exhaustion") == 0) {
+        DecodeAfterFlsExhaustion();
+        return 0;
+    }
+#endif
     RegisterPersistenceAllocator_nid_no_patch(nullptr);
     AddWithoutAllocator();
 

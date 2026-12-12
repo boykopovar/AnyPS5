@@ -131,6 +131,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -384,6 +385,7 @@ Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_10AtomStrin
     result->hasValue = true;
     StringImpl* string = decoded.value;
     if (!string) return result;
+    std::unique_ptr<StringImpl, void (*)(void*)> allocation(string, Allocator(__func__).deallocate);
     unsigned hash;
     StringImpl* existing;
     auto& table = CurrentTable();
@@ -399,18 +401,12 @@ Jsc::WtfAbi::OptionalString* APS5_VABI _ZN3WTF11Persistence5CoderINS_10AtomStrin
     string->hashAndFlags |= hash << FlagCount;
     if (existing) {
         existing->refCount += RefCountIncrement;
-        Allocator(__func__).deallocate(string);
         result->value = existing;
         return result;
     }
-    try {
-        table.Add(hash, string);
-    } catch (...) {
-        Allocator(__func__).deallocate(string);
-        throw;
-    }
+    table.Add(hash, string);
     string->hashAndFlags |= HashFlagStringKindIsAtom;
-    result->value = string;
+    result->value = allocation.release();
     return result;
 }
 

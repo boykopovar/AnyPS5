@@ -5,11 +5,13 @@
 
 namespace {
 std::atomic<unsigned> destroyed{0};
+std::atomic<unsigned>* externalDestroyed = nullptr;
 struct Value {
     std::vector<unsigned> data = std::vector<unsigned>(256, 42);
     ~Value() {
         for (auto item : data) if (item != 42) std::abort();
         ++destroyed;
+        if (externalDestroyed) ++*externalDestroyed;
     }
 };
 struct First {};
@@ -29,3 +31,5 @@ extern "C" TEST_EXPORT void TouchHostThreadLocal() {
 }
 
 extern "C" TEST_EXPORT unsigned DestroyedHostThreadLocals() { return destroyed.load(); }
+
+extern "C" TEST_EXPORT void TrackDestroyedHostThreadLocals(std::atomic<unsigned>* counter) { externalDestroyed = counter; }

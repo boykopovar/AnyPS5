@@ -408,7 +408,8 @@ if(BUILD_TESTING)
     configure_windows_unwind(jsc_wtf_atom_string_tests)
     add_test(NAME jsc_wtf_atom_string COMMAND jsc_wtf_atom_string_tests)
     if(WIN32)
-        set_tests_properties(jsc_wtf_atom_string PROPERTIES ENVIRONMENT_MODIFICATION
+        add_test(NAME jsc_wtf_atom_string_fls_exhaustion COMMAND jsc_wtf_atom_string_tests fls-exhaustion)
+        set_tests_properties(jsc_wtf_atom_string jsc_wtf_atom_string_fls_exhaustion PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJsc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
