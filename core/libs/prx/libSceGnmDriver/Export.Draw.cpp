@@ -10,6 +10,8 @@ namespace {
 constexpr int CommandFailed = -1;
 constexpr std::uint32_t NeoDrawFlags = 0xe0000000u;
 constexpr std::uint32_t AutoIndex = 2u;
+constexpr std::uint32_t UseOpaque = 0x40u;
+constexpr std::uint32_t DmaIndex = 0x80u;
 constexpr std::uint32_t ShaderStageCount = 7u;
 constexpr std::uint32_t IndirectSgprBase[ShaderStageCount] = {0u, 0u, 0x4cu, 0u, 0xccu, 0u, 0x14cu};
 constexpr std::uint32_t DrawIndirectArgsBytes = 16u;
@@ -118,6 +120,23 @@ int APS5_VABI sceGnmDrawIndexIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, 
     return Emit(cmdbuf, packet, 0u, 9u) ? 0 : CommandFailed;
 }
 
+int APS5_VABI sceGnmDrawIndexMultiInstanced_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t indexCount, std::uint32_t instanceCount, std::uint64_t indexAddress, std::uint64_t objectIdAddress, std::uint32_t flags) {
+    if (!cmdbuf || size != 13 || indexAddress == 0 || (indexAddress & 1) != 0 || objectIdAddress == 0 || (objectIdAddress & 0xff) != 0) return CommandFailed;
+    const std::uint32_t initiator = sceKernelIsNeoMode() != 0 ? flags & NeoDrawFlags : 0u;
+    std::array<std::uint32_t, 13> packet{};
+    packet[0] = Header(0x3a, 8, false, flags & 1);
+    packet[1] = instanceCount;
+    packet[2] = static_cast<std::uint32_t>(objectIdAddress);
+    packet[3] = static_cast<std::uint32_t>(objectIdAddress >> 32);
+    packet[4] = indexCount;
+    packet[5] = static_cast<std::uint32_t>(indexAddress);
+    packet[6] = static_cast<std::uint32_t>(indexAddress >> 32);
+    packet[7] = indexCount;
+    packet[8] = initiator | DmaIndex;
+    Nop(packet.data() + 9, 3);
+    return Emit(cmdbuf, packet, 0u, 11u) ? 0 : CommandFailed;
+}
+
 int APS5_VABI sceGnmDrawIndexOffset_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t indexOffset, std::uint32_t indexCount, std::uint32_t flags) {
     if (!cmdbuf || size != 9) return CommandFailed;
     const std::uint32_t initiator = sceKernelIsNeoMode() != 0 ? flags & NeoDrawFlags : 0u;
@@ -176,6 +195,17 @@ int APS5_VABI sceGnmDrawIndirectMulti_nid_disambig1(std::uint32_t* cmdbuf, std::
     packet[6] = initiator | AutoIndex;
     Nop(packet.data() + 7, 3);
     return Emit(cmdbuf, packet, 0u, 9u) ? 0 : CommandFailed;
+}
+
+int APS5_VABI sceGnmDrawOpaqueAuto_nid_disambig1(std::uint32_t* cmdbuf, std::uint32_t size, std::uint32_t flags) {
+    if (!cmdbuf || size != 7 || (flags & 0x1ffffffeu) != 0) return CommandFailed;
+    const std::uint32_t initiator = sceKernelIsNeoMode() != 0 ? flags & NeoDrawFlags : 0u;
+    std::array<std::uint32_t, 7> packet{};
+    packet[0] = Header(0x2d, 2, false, flags & 1);
+    packet[1] = 0x10;
+    packet[2] = initiator | AutoIndex | UseOpaque;
+    Nop(packet.data() + 3, 3);
+    return Emit(cmdbuf, packet, 0u, 5u) ? 0 : CommandFailed;
 }
 
 }

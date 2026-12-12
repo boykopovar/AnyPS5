@@ -133,6 +133,8 @@ using DrawOffset = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t
 using DrawIndirect = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
 using DrawMulti = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
 using DrawCount = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t);
+using DrawInstanced = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t, std::uint32_t, std::uint64_t, std::uint64_t, std::uint32_t);
+using DrawOpaque = int (APS5_VABI*)(std::uint32_t*, std::uint32_t, std::uint32_t);
 
 template <typename TFunction>
 TFunction Resolve(void* module, bool normal, bool patched, const char* name, const char* nid) {
@@ -147,6 +149,8 @@ struct Writers {
     std::array<DrawIndirect, 2> indirect;
     std::array<DrawMulti, 2> multi;
     std::array<DrawCount, 2> count;
+    DrawInstanced instanced;
+    DrawOpaque opaque;
 
     Writers(void* module, bool normal, bool patched) :
         index(Resolve<DrawIndex>(module, normal, patched, "sceGnmDrawIndex", "HlTPoZ-oY7Y")),
@@ -154,7 +158,9 @@ struct Writers {
         offset(Resolve<DrawOffset>(module, normal, patched, "sceGnmDrawIndexOffset", "oYM+YzfCm2Y")),
         indirect{Resolve<DrawIndirect>(module, normal, patched, "sceGnmDrawIndexIndirect", "ED9-Fjr8Ta4"), Resolve<DrawIndirect>(module, normal, patched, "sceGnmDrawIndirect", "4v+otIIdjqg")},
         multi{Resolve<DrawMulti>(module, normal, patched, "sceGnmDrawIndexIndirectMulti", "5q95ravnueg"), Resolve<DrawMulti>(module, normal, patched, "sceGnmDrawIndirectMulti", "f5QQLp9rzGk")},
-        count{Resolve<DrawCount>(module, normal, patched, "sceGnmDrawIndexIndirectCountMulti", "thbPcG7E7qk"), Resolve<DrawCount>(module, normal, patched, "sceGnmDrawIndirectCountMulti", "cUCo8OvArrw")} {}
+        count{Resolve<DrawCount>(module, normal, patched, "sceGnmDrawIndexIndirectCountMulti", "thbPcG7E7qk"), Resolve<DrawCount>(module, normal, patched, "sceGnmDrawIndirectCountMulti", "cUCo8OvArrw")},
+        instanced(Resolve<DrawInstanced>(module, normal, patched, "sceGnmDrawIndexMultiInstanced", "jHdPvIzlpKc")),
+        opaque(Resolve<DrawOpaque>(module, normal, patched, "sceGnmDrawOpaqueAuto", "stDSYW2SBVM")) {}
 };
 
 std::uint64_t checked = 0u;
@@ -199,6 +205,8 @@ void CheckUnknown(const Writers& writer, const std::string& mode) {
     Unknown([&](auto* p) { return writer.index(p, 10u, 3u, 0x1234567800000042ull, 0u, 0u); }, mode);
     Unknown([&](auto* p) { return writer.automatic(p, 7u, 3u, 0u); }, mode);
     Unknown([&](auto* p) { return writer.offset(p, 9u, 5u, 3u, 0u); }, mode);
+    Unknown([&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u); }, mode);
+    Unknown([&](auto* p) { return writer.opaque(p, 7u, 0u); }, mode);
     for (std::size_t i = 0u; i < 2u; ++i) {
         Unknown([&](auto* p) { return writer.indirect[i](p, 9u, 4u, 2u, 1u, 2u, 0u); }, mode);
         Unknown([&](auto* p) { return writer.multi[i](p, 11u, 4u, 3u, 2u, 1u, 2u, 0u); }, mode);
@@ -211,12 +219,14 @@ void CheckUnwritable(const Writers& writer) {
     Require(writer.index(unmapped, 10u, 3u, 0x1234567800000042ull, 0u, 0u) == -1, "an unwritable index draw packet was accepted");
     Require(writer.automatic(unmapped, 7u, 3u, 0u) == -1, "an unwritable auto draw packet was accepted");
     Require(writer.offset(unmapped, 9u, 5u, 3u, 0u) == -1, "an unwritable offset draw packet was accepted");
+    Require(writer.instanced(unmapped, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u) == -1, "an unwritable multi-instanced draw packet was accepted");
+    Require(writer.opaque(unmapped, 7u, 0u) == -1, "an unwritable opaque draw packet was accepted");
     for (std::size_t i = 0u; i < 2u; ++i) {
         Require(writer.indirect[i](unmapped, 9u, 4u, 2u, 1u, 2u, 0u) == -1, "an unwritable indirect draw packet was accepted");
         Require(writer.multi[i](unmapped, 11u, 4u, 3u, 2u, 1u, 2u, 0u) == -1, "an unwritable multi draw packet was accepted");
         Require(writer.count[i](unmapped, 16u, 4u, 3u, 0x1234567800000042ull, 2u, 1u, 2u, 0u) == -1, "an unwritable counted draw packet was accepted");
     }
-    checked += 9u;
+    checked += 11u;
 }
 
 class GuardedPage {
@@ -270,6 +280,8 @@ void CheckPaddingUntouched(const Writers& writer) {
     WritesOnlyPacket(page, 8u, [&](auto* p) { return writer.index(p, 10u, 3u, 0x1234567800000042ull, 0u, 0u); });
     WritesOnlyPacket(page, 5u, [&](auto* p) { return writer.automatic(p, 7u, 3u, 0u); });
     WritesOnlyPacket(page, 7u, [&](auto* p) { return writer.offset(p, 9u, 5u, 3u, 0u); });
+    WritesOnlyPacket(page, 11u, [&](auto* p) { return writer.instanced(p, 13u, 3u, 5u, 0x1234567800000042ull, 0xab00001200ull, 0u); });
+    WritesOnlyPacket(page, 5u, [&](auto* p) { return writer.opaque(p, 7u, 0u); });
     for (std::size_t i = 0u; i < 2u; ++i) {
         WritesOnlyPacket(page, 7u, [&](auto* p) { return writer.indirect[i](p, 9u, 4u, 2u, 1u, 2u, 0u); });
         WritesOnlyPacket(page, 9u, [&](auto* p) { return writer.multi[i](p, 11u, 4u, 3u, 2u, 1u, 2u, 0u); });
@@ -282,6 +294,8 @@ void CheckRejected(const Writers& writer, bool unknown, const std::string& mode)
         Refuses([&](auto* p) { return writer.index(p, size, 3u, 2u, 0u, 0u); });
         Refuses([&](auto* p) { return writer.automatic(p, size, 3u, 0u); });
         Refuses([&](auto* p) { return writer.offset(p, size, 3u, 4u, 0u); });
+        Refuses([&](auto* p) { return writer.instanced(p, size, 3u, 5u, 2u, 0x100u, 0u); });
+        Refuses([&](auto* p) { return writer.opaque(p, size, 0u); });
         for (std::size_t i = 0u; i < 2u; ++i) {
             Refuses([&](auto* p) { return writer.indirect[i](p, size, 0u, 2u, 0u, 0u, 0u); });
             Refuses([&](auto* p) { return writer.multi[i](p, size, 0u, 1u, 2u, 0u, 0u, 0u); });
@@ -292,6 +306,8 @@ void CheckRejected(const Writers& writer, bool unknown, const std::string& mode)
     Refuses([&](auto*) { return writer.index(nullptr, 10u, 1u, 2u, 0u, 0u); });
     Refuses([&](auto*) { return writer.automatic(nullptr, 7u, 1u, 0u); });
     Refuses([&](auto*) { return writer.offset(nullptr, 9u, 0u, 1u, 0u); });
+    Refuses([&](auto*) { return writer.instanced(nullptr, 13u, 1u, 1u, 2u, 0x100u, 0u); });
+    Refuses([&](auto*) { return writer.opaque(nullptr, 7u, 0u); });
     for (std::size_t i = 0u; i < 2u; ++i) {
         Refuses([&](auto*) { return writer.indirect[i](nullptr, 9u, 0u, 2u, 0u, 0u, 0u); });
         Refuses([&](auto*) { return writer.multi[i](nullptr, 11u, 0u, 1u, 2u, 0u, 0u, 0u); });
@@ -318,10 +334,15 @@ void CheckRejected(const Writers& writer, bool unknown, const std::string& mode)
         if (unknown) Unknown([&](auto* p) { return writer.count[0](p, 16u, 0u, 1u, 0u, stage, 0u, 0u, 0u); }, mode);
         else Refuses([&](auto* p) { return writer.count[0](p, 16u, 0u, 1u, 0u, stage, 0u, 0u, 0u); });
     }
-    for (const auto address : std::array<std::uint64_t, 4>{0u, 1u, 3u, UINT64_MAX}) Refuses([&](auto* p) { return writer.index(p, 10u, 1u, address, 0u, 0u); });
+    for (const auto address : std::array<std::uint64_t, 4>{0u, 1u, 3u, UINT64_MAX}) {
+        Refuses([&](auto* p) { return writer.index(p, 10u, 1u, address, 0u, 0u); });
+        Refuses([&](auto* p) { return writer.instanced(p, 13u, 1u, 1u, address, 0x100u, 0u); });
+    }
+    for (const auto address : std::array<std::uint64_t, 5>{0u, 1u, 0x80u, 0x1234567800000010ull, UINT64_MAX}) Refuses([&](auto* p) { return writer.instanced(p, 13u, 1u, 1u, 2u, address, 0u); });
     for (std::uint32_t bit = 1u; bit < 29u; ++bit) {
         Refuses([&](auto* p) { return writer.index(p, 10u, 1u, 2u, 1u << bit, 0u); });
         Refuses([&](auto* p) { return writer.automatic(p, 7u, 1u, 1u << bit); });
+        Refuses([&](auto* p) { return writer.opaque(p, 7u, 1u << bit); });
     }
 }
 
@@ -337,11 +358,21 @@ void CheckDirect(const Writers& writer, bool neo) {
                 }
                 const std::array<std::uint32_t, 7> automatic{0xc0012d00u, count, initiator | 2u, 0xc0021000u, 0u, Sentinel, Sentinel};
                 Writes(automatic, [&](auto* p, auto size) { return writer.automatic(p, size, count, flags); });
+                for (const auto instances : {0u, 1u, UINT32_MAX}) {
+                    for (const auto address : {2ull, 0x1234567800000042ull, 0xfffffffffffffffeull}) {
+                        for (const auto objects : {0x100ull, 0xab00001200ull, 0xffffffffffffff00ull}) {
+                            const std::array<std::uint32_t, 13> instanced{0xc0073a00u | predicate, instances, static_cast<std::uint32_t>(objects), static_cast<std::uint32_t>(objects >> 32u), count, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), count, initiator | 0x80u, 0xc0021000u, 0u, Sentinel, Sentinel};
+                            Writes(instanced, [&](auto* p, auto size) { return writer.instanced(p, size, count, instances, address, objects, flags | 0x1ffffffeu); });
+                        }
+                    }
+                }
                 for (const auto offset : {0u, 0x80000000u, UINT32_MAX}) {
                     const std::array<std::uint32_t, 9> indexed{0xc0033500u | predicate, count, offset, count, initiator, 0xc0021000u, 0u, Sentinel, Sentinel};
                     Writes(indexed, [&](auto* p, auto size) { return writer.offset(p, size, offset, count, flags | 0x1ffffffeu); });
                 }
             }
+            const std::array<std::uint32_t, 7> opaque{0xc0012d00u | predicate, 0x10u, initiator | 0x42u, 0xc0021000u, 0u, Sentinel, Sentinel};
+            Writes(opaque, [&](auto* p, auto size) { return writer.opaque(p, size, flags); });
         }
     }
 }
