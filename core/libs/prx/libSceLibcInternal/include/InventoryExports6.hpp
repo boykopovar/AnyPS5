@@ -19,6 +19,7 @@ void APS5_VABI _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix(void* self);
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE9underflowEv_nid_postfix();
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEE7seekoffElNSt5_IosbIiE8_SeekdirENS4_9_OpenmodeE_nid_postfix();
 void APS5_VABI _ZNSt24_Iostream_error_categoryD0Ev_nid_postfix(void* self);
+int APS5_VABI _ZSt9_LStrcollIwEiPKT_S2_S2_S2_PKSt8_Collvec_nid_postfix(const char16_t* first1, const char16_t* last1, const char16_t* first2, const char16_t* last2, const void* collvec);
 int APS5_VABI _ZNSt7_MpunctIwEC2Emb_nid_postfix();
 void APS5_VABI _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(GuestLocale::Facet* self, std::size_t refs);
 int APS5_VABI _ZNSt13basic_filebufIcSt11char_traitsIcEE5imbueERKSt6locale_nid_postfix();
@@ -54,7 +55,6 @@ void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2E
 int APS5_VABI _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix();
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED2Ev_nid_postfix();
 int APS5_VABI _ZNSt7_MpunctIcEC2Emb_nid_postfix();
-int APS5_VABI __kernel_sin_nid_postfix();
 int APS5_VABI __srefill_nid_postfix();
 int APS5_VABI malloc_get_footer_value_nid_postfix();
 int APS5_VABI malloc_get_malloc_state_nid_postfix();

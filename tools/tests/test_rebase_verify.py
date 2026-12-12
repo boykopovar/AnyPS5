@@ -36,6 +36,19 @@ def rebase_verify_test_shard(shard, shard_count=REBASE_VERIFY_TEST_SHARDS):
     return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
 
 
+@contextlib.contextmanager
+def c_locale():
+    saved = os.environ.get("LC_ALL")
+    os.environ["LC_ALL"] = "C"
+    try:
+        yield
+    finally:
+        if saved is None:
+            os.environ.pop("LC_ALL", None)
+        else:
+            os.environ["LC_ALL"] = saved
+
+
 class TestShardTests(unittest.TestCase):
     def test_shards_discover_each_case_once(self):
         discovered = [test.id() for test in discovered_test_cases()]
@@ -616,7 +629,7 @@ class CountHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".git").write_text("invalid gitdir\n", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
+            with c_locale(), self.assertRaisesRegex(ValueError, "Git could not resolve the base branch:.*fatal:"):
                 rebase_verify.default_onto(root)
 
     def test_default_onto_names_the_onto_option_when_no_base_branch_exists(self):

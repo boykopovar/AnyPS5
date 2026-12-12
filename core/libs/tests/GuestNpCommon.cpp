@@ -11,6 +11,12 @@
 #include <limits>
 #include <stdexcept>
 #include <initializer_list>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int INVALID_ARGUMENT = static_cast<int>(0x80550003);
 static constexpr int NP_UTIL_INVALID_ARGUMENT = static_cast<int>(0x80550601);
@@ -377,6 +383,43 @@ static int testClock() {
     return ok ? 0 : 1;
 }
 
+class UnreadablePageEdge {
+public:
+    UnreadablePageEdge() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        base = static_cast<char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        DWORD previous{};
+        if (base != nullptr && VirtualProtect(base + page, page, PAGE_NOACCESS, &previous) == 0) base = nullptr;
+#else
+        page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        base = mapped == MAP_FAILED ? nullptr : static_cast<char*>(mapped);
+        if (base != nullptr && mprotect(base + page, page, PROT_NONE) != 0) base = nullptr;
+#endif
+    }
+
+    ~UnreadablePageEdge() {
+#ifdef _WIN32
+        if (base != nullptr) VirtualFree(base, 0, MEM_RELEASE);
+#else
+        if (base != nullptr) munmap(base, page * 2);
+#endif
+    }
+
+    UnreadablePageEdge(const UnreadablePageEdge&) = delete;
+    UnreadablePageEdge& operator=(const UnreadablePageEdge&) = delete;
+
+    char* End() const { return base + page; }
+    bool Ready() const { return base != nullptr; }
+
+private:
+    char* base = nullptr;
+    std::size_t page = 0;
+};
+
 int testUtf8() {
     bool ok = expect(_sceNpMsgPackStrUtilIsValidUtf8String("hello"), "plain ASCII was not valid");
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8String(""), "an empty string was not valid");
@@ -406,6 +449,22 @@ int testUtf8() {
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 3), "a sized sequence was not valid");
     ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 2), "a truncated sized sequence was accepted");
     ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(sized, 0), "a zero size was not valid");
+    const auto* unreadable = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(nullptr), "a null string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(unreadable), "an unreadable string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(unreadable, 4), "an unreadable sized string was valid");
+    ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(nullptr, 4), "a null sized string was valid");
+    ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(nullptr, 0), "a null empty sized string was not valid");
+    UnreadablePageEdge edge;
+    ok &= expect(edge.Ready(), "the unreadable page edge was not set up");
+    if (edge.Ready()) {
+        std::memcpy(edge.End() - 3, "ab\0", 3);
+        ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8String(edge.End() - 3), "a text ending in the last readable bytes was not valid");
+        std::memcpy(edge.End() - 3, "abc", 3);
+        ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8String(edge.End() - 3), "a text running into an unreadable page was valid");
+        ok &= expect(_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(edge.End() - 3, 3), "a sized text ending at the page edge was not valid");
+        ok &= expect(!_sceNpMsgPackStrUtilIsValidUtf8StringWithSize(edge.End() - 3, 4), "a sized text running into an unreadable page was valid");
+    }
 
     ok &= expect(sceNpUtilNumChars(nullptr) == NP_UTIL_INVALID_ARGUMENT, "a null string was counted");
     ok &= expect(sceNpUtilNumChars("") == 0, "an empty string did not count zero");

@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/socket.h>
 #endif
 #include <iostream>
@@ -233,7 +233,7 @@ static void CheckWriteFlushErrno(const std::string& base) {
         drainPipe();
         Require(stream.Close() == 0);
     }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     {
         fillPipe();
         const auto pageSize = ::sysconf(_SC_PAGESIZE);
@@ -410,6 +410,19 @@ static void ExpectException(TAction action) {
         return;
     }
     throw std::runtime_error("Expected a stream exception");
+}
+
+template<typename TAction>
+static void ExpectFault(TAction action, std::string_view exportName) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        faulted = message.starts_with(exportName) && message.find("faults on") != std::string_view::npos;
+    }
+    if (!faulted || errno != 71) throw std::runtime_error("Expected a guest fault");
 }
 
 static int APS5_VABI ScanList(FileStream* stream, const char* format, ...) {
@@ -773,7 +786,7 @@ static void CheckReadErrnoAndStatus(const char* path) {
         }
         if (descriptors[1] >= 0) ::close(descriptors[1]);
     }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     for (int reader = 0; reader < 6; ++reader) {
         int descriptors[2];
         Require(::socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors) == 0);
@@ -2815,7 +2828,7 @@ int main(int argc, char** argv) {
     Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == buffer.size());
     Require(std::strcmp(buffer.data(), payload) == 0);
     Require(fread_nid_postfix(buffer.data(), 1, buffer.size(), stream) == 0);
-    ExpectException([&] { fputs_nid_postfix(nullptr, stream); });
+    ExpectFault([&] { fputs_nid_postfix(nullptr, stream); }, "fputs_nid_postfix");
     ExpectException([&] { fwrite_nid_postfix(nullptr, 1, sizeof(payload), stream); });
     errno = 0;
     Require(fread_nid_postfix(buffer.data(), 2, SIZE_MAX / 2 + 1, stream) == 0 && errno == EINVAL && ferror_nid_postfix(stream) == 0);

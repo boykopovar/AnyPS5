@@ -350,8 +350,13 @@ char* APS5_VABI stpcpy_nid_postfix(char* destination, const char* source) {
 char* APS5_VABI stpncpy_nid_postfix(char* destination, const char* source, std::size_t count) {
     if (count == 0) return destination;
     const std::size_t length = strnlen_nid_postfix(source, count);
-    std::memmove(destination, source, length);
-    std::memset(destination + length, 0, count - length);
+    if (!GuestCopyOut_nid_no_patch(destination, source, length)) { errno = 14; return nullptr; }
+    static constexpr char zeros[64] = {};
+    for (std::size_t offset = length; offset < count;) {
+        const std::size_t chunk = std::min<std::size_t>(sizeof(zeros), count - offset);
+        if (!GuestCopyOut_nid_no_patch(destination + offset, zeros, chunk)) { errno = 14; return nullptr; }
+        offset += chunk;
+    }
     return destination + length;
 }
 
@@ -376,7 +381,7 @@ char* APS5_VABI strtok_nid_postfix(char* text, const char* delimiters) {
 }
 
 int APS5_VABI __inet_aton_nid_postfix(const char* text, void* address) {
-    if (text == nullptr) throw std::invalid_argument("__inet_aton: null text");
+    if (text == nullptr) GuestFault_nid_no_patch(__func__);
     std::uint8_t parts[3];
     std::size_t count = 0;
     std::uint64_t value = 0;
