@@ -1,9 +1,11 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -177,6 +179,23 @@ void CheckUnshift(Unshift unshift, GuestLocale::Facet* facet) {
     Require(target[0] == 'a' && target[1] == 'b' && target[2] == 'c' && target[3] == 'd', "unshift writes nothing");
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(void*)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 template<typename TCall>
 void RequireRejected(TCall call, const char* message) {
     *__error_nid_postfix() = 71;
@@ -190,6 +209,7 @@ void RequireRejected(TCall call, const char* message) {
 }
 
 void CheckGuestPointers(Conversion convert, Unshift unshift) {
+    const ScopedHostWriteHook hostWriteHook;
     const char source[] = "codecvt";
     char target[4] = {};
     const char* next1 = nullptr;
@@ -197,11 +217,20 @@ void CheckGuestPointers(Conversion convert, Unshift unshift) {
     std::uint64_t state = kStateSentinel;
     auto** unmappedNext1 = reinterpret_cast<const char**>(std::uintptr_t{0x10});
     auto** unmappedNext2 = reinterpret_cast<char**>(std::uintptr_t{0x10});
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmappedNext1);
+    g_expectedHostWriteHits = 0;
     RequireRejected([&] { convert(nullptr, &state, source, source + 7, unmappedNext1, target, target + 4, &next2); }, "a conversion rejects an unwritable next1");
+    Require(g_expectedHostWriteHits == 1, "unwritable next1 check opens HostWrite");
     Require(next2 == nullptr, "a rejected next1 leaves next2 alone");
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmappedNext2);
+    g_expectedHostWriteHits = 0;
     RequireRejected([&] { convert(nullptr, &state, source, source + 7, &next1, target, target + 4, unmappedNext2); }, "a conversion rejects an unwritable next2");
+    Require(g_expectedHostWriteHits == 1, "unwritable next2 check opens HostWrite");
     Require(next1 == nullptr, "a rejected next2 leaves next1 alone");
     RequireRejected([&] { unshift(nullptr, &state, target, target + 4, unmappedNext2); }, "unshift rejects an unwritable next2");
+    errno = EBUSY;
+    Require(convert(nullptr, &state, source, source + 7, &next1, target, target + 4, &next2) == kNoconv, "conversion succeeds under HostWrite hook");
+    Require(errno == EBUSY, "conversion preserves host errno");
     Require(state == kStateSentinel, "rejected calls leave the state alone");
 }
 

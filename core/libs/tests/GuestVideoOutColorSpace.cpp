@@ -10,8 +10,24 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
 static constexpr int SYSTEM_USER = 255;
 static constexpr int MAIN_BUS = 0;
+
+static VideoOutColorSpaceConversionSettings* AllocateSettings() {
+#ifdef _WIN32
+    void* memory = VirtualAlloc(nullptr, sizeof(VideoOutColorSpaceConversionSettings), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    return static_cast<VideoOutColorSpaceConversionSettings*>(memory);
+#else
+    void* memory = mmap(nullptr, sizeof(VideoOutColorSpaceConversionSettings), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory == MAP_FAILED ? nullptr : static_cast<VideoOutColorSpaceConversionSettings*>(memory);
+#endif
+}
 
 static void Require(bool value) {
     if (!value) std::abort();
@@ -29,7 +45,9 @@ static void ExpectFailure(auto&& action) {
 
 int main() {
     VideoOutTestEnvironment environment;
-    VideoOutColorSpaceConversionSettings settings{};
+    VideoOutColorSpaceConversionSettings* settingsPage = AllocateSettings();
+    Require(settingsPage != nullptr);
+    VideoOutColorSpaceConversionSettings& settings = *settingsPage;
     std::memset(&settings, 0x5A, sizeof(settings));
 
     ExpectFailure([] { sceVideoOutColorSpaceConversionSettingsSetDefaultSdrToHdrConversion(nullptr); });
@@ -61,9 +79,6 @@ int main() {
     ExpectFailure([&] { sceVideoOutAdjustColorSpaceConversion_(1, &settings, sizeof(settings) - 1); });
     ExpectFailure([&] { sceVideoOutAdjustColorSpaceConversion_(1, &settings, sizeof(settings)); });
 
-    ExpectFailure([] { sceVideoOutSetGlobalBlendSpace(-1, 0, 0); });
-    ExpectFailure([] { sceVideoOutSetGlobalBlendSpace(0, 0, 0); });
-    ExpectFailure([] { sceVideoOutSetGlobalBlendSpace(1, 0, 0); });
 
     VideoOutColorSettings colorSettings{};
     ExpectFailure([] { sceVideoOutColorSettingsSetGamma(nullptr, 1.0f); });
@@ -85,6 +100,10 @@ int main() {
     }
     Require(handle > 0);
 
+    Require(sceVideoOutSetGlobalBlendSpace(-1, 0, 0) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutSetGlobalBlendSpace(0, 0, 0) == static_cast<int>(0x8029000Bu));
+    Require(sceVideoOutSetGlobalBlendSpace(handle + 1, 0, 0) == static_cast<int>(0x8029000Bu));
+
     VideoOutOutputStatus colorOut{};
     Require(sceVideoOutGetOutputStatus(handle, &colorOut) == 0);
     Require(colorOut.refreshRate == 3 || colorOut.refreshRate == 13);
@@ -104,7 +123,7 @@ int main() {
     Require(sceVideoOutClose(handle) == 0);
     ExpectFailure([&] { sceVideoOutAdjustColorSpaceConversion(handle, &settings); });
     ExpectFailure([&] { sceVideoOutAdjustColorSpaceConversion_(handle, &settings, sizeof(settings)); });
-    ExpectFailure([&] { sceVideoOutSetGlobalBlendSpace(handle, 0, 0); });
+    Require(sceVideoOutSetGlobalBlendSpace(handle, 0, 0) == static_cast<int>(0x8029000Bu));
 
     LibcRunShutdown_nid_postfix();
     return 0;

@@ -1,6 +1,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -10,6 +11,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -390,6 +392,79 @@ void TestGuardedPointers() {
     }
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPage roPage;
+    roPage.SetReadOnly();
+    WebRtcRtcpCommonHeader header {205, 1, 0, static_cast<std::uint32_t>(ThreeItems.size()), ThreeItems.data()};
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcRtcpNack>());
+        g_expectedHostWriteSize = sizeof(WebRtcRtcpNack);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp4NackC1Ev_nid_postfix(roPage.As<WebRtcRtcpNack>()); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp4Nack5ParseERKNS0_12CommonHeaderE_nid_postfix(roPage.As<WebRtcRtcpNack>(), &header); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcRtcpNack nack = Constructed();
+        nack.packed.begin = roPage.As<WebRtcPackedNack>();
+        nack.packed.end = nack.packed.begin + 1;
+        nack.packed.capacityEnd = nack.packed.begin + 8;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcPackedNack>());
+        g_expectedHostWriteSize = 3 * sizeof(WebRtcPackedNack);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { Parse(nack, ThreeItems); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+        nack.packed = {};
+
+        Require(Parse(nack, ThreeItems));
+        std::vector<std::uint8_t> outBuf(40, 0);
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::size_t>());
+        g_expectedHostWriteSize = sizeof(std::size_t);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { Slot<Create>(nack, 3)(&nack, outBuf.data(), roPage.As<std::size_t>(), outBuf.size(), nullptr, nullptr); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        std::size_t index = 0;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::uint8_t>());
+        g_expectedHostWriteSize = 24;
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalidArgument([&] { Slot<Create>(nack, 3)(&nack, roPage.As<std::uint8_t>(), &index, 40, nullptr, nullptr); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        _ZN6webrtc4rtcp4NackD1Ev_nid_postfix(&nack);
+    }
+    Require(allocations.empty());
+}
+
 }
 
 int main(int argc, char**) {
@@ -409,6 +484,7 @@ int main(int argc, char**) {
             TestDeletingDestructor();
             TestLifecycleNulls();
             TestGuardedPointers();
+            TestHostWriteGuards();
         }
         Require(allocations.empty());
     } catch (const std::exception& error) {

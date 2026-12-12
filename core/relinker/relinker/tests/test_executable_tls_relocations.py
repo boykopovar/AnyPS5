@@ -3,10 +3,14 @@ has them in its GOT. The Linux ELF keeps them dynamic and symbolless, with the v
 TLS block as the addend, for the dynamic loader to resolve against where it puts the block; a named one
 against a defined STT_TLS symbol is folded the same way, and one against an import stays named, typed
 STT_TLS. The Windows and macOS images resolve TPOFF64 and DTPOFF64 statically against their block,
-AlignUp(p_memsz, p_align) below the thread pointer. Windows also resolves the executable's own DTPMOD64
-(symbol 0, addend 0) to the address of the module's PE `_tls_index`, the module word __tls_get_addr
-reads, and rejects one inside the PT_TLS initialization template or crossing its boundary, as the guest
-module writer does; macOS still rejects DTPMOD64. Every target rejects the link-time types GOT32, PLT32,
+AlignUp(p_memsz, p_align) below the thread pointer. Both also resolve the executable's own DTPMOD64
+(symbol 0, addend 0) to the module word their TLS resolver reads: Windows writes the address of the
+module's PE `_tls_index` and rejects one inside the PT_TLS initialization template or crossing its
+boundary, as the guest module writer does, because that template is copied into `.gtls`; macOS writes the
+address of the image's `tlv_descriptor` and keeps the template in place, so no slot is rejected at the
+template's boundary. A macOS executable's `vNe1w4diLCs` import, libkernel's `__tls_get_addr`, is bound to
+`Aps5GuestTlsGetAddr_nid_no_patch`, which reads that descriptor, as the guest module writer binds it.
+Every target rejects the link-time types GOT32, PLT32,
 GOTPCREL, 32S, GOTPCRELX and REX_GOTPCRELX, which glibc's ld.so does not apply; the Windows and macOS
 images also reject other types they cannot apply, such as PC32 and 32. Every target rejects a non-TLS
 relocation against an STT_TLS symbol, defined or imported."""
@@ -18,7 +22,7 @@ import sys
 import tempfile
 
 from test_linux_load_alignment import fixture
-from test_macos_output import MachO
+from test_macos_output import MachO, rebases, uleb
 from test_tls_function_coverage import pe_bytes_at
 
 PT_LOAD = 1
@@ -34,6 +38,9 @@ TLS_NAME, DATA_NAME, IMPORT_NAME = 1, 5, 10
 FUNCTION_NAME, LIBRARY_NAME = 22, 31
 
 NULL, TLS_SYMBOL, DATA_SYMBOL, IMPORTED, FUNCTION = 0, 1, 2, 3, 4
+GLOB_DAT = 1
+TLS_GET_ADDR_STRINGS = b"\0Tls\0Data\0ImportedTls\0vNe1w4diLCs\0libkernel.prx\0"
+TLS_GET_ADDR_NAME = 22
 
 
 def image(relocations, tls=True, symbol_bytes=None, tls_memsz=TLS_MEMSZ):
@@ -74,6 +81,16 @@ def needing(data):
     struct.pack_into("<QQ", data, 120 + 32, len(tags) * 16, len(tags) * 16)
     for index, tag in enumerate(tags):
         struct.pack_into("<qQ", data, 0x4800 + index * 16, *tag)
+    return data
+
+
+def tls_get_addr_image(relocations):
+    """The image with its FUNCTION import named libkernel's __tls_get_addr NID."""
+    data = image(relocations, symbol_bytes=120)
+    data[0x4600:0x4640] = bytes(0x40)
+    data[0x4600:0x4600 + len(TLS_GET_ADDR_STRINGS)] = TLS_GET_ADDR_STRINGS
+    struct.pack_into("<Q", data, 0x4818, len(TLS_GET_ADDR_STRINGS))
+    struct.pack_into("<I", data, 0x4900 + FUNCTION * 24, TLS_GET_ADDR_NAME)
     return data
 
 
@@ -121,6 +138,73 @@ def macho_bytes_at(data, address, size):
             offset = segment["fileoff"] + address - segment["vmaddr"]
             return data[offset:offset + size]
     raise AssertionError(f"unmapped address {address:#x}")
+
+
+def macho_segment_address(data, name):
+    """The virtual address the named Mach-O segment's data starts at."""
+    return next(segment for segment in MachO(data).segments if segment["name"] == name)["vmaddr"]
+
+
+def macho_rebase_of(data, address):
+    """The (segment name, offset) pair a dyld rebase opcode uses for an absolute address."""
+    for segment in MachO(data).segments:
+        if segment["vmaddr"] <= address and address - segment["vmaddr"] < segment["vmsize"]:
+            return segment["name"], address - segment["vmaddr"]
+    raise AssertionError(f"unmapped address {address:#x}")
+
+
+def macho_writable_load(data, address):
+    """The Mach-O address the fixture's writable PT_LOAD (ELF vaddr 0x1000) puts address at."""
+    return macho_segment_address(data, "__ELF1") - 0x1000 + address
+
+
+def macho_binds(data):
+    """The (address, symbol name) pairs the dyld bind opcodes resolve, addresses in Mach-O space."""
+    macho = MachO(data)
+    offset, end = macho.dyld_info[2], macho.dyld_info[2] + macho.dyld_info[3]
+    binds = []
+    segment = address = 0
+    name = None
+    while offset < end:
+        opcode, immediate = data[offset] & 0xF0, data[offset] & 0x0F
+        offset += 1
+        if opcode == 0x00:
+            break
+        if opcode == 0x40:
+            terminated = data.index(b"\0", offset)
+            name = data[offset:terminated].decode()
+            offset = terminated + 1
+        elif opcode == 0x20:
+            _, offset = uleb(data, offset)
+        elif opcode == 0x80:
+            value, offset = uleb(data, offset)
+            address += value
+        elif opcode == 0xA0:
+            value, offset = uleb(data, offset)
+            binds.append((macho.segments[segment]["vmaddr"] + address, name))
+            address += 8 + value
+        elif opcode == 0x60:
+            while data[offset] & 0x80:
+                offset += 1
+            offset += 1
+        elif opcode == 0x70:
+            segment = immediate
+            address, offset = uleb(data, offset)
+        elif opcode == 0x90:
+            binds.append((macho.segments[segment]["vmaddr"] + address, name))
+            address += 8
+        elif opcode == 0xB0:
+            binds.append((macho.segments[segment]["vmaddr"] + address, name))
+            address += 8 + immediate * 8
+        elif opcode == 0xC0:
+            count, offset = uleb(data, offset)
+            skip, offset = uleb(data, offset)
+            for _ in range(count):
+                binds.append((macho.segments[segment]["vmaddr"] + address, name))
+                address += 8 + skip
+        elif opcode not in (0x10, 0x30, 0x50):
+            raise AssertionError(f"bind opcode {opcode:#x} is not decoded")
+    return binds
 
 
 def pe_directories(pe):
@@ -173,11 +257,7 @@ def main():
                         struct.pack_into("<BBH", data, 0x4900 + TLS_SYMBOL * 24 + 4, binding << 4 | 6, 0, section)
                         name = f"tls-section-{target}-{section}-{binding}-{kind}"
                         result, output = relink(relinker, directory, name, data, *flags)
-                        if section == 1 and kind == DTPMOD64 and target == "macos":
-                            assert result.returncode == 2 and "DTPMOD64 relocation is not supported" in result.stderr, (
-                                name, result.returncode, result.stderr)
-                            assert not output.exists(), name
-                        elif section == 1:
+                        if section == 1:
                             assert result.returncode == 0 and output.exists(), (name, result.stderr)
                         else:
                             assert result.returncode == 2 and "Unsupported executable TLS symbol section" in result.stderr, (
@@ -196,6 +276,60 @@ def main():
                        (DEFAULT_BASE + 0x1020, TPOFF64, "ImportedTls", 6, 0)], relocations
         assert any(struct.unpack_from("<I", elf, 64 + index * 56)[0] == PT_TLS
                    for index in range(struct.unpack_from("<H", elf, 0x38)[0])), "PT_TLS must be kept"
+
+        def unnamed_local(kind, addend, tls=True, info=0x06, value=0):
+            data = image([(0x1000, kind, IMPORTED, addend)], tls=tls)
+            struct.pack_into("<IBBHQQ", data, 0x4900 + IMPORTED * 24, 0, info, 0, 0, value, 0)
+            return data
+
+        for kind, addend in ((DTPMOD64, 0), (DTPOFF64, 4), (TPOFF64, 4)):
+            for label, flags in (("linux", ()), ("lazy", ("--lazy-binding",))):
+                name = f"{label}-unnamed-local-{kind}"
+                result, output = relink(relinker, directory, name, unnamed_local(kind, addend), *flags)
+                assert result.returncode == 0, (name, result.stdout, result.stderr)
+                tls = [relocation for relocation in dynamic_relocations(output.read_bytes()) if relocation[1] in (DTPMOD64, DTPOFF64, TPOFF64)]
+                assert tls == [(0x1000 if flags else DEFAULT_BASE + 0x1000, kind, "", 0, addend)], (name, tls)
+
+        for kind, addend, expected in ((DTPOFF64, 4, 4), (TPOFF64, 4, 4 - TLS_BLOCK)):
+            result, output = relink(relinker, directory, f"windows-unnamed-local-{kind}", unnamed_local(kind, addend), "--windows")
+            assert result.returncode == 0, (kind, result.stdout, result.stderr)
+            value = struct.unpack("<q", pe_bytes_at(output.read_bytes(), 0x10000 + 0x1000, 8))[0]
+            assert value == expected, (kind, value, expected)
+            result, output = relink(relinker, directory, f"macos-unnamed-local-{kind}", unnamed_local(kind, addend), "--macos")
+            assert result.returncode == 0, (kind, result.stdout, result.stderr)
+            value = struct.unpack("<q", macho_bytes_at(output.read_bytes(), 0x400000 + 0x1000, 8))[0]
+            assert value == expected, (kind, value, expected)
+
+        for flags, target in TARGETS.items():
+            name = f"{target}-unnamed-local-dtpmod"
+            result, output = relink(relinker, directory, name, unnamed_local(DTPMOD64, 0), *flags)
+            assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
+            if target == "windows":
+                pe = output.read_bytes()
+                module = struct.unpack("<Q", pe_bytes_at(pe, 0x10000 + 0x1000, 8))[0]
+                assert module == pe_tls_index_address(pe), (name, hex(module))
+                assert 0x10000 + 0x1000 in pe_base_relocation_targets(pe), name
+            elif target == "macos":
+                macho = output.read_bytes()
+                module = struct.unpack("<Q", macho_bytes_at(macho, macho_writable_load(macho, 0x1000), 8))[0]
+                assert module == macho_segment_address(macho, "__APS5DATA") + 0x20, (name, hex(module))
+
+        for kind, addend in ((DTPMOD64, 0), (DTPOFF64, 4), (TPOFF64, 4)):
+            for info in (0x16, 0x26):
+                name = f"unnamed-import-{kind}-{info:x}"
+                result, output = relink(relinker, directory, name, unnamed_local(kind, addend, info=info))
+                assert result.returncode == 2 and "Unnamed import symbol is not a null symbol entry" in result.stderr, (name, result.stderr)
+                assert not output.exists(), name
+            name = f"unnamed-local-valued-{kind}"
+            result, output = relink(relinker, directory, name, unnamed_local(kind, addend, value=0x10))
+            assert result.returncode == 2 and "Unnamed import symbol is not a null symbol entry" in result.stderr, (name, result.stderr)
+            assert not output.exists(), name
+            for flags, target in TARGETS.items():
+                name = f"{target}-unnamed-local-empty-tls-{kind}"
+                result, output = relink(relinker, directory, name, unnamed_local(kind, addend, tls=False), *flags)
+                assert result.returncode == 2 and "without a non-empty PT_TLS segment" in result.stderr, (name, result.stderr)
+                assert not output.exists(), name
+
 
         for value, size in ((TLS_MEMSZ - 4, 4), (TLS_MEMSZ, 0), (TLS_MEMSZ + 1, 0), (TLS_MEMSZ - 1, 2), (0xffffffffffffffff, 1)):
             for flags, target in TARGETS.items():
@@ -229,7 +363,7 @@ def main():
         result, output = relink(relinker, directory, "macos", image(local), "--macos")
         assert result.returncode == 0, (result.stdout, result.stderr)
         macho = output.read_bytes()
-        values = [struct.unpack("<q", macho_bytes_at(macho, 0x140010000 + address, 8))[0] for address in (0x1000, 0x1008, 0x1010)]
+        values = [struct.unpack("<q", macho_bytes_at(macho, 0x400000 + address, 8))[0] for address in (0x1000, 0x1008, 0x1010)]
         assert values == [4 - TLS_BLOCK, 8, 0x12 - TLS_BLOCK], values
 
         for kind in (DTPMOD64, DTPOFF64, TPOFF64):
@@ -240,6 +374,44 @@ def main():
                 assert result.returncode == 2 and "Symbol table entry out of bounds" in result.stderr, (
                     name, result.returncode, result.stdout, result.stderr)
                 assert not output.exists(), name
+
+        result, output = relink(relinker, directory, "macos-dtpmod-pair",
+                                image([(0x1000, DTPMOD64, NULL, 0), (0x1028, DTPMOD64, TLS_SYMBOL, 0)]), "--macos")
+        assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
+        macho = output.read_bytes()
+        descriptor = macho_segment_address(macho, "__APS5DATA") + 0x20
+        modules = [struct.unpack("<Q", macho_bytes_at(macho, macho_writable_load(macho, address), 8))[0] for address in (0x1000, 0x1028)]
+        assert modules == [descriptor, descriptor], [hex(value) for value in modules]
+
+        for address, memsz, label in ((0x1000, TLS_MEMSZ, "outside"), (0x1800, TLS_MEMSZ, "template"),
+                                      (0x17f8, TLS_MEMSZ, "template-start"), (0x1808, TLS_MEMSZ, "template-end"),
+                                      (0x17fc, TLS_MEMSZ, "template-start-straddle"),
+                                      (0x1804, TLS_MEMSZ, "template-end-straddle"), (0x1800, 4, "small-template")):
+            name = f"macos-dtpmod-{label}-{address:x}-{memsz}"
+            result, output = relink(relinker, directory, name, image([(address, DTPMOD64, NULL, 0)], tls_memsz=memsz), "--macos")
+            assert result.returncode == 0 and output.exists(), (name, result.stdout, result.stderr)
+            macho = output.read_bytes()
+            slot = macho_writable_load(macho, address)
+            descriptor = macho_segment_address(macho, "__APS5DATA") + 0x20
+            module, = struct.unpack("<Q", macho_bytes_at(macho, slot, 8))
+            assert module == descriptor, (name, hex(module))
+            assert macho_rebase_of(macho, slot) in rebases(macho), (name, "the module word needs a rebase")
+            if label == "outside":
+                template, size, block, alignment = struct.unpack("<QQQQ", macho_bytes_at(macho, descriptor + 8, 32))
+                assert macho_bytes_at(macho, template, 8) == bytes(range(1, 9)), "the descriptor must point at the PT_TLS template"
+                assert (size, block, alignment) == (8, TLS_BLOCK, TLS_ALIGN), (size, block, alignment)
+
+        result, output = relink(relinker, directory, "macos-tls-get-addr",
+                                tls_get_addr_image([(0x1000, DTPMOD64, NULL, 0), (0x1010, GLOB_DAT, FUNCTION, 0)]), "--macos")
+        assert result.returncode == 0 and output.exists(), (result.stdout, result.stderr)
+        macho = output.read_bytes()
+        binds = macho_binds(macho)
+        slot = macho_writable_load(macho, 0x1010)
+        assert (slot, "_Aps5GuestTlsGetAddr_nid_no_patch") in binds, binds
+        assert not any(name == "_vNe1w4diLCs" for _, name in binds), binds
+        descriptor = macho_segment_address(macho, "__APS5DATA") + 0x20
+        module, = struct.unpack("<Q", macho_bytes_at(macho, macho_writable_load(macho, 0x1000), 8))
+        assert module == descriptor, hex(module)
 
         non_tls = "FAIL: Non-TLS relocation names an STT_TLS symbol (offset 0x4700)"
         for kind in (1, 2, 6, 10):
@@ -255,18 +427,28 @@ def main():
             assert result.returncode == 0 and output.exists(), (kind, result.returncode, result.stderr)
 
         bound = "Runtime-bound executable TLS template relocation is not supported"
-        for target, kind in ((0x1800, 1), (0x1800, 6), (0x1804, 1), (0x17fc, 6)):
+        for target, kind in ((0x17fc, 6), (0x1802, 1), (0x1804, 1)):
             data = needing(image([(target, kind, FUNCTION, 0)], symbol_bytes=120))
             for flags in (("--windows",), ("--windows", "--lazy-binding")):
-                name = f"template-import-{target:x}-{kind}-{len(flags)}"
+                name = f"straddling-template-import-{target:x}-{kind}-{len(flags)}"
                 result, output = relink(relinker, directory, name, data, *flags)
                 assert result.returncode == 2 and f"FAIL: {bound} (offset {target:#x})" in result.stderr, (
                     name, result.returncode, result.stderr)
                 assert not output.exists(), name
-            for flags, label in (((), "linux"), (("--lazy-binding",), "lazy"), (("--macos",), "macos")):
-                name = f"template-import-{target:x}-{kind}-{label}"
+        tlsWrite = bytes.fromhex("65488b142558000000488b14ca488982")
+        for kind in (1, 6):
+            data = needing(image([(0x1800, kind, FUNCTION, 0)], symbol_bytes=120))
+            for flags in (("--windows",), ("--windows", "--lazy-binding")):
+                name = f"template-import-{kind}-{len(flags)}"
                 result, output = relink(relinker, directory, name, data, *flags)
                 assert result.returncode == 0 and output.exists(), (name, result.returncode, result.stderr)
+                pe = output.read_bytes()
+                assert pe.count(tlsWrite) == 1, (name, pe.count(tlsWrite))
+        data = needing(image([(0x1800, 1, FUNCTION, 0)], symbol_bytes=120))
+        for flags, label in (((), "linux"), (("--lazy-binding",), "lazy"), (("--macos",), "macos")):
+            name = f"template-import-{label}"
+            result, output = relink(relinker, directory, name, data, *flags)
+            assert result.returncode == 0 and output.exists(), (name, result.returncode, result.stderr)
         for target in (0x1100, 0x17f8, 0x1808):
             data = needing(image([(target, 1, FUNCTION, 0)], symbol_bytes=120))
             for flags in (("--windows",), ("--windows", "--lazy-binding")):
@@ -296,7 +478,6 @@ def main():
             ("windows-32", [(0x1000, 10, NULL, 0)], True, ("--windows",), "Relocation type 10 is not supported for this target"),
             ("macos-pc32", [(0x1000, 2, NULL, 0)], True, ("--macos",), "Relocation type 2 is not supported for this target"),
             ("macos-32", [(0x1000, 10, NULL, 0)], True, ("--macos",), "Relocation type 10 is not supported for this target"),
-            ("macos-dtpmod", [(0x1000, DTPMOD64, NULL, 0)], True, ("--macos",), "DTPMOD64 relocation is not supported"),
             ("macos-import", [(0x1000, TPOFF64, IMPORTED, 0)], True, ("--macos",), "Imported TLS relocation"),
         ] + [(f"{target}-{name}", [(0x1000, kind, NULL, 0)], True, flags, f"Unsupported relocation type {kind:#x} (offset 0x4700)")
              for kind, name in LINK_TIME.items() for flags, target in TARGETS.items()]

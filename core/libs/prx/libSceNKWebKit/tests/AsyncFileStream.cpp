@@ -146,8 +146,18 @@ static void Perform(AsyncFileStream& stream, std::function<Work*(StreamState*)> 
 static AsyncFileStream barrier{};
 static Client barrierClient{{&clientVtable}, {}, true};
 
+static void APS5_VABI BarrierWorkDeletingDestructor(FileStreamClientCallable* self) { delete reinterpret_cast<Work*>(self); }
+static const FileStreamClientCallableVtable barrierWorkVtable = {WorkCompleteDestructor, BarrierWorkDeletingDestructor, WorkCall};
+static void APS5_VABI BarrierOperationDeletingDestructor(FileStreamOperationCallable* self) { delete reinterpret_cast<Operation*>(self); }
+static const FileStreamOperationCallableVtable barrierOperationVtable = {OperationCompleteDestructor, BarrierOperationDeletingDestructor, OperationCall};
+
 static void Drain() {
-    Perform(barrier, [](StreamState*) { return MakeWork([](FileStreamClient*) { WKRunLoopStopMain(); }); });
+    auto* operation = new Operation{{&barrierOperationVtable}, [](StreamState*) {
+        return new Work{{&barrierWorkVtable}, [](FileStreamClient*) { WKRunLoopStopMain(); }};
+    }};
+    FileStreamOperationFunction function{&operation->base};
+    perform(&barrier, &function);
+    Require(function.callable == nullptr);
     WKRunLoopRunMain();
     WKRunLoopInitializeMain();
 }

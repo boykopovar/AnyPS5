@@ -112,6 +112,37 @@ class Tests(unittest.TestCase):
         self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), before)
         self.assertEqual(list(self.root.iterdir()), [path])
 
+    def test_missing_file_reports_usage_error(self):
+        result = self.run_tool(self.root / "absent.json")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_missing_argument_reports_usage_error(self):
+        result = self.run_tool()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("usage", result.stderr)
+
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        path = self.root / "compile_commands.json"
+        path.write_text(json.dumps([{"directory": "dir", "file": "a.c", "command": "missing-compiler a.c"}]), encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(TOOLS / SCRIPT), str(path)], stdout=write_fd,
+                                       stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
+
 
 
     def test_ninja_log_joins_latest_outputs_and_reports_coverage(self):
