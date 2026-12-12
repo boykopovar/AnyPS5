@@ -25,6 +25,8 @@ bool failOpen = false;
 std::atomic<std::uint64_t> nowUs = 1000000;
 std::atomic<bool> holdOpen = false;
 std::atomic<bool> openHeld = false;
+std::atomic<bool> holdClose = false;
+std::atomic<bool> closeHeld = false;
 int probes = 0;
 std::atomic<int> opened = 0;
 int closed = 0;
@@ -38,6 +40,27 @@ void Require(bool value, const char* message) {
 }
 
 bool live(SDL_AudioDeviceID id) { return id == device && !unplugged; }
+
+template <typename Work>
+bool FinishesWhileHeld(std::thread& held, std::atomic<bool>& release, Work work) {
+    std::atomic<bool> done = false;
+    std::atomic<bool> failed = false;
+    std::thread worker([&] {
+        try {
+            work();
+        } catch (...) {
+            failed = true;
+        }
+        done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!done && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool finished = done;
+    release = false;
+    held.join();
+    worker.join();
+    return finished && !failed;
+}
 }
 
 extern "C" std::uint64_t APS5_VABI sceKernelGetProcessTime() { return nowUs; }
@@ -85,7 +108,14 @@ extern "C" int SDLCALL SDL_QueueAudio(SDL_AudioDeviceID id, const void*, Uint32)
     return 0;
 }
 extern "C" void SDLCALL SDL_ClearQueuedAudio(SDL_AudioDeviceID id) { Require(id == device, "wrong queue cleared"); }
-extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) { Require(id == device, "wrong device closed"); ++closed; }
+extern "C" void SDLCALL SDL_CloseAudioDevice(SDL_AudioDeviceID id) {
+    Require(id == device, "wrong device closed");
+    if (holdClose) {
+        closeHeld = true;
+        while (holdClose) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ++closed;
+}
 extern "C" SDL_AudioStatus SDLCALL SDL_GetAudioDeviceStatus(SDL_AudioDeviceID id) { return live(id) ? SDL_AUDIO_PLAYING : SDL_AUDIO_STOPPED; }
 
 int main(int argc, char** argv) {
@@ -118,6 +148,53 @@ int main(int argc, char** argv) {
             for (const auto& output : outputs) Require(sceAudioOutClose(output.handle) == 0, "close virtual port");
             Require(result == 256, "virtual batch output failed");
             Require(elapsed < std::chrono::seconds(1), "each port received a separate reopen wait");
+            return 0;
+        }
+        if (mode == "open_close_unlocked") {
+            outputDevices = 2;
+            std::array<std::int16_t, 256 * 2> samples{};
+            int volume[2] = {16384, 16384};
+            failOpen = true;
+            const int virtualPort = sceAudioOutOpen(0x10000000, 0, 0, 256, 48000, 1);
+            Require(virtualPort >= 1 && opened == 1, "open the port without a host device");
+            failOpen = false;
+            holdOpen = true;
+            std::atomic<int> voicePort = 0;
+            std::thread opener([&] { voicePort = sceAudioOutOpen(0x10000000, 2, 0, 256, 48000, 1); });
+            while (!openHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(FinishesWhileHeld(opener, holdOpen, [&] {
+                Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while another port opened");
+                Require(sceAudioOutSetVolume(virtualPort, 3, volume) == 0, "volume while another port opened");
+            }), "another port's host device open stalled this port");
+            Require(voicePort >= 1 && voicePort != virtualPort && opened == 2, "open the port with a host device");
+            holdClose = true;
+            std::atomic<int> closeResult = -1;
+            std::thread closer([&] { closeResult = sceAudioOutClose(voicePort); });
+            while (!closeHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(FinishesWhileHeld(closer, holdClose, [&] {
+                Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while another port closed");
+            }), "another port's host device close stalled this port");
+            Require(closeResult == 0 && closed == 1, "close the port with a host device");
+            openHeld = false;
+            holdOpen = true;
+            std::atomic<int> cancelledPort = 0;
+            std::thread canceller([&] { cancelledPort = sceAudioOutOpen(0x10000000, 2, 0, 256, 48000, 1); });
+            while (!openHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const int outputDuringOpen = sceAudioOutOutput(voicePort, samples.data());
+            AudioOutOutputParam batch[] = {{virtualPort, samples.data()}, {voicePort, samples.data()}};
+            const int batchDuringOpen = sceAudioOutOutputs(batch, 2);
+            Require(sceAudioOutClose(voicePort) == 0, "close a port while its host device opens");
+            closeHeld = false;
+            holdClose = true;
+            holdOpen = false;
+            while (!closeHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(FinishesWhileHeld(canceller, holdClose, [&] {
+                Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while a cancelled open closed its host device");
+            }), "the host device close of a port closed while it opened stalled this port");
+            Require(outputDuringOpen == -2144993277, "output accepted a port before its initial open completed");
+            Require(batchDuringOpen == -2144993277, "batch output accepted a port before its initial open completed");
+            Require(cancelledPort == voicePort && opened == 3 && closed == 2, "close the host device of a port closed while it opened");
+            Require(sceAudioOutClose(virtualPort) == 0, "close the port without a host device");
             return 0;
         }
         if (mode == "startup_retry") {
