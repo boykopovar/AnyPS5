@@ -50,6 +50,7 @@ public:
     void EmitGlobalVariable(std::vector<std::uint32_t> words);
     void EmitFunctionInstruction(std::vector<std::uint32_t> words);
     [[nodiscard]] std::vector<std::uint32_t> Finalize() const;
+    static void CompactOversizedIds(std::span<std::uint32_t> words);
 
     void RequireVersion(std::uint32_t version);
     [[nodiscard]] std::uint32_t Import(const std::string& name);
