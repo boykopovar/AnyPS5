@@ -755,6 +755,8 @@ void discardTests(const Device& device) {
     Fixture fixture(device, Records, Missing, 1u << 10u);
     auto& table = *fixture.table;
     auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    std::array<std::shared_ptr<Buffer>, 2> discarded;
+    for (auto& buffer : discarded) buffer = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
@@ -784,10 +786,9 @@ void discardTests(const Device& device) {
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
             "the discard fixture did not update a published key");
-    for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
-        auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    for (const auto& output : discarded) {
         table.Publish(recorder);
-        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
+        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *output, 0x777u), Groups);
         Recorder::FailNextSubmitsForTest(1u);
         bool failed = false;
         try {
