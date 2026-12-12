@@ -65,6 +65,75 @@ def excessive_trace_json(opening, closing):
     raise AssertionError("JSON decoder accepted every bounded nesting probe")
 
 
+class FrameDiagnosticTests(unittest.TestCase):
+    def test_hitch_runs(self):
+        frames = [(i, 0, length, i + 5) for i, length in enumerate([12000, 14000, 10000, 15000])]
+        result = trace_digest.hitch_runs(frames, 10, 1)
+        self.assertEqual((result["over_budget"], result["runs"]), (3, 2))
+        self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
+                                             "peak_ms": 14, "excess_ms": 6}])
+
+    def test_phase_deltas(self):
+        trace = trace_digest.Trace(EVENTS + [complete(3, "outer", -500, 32000), complete(3, "inner", 9000, 3000)])
+        result = trace_digest.frame_diagnostics(trace, None, 10, 20)
+        phases = {row["name"]: row for row in result["phases"] if row["tid"] == 3}
+        self.assertEqual(phases["outer"]["within_ms"], 9)
+        self.assertEqual(phases["outer"]["over_ms"], 18)
+        self.assertEqual(phases["outer"]["delta_ms"], 9)
+        self.assertEqual(phases["inner"]["delta_ms"], 1)
+        self.assertEqual(sum(row["ms"] for row in result["concurrency"]), 30)
+
+    def test_concurrency_times(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "outer", 0, 6000), complete(1, "inner", 1000, 2000),
+                                    complete(2, "other", 2000, 2000), complete(3, "batch", 3000, 5000),
+                                    complete(3, "draw", 4000, 2000)])
+        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)
+        self.assertEqual({(row["busy_threads"], row["gpu"]): row["ms"] for row in result["concurrency"]},
+                         {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
+        self.assertTrue(all(row["delta_ms"] is None for row in result["phases"]))
+
+    def test_wait_context(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "wait", 0, 9000), complete(1, "child", 2000, 2000),
+                                    complete(2, "work", 3000, 4000), complete(3, "batch", 5000, 3000)])
+        rows = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)["waits"]
+        self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
+                          for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
+
+    def test_frame_diagnostics(self):
+        with self.assertRaisesRegex(ValueError, "positive frame"):
+            trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
+        trace = trace_digest.Trace(EVENTS)
+        trace.select_threads(["presenter"])
+        result = trace_digest.frame_diagnostics(trace, 40000, 10, 0)
+        self.assertEqual(result["frames"], 3)
+        self.assertEqual(result["over_budget"], 1)
+        self.assertFalse(result["phases"])
+        self.assertTrue(all(row["busy_threads"] <= 1 for row in result["concurrency"]))
+
+    def test_diagnostic_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "capture.json.gz"
+            with gzip.open(path, "wt", encoding="utf8") as output:
+                json.dump(EVENTS + [complete(4, "<a>|b", 0, 5000)], output)
+            for args in ([], ["--budget-ms", "10"], ["--budget-ms", "10", "--json"]):
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    trace_digest.main([str(path), *args])
+                if "--json" in args:
+                    self.assertEqual(json.loads(out.getvalue())["diagnostics"]["over_budget"], 1)
+                elif args:
+                    self.assertIn("&lt;a&gt;&#124;b", out.getvalue())
+                    self.assertIn("Exclusive ms per frame", out.getvalue())
+                else:
+                    self.assertNotIn("Frame budget", out.getvalue())
+            for value in ("0", "-1", "inf", "nan"):
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    trace_digest.main([str(path), "--budget-ms", value])
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                trace_digest.main(["interval.jsonl", "--budget-ms", "10"])
+
+
 class TraceWaitAncestryTests(unittest.TestCase):
     def test_digest_classifies_each_slice_once(self):
         events = [complete(1, "Worker.wait" if index % 3 == 0 else "work",

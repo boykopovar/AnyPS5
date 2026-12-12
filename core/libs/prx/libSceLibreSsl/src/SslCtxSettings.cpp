@@ -78,10 +78,8 @@ int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char*
             const std::size_t end = names.find(':', start);
             const std::string name(names.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
             int nid = OBJ_sn2nid_nid_postfix(name.c_str());
-            if (!nid) {
-                if (LibreSslHasAddedObjectName_nid_no_patch(name.c_str(), true)) NotImplemented_nid_no_patch(__func__);
-                nid = NistCurveNid(name);
-            }
+            if (!nid) nid = LibreSslAddedObjectLongNameNid_nid_no_patch(name.c_str());
+            if (!nid) nid = NistCurveNid(name);
             if (!nid) return 0;
             const std::uint16_t group = CurveId(nid);
             if (!group) return 0;
@@ -98,6 +96,27 @@ int APS5_VABI SSL_CTX_set1_groups_list_nid_postfix(LibreSslCtx* ctx, const char*
     free_nid_postfix(internal.tlsextSupportedgroups);
     internal.tlsextSupportedgroups = result;
     internal.tlsextSupportedgroupsLength = groups.size();
+    return 1;
+}
+
+int LibreSslSetCtxGroups_nid_no_patch(LibreSslCtx* ctx, const int* groups, std::size_t count) {
+    LibreSslCtxInternal& internal = Internal(ctx, __func__);
+    auto* result = static_cast<std::uint16_t*>(calloc_nid_postfix(count, sizeof(std::uint16_t)));
+    if (!result) return 0;
+    if (count && !groups) {
+        free_nid_postfix(result);
+        GuestFault_nid_no_patch(__func__);
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        result[i] = CurveId(groups[i]);
+        if (!result[i]) {
+            free_nid_postfix(result);
+            return 0;
+        }
+    }
+    free_nid_postfix(internal.tlsextSupportedgroups);
+    internal.tlsextSupportedgroups = result;
+    internal.tlsextSupportedgroupsLength = count;
     return 1;
 }
 
