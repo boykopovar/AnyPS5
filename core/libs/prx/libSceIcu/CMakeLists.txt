@@ -1071,6 +1071,18 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_plural_rules_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PluralRulesBehavior.cpp)
+    target_include_directories(guest_icu_plural_rules_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_plural_rules_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_plural_rules_behavior_tests)
+    add_test(NAME guest_icu_plural_rules_behavior COMMAND guest_icu_plural_rules_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr")
+    set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
     add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests
                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/RelativeDateTimeFormatterBehavior.cpp)
     target_include_directories(guest_icu_relative_date_time_formatter_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})

@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
+#include "prx/libSceIcu/NumberFormatInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
@@ -14,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -196,6 +198,18 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
     const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
     CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller, copyOnOverflow);
     return fullLen;
+}
+
+}
+
+namespace Icu {
+
+NumberFormatLock AcquireNumberFormat(const void* fmt) {
+    auto slot = AcquireFormat(fmt);
+    if (!slot) return {};
+    std::unique_lock lock(slot->mutex);
+    const void* handle = slot->handle;
+    return {std::move(slot), std::move(lock), handle};
 }
 
 }
