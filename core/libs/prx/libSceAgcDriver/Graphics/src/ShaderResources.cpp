@@ -614,6 +614,19 @@ TextureCounters& TextureCounts() {
 thread_local std::uint64_t sampledLookupKeyScans = 0;
 thread_local std::uint64_t sampledLookupKeyProofs = 0;
 
+DccKeys ReadSampledDccKeys(const GuestTextureResource& resource, std::uint64_t guestBytes) {
+    auto& memo = sampledKeyProofSlot(resource.dccAddress, guestBytes, resource.format, resource.dccAlphaOnMsb);
+    if (memo.dccAddress != resource.dccAddress || memo.guestBytes != guestBytes || memo.format != resource.format || memo.dccAlphaOnMsb != resource.dccAlphaOnMsb) {
+        memo = {resource.dccAddress, guestBytes, resource.format, resource.dccAlphaOnMsb, {}};
+    }
+    const auto scans = KeyProofCounts().scanned;
+    const auto proofs = KeyProofCounts().proved;
+    const auto keys = ProvedClearKeys(resource, guestBytes, memo.proof);
+    if (KeyProofCounts().scanned != scans) ++sampledLookupKeyScans;
+    if (KeyProofCounts().proved != proofs) ++sampledLookupKeyProofs;
+    return keys;
+}
+
 bool TextureCountersReported() {
     static const bool reported = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     return reported;
@@ -1191,19 +1204,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             return *scanned;
         }
         const auto scanStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        auto& memo = sampledKeyProofSlot(resource.dccAddress, guestBytes, resource.format, resource.dccAlphaOnMsb);
-        if (memo.dccAddress != resource.dccAddress || memo.guestBytes != guestBytes || memo.format != resource.format || memo.dccAlphaOnMsb != resource.dccAlphaOnMsb) {
-            memo.dccAddress = resource.dccAddress;
-            memo.guestBytes = guestBytes;
-            memo.format = resource.format;
-            memo.dccAlphaOnMsb = resource.dccAlphaOnMsb;
-            memo.proof = {};
-        }
-        const auto scans = KeyProofCounts().scanned;
-        const auto proofs = KeyProofCounts().proved;
-        scanned = ProvedClearKeys(resource, guestBytes, memo.proof);
-        if (KeyProofCounts().scanned != scans) ++sampledLookupKeyScans;
-        if (KeyProofCounts().proved != proofs) ++sampledLookupKeyProofs;
+        scanned = ReadSampledDccKeys(resource, guestBytes);
         if (profile) LookupOutcomes::Add(LookupOutcomes::DccScan, scanStart);
         return *scanned;
     };
@@ -2900,6 +2901,8 @@ struct ReusedTable {
     std::vector<GuestMemory::UnchangedQuery> queries;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mappingRanges;
+    std::vector<std::uint32_t> dccSnapshots;
+    std::uint64_t dccImports = 0;
     std::vector<std::uint64_t> imageSamplers;
     std::vector<std::uint32_t> samplers;
     std::vector<std::string> bound;
@@ -3020,7 +3023,45 @@ std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecomp
     return table;
 }
 
+bool CanRememberDccSnapshot(const GuestTextureResource& resource, std::uint64_t bytes, bool firstLayer) {
+    static const bool enabled = [] {
+        const auto* setting = std::getenv("APS5_PROVEN_DCC_TABLE_ENTRIES");
+        return setting != nullptr && std::string_view(setting) == "1";
+    }();
+    return enabled && !firstLayer && resource.dccAddress != 0 && resource.fmaskCmaskAddress == 0 &&
+        resource.dimension == TextureDimension::k2D && resource.tileMode == TextureTileMode::kLinear &&
+        resource.mipCount == 1 && DccKeyBytes(bytes) != 0 && GuestMemory::GpuMutex().HeldByThisThread();
+}
+
+bool TableDccSnapshotsCurrent(const ReusedTable& table) {
+    if (table.dccSnapshots.empty()) return true;
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || HostImportSetGeneration() != table.dccImports) return false;
+    for (const auto index : table.dccSnapshots) {
+        const auto& entry = table.elements[index];
+        const auto& resource = entry.resource;
+        const auto keyBytes = DccKeyBytes(entry.guestBytes);
+        const auto bytes = static_cast<std::size_t>(entry.guestBytes);
+        if (keyBytes > std::numeric_limits<std::uint64_t>::max() - resource.dccAddress) return false;
+        const std::array<TableRange, 2> spans{{
+            {resource.baseAddress, resource.baseAddress + bytes},
+            {resource.dccAddress, resource.dccAddress + keyBytes}
+        }};
+        if (!GuestMemory::Watched(resource.dccAddress, keyBytes) || StorageTexture::AnyLiveOverlaps(spans) ||
+            AnyShadowedOverlaps(spans) || DepthSurfaceOverlaps(table.device, resource.baseAddress, bytes) ||
+            DepthSurfacePendingResultsOverlap(resource.dccAddress, keyBytes) ||
+            Recorder::SnapshotWriteOverlaps(resource.dccAddress, keyBytes) || Recorder::SnapshotWriteOverlaps(resource.baseAddress, bytes) ||
+            !HostOnlySampleRanges(resource.dccAddress, keyBytes).empty() || !HostOnlySampleRanges(resource.baseAddress, bytes).empty()) return false;
+        try {
+            if (ReadSampledDccKeys(resource, entry.guestBytes) != DccKeys::Uncompressed) return false;
+        } catch (const std::runtime_error&) {
+            return false;
+        }
+    }
+    return HostImportSetGeneration() == table.dccImports;
+}
+
 bool TableCurrent(ReusedTable& table) {
+    if (!TableDccSnapshotsCurrent(table)) return false;
     const auto collector = TableCollector();
     const auto epoch = GuestMemory::ThreadCollectEpoch();
     const auto since = GuestMemory::CollectSince();
@@ -7808,6 +7849,11 @@ void ShaderResources::resolveImageTables() {
             for (const auto& entry : reused->elements) {
                 if (!entry.rejected && CompletePendingCpuWrites(context, entry.resource.baseAddress, static_cast<std::size_t>(entry.guestBytes))) landed = true;
             }
+            for (const auto index : reused->dccSnapshots) {
+                const auto& resource = reused->elements[index].resource;
+                const auto keyBytes = DccKeyBytes(reused->elements[index].guestBytes);
+                if (keyBytes <= std::numeric_limits<std::uint64_t>::max() - resource.dccAddress && CompletePendingCpuWrites(context, resource.dccAddress, keyBytes)) landed = true;
+            }
             if (landed && !RebaseTable(*reused, CurrentTableState())) reused = nullptr;
         }
         if (reused != nullptr && !reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, binding, table.elementBase, context.imageTableCapacity)) reused = nullptr;
@@ -8025,10 +8071,13 @@ void ShaderResources::resolveImageTables() {
             } else if (reusable) {
                 const auto& log = lookupLog();
                 const auto* looked = log.empty() ? nullptr : &log.back();
-                if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
+                const bool dcc = CanRememberDccSnapshot(sampled.resource, sampled.guestBytes, firstLayer);
+                if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed &&
+                    (sampled.resource.dccAddress == 0 || (dcc && looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes))) {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
+                    if (dcc) fresh.dccSnapshots.push_back(element);
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
@@ -8055,7 +8104,8 @@ void ShaderResources::resolveImageTables() {
                 fresh.shareable &= !mixedExtents && !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.rejected || element.substitute || element.partner;
                 });
-                if (fresh.shareable && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                fresh.dccImports = HostImportSetGeneration();
+                if (fresh.shareable && fresh.dccSnapshots.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
                     return element.resource.fmaskCmaskAddress != 0;
                 })) {
                     fresh.mappingRanges = MergedTableRanges(fresh.ranges);
