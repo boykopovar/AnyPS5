@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <string_view>
 #include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -105,6 +106,14 @@ static Outcome NestedStallsHoldUntilTheLastEnds() {
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
+static void WaitForHoldEntry(std::uint64_t previousEntries) {
+    const auto start = Clock::now();
+    while (GuestSleepHoldEntriesForTesting() == previousEntries) {
+        Require(Since(start) < milliseconds(5000));
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+}
+
 static Outcome LaterStallHoldsTheSleepUntilTheChainLimit() {
     const auto heldBefore = HeldGuestSleepsForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
@@ -142,14 +151,12 @@ static Outcome ChainOfShortStallsHoldsTheSleep() {
 }
 
 static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
-    const auto heldBefore = HeldGuestSleepsForTesting();
+    const auto entries = GuestSleepHoldEntriesForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
     Sleeper sleeper(Usleep500);
-    std::this_thread::sleep_for(milliseconds(2000));
-    Clock::time_point opened{};
+    WaitForHoldEntry(entries);
     std::thread owner([&] {
         const auto later = KernelBeginHostStall_nid_no_patch();
-        opened = Clock::now();
         KernelEndHostStall_nid_no_patch(later);
     });
     owner.join();
@@ -157,7 +164,6 @@ static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     const auto end = Clock::now();
     KernelEndHostStall_nid_no_patch(first);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(opened, milliseconds(500))) return Outcome::StartedLate;
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
@@ -240,11 +246,56 @@ static void LongSleepReturnsDuringAStallByDefault() {
     Require(slept >= milliseconds(490) && slept < milliseconds(5000));
 }
 
-int main() {
-    if (std::getenv("APS5_SLEEP_HOLD") == nullptr) {
+static std::atomic<bool> pausedSleepEntered{false};
+static std::uint64_t pausedSleepEntryNanos = 0;
+
+static void ObservePausedSleep(bool wokeAfterPause) {
+    if (wokeAfterPause) return;
+    pausedSleepEntryNanos = KernelGuestClockNanos_nid_no_patch();
+    pausedSleepEntered.store(true);
+}
+
+static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()> sleep, milliseconds length) {
+    const auto heldBefore = HeldGuestSleepsForTesting();
+    pausedSleepEntered.store(false);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObservePausedSleep);
+    const auto earliestDeadline = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch()) + length;
+    Sleeper sleeper(std::move(sleep));
+    const bool entered = WaitFor(pausedSleepEntered, milliseconds(5000));
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    if (!entered) return Outcome::StartedLate;
+    const auto latestDeadline = std::chrono::nanoseconds(pausedSleepEntryNanos) + length;
+    std::this_thread::sleep_for(milliseconds(100));
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(milliseconds(650));
+    KernelResumeGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(milliseconds(200));
+    const auto stall = KernelBeginHostStall_nid_no_patch();
+    const auto opened = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
+    std::this_thread::sleep_for(milliseconds(500));
+    const auto ended = Clock::now();
+    const auto guestEnded = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
+    KernelEndHostStall_nid_no_patch(stall);
+    Require(WaitFor(sleeper.done, milliseconds(5000)));
+    if (earliestDeadline <= opened + milliseconds(80) || guestEnded <= latestDeadline) return Outcome::StartedLate;
+    return HeldGuestSleepsForTesting() > heldBefore && sleeper.ended >= ended ? Outcome::Held : Outcome::Released;
+}
+
+int main(int argc, char** argv) {
+    Require(argc == 2);
+    const std::string_view mode = argv[1];
+    Require((std::getenv("APS5_SLEEP_HOLD") == nullptr) == (mode == "default"));
+    if (mode == "default") {
         LongSleepReturnsDuringAStallByDefault();
         return 0;
     }
+    Require(KernelGuestClockPauseEnabled_nid_no_patch() == (mode == "paused"));
+    if (mode == "paused") {
+        RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Usleep500, milliseconds(500)); });
+        RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
+        return 0;
+    }
+    Require(mode == "ordinary");
     RequireHeld([] { return LongSleepWaitsForTheStall(Usleep500, milliseconds(500)); });
     RequireHeld(NestedStallsHoldUntilTheLastEnds);
     RequireHeld(LaterStallHoldsTheSleepUntilTheChainLimit);

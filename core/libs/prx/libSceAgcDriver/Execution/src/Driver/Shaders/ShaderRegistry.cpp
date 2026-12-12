@@ -1673,7 +1673,7 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     std::vector<std::exception_ptr> failures(memories.size());
     std::vector<char> sampled(memories.size(), 0);
     const bool pipelined = DrawPipeline::Active();
-    RunParallel(memories.size(), [&](std::size_t part) {
+    const auto compile = [&](std::size_t part) {
         DrawPipeline::Active() = pipelined;
         try {
             invocations[part] = SplitTableCallPartInvocation(parts, which[part], request);
@@ -1697,7 +1697,11 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
         } catch (...) {
             failures[part] = std::current_exception();
         }
-    });
+    };
+    {
+        const HostStall::Scope stall(memories.size() > 1);
+        RunParallel(memories.size(), compile);
+    }
     for (std::size_t part = 0; part < memories.size(); ++part) {
         if (failures[part] != nullptr) std::rethrow_exception(failures[part]);
         if (retry[part] != 0 || sampled[part] != 0) compiled[part] = CompileSplitTableCallPart(*memories[part], parts, which[part], request);
