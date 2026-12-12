@@ -139,6 +139,7 @@ enum class Decoder {
     OcspNonce,
     AuthorityKeyId,
     GeneralNames,
+    CrlId,
     AuthorityInfoAccess,
     CrlDistPoints,
     CertificatePolicies,
@@ -177,7 +178,7 @@ constexpr Method Methods[] = {
     {290, Decoder::Unsupported},
     {291, Decoder::Unsupported},
     {366, Decoder::OcspNonce},
-    {367, Decoder::Unsupported},
+    {367, Decoder::CrlId},
     {368, Decoder::Unsupported},
     {370, Decoder::GeneralizedTime},
     {371, Decoder::Unsupported},
@@ -2057,6 +2058,86 @@ void* NewUsagePeriod(std::span<const unsigned char> value) {
     return period.release();
 }
 
+struct CrlIdValue {
+    Asn1String* url;
+    Asn1String* number;
+    Asn1String* time;
+};
+
+static_assert(sizeof(CrlIdValue) == 24 && offsetof(CrlIdValue, time) == 16);
+
+void FreeCrlId(CrlIdValue* id) {
+    ASN1_OCTET_STRING_free_nid_postfix(id->url);
+    ASN1_INTEGER_free_nid_postfix(id->number);
+    ASN1_OCTET_STRING_free_nid_postfix(id->time);
+    free_nid_postfix(id);
+}
+
+Asn1String* NewCrlIdField(std::uint32_t tag, std::span<const unsigned char> element) {
+    std::vector<unsigned char> collected;
+    if (tag == 1) return static_cast<Asn1String*>(NewInteger(element));
+    const auto content = Content(element, tag == 0 ? Ia5StringTag : GeneralizedTimeTag, &collected);
+    if (!content) return nullptr;
+    if (tag == 0) return NewString(Ia5StringType, *content);
+    return static_cast<Asn1String*>(NewGeneralizedTime(*content));
+}
+
+bool ReadCrlIdField(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& field) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_CRLID indefinite explicit tag");
+    const std::span<const unsigned char> element = body.first(header.length);
+    body = body.subspan(header.length);
+    std::span<const unsigned char> rest = element;
+    Header inner;
+    const bool readable = ReadIdentifier(rest, inner) && ReadLength(rest, inner);
+    if (readable && inner.indefinite && inner.constructed) NotImplemented_nid_no_patch("OCSP_CRLID indefinite field");
+    field = NewCrlIdField(tag, element);
+    if (!field) {
+        PutNestedErrors(2);
+        return false;
+    }
+    if (!inner.constructed && rest.size() != inner.length) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
+void* NewCrlId(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_CRLID indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<CrlIdValue*>(calloc_nid_postfix(1, sizeof(CrlIdValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<CrlIdValue, void (*)(CrlIdValue*)> id(allocated, FreeCrlId);
+    Asn1String** const fields[] = {&id->url, &id->number, &id->time};
+    for (std::uint32_t tag = 0; tag < 3; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return id.release();
+        if (!ReadCrlIdField(body, tag, tag != 2, *fields[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return id.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -2098,6 +2179,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAuthorityKeyId(value);
     case Decoder::GeneralNames:
         return NewGeneralNamesExtension(value);
+    case Decoder::CrlId:
+        return NewCrlId(value);
     case Decoder::AuthorityInfoAccess:
         return NewAuthorityInfoAccess(value);
     case Decoder::CrlDistPoints:
