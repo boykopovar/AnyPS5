@@ -481,6 +481,10 @@ int APS5_VABI profil_nid_postfix(void* samples, std::size_t size, std::size_t of
     return 0;
 }
 
+int APS5_VABI sigqueue_nid_postfix(int pid, int guest, void* value) {
+    return GuestSigqueue_nid_no_patch(pid, guest, value);
+}
+
 std::uint16_t APS5_VABI umask_nid_postfix(std::uint16_t mask) {
     return File::ExchangeCreationMask_nid_no_patch(mask);
 }
