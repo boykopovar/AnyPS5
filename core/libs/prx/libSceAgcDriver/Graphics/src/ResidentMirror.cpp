@@ -37,6 +37,7 @@ constexpr std::uint64_t ZeroBytes = SlabBytes;
 constexpr VkAccessFlags TransferredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
 
 [[noreturn]] void fail(const char* step, VkResult result) {
+    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
     char text[160];
     std::snprintf(text, sizeof(text), "%s failed (%d)", step, static_cast<int>(result));
     throw std::runtime_error(text);

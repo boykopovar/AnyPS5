@@ -81,10 +81,14 @@ extern "C" void LibcRegisterShutdown_nid_postfix(void (*callback)()) {
     shutdownCallbacks.push_back(callback);
 }
 
-extern "C" void LibcRegisterShutdownWaitHook_nid_no_patch(void (*beforeWait)(), void (*afterWait)()) {
+extern "C" bool LibcTryRegisterShutdownWithWaitHooks_nid_no_patch(void (*callback)(), void (*beforeWait)(), void (*afterWait)()) {
     std::lock_guard lock(shutdownMutex);
-    if (beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (callback == nullptr || beforeWait == nullptr || afterWait == nullptr) throw std::runtime_error("libc: invalid shutdown wait hook");
+    if (shutdownStarted) return false;
+    shutdownWaitHooks.reserve(shutdownWaitHooks.size() + 1);
+    shutdownCallbacks.push_back(callback);
     shutdownWaitHooks.push_back({beforeWait, afterWait});
+    return true;
 }
 
 extern "C" void LibcRunShutdown_nid_postfix() {
