@@ -2708,7 +2708,6 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         auto scalars = scalarWritesOf(instruction);
         scalars[SplitScc] = false;
         if (index != *pickIndex && scalars[pickCode]) {
-            // The shared loop narrows and tests with the saved pick, so the caller may only rewrite it after the narrowing and without a pick test.
             if (narrowings == 0u) return std::nullopt;
             pickRewritten = true;
         }
@@ -2722,7 +2721,6 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
             }
             if (written[pickVector]) return std::nullopt;
             const bool clears = narrowings == 1u && instruction.op == RdnaOpcode::VMovB32 && instruction.family == RdnaInstructionFamily::VOP1 && instruction.wordCount == 1u && zero(instruction.source0) && written.count() == 1u;
-            // Repeated calls rerun the caller body, so only writes of zero keep the entry snapshot valid.
             if (marker && !clears) return std::nullopt;
             if ((written & touched).any()) {
                 if (!marker || !clears || !written[*marker]) return std::nullopt;
@@ -2901,7 +2899,6 @@ std::optional<SharedSplitCallee> cachedSharedSplitCallee(const RdnaProgram& prog
     auto result = sharedSplitCallee(program, call, callee, split);
     const auto size = result ? result->code.size() * sizeof(std::uint32_t) : 0u;
     std::lock_guard lock(mutex);
-    // The linked parts vary in size, so bound the retained bytes as well as the entry count.
     if (cache.size() >= 16384u || bytes + size > (64u << 20u)) {
         cache.clear();
         bytes = 0;
