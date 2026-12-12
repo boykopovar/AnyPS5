@@ -167,6 +167,26 @@ class CheckSkipsTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit)], capture_output=True, text=True)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
+    def test_no_reserved_core_skip_is_only_expected_for_agc_worker_affinity(self):
+        reason = check_skips.NO_RESERVED_CORE
+        with tempfile.TemporaryDirectory() as directory:
+            junit = Path(directory) / "junit.xml"
+            for name, output, job, expected in (
+                ("agc_worker_affinity_mask", reason, "linux", 0),
+                ("agc_worker_affinity", reason, "linux", 0),
+                ("agc_worker_affinity_mask", reason + " extra", "linux", 1),
+                ("agc_worker_affinity_mask", reason + "\nskipped, flaky", "linux", 1),
+                ("agc_worker_affinity_mask", "", "linux", 1),
+                ("guest_worker_affinity", reason, "linux", 1),
+                ("agc_worker_affinity_mask", reason, "windows", 0),
+            ):
+                with self.subTest(name=name, output=output, job=job):
+                    junit.write_text(f'<testsuite><testcase name="{name}"><skipped message="SKIP_RETURN_CODE=77"/>'
+                                     f'<system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
     def test_windows_symlink_creation_privilege_skip_is_narrow(self):
         reason = "SKIP: Windows symbolic-link privileges unavailable"
         names = ("guest_kernel_sys_paths_symlinkat", "guest_kernel_sys_paths_symlinkat_patched", "guest_kernel_sys_paths_readlink_limits",
