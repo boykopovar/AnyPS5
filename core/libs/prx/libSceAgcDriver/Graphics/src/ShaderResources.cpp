@@ -973,13 +973,19 @@ void reportSampledPressure(const Context& context, std::uint32_t heap, SampledPr
 
 std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     if (const auto forced = forcedCacheBudget(); forced != 0) return forced;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.BudgetMemory());
+    const auto staticBudget = [&cache](const VkPhysicalDeviceMemoryProperties& memory) {
+        cache.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
+        cache.budgetHeap.reset();
+        cache.budgetRead = {};
+        return TextureCacheBudget(memory);
+    };
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return staticBudget(context.BudgetMemory());
     const auto now = std::chrono::steady_clock::now();
     const bool fresh = cache.budgetPhysical != context.physical || cache.budgetDevice != context.device;
     if (!fresh && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
     const auto budgetMemory = context.BudgetMemory();
     const auto heap = largestDeviceLocalHeap(budgetMemory);
-    if (!heap) return TextureCacheBudget(budgetMemory);
+    if (!heap) return staticBudget(budgetMemory);
 
     VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
     std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> sampled{};
