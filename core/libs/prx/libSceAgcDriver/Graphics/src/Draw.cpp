@@ -1478,14 +1478,8 @@ decltype(auto) WithBoundTargets(const TTargets& targets, TResident resident, TWo
 
 }
 
-// The alias checks the build makes for every guest buffer descriptor (ShaderResources::
-// addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
-// another draw's render target and index buffer. The same conditions and messages, so a draw that
-// would have failed its build fails its hit.
-void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
-    const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
-    const auto targetAddress = target.MemoryAddress();
-    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+template<typename TVisit>
+void VisitGuestBuffers(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, TVisit&& visit) {
     for (const auto& shader : shaders) {
         for (const auto& binding : shader.program->bindings) {
             if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
@@ -1499,13 +1493,37 @@ void CheckBufferAliases(const ShaderResources& resources, std::span<const Compil
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
-                Require(!(written || allWritten) || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
-                Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
-                Require(!overlap(address, size, targetAddress, target.bytes) || !UnstoredResultsOverTarget(targetAddress, target.bytes), "shader buffer reads the render target while another image's results over it are not stored");
-                Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
+                visit(address, size, written, binding, static_cast<std::uint32_t>(element));
             }
         }
     }
+}
+
+// The alias checks the build makes for every guest buffer descriptor (ShaderResources::
+// addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
+// another draw's render target and index buffer. The same conditions and messages, so a draw that
+// would have failed its build fails its hit.
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
+    const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
+    const auto targetAddress = target.MemoryAddress();
+    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+    VisitGuestBuffers(resources, shaders, target, [&](std::uint64_t address, std::uint64_t size, bool written, const ShaderRecompiler::DescriptorBinding&, std::uint32_t) {
+        Require(!(written || allWritten) || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
+        Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
+        Require(!overlap(address, size, targetAddress, target.bytes) || !UnstoredResultsOverTarget(targetAddress, target.bytes), "shader buffer reads the render target while another image's results over it are not stored");
+        Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
+    });
+}
+
+void RequireTargetReadsStored(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target) {
+    const auto targetAddress = target.MemoryAddress();
+    const auto targetEnd = targetAddress + target.bytes;
+    if (!StorageTexture::FlushingResultsInside(targetAddress, static_cast<std::size_t>(target.bytes))) return;
+    VisitGuestBuffers(resources, shaders, target, [&](std::uint64_t address, std::uint64_t size, bool written, const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element) {
+        const auto first = std::max(address, targetAddress);
+        const auto last = std::min(address + ShaderResources::BoundReadBytes(binding, element, size, written), targetEnd);
+        Require(first >= last || !StorageTexture::FlushingResultsInside(first, static_cast<std::size_t>(last - first)), "shader buffer reads the render target while another thread's flush holds results there");
+    });
 }
 
 }
@@ -3833,6 +3851,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder, false);
     const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
+    RequireTargetReadsStored(resources, shaders, state.color);
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
     outcome.addressDraw = addressBased;

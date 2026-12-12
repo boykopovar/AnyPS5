@@ -7246,6 +7246,13 @@ bool StorageTexture::AnyPendingInside(std::uint64_t address, std::size_t bytes, 
     return std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture != except && texture->overlaps(address, bytes); });
 }
 
+bool StorageTexture::FlushingResultsInside(std::uint64_t address, std::size_t bytes) {
+    auto& pending = Pending();
+    if (pending.flushingCount.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard lock(pending.mutex);
+    return std::any_of(pending.flushing.begin(), pending.flushing.end(), [&](const StorageTexture* texture) { return texture->overlaps(address, bytes) && texture->pendingUnitInside(address, bytes); });
+}
+
 bool StorageTexture::AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
     if (ranges.empty()) return false;
     auto& pending = Pending();
