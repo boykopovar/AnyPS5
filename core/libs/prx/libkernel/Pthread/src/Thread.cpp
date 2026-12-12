@@ -887,6 +887,7 @@ bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int prio
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         thread->schedPolicy.store(policy, std::memory_order_relaxed);
         thread->priority.store(priority, std::memory_order_relaxed);
+        ApplyHostThreadPriority(thread, priority);
         return true;
     }
     return false;
@@ -1198,9 +1199,17 @@ static void ReleaseThread(PthreadPrivate* thread) {
             hook(reinterpret_cast<Pthread>(thread));
     }
 #ifdef _WIN32
+    HANDLE nativeToClose = nullptr;
+    {
+        auto& registry = CpuClocks();
+        std::lock_guard lock(registry.lock);
+        RetireGuestThreadCpu(registry, thread);
+        nativeToClose = static_cast<HANDLE>(thread->nativeHandle);
+        thread->nativeHandle = nullptr;
+    }
     if (thread->wakeEvent)
         CloseHandle(static_cast<HANDLE>(thread->wakeEvent));
-    if (!CloseHandle(thread->nativeHandle))
+    if (nativeToClose && !CloseHandle(nativeToClose))
         throw std::system_error(GetLastError(), std::system_category(), "Closing guest thread handle");
 #endif
     delete thread;
@@ -1473,7 +1482,11 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
     const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
-    p->nativeHandle = reinterpret_cast<void*>(handle);
+    {
+        std::lock_guard lock(CpuClocks().lock);
+        p->nativeHandle = reinterpret_cast<void*>(handle);
+        ApplyHostThreadPriority(p.get(), p->priority.load(std::memory_order_relaxed));
+    }
     native.release();
     try {
         initialized.get();
@@ -1916,6 +1929,7 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     thread->priority.store(prio, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, prio);
     return SCE_OK;
 }
 
@@ -1988,6 +2002,25 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
+}
+
+void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
+#ifdef _WIN32
+    if (!thread || !thread->nativeHandle) return;
+    const auto level = static_cast<std::uint32_t>(priority) & 0xffffu;
+    int hostPriority = THREAD_PRIORITY_NORMAL;
+    if (level < static_cast<std::uint32_t>(DEFAULT_THREAD_PRIORITY)) {
+        hostPriority = THREAD_PRIORITY_ABOVE_NORMAL;
+    } else if (level > 767u) {
+        hostPriority = THREAD_PRIORITY_LOWEST;
+    } else if (level > static_cast<std::uint32_t>(DEFAULT_THREAD_PRIORITY)) {
+        hostPriority = THREAD_PRIORITY_BELOW_NORMAL;
+    }
+    SetThreadPriority(static_cast<HANDLE>(thread->nativeHandle), hostPriority);
+#else
+    (void)thread;
+    (void)priority;
+#endif
 }
 
 extern "C" {
