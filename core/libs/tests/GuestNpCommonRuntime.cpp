@@ -963,6 +963,49 @@ void TestRingBufBounds() {
     Require(refused && expanding.ringBuf.bufSize == 4 && expanding.ringBuf.buf == original,
         "an expansion whose new size overflows is refused before the storage is reallocated");
     _ZN3sce2np13RingBufMemory7DestroyEv(&expanding);
+    NpRingBuf wrapping {};
+    _ZN3sce2np7RingBufC1Ev(&wrapping);
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 3), 8);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && wrapping.buf == nullptr && wrapping.bufSize == 0,
+        "storage whose end wraps the address space is refused and not recorded");
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 8), 8) == 0
+            && _ZNK3sce2np7RingBuf11GetFreeSizeEv(&wrapping) == 8,
+        "storage that ends at the last address is accepted");
+    _ZN3sce2np7RingBuf7DestroyEv(&wrapping);
+
+    std::uint8_t ringStorage[8] = {};
+    const auto offsetOf = [&](std::uintptr_t offset) {
+        return reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(ringStorage) + offset);
+    };
+    NpRingBuf corrupted {};
+    _ZN3sce2np7RingBufC1Ev(&corrupted);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&corrupted, ringStorage, sizeof(ringStorage)) == 0,
+        "a ring buffer takes storage for the pointer checks");
+    corrupted.writePointer = offsetOf(9);
+    std::size_t corruptedBlock = 77;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.writePointer == offsetOf(9),
+        "a write pointer past the storage is refused before a block is handed out");
+    corrupted.readPointer = offsetOf(9);
+    corrupted.writePointer = ringStorage;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.readPointer == offsetOf(9) && corrupted.writePointer == ringStorage,
+        "a write block that would pass the storage is refused before a block is handed out");
     sceNpMemoryHeapDestroy(&memoryHeap);
 }
 
