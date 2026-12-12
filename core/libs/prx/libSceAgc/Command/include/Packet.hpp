@@ -7,10 +7,23 @@
 
 namespace Agc::Command {
 
+class CommandBufferAllocationScope {
+public:
+    explicit CommandBufferAllocationScope(const CommandBuffer* buffer);
+    ~CommandBufferAllocationScope();
+
+    CommandBufferAllocationScope(const CommandBufferAllocationScope&) = delete;
+    CommandBufferAllocationScope& operator=(const CommandBufferAllocationScope&) = delete;
+
+private:
+    const CommandBuffer* buffer;
+};
+
 void Require(bool condition, const char* function, const char* reason);
 void CheckBits(std::uint64_t value, std::uint64_t mask, const char* function);
 void CheckAddress(std::uint64_t address, std::uint32_t alignment, const char* function);
 std::uint32_t Header(std::uint32_t opcode, std::uint32_t count, std::uint32_t flags = 0);
+std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function);
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function);
 std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t required, std::uint32_t count, const char* function);
 std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* function);
