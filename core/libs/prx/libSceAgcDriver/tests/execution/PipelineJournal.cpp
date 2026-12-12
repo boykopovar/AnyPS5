@@ -969,6 +969,57 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
+constexpr std::uint32_t JournalFormat = 24u;
+
+std::uint64_t ReplayedRecords(const Totals& before, const Totals& after) {
+    return (after.journal.replayedCompute - before.journal.replayedCompute) + (after.journal.replayedGraphics - before.journal.replayedGraphics) + (after.journal.replayPresent - before.journal.replayPresent) + (after.journal.replayRejected - before.journal.replayRejected);
+}
+
+void FormatNumberTests() {
+    using namespace NarrowConstantStoreFixture;
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device for the format number test could not be opened");
+        device->WaitForPipelineJournalReplay();
+        const auto code = ComputeCode(13);
+        const auto result = CompileCompute(*device, code, words, 32);
+        device->Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    std::vector<char> original;
+    {
+        std::ifstream input(path, std::ios::binary);
+        original.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    }
+    Require(original.size() >= JournalHeaderBytes, "the journal has no header");
+    std::uint32_t written = 0;
+    std::memcpy(&written, original.data() + 4, sizeof(written));
+    Require(written == JournalFormat, "the journal is written as format " + std::to_string(written) + ", expected " + std::to_string(JournalFormat));
+    for (const std::uint32_t format : {19u, 20u, 21u, 22u, 23u, 25u, JournalFormat}) {
+        auto patched = original;
+        std::memcpy(patched.data() + 4, &format, sizeof(format));
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out.write(patched.data(), static_cast<std::streamsize>(patched.size()));
+            out.flush();
+            Require(!out.fail(), "the patched journal could not be written");
+        }
+        const auto before = Snapshot();
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "the device for the format number replay could not be opened");
+            device->WaitForPipelineJournalReplay();
+            const auto replayed = ReplayedRecords(before, Snapshot());
+            if (format == JournalFormat) Require(replayed != 0, "a journal of the current format was not replayed");
+            else Require(replayed == 0, "a journal stamped format " + std::to_string(format) + " was replayed with " + std::to_string(replayed) + " records");
+        }
+    }
+}
+
 std::uint64_t PeakResidentBytes() {
 #ifdef _WIN32
     PROCESS_MEMORY_COUNTERS counters{};
@@ -1327,6 +1378,7 @@ int main(int argc, char** argv) {
         EvictionKeepsPendingModules();
         OversizedRecordKeepsTheJournal();
         HeldModuleTests();
+        FormatNumberTests();
         std::puts("pipeline journal record and replay passed");
         return 0;
     } catch (const std::exception& error) {
