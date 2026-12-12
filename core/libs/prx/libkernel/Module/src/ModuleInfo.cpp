@@ -12,6 +12,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Module/EhFrame.hpp"
@@ -38,6 +39,7 @@
 #endif
 
 extern "C" std::int32_t ModuleIdForImage_nid_no_patch(const void* native);
+
 extern "C" bool ModuleHandleNamesImage_nid_no_patch(std::int32_t handle, const void* native);
 
 namespace {
@@ -287,7 +289,7 @@ void Fill(const dl_phdr_info& image, TInfo& info) {
     for (std::uint16_t i = 0; i < image.dlpi_phnum; ++i) {
         const auto& header = image.dlpi_phdr[i];
         const std::uintptr_t address = image.dlpi_addr + header.p_vaddr;
-        if (header.p_type == PT_LOAD && info.segment_count < std::size(info.segments)) {
+        if (header.p_type == PT_LOAD && !IsPageZeroAlias(image, header) && info.segment_count < std::size(info.segments)) {
             auto& segment = info.segments[info.segment_count++];
             segment.address = address;
             segment.size = ToU32(header.p_memsz, "segment size");
@@ -329,7 +331,7 @@ int CollectGuestImage(dl_phdr_info* image, std::size_t, void* data) {
     if (!name.empty() && !name.ends_with(".prx")) return 0;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD) continue;
+        if (header.p_type != PT_LOAD || IsPageZeroAlias(*image, header)) continue;
         static_cast<std::vector<std::uintptr_t>*>(data)->push_back(image->dlpi_addr + header.p_vaddr);
         return 0;
     }
@@ -356,7 +358,7 @@ int AddGuestSegmentBytes(dl_phdr_info* image, std::size_t, void* data) {
     constexpr auto allAccess = PF_R | PF_W | PF_X;
     for (std::uint16_t i = 0; i < image->dlpi_phnum; ++i) {
         const auto& header = image->dlpi_phdr[i];
-        if (header.p_type != PT_LOAD || header.p_offset == 0 || (header.p_flags & allAccess) == allAccess) continue;
+        if (header.p_type != PT_LOAD || header.p_offset == 0 || IsPageZeroAlias(*image, header) || (header.p_flags & allAccess) == allAccess) continue;
         *static_cast<std::uint64_t*>(data) += PageSpan(header.p_vaddr, header.p_memsz);
     }
     return 0;

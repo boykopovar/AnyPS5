@@ -13,6 +13,7 @@
 #include <source_location>
 #include <string>
 #include <vector>
+#include "prx/libc/include/PageZeroAlias.hpp"
 #ifdef __APPLE__
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
@@ -239,4 +240,20 @@ int main(int argc, char** argv) {
     else Require(fresh.eh_frame_addr == 0);
     Require(dlclose_nid_postfix(reloaded) == 0);
     Require(sceKernelGetExecutableModuleHandle() == self.id);
+#if !defined(_WIN32) && !defined(__APPLE__)
+    {
+        ElfW(Phdr) phdrs[4]{};
+        phdrs[0].p_type = PT_LOAD; phdrs[0].p_offset = 0x1000; phdrs[0].p_vaddr = 0; phdrs[0].p_memsz = 0x1000;
+        phdrs[1].p_type = PT_LOAD; phdrs[1].p_offset = 0x1000; phdrs[1].p_vaddr = 0x400000;
+        phdrs[2].p_type = PT_LOAD; phdrs[2].p_offset = 0x3000; phdrs[2].p_vaddr = 0x401000;
+        phdrs[3].p_type = PT_LOAD; phdrs[3].p_offset = 0x5000; phdrs[3].p_vaddr = 0;
+        const dl_phdr_info aliasedImage{0, "", phdrs, 4};
+        Require(IsPageZeroAlias(aliasedImage, phdrs[0]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[1]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[2]));
+        Require(!IsPageZeroAlias(aliasedImage, phdrs[3]));
+        const dl_phdr_info plainImage{0, "", &phdrs[1], 2};
+        Require(!IsPageZeroAlias(plainImage, phdrs[1]) && !IsPageZeroAlias(plainImage, phdrs[2]));
+    }
+#endif
 }

@@ -43,6 +43,8 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
+           "  --linux-page-zero-alias        Linux: when the input's lowest PT_LOAD has p_vaddr 0 and the image is\n"
+           "                                 rebased to a non-zero fixed base, map one page of it at address 0 too.\n"
            "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"
            "Patches:\n"
@@ -78,7 +80,7 @@ namespace {
 
 constexpr std::string_view kVerifyRejectedOptions[] = {
     "--dry-run", "--dry-run-json",
-    "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
+    "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--linux-page-zero-alias", "--macos-fixed-base",
     "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
     "--rosetta-report-host-features",
     "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
@@ -145,6 +147,8 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).starts_with("--"))
                 throw std::runtime_error("--linux-fixed-base requires an address");
             args.linuxFixedBase = ParseFixedBase(argv[++i], 0x10000, "--linux-fixed-base requires a 64 KiB-aligned address from 0x10000 through 0x7fffffff0000");
+        } else if (arg == "--linux-page-zero-alias") {
+            args.linuxPageZeroAlias = true;
         } else if (arg == "--macos-fixed-base") {
             if (args.macosFixedBase) throw std::runtime_error("--macos-fixed-base cannot be repeated");
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).starts_with("--"))
@@ -303,6 +307,8 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--linux-fixed-base cannot be used with --windows or --macos");
     if (args.linuxFixedBase && args.lazyBinding)
         throw std::runtime_error("--linux-fixed-base conflicts with --lazy-binding");
+    if (args.linuxPageZeroAlias && (args.toWindows || args.toMacos))
+        throw std::runtime_error("--linux-page-zero-alias cannot be used with --windows or --macos");
     if (args.omitUnavailableDependencies && (args.toWindows || args.toMacos))
         throw std::runtime_error("--omit-unavailable-dependencies cannot be used with --windows or --macos");
     if (args.macosFixedBase && !args.toMacos)

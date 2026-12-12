@@ -58,14 +58,16 @@ Domain::ProgramHeader Load(const std::uint64_t offset, const std::uint64_t vaddr
     return {1, flags, offset, vaddr, vaddr, fileSize, memorySize, alignment};
 }
 
-Elfpatcher::Linux::LinuxElfPatcher Patcher(const std::optional<std::uint64_t> fixedBase = std::nullopt) {
+Elfpatcher::Linux::LinuxElfPatcher Patcher(const std::optional<std::uint64_t> fixedBase = std::nullopt, const bool pageZeroAlias = false) {
     const auto byteWriter = std::make_shared<Io::ByteWriter>();
     return Elfpatcher::Linux::LinuxElfPatcher(
         std::make_shared<Elfpatcher::EntryStubBuilder>(),
         std::make_shared<Elfpatcher::ProgramHeaderLayoutBuilder>(std::make_shared<Elfpatcher::SegmentFilter>(), byteWriter),
         std::make_shared<Elfpatcher::SectionHeaderTableBuilder>(byteWriter),
         byteWriter,
-        fixedBase);
+        fixedBase,
+        false,
+        pageZeroAlias);
 }
 
 std::vector<Domain::ProgramHeader> OutputLoads(const Bytes& output) {
@@ -404,7 +406,7 @@ void CongruentLargeAlignmentOnASharedPage() {
     const auto loads = OutputLoads(output);
     const auto headerBlock = std::find_if(loads.begin(), loads.end(), [](const Domain::ProgramHeader& load) { return load.Offset == 0; });
     Require(headerBlock != loads.end() && headerBlock->Alignment == 0x4000 && headerBlock->MappedAddress % 0x4000 == 0, "the header block does not carry the moved segment's alignment");
-    const auto fixed = Patcher(0x400000).Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    const auto fixed = Patcher(0x400000, true).Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
     Require(MaximumAlignment(fixed) == 0x4000, "the largest PT_LOAD alignment at a fixed base fell to " + std::to_string(MaximumAlignment(fixed)));
 }
 
@@ -499,6 +501,48 @@ void LoadRangeOverflowIsRefused() {
     Require(refused, "a PT_LOAD whose memory range wraps the address space was accepted");
 }
 
+void PageZeroAliasAtAFixedBase() {
+    auto source = Fixture(0x3000);
+    std::fill(source.begin() + 0x1000, source.begin() + 0x1100, std::uint8_t{0xAA});
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0x1000, 0x0, 0x1c00, 0x1c00, 1),
+        Load(0x2c00, 0x2c00, 0x300, 0x300, 6),
+    };
+    const auto fixed = Patcher(0x400000, true).Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    const auto loads = OutputLoads(fixed);
+    const auto alias = std::find_if(loads.begin(), loads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; });
+    Require(alias != loads.end(), "a fixed-base image whose lowest load lies at address 0 lost page 0");
+    Require(alias->Offset == 0x1000 && alias->FileSize == kPage && alias->MemorySize == kPage, "the page-0 alias is not the first page of the lowest segment");
+    const auto rebased = std::find_if(loads.begin(), loads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0x400000; });
+    Require(rebased != loads.end() && rebased->FileSize == 0x1c00, "the lowest segment was not rebased to the fixed base");
+    Require(std::count_if(loads.begin(), loads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; }) == 1, "page 0 is aliased more than once");
+    const auto unflaggedLoads = OutputLoads(Patcher(0x400000).Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {}));
+    Require(std::none_of(unflaggedLoads.begin(), unflaggedLoads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; }), "page 0 was aliased without the flag");
+    const auto plain = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    const auto plainLoads = OutputLoads(plain);
+    Require(std::count_if(plainLoads.begin(), plainLoads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; }) == 1, "the page-0 alias appeared without a fixed base");
+
+    auto shifted = Fixture(0x3000);
+    std::fill(shifted.begin() + 0x400, shifted.begin() + 0x500, std::uint8_t{0xAA});
+    const std::vector<Domain::ProgramHeader> nonzeroBaseHeaders{
+        Load(0x400, 0x400, 0x1c00, 0x1c00, 5),
+        Load(0x2c00, 0x2c00, 0x300, 0x300, 6),
+    };
+    const auto nonzero = Patcher(0x400000, true).Patch(shifted, nonzeroBaseHeaders, {}, 0, "$ORIGIN/libs", false, false, {});
+    const auto nonzeroLoads = OutputLoads(nonzero);
+    Require(std::none_of(nonzeroLoads.begin(), nonzeroLoads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; }), "page 0 was aliased for an image that does not load there");
+
+    auto shortSegment = Fixture(0x3000);
+    std::fill(shortSegment.begin() + 0x1000, shortSegment.begin() + 0x1100, std::uint8_t{0xAA});
+    const std::vector<Domain::ProgramHeader> shortHeaders{
+        Load(0x1000, 0x0, 0x500, 0x1c00, 1),
+        Load(0x2c00, 0x2c00, 0x300, 0x300, 6),
+    };
+    const auto shortLoads = OutputLoads(Patcher(0x400000, true).Patch(shortSegment, shortHeaders, {}, 0, "$ORIGIN/libs", false, false, {}));
+    const auto shortAlias = std::find_if(shortLoads.begin(), shortLoads.end(), [](const Domain::ProgramHeader& load) { return load.MappedAddress == 0; });
+    Require(shortAlias != shortLoads.end() && shortAlias->Offset == 0x1000 && shortAlias->FileSize == 0x500 && shortAlias->MemorySize == kPage, "the alias of a segment shorter than a page is not the first page of that segment");
+}
+
 }
 
 int main() {
@@ -523,6 +567,7 @@ int main() {
         LargeAlignmentAtAFixedBaseIsRefused();
         RelocationIntoAReadOnlyOwnerIsRefused();
         LoadRangeOverflowIsRefused();
+        PageZeroAliasAtAFixedBase();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

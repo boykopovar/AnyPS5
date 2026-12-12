@@ -8,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/PageZeroAlias.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -876,16 +877,10 @@ void ForgetInaccessiblePages(std::uintptr_t address, std::size_t bytes) {
 
 #ifdef __linux__
 int mainImageExtent(dl_phdr_info* info, std::size_t, void* data) {
-    constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
     auto& span = *static_cast<PageSpan*>(data);
     std::uintptr_t first = std::numeric_limits<std::uintptr_t>::max();
     std::uintptr_t last = 0;
-    for (int index = 0; index < info->dlpi_phnum; ++index) {
-        const auto& header = info->dlpi_phdr[index];
-        if (header.p_type != PT_LOAD || header.p_memsz == 0) continue;
-        first = std::min(first, static_cast<std::uintptr_t>(info->dlpi_addr + header.p_vaddr) & ~mask);
-        last = std::max(last, static_cast<std::uintptr_t>(info->dlpi_addr + header.p_vaddr + header.p_memsz + mask) & ~mask);
-    }
+    MergeGuestImageExtent(*info, first, last);
     if (first < last) {
         span.base = first;
         span.size = static_cast<std::size_t>(last - first);
@@ -1349,6 +1344,18 @@ Commitment DescribeCommitted(std::uint64_t address, std::size_t bytes, bool writ
 std::vector<std::pair<std::uint64_t, std::uint64_t>> CommittedRanges(std::uint64_t address, std::size_t bytes, bool writable) {
     return DescribeCommitted(address, bytes, writable).ranges;
 }
+
+#ifdef __linux__
+void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std::uintptr_t& last) noexcept {
+    constexpr auto mask = static_cast<std::uintptr_t>(PageBytes - 1);
+    for (int index = 0; index < image.dlpi_phnum; ++index) {
+        const auto& header = image.dlpi_phdr[index];
+        if (header.p_type != PT_LOAD || header.p_memsz == 0 || IsPageZeroAlias(image, header)) continue;
+        first = std::min(first, static_cast<std::uintptr_t>(image.dlpi_addr + header.p_vaddr) & ~mask);
+        last = std::max(last, static_cast<std::uintptr_t>(image.dlpi_addr + header.p_vaddr + header.p_memsz + mask) & ~mask);
+    }
+}
+#endif
 
 namespace {
 
