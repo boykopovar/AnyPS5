@@ -49,6 +49,7 @@ struct BindlessPrepared {
     std::optional<DeviceImageValue> settled;
     std::string refusal;
     bool permanent = false;
+    std::uint64_t mappingSerial = 0;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
@@ -172,7 +173,7 @@ public:
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
-    void StopWorker();
+    void StopWorker(bool wait = false);
     bool WorkerRunning() const;
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
@@ -185,6 +186,7 @@ public:
     void Revalidate(Recorder& recorder);
     std::optional<DeviceImageValue> Find(const DeviceImageKeys::Key& key) const;
     std::shared_ptr<void> Owner(const DeviceImageKeys::Key& key) const;
+    VkImageView ImageSlotView(std::uint32_t slot) const;
     std::optional<std::string> Rejection(std::uint32_t fault) const;
     Counts Totals() const;
     std::string TakeFrameLine(std::uint64_t oldPathNanoseconds);
@@ -198,6 +200,7 @@ private:
         std::vector<std::uint32_t> words;
         std::vector<std::uint64_t> pageGenerations;
         std::uint64_t oldest = 0;
+        std::uint64_t readMapping = 0;
         std::uint64_t firstPage = 0;
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
@@ -206,7 +209,7 @@ private:
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
-        std::uint64_t registeredAt = 0;
+        std::uint64_t registeredFrame = 0;
         std::uint64_t primerNanoseconds = 0;
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;
@@ -217,6 +220,7 @@ private:
         BindlessResolution resolution;
         std::uint64_t lastUsed = 0;
         std::uint64_t createdFrame = 0;
+        bool gpuDerived = false;
     };
     struct SlotRef {
         std::uint32_t slot = 0;
@@ -232,28 +236,32 @@ private:
     using Lock = std::unique_lock<std::mutex>;
 
     void workerLoop();
+    void prepareTable(Tracked& table, Lock& lock);
     void readTable(Tracked& table);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
-    void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder);
-    void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed);
+    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool gpuDerived = false);
+    void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
+    void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
-    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout);
-    std::uint32_t acquireSampler(VkSampler sampler);
+    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
+    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
+    void ensureSlot(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
+    void holdOwner(const BindlessResolution& resolution);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool keepRecent, std::optional<DescriptorHeap::Array> needSlot = std::nullopt, bool reachable = false);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
+    void prepareMisses(Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
@@ -269,12 +277,14 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::map<std::uint64_t, Tracked> tables;
+    std::span<const std::uint64_t> serving;
     std::size_t preparedTables = 0;
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;
+    std::vector<DeviceImageMiss> missRetry;
     std::vector<BindlessPrepared> missPending;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
-    std::map<VkImageView, SlotRef> imageSlots;
+    std::map<std::pair<VkImageView, VkImageLayout>, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
     std::map<const void*, OwnerRef> owners;
     std::set<DeviceImageKeys::Key> retiring;

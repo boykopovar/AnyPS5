@@ -3760,9 +3760,18 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     // A queued DCC key store over memory the draw writes or reads in place (unknown for an
     // address-based build), or over its GPU-side records, lands before it, as before a dispatch
     // (VulkanDevice::dispatch); the flush ends an open pass, so it comes before the decision.
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> bindlessReads;
+    if (recorder->HasQueuedKeyStores() || recorder->HasQueuedStores()) {
+        for (const auto& shader : shaders) {
+            if (!shader.program->bindlessHeap) continue;
+            const auto ranges = BindlessReadableRanges(*shader.program);
+            bindlessReads.insert(bindlessReads.end(), ranges.begin(), ranges.end());
+        }
+    }
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
         const auto bytes = static_cast<std::size_t>(end - begin);
         if (resources.WritesOverlap(begin, bytes) || resources.ReadsOverlap(begin, bytes)) return true;
+        if (std::ranges::any_of(bindlessReads, [&](const auto& range) { return range.first < end && begin < range.first + range.second; })) return true;
         if (!gpuIndirect) return false;
         return (begin < args->arguments + args->RangeBytes() && args->arguments < end) || (args->countIndirect && begin < args->countAddress + 4 && args->countAddress < end);
     };
@@ -3842,7 +3851,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         passWrites = hazardWrites;
         passWriteOnly = writeOnly;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly, heap};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
@@ -5518,8 +5527,13 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     std::shared_ptr<void> heldRing;
     if (heap) {
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
-        if (!recorded) heldRing = context.bindlessTable->HoldRing();
+        if (!recorded) {
+            heldRing = context.bindlessTable->HoldRing();
+            recorder->Sync();
+        }
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
@@ -5847,12 +5861,9 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     if (draw.indexCount == 0 || draw.instanceCount == 0) return;
     const auto& tessellation = *state.stages.tessellation;
     const auto& geometry = *state.stages.tessellationGeometry;
-    std::vector<CompiledShader> first;
-    std::vector<CompiledShader> second;
-    for (const auto& shader : shaders) {
-        if (shader.stage != Stage::Mesh && shader.stage != Stage::Fragment) first.push_back(shader);
-        if (shader.stage == Stage::Mesh || shader.stage == Stage::Fragment) second.push_back(shader);
-    }
+    const auto passes = TessellationGeometryPasses(shaders);
+    const auto& first = passes[0];
+    const auto& second = passes[1];
     Require(second.size() == 2u && second.front().stage == Stage::Mesh && std::ranges::count_if(first, [](const CompiledShader& shader) { return shader.stage == Stage::Geometry; }) == 1, "tessellation followed by a geometry stage needs its capture and mesh stages");
     const auto patches = static_cast<std::uint64_t>(draw.indexCount / tessellation.inputControlPoints);
     const auto level = static_cast<std::uint64_t>(std::ceil(std::clamp(state.stages.maxTessellationLevel, 1.0f, 64.0f))) + 1u;

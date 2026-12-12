@@ -647,6 +647,8 @@ int BindlessSwitchTests() {
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const auto code = ComputeCode(0);
+    SetEnvironment("APS5_PIPELINE_JOURNAL_ENTRIES", "1");
+    SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", "1");
     SetEnvironment("APS5_BINDLESS_IMAGES", "1");
     {
         const auto device = OpenVulkanTestDevice();

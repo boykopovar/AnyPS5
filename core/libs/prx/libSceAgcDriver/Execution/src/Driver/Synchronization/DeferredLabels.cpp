@@ -301,6 +301,19 @@ Driver::RecaptureScope::~RecaptureScope() {
     Recapturing::Set(false);
 }
 
+bool& Driver::specializedImageSelectors() {
+    thread_local bool specialized = false;
+    return specialized;
+}
+
+Driver::SpecializedSelectorsScope::SpecializedSelectorsScope() : previous(specializedImageSelectors()) {
+    specializedImageSelectors() = true;
+}
+
+Driver::SpecializedSelectorsScope::~SpecializedSelectorsScope() {
+    specializedImageSelectors() = previous;
+}
+
 void Driver::noteQueuedLabels(std::uint32_t queue) {
     static const bool installed = (Graphics::Recorder::SetQueuedLabelRecorder(&Driver::recordQueuedLabelsFromHook), true);
     (void)installed;
