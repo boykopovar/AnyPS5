@@ -302,6 +302,10 @@ public:
         else append({scope, stage, begin, length, TraceBatchTag});
     }
 
+    void AddBatchDetail(const char* scope, const char* stage, Clock::time_point begin, Clock::time_point end, std::uint64_t batch) {
+        if (batch != 0 && buffering.load(std::memory_order_relaxed)) append({scope, stage, begin, end - begin, batch});
+    }
+
     void Count(const char* scope, std::uint64_t amount = 1) {
         if (amount != 0) account(scope, nullptr, {}, amount);
     }
@@ -537,7 +541,7 @@ private:
 };
 
 struct TraceGpuRange {
-    const char* name;
+    std::string name;
     double beginNs;
     double endNs;
     std::uint64_t batch = 0;
@@ -690,7 +694,7 @@ public:
             const auto begin = map(range.beginNs);
             const auto end = map(range.endNs);
             if (end <= begin || begin < origin) continue;
-            slices.push_back({range.name, nullptr, begin, end - begin, range.batch});
+            slices.push_back({range.name.c_str(), nullptr, begin, end - begin, range.batch});
         }
         return slices;
     }
@@ -1050,7 +1054,11 @@ public:
     static void BindThread(const char* name, std::size_t capacity = TraceThread::DefaultCapacity);
     static void Present(std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
-    static void GpuRange(const char* name, double beginNs, double endNs, std::uint64_t batch = 0);
+    static void GpuRange(std::string_view name, double beginNs, double endNs, std::uint64_t batch = 0);
+
+    static bool CapturingEvents() {
+        return buffering.load(std::memory_order_relaxed);
+    }
 
     static bool Recording() {
         return AgcDriverTraceRecording_nid_postfix();
