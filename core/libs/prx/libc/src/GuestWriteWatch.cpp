@@ -2250,7 +2250,13 @@ private:
         }
         if (taken.empty()) return;
         const auto resolver = _resolver.load(std::memory_order_acquire);
-        for (const auto& [first, last] : taken) resolver(first, last);
+        std::size_t stored = 0;
+        try {
+            for (; stored < taken.size(); ++stored) resolver(taken[stored].first, taken[stored].second);
+        } catch (...) {
+            abandon(batch, taken, stored);
+            throw;
+        }
         const std::lock_guard lock(_lock);
         std::vector<Trap> resolved;
         for (auto it = _traps.begin(); it != _traps.end();) {
@@ -2262,6 +2268,40 @@ private:
             }
         }
         for (const auto& trap : resolved) restore(trap);
+    }
+
+    void abandon(std::uint64_t batch, const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& taken, std::size_t stored) noexcept {
+        const std::lock_guard lock(_lock);
+        const auto storedEnd = taken.begin() + static_cast<std::ptrdiff_t>(stored);
+        for (auto it = _traps.begin(); it != _traps.end();) {
+            if (it->batch != batch) {
+                ++it;
+                continue;
+            }
+            if (std::find(taken.begin(), storedEnd, std::pair{it->begin, it->end}) != storedEnd) {
+                const auto removed = std::move(*it);
+                it = _traps.erase(it);
+                restore(removed);
+                continue;
+            }
+            for (std::size_t page = 0; page < it->open.size(); ++page) {
+                if (it->open[page] == 0) continue;
+                closeAgain(it->first + page * PageBytes);
+                it->open[page] = 0;
+            }
+            it->owner = 0;
+            it->batch = 0;
+            ++it;
+        }
+        ++_generation;
+    }
+
+    static void closeAgain(std::uintptr_t page) noexcept {
+        if (protect(page, page + PageBytes, PAGE_NOACCESS)) return;
+        MEMORY_BASIC_INFORMATION memory{};
+        if (VirtualQuery(reinterpret_cast<const void*>(page), &memory, sizeof(memory)) == sizeof(memory) && (memory.State != MEM_COMMIT || memory.Protect == PAGE_NOACCESS)) return;
+        std::fprintf(stderr, "read traps: cannot close page %p again after a failed resolution\n", reinterpret_cast<void*>(page));
+        std::abort();
     }
 
     void waitForResolving(std::uintptr_t begin, std::uintptr_t end) {

@@ -892,6 +892,167 @@ def markdown_intervals(result):
     return "\n".join(lines) + "\n"
 
 
+def positive_budget(value):
+    budget = float(value)
+    if not math.isfinite(budget) or not 0 < budget < 1e300:
+        raise argparse.ArgumentTypeError("frame budget must be positive and finite below 1e300")
+    return budget
+
+
+def hitch_runs(frames, budget, top):
+    runs = []
+    slow = 0
+    current = None
+    for _, begin, end, present in frames:
+        duration = (end - begin) / 1000
+        if duration <= budget:
+            current = None
+            continue
+        slow += 1
+        if current is None:
+            current = {"first": present, "at_ms": begin / 1000, "frames": 0, "excess_ms": 0, "peak_ms": 0}
+            runs.append(current)
+        current["last"] = present
+        current["frames"] += 1
+        current["peak_ms"] = max(current["peak_ms"], duration)
+        current["excess_ms"] += duration - budget
+    return {"over_budget": slow, "runs": len(runs),
+            "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
+
+
+def exclusive_segments(tid, slices, begin, end):
+    active = {}
+    finishes = []
+    waiting = 0
+    source = iter(enumerate(slices))
+    upcoming = next(source, None)
+    while finishes or upcoming:
+        start = upcoming[1][0] if upcoming else math.inf
+        now = min(start, finishes[0][0] if finishes else math.inf)
+        if now >= end:
+            break
+        while finishes and finishes[0][0] <= now:
+            _, index = heapq.heappop(finishes)
+            waiting -= is_wait(active.pop(index))
+        while upcoming and upcoming[1][0] == now:
+            index, (_, duration, name, _, _) = upcoming
+            finish = now + duration
+            if finish > max(now, begin):
+                active[index] = name
+                waiting += is_wait(name)
+                heapq.heappush(finishes, (finish, index))
+            upcoming = next(source, None)
+        if now >= begin or active:
+            name = active[next(reversed(active))] if active else None
+            yield max(begin, now), tid, name, bool(waiting)
+    if active:
+        yield end, tid, None, False
+
+
+def phase_deltas(trace, costs, counts, top):
+    entries = []
+    for (tid, name, waiting), values in costs.items():
+        normal, slow = [value / count / 1000 if count else None for value, count in zip(values, counts)]
+        entries.append({"thread": trace.name(tid), "tid": tid, "name": name, "wait": waiting,
+                        "within_ms": normal, "over_ms": slow,
+                        "delta_ms": slow - normal if all(counts) else None})
+    metric = "delta_ms" if all(counts) else "over_ms" if counts[1] else "within_ms"
+    return heapq.nlargest(top, entries, key=lambda item: item[metric])
+
+
+def wait_context(trace, waits, top):
+    return [{"thread": trace.name(tid), "tid": tid, "name": name, "ms": sum(values) / 1000,
+             "gpu_ms": values[0] / 1000, "other_cpu_only_ms": values[1] / 1000,
+             "neither_ms": values[2] / 1000}
+            for (tid, name), values in heapq.nlargest(top, waits.items(), key=lambda item: sum(item[1]))]
+
+
+def concurrency_times(trace, frames, budget, top):
+    begin, end = frames[0][1], frames[-1][2]
+    streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
+    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    streams.append(boundaries)
+    streams.append(iter([(end, None, None, False)]))
+    clocks = [0.0, 0.0]
+    context = [0.0, 0.0, 0.0]
+    counts = [0, 0]
+    costs = collections.defaultdict(lambda: [0.0, 0.0])
+    waits = collections.defaultdict(lambda: [0.0, 0.0, 0.0])
+    overlap = collections.Counter()
+    active = {}
+    busy = gpu = 0
+    previous = begin
+    slow = False
+    for now, tid, name, flag in heapq.merge(*streams, key=lambda event: event[0]):
+        span = now - previous
+        if span:
+            clocks[slow] += span
+            context[0 if gpu else 1 if busy else 2] += span
+            overlap[slow, busy, bool(gpu)] += span
+        previous = now
+        if tid is None:
+            if now < end:
+                slow = flag
+                counts[slow] += 1
+            continue
+        if tid in active:
+            label, waiting, device, baseline, prior = active.pop(tid)
+            gpu -= device
+            busy -= not device and not waiting
+            if clocks != baseline:
+                totals = costs[tid, label, waiting]
+                for index in range(2):
+                    totals[index] += clocks[index] - baseline[index]
+                if waiting:
+                    totals = waits[tid, label]
+                    for index in range(3):
+                        totals[index] += context[index] - prior[index]
+        if name is not None:
+            device = trace.name(tid) == "gpu"
+            waiting = flag and not device
+            active[tid] = (name, waiting, device, clocks.copy(), context.copy())
+            gpu += device
+            busy += not device and not waiting
+    return {"concurrency": [{"over": over, "busy_threads": workers, "gpu": device, "ms": span / 1000}
+                            for (over, workers, device), span in sorted(overlap.items())],
+            "phases": phase_deltas(trace, costs, counts, top), "waits": wait_context(trace, waits, top)}
+
+
+def frame_diagnostics(trace, end, budget, top):
+    frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
+    if not frames:
+        raise ValueError("--budget-ms needs at least one positive frame interval")
+    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
+            **concurrency_times(trace, frames, budget, top)}
+
+
+def diagnostic_markdown(report):
+    lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             "Only retained slices are measured. Gaps do not establish idle time.", ""]
+    for run in report["hitches"]:
+        lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
+                     f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
+    sections = [
+        ("Exclusive ms per frame", report["phases"],
+         ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
+        ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms")),
+        ("Wait time by concurrent activity (GPU takes priority)", report["waits"],
+         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms"))]
+    for title, rows, fields in sections:
+        lines.extend(["", f"### {title}", ""])
+        if rows:
+            lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
+                          "|" + "---|" * len(fields)])
+            for row in rows:
+                values = [row[field] for field in fields]
+                lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
+                                               else table_cell(value) for value in values) + " |")
+        else:
+            lines.append("No rows to display.")
+    return "\n".join(lines) + "\n"
+
+
 def nonnegative_integer(value):
     number = int(value)
     if number < 0:
@@ -912,8 +1073,11 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame budget overruns")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
+    if options.budget_ms is not None and interval_input:
+        parser.error("--budget-ms requires an event trace")
     if options.summary and interval_input:
         parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
@@ -951,7 +1115,12 @@ def main(arguments=None):
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
+        if options.budget_ms is not None:
+            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
+        if not options.json and "diagnostics" in result:
+            output += diagnostic_markdown(result["diagnostics"])
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
     sys.stdout.write(output)

@@ -801,6 +801,8 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
 int APS5_VABI _sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous);
 int APS5_VABI raise_nid_postfix(int guest);
 int APS5_VABI kill_nid_postfix(int pid, int guest);
+int APS5_VABI GuestSigqueue_nid_no_patch(int pid, int guest, void* value);
+int APS5_VABI sigqueue_nid_disambig1_nid_postfix(int pid, int guest, void* value);
 int APS5_VABI killpg_nid_postfix(int pgrp, int guest);
 int APS5_VABI pthread_kill_nid_postfix(Pthread thread, int guest);
 int APS5_VABI sigaltstack_nid_postfix(const GuestStack* stack, GuestStack* previous);

@@ -3454,6 +3454,27 @@ static void CheckAcoshfMsunBoundaries() {
 
 }
 
+static void CheckCoshfTinyFlags() {
+    for (const std::uint32_t magnitude : {0x00000001u, 0x007fffffu, 0x00800000u, 0x0f000000u, 0x32ffffffu, 0x33000000u, 0x34000000u, 0x35400000u, 0x39000000u, 0x397fffffu}) {
+        for (const std::uint32_t sign : {0u, 0x80000000u}) {
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(magnitude | sign))) == 0x3f800000u);
+            Require(((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x20);
+            Require(*__error_nid_postfix() == 0);
+        }
+    }
+    for (const float zero : {0.0f, -0.0f}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        Require(coshf_nid_postfix(zero) == 1.0f);
+        Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
 static void CheckCoshfMsunBoundaries() {
     static constexpr struct {
         std::uint32_t input;
@@ -4607,6 +4628,33 @@ static void CheckTrueGammaRounding() {
             _mm_setcsr(saved);
             Require(std::bit_cast<std::uint64_t>(result) == sample.results[mode]);
             Require((status & 0x3fu) == sample.flags[mode]);
+            Require(errno == 37);
+        }
+    }
+    constexpr struct {
+        float argument;
+        std::uint32_t results[4];
+        unsigned flags;
+    } floatCases[] = {
+        {3.0f, {0x40000000u, 0x40000000u, 0x40000001u, 0x40000000u}, 0x20},
+        {6.0f, {0x42f00000u, 0x42efffffu, 0x42f00001u, 0x42f00000u}, 0x20},
+        {85.0f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.625f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.62999f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.63f, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}, 0x04},
+        {-170.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-188.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-189.5f, {0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u}, 0x30},
+    };
+    for (const auto& sample : floatCases) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            errno = 37;
+            _mm_setcsr(0x1f80u | (mode << 13));
+            const float result = tgammaf_nid_postfix(sample.argument);
+            const unsigned status = _mm_getcsr();
+            _mm_setcsr(saved);
+            Require(std::bit_cast<std::uint32_t>(result) == sample.results[mode]);
+            Require((status & 0x3fu) == sample.flags);
             Require(errno == 37);
         }
     }
@@ -6182,6 +6230,7 @@ int main() {
     CheckAcoshfDomainEnvironment();
     CheckAcoshfMsunBoundaries();
     CheckCoshfMsunBoundaries();
+    CheckCoshfTinyFlags();
     CheckExp2fConsoleBits();
     CheckAsinhfMsunBoundaries();
     CheckScaledCosineBits();

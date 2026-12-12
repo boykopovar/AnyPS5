@@ -262,6 +262,7 @@ struct Ngs2Voice {
     std::uint32_t samplerCachedFrames = 4;
     bool samplerStarved = false;
     bool samplerEnded = false;
+    bool pausedAfterDecode = false;
     std::uint32_t pcmRemaining = 0;
     std::vector<Ngs2QueuedCallback> pendingBlockCallbacks;
     std::vector<Ngs2QueuedCallback> dispatchBlockCallbacks;
@@ -275,6 +276,7 @@ struct Ngs2Voice {
     std::uintptr_t queuedTailUserData = 0;
     std::uint32_t queuedTailBytes = 0;
     bool decodePendingAtGrain = false;
+    alignas(std::atomic_ref<bool>::required_alignment) mutable bool pcmCursorPossible = false;
     std::vector<Ngs2PendingControl> pendingControls;
     bool pendingPlay = false;
     std::thread::id controlOwner{};
