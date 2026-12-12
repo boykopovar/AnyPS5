@@ -238,16 +238,18 @@ std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& trac
 }
 
 BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
+    const auto serial = memory->MappingSerial();
     if (Abi::NullDescriptor(key[0], key[1])) {
         BindlessPrepared null;
         null.key = key;
         null.settled = DeviceImageValue{};
+        null.mappingSerial = serial;
         return null;
     }
-    const auto serial = memory->MappingSerial();
     try {
         auto prepared = resolver->Prepare(key);
         prepared.key = key;
+        prepared.mappingSerial = serial;
         return prepared;
     } catch (const BindlessKeyRefusal& error) {
         BindlessPrepared refused;
@@ -648,6 +650,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     const auto commitNanoseconds = Elapsed(started) - prepareNanoseconds;
     lock.lock();
+    if (!permanent && prepared.mappingSerial != memory->MappingSerial()) mappingSerial = prepared.mappingSerial;
     totals.replacePrepareNanoseconds += prepareNanoseconds;
     totals.replaceCommitNanoseconds += commitNanoseconds;
     if (reused) ++totals.earlyUsed;
@@ -726,7 +729,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             auto& item = prepared[index];
             if (entries.contains(item.key)) continue;
             lock.unlock();
-            if (!item.refusal.empty() && !item.permanent && item.mappingSerial != memory->MappingSerial()) item = prepare(item.key);
+            if (!item.permanent && item.mappingSerial != memory->MappingSerial()) item = prepare(item.key);
             BindlessResolution resolution;
             std::string refusal = item.refusal;
             if (refusal.empty()) {
@@ -738,6 +741,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
+            if (!item.permanent && item.mappingSerial != memory->MappingSerial()) mappingSerial = item.mappingSerial;
             if (!refusal.empty()) {
                 resolution = {};
                 resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
