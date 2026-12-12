@@ -577,6 +577,8 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     if (resolution.owner != nullptr) stagedOwners.try_emplace(resolution.owner.get());
     decltype(perUseKeys) stagedPerUse;
     if (resolution.perUse) stagedPerUse.insert(key);
+    decltype(tableSamplerKeys) stagedTableSampler;
+    if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass) stagedTableSampler.insert(key);
     auto value = resolution.value;
     value.slot = acquireImage(resolution.view, resolution.layout, recorder);
     const bool imageFresh = freshImageSlot(resolution.view);
@@ -609,6 +611,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     entries.insert(std::move(entry));
     ++surfaceEpoch;
     if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
+    if (!stagedTableSampler.empty()) tableSamplerKeys.insert(stagedTableSampler.extract(stagedTableSampler.begin()));
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
@@ -617,6 +620,7 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     auto resolution = std::move(found->second.resolution);
     entries.erase(found);
     permanentRefusals.erase(key);
+    tableSamplerKeys.erase(key);
     ++surfaceEpoch;
     if (perUseKeys.erase(key) != 0u) ++perUseEpoch;
     return resolution;
@@ -1034,14 +1038,24 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
         tracked.surfaceKeys.clear();
         tracked.surfaces.clear();
         std::set<DeviceImageKeys::Key> seen;
+        std::set<DeviceImageKeys::Key> images;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        const auto consider = [&](const DeviceImageKeys::Key& key) {
+            if (!seen.insert(key).second) return;
+            const auto found = entries.find(key);
+            if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer) || found->second.resolution.bytes == 0u) return;
+            tracked.surfaceKeys.push_back(key);
+            ranges.emplace_back(found->second.resolution.address, found->second.resolution.address + found->second.resolution.bytes);
+        };
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-            for (const auto& key : recordKeys(tracked, record)) {
-                if (!seen.insert(key).second) continue;
-                const auto found = entries.find(key);
-                if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer) || found->second.resolution.bytes == 0u) continue;
-                tracked.surfaceKeys.push_back(key);
-                ranges.emplace_back(found->second.resolution.address, found->second.resolution.address + found->second.resolution.bytes);
+            for (auto key : recordKeys(tracked, record)) {
+                if (key[Abi::SamplerClassWord] != Heap::TableSamplerClass) {
+                    consider(key);
+                    continue;
+                }
+                std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+                if (!images.insert(key).second) continue;
+                for (auto found = tableSamplerKeys.lower_bound(key); found != tableSamplerKeys.end() && std::equal(key.begin(), key.begin() + Abi::SamplerWord, found->begin()); ++found) consider(*found);
             }
         }
         std::sort(ranges.begin(), ranges.end());
