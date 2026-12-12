@@ -659,7 +659,6 @@ static void CheckSharedSplitCalleeEligibility() {
     auto rounds = caller;
     rounds[1] = 0xbfa40001u;
     Require(parts(rounds, {{0x1000u, plain}}) == std::vector<bool>{false});
-    // The table caller scales the pick after the narrowing, so a tail pick test compares a rewritten pick.
     Require(parts(WaterfallTableCaller({}, {0x7daa0014u}), {{0x1000u, plain}, {0x2000u, marks}}) == std::vector<bool>{false, false});
     Require(parts(WaterfallTableCaller({0x7e680301u}), {{0x1000u, plain}, {0x2000u, marks}}) == std::vector<bool>{true, false});
     Require(parts(caller, {{0x2000u, {0x7e600281u, 0xe0701000u, 0x80010102u, 0xbe80200eu}}}) == std::vector<bool>{false});
