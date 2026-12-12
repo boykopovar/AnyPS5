@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [icu_68::ErrorCode](../../../core/libs/prx/libSceIcu/ErrorName.cpp) - ABI unverified on console. From ICU 68.2 [errorcode.h](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/errorcode.h#L84-L138) and [errorcode.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/errorcode.cpp#L24-L40), we infer a 32-bit status at +8 and Itanium slot 2 for `handleFailure`. Unreadable status, unwritable status on `reset`, or `assertSuccess` on failure with an unreadable vptr/slot or non-executable handler raise a guest fault. `errorName` omits [codes](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/utypes.h#L572-L585) 0x10114–0x101ff from the ICU 78.1 table per [utypes.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utypes.cpp#L198-L216). D0 still throws.

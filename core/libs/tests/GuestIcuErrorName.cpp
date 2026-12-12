@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,69 @@ void Require(bool condition, const char* message) {
 bool Named(std::int32_t code, const char* expected) {
     const char* name = u_errorName_nid_postfix(code);
     return name && std::strcmp(name, expected) == 0;
+}
+
+using Handler = void (APS5_VABI*)(const Icu::ErrorCode*);
+
+struct RecordingError {
+    const Handler* vtable;
+    std::int32_t status = 0;
+    std::int32_t calls = 0;
+    std::int32_t lastError = 0;
+
+    Icu::ErrorCode* Guest() { return reinterpret_cast<Icu::ErrorCode*>(this); }
+
+    bool Named(const char* expected) {
+        const char* name = _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix(Guest());
+        return name && std::strcmp(name, expected) == 0;
+    }
+};
+
+static_assert(offsetof(RecordingError, status) == 8 && offsetof(RecordingError, calls) == 12);
+
+void APS5_VABI RecordFailure(const Icu::ErrorCode* self) {
+    auto& error = *reinterpret_cast<RecordingError*>(const_cast<Icu::ErrorCode*>(self));
+    ++error.calls;
+    error.lastError = _ZN6icu_689ErrorCode5resetEv_nid_postfix(error.Guest());
+}
+
+void ErrorCode() {
+    const Handler recording[] = {nullptr, nullptr, RecordFailure};
+    RecordingError error{recording};
+    char16_t output[2]{};
+    u_strFromUTF8_nid_postfix(output, 2, nullptr, "a", 1, &error.status);
+    _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix(error.Guest());
+    Require(error.status == 0 && error.calls == 0, "success skips handler");
+
+    u_strFromUTF8_nid_postfix(output, 2, nullptr, "ab", 2, &error.status);
+    _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix(error.Guest());
+    Require(error.status == -124 && error.calls == 0, "warning skips handler");
+    Require(_ZN6icu_689ErrorCode5resetEv_nid_postfix(error.Guest()) == -124 && error.status == 0, "reset warning");
+
+    u_strFromUTF8_nid_postfix(output, 2, nullptr, "abc", 3, &error.status);
+    Require(error.Named("U_BUFFER_OVERFLOW_ERROR") && error.status == 15, "overflow name preserves status");
+    _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix(error.Guest());
+    Require(error.calls == 1 && error.lastError == 15 && error.status == 0 && error.vtable == recording,
+            "override receives the object and resets only its status");
+
+    error.status = 0x10113;
+    Require(error.Named("U_NUMBER_SKELETON_SYNTAX_ERROR"), "last ICU 68 format error");
+    for (std::int32_t code = 0x10114; code < 0x10200; ++code) {
+        error.status = code;
+        Require(error.Named(Bogus) && error.status == code, "ICU 68 format error limit");
+    }
+    error.status = 0x10200;
+    Require(error.Named("U_BRK_INTERNAL_ERROR"), "first ICU 68 break iterator error");
+
+    error.status = 1;
+    _ZN6icu_689ErrorCodeD2Ev_nid_postfix(error.Guest());
+    Require(error.calls == 1, "base destructor skips override");
+
+    const Handler base[] = {nullptr, nullptr, _ZNK6icu_689ErrorCode13handleFailureEv_nid_postfix};
+    RecordingError plain{base, 1};
+    _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix(plain.Guest());
+    Require(plain.status == 1 && plain.vtable == base, "base handler preserves the object");
+    _ZN6icu_689ErrorCodeD1Ev_nid_postfix(plain.Guest());
 }
 
 void Boundaries() {
@@ -62,5 +126,6 @@ void Coverage() {
 int main() {
     Boundaries();
     Coverage();
+    ErrorCode();
     return 0;
 }

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -202,6 +203,16 @@ constexpr std::array<ErrorRange, 8> ErrorRanges{{
     {0x10500, PluginNames}
 }};
 
+std::int32_t ReadErrorCode(const Icu::ErrorCode* self, const char* caller, bool reset = false) {
+    constexpr auto statusOffset = sizeof(std::uintptr_t);
+    const auto address = reinterpret_cast<std::uintptr_t>(self);
+    if (!self || address > UINTPTR_MAX - statusOffset) GuestFault_nid_no_patch(caller);
+    const GuestPtr<std::int32_t> status(reinterpret_cast<const void*>(address + statusOffset));
+    std::int32_t code = 0;
+    if (!status.CopyIn(code) || (reset && !status.CopyOut(0))) GuestFault_nid_no_patch(caller);
+    return code;
+}
+
 }
 
 extern "C" {
@@ -213,5 +224,40 @@ const char* APS5_VABI u_errorName_nid_postfix(std::int32_t code) {
     }
     return "[BOGUS UErrorCode]";
 }
+
+std::int32_t APS5_VABI _ZN6icu_689ErrorCode5resetEv_nid_postfix(Icu::ErrorCode* self) {
+    return ReadErrorCode(self, __func__, true);
+}
+
+const char* APS5_VABI _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix(const Icu::ErrorCode* self) {
+    constexpr std::int32_t Icu68FormatErrorLimit = 0x10114;
+    constexpr std::int32_t BreakIteratorErrorStart = 0x10200;
+    const auto code = ReadErrorCode(self, __func__);
+    if (code >= Icu68FormatErrorLimit && code < BreakIteratorErrorStart) return "[BOGUS UErrorCode]";
+    return u_errorName_nid_postfix(code);
+}
+
+void APS5_VABI _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix(const Icu::ErrorCode* self) {
+    if (ReadErrorCode(self, __func__) <= 0) return;
+
+    using HandleFailure = void (APS5_VABI*)(const Icu::ErrorCode*);
+    constexpr auto handlerOffset = 2 * sizeof(HandleFailure);
+    std::uintptr_t vtable = 0;
+    if (!GuestCopyIn_nid_no_patch(&vtable, self, sizeof(vtable)) || !vtable || vtable > UINTPTR_MAX - handlerOffset) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    HandleFailure handler = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&handler, reinterpret_cast<const void*>(vtable + handlerOffset), sizeof(handler)) ||
+        !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(handler))) {
+        GuestFault_nid_no_patch(__func__);
+    }
+    handler(self);
+}
+
+void APS5_VABI _ZNK6icu_689ErrorCode13handleFailureEv_nid_postfix(const Icu::ErrorCode*) {}
+
+void APS5_VABI _ZN6icu_689ErrorCodeD1Ev_nid_postfix(Icu::ErrorCode*) {}
+
+void APS5_VABI _ZN6icu_689ErrorCodeD2Ev_nid_postfix(Icu::ErrorCode*) {}
 
 }
