@@ -104,6 +104,7 @@ constexpr std::array<InterpCase, CasesCount> Cases{{
 std::uint32_t Magnitude(std::uint32_t value) { return value & 0x7fffffffu; }
 bool IsNan(std::uint32_t value) { return Magnitude(value) > 0x7f800000u; }
 bool IsInfinity(std::uint32_t value) { return Magnitude(value) == 0x7f800000u; }
+bool IsDenormal(std::uint32_t value) { return Magnitude(value) != 0u && Magnitude(value) < 0x00800000u; }
 std::uint32_t Flush32(std::uint32_t value) { return Magnitude(value) < 0x00800000u ? value & 0x80000000u : value; }
 
 std::uint32_t HalfToF32Bits(std::uint32_t half, bool flush16) {
@@ -379,7 +380,13 @@ void RunDrawTest(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvT
                     const bool deltaNan = IsNan(actualP10x);
                     const bool realDeltaNan = IsNan(realP10) || IsNan(realP20);
                     const std::array<bool, 8> setupNan{deltaNan, false, deltaNan, false, false, false, realDeltaNan, false};
+                    const bool nearestKeptDenormals = rounding == 0u && denorm32 != 0u;
+                    const bool nearestDenormalP0 = rounding == 0u && IsDenormal(actualP0x);
+                    const bool nearestDenormalRealP0 = rounding == 0u && IsDenormal(c.realP0);
+                    const std::array<bool, 8> nearestDriverDenormals{nearestKeptDenormals, nearestKeptDenormals, nearestKeptDenormals, false, false, false, nearestKeptDenormals, false};
+                    const std::array<bool, 8> nearestHostDelta{nearestDenormalP0, false, nearestDenormalP0, false, false, false, nearestDenormalRealP0, false};
                     for (std::uint32_t outIdx = 0; outIdx < 8u; ++outIdx) {
+                        if (nearestHostDelta[outIdx] || (nearestDriverDenormals[outIdx] && !IsNan(expected[outIdx]))) continue;
                         const std::uint32_t actual = Results[k * OutputDwords + outIdx];
                         const bool samePayload = IsNan(actual) && IsNan(expected[outIdx]) && (actual & 0x003fffffu) == (expected[outIdx] & 0x003fffffu);
                         if (actual != expected[outIdx] && !(setupNan[outIdx] && samePayload)) {

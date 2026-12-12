@@ -53,8 +53,12 @@ void TranslationContext::interpolateF32(const RdnaInstruction& inst, std::uint32
     IrValue& delta = ir.BitCastF32(flushF32Denormal(IrU32(rawDelta)).Value());
     IrValue& coordinate = *readOperand(inst.source0, IrType::F32);
     IrValue& product = flushTinyProduct(&delta, &coordinate, &mulF32(delta, coordinate)).Value();
-    IrValue& result = directedF32Rounding() ? *directedF32(product, ir.ConstantF32(1.0f), addend) : ir.Emit(IrOpcode::FPAdd32, IrType::F32, {&product, &addend});
-    writeInterpolatedF32(inst, result);
+    if (directedF32Rounding()) {
+        writeInterpolatedF32(inst, *directedF32(product, ir.ConstantF32(1.0f), addend));
+        return;
+    }
+    IrValue& sum = ir.Emit(IrOpcode::FPAdd32, IrType::F32, {&product, &addend});
+    writeInterpolatedF32(inst, *nanResultF32({&delta, &coordinate, &addend}, &sum, &invalidProductF32(&delta, &coordinate, true)));
 }
 
 void TranslationContext::writeInterpolatedF32(const RdnaInstruction& inst, IrValue& result) {
