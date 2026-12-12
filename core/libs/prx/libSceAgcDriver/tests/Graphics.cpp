@@ -17121,6 +17121,11 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-tiling") {
+            RunTextureTilingTests();
+            std::cout << "Texture tiling checks passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
             tableVramSummaryTests();
             return 0;
@@ -17770,7 +17775,6 @@ int main(int argc, char** argv) {
         RunColorTargetLayoutTests();
         RunLiveStackAccessTests();
         RunTextureFormatTests();
-        RunTextureTilingTests();
         RunGuestTextureResourceTests();
         RunDepthSurfaceReuseTests();
         RunGuestSamplerResourceTests();

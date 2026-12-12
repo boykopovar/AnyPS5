@@ -64,6 +64,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME agc_command_batch_fence_failure COMMAND agc_driver_graphics_tests --command-batch-fence-failure)
     set_tests_properties(agc_command_batch_fence_failure PROPERTIES TIMEOUT 20)
+    add_test(NAME agc_texture_tiling COMMAND agc_driver_graphics_tests --texture-tiling)
+    set_tests_properties(agc_texture_tiling PROPERTIES TIMEOUT 30)
     add_test(NAME agc_graphics_profile_draw COMMAND agc_driver_graphics_tests)
     set_tests_properties(agc_graphics_profile_draw PROPERTIES
         ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_PROFILE_DRAW=1"
@@ -82,7 +84,7 @@ if(BUILD_TESTING)
         set_tests_properties(agc_texture_descriptor_message_free PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     if(WIN32)
-        set_tests_properties(agc_command_batch_fence_failure agc_graphics_profile_draw agc_driver_push_constant_assembly PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_command_batch_fence_failure agc_texture_tiling agc_graphics_profile_draw agc_driver_push_constant_assembly PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
