@@ -1423,6 +1423,12 @@ extern "C" {
 
 int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
     if (!thread || !entry) throw std::runtime_error("scePthreadCreate: null arg");
+    Pthread previous = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&previous, thread, sizeof(previous)) || !GuestCopyOut_nid_no_patch(thread, &previous, sizeof(previous)))
+        return SCE_KERNEL_ERROR_EFAULT;
+    PthreadAttr attributes = nullptr;
+    if (attr && !GuestCopyIn_nid_no_patch(&attributes, attr, sizeof(attributes)))
+        return SCE_KERNEL_ERROR_EFAULT;
     std::string nameCopy;
     if (name) {
         const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, nameCopy);
@@ -1433,27 +1439,26 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
             return SCE_KERNEL_ERROR_EFAULT;
         }
     }
-    if (attr && !*attr) attr = nullptr;
     std::unique_ptr<PthreadPrivate> p;
     try {
-        p = std::make_unique<PthreadPrivate>(attr ? *attr : nullptr);
+        p = std::make_unique<PthreadPrivate>(attributes);
     } catch (const std::invalid_argument&) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     bool detached = false;
-    if (attr && *attr) detached = ((*attr)->_detachstate == DETACH_DETACHED);
+    if (attributes) detached = (attributes->_detachstate == DETACH_DETACHED);
     p->_detached = detached;
-    p->stackSize = attr ? (*attr)->_stacksize : GetDefaultStackSize_nid_no_patch();
-    if (attr) {
-        if ((*attr)->_inheritsched != GUEST_INHERIT_SCHED)
-            p->scope = (*attr)->_scope;
+    p->stackSize = attributes ? attributes->_stacksize : GetDefaultStackSize_nid_no_patch();
+    if (attributes) {
+        if (attributes->_inheritsched != GUEST_INHERIT_SCHED)
+            p->scope = attributes->_scope;
         else if (CurrentGuestState().current)
             p->scope = CurrentGuestState().current->scope;
     } else if (CurrentGuestState().current) {
         p->scope = CurrentGuestState().current->scope;
     }
     if (name) p->name = std::move(nameCopy);
-    p->createdSuspended = attr && (*attr)->_createSuspended;
+    p->createdSuspended = attributes && attributes->_createSuspended;
     p->suspended.store(p->createdSuspended, std::memory_order_relaxed);
     p->pendingException.store(0, std::memory_order_relaxed);
     std::promise<bool> start;
