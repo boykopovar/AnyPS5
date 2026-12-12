@@ -647,6 +647,30 @@ def compilation_output(entry):
     return output if output and "\0" not in output else None
 
 
+def prepare_objects(build, tasks):
+    program = ninja_for_build(build)
+    if program is None:
+        raise ValueError("--prepare needs Ninja and a configured Ninja project")
+    outputs = []
+    seen = set()
+    for _, name, _, configurations in tasks:
+        for entry in configurations or ():
+            output = compilation_output(entry)
+            if output is None:
+                raise ValueError(f"{name}: no object output in {build}")
+            if output not in seen:
+                seen.add(output)
+                outputs.append(output)
+    if not outputs:
+        return True
+    result = subprocess.run([program, "-C", str(build), *outputs], capture_output=True,
+                            text=True, encoding="utf-8", errors="replace")
+    if result.returncode == 0:
+        return True
+    sys.stderr.write((result.stdout or "") + (result.stderr or ""))
+    return False
+
+
 def ninja_header_owners(build, outputs, headers, normalize):
     from select_tests import dependency_path
 
@@ -737,8 +761,10 @@ def compile_tasks(root, build, files, headers=False):
     return tasks
 
 
-def check(root, build, files, jobs=1, headers=False):
+def check(root, build, files, jobs=1, headers=False, prepare=False):
     tasks = compile_tasks(root, build, files, headers)
+    if prepare and not prepare_objects(build, tasks):
+        return None
     checked = failed = 0
     with (ThreadPoolExecutor(max_workers=jobs) if jobs > 1 else nullcontext()) as executor:
         results = executor.map(check_source, tasks) if executor is not None else map(check_source, tasks)
@@ -769,6 +795,8 @@ def main(argv=None):
     parser.add_argument("paths", nargs="*", help="files to check instead of the changed ones")
     parser.add_argument("--headers", action="store_true",
                         help="include headers using recorded Ninja dependencies from an existing build")
+    parser.add_argument("--prepare", action="store_true",
+                        help="build the changed objects through Ninja first so generated headers exist")
     parser.add_argument("--dry-run", action="store_true", help="print planned syntax commands as JSON without executing a compiler")
     args = parser.parse_args(argv)
     try:
@@ -790,7 +818,11 @@ def main(argv=None):
                      if "arguments" in entry else syntax_only(entry, source)} for entry in configurations or ()]})
             print(json.dumps({"translation_units": plan}, indent=2))
             return 0 if any(entry["commands"] for entry in plan) else 1
-        checked, failed = check(root, args.build, files, args.jobs, args.headers)
+        result = check(root, args.build, files, args.jobs, args.headers, args.prepare)
+        if result is None:
+            print(f"preparing the objects in {args.build} failed", file=sys.stderr)
+            return 1
+        checked, failed = result
     except (json.JSONDecodeError, OSError, ValueError) as error:
         parser.error(str(error))
     if failed:
@@ -798,7 +830,7 @@ def main(argv=None):
         return 1
     if not checked:
         print(f"no translation unit to check in {args.build}", file=sys.stderr)
-        return 1
+        return 3
     print(f"{checked} translation units compile")
     return 0
 
