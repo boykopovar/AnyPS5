@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <source_location>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -145,10 +147,25 @@ struct TempWorkDir {
         original = std::filesystem::current_path();
         tempDir = original / ("appcontent-bounds-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         Require(std::filesystem::create_directories(tempDir));
+        const std::filesystem::path entitlementsPath = tempDir / "entitlements.ini";
+        {
+            std::ofstream file(entitlementsPath);
+            Require(file.good());
+        }
+#ifdef _WIN32
+        Require(_wputenv_s(L"ANYPS5_ENTITLEMENTS", entitlementsPath.c_str()) == 0);
+#else
+        Require(setenv("ANYPS5_ENTITLEMENTS", entitlementsPath.c_str(), 1) == 0);
+#endif
         std::filesystem::current_path(tempDir);
     }
 
     ~TempWorkDir() {
+#ifdef _WIN32
+        _wputenv_s(L"ANYPS5_ENTITLEMENTS", L"");
+#else
+        unsetenv("ANYPS5_ENTITLEMENTS");
+#endif
         std::error_code ec;
         std::filesystem::current_path(original, ec);
         std::filesystem::remove_all(tempDir, ec);
