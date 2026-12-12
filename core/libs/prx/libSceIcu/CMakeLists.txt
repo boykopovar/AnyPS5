@@ -974,6 +974,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_normalizer_string_checks_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizerStringChecks.cpp)
+    target_include_directories(guest_icu_normalizer_string_checks_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer_string_checks_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_normalizer_string_checks_tests)
+    add_test(NAME guest_icu_normalizer_string_checks COMMAND guest_icu_normalizer_string_checks_tests)
+    set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
     add_test_executable(guest_icu_unicode_string_hash_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeStringHash.cpp)
     target_include_directories(guest_icu_unicode_string_hash_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_unicode_string_hash_tests PRIVATE libSceIcu libc icu_common)
