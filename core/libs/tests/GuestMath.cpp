@@ -4157,12 +4157,15 @@ static bool RaisesOnly(long double (APS5_VABI* function)(long double), long doub
 
 static void CheckTinySinhl() {
     const RestoreFloatingPointState saved;
-    constexpr std::uint64_t one = 0x8000000000000000ull;
-    for (const std::uint16_t exponent : {0x3fb0, 0xbfb0, 0x3fde, 0xbfde}) {
-        Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
-        Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
-        Require(ExtendedBits(sinhl_nid_postfix(MakeExtended(one, exponent)), one, exponent));
-        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
+    constexpr long double cutoff = 0x1p-33L;
+    for (const long double magnitude : {0x1p-79L, MakeExtended(0xffffffffffffffffull, 0x3fdd), cutoff, 0x1.8p-33L}) {
+        const int flags = FE_DIVBYZERO | (magnitude < cutoff ? 0 : FE_INEXACT);
+        for (const long double input : {magnitude, -magnitude}) {
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
+            Require(sinhl_nid_postfix(input) == input);
+            Require(std::fetestexcept(FE_ALL_EXCEPT) == flags);
+        }
     }
 }
 
@@ -4183,16 +4186,26 @@ static void CheckLongDoubleExponentialHyperbolic() {
     Require(RaisesOnly(expl_nid_postfix, 20000.0L, FE_OVERFLOW, one, 0x7fff, ERANGE));
     Require(RaisesOnly(expl_nid_postfix, -20000.0L, FE_UNDERFLOW, 0, 0, ERANGE));
     Require(ExtendedBits(sinhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(sinhl_nid_postfix(-0.0L), 0, 0x8000));
-    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
     Require(std::isnan(sinhl_nid_postfix(nan)));
     CheckTinySinhl();
-    Require(RaisesOnly(sinhl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(sinhl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0xffff));
-    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
     Require(std::isnan(coshl_nid_postfix(nan)));
     Require(ExtendedBits(coshl_nid_postfix(0.0L), one, 0x3fff) && ExtendedBits(coshl_nid_postfix(-0.0L), one, 0x3fff));
-    Require(RaisesOnly(coshl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(coshl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0x7fff));
+    *__error_nid_postfix() = 12345;
+    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
+    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
+    Require(*__error_nid_postfix() == 12345);
+    const long double lastFinite = MakeExtended(0xb174ddc031aec0e9ull, 0x400c);
+    for (const long double input : {lastFinite, -lastFinite}) {
+        Require(std::isfinite(sinhl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+        Require(std::isfinite(coshl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+    }
+    const long double firstOverflow = MakeExtended(0xb174ddc031aec0eaull, 0x400c);
+    for (const long double input : {firstOverflow, 12000.0L}) {
+        Require(RaisesOnly(sinhl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(sinhl_nid_postfix, -input, FE_OVERFLOW, one, 0xffff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, -input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+    }
     Require(ExtendedBits(tanhl_nid_postfix(infinity), one, 0x3fff) && ExtendedBits(tanhl_nid_postfix(-infinity), one, 0xbfff));
     Require(std::isnan(tanhl_nid_postfix(nan)));
     Require(ExtendedBits(tanhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(tanhl_nid_postfix(-0.0L), 0, 0x8000));
