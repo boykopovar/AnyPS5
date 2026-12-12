@@ -26,6 +26,12 @@ class TrackerTests(unittest.TestCase):
         self.assertIn("CONFLICTING depends on #4", text)
         self.assertNotIn("instructions", text)
 
+    def test_repository_links(self):
+        rows = tracker.tracker_rows("| a | Function | [x](https://www.github.com/boykopovar/AnyPS5/pull/8) "
+                                    "[y](https://github.com/boykopovar/anyps5/pull/7/files) "
+                                    "[z](https://github.com/other/AnyPS5/pull/9) |")
+        self.assertEqual(rows["a"]["links"], [7, 8])
+
     def test_ownership(self):
         rows = tracker.tracker_rows("| a | Function | |\n| b | Function | |")
         status = {"a": {"lib": "stub"}, "b": {"lib": "implemented", "other": "declared"}}

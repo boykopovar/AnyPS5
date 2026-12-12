@@ -33,7 +33,7 @@ def tracker_rows(text):
         if len(cells) != 3 or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_.$]{0,511}", name):
             raise ValueError(f"invalid import row at line {line}")
         numbers = sorted({int(n) for n in re.findall(
-            r"\(https://github\.com/boykopovar/AnyPS5/pull/([1-9][0-9]{0,8})\)", cells[2])})
+            r"\(https://(?:www\.)?github\.com/boykopovar/AnyPS5/pull/([1-9][0-9]{0,8})(?:[/?#][^\s)]*)?\)", cells[2], re.I)})
         if name in rows or len(rows) >= 2048 or len(numbers) > 64:
             raise ValueError(f"duplicate import or tracker limit at line {line}")
         rows[name] = dict(line=line, kind=cells[1], links=numbers)
@@ -80,7 +80,7 @@ def import_retest(rows, pulls, revision, observed):
                 revision_differs=observed != revision if observed else None,
                 counts=dict(Counter(row["source"] for row in imports)), imports=imports,
                 pulls={n: pulls.get(n, dict(state="unknown")) for n in linked},
-                limitations="Source estimates only. Review linked patches and data manually. "
+                limitations="Source estimates only. A stub can be a conditional gap. Review linked patches and data manually. "
                             "Missing links do not exclude ongoing work. Rerun startup to verify.")
 
 
