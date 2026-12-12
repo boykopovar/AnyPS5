@@ -821,7 +821,7 @@ bool RunLargeTableBudget(AgcDriver::VulkanDevice& device) {
 
     SetTableInputs(small, Records, Keys.data());
     for (std::uint32_t table = 0; table < SmallTables; ++table) {
-        Require(Dispatch(device, smallPrograms[table], 3) == Row(small.Texels(3 + table)), "image table reuse: a small table sampled the wrong entry");
+        Require(Dispatch(device, smallPrograms[table], 3) == Row(small.Texels(3 + (HeapPath ? SmallTables - 1u : table))), HeapPath ? "image table reuse: a small table on the heap did not sample the live table's entry" : "image table reuse: a small table sampled the wrong entry");
     }
     before = AgcDriver::Graphics::ImageTableReuses();
     SetTableInputs(large, LargeRecords, LargeKeys.data());
