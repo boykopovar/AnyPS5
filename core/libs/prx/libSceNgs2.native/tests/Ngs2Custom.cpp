@@ -129,8 +129,10 @@ static Ngs2CustomMasteringRackOption MasteringRackOption(std::uint32_t channels,
     common.size = sizeof(option);
     common.max_grain_samples = 512;
     common.max_voices = 2;
+#ifdef APS5_NGS2_PS4_LIBRARY
     common.max_matrices = 1;
     common.max_ports = 1;
+#endif
     option.custom_rack_option.num_buffers = 1;
     option.custom_rack_option.num_modules = 0;
     option.max_channels = channels;
@@ -1681,8 +1683,40 @@ static void TestLegacyMasteringModules() {
     fixture.Destroy();
 }
 #else
+static void TestCustomMasteringLimits(uintptr_t system, const Ngs2CustomMasteringRackOption& good) {
+    Ngs2ContextBufferInfo query{};
+    Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &good.custom_rack_option.rack_option, &query) == SCE_NGS2_OK);
+    const auto info = Buffer(query);
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    allocCalls = 0;
+    const auto check = [&](std::uint32_t ports, std::uint32_t matrices, int expected) {
+        auto option = good;
+        auto& common = option.custom_rack_option.rack_option;
+        common.max_ports = ports;
+        common.max_matrices = matrices;
+        uintptr_t rack = 0x1234;
+        Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == expected);
+        Require(rack == 0x1234);
+        Require(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &allocator, &rack) == expected);
+        Require(rack == 0x1234 && allocCalls == 0);
+    };
+    for (const auto count : {1u, std::numeric_limits<std::uint32_t>::max()}) {
+        check(count, 0, SCE_NGS2_ERROR_INVALID_MAX_PORTS);
+        check(0, count, SCE_NGS2_ERROR_INVALID_MAX_MATRICES);
+    }
+
+    uintptr_t rack = 0;
+    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &good.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_OK);
+    Ngs2RackInfo rackInfo{};
+    Require(sceNgs2RackGetInfo(rack, &rackInfo, sizeof(rackInfo)) == SCE_NGS2_OK);
+    Require(rackInfo.max_ports == 0 && rackInfo.max_matrices == 0);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestCustomMasteringCreation() {
     const auto system = CreateSystem();
+    TestCustomMasteringLimits(system, MasteringRackOption(2, 1));
+    TestCustomMasteringLimits(system, TitleRackOption(2));
     const auto title = [](std::uint32_t state) { return ModulesRackOption(2, state, {{0x17, 0, 0}, {0x18, 16, 156}}); };
     for (const std::uint32_t state : {172u, 176u, 1024u}) Require(MasteringQuery(title(state)) == SCE_NGS2_OK);
     Require(MasteringQuery(title(0)) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
