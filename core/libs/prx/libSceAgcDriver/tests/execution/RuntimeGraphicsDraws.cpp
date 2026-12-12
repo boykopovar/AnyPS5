@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DescriptorValidation.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -26,6 +27,7 @@
 #include <set>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -617,12 +619,16 @@ int TessellationGeometryFit() {
 }
 
 int HeapFit() {
+    Require(AgcDriver::Graphics::BindlessImagesRequested(), "--heap-fit needs APS5_BINDLESS_IMAGES=1");
     const auto device = OpenVulkanTestDevice();
     if (!device) return VulkanTestSkipped;
     using Role = ShaderRecompiler::DescriptorRole;
     auto context = AgcDriver::VulkanDeviceTestAccess::Context(*device);
     if (context.bindlessTable == nullptr) {
-        std::puts("runtime graphics heap fit skipped, the device has no descriptor heap");
+        const auto& reason = device->BindlessUnsupportedReason();
+        Require(!reason.empty(), "APS5_BINDLESS_IMAGES=1 did not create the descriptor heap on a device that supports it");
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw std::runtime_error("the device lacks " + reason + " for the descriptor heap");
+        std::printf("runtime graphics heap fit skipped, the device lacks %s for the descriptor heap\n", reason.c_str());
         return VulkanTestSkipped;
     }
     ShaderRecompiler::RecompileResult vertex;
