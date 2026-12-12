@@ -297,26 +297,6 @@ float SinhfExp(float x) {
     return y * std::bit_cast<float>(static_cast<std::uint32_t>(0x7f + k) << 23);
 }
 
-float GuestTgammaf(float x) {
-    if (std::isgreater(static_cast<double>(x), 171.63)) {
-        static volatile double zero = 0.0;
-        return static_cast<float>(static_cast<double>(x) / zero);
-    }
-    if (std::isfinite(x) && std::isless(static_cast<double>(x), -190.0) && std::trunc(x) != x) {
-        const double interval = std::floor(-static_cast<double>(x));
-        return std::fmod(interval, 2.0) == 0.0 ? -0.0f : 0.0f;
-    }
-    const int savedErrno = errno;
-    const float result = static_cast<float>(std::tgamma(static_cast<double>(x)));
-    errno = std::isfinite(x) && x < 0.0f && std::trunc(x) == x ? EDOM : savedErrno;
-    if (std::isnan(result) && !std::isnan(x)) return std::bit_cast<float>(0xffc00000u);
-    if (result != 0.0f || !std::isfinite(x) || x >= 0.0f || std::trunc(x) == x) return result;
-    std::feraiseexcept(FE_UNDERFLOW | FE_INEXACT);
-    const double interval = std::floor(-static_cast<double>(x));
-    const bool negative = std::fmod(interval, 2.0) == 0.0;
-    return std::copysign(0.0f, negative ? -1.0f : 1.0f);
-}
-
 float AtanhfLog1p(float x) {
     constexpr float Ln2High = 6.9313812256e-01f, Ln2Low = 9.0580006145e-06f;
     constexpr float Lp1 = 6.6666668653e-01f, Lp2 = 4.0000000596e-01f, Lp3 = 2.8571429849e-01f, Lp4 = 2.2222198546e-01f;
@@ -1593,7 +1573,19 @@ long double APS5_VABI log1pl_nid_postfix(long double x) {
 }
 long double APS5_VABI log2l_nid_postfix(long double x) { return _LLog_nid_postfix(x, -1); }
 long double APS5_VABI tgammal_nid_postfix(long double x) { return std::tgamma(x); }
-float APS5_VABI tgammaf_nid_postfix(float x) { return GuestTgammaf(x); }
+float APS5_VABI tgammaf_nid_postfix(float x) {
+    const double argument = x;
+    const double result = tgamma_nid_postfix(argument);
+    if (std::isinf(result) && argument > 0.0 && argument <= 171.63) {
+        static const volatile double huge = std::numeric_limits<double>::max();
+        return static_cast<float>(huge);
+    }
+    if (result == 0.0 && argument > -190.0 && argument < 0.0) {
+        static const volatile double tiny = std::numeric_limits<double>::min();
+        return static_cast<float>(std::copysign(tiny, result));
+    }
+    return static_cast<float>(result);
+}
 long double APS5_VABI hypotl_nid_postfix(long double x, long double y) {
     constexpr int Scale = 0x2058;
     constexpr std::uint64_t IntegerBit = 0x8000000000000000ull;

@@ -52,3 +52,15 @@ An agent follows the same rules as a contributor. Items 2, 3 and 4 restate [CONT
 9. *Recommendation:* give each agent session that runs at the same time as another its own Git worktree and build directory, so one session does not switch the branch, submodules or build tree under another.
 
 The pull request keeps its `AI-assisted` line. A harness may also add a commit trailer that names the agent and the model; that trailer does not replace the field.
+
+## Checking several branches
+
+Run `python3 tools/pr_overlap.py --branch topic/a --branch topic/b --jobs 4` to share the open PR list, fetch, probes and candidate merges. Each distinct branch or commit gets its own report in argument order. The checker infers each push destination separately. Use `--head-repo owner/repo` only if every branch pushes under its local name to that fork.
+
+`--json` writes the base, PR and branch commit IDs, confirmed PR numbers, uncompared files and the human report to stdout. Progress goes to stderr. Results describe the fetched snapshot. Later upstream pushes and newly opened PRs require another run. A local head that changes before the final check or a moved head detected during fetch fails the scan. GitHub pagination cannot provide an atomic snapshot.
+
+A completed check exits 0 even for confirmed overlaps. Review them before opening a PR. Any unverified comparison makes the batch exit 2. An analysis failure exits 1. Invalid arguments exit 2.
+
+The Git common directory holds `pr_overlap-bases.json` and `pr_overlap-exports.json`. The first retains unique merge bases for the last scan by base and head commit. A new base invalidates it. Shallow history, grafts and replacement refs disable this reuse. Diffs and PR metadata are read again. The second reuses base exports by blob, library and parser version. Either file can be deleted. Corrupt or unwritable caches do not prevent a scan. Use `--no-cache` with `--branch` to bypass both.
+
+To measure local analysis, capture `open_prs("main")` and `base_commit("main")` once, fetch the objects with `fetch_heads` and replay fresh copies of the inventory and the fixed base through those two lookup functions. Time `main` with the same `--repo`, commit IDs and `--jobs` on both revisions. Compare separate single-branch calls with one batch, first with empty caches in an isolated clone and then with warm caches. Compare each report and exit status. Measure live inventory and network time separately.

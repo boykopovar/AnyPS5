@@ -175,6 +175,35 @@ def broad_guest_change(changed):
     ) for path in changed)
 
 
+def library_build_plan(source_root, targets, changed_paths):
+    if changed_paths is None:
+        return True, set()
+    changed = {Path(path).as_posix() for path in changed_paths if path}
+    if broad_guest_change(changed) or changed & PUBLIC_HEADER_INPUTS:
+        return True, set()
+    core_libs = (source_root / "core" / "libs").resolve()
+    product_sources = {
+        path for path in changed
+        if path.startswith("core/libs/") and not host_only.is_core_libs_test_source(source_root / path, core_libs)
+    }
+    if not product_sources:
+        return False, set()
+    libraries, covered = set(), set()
+    for target in targets.values():
+        if not host_only.is_product_library(target, source_root):
+            continue
+        for source in target.get("sources", []):
+            if source.get("isGenerated"):
+                continue
+            relative = host_only.source_relative_path(source_root, source_root / source["path"])
+            if relative in product_sources:
+                libraries.add(target["name"])
+                covered.add(relative)
+    if product_sources - covered:
+        return True, set()
+    return False, libraries
+
+
 def shared_library_test_inputs(build_dir, source_root, targets, changed_paths):
     changed = {Path(path).as_posix() for path in changed_paths or () if path}
     broad = changed_paths is None or broad_guest_change(changed)
@@ -322,14 +351,26 @@ def ctest_resolutions(build_dir, targets_by_name, selected=None):
     return resolutions
 
 
-def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=()):
+def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), changed_wrappers=(), required_inputs=(), library_build=None):
     total = time.perf_counter()
-    libs_detail = "requested_targets=1"
-    started = phase_start("build libs", libs_detail)
-    try:
-        build_targets(build_dir, [("libs",)], "libs")
-    finally:
-        phase_report("build libs", started, libs_detail)
+    build_libs, changed_libraries = library_build if library_build is not None else (True, set())
+    if build_libs:
+        label, detail = "build libs", "requested_targets=1"
+        started = phase_start(label, detail)
+        try:
+            build_targets(build_dir, [("libs",)], "libs")
+        finally:
+            phase_report(label, started, detail)
+    elif changed_libraries:
+        label, detail = "build changed library targets", f"requested_targets={len(changed_libraries)}"
+        started = phase_start(label, detail)
+        try:
+            build_targets(build_dir, list(chunks(sorted(changed_libraries, key=str.casefold))), label)
+        finally:
+            phase_report(label, started, detail)
+    else:
+        label, detail = "build libraries", "requested_targets=0, no product source changed"
+        phase_report(label, phase_start(label, detail), detail)
     indices = set()
     if script_tests or changed_wrappers:
         started = phase_start("script test discovery")
@@ -352,7 +393,12 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
             raise ValueError("no ctest registration resolved for: " + ", ".join(missing))
         indices.update(index for _, index in resolutions.values())
     if not indices:
-        print("No core/libs test sources changed; the libs build still ran")
+        if build_libs:
+            print("No core/libs test sources changed; the changed product sources were built through the libs target")
+        elif changed_libraries:
+            print("No core/libs test sources changed; the changed product sources were built through their own targets")
+        else:
+            print("No core/libs test sources changed")
         phase_report("total", total)
         return
     with ctest_index_file("0,0,0," + ",".join(map(str, sorted(indices)))) as selection:
@@ -414,7 +460,8 @@ def main(argv=None):
                 targets_by_name[name.casefold()] = name
         script_tests = script_test_patterns(changed_paths) if changed_paths is not None else []
         script_tests.extend(re.compile(rf"^{re.escape(name)}$") for name in sorted(library_tests))
-        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs)
+        run(args.build_dir, selected, targets_by_name, args.output_log, script_tests, changed_wrappers, required_inputs,
+            library_build_plan(source_root, targets, changed_paths))
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
         print(f"{parser.prog}: {error}", file=sys.stderr)
         return 1
