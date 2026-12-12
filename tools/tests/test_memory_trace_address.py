@@ -61,6 +61,17 @@ class ParseTests(FeatureRequired):
                          ["remap fixed", "map direct", "map file", "map shared", "reserve", "unmap"])
         self.assertEqual(events[0].detail, "remap fixed 0x10+0x20 prot=0x3")
 
+    def test_parses_a_reservation_refined_within_an_existing_reservation(self):
+        events = trace.parse_events([
+            "[memory] reserve 0x10000+0x10000 flags=0x0 align=0x0\n",
+            "[memory] reserve within existing reservation 0x14000+0x1000 flags=0x10 align=0x0\n",
+        ])
+        self.assertEqual([(event.line, event.operation, event.address, event.size) for event in events], [
+            (1, "reserve", 0x10000, 0x10000),
+            (2, "reserve within existing reservation", 0x14000, 0x1000),
+        ])
+        self.assertEqual([event.line for event in trace.select_events(events, 0x14800, 1)], [1, 2])
+
     def test_ignores_unknown_operations_and_lines_without_the_prefix(self):
         self.assertEqual(trace.parse_events(["[memory] unmapped 0x1+0x1\n", "map anon 0x1+0x1\n",
                                              "[memory]map anon 0x1+0x1\n"]), [])

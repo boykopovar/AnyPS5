@@ -521,7 +521,7 @@ PanicChildResult RunSemaphorePanicChild(const char* program, const char* mode, c
     const pid_t child = ::fork();
     Require(child >= 0, "the panic child forks");
     if (child == 0) {
-        const rlimit core {0, 0};
+        const rlimit core {1, 1};
         setrlimit(RLIMIT_CORE, &core);
         ::execl(std::filesystem::absolute(program).c_str(), program, mode, marker.c_str(), static_cast<char*>(nullptr));
         ::_exit(127);
