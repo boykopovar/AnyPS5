@@ -787,6 +787,8 @@ public:
         SyncStatus();
     }
 
+    bool HasLowSurrogate() const { return lowSurrogate != 0; }
+
     char16_t TakeLowSurrogate() {
         if (pushedBack != 0) return 0;
         return std::exchange(lowSurrogate, char16_t{0});
@@ -899,6 +901,9 @@ public:
         if (!Valid()) throw std::runtime_error(std::string(function) + ": null or closed stream");
     }
 };
+
+extern "C" std::int64_t LibcFilePosition_nid_no_patch(FileStream* stream, std::int64_t* position);
+extern "C" int LibcSetFilePosition_nid_no_patch(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way);
 
 extern "C" {
 extern FileStream* __stdinp_nid_postfix;

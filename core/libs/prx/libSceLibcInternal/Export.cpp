@@ -684,9 +684,8 @@ int APS5_VABI _Fail_s_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fgpos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* position) {
+    return LibcFilePosition_nid_no_patch(stream, position);
 }
 
 int APS5_VABI _Fofind_nid_postfix() {
@@ -714,9 +713,8 @@ int APS5_VABI _Frprep_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Fspos_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
+    return LibcSetFilePosition_nid_no_patch(stream, position, offset, way);
 }
 
 int APS5_VABI _Fwprep_nid_postfix() {
