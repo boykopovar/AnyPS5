@@ -1,0 +1,5 @@
+# libSceGnmDriver
+
+## change [Mode-aware draw writers]
+
+- [Mode-aware draw writers](../../../core/libs/prx/libSceGnmDriver/Export.Draw.cpp) are not measured on console hardware. The nine direct, offset and indirect writers follow [shadPS4 at a808e762](https://github.com/shadps4-emu/shadPS4/blob/a808e7626e3c7de8d0f0fda6a91f620b42f6c762/src/core/libraries/gnmdriver/gnmdriver.cpp), using `sceKernelIsNeoMode` for initiator bits and preserving unused NOP payload words. Its optional Neo compatibility rejection is not implemented. `sceGnmDrawOpaqueAuto` and `sceGnmDrawIndexMultiInstanced` write the Neo provider's packets and, outside Neo mode, clear bits 29 to 31 of the initiator as the nine do, a form read from no module. Unsupported or absent mode metadata throws before any packet write; the indexed count-multi writer queries mode before its argument checks, as in the reference. These imports are part of #17581; other missing imports, queue submission, mode-dependent initialization and title execution are not established by the packet tests.
