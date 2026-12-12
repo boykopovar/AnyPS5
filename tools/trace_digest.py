@@ -949,12 +949,26 @@ def exclusive_segments(tid, slices, begin, end):
         yield end, tid, None, False
 
 
-def concurrency_times(trace, frames, budget):
+def phase_deltas(trace, costs, counts, top):
+    entries = []
+    for (tid, name, waiting), values in costs.items():
+        normal, slow = [value / count / 1000 if count else None for value, count in zip(values, counts)]
+        entries.append({"thread": trace.name(tid), "tid": tid, "name": name, "wait": waiting,
+                        "within_ms": normal, "over_ms": slow,
+                        "delta_ms": slow - normal if all(counts) else None})
+    metric = "delta_ms" if all(counts) else "over_ms" if counts[1] else "within_ms"
+    return heapq.nlargest(top, entries, key=lambda item: item[metric])
+
+
+def concurrency_times(trace, frames, budget, top):
     begin, end = frames[0][1], frames[-1][2]
     streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
     boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
     streams.append(boundaries)
     streams.append(iter([(end, None, None, False)]))
+    clocks = [0.0, 0.0]
+    counts = [0, 0]
+    costs = collections.defaultdict(lambda: [0.0, 0.0])
     overlap = collections.Counter()
     active = {}
     busy = gpu = 0
@@ -963,24 +977,31 @@ def concurrency_times(trace, frames, budget):
     for now, tid, name, flag in heapq.merge(*streams, key=lambda event: event[0]):
         span = now - previous
         if span:
+            clocks[slow] += span
             overlap[slow, busy, bool(gpu)] += span
         previous = now
         if tid is None:
             if now < end:
                 slow = flag
+                counts[slow] += 1
             continue
         if tid in active:
-            waiting, device = active.pop(tid)
+            label, waiting, device, baseline = active.pop(tid)
             gpu -= device
             busy -= not device and not waiting
+            if clocks != baseline:
+                totals = costs[tid, label, waiting]
+                for index in range(2):
+                    totals[index] += clocks[index] - baseline[index]
         if name is not None:
             device = trace.name(tid) == "gpu"
             waiting = flag and not device
-            active[tid] = (waiting, device)
+            active[tid] = (name, waiting, device, clocks.copy())
             gpu += device
             busy += not device and not waiting
     return {"concurrency": [{"over": over, "busy_threads": workers, "gpu": device, "ms": span / 1000}
-                            for (over, workers, device), span in sorted(overlap.items())]}
+                            for (over, workers, device), span in sorted(overlap.items())],
+            "phases": phase_deltas(trace, costs, counts, top)}
 
 
 def frame_diagnostics(trace, end, budget, top):
@@ -988,7 +1009,7 @@ def frame_diagnostics(trace, end, budget, top):
     if not frames:
         raise ValueError("--budget-ms needs at least one positive frame interval")
     return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
-            **concurrency_times(trace, frames, budget)}
+            **concurrency_times(trace, frames, budget, top)}
 
 
 def diagnostic_markdown(report):
@@ -999,6 +1020,8 @@ def diagnostic_markdown(report):
         lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
                      f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
     sections = [
+        ("Exclusive ms per frame", report["phases"],
+         ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
         ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms"))]
     for title, rows, fields in sections:
         lines.extend(["", f"### {title}", ""])

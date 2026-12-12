@@ -139,7 +139,12 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
 1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
    Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
    `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
-2. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
+2. **Compare exclusive costs.** Each thread assigns each instant to its most recently started active slice,
+   with shorter slices winning equal starts. A child of an active wait inherits wait status.
+   The two means include frames where that scope did no recorded work. The delta subtracts the within-budget
+   mean from the over-budget mean. If one group is empty, the report ranks by the available mean and leaves
+   the delta blank. Different threads can overlap, so their costs need not sum to frame duration.
+3. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
