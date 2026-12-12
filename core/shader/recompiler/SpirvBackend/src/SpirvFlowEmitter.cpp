@@ -1431,7 +1431,8 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             state.laneHalf = half;
             state.laneValueShared = shared;
             if (half == 0 || (inst->Opcode() != IrOpcode::Barrier && inst->Opcode() != IrOpcode::MeshAllocate)) {
-                if ((state.bdaFaultMasksWrites || state.endedWavesStay) && WritesGuestState(inst->Opcode())) EmitUnlessInvocationFaulted(lane, functionState, *inst);
+                const bool appendCollective = inst->Opcode() == IrOpcode::DataAppend || inst->Opcode() == IrOpcode::DataConsume || inst->Opcode() == IrOpcode::DataOrderedCount || inst->Opcode() == IrOpcode::DataOrderedSwap;
+                if ((state.bdaFaultMasksWrites || state.endedWavesStay) && WritesGuestState(inst->Opcode()) && !(appendCollective && (state.bdaFaultMasksWrites || state.endedWavesStay))) EmitUnlessInvocationFaulted(lane, functionState, *inst);
                 else EmitStructuredInstruction(lane, functionState, *inst);
             }
         }
