@@ -14066,6 +14066,32 @@ void verifyGcnSampleThroughVolume() {
     }
 }
 
+void verifyNullImageAsBoundGuestRoute() {
+    using namespace ShaderRecompiler;
+    const DescriptorValue volume{{0x02466600u, 0x01400000u, 0u, 0xa0500204u, 1u, 0x00700000u, 0u, 0u}, 8u};
+    auto null = volume;
+    null.dwords[0] = 0u;
+    null.dwords[1] &= ~0xffu;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2DArray;
+    require(!ResourceMaterializer::NullImageDescriptor(image, volume) && ResourceMaterializer::NullImageDescriptor(image, null), "null T# as bound: the probe T#s are not one bound and one null");
+    {
+        const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+        const auto bound = ResourceMaterializer::RuntimeImageMode(image, volume, modes);
+        require(modes[bound].dimension == RdnaImageDimension::Dim3D && bound != 0u, "null T# as bound: a PS5 2D-array image on a 3D T# did not select a volume mode other than mode 0");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a PS5 null 3D T# did not take mode 0 when not decoded as bound");
+        require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true).mode == std::optional<std::uint32_t>(bound), "null T# as bound: a PS5 null 3D T# decoded as bound did not take the bound T#'s volume mode");
+    }
+    GcnGuestShaderScope gcn;
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto bound = ResourceMaterializer::TryRuntimeImageMode(image, volume, modes);
+    require(!bound.mode.has_value() && bound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN image with DA accepted a bound 3D T#");
+    require(ResourceMaterializer::TryRuntimeImageMode(image, null, modes).mode == std::optional<std::uint32_t>(0u), "null T# as bound: a GCN null 3D T# did not take mode 0 when not decoded as bound");
+    const auto asBound = ResourceMaterializer::TryRuntimeImageMode(image, null, modes, true);
+    require(!asBound.mode.has_value() && asBound.reason == ImageTableAbi::PoisonReason::Dimension, "null T# as bound: a GCN null 3D T# decoded as bound skipped the GCN dimension check of a bound T#");
+}
+
 void verifyGcnTableImageConversion() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -15692,6 +15718,7 @@ int main(int argc, char** argv) {
         verifyGcnMultisampleLoadAddress();
         verifyGcnDimensionQueries();
         verifyGcnTableImageConversion();
+        verifyNullImageAsBoundGuestRoute();
         verifySrgbDepthCompareModes();
         verifyRuntimeImageSwitchDeduplication();
         verifyQuadMaskNeighbourReads();
