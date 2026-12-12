@@ -1374,6 +1374,68 @@ void RunControl(std::uint32_t context, std::uint32_t instance, std::uint64_t fla
     Submit(context, info);
 }
 
+struct OpusCodecInfoSideband {
+    std::int32_t result;
+    std::int32_t internalResult;
+    std::uint32_t framesPerPacket;
+};
+
+void TestOpusCodecInfo(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
+    const std::uint32_t parameters[3] = {2, 48000, 0};
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int64_t initResult[2] = {-1, -1};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, parameters, sizeof(parameters), initResult) == 0);
+    Submit(context, info);
+    Require(initResult[0] == 0);
+    const auto framesPerPacket = [&] {
+        OpusCodecInfoSideband codec{-1, -1, 0xffffffffu};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobGetCodecInfo(&info, instance, &codec, sizeof(codec)) == 0);
+        Submit(context, info);
+        Require(codec.result == 0);
+        return codec.framesPerPacket;
+    };
+    Require(framesPerPacket() == 0);
+
+    const std::size_t bytes = OPUS_STEREO[0] | (std::size_t{OPUS_STEREO[1]} << 8u);
+    Require((OPUS_STEREO[2] & 3u) == 0 && bytes > 1);
+    std::vector<std::int16_t> pcm(1920 * 2);
+    DecodeSideband single{};
+    RunDecode(context, instance, OPUS_STEREO, 2 + bytes, pcm.data(), pcm.size() * sizeof(std::int16_t), single);
+    Require(single.result == 0 && static_cast<std::size_t>(single.inputConsumed) == 2 + bytes);
+    Require(framesPerPacket() == 1);
+
+    const std::size_t doubled = 2 * bytes - 1;
+    std::vector<std::uint8_t> packet{static_cast<std::uint8_t>(doubled & 0xffu), static_cast<std::uint8_t>(doubled >> 8u), static_cast<std::uint8_t>(OPUS_STEREO[2] | 1u)};
+    packet.insert(packet.end(), OPUS_STEREO + 3, OPUS_STEREO + 2 + bytes);
+    packet.insert(packet.end(), OPUS_STEREO + 3, OPUS_STEREO + 2 + bytes);
+    DecodeSideband pair{};
+    RunDecode(context, instance, packet.data(), packet.size(), pcm.data(), pcm.size() * sizeof(std::int16_t), pair);
+    Require(pair.result == 0 && static_cast<std::size_t>(pair.inputConsumed) == packet.size() && pair.outputWritten == 1920 * 2 * 2);
+    Require(framesPerPacket() == 2);
+
+    DecodeSideband again{};
+    RunDecode(context, instance, OPUS_STEREO, 2 + bytes, pcm.data(), pcm.size() * sizeof(std::int16_t), again);
+    Require(again.result == 0 && framesPerPacket() == 1);
+
+    std::vector<std::uint8_t> rejected{static_cast<std::uint8_t>((bytes + 1) & 0xffu), static_cast<std::uint8_t>((bytes + 1) >> 8u), static_cast<std::uint8_t>(OPUS_STEREO[2] | 2u), 0xfbu};
+    rejected.insert(rejected.end(), OPUS_STEREO + 3, OPUS_STEREO + 2 + bytes);
+    DecodeSideband refused{};
+    RunDecode(context, instance, rejected.data(), rejected.size(), pcm.data(), pcm.size() * sizeof(std::int16_t), refused);
+    Require(refused.result == 2 && refused.inputConsumed == 0 && refused.outputWritten == 0);
+    Require(framesPerPacket() == 1);
+
+    std::int32_t result[2] = {-1, -1};
+    RunControl(context, instance, CONTROL_RESET, nullptr, 0, result);
+    Require(result[0] == 0 && framesPerPacket() == 0);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
+
 bool ControlThrows(std::uint32_t instance, std::uint64_t flags, const void* input, std::size_t inputSize, std::size_t outputSize) {
     std::vector<std::uint8_t> batch(4096);
     AjmBatchInfo info{};
@@ -3618,6 +3680,7 @@ int main(int argc, char** argv) {
     TestOpus(context);
     TestOpus(context, 1);
     TestOpusWholeInput(context);
+    TestOpusCodecInfo(context);
     TestOpusMonoFamily255(context);
     TestOpusMultistreamFamily255(context);
     TestOpusFamilyZeroChannels(context);

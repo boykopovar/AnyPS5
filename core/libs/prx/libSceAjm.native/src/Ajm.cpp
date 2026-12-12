@@ -134,6 +134,11 @@ struct SidebandM4aacCodecInfo {
     std::uint32_t reserved;
 };
 
+struct SidebandOpusCodecInfo {
+    std::uint32_t framesPerPacket;
+};
+static_assert(sizeof(SidebandOpusCodecInfo) == 4);
+
 struct SidebandResampleParameters {
     float ratio;
     std::uint32_t flags;
@@ -175,6 +180,7 @@ struct Instance {
     std::uint32_t mp3Bitrate = 0;
     AVCodecContext* opus = nullptr;
     std::uint32_t opusChannels = 0;
+    std::uint32_t opusFramesPerPacket = 0;
     std::uint32_t opusMappingFamily = 0;
     std::uint32_t opusStreams = 0;
     std::uint32_t opusCoupled = 0;
@@ -562,6 +568,7 @@ std::int32_t InitializeInstance(Instance& instance, const std::uint8_t* paramete
         instance.opusMappingFamily = mappingFamily;
         instance.opusSampleRate = sampleRate;
         instance.opusLayoutPending = mappingFamily == 255 && channels > 1;
+        instance.opusFramesPerPacket = 0;
         if (!instance.opusLayoutPending) OpenOpus(instance);
         instance.opusPending.clear();
         instance.opusSoftClipMemory.clear();
@@ -861,6 +868,9 @@ void WriteRunSideband(const JobHeader& job, const Instance& instance, std::int32
     if (job.flags & SIDEBAND_GAPLESS_DECODE) write(&instance.gapless, sizeof(instance.gapless));
     if ((job.flags & RUN_GET_CODEC_INFO) && instance.codec == CODEC_M4AAC) {
         const SidebandM4aacCodecInfo codecInfo{instance.aacHeaac ? 1u : 0u, 0};
+        write(&codecInfo, sizeof(codecInfo));
+    } else if ((job.flags & RUN_GET_CODEC_INFO) && instance.codec == CODEC_OPUS) {
+        const SidebandOpusCodecInfo codecInfo{instance.opusFramesPerPacket};
         write(&codecInfo, sizeof(codecInfo));
     } else if (job.flags & RUN_GET_CODEC_INFO) {
         const SidebandAt9CodecInfo codecInfo = At9CodecInfo(instance);
@@ -1298,6 +1308,16 @@ void OpenOpus(Instance& instance) {
     if (avcodec_open2(instance.opus, codec, nullptr) < 0) throw std::runtime_error("AJM: cannot open the FFmpeg Opus decoder");
 }
 
+std::uint32_t OpusPacketFrames(const std::uint8_t* packet, std::size_t size) {
+    if (size < 1) return 0;
+    switch (packet[0] & 3u) {
+    case 0: return 1;
+    case 1:
+    case 2: return 2;
+    default: return size < 2 ? 0 : packet[1] & 0x3fu;
+    }
+}
+
 std::size_t OpusPacketSamples(const std::uint8_t* packet, std::size_t size) {
     if (size < 1) return 0;
     const std::uint32_t config = packet[0] >> 3u;
@@ -1305,17 +1325,7 @@ std::size_t OpusPacketSamples(const std::uint8_t* packet, std::size_t size) {
     if (config < 12) frameSamples = (config & 3u) == 0 ? 480 : (config & 3u) == 1 ? 960 : (config & 3u) == 2 ? 1920 : 2880;
     else if (config < 16) frameSamples = (config & 1u) == 0 ? 480 : 960;
     else frameSamples = std::size_t{120} << (config & 3u);
-    std::size_t frames = 0;
-    switch (packet[0] & 3u) {
-    case 0: frames = 1; break;
-    case 1:
-    case 2: frames = 2; break;
-    default:
-        if (size < 2) return 0;
-        frames = packet[1] & 0x3fu;
-        break;
-    }
-    return frames * frameSamples;
+    return OpusPacketFrames(packet, size) * frameSamples;
 }
 
 std::size_t OpusLength(const std::uint8_t* data, std::size_t size, std::size_t& at) {
@@ -1497,6 +1507,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         }
         consumed += 2 + bytes;
         ++frames;
+        const std::uint32_t packetFrames = OpusPacketFrames(data, bytes);
         int status = 0;
         while ((status = avcodec_receive_frame(instance.opus, decoded.get())) == 0) {
             const auto format = static_cast<AVSampleFormat>(decoded->format);
@@ -1554,6 +1565,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
+        instance.opusFramesPerPacket = packetFrames;
         if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
@@ -1862,6 +1874,7 @@ std::int32_t ClearContext(Instance& instance) {
     if (HasAt9Decoder(instance) && instance.initialized) ResetDecoder(instance);
     if (instance.mp3) avcodec_flush_buffers(instance.mp3);
     if (instance.opus) avcodec_flush_buffers(instance.opus);
+    instance.opusFramesPerPacket = 0;
     if (instance.aac) {
         avcodec_flush_buffers(instance.aac);
         instance.aacDelayFrames = AacDelayFrames(instance);
@@ -2052,8 +2065,8 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
             throw std::runtime_error("AJM: decoding codec " + std::to_string(instance->codec) + " is not implemented");
         } else if ((job.flags & RUN_GET_CODEC_INFO) && (job.flags & RUN_MULTIPLE_FRAMES)) {
             NotImplemented_nid_no_patch("AJM run job with both RUN_GET_CODEC_INFO and RUN_MULTIPLE_FRAMES (sideband order)");
-        } else if ((job.flags & RUN_GET_CODEC_INFO) && instance->codec != CODEC_AT9 && instance->codec != CODEC_M4AAC) {
-            NotImplemented_nid_no_patch("AJM RUN_GET_CODEC_INFO for a codec other than ATRAC9 and M4AAC");
+        } else if ((job.flags & RUN_GET_CODEC_INFO) && instance->codec != CODEC_AT9 && instance->codec != CODEC_M4AAC && instance->codec != CODEC_OPUS) {
+            NotImplemented_nid_no_patch("AJM RUN_GET_CODEC_INFO for a codec other than ATRAC9, M4AAC and Opus");
         } else if (job.inputCount == 0 && job.outputCount == 0) {
             AJM_TRACE("[ajm] instance %u run flags 0x%llx without buffers, sideband %llu bytes\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<unsigned long long>(job.sidebandSize));
             WriteRunSideband(job, *instance, 0, 0, 0, 0, (job.flags & SIDEBAND_FORMAT) ? CurrentFormat(*instance) : SidebandFormat{});
