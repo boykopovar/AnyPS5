@@ -2526,7 +2526,42 @@ int main() {
             Require(wideRejected && lineRejected && line == nullptr && capacity == 0);
             Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
         }
+        {
+            const std::array<std::function<bool()>, 8> writes{
+                [&] { return fputc_nid_postfix('a', stream) == -1; },
+                [&] { return putc_nid_postfix('a', stream) == -1; },
+                [&] { return putc_unlocked_nid_postfix('a', stream) == -1; },
+                [&] { return __swbuf_nid_postfix('a', stream) == -1; },
+                [&] { return fwrite_nid_postfix("abcd", 1, 4, stream) == 0; },
+                [&] { return fwrite_nid_postfix("abcd", 2, 2, stream) == 0; },
+                [&] { return fputs_nid_postfix("ab", stream) == -1; },
+                [&] { return fprintf_nid_postfix(stream, "%d", 7) == -1; },
+            };
+            for (const auto& write : writes) {
+                *__error_nid_postfix() = 1234;
+                Require(write());
+                Require(*__error_nid_postfix() == 1234);
+                Require(ferror_nid_postfix(stream) != 0 && feof_nid_postfix(stream) == 0);
+                clearerr_nid_postfix(stream);
+                Require(ferror_nid_postfix(stream) == 0);
+            }
+            Require(fread_nid_postfix(first, 1, 4, stream) == 4);
+            Require(ferror_nid_postfix(stream) == 0);
+            const int character = fgetc_nid_postfix(stream);
+            Require(character >= 0 && character <= 255);
+        }
         Require(fclose_nid_postfix(stream) == 0);
+        {
+            auto* wide = fopen_nid_postfix(device, "r");
+            Require(wide != nullptr);
+            *__error_nid_postfix() = 1234;
+            Require(fputwc_nid_postfix(u'x', wide) == -1);
+            Require(*__error_nid_postfix() == 1234 && ferror_nid_postfix(wide) != 0);
+            clearerr_nid_postfix(wide);
+            Require(fputws_nid_postfix(u"xy", wide) == -1);
+            Require(*__error_nid_postfix() == 1234 && ferror_nid_postfix(wide) != 0);
+            Require(fclose_nid_postfix(wide) == 0);
+        }
         for (const char* mode : {"wb", "ab", "r+b"}) {
             bool rejected = false;
             try {
