@@ -1508,6 +1508,14 @@ std::uint32_t StageWaveSize(const ShaderStages& stages, ShaderRecompiler::Shader
     return stages.vertexWaveSize;
 }
 
+ShaderRecompiler::SpirvTarget DrawShaderTarget(const ShaderRecompiler::SpirvTarget& target, const ShaderStages& stages) {
+    auto result = target;
+    if (result.bindlessImages && result.meshWindowBuffer && stages.tessellationGeometry) {
+        result.bindlessImages = false;
+    }
+    return result;
+}
+
 std::optional<ShaderRecompiler::MeshConfiguration> StageMeshConfiguration(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage) {
     if (stages.mesh) return stages.mesh;
     if (stage == ShaderRecompiler::ShaderStage::TessellationEvaluation || stage == ShaderRecompiler::ShaderStage::Mesh) return stages.tessellationGeometry;

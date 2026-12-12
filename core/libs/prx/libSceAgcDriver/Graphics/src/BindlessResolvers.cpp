@@ -66,6 +66,9 @@ ShaderRecompiler::DescriptorImageShape ShapeOf(ShaderRecompiler::RdnaImageDimens
 
 bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> words) {
     const auto bytes = words.size() * sizeof(std::uint32_t);
+    std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
+        throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;
@@ -73,6 +76,10 @@ bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> w
 
 std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::CollectWrites(address, bytes);
+}
+
+bool GuestBindlessMemory::CollectForPresent(std::uint64_t address, std::size_t bytes) {
+    return GuestMemory::CollectWritesUncached(address, bytes) != 0u;
 }
 
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
@@ -125,6 +132,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         }
     }
     state->resource = DecodeTextureResource(state->words);
+    if (!context.imageViewMinLod && EffectiveMinLod(state->resource) != 0.0f)
+        throw BindlessKeyRefusal("a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
     const auto shape = ShapeOf(mode.dimension);
     const auto dimension = state->resource.dimension;
     state->firstLayer = (shape == ShaderRecompiler::DescriptorImageShape::Image2D && (dimension == TextureDimension::k2DArray || (mode.depthCompare && dimension == TextureDimension::k1DArray))) || (shape == ShaderRecompiler::DescriptorImageShape::Image1D && dimension == TextureDimension::k1DArray);
@@ -150,7 +159,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     if (state->samplerClass != Heap::NoSamplerClass) {
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
-            if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
+            const auto reduction = (state->sampler[0] >> 29u) & 3u;
+            if (reduction == 1u || reduction == 2u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
         }
@@ -194,7 +204,14 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
         std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
-        RequireFilterMinmax(context, texture->ViewFormat(), 1u, paired);
+        RequireDisablesDegammaOn(state->resource.format, 1u, paired);
+        const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
+        if (forcedSrgb) {
+            if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
+            resolution.view = texture->SrgbView(state->firstLayer, false);
+        }
+        const auto format = forcedSrgb ? SrgbTwinFormat(context, texture->ViewFormat()) : texture->ViewFormat();
+        RequireFilterMinmax(context, format, 1u, paired);
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
