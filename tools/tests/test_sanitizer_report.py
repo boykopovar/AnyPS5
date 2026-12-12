@@ -410,6 +410,31 @@ class SanitizerReportTests(unittest.TestCase):
                       "| `plain` |  |\n"
                       "| `ub` | /a.cpp:1:2: runtime error: shift exponent 64 |\n", stdout)
 
+    def test_markdown_uses_ctest_messages_only_without_a_sanitizer_report(self):
+        diagnostic = "SUMMARY: AddressSanitizer: sample"
+        long_reason = "Failed <setup> | " + "x" * 300
+        junit = self.write(suite(
+            case("timeout", "fail", '<failure message="Timeout"/>'),
+            case("abort", "fail", '<failure message="Subprocess aborted"/>'),
+            case("error", "fail", f'<error message="{html.escape(long_reason)}"/>'),
+            case("sanitizer", "fail", f'<failure message="Failed"/><system-out>{diagnostic}</system-out>'),
+            case("missing", "fail", '<failure message=" "/><system-out>Unrelated output</system-out>'),
+        ))
+        summary = self.write("", "summary.md")
+        code, stdout, stderr = self.run_main(junit, "--json", "--summary", summary)
+        self.assertEqual((code, stderr), (1, ""))
+        data = json.loads(stdout)
+        self.assertEqual({test["name"]: test["report"] for test in data["tests"]},
+                         {"abort": None, "error": None, "missing": None, "sanitizer": diagnostic, "timeout": None})
+        markdown = summary.read_text(encoding="utf-8")
+        self.assertIn("| Failed test | First sanitizer report or CTest failure |", markdown)
+        self.assertIn("| `timeout` | Timeout |", markdown)
+        self.assertIn("| `abort` | Subprocess aborted |", markdown)
+        excerpt = "Failed &lt;setup&gt; \\| " + "x" * (197 - len("Failed <setup> | ")) + "..."
+        self.assertIn(f"| `error` | {excerpt} |", markdown)
+        self.assertIn("| `missing` |  |", markdown)
+        self.assertIn(f"| `sanitizer` | {diagnostic} |", markdown)
+
     def test_reports_include_junit_failure_and_error_diagnostics(self):
         summary = "SUMMARY: AddressSanitizer: example"
         for tag in ("failure", "error"):
@@ -504,6 +529,24 @@ class SanitizerReportTests(unittest.TestCase):
                         self.assertEqual(code, 0)
                         self.assertIn("1 failed (1 known)", stdout)
 
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        junit = self.write(suite(case("passing"), case("failing", "fail", '<failure message="Failed"/>')))
+        script = Path(sanitizer_report.__file__).resolve()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(script), str(junit), "--json"],
+                                       stdout=write_fd, stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 1)
 
 
 class RepositoryKnownFailuresTests(unittest.TestCase):

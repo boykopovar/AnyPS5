@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -64,12 +65,28 @@ void LeavesReservedMemoryAlone() {
     GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
 }
 
+std::uint8_t* AllocateAbove(std::uintptr_t start) {
+    using AllocateFunction = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    const auto allocate = reinterpret_cast<AllocateFunction>(GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "VirtualAlloc2"));
+    Require(allocate != nullptr);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const std::uintptr_t granularity = system.dwAllocationGranularity;
+    Require(start <= std::numeric_limits<std::uintptr_t>::max() - granularity);
+    MEM_ADDRESS_REQUIREMENTS requirements{};
+    requirements.LowestStartingAddress = reinterpret_cast<PVOID>((start + granularity - 1) & ~(granularity - 1));
+    MEM_EXTENDED_PARAMETER parameter{};
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &requirements;
+    return static_cast<std::uint8_t*>(allocate(GetCurrentProcess(), nullptr, Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &parameter, 1));
+}
+
 void LeavesMemoryOutsideTheArenaAlone() {
-    auto* host = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Require(host != nullptr);
     std::uintptr_t arenaBase = 0;
     std::size_t arenaBytes = 0;
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
+    auto* host = AllocateAbove(arenaBase + arenaBytes);
+    Require(host != nullptr);
     const auto address = reinterpret_cast<std::uintptr_t>(host);
     Require(address + Page <= arenaBase || address >= arenaBase + arenaBytes);
     GuestArena::GuestArenaSetProtection_nid_postfix(address, Page, ReadOnly);
