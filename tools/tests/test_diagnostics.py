@@ -191,6 +191,11 @@ class DiagnosticsTests(unittest.TestCase):
         result = self.cli("analyze", log, "--address", "0x103")
         self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
 
+        for encoding in ("utf-16", "utf-32"):
+            log.write_text("[memory] map anon 0x100+0x20\n", encoding=encoding)
+            result = self.cli("analyze", log, "--address", "0x103")
+            self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
+
     def test_headless(self):
         program = "import sys;sys.modules['tkinter']=None;sys.path.insert(0,sys.argv[1]);import diagnostics;sys.exit(diagnostics.diagnostics_main(['summary',sys.argv[2],'--json']))"
         result = subprocess.run([sys.executable, "-c", program, str(TOOLS), str(self.trace)],
@@ -294,6 +299,9 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected]))
         window.copy_row(True)
         self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected["name"]]))
+        with mock.patch.object(diagnostics_gui.subprocess, "Popen", side_effect=OSError("failed")):
+            window.analyze()
+        self.assertIsNone(window.analyzed)
         window.report["omitted"] = {"/findings": 5}
         with mock.patch.object(window, "start") as start:
             window.summary()

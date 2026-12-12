@@ -376,7 +376,7 @@ def mapping_data(item, path, options):
     selection = memory.parse_range(options.address, options.length) if options.address else None
     counts = collections.Counter()
     events = []
-    with path.open(encoding="utf-8-sig", errors="replace") as stream:
+    with path.open("rb") as source, memory.decode_trace(source) as stream:
         for event in memory.iter_events(scan(stream)):
             if not selection or memory.overlaps(event, *selection):
                 counts[event.operation] += 1

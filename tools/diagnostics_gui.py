@@ -242,6 +242,8 @@ class Window:
             return
         self.operation = command
         self.source = (args[0], list(args[1:])) if command == "analyze" else None
+        if command == "analyze":
+            self.analyzed = None
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
         if command == "capture":
