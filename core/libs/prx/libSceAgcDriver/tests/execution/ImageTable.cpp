@@ -1124,7 +1124,12 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(direct, 0), name + ": an inactive integer T# poisoned the float-border pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
+        if (border == 0u) {
+            const auto zero = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
+            Require(!Faulted(zero), name + ": a transparent-black border, whose float and integer values are both zero, was refused for an active integer T#:\n" + zero.log);
+        } else {
+            requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color (", name + " active integer T#");
+        }
         Keys[0] = 0;
         const auto packedImage = Image(UintTexels.data(), Format11_11_10Float);
         const auto packedDirect = RunDirect(device, sampler, packedImage);

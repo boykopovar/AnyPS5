@@ -7603,7 +7603,8 @@ void ShaderResources::resolveImageTables() {
                     const auto& source = samplerSources.at(table.firstSampler + sampler);
                     const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
                     const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-                    Require(!border || source.integerBorder == integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
+                    const bool zeroBorder = descriptor.borderColor == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK || descriptor.borderColor == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                    Require(!border || zeroBorder || source.integerBorder == integerImage, "an image table entry's sampler opaque border color (" + std::to_string(static_cast<int>(descriptor.borderColor)) + ") numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
                     Require(!SingleLevelSamplerWords(source.words, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
                 }
             } catch (const std::runtime_error& error) {
