@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -9,16 +10,20 @@
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <new>
 #include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -223,6 +228,70 @@ void Run(const std::string& mode, std::string_view watch) {
     request.target.vulkanVersion = 0x00401000u;
     request.target.spirvVersion = 0x00010300u;
     request.target.subgroupSize = 32u;
+    if (mode == "busy-preparation") {
+        const auto check = [&] {
+            std::unique_lock lock(shader->prepared->mutex);
+            auto speculative = std::async(std::launch::async, [&] {
+                using namespace AgcDriver::GuestMemory;
+                const RefuseWaits refusal;
+                try {
+                    static_cast<void>(InvocationFor(*shader, 0, request));
+                } catch (const WouldWait& error) {
+                    return error.Reason() == WaitRefusal::Preparation;
+                }
+                return false;
+            });
+            const auto ready = speculative.wait_for(std::chrono::seconds(2));
+            lock.unlock();
+            const bool refused = speculative.get();
+            Require(ready == std::future_status::ready && refused, "a speculative invocation waited for a busy preparation mutex");
+        };
+        check();
+        std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
+        request.shader.code = shader->code;
+        check();
+        return;
+    }
+    if (mode == "speculative-once") {
+        std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
+        request.shader.code = shader->code;
+        SubmitComputePrebuild([] {});
+        AwaitLibraryPrebuilds();
+        std::promise<void> release;
+        const auto released = release.get_future().share();
+        std::atomic<unsigned> admitted{0};
+        enum class Outcome { Queued, Refused, Prepared, Other };
+        const auto speculate = [&] {
+            using namespace AgcDriver::GuestMemory;
+            const SpeculativePreparation preparation([&](std::size_t) -> std::shared_ptr<void> {
+                admitted.fetch_add(1, std::memory_order_relaxed);
+                return std::make_shared<int>(0);
+            }, [released] { released.wait(); }, nullptr);
+            const RefuseWaits refusal;
+            try {
+                static_cast<void>(InvocationFor(*shader, 0, request));
+                return Outcome::Prepared;
+            } catch (const DrawCompilePending&) {
+                return Outcome::Queued;
+            } catch (const WouldWait& error) {
+                return error.Reason() == WaitRefusal::Preparation ? Outcome::Refused : Outcome::Other;
+            }
+        };
+        auto first = speculate();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (first == Outcome::Refused && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            first = speculate();
+        }
+        Require(first == Outcome::Queued, "the first speculative invocation did not queue its preparation");
+        const auto queued = admitted.load();
+        Require(speculate() == Outcome::Refused && admitted.load() == queued, "a second speculative invocation was admitted while the same preparation was queued");
+        release.set_value();
+        AwaitLibraryPrebuilds();
+        Require(speculate() == Outcome::Prepared && admitted.load() == queued, "the speculative preparation was not published");
+        Require(std::ranges::count_if(shader->prepared->entries, [](const auto& entry) { return entry.codeOffset == 0u; }) == 1, "the speculative preparation published more than one entry");
+        return;
+    }
     if (mode == "disabled") {
         std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
         Require(DriverTestAccess::Insert(shader, request, true, &dependencies) == nullptr, "disabled dispatch caching retained a variant");

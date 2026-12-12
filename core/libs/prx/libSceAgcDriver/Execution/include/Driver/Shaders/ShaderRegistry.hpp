@@ -195,6 +195,8 @@ struct PreparedShaders : PreparedShaderState {
     bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
     std::vector<std::size_t> layerRowSamples;
+    std::vector<std::size_t> speculating;
+    std::vector<std::size_t> speculationFailed;
 };
 
 class SharedCode {
@@ -350,6 +352,23 @@ void SubmitUrgentLibraryPrebuild(std::function<void()> task);
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
+bool TrySubmitComputePrebuild(std::function<void()> task);
+[[noreturn]] void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+class SpeculativePreparation {
+public:
+    using Admit = std::function<std::shared_ptr<void>(std::size_t bytes)>;
+    SpeculativePreparation(Admit admit, std::function<void()> started, std::shared_ptr<const void> owner);
+    ~SpeculativePreparation();
+    SpeculativePreparation(const SpeculativePreparation&) = delete;
+    SpeculativePreparation& operator=(const SpeculativePreparation&) = delete;
+
+private:
+    Admit admit;
+    std::function<void()> started;
+    std::shared_ptr<const void> owner;
+    SpeculativePreparation* previous;
+    friend void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+};
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();

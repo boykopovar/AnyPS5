@@ -3850,12 +3850,28 @@ namespace {
 std::atomic<std::uint64_t> gpuHoldSerial{0};
 }
 
+namespace {
+thread_local std::uint32_t refusingWaits = 0;
+thread_local WaitRefusal threadRefusal = WaitRefusal::None;
+thread_local std::uint64_t waitPoints = 0;
+}
+
+void NoteWaitPoint() {
+    ++waitPoints;
+}
+
+std::uint64_t ThreadWaitPoints() {
+    return waitPoints;
+}
+
 void GpuMutexType::enter() {
     if (HeldByThisThread() || mutex.try_lock()) return;
     block();
 }
 
 void GpuMutexType::block() {
+    if (refusingWaits != 0) RefuseWait(WaitRefusal::GpuMutex);
+    NoteWaitPoint();
     waiters.fetch_add(1, std::memory_order_relaxed);
     LockSpinning(mutex, HandoffSpinWindow());
     waiters.fetch_sub(1, std::memory_order_relaxed);
@@ -4096,13 +4112,49 @@ unsigned long long CodeOffset(const void* address) {
 namespace {
 std::atomic<void (*)(std::uint64_t, std::size_t)> flushHook{nullptr};
 std::atomic<void (*)(std::uint64_t, std::size_t)> readGuard{nullptr};
+std::mutex accessHookMutex;
+bool (*flushMayWait)(std::uint64_t, std::size_t) = nullptr;
+bool (*readGuardMayWait)(std::uint64_t, std::size_t) = nullptr;
 std::atomic<bool (*)(std::uint64_t, std::size_t)> queuedWriteRecorder{nullptr};
 std::atomic<void (*)()> queuedWriteSubmitter{nullptr};
 
-void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
-    if (const auto guard = readGuard.load(std::memory_order_acquire)) guard(address, bytes);
-    FlushGpuWrites(address, bytes);
+bool AccessHookMayWait(const std::atomic<void (*)(std::uint64_t, std::size_t)>& hook, bool (* const& mayWait)(std::uint64_t, std::size_t), std::uint64_t address, std::size_t bytes) {
+    bool (*predict)(std::uint64_t, std::size_t) = nullptr;
+    {
+        std::unique_lock lock(accessHookMutex, std::try_to_lock);
+        if (!lock.owns_lock()) return true;
+        if (hook.load(std::memory_order_relaxed) == nullptr) return false;
+        predict = mayWait;
+    }
+    return predict == nullptr || predict(address, bytes);
 }
+
+void PrepareHostRead(std::uintptr_t address, std::size_t bytes);
+}
+
+WouldWait::WouldWait(WaitRefusal reason) : std::runtime_error("a speculative guest read would wait"), reason(reason) {}
+
+RefuseWaits::RefuseWaits() : previous(threadRefusal) {
+    ++refusingWaits;
+    threadRefusal = WaitRefusal::None;
+}
+
+RefuseWaits::~RefuseWaits() {
+    --refusingWaits;
+    threadRefusal = previous;
+}
+
+WaitRefusal RefuseWaits::Refused() const {
+    return threadRefusal;
+}
+
+bool RefusingWaits() {
+    return refusingWaits != 0;
+}
+
+void RefuseWait(WaitRefusal reason) {
+    if (threadRefusal == WaitRefusal::None) threadRefusal = reason;
+    throw WouldWait(reason);
 }
 
 void SetQueuedWriteRecorder(bool (*recorder)(std::uint64_t, std::size_t)) {
@@ -4122,8 +4174,12 @@ void SubmitQueuedWrites() {
     if (const auto submitter = queuedWriteSubmitter.load(std::memory_order_acquire)) submitter();
 }
 
-void SetFlushHook(void (*hook)(std::uint64_t, std::size_t)) {
-    flushHook.store(hook, std::memory_order_release);
+void SetFlushHook(void (*hook)(std::uint64_t, std::size_t), bool (*mayWait)(std::uint64_t, std::size_t)) {
+    {
+        std::lock_guard lock(accessHookMutex);
+        flushMayWait = mayWait;
+        flushHook.store(hook, std::memory_order_release);
+    }
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&PrepareHostRead);
 }
 
@@ -4131,13 +4187,24 @@ auto CurrentFlushHook() -> void (*)(std::uint64_t, std::size_t) {
     return flushHook.load(std::memory_order_acquire);
 }
 
-void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes)) {
-    readGuard.store(guard, std::memory_order_release);
+void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes), bool (*mayWait)(std::uint64_t address, std::size_t bytes)) {
+    {
+        std::lock_guard lock(accessHookMutex);
+        readGuardMayWait = mayWait;
+        readGuard.store(guard, std::memory_order_release);
+    }
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&PrepareHostRead);
 }
 
 void GuardRead(std::uint64_t address, std::size_t bytes) {
-    if (const auto guard = readGuard.load(std::memory_order_acquire)) guard(address, bytes);
+    if (refusingWaits != 0) {
+        if (AccessHookMayWait(readGuard, readGuardMayWait, address, bytes)) RefuseWait(WaitRefusal::ReadGuard);
+        return;
+    }
+    if (const auto guard = readGuard.load(std::memory_order_acquire)) {
+        NoteWaitPoint();
+        guard(address, bytes);
+    }
 }
 
 void ForgetKnownZero(std::uint64_t address, std::size_t bytes) {
@@ -4169,7 +4236,21 @@ void MaterializeKnownZero(std::uint64_t address, std::size_t bytes) {
 }
 
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
-    if (const auto hook = flushHook.load(std::memory_order_acquire)) hook(address, bytes);
+    if (refusingWaits != 0) {
+        if (AccessHookMayWait(flushHook, flushMayWait, address, bytes)) RefuseWait(WaitRefusal::Flush);
+        return;
+    }
+    if (const auto hook = flushHook.load(std::memory_order_acquire)) {
+        NoteWaitPoint();
+        hook(address, bytes);
+    }
+}
+
+namespace {
+void PrepareHostRead(std::uintptr_t address, std::size_t bytes) {
+    GuardRead(address, bytes);
+    FlushGpuWrites(address, bytes);
+}
 }
 
 namespace {

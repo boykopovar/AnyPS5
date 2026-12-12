@@ -1407,6 +1407,15 @@ void guardReads(std::uint64_t address, std::size_t bytes) {
     SynchronizeMultisampleTargetRead_nid_no_patch(address, bytes);
 }
 
+bool guardedReadMayWait(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u) return false;
+    if (ResidentDepthReadMayWait(address, bytes)) return true;
+    if (!anyGuarded().load(std::memory_order_acquire)) return false;
+    std::shared_lock lock(guardedMutex(), std::try_to_lock);
+    if (!lock.owns_lock()) return true;
+    return std::ranges::any_of(guarded(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && address < range.address + range.bytes && range.address < address + bytes; });
+}
+
 struct RecordedSingleClear {
     std::uint64_t surface = 0;
     std::uint32_t pipeBankXor = 0;
@@ -1796,7 +1805,7 @@ std::shared_ptr<MultisampleTarget> snapshotTarget(const Context& context, const 
 
 void InstallResidentImageReadGuard_nid_no_patch() {
     static std::once_flag installed;
-    std::call_once(installed, [] { GuestMemory::SetReadGuard(&guardReads); });
+    std::call_once(installed, [] { GuestMemory::SetReadGuard(&guardReads, &guardedReadMayWait); });
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
@@ -2792,6 +2801,7 @@ void NoteGuardSpans(GuardSpanEvent event) {
     auto& tally = HostThreadLocal<Tally, TallyStorage>();
     ++tally.counts[static_cast<std::size_t>(event)];
     if ((++tally.events & 0x3ffu) != 0 && event != GuardSpanEvent::Refill && event != GuardSpanEvent::Missed) return;
+    if (GuestMemory::RefusingWaits()) return;
     static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(GuardSpanEvent::Count)> counts{};
     static std::atomic<std::int64_t> reportedAt{0};
     for (std::size_t index = 0; index < counts.size(); ++index) {
