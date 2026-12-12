@@ -8,6 +8,7 @@
 #ifdef __APPLE__
 #include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 #ifdef _WIN32
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -70,9 +71,11 @@ std::error_code RenameNative_nid_no_patch(const std::filesystem::path& source, c
     fs::rename(source, destination, error);
 #ifdef __APPLE__
     if (error == std::errc::permission_denied && replacesExisting) {
+        const auto named = destination.has_filename() ? destination : destination.parent_path();
+        const auto parent = named.has_parent_path() ? named.parent_path() : std::filesystem::path(".");
         struct stat from{};
         struct stat to{};
-        if (::lstat(source.c_str(), &from) == 0 && ::lstat(destination.c_str(), &to) == 0 && S_ISDIR(from.st_mode) && S_ISDIR(to.st_mode) && (to.st_mode & S_IWUSR) == 0) {
+        if (::lstat(source.c_str(), &from) == 0 && ::lstat(destination.c_str(), &to) == 0 && S_ISDIR(from.st_mode) && S_ISDIR(to.st_mode) && (to.st_mode & S_IWUSR) == 0 && ::access(parent.c_str(), W_OK) == 0) {
             const auto target = "/.vol/" + std::to_string(to.st_dev) + "/" + std::to_string(to.st_ino);
             const mode_t mode = to.st_mode & 07777;
             if (::chmod(target.c_str(), mode | S_IWUSR) == 0) {
