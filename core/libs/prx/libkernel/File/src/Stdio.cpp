@@ -998,6 +998,7 @@ int File::DuplicateFrom(int fd, int start) {
     DuplicateKsemDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
     if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate);
+    if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1298,6 +1299,7 @@ int APS5_VABI dup_nid_postfix(int d) {
     DuplicateKsemDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
     if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+    if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1329,6 +1331,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
         return to;
     }
     const bool sourceIsRandom = File::IsRandomDevice(from);
+    const bool sourceIsNull = File::IsNullDevice(from);
     if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     if (WithoutParameterHandler([from] { return ::_get_osfhandle(from) == -1 ? -1 : 0; }) != 0) return PosixFailure(GUEST_EBADF);
@@ -1350,6 +1353,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
     if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsNull) File::RememberNullDevice(to);
     positioned.unlock();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
@@ -1370,6 +1374,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
     if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsNull) File::RememberNullDevice(to);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
