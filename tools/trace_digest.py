@@ -920,11 +920,75 @@ def hitch_runs(frames, budget, top):
             "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
 
 
+def exclusive_segments(tid, slices, begin, end):
+    active = {}
+    finishes = []
+    waiting = 0
+    source = iter(enumerate(slices))
+    upcoming = next(source, None)
+    while finishes or upcoming:
+        start = upcoming[1][0] if upcoming else math.inf
+        now = min(start, finishes[0][0] if finishes else math.inf)
+        if now >= end:
+            break
+        while finishes and finishes[0][0] <= now:
+            _, index = heapq.heappop(finishes)
+            waiting -= is_wait(active.pop(index))
+        while upcoming and upcoming[1][0] == now:
+            index, (_, duration, name, _, _) = upcoming
+            finish = now + duration
+            if finish > max(now, begin):
+                active[index] = name
+                waiting += is_wait(name)
+                heapq.heappush(finishes, (finish, index))
+            upcoming = next(source, None)
+        if now >= begin or active:
+            name = active[next(reversed(active))] if active else None
+            yield max(begin, now), tid, name, bool(waiting)
+    if active:
+        yield end, tid, None, False
+
+
+def concurrency_times(trace, frames, budget):
+    begin, end = frames[0][1], frames[-1][2]
+    streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
+    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    streams.append(boundaries)
+    streams.append(iter([(end, None, None, False)]))
+    overlap = collections.Counter()
+    active = {}
+    busy = gpu = 0
+    previous = begin
+    slow = False
+    for now, tid, name, flag in heapq.merge(*streams, key=lambda event: event[0]):
+        span = now - previous
+        if span:
+            overlap[slow, busy, bool(gpu)] += span
+        previous = now
+        if tid is None:
+            if now < end:
+                slow = flag
+            continue
+        if tid in active:
+            waiting, device = active.pop(tid)
+            gpu -= device
+            busy -= not device and not waiting
+        if name is not None:
+            device = trace.name(tid) == "gpu"
+            waiting = flag and not device
+            active[tid] = (waiting, device)
+            gpu += device
+            busy += not device and not waiting
+    return {"concurrency": [{"over": over, "busy_threads": workers, "gpu": device, "ms": span / 1000}
+                            for (over, workers, device), span in sorted(overlap.items())]}
+
+
 def frame_diagnostics(trace, end, budget, top):
     frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
     if not frames:
         raise ValueError("--budget-ms needs at least one positive frame interval")
-    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top)}
+    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
+            **concurrency_times(trace, frames, budget)}
 
 
 def diagnostic_markdown(report):
@@ -934,6 +998,19 @@ def diagnostic_markdown(report):
     for run in report["hitches"]:
         lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
                      f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
+    sections = [
+        ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms"))]
+    for title, rows, fields in sections:
+        lines.extend(["", f"### {title}", ""])
+        if rows:
+            lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
+                          "|" + "---|" * len(fields)])
+            for row in rows:
+                values = [row[field] for field in fields]
+                lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
+                                               else table_cell(value) for value in values) + " |")
+        else:
+            lines.append("No rows to display.")
     return "\n".join(lines) + "\n"
 
 

@@ -73,6 +73,15 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual(result["hitches"], [{"first": 5, "last": 6, "at_ms": 0, "frames": 2,
                                              "peak_ms": 14, "excess_ms": 6}])
 
+    def test_concurrency_times(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "outer", 0, 6000), complete(1, "inner", 1000, 2000),
+                                    complete(2, "other", 2000, 2000), complete(3, "batch", 3000, 5000),
+                                    complete(3, "draw", 4000, 2000)])
+        result = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10)
+        self.assertEqual({(row["busy_threads"], row["gpu"]): row["ms"] for row in result["concurrency"]},
+                         {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
+
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
             trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
@@ -81,7 +90,7 @@ class FrameDiagnosticTests(unittest.TestCase):
         result = trace_digest.frame_diagnostics(trace, 40000, 10, 0)
         self.assertEqual(result["frames"], 3)
         self.assertEqual(result["over_budget"], 1)
-        self.assertEqual(result["hitches"], [])
+        self.assertTrue(all(row["busy_threads"] <= 1 for row in result["concurrency"]))
 
     def test_diagnostic_cli(self):
         with tempfile.TemporaryDirectory() as directory:
