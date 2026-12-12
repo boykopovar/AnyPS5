@@ -184,6 +184,7 @@ private:
     void checkShaderHotReload();
     void stop();
     Driver();
+    void waitIdle(bool allowHeldCapture);
     void rethrowFailure() const;
     void raiseIndirectFault();
     void checkStopping() const;
