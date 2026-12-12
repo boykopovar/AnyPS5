@@ -377,7 +377,7 @@ int Run(const Options& options) {
         probing = device.ProbesPipelineCompiles();
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         if (!watchdog.Stopped()) {
-            if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, sourcePath, device, options.workers, [&] { return watchdog.Stopped(); });
+            if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, sourcePath, device, options.workers, options.batch, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
         }
         if (!options.dryRun && !watchdog.SamplingFailed() && (captured || AgcDriver::Graphics::PipelineJournalTotals().loadedHeaderValid)) {
@@ -399,6 +399,7 @@ int Run(const Options& options) {
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
+        std::fprintf(stdout, "[pipeline-retranslate] %zu batches; at most %zu translated requests held\n", retranslated.batches, retranslated.heldTranslations);
         if (samplingFailed) return Failed;
         if (stopped || retranslated.memoryRefused) return Memory;
         if (retranslated.priorLosses != 0) {
@@ -442,9 +443,10 @@ int main(int argc, char** argv) {
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
-                         "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
+                         "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key; --batch N (default 256) translates, builds and carries N recipes at a time.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
+                         "On Windows that job object also enforces the memory cap, so --no-job runs without a cap and refuses --memory-cap-mib.\n"
                          "At the end the tool publishes the pipeline cache once and prints whether it was saved, unchanged or failed; teardown does not save it again. A run stopped for memory still publishes what it built, one whose memory sampling failed publishes nothing, and the periodic saves made while warming stay on disk.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;

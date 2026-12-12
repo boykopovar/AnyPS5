@@ -75,6 +75,7 @@ public:
     std::uint64_t DispatchesRejectedAhead() const;
     void SetAheadAdoptHook(void (*hook)());
     void CheckFailure();
+    bool Failed() const;
     void ReportFailure(std::exception_ptr error);
     void WakeDormantQueue0();
     void Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip = false);
