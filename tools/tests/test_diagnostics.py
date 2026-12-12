@@ -54,6 +54,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("cpu", self.cli("summary", self.trace)["artifacts"][0])
         self.cli("analyze", self.trace, "--thread", "absent", code=3)
 
+    def test_read_limit(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            engine.read_document(self.trace)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 2 * 1024 * 1024)
+        finally:
+            tracemalloc.stop()
+        with mock.patch.object(engine.capture, "MAX_TRACE_JSON_BYTES", 100):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                engine.read_document(self.trace)
+
     def test_bad_input(self):
         for raw in (b"", b"{", b"[]", b'{"traceEvents":null}', b'[{"ph":"X"}]', b'[NaN]', b'{"x":0,"x":1}'):
             self.trace.write_bytes(gzip.compress(raw))

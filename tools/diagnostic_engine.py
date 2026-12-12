@@ -270,10 +270,12 @@ def mapping_data(item, path, options):
 
 def read_document(path):
     opener = gzip.open if path.suffix.lower() == ".gz" else open
+    raw = bytearray()
     with opener(path, "rb") as stream:
-        raw = stream.read(capture.MAX_TRACE_JSON_BYTES + 1)
-    if len(raw) > capture.MAX_TRACE_JSON_BYTES:
-        raise ValueError("expanded document exceeds 256 MiB")
+        while chunk := stream.read(64 * 1024):
+            if len(raw) + len(chunk) > capture.MAX_TRACE_JSON_BYTES:
+                raise ValueError("expanded document exceeds 256 MiB")
+            raw.extend(chunk)
     return capture.strict_json(raw, path.name)
 
 
