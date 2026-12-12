@@ -481,6 +481,10 @@ void Driver::execute(Submission& submission) {
         };
         if (profilePackets) packetProfile.flushMs += std::chrono::duration<double, std::milli>(packetTimer.start - flushStart).count();
 
+        if (opcode == 0x1e) {
+            landPendingWaits(submission.queue);
+            recordQueuedLabelsBeforeRead(submission.queue);
+        }
         bool wroteOnGpu = false, endOfPipeInterrupt = false, interruptDeferred = false, drawPacket = false, sampleDump = false;
         const bool drains = preparePacketMemory(submission, queue, packet, header, opcode, releaseInterrupt(packet, opcode, submission.flips.contains(cursor)), wroteOnGpu, endOfPipeInterrupt, interruptDeferred, drawPacket, sampleDump);
         traceLabel(packet, submission.queue);
@@ -677,20 +681,20 @@ void Driver::execute(Submission& submission) {
         } else if (opcode != 0x42 && (opcode != 0x46 || Pm4::SampleControl(packet)) && opcode != 0x58) {
             if (!wroteOnGpu) {
                 if (Pm4::IndirectRegisterOpcode(opcode)) {
-                    const auto& listed = submission.registerLists.at(cursor);
-                    if (Pm4::IndirectRegistersValid(listed)) {
-                        Pm4::ExecuteIndirectRegisters(packet, listed, queue);
+                    const auto* listed = submission.registerLists.find(cursor);
+                    if (listed != nullptr && Pm4::IndirectRegistersValid(*listed)) {
+                        Pm4::ExecuteIndirectRegisters(packet, *listed, queue);
                     } else {
                         landPendingWaits(submission.queue);
                         recordQueuedLabelsBeforeRead(submission.queue);
                         const auto current = Pm4::ReadIndirectRegisters(packet);
                         static const bool skipInvalid = std::getenv("APS5_SKIP_INVALID_INDIRECT_REGISTERS") != nullptr;
                         static std::atomic<bool> reported{false};
-                        if (!reported.exchange(true)) {
+                        if (listed != nullptr && !reported.exchange(true)) {
                             std::uint32_t invalid = 0;
-                            for (std::size_t i = 0; i < listed.size(); i += 2) {
-                                if (!Pm4::IndirectRegistersValid(std::span(&listed[i], 1))) {
-                                    invalid = listed[i];
+                            for (std::size_t i = 0; i < listed->size(); i += 2) {
+                                if (!Pm4::IndirectRegistersValid(std::span(&(*listed)[i], 1))) {
+                                    invalid = (*listed)[i];
                                     break;
                                 }
                             }

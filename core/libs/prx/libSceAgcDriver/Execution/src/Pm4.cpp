@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Execution/include/AtomicMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
@@ -299,7 +300,7 @@ std::string_view UnsupportedReason(std::uint32_t header) {
             return "graphics draw, shader stages and guest render-target materialization are not implemented";
         case 0x33: case 0x3f: return "nested command buffers, branching and nested flip reservation are not implemented";
         case 0x3c: case 0x93: return {};
-        case 0x39: return {};
+        case 0x39: case 0x1e: return {};
         case 0x59: return {};
         case 0x84: case 0x85: case 0x86: case 0x88:
             return "separate CE/DE execution and counter synchronization are not implemented";
@@ -416,6 +417,9 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
     if (queue != 0 && ShaderRecompiler::GcnGuestShaders()) allowedFlags |= 2u;
     if ((flags & ~allowedFlags) != 0) throw std::runtime_error("PM4 header flags 0x" + ToHex(flags) + " are not implemented");
     switch (opcode) {
+        case 0x1e:
+            static_cast<void>(DecodeAtomicMem(packet));
+            break;
         case 0x11:
             size(4);
             require(packet[1] == 1 && (packet[2] & 3u) == 0 && packet[3] <= 0xffffu, "unsupported indirect base index, alignment or address bits");
@@ -904,6 +908,10 @@ std::vector<PacketStore> DecodeStores(std::span<const std::uint32_t> packet) {
     const auto runTime = [](std::uint64_t destination, std::uint64_t bytes) { return PacketStore{destination, bytes, PacketStore::Value::RunTime, {}, false}; };
     if (FillerPacket(packet[0])) return {};
     switch ((packet[0] >> 8u) & 0xffu) {
+        case 0x1e: {
+            const auto command = DecodeAtomicMem(packet);
+            return {runTime(command.address, command.bytes)};
+        }
         case 0x49: {
             const auto label = DecodeLabelWrite(packet);
             if (!label.has_value()) return {};
@@ -974,6 +982,7 @@ bool UsesGpuCacheBarrier(std::span<const std::uint32_t> packet) {
 
 bool AccessesMemory(std::uint32_t header) {
     switch ((header >> 8u) & 0xffu) {
+        case 0x1e: return true;
         case 0x22: case 0x27: case 0x39: case 0x3c: case 0x93: case 0x49: case 0x16: case 0x2d: case 0x35: case 0x24: case 0x25: case 0x2c: case 0x38: case 0x37: case 0x40: case 0x45: case 0x50: case 0x63: case 0x64: case 0x83: case 0x91: case 0x9f: return true;
         default: return false;
     }
@@ -1141,13 +1150,20 @@ DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueSta
     return {address, count, indexSize, queue.instanceCount, packet.back(), true, indexOffset->second, 0};
 }
 
-std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
+std::pair<std::uint64_t, std::size_t> IndirectRegisterRange(std::span<const std::uint32_t> packet) {
     require(packet.size() == 5 && IndirectRegisterOpcode((packet[0] >> 8u) & 0xffu), "expected indirect register packet");
+    const auto wordsPerRegister = packet[3] == 0x80000000u ? 2u : 1u;
+    return {address(packet[1], packet[2]), static_cast<std::size_t>(packet[4]) * wordsPerRegister * sizeof(std::uint32_t)};
+}
+
+std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> packet) {
+    const auto [begin, bytes] = IndirectRegisterRange(packet);
+    const auto words = bytes / sizeof(std::uint32_t);
     // Named for the [hooksync] attribution (the read goes through the flush hook).
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Registers);
     if (packet[3] != 0x80000000u) {
-        std::vector<std::uint32_t> values(packet[4]);
-        GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(values)), 4);
+        std::vector<std::uint32_t> values(words);
+        GuestMemory::Read(begin, std::as_writable_bytes(std::span(values)), 4);
         std::vector<std::uint32_t> pairs;
         pairs.reserve(values.size() * 2);
         for (std::size_t i = 0; i < values.size(); ++i) {
@@ -1156,8 +1172,8 @@ std::vector<std::uint32_t> ReadIndirectRegisters(std::span<const std::uint32_t> 
         }
         return pairs;
     }
-    std::vector<std::uint32_t> pairs(static_cast<std::size_t>(packet[4]) * 2);
-    GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(pairs)), 4);
+    std::vector<std::uint32_t> pairs(words);
+    GuestMemory::Read(begin, std::as_writable_bytes(std::span(pairs)), 4);
     return pairs;
 }
 
@@ -1308,6 +1324,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             }
             return;
         }
+        case 0x1e:
+            ExecuteAtomicMem(packet);
+            return;
         case 0x39: {
             const auto semaphore = address(packet[1], packet[2]);
             auto* word = reinterpret_cast<std::uint64_t*>(semaphore);
