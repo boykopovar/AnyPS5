@@ -3868,6 +3868,10 @@ bool GpuMutexType::tryEnter() {
 void GpuMutexType::acquired() {
     owner.store(CurrentThreadToken(), std::memory_order_relaxed);
     if (++depth == 1) {
+        holdStartNs.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+        holderTag.store(GpuLockThreadTag(), std::memory_order_relaxed);
+        holdSiteTag.store(static_cast<std::uint8_t>(LockStats().nextSite), std::memory_order_relaxed);
+        holdEpisode.fetch_add(1, std::memory_order_relaxed);
         gpuHoldSerial.fetch_add(1, std::memory_order_relaxed);
         if (!proofThread) BreakProofs();
     }
@@ -3908,8 +3912,18 @@ std::uint64_t GpuHoldSerial() {
 void GpuMutexType::unlock() {
     const bool outermost = --depth == 0;
     if (outermost) {
+        const auto heldNs = holdStartNs.load(std::memory_order_relaxed);
+        if (heldNs > 0) {
+            const auto heldS = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(heldNs))).count();
+            if (heldS > 2.0) {
+                const auto site = holdSiteTag.load(std::memory_order_relaxed);
+                std::fprintf(stderr, "[lock] GpuMutex held %.1f s by thread 0x%x (site: %s)\n",
+                    heldS, GpuLockThreadTag(),
+                    site < GpuLockSiteCount ? GpuLockSiteNames[site] : "unknown");
+            }
+        }
         owner.store(nullptr, std::memory_order_relaxed);
-        // Still the holder here: the hold ends when the mutex is given up, not before.
         if (GpuHoldProfiled()) EndHold();
         mutex.unlock();
     }
@@ -3936,20 +3950,40 @@ void AssertGpuLockHeld(const char* where) {
     std::abort();
 }
 
+void GpuMutexMonitorLoop();
+static std::atomic<bool> gpuMutexMonitorStarted{false};
+
+static void StartGpuMutexMonitor() {
+    if (gpuMutexMonitorStarted.load(std::memory_order_relaxed)) return;
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        gpuMutexMonitorStarted.store(true, std::memory_order_relaxed);
+        std::thread(GpuMutexMonitorLoop).detach();
+    });
+}
+
 void GpuMutexType::lock() {
+    StartGpuMutexMonitor();
     if (!GpuLockProfiled()) {
         auto* trace = PerformanceTrace::Recording() ? PerformanceTrace::Thread() : nullptr;
         if (trace == nullptr) {
-            enter();
+            if (HeldByThisThread() || mutex.try_lock()) {
+                acquired();
+                return;
+            }
+            block();
+            acquired();
         } else {
             const auto site = static_cast<std::size_t>(std::exchange(LockStats().nextSite, GpuLockSite::Other));
             if (!tryEnter()) {
                 const auto start = std::chrono::steady_clock::now();
                 block();
+                acquired();
                 trace->Add("GpuMutex.wait", GpuLockSiteNames[site], start, std::chrono::steady_clock::now());
+            } else {
+                acquired();
             }
         }
-        acquired();
         return;
     }
     auto& stats = LockStats();
@@ -4039,8 +4073,6 @@ void GpuMutexType::lock() {
 }
 
 void TagGpuLockSite(GpuLockSite site) {
-    // Off the profiled path the tag is never read, so the thread-local is not touched either.
-    if (!GpuLockProfiled() && !PerformanceTrace::Recording()) return;
     LockStats().nextSite = site;
 }
 
@@ -4072,6 +4104,29 @@ GpuMutexType& GpuMutex() {
     static GpuMutexType mutex;
     return mutex;
 #endif
+}
+
+void GpuMutexMonitorLoop() {
+    auto& m = GpuMutex();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (m.Waiters() == 0) continue;
+        const auto heldNs = m.holdStartNs.load(std::memory_order_relaxed);
+        if (heldNs <= 0) continue;
+        const auto now = std::chrono::steady_clock::now();
+        const auto heldS = std::chrono::duration<double>(
+            now - std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(heldNs))).count();
+        if (heldS < 2.0) continue;
+        const auto episode = m.holdEpisode.load(std::memory_order_relaxed);
+        auto expected = m.warnedEpisode.load(std::memory_order_relaxed);
+        if (expected >= episode) continue;
+        if (!m.warnedEpisode.compare_exchange_strong(expected, episode, std::memory_order_relaxed)) continue;
+        const auto holder = m.holderTag.load(std::memory_order_relaxed);
+        const auto site = m.holdSiteTag.load(std::memory_order_relaxed);
+        const char* siteName = site < GpuLockSiteCount ? GpuLockSiteNames[site] : "unknown";
+        std::fprintf(stderr, "[lock] GpuMutex contention: holder 0x%x held %.1f s (site: %s), %u waiter(s) blocked\n",
+            holder, heldS, siteName, m.Waiters());
+    }
 }
 
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop) {
