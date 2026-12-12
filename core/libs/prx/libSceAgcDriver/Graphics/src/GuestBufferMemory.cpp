@@ -8095,21 +8095,24 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
-        const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
-        if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
-            for (const auto* descriptorRanges : {&writes, &reads}) {
-                for (const auto& [begin, end] : *descriptorRanges) {
-                    const auto from = std::max(begin, heapsBegin);
-                    const auto to = std::min(end, heapsEnd);
-                    if (to > from) StorageTexture::PublishShadowsOnly(from, static_cast<std::size_t>(to - from), PublishScope::Whole, "address-based heaps");
+        const bool inPlace = shadowReadsInPlace && writes.empty() && recorder != nullptr && redirectShadowReads(heapsBegin, heapsEnd, *recorder);
+        if (!inPlace) {
+            const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
+            if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
+                for (const auto* descriptorRanges : {&writes, &reads}) {
+                    for (const auto& [begin, end] : *descriptorRanges) {
+                        const auto from = std::max(begin, heapsBegin);
+                        const auto to = std::min(end, heapsEnd);
+                        if (to > from) StorageTexture::PublishShadowsOnly(from, static_cast<std::size_t>(to - from), PublishScope::Whole, "address-based heaps");
+                    }
                 }
+                shadowOverlays = CollectShadowBdaOverlays(context.device, heapsBegin, queried, addressStores);
+                if (recorder != nullptr) {
+                    for (const auto& ov : shadowOverlays) recorder->Keep(ov.slab);
+                }
+            } else {
+                StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
             }
-            shadowOverlays = CollectShadowBdaOverlays(context.device, heapsBegin, queried, addressStores);
-            if (recorder != nullptr) {
-                for (const auto& ov : shadowOverlays) recorder->Keep(ov.slab);
-            }
-        } else {
-            StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
         }
     }
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
@@ -9309,6 +9312,61 @@ std::vector<AddressRange> MergeByBegin(const std::vector<AddressRange>& left, co
     return merged;
 }
 
+std::vector<AddressRange> ClipToCovered(const std::vector<AddressRange>& ranges, const std::vector<AddressRange>& pieces) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+    covered.reserve(ranges.size());
+    for (const auto& range : ranges) covered.emplace_back(range.begin, range.end);
+    std::sort(covered.begin(), covered.end());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> joined;
+    for (const auto& [begin, end] : covered) {
+        if (!joined.empty() && begin <= joined.back().second) joined.back().second = std::max(joined.back().second, end);
+        else joined.emplace_back(begin, end);
+    }
+    std::vector<AddressRange> clipped;
+    clipped.reserve(pieces.size());
+    for (const auto& piece : pieces) {
+        auto interval = std::partition_point(joined.begin(), joined.end(), [&](const auto& candidate) { return candidate.second <= piece.begin; });
+        for (; interval != joined.end() && interval->first < piece.end; ++interval) AppendFrom(piece, std::max(piece.begin, interval->first), std::min(piece.end, interval->second), clipped);
+    }
+    return clipped;
+}
+
+}
+
+bool GuestBufferMemory::redirectShadowReads(std::uint64_t begin, std::uint64_t end, Recorder& recorder) {
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (!AnyShadowedOverlaps(begin, static_cast<std::size_t>(end - begin))) return true;
+    if (AnyShadowedOverlaps(reads)) {
+        for (const auto& [readBegin, readEnd] : reads) StorageTexture::PublishShadowsOnly(readBegin, static_cast<std::size_t>(readEnd - readBegin), PublishScope::Whole, "address-based heaps");
+    }
+    const auto runs = ShadowReadRuns(begin, static_cast<std::size_t>(end - begin));
+    if (!runs.has_value()) return false;
+    if (runs->empty()) return true;
+    RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    shadowOverlays.reserve(runs->size());
+    for (const auto& run : *runs) {
+        recorder.Keep(run.slab);
+        bool added = false;
+        if (space != nullptr) {
+            for (const auto& range : space->ranges) {
+                const auto begin = std::max(run.begin, range.begin);
+                const auto end = std::min(run.end, range.end);
+                if (end <= begin) continue;
+                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr});
+                added = true;
+            }
+        }
+        if (!added) {
+            for (const auto& region : regions) {
+                const auto range = addressRange(region);
+                const auto begin = std::max(run.begin, range.begin);
+                const auto end = std::min(run.end, range.end);
+                if (end <= begin) continue;
+                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr});
+            }
+        }
+    }
+    return true;
 }
 
 std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() const {
@@ -9422,7 +9480,7 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
 }
 
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
-    if (space == nullptr) return std::nullopt;
+    if (space == nullptr || !shadowOverlays.empty()) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
     if (!shadowOverlays.empty()) return std::nullopt;

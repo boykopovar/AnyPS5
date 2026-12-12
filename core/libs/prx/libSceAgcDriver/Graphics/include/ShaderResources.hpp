@@ -378,7 +378,9 @@ public:
     bool StorePages() const;
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
+    static bool ReadsShadowsInPlace(bool usesBda, bool bdaReadOnly, bool spaceCandidate) { return usesBda && bdaReadOnly && !spaceCandidate; }
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
+    bool SpaceReuseShape() const { return !htileClear.has_value() && drawBuild && !SpaceReuseDisabled() && guestMemory.SpaceOnly() && multisampleSources.empty(); }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
