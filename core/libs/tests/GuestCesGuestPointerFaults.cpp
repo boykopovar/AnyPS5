@@ -352,6 +352,9 @@ int main() {
     *last = 'A';
     Require(sceCesUtf8StrToIso2022Str(isoContext, last, 1, &stringSourceLen, stringIso, 16, &stringTargetLen) == 0 && stringIso[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(sceCesIso2022StrToUtf8Str(isoContext, last, 1, &stringSourceLen, stringUtf8, 8, &stringTargetLen) == 0 && stringUtf8[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
+    auto* const lastUnit = reinterpret_cast<uint16_t*>(pages + page - 2);
+    errno = savedErrno;
+    Require(sceCesMbcsStrToUcs2Str(mbcsContext, ascii, 1, &stringSourceLen, lastUnit, 2, &stringTargetLen) == ERR_INVALID_DST_BUFFER && errno == savedErrno && *lastUnit == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #elif defined(__linux__) || defined(__APPLE__)
     const long page = sysconf(_SC_PAGESIZE);
@@ -408,6 +411,9 @@ int main() {
     *last = 'A';
     Require(sceCesUtf8StrToIso2022Str(isoContext, last, 1, &stringSourceLen, stringIso, 16, &stringTargetLen) == 0 && stringIso[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(sceCesIso2022StrToUtf8Str(isoContext, last, 1, &stringSourceLen, stringUtf8, 8, &stringTargetLen) == 0 && stringUtf8[0] == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
+    auto* const lastUnit = reinterpret_cast<uint16_t*>(pages + page - 2);
+    errno = savedErrno;
+    Require(sceCesMbcsStrToUcs2Str(mbcsContext, ascii, 1, &stringSourceLen, lastUnit, 2, &stringTargetLen) == ERR_INVALID_DST_BUFFER && errno == savedErrno && *lastUnit == 'A' && stringSourceLen == 1 && stringTargetLen == 1);
     Require(munmap(pages, page * 2) == 0);
 #endif
 

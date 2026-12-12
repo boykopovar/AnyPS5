@@ -1409,7 +1409,7 @@ int convertString(const void* context, const Source* source, uint32_t sourceMax,
         read += length;
         written += size;
     }
-    if (!counting && written < targetMax && !CesGuest::Store(target + written, Target{0})) return CES_ERROR_INVALID_DST_BUFFER;
+    if (!counting && written < targetMax && !CesGuest::Store(target + written, Target{0})) result = CES_ERROR_INVALID_DST_BUFFER;
     if (sourceLen && !CesGuest::Store(sourceLen, read)) return CES_ERROR_INVALID_DST_BUFFER;
     if (targetLen && !CesGuest::Store(targetLen, written)) return CES_ERROR_INVALID_DST_BUFFER;
     return result;
