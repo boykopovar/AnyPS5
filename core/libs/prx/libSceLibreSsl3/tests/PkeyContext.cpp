@@ -1883,8 +1883,7 @@ void EcdhDerivation() {
         BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(number)));
     free_nid_postfix(sourceDsa);
     free_nid_postfix(destinationDsa);
-    releaseTypedKey(dsaSource);
-    releaseTypedKey(dsaDestination);
+    dsaSource->key = nullptr;
 
     auto* sourceDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
     auto* destinationDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
@@ -1907,6 +1906,8 @@ void EcdhDerivation() {
     free_nid_postfix(destinationDh);
     releaseTypedKey(dhSource);
     releaseTypedKey(dhDestination);
+    releaseTypedKey(dsaSource);
+    releaseTypedKey(dsaDestination);
 
     for (const int type : {894, 950, 952, 855}) {
         auto* first = newTypedKey(type, nullptr);
