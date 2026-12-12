@@ -465,6 +465,8 @@ static void TestRegistrableDomainSuffix() {
     Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), nullptr, false); }));
     auto value = Make("example.com");
     Require(Throws([&] { _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(nullptr, &value, false); }));
+    _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(origin.get(), &value, false);
+    Require(value.impl->refCount == 2);
 }
 
 static void TestOriginData() {
