@@ -213,11 +213,13 @@ int main() {
 #ifdef _WIN32
         _putenv_s("APS5_PROFILE_DRAW", "1");
         _putenv_s("APS5_PROFILE_GPU", "");
+        _putenv_s("APS5_PROFILE_GPU_EVERY", "");
         _putenv_s("APS5_NO_DRAW_INPUTS_IN_PLACE", "");
         _putenv_s("APS5_DRAW_INPUTS_IN_PLACE_BELOW", "");
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
         unsetenv("APS5_PROFILE_GPU");
+        unsetenv("APS5_PROFILE_GPU_EVERY");
         unsetenv("APS5_NO_DRAW_INPUTS_IN_PLACE");
         unsetenv("APS5_DRAW_INPUTS_IN_PLACE_BELOW");
 #endif
