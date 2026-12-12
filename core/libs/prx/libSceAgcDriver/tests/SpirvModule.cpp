@@ -1319,6 +1319,50 @@ void testTruncatedNamesAreRejected() {
     check(rejected, "an OpName without a target was normalized");
 }
 
+void testOversizedIdBound() {
+    constexpr std::uint32_t limit = 0x3fffffu;
+    auto module = computeModule(limit + 1u, {
+        spirvOp(4, spv::OpTypeInt), 30u, 64u, 0u,
+        spirvOp(5, spv::OpConstant), 30u, 31u, 0u, 0u,
+        spirvOp(4, spv::OpConstant), 2u, limit, limit,
+    }, {
+        spirvOp(3, spv::OpSelectionMerge), 40u, 0u,
+        spirvOp(6, spv::OpSwitch), 31u, 40u, 0u, limit, 41u,
+        spirvOp(2, spv::OpLabel), 41u,
+        spirvOp(3, spv::OpStore), 9u, limit,
+        spirvOp(2, spv::OpBranch), 40u,
+        spirvOp(2, spv::OpLabel), 40u,
+    });
+    module.insert(module.begin() + 21, {spirvOp(3, spv::OpName), limit, 0x78u});
+    module.insert(module.begin() + 7, {spirvOp(2, spv::OpCapability), spv::CapabilityInt64});
+    SpirvModule::CompactOversizedIds(module);
+    const auto stores = instructionsOf(module, spv::OpStore);
+    const auto constants = instructionsOf(module, spv::OpConstant);
+    const auto names = instructionsOf(module, spv::OpName);
+    const auto switches = instructionsOf(module, spv::OpSwitch);
+    const auto labels = instructionsOf(module, spv::OpLabel);
+    check(module[3] <= limit, "a sparse SPIR-V module still exceeds the ID bound");
+    check(constants.size() == 2u && constants[1][3] == limit && constants[1][2] < module[3] &&
+          stores.size() == 1u && stores[0][2] == constants[1][2] && names.size() == 1u && names[0][1] == constants[1][2],
+          "ID compaction changed a literal or lost a constant reference");
+    check(switches.size() == 1u && labels.size() == 3u && switches[0][2] == labels[2][1] && switches[0][5] == labels[1][1] &&
+          switches[0][3] == 0u && switches[0][4] == limit, "ID compaction confused a 64-bit switch literal with its labels");
+
+    const auto atLimit = computeModule(limit, {spirvOp(4, spv::OpConstant), 2u, limit - 1u, 0u}, {spirvOp(3, spv::OpStore), 9u, limit - 1u});
+    auto unchanged = atLimit;
+    SpirvModule::CompactOversizedIds(unchanged);
+    check(unchanged == atLimit, "a module at the ID bound was rewritten");
+
+    auto malformed = computeModule(limit + 1u, {}, {spirvOp(3, spv::OpStore), 9u, limit + 1u});
+    bool rejected = false;
+    try {
+        SpirvModule::CompactOversizedIds(malformed);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected, "compaction accepted a reference outside the declared ID bound");
+}
+
 void testUntypedResultsAtTheBoundAreRejected() {
     auto module = computeModule(20u, {}, {spirvOp(3, spv::OpStore), 9u, 9u});
     const auto at = static_cast<std::size_t>(std::distance(module.begin(), std::find(module.begin() + 5, module.end(), spirvOp(2, spv::OpTypeVoid))));
@@ -1353,6 +1397,7 @@ int main() {
     testNormalizationReadsSixtyFourBitSwitchLiterals();
     testNormalizationKeepsUnclassifiedSwitchSelectors();
     testTruncatedNamesAreRejected();
+    testOversizedIdBound();
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
     testFoldedBitNanTests();
