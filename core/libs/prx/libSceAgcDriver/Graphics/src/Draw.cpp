@@ -994,6 +994,7 @@ struct DrawProfile {
     // Indirect draws by path (IndirectDrawPath), the GPU-side ones whose records were rewritten
     // with a constant, and the time of the CPU record reads (their syncs).
     std::array<std::uint64_t, IndirectPathCount> indirect{};
+    std::array<std::uint64_t, IndirectPathCount> indirectTotals{};
     std::uint64_t indirectRewritten = 0;
     std::uint64_t indirectEmpty = 0;
     double indirectReadUs = 0;
@@ -1566,6 +1567,7 @@ void CountIndirectDraw(IndirectDrawPath path, double readMs, bool rewritten) {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
     ++stats.indirect[static_cast<std::size_t>(path)];
+    ++stats.indirectTotals[static_cast<std::size_t>(path)];
     if (rewritten) ++stats.indirectRewritten;
     stats.indirectReadUs += readMs * 1000.0;
 }
@@ -1577,7 +1579,7 @@ static void CountIndirectDraw(std::optional<IndirectDrawPath> path, double readM
 std::array<std::uint64_t, IndirectPathCount> IndirectDrawCounts() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
-    return stats.indirect;
+    return stats.indirectTotals;
 }
 
 void CountEmptyIndirectDraw(double readMs) {
