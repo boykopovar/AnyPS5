@@ -121,10 +121,8 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
     const auto reductionMode = toVkReductionMode(filterMode);
     static_cast<void>(disableDegamma);
     static_cast<void>(lodBiasSec);
-    Require(!pointPreclamp, "guest sampler descriptor uses point preclamping which is not implemented");
     static_cast<void>(anisoOverride);
-    Require(!blendZeroPrt, "guest sampler descriptor uses PRT blend-zero which is not implemented");
-    if (mipFilter > 2u) Require(false, "guest sampler descriptor uses an unknown mip filter " + std::to_string(mipFilter));
+    static_cast<void>(blendZeroPrt);
 
     const auto aniso = isAnisoFilter(xyMagFilter) || isAnisoFilter(xyMinFilter);
     auto anisoRatio = 1.0f;
@@ -140,6 +138,12 @@ GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words,
         Require(minLodRaw <= maxLodRaw, "guest sampler descriptor has a minimum LOD past its maximum LOD");
         minLod = static_cast<float>(minLodRaw) / 256.0f;
         maxLod = static_cast<float>(maxLodRaw) / 256.0f;
+        if (pointPreclamp && mipFilter == 3u) Require(false, "guest sampler descriptor uses point preclamping with the anisotropy-adjusted point mip filter, which is not implemented");
+        if (pointPreclamp && mipFilter == 1u) {
+            Require(minLodRaw == 0u || minLodRaw >= 256u || xyMagFilter == xyMinFilter, "guest sampler descriptor uses point preclamping with a minimum LOD between 0 and 1 and different magnification and minification filters, which is not implemented");
+            minLod = static_cast<float>(minLodRaw / 256u);
+            maxLod = static_cast<float>(maxLodRaw / 256u);
+        }
     } else if (minLodRaw <= maxLodRaw) {
         minLod = static_cast<float>(std::min(minLodRaw, 1u)) / 256.0f;
         maxLod = static_cast<float>(std::min(maxLodRaw, 1u)) / 256.0f;
