@@ -499,7 +499,11 @@ def sanitize(value):
     if isinstance(value, list):
         return [sanitize(v) for v in value]
     if isinstance(value, str):
-        return "[redacted]" if SENSITIVE.search(value) else PRIVATE.sub("[redacted]", value)
+        if SENSITIVE.search(value):
+            return "[redacted]"
+        if re.fullmatch(r"(?:core|relinker|tools)/(?:[\w-]+/)*[\w-]+\.(?:cpp|hpp|c|h|py)(?::[0-9]+)?", value):
+            return value
+        return PRIVATE.sub("[redacted]", value)
     return value
 
 
