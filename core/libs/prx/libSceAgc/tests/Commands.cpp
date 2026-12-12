@@ -42,6 +42,7 @@
 #include <chrono>
 #include <thread>
 #include <array>
+#include <initializer_list>
 #include <tuple>
 #include <cstdio>
 #include <stdexcept>
@@ -378,24 +379,69 @@ void testJumpTargetPatch() {
     check(readOnly[1] == 0 && readOnly[2] == 0 && readOnly[3] == 0, "a jump target patch of a read-only packet changed it");
 }
 
+std::uint32_t markerColour(std::uint32_t colour) {
+    return ((colour >> 27u) & 31u) | (((colour >> 19u) & 31u) << 5u) | (((colour >> 11u) & 31u) << 10u);
+}
+
+void checkMarkerWords(const std::uint32_t* packet, std::initializer_list<std::uint32_t> expected, const char* what) {
+    std::size_t index = 0;
+    for (const auto word : expected) {
+        if (packet[index++] != word) check(false, what);
+    }
+}
+
 void testMarkers() {
     Storage dcb;
     Storage acb;
-    const auto* dcbPush = sceAgcDcbPushMarker(&dcb.buffer, "frame", 0xff0000u);
-    const auto* acbPush = sceAgcAcbPushMarker(&acb.buffer, "frame", 0x00ff00u);
-    check(acbPush == acb.words.data() && acbPush[0] == Agc::Command::Header(0x10, 3, 0x0bu << 2u), "ACB push marker header mismatch");
-    check(std::strcmp(reinterpret_cast<const char*>(acbPush + 1), "frame") == 0, "ACB push marker text mismatch");
+    const auto* dcbPush = sceAgcDcbPushMarker(&dcb.buffer, "A", 0u);
+    const auto* acbPush = sceAgcAcbPushMarker(&acb.buffer, "A", 0u);
+    check(dcbPush == dcb.words.data() && dcb.buffer.cursor_up == dcb.words.data() + 4, "DCB push marker did not write four dwords");
+    check(acbPush == acb.words.data() && acb.buffer.cursor_up == acb.words.data() + 4, "ACB push marker did not write four dwords");
+    checkMarkerWords(dcbPush, {0xc0027904u, 0x342u, 0xc1008000u, 0x41u}, "DCB push marker packet mismatch");
+    checkMarkerWords(acbPush, {0xc0027900u, 0x342u, 0xc1008000u, 0x41u}, "ACB push marker packet mismatch");
     const auto* acbPop = sceAgcAcbPopMarker(&acb.buffer);
-    check(acbPop == acb.words.data() + 3 && acbPop[0] == Agc::Command::Header(0x79, 3, 0) && acbPop[1] == 0x342u && acbPop[2] == 0xc2000000u, "ACB pop marker mismatch");
+    check(acbPop == acb.words.data() + 4 && acbPop[0] == Agc::Command::Header(0x79, 3, 0) && acbPop[1] == 0x342u && acbPop[2] == 0xc2000000u, "ACB pop marker mismatch");
     const auto* dcbPop = sceAgcDcbPopMarker(&dcb.buffer);
-    check(dcbPop == dcb.words.data() + 3 && dcbPop[0] == Agc::Command::Header(0x79, 3, 4) && dcbPop[1] == 0x342u && dcbPop[2] == 0xc2000000u, "DCB pop marker mismatch");
-    const auto* acbSet = sceAgcAcbSetMarker(&acb.buffer, nullptr, 0);
-    const auto* dcbSet = sceAgcDcbSetMarker(&dcb.buffer, nullptr, 0);
-    check(acbSet == acb.words.data() + 6 && dcbSet == dcb.words.data() + 6, "set marker did not return its push packet");
-    check(acbSet[0] == Agc::Command::Header(0x10, 2, 0x0bu << 2u) && acbSet[1] == 0 && acbSet[2] == Agc::Command::Header(0x10, 2, 0x0cu << 2u), "ACB set marker is not a push and pop pair");
-    check(dcbPush == dcb.words.data() && std::equal(acb.words.begin(), acb.words.begin() + 3, dcb.words.begin()), "ACB and DCB push markers differ");
-    check(std::equal(acbSet, acbSet + 4, dcbSet), "ACB and DCB set markers differ");
-    check(acb.buffer.cursor_up == acb.words.data() + 10 && dcb.buffer.cursor_up == dcb.words.data() + 10, "incorrect marker cursor advance");
+    check(dcbPop == dcb.words.data() + 4 && dcbPop[0] == Agc::Command::Header(0x79, 3, 4) && dcbPop[1] == 0x342u && dcbPop[2] == 0xc2000000u, "DCB pop marker mismatch");
+
+    Storage empty;
+    const auto* emptySet = sceAgcDcbSetMarker(&empty.buffer, nullptr, 0u);
+    check(emptySet == empty.words.data() && empty.buffer.cursor_up == empty.words.data() + 3, "an empty set marker is not one packet of three dwords");
+    checkMarkerWords(emptySet, {0xc0017904u, 0x342u, 0xc0000000u}, "empty set marker packet mismatch");
+    Storage acbEmpty;
+    const auto* acbEmptyPush = sceAgcAcbPushMarker(&acbEmpty.buffer, "", 0u);
+    checkMarkerWords(acbEmptyPush, {0xc0017900u, 0x342u, 0xc1000000u}, "empty ACB push marker packet mismatch");
+    check(acbEmpty.buffer.cursor_up == acbEmpty.words.data() + 3, "an empty ACB push marker is not three dwords");
+
+    Storage set;
+    const auto* setLong = sceAgcDcbSetMarker(&set.buffer, "ABCDEFG", 0x11223344u);
+    check(setLong == set.words.data() && set.buffer.cursor_up == set.words.data() + 9, "a seven character set marker is not nine dwords without a pop");
+    checkMarkerWords(setLong, {0xc0027904u, 0x342u, 0xc0011882u, 0x44434241u, 0xc0033704u, 0x06010000u, 0x0000c343u, 0u, 0x00474645u}, "set marker with a second packet mismatch");
+    Storage acbSet;
+    const auto* acbSetLong = sceAgcAcbSetMarker(&acbSet.buffer, "ABCDEFG", 0x11223344u);
+    checkMarkerWords(acbSetLong, {0xc0027900u, 0x342u, 0xc0011882u, 0x44434241u, 0xc0033700u, 0x06010000u, 0x0000c343u, 0u, 0x00474645u}, "ACB set marker with a second packet mismatch");
+
+    Storage colourStorage;
+    const auto* coloured = sceAgcDcbPushMarker(&colourStorage.buffer, "A", 0x11223344u);
+    check(coloured[2] == 0xc1009882u, "colour 0x11223344 is not 0x1882 in the tag");
+    for (std::uint32_t bit = 0; bit < 32u; ++bit) {
+        Storage one;
+        const auto* packet = sceAgcDcbPushMarker(&one.buffer, "A", 1u << bit);
+        const bool counted = (bit >= 11u && bit <= 15u) || (bit >= 19u && bit <= 23u) || (bit >= 27u);
+        check(packet[2] == (0xc1008000u | (counted ? markerColour(1u << bit) : 0u)), "a colour bit is not encoded as measured");
+        check((packet[2] & 0x7fffu) == markerColour(1u << bit), "colour bits outside the top five of bytes 3, 2 and 1 reached the tag");
+    }
+    Storage lowByte;
+    check(sceAgcDcbPushMarker(&lowByte.buffer, "A", 0xffu)[2] == 0xc1008000u, "the lowest colour byte changed the tag");
+
+    Storage longText;
+    const char text[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+    const auto* longPush = sceAgcDcbPushMarker(&longText.buffer, text, 0u);
+    check(longText.buffer.cursor_up == longText.words.data() + 15, "a 32 character push marker is not fifteen dwords");
+    check(longPush[0] == 0xc0027904u && longPush[1] == 0x342u && longPush[2] == 0xc1040000u && longPush[3] == 0x44434241u, "the first packet of a 32 character marker mismatch");
+    check(longPush[4] == 0xc0093704u && longPush[5] == 0x06010000u && longPush[6] == 0x0000c343u && longPush[7] == 0u, "the second packet header of a 32 character marker mismatch");
+    check(std::memcmp(longPush + 8, text + 4, 28) == 0, "the second packet text of a 32 character marker mismatch");
+
     expectFailure([] { sceAgcAcbPushMarker(nullptr, "frame", 0); });
     expectFailure([] { sceAgcAcbPopMarker(nullptr); });
     expectFailure([] { sceAgcAcbSetMarker(nullptr, "frame", 0); });
@@ -406,18 +452,20 @@ void testMarkerSpans() {
     Storage acb;
     const char text[] = "framebuffer";
     const auto* acbPush = sceAgcAcbPushMarkerSpan(&acb.buffer, text, 5, 0x00ff00u);
-    const auto* dcbPush = sceAgcDcbPushMarkerSpan(&dcb.buffer, text, 5, 0xff0000u);
-    check(acbPush == acb.words.data() && acbPush[0] == Agc::Command::Header(0x10, 3, 0x0bu << 2u), "ACB push marker span header mismatch");
-    check(std::strcmp(reinterpret_cast<const char*>(acbPush + 1), "frame") == 0, "ACB push marker span does not stop at its length");
-    check(dcbPush == dcb.words.data(), "DCB push marker span did not return its packet");
+    const auto* dcbPush = sceAgcDcbPushMarkerSpan(&dcb.buffer, text, 5, 0x00ff00u);
+    check(acbPush == acb.words.data() && dcbPush == dcb.words.data(), "a push marker span did not return its packet");
+    checkMarkerWords(dcbPush, {0xc0027904u, 0x342u, 0xc1010000u | markerColour(0x00ff00u), 0x6d617266u, 0xc0033704u, 0x06010000u, 0x0000c343u, 0u, 0x65u}, "DCB push marker span packet mismatch");
+    checkMarkerWords(acbPush, {0xc0027900u, 0x342u, 0xc1010000u | markerColour(0x00ff00u), 0x6d617266u, 0xc0033700u, 0x06010000u, 0x0000c343u, 0u, 0x65u}, "ACB push marker span packet mismatch");
+    check(dcb.buffer.cursor_up == dcb.words.data() + 9 && acb.buffer.cursor_up == acb.words.data() + 9, "a five character marker span is not nine dwords");
+    Storage whole;
+    sceAgcDcbPushMarker(&whole.buffer, "frame", 0x00ff00u);
+    check(dcb.words == whole.words, "marker span differs from the same text pushed whole");
     const auto* acbSet = sceAgcAcbSetMarkerSpan(&acb.buffer, nullptr, 0, 0);
     const auto* dcbSet = sceAgcDcbSetMarkerSpan(&dcb.buffer, nullptr, 0, 0);
-    check(acbSet == acb.words.data() + 3 && dcbSet == dcb.words.data() + 3, "set marker span did not return its push packet");
-    check(acbSet[0] == Agc::Command::Header(0x10, 2, 0x0bu << 2u) && acbSet[1] == 0 && acbSet[2] == Agc::Command::Header(0x10, 2, 0x0cu << 2u), "ACB set marker span is not a push and pop pair");
-    check(dcb.words == acb.words && acb.buffer.cursor_up == acb.words.data() + 7, "ACB and DCB marker spans differ");
-    Storage plain;
-    sceAgcAcbPushMarker(&plain.buffer, "frame", 0);
-    check(std::equal(plain.words.begin(), plain.words.begin() + 3, acb.words.begin()), "marker span differs from the same text pushed whole");
+    check(acbSet == acb.words.data() + 9 && dcbSet == dcb.words.data() + 9, "set marker span did not return its packet");
+    checkMarkerWords(acbSet, {0xc0017900u, 0x342u, 0xc0000000u}, "ACB set marker span packet mismatch");
+    checkMarkerWords(dcbSet, {0xc0017904u, 0x342u, 0xc0000000u}, "DCB set marker span packet mismatch");
+    check(acb.buffer.cursor_up == acb.words.data() + 12 && dcb.buffer.cursor_up == dcb.words.data() + 12, "an empty set marker span is not three dwords");
     expectFailure([] { sceAgcAcbPushMarkerSpan(nullptr, "frame", 5, 0); });
     expectFailure([] { sceAgcAcbPushMarker(nullptr, reinterpret_cast<const char*>(std::uintptr_t{0x10}), 0); });
     expectFailure([] { sceAgcDcbSetMarkerSpan(nullptr, "frame", 5, 0); });

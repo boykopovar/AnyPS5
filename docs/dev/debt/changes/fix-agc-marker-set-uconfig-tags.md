@@ -1,0 +1,5 @@
+# libSceAgc
+
+## change [sceAgcDcbPushMarker, sceAgcDcbSetMarker, sceAgcDcbSetMarkerSpan, sceAgcAcbPushMarker, sceAgcAcbSetMarker, sceAgcAcbSetMarkerSpan]
+
+- [sceAgcDcbPushMarker, sceAgcDcbSetMarker, sceAgcDcbSetMarkerSpan, sceAgcAcbPushMarker, sceAgcAcbSetMarker, sceAgcAcbSetMarkerSpan](../../../core/libs/prx/libSceAgc/DcbState/src/Marker.cpp) (libSceAgc) - a PS5 (firmware 11.60, payload process; a title process may differ) wrote a push or set marker as one SET_UCONFIG_REG packet of register 0x342, in two runs the tag is 0xC1000000 (push) or 0xC0000000 (set) plus the text dword count shifted by 15 and the top five bits of colour bytes 3, 2 and 1 in bits 0 to 14 (byte 0 has no effect); a set writes no pop; text beyond one dword follows in an opcode 0x37 packet after the dwords 0x06010000, 0x0000C343 and 0. Measured for 0 to 32 characters, one colour at a time; longer text with a colour, over 32 characters and the fixed dwords are not measured; over 2044 characters throws. The pop is [measured](https://github.com/mattias800/prosper/blob/d44c89db977a162af271d986a8d1febbc31e702f/prosper/tests/data/console_oracle/agcbuild.golden.tsv#L38-L40).
