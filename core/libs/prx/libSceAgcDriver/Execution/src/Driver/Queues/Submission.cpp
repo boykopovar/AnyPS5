@@ -803,6 +803,7 @@ const char* Driver::describeParkRefusal(std::uint64_t reason) {
     if (reason == ParkWithAcceptedWait) return "with a wait already satisfied when the submission was accepted";
     if (reason == ParkWithPriorQueueState) return "with queue state left by earlier submissions";
     if (reason == ParkWithReplayWait) return "with a memory wait whose acceptance decision could change in replay";
+    if (reason == ParkOnUnregisteredOutput) return "ahead of a flip or rendering wait for a video output that was unregistered after the submission was accepted, which a replayed submit would refuse";
     return "at a wait landed before a guest read";
 }
 
@@ -846,6 +847,17 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         refusal = text;
         return false;
     };
+    const auto namesUnregisteredOutput = [&](const Submission& submission, std::optional<std::size_t> parkedAt) {
+        const auto cursor = parkedAt.value_or(0);
+        bool missing = false;
+        ScanPackets(submission, [&](std::size_t at) {
+            if (at < cursor || (parkedAt && at == cursor)) return true;
+            const auto header = submission.commands[at];
+            missing = (header == FlipPacketHeader || header == RenderingWaitPacketHeader) && at + 1 < submission.commands.size() && !outputs.contains(submission.commands[at + 1]);
+            return !missing;
+        });
+        return missing;
+    };
     const auto changed = [](const ParkResume& resume) {
         if (resume.copied == 0) return false;
         const auto* const words = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(resume.address));
@@ -871,6 +883,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         const auto resume = point.rewind ? resumeAtRewind(*point.submission) : resumeAt(*point.submission, point.cursor);
         if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
         if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
+        if (!point.rewind && namesUnregisteredOutput(*point.submission, point.cursor)) return refuse(queue, awaited, ParkOnUnregisteredOutput, "the submission");
         ParkedSubmission item{queue, resume.address, resume.words, resume.serial, fields->generation, {}};
         item.wait = {fields->address, fields->reference, fields->mask, static_cast<std::uint32_t>(fields->shape), static_cast<std::uint32_t>(fields->shape >> 32u)};
         if (resume.copied != 0) item.commands.push_back({resume.address, resume.copied * sizeof(std::uint32_t), resume.hash});
@@ -879,6 +892,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
             const auto queued = resumeAt(pending, std::nullopt);
             if (queued.address == 0) return refuse(queue, awaited, queued.words, "a submission queued behind the one");
             if (changed(queued)) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+            if (namesUnregisteredOutput(pending, std::nullopt)) return refuse(queue, awaited, ParkOnUnregisteredOutput, "a submission queued behind the one");
             ParkedSubmission item{queue, queued.address, queued.words, queued.serial, 0, {}};
             if (pending.directWords != std::numeric_limits<std::size_t>::max()) {
                 try {

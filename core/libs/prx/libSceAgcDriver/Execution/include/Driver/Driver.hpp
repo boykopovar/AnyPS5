@@ -221,6 +221,7 @@ private:
     static constexpr std::uint64_t ParkWithAcceptedWait = 7;
     static constexpr std::uint64_t ParkWithPriorQueueState = 8;
     static constexpr std::uint64_t ParkWithReplayWait = 9;
+    static constexpr std::uint64_t ParkOnUnregisteredOutput = 10;
     static ParkPoint& parkPoint();
     static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
     static ParkResume resumeAtRewind(const Submission& stalled);
