@@ -1242,7 +1242,8 @@ bool TextureService::relieveSlots(Recorder& recorder) {
     const auto wanted = std::max<std::uint32_t>(1u, table.Heap().Capacity(array) / 8u);
     const auto pending = table.Heap().PendingReleases(array);
     if (pending >= wanted) return true;
-    const auto active = activeKeys(open, serving);
+    const auto idleBefore = serveSerial != 0u ? std::min(serveSerial, open) : open;
+    const auto active = activeKeys(idleBefore, serving);
     struct Holder {
         std::uint32_t references = 0;
         std::uint64_t lastUsed = 0;
@@ -1261,7 +1262,7 @@ bool TextureService::relieveSlots(Recorder& recorder) {
         if (ref == nullptr) continue;
         auto& holder = holders[ref->slot];
         holder.references = ref->references;
-        holder.busy = holder.busy || entry.lastUsed >= open || retiring.contains(key) || active.Holds(key);
+        holder.busy = holder.busy || entry.lastUsed >= idleBefore || retiring.contains(key) || active.Holds(key);
         holder.lastUsed = std::max(holder.lastUsed, entry.lastUsed);
         holder.keys.push_back(key);
     }
