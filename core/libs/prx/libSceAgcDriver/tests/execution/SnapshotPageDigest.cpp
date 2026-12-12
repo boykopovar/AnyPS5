@@ -141,6 +141,23 @@ public:
     std::byte* source = nullptr;
 };
 
+#ifdef _WIN32
+void GuardedDigestTests() {
+    using namespace AgcDriver::GuestMemory;
+    Fixture fixture(2 * Page);
+    const auto address = fixture.Address() + Page - DigestStripeBytes;
+    auto lanes = DigestStart();
+    Require(GuestArena::GuestArenaDigestGuarded_nid_no_patch(address, lanes.data(), DigestStripeBytes), "cannot hash the last stripe of a committed page");
+    const auto* expected = fixture.pattern.data() + Page - DigestStripeBytes;
+    Require(DigestFinish(lanes, expected, 0, DigestStripeBytes) == PageDigest(expected, DigestStripeBytes), "the guarded stripe differs from the copied stripe");
+    fixture.Release(Page);
+    lanes = DigestStart();
+    Require(!GuestArena::GuestArenaDigestGuarded_nid_no_patch(address, lanes.data(), 2 * DigestStripeBytes), "the guarded digest accepted a released stripe");
+    Require(lanes == DigestStart(), "a failed guarded digest changed its input lanes");
+    fixture.Restore(Page);
+}
+#endif
+
 bool BothEqual(std::uint64_t address, std::span<const std::byte> snapshot, std::span<const std::uint64_t> digests, const char* what) {
     const bool byBytes = AgcDriver::GuestMemory::EqualsCommittedUnsynced(address, snapshot);
     const bool byDigests = AgcDriver::GuestMemory::EqualsCommittedDigestsUnsynced(address, snapshot.size(), digests);
@@ -342,6 +359,9 @@ void ThreadTests() {
 int main() {
     try {
         DigestTests();
+#ifdef _WIN32
+        GuardedDigestTests();
+#endif
         ReadableTests();
         ReleasedPageTests();
         CutPageTests();

@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/RenameDot.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -27,6 +28,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 #ifdef _WIN32
@@ -34,6 +36,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #ifdef __linux__
@@ -310,6 +313,49 @@ static void TestRelinkedModuleNames() {
     const int created = sceKernelOpen(original.c_str(), 0x601, 0600);
     Require(created >= 0 && sceKernelClose(created) == 0);
     Require(std::filesystem::file_size(original) == 0 && std::filesystem::file_size(relinked) == 8);
+    std::filesystem::remove_all(root);
+}
+
+static void TestOriginalGuestModulePreference() {
+    const auto root = std::filesystem::absolute("anyps5-original-module-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directories(root));
+    const auto host = root.string();
+    AddPathAlias_nid_no_patch("/module-test", host.c_str());
+    constexpr auto guest = "/module-test/plugin.prx";
+    const auto original = root / "plugin.prx";
+    const auto converted = root / "plugin.prx.guest.prx";
+    { std::ofstream file(converted); file << "converted-module"; }
+    for (const std::string_view header : {
+             std::string_view("\x4f\x15\x3d\x1d", 4),
+             std::string_view("\x54\x14\xf5\xee", 4),
+             std::string_view("\x7f" "ELF\x02\x01\0\0\0\0\0\0\0\0\0\0\x18\xfe", 18),
+         }) {
+        { std::ofstream file(original, std::ios::binary); file.write(header.data(), header.size()); }
+        Require(ResolvePreferredModulePath_nid_no_patch(guest) == converted);
+        Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == original);
+        Require(ResolveArchivedPath_nid_no_patch(guest, true) == original);
+        Require(ResolvePath_nid_no_patch(guest) == original);
+        FileStat status{};
+        Require(sceKernelStat(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        Require(lstat_nid_postfix(guest, &status) == 0 && status.st_size == static_cast<std::int64_t>(header.size()));
+        const int fd = sceKernelOpen(guest, 0, 0);
+        Require(fd >= 0);
+        std::string contents(header.size(), '\0');
+        Require(sceKernelRead(fd, contents.data(), contents.size()) == static_cast<std::int64_t>(header.size()));
+        Require(sceKernelClose(fd) == 0);
+        Require(contents == header);
+    }
+    Require(std::filesystem::remove(original));
+    Require(ResolvePathOrRelinkedModule_nid_no_patch(guest) == converted);
+    Require(ResolveArchivedPath_nid_no_patch(guest, true) == converted);
+    { std::ofstream file(original, std::ios::binary); file.write("\x4f\x15\x3d\x1d", 4); }
+    Require(std::filesystem::remove(converted));
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
+    { std::ofstream file(converted); file << "converted-module"; }
+    { std::ofstream file(original); file << "native-module"; }
+    Require(ResolvePreferredModulePath_nid_no_patch(guest) == original);
+    RemovePathAlias_nid_no_patch("/module-test");
     std::filesystem::remove_all(root);
 }
 
@@ -923,11 +969,39 @@ static void CheckNmount() {
     fails({{errmsg, sizeof(errmsg)}, {reinterpret_cast<void*>(0x10), 8}, pathName, pathValue}, 14);
 }
 
+static void TestPathResolutionKeepsErrno() {
+    const auto root = std::filesystem::absolute("anyps5-resolution-errno-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    Require(std::filesystem::create_directories(root));
+    AddPathAlias_nid_no_patch("/resolution-errno", root.string().c_str());
+    constexpr int Untouched = 71;
+    errno = Untouched;
+    static_cast<void>(ResolvePath_nid_no_patch("/resolution-errno/path.bin"));
+    Require(errno == Untouched);
+    static_cast<void>(ResolvePathOrRelinkedModule_nid_no_patch("/resolution-errno/module.bin"));
+    Require(errno == Untouched);
+    static_cast<void>(ResolveArchivedPath_nid_no_patch("/resolution-errno/archived.bin", false));
+    Require(errno == Untouched);
+    static_cast<void>(ResolveDiskPath_nid_no_patch("/resolution-errno/disk.bin"));
+    Require(errno == Untouched);
+    auto* stream = fopen_nid_postfix("/resolution-errno/stream.bin", "w");
+    Require(stream != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(stream) == 0);
+    errno = Untouched;
+    auto* directory = fopen_nid_postfix("/resolution-errno", "r");
+    Require(directory != nullptr && errno == Untouched);
+    Require(fclose_nid_postfix(directory) == 0);
+    RemovePathAlias_nid_no_patch("/resolution-errno");
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     TestParentTraversal();
     TestRelinkedModuleNames();
     TestRelinkedModuleNameCase();
+    TestOriginalGuestModulePreference();
     TestWindowsVerbatimPath();
+    TestPathResolutionKeepsErrno();
 #ifdef _WIN32
     TestWindowsVerbatimUncPath();
     TestCaseSensitiveHostDirectory();
@@ -945,10 +1019,52 @@ int main() {
     Require(sceKernelStat(".", nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(-1, "text") == static_cast<int>(0x80020016u));
     std::uint64_t throttling[4] = {1, 2, 3, 4};
+    static int throttlingHostWrites = 0;
+    const auto throttlingHook = [](std::uintptr_t, std::size_t) {
+        ++throttlingHostWrites;
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(throttlingHook);
+    errno = 71;
+    *__error_nid_postfix() = 71;
     Require(sceKernelWriteThrottlingStatus(throttling) == static_cast<int>(0x80020003u));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
     Require(throttling[0] == 1 && throttling[1] == 2 && throttling[2] == 3 && throttling[3] == 4);
     Require(sceKernelWriteThrottlingStatus(nullptr) == static_cast<int>(0x80020016u));
+    throttlingHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
     Require(sceKernelWriteThrottlingStatus(reinterpret_cast<std::uint64_t*>(0x10)) == static_cast<int>(0x8002000eu));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t roSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, roSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, roSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const std::size_t roSize = static_cast<std::size_t>(pageSize);
+    void* const roPage = mmap(nullptr, roSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+#endif
+    throttlingHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
+    Require(sceKernelWriteThrottlingStatus(static_cast<std::uint64_t*>(roPage)) == static_cast<int>(0x8002000eu));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, roSize) == 0);
+#endif
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(sceKernelDebugOutText(0, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(0, reinterpret_cast<const char*>(0x10)) == static_cast<int>(0x8002000eu));
     auto* captured = TemporaryFile::Open();
@@ -991,6 +1107,10 @@ int main() {
                 Require(sceKernelLseek(end, 1, whence) == static_cast<int>(0x8002001du));
                 Require(lseek_nid_postfix(end, -1, whence) == -1 && *__error_nid_postfix() == 29);
                 Require(sceKernelLseek(end, -100, whence) == static_cast<int>(0x8002001du));
+            }
+            for (const int whence : {-1, 3, 4, 5}) {
+                Require(lseek_nid_postfix(end, 0, whence) == -1 && *__error_nid_postfix() == 29);
+                Require(sceKernelLseek(end, 0, whence) == static_cast<int>(0x8002001du));
             }
         }
         char piped[8]{};
@@ -2050,6 +2170,16 @@ int main() {
         Require(close_nid_postfix(directoryShared) == 0 && close_nid_postfix(directoryOther) == 0);
         const int directoryExclusive = open_nid_postfix(rootName.c_str(), SCE_KERNEL_O_RDONLY | exclusiveNonblocking, 0);
         Require(directoryExclusive >= 0 && close_nid_postfix(directoryExclusive) == 0);
+#ifdef __APPLE__
+        for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+            const int fd = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock, 0);
+            Require(fd >= 0 && std::filesystem::file_size(lockedFile) == 0);
+            Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
+            Require(close_nid_postfix(fd) == 0);
+        }
+#else
         bool truncateThrew = false;
         try {
             open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK, 0);
@@ -2057,6 +2187,7 @@ int main() {
             truncateThrew = true;
         }
         Require(truncateThrew);
+#endif
         constexpr int readTruncateShared = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK;
         const int probe = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY, 0);
         Require(probe >= 0 && close_nid_postfix(probe) == 0);
@@ -2360,14 +2491,41 @@ int main() {
         funlockfile_nid_postfix(stream);
 
         Require(fflush_nid_postfix(stream) == 0);
-        bool unsupported = false;
-        try {
-            fgetc_nid_postfix(stream);
-
-        } catch (const std::runtime_error&) {
-            unsupported = true;
+        {
+            std::array<int, 256> characters{};
+            *__error_nid_postfix() = 1234;
+            for (std::size_t index = 0; index < characters.size(); ++index) {
+                switch (index % 4) {
+                case 0: characters[index] = fgetc_nid_postfix(stream); break;
+                case 1: characters[index] = getc_nid_postfix(stream); break;
+                case 2: characters[index] = getc_unlocked_nid_postfix(stream); break;
+                default: characters[index] = __srget_nid_postfix(stream); break;
+                }
+                Require(characters[index] >= 0 && characters[index] <= 255);
+            }
+            Require(*__error_nid_postfix() == 1234);
+            Require(std::any_of(characters.begin(), characters.end(), [&](int value) { return value != characters[0]; }));
+            Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
+            Require(fwide_nid_postfix(stream, 0) < 0);
         }
-        Require(unsupported);
+        {
+            char* line = nullptr;
+            std::size_t capacity = 0;
+            bool wideRejected = false;
+            bool lineRejected = false;
+            try {
+                fgetwc_nid_postfix(stream);
+            } catch (const std::runtime_error&) {
+                wideRejected = true;
+            }
+            try {
+                getdelim_nid_postfix(&line, &capacity, '\n', stream);
+            } catch (const std::runtime_error&) {
+                lineRejected = true;
+            }
+            Require(wideRejected && lineRejected && line == nullptr && capacity == 0);
+            Require(feof_nid_postfix(stream) == 0 && ferror_nid_postfix(stream) == 0);
+        }
         Require(fclose_nid_postfix(stream) == 0);
         for (const char* mode : {"wb", "ab", "r+b"}) {
             bool rejected = false;
@@ -2386,6 +2544,10 @@ int main() {
         Require(fread_nid_postfix(first, 1, sizeof(first), reopened) == sizeof(first));
         Require(fread_nid_postfix(second, 1, sizeof(second), reopened) == sizeof(second));
         Require(std::memcmp(first, second, sizeof(first)) != 0);
+        {
+            const int character = fgetc_nid_postfix(reopened);
+            Require(character >= 0 && character <= 255);
+        }
         Require(feof_nid_postfix(reopened) == 0 && ferror_nid_postfix(reopened) == 0);
         Require(freopen_nid_postfix(presentName.c_str(), "rb", reopened) == reopened);
         Require(fread_nid_postfix(first, 1, sizeof(first), reopened) == std::filesystem::file_size(present) && fgetc_nid_postfix(reopened) == -1);

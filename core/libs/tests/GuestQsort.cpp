@@ -2,11 +2,14 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -149,14 +152,21 @@ bool ExpectQsortRValidation() {
     int direction = 1;
     qsort_r_nid_postfix(nullptr, 0, sizeof(Element), &direction, CompareKeysWithThunk);
     qsort_r_nid_postfix(pair, 1, sizeof(Element), &direction, CompareKeysWithThunk);
+    const auto faults = [&direction](void* base, std::size_t count, std::size_t size) {
+        errno = 71;
+        try {
+            qsort_r_nid_postfix(base, count, size, &direction, nullptr);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            return message.starts_with("qsort_r_nid_postfix") && message.find("faults on") != std::string::npos && errno == 71;
+        }
+        return false;
+    };
+    if (!faults(pair, 2, sizeof(Element)) || pair[0].tag != 0 || pair[1].tag != 1) return false;
+    if (!faults(nullptr, 2, sizeof(Element))) return false;
+    Element zeroSize[7] = {};
+    if (!faults(zeroSize, 7, 0)) return false;
     bool threw = false;
-    try {
-        qsort_r_nid_postfix(pair, 2, sizeof(Element), &direction, nullptr);
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    if (!threw) return false;
-    threw = false;
     try {
         qsort_r_nid_postfix(nullptr, 2, sizeof(Element), &direction, CompareKeysWithThunk);
     } catch (const std::invalid_argument&) {
@@ -409,7 +419,37 @@ bool CheckMergesort() {
     Element pair[2] = {{2, 0}, {1, 1}};
     failAllocation = true;
     correct &= mergesort_nid_postfix(pair, 2, sizeof(Element), CompareKeys) == -1 && pair[0].key == 2;
+    correct &= mergesort_nid_postfix(pair, 2, sizeof(Element), nullptr) == -1 && pair[0].key == 2;
+    correct &= mergesort_nid_postfix(nullptr, 1, sizeof(Element), nullptr) == -1;
     failAllocation = false;
+    std::size_t allocated = allocations;
+    std::size_t released = releases;
+    correct &= mergesort_nid_postfix(nullptr, 1, sizeof(Element), nullptr) == 0;
+    correct &= mergesort_nid_postfix(pair, 1, sizeof(Element), nullptr) == 0 && pair[0].key == 2 && pair[1].key == 1;
+    correct &= allocations == allocated + 2 && releases == released + 2;
+    const auto faults = [](void* base, std::size_t count) {
+        *__error_nid_postfix() = 71;
+        try {
+            mergesort_nid_postfix(base, count, sizeof(Element), nullptr);
+        } catch (const std::runtime_error& error) {
+            const char* message = error.what();
+            return std::strncmp(message, "mergesort_nid_postfix", 21) == 0 && std::strstr(message, "faults on") != nullptr && *__error_nid_postfix() == 71;
+        }
+        return false;
+    };
+    allocated = allocations;
+    released = releases;
+    correct &= faults(pair, 2) && pair[0].key == 2 && pair[1].key == 1;
+    Element six[6] = {};
+    correct &= faults(six, 6) && faults(nullptr, 2);
+    correct &= allocations == allocated + 3 && releases == released + 3;
+    bool nullBaseThrew = false;
+    try {
+        mergesort_nid_postfix(nullptr, 2, sizeof(Element), CompareKeys);
+    } catch (const std::invalid_argument&) {
+        nullBaseThrew = true;
+    }
+    correct &= nullBaseThrew;
     if (!correct) std::fprintf(stderr, "mergesort failed\n");
     return correct;
 }

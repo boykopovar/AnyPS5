@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <png.h>
 
 int main() {
     alignas(4) std::array<std::uint8_t, 5> input{};
