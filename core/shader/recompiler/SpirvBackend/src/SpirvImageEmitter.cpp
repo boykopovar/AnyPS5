@@ -320,6 +320,23 @@ std::uint32_t VolumeSliceInRange(SpirvValueEmitContext& ctx, const ImageEmitAcce
     return Binary(state, spv::OpULessThan, TypeBool(state), AddressU32(ctx, access, 2u), depth);
 }
 
+bool VolumeLineAddress(const ImageEmitAccess& access) {
+    return access.mem.imageDimension == RdnaImageDimension::Dim3D && access.image.dimension == RdnaImageDimension::Dim1D;
+}
+
+std::uint32_t LineTexelInRange(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    state.module.EmitCapability(spv::CapabilityImageQuery);
+    const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
+    const auto lod = LodU32(ctx, access);
+    const auto levels = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQueryLevels, TypeU32(state), levels, image);
+    const auto lodInside = Binary(state, spv::OpULessThan, TypeBool(state), lod, levels);
+    const auto width = state.module.AllocateId();
+    state.module.AddFunction(spv::OpImageQuerySizeLod, TypeU32(state), width, image, Select(state, TypeU32(state), lodInside, lod, ConstantU32(state, 0u)));
+    return Binary(state, spv::OpLogicalAnd, TypeBool(state), lodInside, Binary(state, spv::OpULessThan, TypeBool(state), AddressU32(ctx, access, 0u), width));
+}
+
 std::uint32_t DrefValueF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, const ImageSampleLayout& layout) {
     if (layout.dref == NoImageComponent || access.mem.imageAddressComponents <= layout.dref) {
         ctx.Fail(access.inst, "has no depth reference in the image address");
@@ -1593,6 +1610,9 @@ void EmitReadOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto condition = ctx.Arg(access.inst, 2);
     if (access.mem.imageDimension == RdnaImageDimension::Dim3D && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), AddressU32(ctx, access, 2u), ConstantU32(state, 0u)));
+    }
+    if (VolumeLineAddress(access)) {
+        condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, LineTexelInRange(ctx, access));
     }
     const bool layeredAddress = access.mem.imageDimension == RdnaImageDimension::Dim1DArray || access.mem.imageDimension == RdnaImageDimension::Dim2DArray;
     if (layeredAddress && !GcnGuestShaders() && !access.image.layerRows && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
