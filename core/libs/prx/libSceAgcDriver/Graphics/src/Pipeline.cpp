@@ -1837,6 +1837,7 @@ struct PipelineStore {
         std::uint64_t hash;
         std::vector<std::byte> key;
         std::shared_ptr<Pipeline> pipeline;
+        bool replayed = false;
     };
     AgcDriver::Mutex mutex;
     // Least recently used first.
@@ -1960,6 +1961,12 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const auto hash = hashKey(key);
     // The store's entry of the key, or nullptr with `found` telling a miss (the key is new) from a
     // collision (another configuration owns the hash, so this one stays private).
+    const bool replaying = PipelineJournalReplaying();
+    bool confirm = false;
+    const auto confirmed = [&](std::shared_ptr<Pipeline> pipeline) {
+        if (confirm && PipelineJournalEnabled() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
+        return pipeline;
+    };
     const auto lookup = [&](bool& collision) -> std::shared_ptr<Pipeline> {
         collision = false;
         const auto found = store.index.find(hash);
@@ -1973,6 +1980,8 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         // this one was destroyed without ClearCachedPipelines: such an entry is a miss.
         if (alive(*it, context)) {
             store.entries.splice(store.entries.end(), store.entries, it);
+            confirm = it->replayed && !replaying;
+            if (confirm) it->replayed = false;
             return it->pipeline;
         }
         abandon(store, it);
@@ -1980,29 +1989,31 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     };
     std::vector<std::byte> buildKey;
     std::shared_ptr<std::mutex> buildMutex;
+    std::shared_ptr<Pipeline> resident;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
         bool collision = false;
-        if (auto pipeline = lookup(collision)) {
+        resident = lookup(collision);
+        if (resident != nullptr) {
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
-        }
-        if (collision) {
+        } else if (collision) {
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
             return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-        }
-        buildKey.assign(key.begin(), key.end());
-        if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
-        if (!buildMutex) {
-            buildMutex = std::make_shared<std::mutex>();
-            store.builds.insert_or_assign(buildKey, buildMutex);
+        } else {
+            buildKey.assign(key.begin(), key.end());
+            if (const auto found = store.builds.find(buildKey); found != store.builds.end()) buildMutex = found->second.lock();
+            if (!buildMutex) {
+                buildMutex = std::make_shared<std::mutex>();
+                store.builds.insert_or_assign(buildKey, buildMutex);
+            }
         }
     }
+    if (resident != nullptr) return confirmed(std::move(resident));
     struct PipelineBuild {
         PipelineStore& store;
         const std::vector<std::byte>& key;
@@ -2017,21 +2028,22 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     {
         std::lock_guard lock(store.mutex);
         bool collision = false;
-        if (auto pipeline = lookup(collision)) {
+        resident = lookup(collision);
+        if (resident != nullptr) {
             ++store.hits;
             ++store.totals.hits;
             if (storeHash != nullptr) *storeHash = hash;
-            return pipeline;
+        } else {
+            ++store.misses;
+            ++store.totals.misses;
+            noteStoreReturn(store, hash);
         }
-        ++store.misses;
-        ++store.totals.misses;
-        noteStoreReturn(store, hash);
     }
+    if (resident != nullptr) return confirmed(std::move(resident));
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
     auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-    const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
         if (pipeline->NarrowLibraryKeys() != narrowLibraryKeys) {
@@ -2042,7 +2054,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         bool collision = false;
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
-            return raced;
+            return confirmed(std::move(raced));
         }
         if (collision) {
             ++store.uncached;
@@ -2061,10 +2073,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             store.capacity = std::min(store.capacity * 2u, PipelineStore::MaximumEntries);
         }
         if (replaying) {
-            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_front({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, replaying});
             store.index[hash] = store.entries.begin();
         } else {
-            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline});
+            store.entries.push_back({context.device, context.bufferPool, context.bufferPool != nullptr, hash, std::vector<std::byte>(key.begin(), key.end()), pipeline, replaying});
             store.index[hash] = std::prev(store.entries.end());
         }
         while (store.entries.size() > storeBound(store)) {

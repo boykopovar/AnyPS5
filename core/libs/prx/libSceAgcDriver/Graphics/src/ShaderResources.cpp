@@ -3539,12 +3539,13 @@ ShaderRecompiler::PipelineIdentity DescribedPipelineIdentity(const ShaderRecompi
     };
     mix(shader.specialization.size());
     for (const auto& constant : shader.specialization) mix(constant.id | (static_cast<std::uint64_t>(constant.value) << 32u));
-    mix(shader.hostSubgroupSize | (shader.fullSubgroups ? 0x10000u : 0u) | (static_cast<std::uint64_t>(shader.workgroupMemoryDwords) << 32u));
+    mix(shader.hostSubgroupSize | (shader.fullSubgroups ? 0x10000u : 0u) | (shader.functionLdsBuffer ? 0x20000u : 0u) | (shader.meshWindowBuffer ? 0x40000u : 0u) | (shader.splitStateLanes != 0u ? 0x80000u : 0u) | (shader.scratchPoolSlotDwords != 0u ? 0x100000u : 0u) | (shader.bindlessHeap ? 0x200000u : 0u) | (static_cast<std::uint64_t>(shader.workgroupMemoryDwords) << 32u));
     mix(shader.bindings.size());
     for (const auto& binding : shader.bindings) {
         const bool fixedCapacity = binding.role == ShaderRecompiler::DescriptorRole::ImageTable || binding.role == ShaderRecompiler::DescriptorRole::ImageStorageTable || binding.role == ShaderRecompiler::DescriptorRole::SamplerTable;
         const std::uint64_t count = fixedCapacity ? 0u : binding.count;
         mix(binding.descriptorSet | (static_cast<std::uint64_t>(binding.binding) << 16u) | (static_cast<std::uint64_t>(binding.kind) << 40u) | (count << 48u));
+        mix(static_cast<std::uint64_t>(binding.role));
     }
     if (identity.Empty()) identity.low = 1;
     return identity;

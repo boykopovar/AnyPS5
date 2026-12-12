@@ -16042,6 +16042,21 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         auto subgroup = module(1);
         subgroup.hostSubgroupSize = 64;
         Require(!(subgroup.Identity() == constFirst.Identity()), "the host subgroup size did not enter the identity");
+        {
+            auto base = module(1);
+            base.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            auto scratch = base;
+            scratch.scratchPoolSlotDwords = 16;
+            auto split = base;
+            split.splitStateLanes = 64;
+            auto roled = base;
+            roled.bindings[0].role = Role::GuestImages;
+            auto heap = base;
+            heap.bindlessHeap = true;
+            for (const auto* changed : {&scratch, &split, &roled, &heap}) {
+                Require(!(changed->Identity() == base.Identity()) && !(DescribedPipelineIdentity(*changed) == DescribedPipelineIdentity(base)), "a scratch pool, split state, binding role or bindless heap that changes the pipeline layout left the pipeline identity unchanged");
+            }
+        }
         Require(ShaderRecompiler::RecompileResult{}.Identity().Empty(), "a result without a module has an identity");
         Require(DescribedPipelineIdentity(ShaderRecompiler::RecompileResult{}).Empty(), "a result without a module has a described identity");
         {
@@ -16158,6 +16173,105 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         const VertexInputLayout input{{{0, 16, VK_VERTEX_INPUT_RATE_VERTEX}}, {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}}};
         const auto layouts = DescribeSetLayouts(context, shaders);
         Require(layouts.layouts.split, "a fragment stage with the fragment set did not split the set layouts");
+        {
+            std::vector<std::pair<Stage, ShaderRecompiler::RecompileResult>> corpus;
+            const auto add = [&](Stage stage, ShaderRecompiler::RecompileResult result) { corpus.emplace_back(stage, std::move(result)); };
+            add(Stage::Vertex, vertex);
+            add(Stage::Fragment, fragment);
+            auto everything = module(7);
+            everything.specialization = {{1, 2}, {9, 0xffffffffu}};
+            everything.hostSubgroupSize = 32;
+            everything.fullSubgroups = true;
+            everything.workgroupMemoryDwords = 4096;
+            everything.scratchPoolSlotDwords = 64;
+            everything.splitStateLanes = 32;
+            everything.pushConstants.resize(16, std::byte{0x5a});
+            everything.readsDepthRemapPush = true;
+            everything.bdaWrites = true;
+            everything.bindlessHeap = true;
+            for (const auto role : {Role::GuestBuffers, Role::ShaderData, Role::GuestImages, Role::GuestSamplers}) everything.bindings.push_back(makeBinding(role, static_cast<std::uint32_t>(everything.bindings.size()), 2, std::vector<std::uint32_t>(8)));
+            everything.bindings[0].bufferWritten = {false, true};
+            everything.bindings[2].imageWritten = {true, false};
+            add(Stage::Compute, everything);
+            auto buffers = everything;
+            buffers.bindings.resize(2);
+            add(Stage::Compute, buffers);
+            auto tables = module(10);
+            for (const auto role : {Role::ImageTable, Role::ImageStorageTable, Role::SamplerTable}) {
+                auto table = makeBinding(role, role == Role::ImageStorageTable ? ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding : ShaderRecompiler::RuntimeAbi::ImageTableBinding, 12, std::vector<std::uint32_t>(96));
+                table.kind = role == Role::SamplerTable ? Kind::Sampler : role == Role::ImageStorageTable ? Kind::StorageImage : Kind::SampledImage;
+                tables.bindings.push_back(std::move(table));
+            }
+            add(Stage::Compute, tables);
+            auto mesh = module(8);
+            mesh.meshWindowBuffer = true;
+            mesh.hostSubgroupSize = 32;
+            mesh.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, std::vector<std::uint32_t>(4)));
+            add(Stage::Mesh, mesh);
+            auto pixel = module(9);
+            pixel.functionLdsBuffer = true;
+            pixel.stencilReferences = {1, 2, 3};
+            pixel.fragmentParameters = {{0, 0, true, false, true, false, true, false}, {1, 1, false, true, false, true, false, true}};
+            pixel.pushConstants.resize(8);
+            pixel.bindings.push_back(makeBinding(Role::ShaderData, 0, 1, std::vector<std::uint32_t>(4)));
+            pixel.bindings.back().descriptorSet = ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet;
+            add(Stage::Fragment, pixel);
+            const auto flagsEqual = [](const ShaderRecompiler::ElementFlags& left, const ShaderRecompiler::ElementFlags& right) { return left == right; };
+            for (const auto& [stage, full] : corpus) {
+                const auto bytes = EncodePipelineJournalStage(full);
+                ShaderRecompiler::RecompileResult stored;
+                Require(DecodePipelineJournalStage(bytes, stored), "a journal stage does not decode");
+                Require(EncodePipelineJournalStage(stored) == bytes, "a journal stage does not round-trip byte for byte");
+                for (std::size_t length = 0; length < bytes.size(); length += 5) {
+                    ShaderRecompiler::RecompileResult truncated;
+                    Require(!DecodePipelineJournalStage(std::span(bytes).first(length), truncated), "a truncated journal stage decoded");
+                }
+                Require(stored.Identity() == full.Identity() && DescribedPipelineIdentity(stored) == DescribedPipelineIdentity(full), "a journal stage changed the pipeline identity");
+                Require(stored.spirv == full.spirv && stored.specialization == full.specialization && stored.pushConstants.size() == full.pushConstants.size() && stored.readsDepthRemapPush == full.readsDepthRemapPush && stored.stencilReferences == full.stencilReferences && stored.bdaWrites == full.bdaWrites && stored.scratchPoolSlotDwords == full.scratchPoolSlotDwords && stored.splitStateLanes == full.splitStateLanes && stored.workgroupMemoryDwords == full.workgroupMemoryDwords && stored.bindlessHeap == full.bindlessHeap && stored.functionLdsBuffer == full.functionLdsBuffer && stored.meshWindowBuffer == full.meshWindowBuffer && stored.hostSubgroupSize == full.hostSubgroupSize && stored.fullSubgroups == full.fullSubgroups, "a journal stage lost a field pipeline creation reads");
+                Require(stored.fragmentParameters.size() == full.fragmentParameters.size() && stored.bindings.size() == full.bindings.size(), "a journal stage lost parameters or bindings");
+                for (std::size_t index = 0; index < full.fragmentParameters.size(); ++index) {
+                    const auto& left = stored.fragmentParameters[index];
+                    const auto& right = full.fragmentParameters[index];
+                    Require(left.flat == right.flat && left.perVertex == right.perVertex && left.custom == right.custom && left.flatP10 == right.flatP10 && left.vertexOrder == right.vertexOrder && left.flatP20 == right.flatP20, "a journal stage changed a fragment parameter's interpolation flags");
+                }
+                for (std::size_t index = 0; index < full.bindings.size(); ++index) {
+                    const auto& left = stored.bindings[index];
+                    const auto& right = full.bindings[index];
+                    Require(left.kind == right.kind && left.role == right.role && left.descriptorSet == right.descriptorSet && left.binding == right.binding && left.count == right.count && flagsEqual(left.imageWritten, right.imageWritten) && flagsEqual(left.bufferWritten, right.bufferWritten), "a journal stage changed a binding's shape");
+                }
+                if (std::ranges::any_of(full.bindings, [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role != Role::GuestBuffers && binding.role != Role::ShaderData; })) continue;
+                const std::array<CompiledShader, 1> fullStage{{{stage, &full, stage == Stage::Fragment ? PipelinePushSlotBytes : 0u}}};
+                const std::array<CompiledShader, 1> storedStage{{{stage, &stored, stage == Stage::Fragment ? PipelinePushSlotBytes : 0u}}};
+                const auto fullLayouts = DescribeSetLayouts(context, fullStage);
+                const auto storedLayouts = DescribeSetLayouts(context, storedStage);
+                Require(std::ranges::equal(fullLayouts.mainKey, storedLayouts.mainKey) && std::ranges::equal(fullLayouts.fragmentKey, storedLayouts.fragmentKey) && fullLayouts.layouts.split == storedLayouts.layouts.split && PushConstantStages(fullStage) == PushConstantStages(storedStage) && KeyedPushOffset(fullStage[0]) == KeyedPushOffset(storedStage[0]), "a journal stage describes other set layouts or push constants than its result");
+            }
+            const auto storedOf = [](const ShaderRecompiler::RecompileResult& full) {
+                ShaderRecompiler::RecompileResult stored;
+                Require(DecodePipelineJournalStage(EncodePipelineJournalStage(full), stored), "a journal stage does not decode");
+                return stored;
+            };
+            {
+                auto otherPush = fragment;
+                std::ranges::fill(otherPush.pushConstants, std::byte{0xa5});
+                Require(EncodePipelineJournalStage(otherPush) == EncodePipelineJournalStage(fragment), "a journal stage stored the push constant values of the invocation that recorded it");
+                const std::array<CompiledShader, 2> otherShaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &otherPush, PipelinePushSlotBytes}}};
+                std::vector<std::byte> recordedKey;
+                std::vector<std::byte> otherKey;
+                BuildPipelineStoreKey(recordedKey, context, state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                BuildPipelineStoreKey(otherKey, context, state, input, DescribeSetLayouts(context, otherShaders).View(), otherShaders, VK_IMAGE_LAYOUT_GENERAL);
+                Require(!recordedKey.empty() && recordedKey == otherKey, "an invocation with other push constant values keys another pipeline than the journaled one");
+            }
+            const auto storedVertex = storedOf(vertex);
+            const auto storedFragment = storedOf(fragment);
+            const std::array<CompiledShader, 2> storedShaders{{{Stage::Vertex, &storedVertex, 0}, {Stage::Fragment, &storedFragment, PipelinePushSlotBytes}}};
+            const auto storedLayouts = DescribeSetLayouts(context, storedShaders);
+            std::vector<std::byte> fullKey;
+            std::vector<std::byte> storedKey;
+            BuildPipelineStoreKey(fullKey, context, state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+            BuildPipelineStoreKey(storedKey, context, state, input, storedLayouts.View(), storedShaders, VK_IMAGE_LAYOUT_GENERAL);
+            Require(!fullKey.empty() && fullKey == storedKey && EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(state, input, storedLayouts.View(), storedShaders, VK_IMAGE_LAYOUT_GENERAL)) == EncodeGraphicsPipelineRecipe(MakeGraphicsPipelineRecipe(state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL)), "a pipeline built from journal stages has another store key or recipe than one built from the results");
+        }
         const auto recipe = MakeGraphicsPipelineRecipe(state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
         Require(recipe.stages.size() == 2 && recipe.stages[0].identity == vertex.Identity() && recipe.stages[1].identity == fragment.Identity() && !recipe.stages[0].generated && recipe.stages[1].pushConstantOffset == PipelinePushSlotBytes && recipe.splitSets, "the recipe does not name its stages");
         Require(recipe.state.colors.size() == 2 && recipe.state.colors[0].address == 0 && recipe.state.colors[0].componentMapping == 0xec && recipe.state.depth && recipe.state.depth->address == 0 && recipe.state.viewport.width == 0 && recipe.state.stages.registerValue == 0 && recipe.state.stages.tessellation && recipe.state.stages.tessellation->breakAtInstance, "the canonical state kept or dropped the wrong fields");
@@ -16393,6 +16507,17 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
         replayedComputeIdentityLow = received.Identity().low;
+        {
+            auto scratch = compute;
+            scratch.scratchPoolSlotDwords = 16;
+            auto split = compute;
+            split.splitStateLanes = 64;
+            auto roled = compute;
+            roled.bindings[0].role = Role::GuestImages;
+            for (const auto* current : {&scratch, &split, &roled}) {
+                Require(current->spirv == received.spirv && !(DescribedPipelineIdentity(*current) == DescribedPipelineIdentity(received)), "a replayed compute module with the same words as the current result but another pipeline layout shares its pipeline key");
+            }
+        }
         const auto storeReplayed = PipelineStoreTotals();
         Require(storeReplayed.misses == storeBefore.misses + 1 && storeReplayed.cached == storeBefore.cached + 1, "the replayed graphics pipeline did not enter the store");
         const auto created = mock.pipelineCreateCount;
@@ -16479,7 +16604,21 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         {
             std::vector<std::byte> currentJournal;
             Require(ShaderRecompiler::ReadWholeFile(journalFile, currentJournal), "cannot read the current journal for version rejection");
-            for (const std::uint32_t previousFormat : {14u, 13u, 12u, 10u, 2u}) {
+            {
+                const auto foreignVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion() ^ 1u;
+                std::fstream file(journalFile, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
+                file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
+                file.seekp(16);
+                file.write(reinterpret_cast<const char*>(&foreignVersion), sizeof(foreignVersion));
+                file.close();
+                Require(file.good(), "the journal header could not be rewritten");
+                auto foreign = StartPipelineJournalReplay(context, fingerprint, hooks);
+                Require(foreign != nullptr, "the replay of a journal of another final step did not start");
+                foreign->Wait();
+                const auto discarded = PipelineJournalTotals();
+                Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal written under another final-step version was loaded");
+            }
+            for (const std::uint32_t previousFormat : {22u, 21u, 20u, 19u, 14u, 13u, 12u, 10u, 2u}) {
                 std::fstream file(journalFile, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
                 file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
                 file.seekp(4);

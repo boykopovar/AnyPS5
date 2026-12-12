@@ -689,6 +689,7 @@ struct ComputePipelineObjects {
     bool storePages = false;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
+    std::atomic<bool> replayed{false};
     ~ComputePipelineObjects() {
         for (const auto& [base, split] : splitPipelines) destroyPipeline(device, split, nullptr);
         if (pipeline != VK_NULL_HANDLE) destroyPipeline(device, pipeline, nullptr);
@@ -706,6 +707,10 @@ struct ComputePipelineKey {
     auto operator<=>(const ComputePipelineKey&) const = default;
     static ComputePipelineKey Of(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return {Graphics::DescribedPipelineIdentity(shader), pushConstants}; }
 };
+
+void ConfirmReplayedPipeline(ComputePipelineObjects& objects, const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+    if (objects.replayed.exchange(false, std::memory_order_relaxed) && Graphics::PipelineJournalEnabled()) Graphics::RecordComputePipeline(shader, pushConstants);
+}
 
 constexpr std::uint64_t WorkgroupMemoryGranule = 1u << 20u;
 
@@ -3394,6 +3399,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
         objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
+        objects->replayed.store(true, std::memory_order_relaxed);
     } catch (...) {
         error = std::current_exception();
     }
@@ -7497,11 +7503,15 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
 std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
+    const auto used = [&](std::shared_ptr<ComputePipelineObjects> objects) {
+        if (objects != nullptr && !buildingAhead && !state->probingFloatControls) ConfirmReplayedPipeline(*objects, shader, pushStages != 0);
+        return objects;
+    };
     while (!pipelineKey.identity.Empty()) {
         State::PendingComputeBuild other;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return used(found->second);
             const auto pending = state->computePipelinesBuilding.find(pipelineKey);
             if (pending == state->computePipelinesBuilding.end()) {
                 state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
@@ -7512,9 +7522,9 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
         computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
         const PipelineWaitClockPause pause;
         const HostStall::Scope stall(!buildingAhead);
-        if (buildingAhead || !other.background) return other.result.get();
+        if (buildingAhead || !other.background) return used(other.result.get());
         try {
-            return other.result.get();
+            return used(other.result.get());
         } catch (...) {
             computePipelinesBackgroundFallbacks.fetch_add(1, std::memory_order_relaxed);
         }
@@ -7593,6 +7603,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) objects = found->second;
     }
+    if (objects != nullptr && !state->probingFloatControls) ConfirmReplayedPipeline(*objects, shader, pushStages != 0);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& d = Dispatches();
     // This call's phases (indexed by DispatchPhase), formatted only for a slow call or a new
