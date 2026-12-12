@@ -73,7 +73,6 @@ struct ShadowSlab {
     std::uint32_t units;
     VkDeviceAddress deviceAddress = 0;
     std::uint64_t lastUse = 0;
-    VkDeviceAddress address = 0;
     // Destinations handed out for a write-back in progress: such a slab is never evicted.
     std::atomic<std::uint32_t> pins{0};
 };
@@ -173,6 +172,7 @@ struct ShadowBdaOverlay {
     std::uint64_t generation = 0;
     std::shared_ptr<ShadowSlab> slab;
     std::shared_ptr<ShadowSlabPin> pin;
+    bool readOnly = false;
 };
 std::vector<ShadowBdaOverlay> CollectShadowBdaOverlays(VkDevice device, std::uint64_t address, std::size_t bytes, bool writable);
 void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay> overlays, std::span<const std::pair<std::uint64_t, std::uint64_t>> writtenPages);

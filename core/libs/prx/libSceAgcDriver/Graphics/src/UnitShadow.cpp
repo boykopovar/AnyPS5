@@ -233,7 +233,7 @@ void changedUnits(const UnitShadow& shadow, std::uint64_t first, std::uint64_t l
 std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t firstUnit, std::uint32_t units) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = static_cast<VkDeviceSize>(units) * UnitBytes;
-    const bool addressed = context.bufferDeviceAddress && ShadowReadsEnabled();
+    const bool addressed = context.bufferDeviceAddress;
     info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (addressed ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
     info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -259,11 +259,12 @@ std::shared_ptr<ShadowSlab> makeSlab(const Context& context, std::uint64_t first
         context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
         return nullptr;
     }
-    auto slab = std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units);
+    VkDeviceAddress deviceAddress = 0;
     if (addressed) {
         const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer};
-        slab->address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
+        deviceAddress = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
     }
+    auto slab = std::make_shared<ShadowSlab>(context, buffer, memory, firstUnit, units, deviceAddress);
     return slab;
 }
 
@@ -666,7 +667,7 @@ std::optional<std::vector<ShadowReadRun>> ShadowReadRuns(std::uint64_t address, 
             if (shadow->liveUnits == 0) continue;
             for (auto unit = shadow->UnitOf(begin); unit <= shadow->UnitOf(stop - 1); ++unit) {
                 const auto& slab = shadow->slabs[static_cast<std::size_t>(unit / SlabUnits())];
-                if (shadow->Live(unit) && slab != nullptr && slab->address == 0) {
+                if (shadow->Live(unit) && slab != nullptr && slab->deviceAddress == 0) {
                     Stats().readInPlaceRefused.fetch_add(1, std::memory_order_relaxed);
                     return std::nullopt;
                 }
@@ -711,7 +712,7 @@ std::optional<std::vector<ShadowReadRun>> ShadowReadRuns(std::uint64_t address, 
             const auto [unitBegin, unitEnd] = shadow->UnitRange(unit);
             const auto pieceBegin = std::max(unitBegin, address);
             const auto pieceEnd = std::min(unitEnd, end);
-            const auto device = slab->address + (unit - slab->firstUnit) * UnitBytes + (pieceBegin - shadow->UnitBegin(unit));
+            const auto device = slab->deviceAddress + (unit - slab->firstUnit) * UnitBytes + (pieceBegin - shadow->UnitBegin(unit));
             if (!runs.empty() && runs.back().slab == slab && runs.back().end == pieceBegin) runs.back().end = pieceEnd;
             else runs.push_back({pieceBegin, pieceEnd, device, slab});
             slab->lastUse = present;

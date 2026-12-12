@@ -7508,6 +7508,7 @@ std::vector<ShaderRecompiler::BdaAbi::Range> applyShadowOverlays(std::span<const
             piece.begin = subBegin;
             piece.end = subEnd;
             piece.deviceAddress = ov.deviceAddress + (subBegin - ov.begin);
+            if (ov.readOnly) piece.permissions = (piece.permissions & ~ShaderRecompiler::BdaAbi::Write) | ShaderRecompiler::BdaAbi::Read;
             out.push_back(piece);
             cursor = subEnd;
         }
@@ -7526,6 +7527,7 @@ struct ShadowOverlayKey {
     std::uint64_t begin = 0;
     std::uint64_t end = 0;
     VkDeviceAddress deviceAddress = 0;
+    bool readOnly = false;
     bool operator==(const ShadowOverlayKey&) const = default;
 };
 
@@ -7540,6 +7542,7 @@ std::uint64_t hashShadowOverlays(std::span<const ShadowBdaOverlay> overlays) {
         mix(ov.begin);
         mix(ov.end);
         mix(static_cast<std::uint64_t>(ov.deviceAddress));
+        mix(ov.readOnly ? 1 : 0);
     }
     return hash;
 }
@@ -8095,6 +8098,15 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     }
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
+        for (auto* region : gpuCopies) {
+            if (region->buffer != nullptr) continue;
+            if (region->deviceLocal) region->buffer = regionShadow(*region, addressable);
+            if (region->buffer == nullptr) {
+                region->deviceLocal = false;
+                region->unstaged = true;
+                region->buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(region->end - region->begin), gpuCopyUsage(context, addressable), copyBufferProperties(false));
+            }
+        }
         const bool inPlace = shadowReadsInPlace && writes.empty() && recorder != nullptr && redirectShadowReads(heapsBegin, heapsEnd, *recorder);
         if (!inPlace) {
             const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
@@ -8126,7 +8138,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
                 bool match = true;
                 for (std::size_t i = 0; i < shadowOverlays.size(); ++i) {
                     const auto& ov = shadowOverlays[i];
-                    if (cache.key[i].begin != ov.begin || cache.key[i].end != ov.end || cache.key[i].deviceAddress != ov.deviceAddress) {
+                    if (cache.key[i].begin != ov.begin || cache.key[i].end != ov.end || cache.key[i].deviceAddress != ov.deviceAddress || cache.key[i].readOnly != ov.readOnly) {
                         match = false;
                         break;
                     }
@@ -8141,7 +8153,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             auto built = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(applyShadowOverlays(shadowOverlays, space->ranges));
             std::vector<ShadowOverlayKey> key;
             key.reserve(shadowOverlays.size());
-            for (const auto& ov : shadowOverlays) key.push_back({ov.begin, ov.end, ov.deviceAddress});
+            for (const auto& ov : shadowOverlays) key.push_back({ov.begin, ov.end, ov.deviceAddress, ov.readOnly});
             std::lock_guard lock(cache.mutex);
             if (cache.device == context.device && cache.spaceSerial == space->serial && cache.overlayDigest == digest && cache.ranges != nullptr && cache.key == key) {
                 tableSerial = cache.serial;
@@ -9352,7 +9364,7 @@ bool GuestBufferMemory::redirectShadowReads(std::uint64_t begin, std::uint64_t e
                 const auto begin = std::max(run.begin, range.begin);
                 const auto end = std::min(run.end, range.end);
                 if (end <= begin) continue;
-                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr});
+                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr, true});
                 added = true;
             }
         }
@@ -9362,7 +9374,7 @@ bool GuestBufferMemory::redirectShadowReads(std::uint64_t begin, std::uint64_t e
                 const auto begin = std::max(run.begin, range.begin);
                 const auto end = std::min(run.end, range.end);
                 if (end <= begin) continue;
-                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr});
+                shadowOverlays.push_back({begin, end, run.address + (begin - run.begin), range.begin, range.deviceAddress, 0, run.slab, nullptr, true});
             }
         }
     }

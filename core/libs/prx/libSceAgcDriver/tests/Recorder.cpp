@@ -9428,7 +9428,7 @@ bool addressShadowTests(const Device& device, Recorder& recorder, bool inPlace, 
             const auto commands = recorder.Commands();
             recorder.Keep(first.slab);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            CopyBuffer(context, commands, first.slab->buffer, first.address - first.slab->address, readback.Handle(), 0, runBytes);
+            CopyBuffer(context, commands, first.slab->buffer, first.address - first.slab->deviceAddress, readback.Handle(), 0, runBytes);
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
             settle();
             readback.Invalidate();
