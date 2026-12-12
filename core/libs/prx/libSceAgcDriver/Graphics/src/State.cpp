@@ -1278,6 +1278,75 @@ void intersect(VkRect2D& result, const Registers& registers, std::uint32_t offse
     result.extent = {std::min(oldRight, right) > left ? std::min(oldRight, right) - left : 0, std::min(oldBottom, bottom) > top ? std::min(oldBottom, bottom) - top : 0};
 }
 
+void applyClipRule(VkRect2D& scissor, const Registers& cx, std::uint32_t rule) {
+    Require((rule & ~0xffffu) == 0, "reserved clip rule bits");
+    if (rule == 0xffffu || scissor.extent.width == 0 || scissor.extent.height == 0) return;
+    if (rule == 0) {
+        scissor.extent = {};
+        return;
+    }
+
+    constexpr std::array<std::uint32_t, 4> insideMasks{0xaaaau, 0xccccu, 0xf0f0u, 0xff00u};
+    struct Rectangle {
+        std::uint32_t left, top, right, bottom, inside;
+    };
+    std::array<Rectangle, insideMasks.size()> rectangles{};
+    std::size_t count = 0;
+    const auto left = static_cast<std::uint32_t>(scissor.offset.x);
+    const auto top = static_cast<std::uint32_t>(scissor.offset.y);
+    const auto right = left + scissor.extent.width;
+    const auto bottom = top + scissor.extent.height;
+    std::array<std::uint32_t, 2 + 2 * insideMasks.size()> xs{left, right}, ys{top, bottom};
+    for (std::uint32_t index = 0; index < insideMasks.size(); ++index) {
+        const auto inside = insideMasks[index];
+        const auto outside = rule << (1u << index);
+        if ((rule & inside) == (outside & inside)) continue;
+        const auto tl = find(cx, 0x84u + 2u * index);
+        const auto br = find(cx, 0x85u + 2u * index);
+        if (tl == cx.end() || br == cx.end()) continue;
+        Require(((tl->second | br->second) & 0x80008000u) == 0, "reserved clip rectangle bits");
+        auto& rect = rectangles[count++];
+        rect = {tl->second & 0x7fffu, tl->second >> 16u, br->second & 0x7fffu, br->second >> 16u, inside};
+        xs[2 * count] = std::clamp(rect.left, left, right);
+        xs[2 * count + 1] = std::clamp(rect.right, left, right);
+        ys[2 * count] = std::clamp(rect.top, top, bottom);
+        ys[2 * count + 1] = std::clamp(rect.bottom, top, bottom);
+    }
+
+    const auto edges = 2 + 2 * count;
+    std::sort(xs.begin(), xs.begin() + edges);
+    std::sort(ys.begin(), ys.begin() + edges);
+    VkRect2D bounds{};
+    std::uint64_t area = 0;
+    for (std::size_t row = 1; row < edges; ++row) {
+        const auto y = ys[row - 1];
+        if (y == ys[row]) continue;
+        for (std::size_t column = 1; column < edges; ++column) {
+            const auto x = xs[column - 1];
+            if (x == xs[column]) continue;
+            std::uint32_t possible = 0xffffu;
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto& rect = rectangles[i];
+                const bool inside = x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom;
+                possible &= inside ? rect.inside : ~rect.inside;
+            }
+            if ((rule & possible) == 0) continue;
+            Require((rule & possible) == possible, "missing clip rectangle registers affect coverage");
+            const VkRect2D cell{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {xs[column] - x, ys[row] - y}};
+            unite(bounds, cell);
+            area += static_cast<std::uint64_t>(cell.extent.width) * cell.extent.height;
+        }
+    }
+    Require(area == static_cast<std::uint64_t>(bounds.extent.width) * bounds.extent.height, "non-rectangular clip rule coverage is unsupported");
+    scissor = bounds;
+}
+
+bool clipCovers(const Registers& cx, VkExtent2D extent) {
+    VkRect2D scissor{{0, 0}, extent};
+    applyClipRule(scissor, cx, read(cx, 0x83));
+    return scissor.extent.width == extent.width && scissor.extent.height == extent.height;
+}
+
 struct ExpandedPlanes {
     bool depth = false;
     bool stencil = false;
@@ -1949,7 +2018,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     Require(!result.depth || depthKeepsSampleZero || result.depth->samples == result.samples, "the depth target's sample count differs from the rasterizer's");
     zero(cx, 0x80, ~0u, "window offset");
     zero(cx, 0x8d, ScreenOffsetMask, "reserved PA_SU_HARDWARE_SCREEN_OFFSET bits");
-    Require(read(cx, 0x83) == 0xffffu, "clip rectangles are unsupported");
+    const auto clipRule = read(cx, 0x83);
     Require((read(cx, 0x8c) & 0xfu) == 0xau, "nonstandard triangle edge rules are unsupported");
     Require(vertexControlSupported(read(cx, 0x2f9)), "nonstandard pixel center or vertex quantization is unsupported");
     if (auto reason = sampleMaskRejection(queue, read(cx, 0x2f8), read(cx, 0x30e), read(cx, 0x30f)); !reason.empty()) throw std::runtime_error(reason);
@@ -2117,6 +2186,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     intersect(result.scissor, cx, 0x90, false);
     if ((read(cx, 0x292) & 2u) != 0) intersect(result.scissor, cx, 0x94, false);
     if (collapsed) result.scissor.extent = {0, 0};
+    applyClipRule(result.scissor, cx, clipRule);
     APS5_LOG_OUT_DEBUG("Scissor offset=(%d,%d) extent=%ux%u", result.scissor.offset.x, result.scissor.offset.y, result.scissor.extent.width, result.scissor.extent.height);
     if (result.viewportExports != 0u) {
         const auto clearControl = find(cx, 0x000);
@@ -2152,6 +2222,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             if ((read(cx, 0x292) & 2u) != 0 && (find(cx, vportScissor) == cx.end() || find(cx, vportScissor + 1u) == cx.end() || !intersectViewportScissor(scissor, cx, vportScissor))) usable = false;
             if (!usable) viewport = VkViewport{0, 0, 1, 1, 0, 1};
             if (!usable || vCollapsed) scissor.extent = {0, 0};
+            applyClipRule(scissor, cx, clipRule);
             result.extraViewports.push_back(viewport);
             result.viewportScissors.push_back(scissor);
             unite(bounds, scissor);
@@ -2938,7 +3009,7 @@ bool drawCovers(const Registers& cx, VkExtent2D extent, const ColorTarget* gcnTa
     const auto height = static_cast<float>(extent.height);
     const bool viewportCovers = (viewportControl == 0u && !viewportProgrammed(cx)) || (xo - xs <= 0.0f && xo + xs >= width && yo - ys <= 0.0f && yo + ys >= height);
     const bool scissorCovers = covered.offset.x == 0 && covered.offset.y == 0 && covered.extent.width >= extent.width && covered.extent.height >= extent.height;
-    return viewportCovers && scissorCovers;
+    return viewportCovers && scissorCovers && clipCovers(cx, extent);
 }
 
 }
@@ -2966,6 +3037,7 @@ std::optional<DepthCopyPass> DecodeDepthCopyPass(const QueueState& queue) {
     pass.color = DecodeColorBuffer(cx, 0);
     Require(pass.color.format == (stencil ? VK_FORMAT_R8_UINT : VK_FORMAT_R32_SFLOAT) && pass.color.samples == 1 && pass.color.mip == 0 && pass.color.layers == 1, stencil ? "DB stencil copy into a color target that is not a single-sample R8 uint" : "DB depth copy into a color target that is not a single-sample R32 float");
     Require(pass.color.extent.width == pass.source.extent.width && pass.color.extent.height == pass.source.extent.height, "DB depth copy into a color target of another size");
+    Require(clipCovers(cx, pass.source.extent), "DB depth copy with partial clip coverage");
     return pass;
 }
 
@@ -3153,7 +3225,7 @@ std::string DrawRejection(const QueueState& queue, bool indexed) {
     if (auto reason = nonzero(cx, 0x293, ScanControlMask, "primitive discard or out-of-order rasterization"); !reason.empty()) return reason;
     if (auto reason = nonzero(cx, 0x80, ~0u, "window offset"); !reason.empty()) return reason;
     if (auto reason = nonzero(cx, 0x8d, ScreenOffsetMask, "reserved PA_SU_HARDWARE_SCREEN_OFFSET bits"); !reason.empty()) return reason;
-    if (value(cx, 0x83, word) && word != 0xffffu) return require(false, "clip rectangles are unsupported");
+    if (auto reason = nonzero(cx, 0x83, ~0xffffu, "reserved clip rule bits"); !reason.empty()) return reason;
     if (value(cx, 0x8c, word) && (word & 0xfu) != 0xau) return require(false, "nonstandard triangle edge rules are unsupported");
     if (value(cx, 0x2f9, word) && !vertexControlSupported(word)) return require(false, "nonstandard pixel center or vertex quantization is unsupported");
     if (value(cx, 0x313, word) && (word & ~0x001f6000u) != 0 && word != 0x6001u) return conservativeMessage(word);
