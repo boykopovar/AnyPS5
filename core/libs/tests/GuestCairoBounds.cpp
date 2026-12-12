@@ -37,6 +37,7 @@ void Require(bool condition, std::source_location location = std::source_locatio
 }
 
 bool Close(double a, double b) {
+    if (!std::isfinite(a) || !std::isfinite(b)) return false;
     return std::abs(a - b) <= 1e-9 * (1.0 + std::abs(a) + std::abs(b));
 }
 
