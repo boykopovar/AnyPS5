@@ -28,6 +28,7 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
