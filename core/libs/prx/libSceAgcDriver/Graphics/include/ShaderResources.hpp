@@ -350,6 +350,7 @@ public:
     std::optional<std::vector<MovedBuffer>> MovedReadOnlyBuffers(std::span<const CompiledShader> shaders, Recorder& recorder, const ColorTarget* target) const;
     static std::uint64_t GuestBufferBytes(const ShaderRecompiler::DescriptorBinding& binding, std::size_t element);
     static std::uint64_t BytesUpToTarget(std::uint64_t address, std::uint64_t bytes, std::uint64_t stride, const ColorTarget* target);
+    static std::uint64_t BoundReadBytes(const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, std::uint64_t declared, bool written);
     // The bytes addGuestBuffer sizes a guest buffer V# to before its read bound (guestBufferBytes):
     // NumRecords or GuestBufferBytes, cut to the registered allocation past the device's storage
     // buffer range or where a strided V#'s last record overhangs it.
