@@ -168,3 +168,98 @@ python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-
 
 A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
 both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
+
+## AnyPS5 Diagnostics
+
+Use Python 3.10 or newer from the checkout root. Only the desktop window needs Tk and a display.
+The commands use the installed Python tools and local files. Discovery never pulls updates.
+
+```sh
+python tools/diagnostics.py gui
+python tools/diagnostics.py doctor --json
+python tools/diagnostics.py capabilities --json
+python tools/diagnostics.py discover --compact
+python tools/diagnostics.py list --additional --json
+python tools/diagnostics.py summary docs/run-report-fixtures/stop-missing-function.json --json
+python tools/diagnostics.py analyze capture.json.gz --section cpu --thread presenter --json
+python tools/diagnostics.py analyze aps5-summary.jsonl --full --json
+python tools/diagnostics.py analyze memory.log --address 0x1000 --length 64
+python tools/diagnostics.py findings run1 --severity high --sanitize --output share.json
+python tools/diagnostics.py compare run1 run2 --json
+python tools/diagnostics.py timeline capture.json.gz --output timeline.html
+```
+
+Open a file or a single run directory. Double-click a finding or a row in Additional Diagnostics
+to view its evidence. Refresh rescans the local tools. The Evidence and Raw JSON views show up to
+250000 characters. Export writes the current result to a new file. Review exports before sharing.
+Sanitization masks common path, token, identity and environment patterns. It cannot recognize
+every secret in free text, arbitrary identifiers or future fields. Original captures and logs stay private.
+
+Start automation with `summary`, then request a section with `analyze --section` or select a stable
+finding with `findings --finding ID`. The artifact ID uses the basename within one directory.
+Finding IDs also include the category and subject. Use separate directories for different runs.
+Input types are trace event arrays or objects (UTF-8 JSON or gzip), native summary JSONL,
+version 1 run reports, runtime call graphs and explicit memory mapping or AudioOut logs (.txt or .log). Directories scan immediate
+JSON, JSONL and JSON.GZ files, excluding launcher manifests. Unrecognized inputs produce errors.
+Expanded JSON documents are limited to 256 MiB. The trace parser needs memory proportional to
+the expanded capture. The summary format limits output, not parsing cost.
+
+### JSON interface
+
+Commands write one version 1 JSON document with `schema_version`, `status` and `errors`.
+Exit 0 means complete, 2 invalid arguments, 3 invalid input or output, 4 missing dependency,
+5 launch failure or nonzero child exit, 6 timeout or cancellation and 7 incomplete evidence.
+An observed crash in a complete report can still return 0. Check status before consuming metrics.
+Missing sections indicate unavailable evidence. `quality.warnings` records incomplete inputs.
+`quality.unavailable` lists unsupported measurements. A missing loss count does not establish zero loss.
+
+`artifacts` lists per-file records with kind, ID and available performance, CPU, GPU, waits,
+frames, memory, libraries, metadata and additional fields. Unknown report data is retained in
+metadata or additional. Raw trace events remain in the input file. Frame times are milliseconds
+between recorded boundaries. Percentiles use nearest rank and average FPS uses positive intervals.
+Thread busy and wait times describe recorded scopes. Missing GPU tracks, mapping events and
+presentation gaps do not establish idle hardware, leaks or a hang. Audio counters require runtime
+evidence. Use `--budget-ms 16.667` to call the installed digest's optional frame diagnostics.
+The available hitch, overlap, phase, wait and batch results appear under `frames.diagnostics`.
+
+Findings contain an ID, category, severity, subject, confidence, evidence, source, limitations
+and suggested checks. Recorded stops and lost trace events rank high. Observed missing calls and
+explicit AudioOut device or drain failures and derived budget overruns rank medium. Neither proves causality. Repeated missing calls aggregate
+by library and name. Normal output defaults to ten rows per list (`--top`). Summary keeps three.
+`omitted` records list truncation by path. Digest rankings can already be shortened upstream.
+Use `--full` for unbounded supported aggregates, `--compact` for whitespace-free JSON.
+
+Compare one artifact per common kind and one row per summary. Changes are candidate minus
+baseline. Percentages are null for a zero or missing baseline. Configuration differences make
+results incomparable. Matching metadata still needs independent checks of scene, machine,
+cache, capture settings and duration. A missing finding is only an observation about this input.
+
+### Recording
+
+```sh
+python tools/diagnostics.py capture --exe path/to/game.exe --profile performance --delay 5 --duration 30 --timeout 120 --output captures/run1 --json
+python tools/diagnostics.py capture --exe path/to/game.exe --profile frames --delay 600 --duration 120 --output captures/run2 --json
+```
+
+Use a trusted relinked executable with native trace support. The performance profile selects
+seconds from first present. The frames profile selects a starting present and count.
+The launcher uses the clean performance environment for its child only. It does not relink.
+Supply `--cwd` to override the executable directory and repeat `--arg=VALUE` for arguments.
+The GUI accepts a JSON string array. A new directory holds configuration, stdout, stderr and
+native artifacts. Redirected output differs from clean console benchmarking. Allow space for logs.
+The runtime closes the recording window on presents. Successful collection leaves a running
+game open. Stop, Ctrl+C, timeout or creating the specified `--cancel-file` terminates the direct
+child while recording. Launch the executable directly. Detached descendants are outside this control.
+
+### Local tool discovery
+
+Discovery statically inspects Python files in tools. Literal argument names are hints.
+Additional tools stay inspection-only pending dedicated integration. A sibling
+`example.diagnostic.json` for `example.py` may declare the following data.
+
+```json
+{"version":1,"description":"Inspect a trace","inputs":["trace"],"parameters":["--top"],"outputs":["json"]}
+```
+
+No command in metadata or in a capture is executed. Run the focused tests with
+`python tools/tests/test_diagnostics.py`. Set `DIAGNOSTICS_GUI_TEST=1` to include the Tk test on a desktop.

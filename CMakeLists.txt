@@ -1011,6 +1011,8 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_compile_modes.py" CheckCompileModeTests.${test_case})
             set_tests_properties(check_compile_modes_${test_case} PROPERTIES TIMEOUT 30)
         endforeach()
+        add_test(NAME diagnostics COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_diagnostics.py)
         add_test(NAME trace_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py)
         add_test(NAME memory_trace_address COMMAND ${Python3_EXECUTABLE}
