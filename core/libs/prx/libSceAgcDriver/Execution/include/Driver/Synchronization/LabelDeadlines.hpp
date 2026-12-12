@@ -18,6 +18,10 @@ inline LabelDeadlines ReadLabelDeadlines(const char* flushUs, const char* idleUs
     return {waiter, std::max(waiter, std::chrono::microseconds(std::atoi(idleUs)))};
 }
 
+inline std::chrono::microseconds ReadTrappedLabelDeadline(const char* trappedUs, std::chrono::microseconds busy) {
+    return std::max(busy, std::chrono::microseconds(trappedUs != nullptr ? std::atoi(trappedUs) : 4000));
+}
+
 }
 
 #endif
