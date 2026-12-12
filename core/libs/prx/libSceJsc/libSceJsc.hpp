@@ -5,6 +5,8 @@
 
 #include "prx/libSceJsc/include/ApiBridgeExports.hpp"
 #include "prx/libSceJsc/include/ArrayBufferContentsExports.hpp"
+#include "prx/libSceJsc/include/CallFrameExports.hpp"
+#include "prx/libSceJsc/include/HandleSetExports.hpp"
 #include "prx/libSceJsc/include/InspectorAccessorsExports.hpp"
 #include "prx/libSceJsc/include/JsCellCallDataExports.hpp"
 #include "prx/libSceJsc/include/JsCellDestroyExports.hpp"
@@ -20,6 +22,7 @@
 #include "prx/libSceJsc/include/SpeculatedTypeExports.hpp"
 #include "prx/libSceJsc/include/WtfAssertionsExports.hpp"
 #include "prx/libSceJsc/include/ScriptCallArgumentHandlerExports.hpp"
+#include "prx/libSceJsc/include/FreeListExports.hpp"
 #include "prx/libSceJsc/include/WtfCpuTimeExports.hpp"
 #include "prx/libSceJsc/include/WtfDataLogExports.hpp"
 #include "prx/libSceJsc/include/WtfFileSystemExports.hpp"

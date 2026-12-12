@@ -149,6 +149,9 @@ void CheckBindingFlags() {
     Reject([&] { changed.Encode(); }, "non-highest variable descriptor binding accepted");
     changed = capture;
     changed.sets[0].bindings[0].flags |= VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    Require(AgcDriver::ComputePipelineCapture::Decode(changed.Encode()).Encode() == changed.Encode(), "update-unused-while-pending binding flag changed");
+    changed = capture;
+    changed.sets[0].bindings[0].flags |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT << 1u;
     Reject([&] { changed.Encode(); }, "unsupported binding flags accepted");
     capture.sets[0].flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     capture.sets[0].bindings[0].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;

@@ -4,6 +4,7 @@
 #include "SpirvBackend/SpirvMemory/SpirvConstants.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "PipelineSpecialization.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <stdexcept>
@@ -68,8 +69,23 @@ std::uint32_t RuntimeMipCount(SpirvEmitterState& state, std::uint32_t resource) 
     return Binary(state, spv::OpIAdd, TypeU32(state), Binary(state, spv::OpISub, TypeU32(state), last, first), ConstantU32(state, 1u));
 }
 
+std::uint32_t CubeFaceLimit(SpirvEmitterState& state, std::uint32_t resource) {
+    if (!state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::CubeFaceLimitBase + resource, 0u);
+    const auto descriptorDword = offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
+    const auto typeWord = RuntimeImageDword(state, resource, descriptorDword + 3u);
+    const auto word = RuntimeImageDword(state, resource, descriptorDword + 4u);
+    const auto type = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), typeWord, ConstantU32(state, 28u)), 0xfu);
+    const auto cube = Binary(state, spv::OpIEqual, TypeBool(state), type, ConstantU32(state, static_cast<std::uint32_t>(ImageType::Cube)));
+    const auto depth = EmitAndConstant(state, Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, 0x1fffu)), 0x1fffu);
+    const auto base = EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, 16u)), 0x1fffu);
+    const auto span = Binary(state, spv::OpISub, TypeU32(state), depth, base);
+    const auto shortRange = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), base, depth), Binary(state, spv::OpULessThan, TypeBool(state), span, ConstantU32(state, 5u)));
+    const auto shortCube = Binary(state, spv::OpLogicalAnd, TypeBool(state), cube, shortRange);
+    return Select(state, TypeU32(state), shortCube, Binary(state, spv::OpIAdd, TypeU32(state), span, ConstantU32(state, 1u)), ConstantU32(state, 0u));
+}
+
 void DecorateTableNonUniform(SpirvEmitterState& state, std::uint32_t id) {
-    if (!state.tableIndexNonUniform) return;
+    if (!state.tableIndexNonUniform && !state.tableAccess.bindless) return;
     state.module.EmitCapability(spv::CapabilityShaderNonUniform);
     state.module.EmitCapability(spv::CapabilitySampledImageArrayNonUniformIndexing);
     if (std::any_of(state.tableImageVariables.begin(), state.tableImageVariables.end(), [](const SpirvTableImageVariable& variable) { return ImageBindingResourceClass(variable.kind) == ImageResourceClass::Storage; })) state.module.EmitCapability(spv::CapabilityStorageImageArrayNonUniformIndexing);
@@ -125,7 +141,7 @@ std::uint32_t ImageType(SpirvEmitterState& state, const ImageResource& image) {
             if (image.numericClass != IrTextureNumericClass::Uint) {
                 FailEmit("atomic storage image must be uint");
             }
-            format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
+            if (NarrowImageAtomicBits(image) == 0u) format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
         }
     } else {
         FailEmit("invalid image resource class");
@@ -160,8 +176,9 @@ std::uint32_t LoadSampledImageDescriptor(SpirvEmitterState& state, std::uint32_t
     const auto imageType = ImageType(state, imageResource);
     const auto pointerType = state.module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, imageType);
     if (imageResource.table != NoTable) {
-        const auto found = std::find_if(state.tableImageVariables.begin(), state.tableImageVariables.end(), [&](const SpirvTableImageVariable& variable) { return variable.kind == kind; });
-        if (found == state.tableImageVariables.end() || !state.tableAccess.active) ExitDescriptorBindingFailure(state, kind, resource, "image table array was not emitted for the mode");
+        const auto& variables = state.tableAccess.bindless ? state.bindlessImageVariables : state.tableImageVariables;
+        const auto found = std::find_if(variables.begin(), variables.end(), [&](const SpirvTableImageVariable& variable) { return variable.kind == kind; });
+        if (found == variables.end() || !state.tableAccess.active) ExitDescriptorBindingFailure(state, kind, resource, "image table array was not emitted for the mode");
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, found->variable, state.tableAccess.element);
         if (!state.tableAccess.uniform) DecorateTableNonUniform(state, pointer);
@@ -188,10 +205,28 @@ std::uint32_t LoadSamplerDescriptor(SpirvEmitterState& state, std::uint32_t samp
     const bool point = image != nullptr && (table ? TablePointSampled(*image) : (image->numericClass == IrTextureNumericClass::Uint || image->numericClass == IrTextureNumericClass::Sint || image->conversionFormat != IrBufferFormat::Invalid || image->depthBits));
     const auto samplerType = state.module.Type(spv::OpTypeSampler);
     const auto pointerType = state.module.Type(spv::OpTypePointer, spv::StorageClassUniformConstant, samplerType);
+    if (state.tableAccess.bindless) {
+        if (state.bindlessSamplerVariable == 0 || !state.tableAccess.active) ExitDescriptorBindingFailure(state, DescriptorBindingKind::SamplerTable, sampler, "bindless sampler array was not emitted");
+        const auto pointer = state.module.AllocateId();
+        state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, state.bindlessSamplerVariable, state.tableAccess.samplerElement);
+        DecorateTableNonUniform(state, pointer);
+        const auto loaded = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, samplerType, loaded, pointer);
+        DecorateTableNonUniform(state, loaded);
+        return loaded;
+    }
     if (samplerResource.table != NoTable) {
         if (state.tableSamplerVariable == 0 || !state.tableAccess.active) ExitDescriptorBindingFailure(state, DescriptorBindingKind::SamplerTable, sampler, "sampler table array was not emitted");
-        const auto variant = image != nullptr && image->depthCompare ? 2u : 0u;
-        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, ConstantU32(state, variant + (point ? 1u : 0u)));
+        const bool integerImage = image != nullptr && (image->numericClass == IrTextureNumericClass::Uint || image->numericClass == IrTextureNumericClass::Sint);
+        std::uint32_t offsetId = 0;
+        if (integerImage && state.tableAccess.samplerHasIntegerBorder != 0u) {
+            offsetId = state.module.AllocateId();
+            state.module.AddFunction(spv::OpSelect, TypeU32(state), offsetId, state.tableAccess.samplerHasIntegerBorder, ConstantU32(state, 4u), ConstantU32(state, 1u));
+        } else {
+            const std::uint32_t offset = integerImage ? 1u : ((image != nullptr && image->depthCompare ? 2u : 0u) + (point ? 1u : 0u));
+            offsetId = ConstantU32(state, offset);
+        }
+        const auto element = Binary(state, spv::OpIAdd, TypeU32(state), state.tableAccess.samplerElement, offsetId);
         const auto pointer = state.module.AllocateId();
         state.module.AddFunction(spv::OpAccessChain, pointerType, pointer, state.tableSamplerVariable, element);
         DecorateTableNonUniform(state, pointer);

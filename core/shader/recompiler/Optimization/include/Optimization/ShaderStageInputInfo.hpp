@@ -88,13 +88,14 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
     std::uint32_t provokingVertex = 0;
     std::uint32_t esgsItemSize = 0;
     std::uint32_t outputPrimitiveSize = 3;
+    std::uint32_t verticesPerPrimitive = 0;
     bool capturedInput = false;
 
     [[nodiscard]] std::uint32_t InputPrimitiveSize() const {
-        return inputPrimitive == 1u ? 1u : inputPrimitive == 2u ? 2u : 3u;
+        return inputPrimitive == 1u ? 1u : inputPrimitive == 2u || inputPrimitive == 3u ? 2u : 3u;
     }
     [[nodiscard]] std::uint32_t InputPrimitiveStep() const {
-        return inputPrimitive == 5u || inputPrimitive == 6u ? 1u : InputPrimitiveSize();
+        return inputPrimitive == 3u || inputPrimitive == 5u || inputPrimitive == 6u ? 1u : InputPrimitiveSize();
     }
     [[nodiscard]] std::uint32_t InputPrimitiveCount(std::uint32_t vertices) const {
         return vertices < InputPrimitiveSize() ? 0u : (vertices - InputPrimitiveSize()) / InputPrimitiveStep() + 1u;

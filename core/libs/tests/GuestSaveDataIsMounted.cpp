@@ -13,6 +13,7 @@ namespace {
 
 constexpr std::uint32_t MountReadWrite = 2;
 constexpr std::uint32_t MountCreate2 = 32;
+constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorParameter = -2137063424;
 constexpr int SaveDataErrorNotMounted = -2137063420;
 constexpr int SaveDataErrorNotFound = -2137063416;
@@ -77,6 +78,41 @@ void TestMountLifecycleAndStateVerification() {
     std::filesystem::remove_all(savePath);
 }
 
+void TestIsMountedBeforeInit() {
+    std::uint32_t val = 0xdead;
+    Require(sceSaveDataIsMounted(0, &val) == SaveDataErrorNotInitialized);
+}
+
+void TestIsMountedNothingMounted() {
+    std::uint32_t val = 0xdead;
+    Require(sceSaveDataIsMounted(0, &val) == 0);
+    Require(val == 0);
+}
+
+void TestIsMountedMountAndUnmount() {
+    SceSaveDataDirName dirName{};
+    std::memcpy(dirName.data, "is_mounted", sizeof("is_mounted"));
+
+    SaveDataMount3 mount{};
+    mount.dir_name = &dirName;
+    mount.mount_mode = MountReadWrite | MountCreate2;
+
+    SaveDataMountResult result{};
+    Require(sceSaveDataMount3(&mount, &result) == 0);
+
+    std::uint32_t val = 0;
+    Require(sceSaveDataIsMounted(0, &val) == 0);
+    Require(val == 1);
+
+    Require(sceSaveDataUmount2(0, &result.mount_point) == 0);
+
+    val = 0xdead;
+    Require(sceSaveDataIsMounted(0, &val) == 0);
+    Require(val == 0);
+
+    std::filesystem::remove_all(std::filesystem::path("_sd") / "is_mounted");
+}
+
 } // namespace
 
 int main() {
@@ -86,9 +122,12 @@ int main() {
     std::filesystem::current_path(root);
 
     TestUninitializedState();
+    TestIsMountedBeforeInit();
     Require(sceSaveDataInitialize3(nullptr) == 0);
     TestUnterminatedDirName();
     TestMountLifecycleAndStateVerification();
+    TestIsMountedNothingMounted();
+    TestIsMountedMountAndUnmount();
     Require(sceSaveDataTerminate() == 0);
 
     std::filesystem::current_path(previous);
