@@ -1,11 +1,14 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WrittenBufferIndex.hpp"
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <optional>
 #include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -65,6 +68,44 @@ void OldestEvicted() {
     Require(index.Newest(Base + 0x200000, Base + 0x200004)->serial == 3, "the newest writer was not returned after an eviction");
 }
 
+void CoveringWritersKeepHistory() {
+    constexpr std::uint64_t granule = 65536;
+    WrittenBufferIndex index(5);
+    const auto push = [&](std::uint64_t begin, std::uint64_t end, std::uint32_t writer) {
+        auto value = std::make_shared<const std::vector<std::byte>>();
+        index.Push(WrittenBuffer{100 + writer, begin, end, 7, writer, bool(writer % 2), value, 200 + writer});
+        return value;
+    };
+    const auto first = push(Base + granule, Base + 20 * granule, 1);
+    const auto second = push(Base, Base + 24 * granule, 2);
+    const auto local = push(Base + 3 * granule, Base + 3 * granule + 8, 3);
+    const auto requireWriter = [&](std::uint64_t begin, std::uint64_t end, std::uint32_t writer, const auto& value) {
+        const auto found = index.Newest(begin, end);
+        Require(found && found->program == 100 + writer && found->serial == 7 && found->queue == writer &&
+                found->atomic == bool(writer % 2) && found->generation == 200 + writer && found->value == value,
+                "the newest writer's payload was not preserved");
+    };
+    requireWriter(Base + 3 * granule, Base + 3 * granule + 1, 3, local);
+    requireWriter(Base + 10 * granule, Base + 10 * granule + 1, 2, second);
+    Require(index.Entries().front().value == first, "a covered write disappeared from the history");
+    const auto partial = push(Base + 2 * granule, Base + 19 * granule, 4);
+    requireWriter(Base + 3 * granule - 4, Base + 3 * granule + 4, 4, partial);
+    requireWriter(Base, Base + 4, 2, second);
+    requireWriter(Base, Base + 24 * granule, 4, partial);
+    for (std::uint32_t writer = 5; writer <= 6; ++writer) {
+        const auto begin = Base + (80 + writer) * granule;
+        push(begin, begin + 4, writer);
+    }
+    Require(index.Entries().size() == 5 && index.Entries().front().value == second, "eviction changed the order of retained writes");
+    requireWriter(Base, Base + 4, 2, second);
+    push(Base + 87 * granule, Base + 87 * granule + 4, 7);
+    Require(!index.Newest(Base, Base + 4), "a covered write survived the eviction of its covering writer");
+    requireWriter(Base + 3 * granule, Base + 3 * granule + 1, 4, partial);
+    push(Base + 88 * granule, Base + 88 * granule + 4, 8);
+    push(Base + 89 * granule, Base + 89 * granule + 4, 9);
+    Require(!index.Newest(Base + 3 * granule, Base + 3 * granule + 1), "an evicted wide writer still overlaps a local query");
+}
+
 void MatchesLinearScan() {
     std::mt19937_64 random(0x5eed);
     WrittenBufferIndex index(64);
@@ -85,6 +126,7 @@ int main() {
     try {
         NewestOverlapWins();
         OldestEvicted();
+        CoveringWritersKeepHistory();
         MatchesLinearScan();
     } catch (const std::exception& error) {
         std::cerr << "written buffer index tests failed: " << error.what() << "\n";
