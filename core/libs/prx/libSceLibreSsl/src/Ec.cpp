@@ -250,6 +250,7 @@
  */
 
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <climits>
@@ -864,16 +865,27 @@ int APS5_VABI ECDSA_sign_nid_postfix(int, const unsigned char* digest, int diges
     if (key == nullptr || signatureLength == nullptr) APS5_INVALID_ARG_EX;
     if (!key->group || !key->privateKey) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdsa, 0xfff, ReasonPassedNullParameter, __FILE__, __LINE__);
-        *signatureLength = 0;
+        const unsigned int empty = 0;
+        if (!GuestCopyOut_nid_no_patch(signatureLength, &empty, sizeof(empty))) throw std::invalid_argument(std::string(__func__) + ": unwritable signature length");
         return 0;
     }
     if (digestLength < 0 || (digest == nullptr && digestLength > 0)) APS5_INVALID_ARG_EX;
+    std::vector<unsigned char> message;
+    unsigned char chunk[4096];
+    const auto address = reinterpret_cast<std::uintptr_t>(digest);
+    for (std::size_t offset = 0, total = static_cast<std::size_t>(digestLength); offset < total;) {
+        const std::size_t step = std::min(sizeof(chunk) - (address + offset) % sizeof(chunk), total - offset);
+        if (!GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address + offset), step)) throw std::invalid_argument(std::string(__func__) + ": unreadable digest");
+        message.insert(message.end(), chunk, chunk + step);
+        offset += step;
+    }
     Mpi r;
     Mpi s;
-    Check(mbedtls_ecdsa_sign(&key->group->group, &r.value, &s.value, &key->privateKey->value, digest, static_cast<std::size_t>(digestLength), HostRandom, nullptr), __func__);
+    Check(mbedtls_ecdsa_sign(&key->group->group, &r.value, &s.value, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), __func__);
     const std::vector<unsigned char> encoded = EncodeSignature(r.value, s.value);
-    if (signature != nullptr) std::memcpy(signature, encoded.data(), encoded.size());
-    *signatureLength = static_cast<unsigned int>(encoded.size());
+    if (signature != nullptr && !GuestCopyOut_nid_no_patch(signature, encoded.data(), encoded.size())) throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
+    const auto length = static_cast<unsigned int>(encoded.size());
+    if (!GuestCopyOut_nid_no_patch(signatureLength, &length, sizeof(length))) throw std::invalid_argument(std::string(__func__) + ": unwritable signature length");
     return 1;
 }
 
