@@ -101,6 +101,7 @@ std::size_t LocaleStringToWide(
     std::size_t outputBase = 0;
     std::size_t outputCount = 0;
     std::size_t converted = 0;
+    bool directFirstUnit = static_cast<std::int8_t>(state[PendingOffset]) != 0;
 
     const auto readByte = [&](const char* address, char& byte) {
         const auto at = reinterpret_cast<std::uintptr_t>(address);
@@ -151,7 +152,6 @@ std::size_t LocaleStringToWide(
                 }
             }
         }
-        outputBase += outputCount;
         outputCount = 0;
         return true;
     };
@@ -188,10 +188,26 @@ std::size_t LocaleStringToWide(
         }
         const auto value = static_cast<std::uint16_t>(accumulator);
         if (destination) {
-            if (outputCount == OutputBlockUnits && !flush()) return Invalid;
-            outputBlock[outputCount] = value;
-            outputStarts[outputCount] = cursor;
-            ++outputCount;
+            if (directFirstUnit) {
+                directFirstUnit = false;
+                bool written = false;
+                try {
+                    written = GuestCopyOut_nid_no_patch(destination + converted, &value, sizeof(value));
+                } catch (...) {
+                    written = false;
+                }
+                if (!written) {
+                    position = cursor;
+                    error = 14;
+                    return Invalid;
+                }
+            } else {
+                if (outputCount == OutputBlockUnits && !flush()) return Invalid;
+                if (outputCount == 0) outputBase = converted;
+                outputBlock[outputCount] = value;
+                outputStarts[outputCount] = cursor;
+                ++outputCount;
+            }
         }
         StorePending(state, 0);
         if (accumulator == 0) {

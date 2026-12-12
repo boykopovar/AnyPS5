@@ -411,6 +411,42 @@ static void CheckBlockReadRefusal() {
     Require(wide[0] == 'a' && wide[6] == 'g' && wide[7] == 0, "the converted text is complete");
 }
 
+static std::uintptr_t WriteRefusalStart = 0;
+static std::uintptr_t WriteRefusalEnd = 0;
+static std::size_t WriteRefusalCount = 0;
+
+static void RefuseSecondWriteToRange(std::uintptr_t address, std::size_t bytes) {
+    if (address < WriteRefusalEnd && WriteRefusalStart < address + bytes) {
+        if (++WriteRefusalCount > 1) throw std::runtime_error("write refused");
+    }
+}
+
+static void CheckPendingStateSurvivesRefusedOutput() {
+    unsigned char state[16]{};
+    std::uint16_t scratch = 0;
+    Require(mbrtowc_nid_postfix(&scratch, "\xc3", 1, state) == Incomplete, "the lead byte is pending");
+    unsigned char entry[16];
+    std::memcpy(entry, state, sizeof(entry));
+    static std::uint16_t wide[2] = {0x7777, 0x7777};
+    const char text[] = "\xa9";
+    const char* cursor = text;
+    WriteRefusalStart = reinterpret_cast<std::uintptr_t>(wide);
+    WriteRefusalEnd = WriteRefusalStart + sizeof(wide);
+    WriteRefusalCount = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RefuseSecondWriteToRange);
+    bool faulted = false;
+    try {
+        static_cast<void>(mbsrtowcs_nid_postfix(wide, &cursor, 1, state));
+    } catch (const std::runtime_error&) {
+        faulted = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(faulted, "a refused converted output faults");
+    Require(std::memcmp(entry, state, sizeof(entry)) == 0, "the fault keeps the pending state");
+    const char* again = text;
+    Require(mbsrtowcs_nid_postfix(wide, &again, 1, state) == 1 && wide[0] == 0x00e9, "the retry completes the character");
+}
+
 int main() {
     CheckDecoding();
     CheckState();
@@ -421,5 +457,6 @@ int main() {
     CheckCheckedRanges();
     CheckDinkumwareHelpers();
     CheckBlockReadRefusal();
+    CheckPendingStateSurvivesRefusedOutput();
     return 0;
 }
