@@ -111,8 +111,14 @@ std::size_t LocaleStringToWide(
                 return true;
             }
         }
-        for (const std::size_t attempt : {SourceBlockBytes, SourceBlockBytes / 4, SourceBlockBytes / 16}) {
-            if (GuestCopyIn_nid_no_patch(sourceBlock, address, attempt)) {
+        for (const std::size_t attempt : {SourceBlockBytes, SourceBlockBytes / 4, SourceBlockBytes / 16, std::size_t{1}}) {
+            bool copied = false;
+            try {
+                copied = GuestCopyIn_nid_no_patch(sourceBlock, address, attempt);
+            } catch (...) {
+                copied = false;
+            }
+            if (copied) {
                 blockStart = address;
                 blockBytes = attempt;
                 byte = sourceBlock[0];
@@ -120,13 +126,25 @@ std::size_t LocaleStringToWide(
             }
         }
         blockBytes = 0;
-        return GuestCopyIn_nid_no_patch(&byte, address, 1);
+        return false;
     };
     const auto flush = [&]() {
         if (outputCount == 0) return true;
-        if (!GuestCopyOut_nid_no_patch(destination + outputBase, outputBlock, outputCount * sizeof(std::uint16_t))) {
+        bool copied = false;
+        try {
+            copied = GuestCopyOut_nid_no_patch(destination + outputBase, outputBlock, outputCount * sizeof(std::uint16_t));
+        } catch (...) {
+            copied = false;
+        }
+        if (!copied) {
             for (std::size_t index = 0; index < outputCount; ++index) {
-                if (!GuestCopyOut_nid_no_patch(destination + outputBase + index, outputBlock + index, sizeof(std::uint16_t))) {
+                bool written = false;
+                try {
+                    written = GuestCopyOut_nid_no_patch(destination + outputBase + index, outputBlock + index, sizeof(std::uint16_t));
+                } catch (...) {
+                    written = false;
+                }
+                if (!written) {
                     position = outputStarts[index];
                     error = 14;
                     return false;

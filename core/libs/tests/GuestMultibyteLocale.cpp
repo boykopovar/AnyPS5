@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -382,6 +383,34 @@ static void CheckCheckedRanges() {
     ReleaseStraddlingSlot(writableStraddlingSlot);
 }
 
+static std::uintptr_t RefusalLimit = 0;
+static std::size_t RefusalCalls = 0;
+
+static void RefuseReadsPastLimit(std::uintptr_t address, std::size_t bytes) {
+    ++RefusalCalls;
+    if (address > RefusalLimit || bytes > RefusalLimit - address) throw std::runtime_error("read past the refusal limit");
+}
+
+static void CheckBlockReadRefusal() {
+    const char text[] = "abcdefg";
+    RefusalLimit = reinterpret_cast<std::uintptr_t>(text) + sizeof(text);
+    RefusalCalls = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(RefuseReadsPastLimit);
+    std::uint16_t wide[16]{};
+    std::size_t converted = 0;
+    bool threw = false;
+    try {
+        converted = mbstowcs_nid_postfix(wide, text, 16);
+    } catch (...) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(!threw, "a refused speculative read does not fail the conversion");
+    Require(converted == 7, "a refused speculative read still converts every character");
+    Require(RefusalCalls > 0, "the conversion reads its bytes through the host-read hook");
+    Require(wide[0] == 'a' && wide[6] == 'g' && wide[7] == 0, "the converted text is complete");
+}
+
 int main() {
     CheckDecoding();
     CheckState();
@@ -391,5 +420,6 @@ int main() {
     CheckZeroCapacity();
     CheckCheckedRanges();
     CheckDinkumwareHelpers();
+    CheckBlockReadRefusal();
     return 0;
 }
