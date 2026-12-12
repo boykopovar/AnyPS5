@@ -1,11 +1,27 @@
 import argparse
 from collections import Counter
 from html import escape
+import math
 from pathlib import Path
 import re
 import sys
 
 from frame_replay_compare import ARMS, LIMITS, _environment, _offline_report
+
+BASE_HEADERS = (
+    "Case",
+    "Candidate commit",
+    "Candidate runtime bytes vs. baseline",
+    "Changed environment keys",
+    "Baseline healthy / attempted",
+    "Candidate healthy / attempted",
+    "Candidate trial outcomes",
+    "Comparison state",
+)
+WARM_COLUMNS = (
+    ("warm_ms_per_frame", "Warm wall ms/frame median change (pairs)"),
+    ("warm_gpu_ms_per_frame", "Warm GPU ms/frame median change (pairs)"),
+)
 
 
 def _staged_inputs(report, directory):
@@ -45,10 +61,20 @@ def _markdown_cell(value):
     return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
 
 
+def _warm_delta_cell(report, key):
+    observed = report["paired_observations"][key]
+    count = observed["n"]
+    median = observed["median_change_pct"]
+    value = "unavailable" if median is None or not math.isfinite(median) else f"{median:+.3g}%"
+    unit = "pair" if count == 1 else "pairs"
+    return f"{value} ({count} {unit})"
+
+
 def _sweep_markdown(cases):
     capture = None
     baseline = None
     baseline_commit = None
+    repeat = LIMITS["repeat"][2]
     rows = []
     for label, bundle in cases:
         try:
@@ -67,6 +93,7 @@ def _sweep_markdown(cases):
             if capture is None:
                 capture, baseline = case_capture, case_baseline
                 baseline_commit = baseline_settings["commit"]
+                repeat = recipe.get("repeat", LIMITS["repeat"][2])
             elif case_capture != capture:
                 raise ValueError("staged capture differs from the first case")
             elif case_baseline != baseline:
@@ -87,20 +114,29 @@ def _sweep_markdown(cases):
             state = "evidence issues" if report.get("issues") else "complete"
             if not report["complete"]:
                 state = "incomplete"
+            warm = [_warm_delta_cell(report, key) for key, _ in WARM_COLUMNS] if repeat > 1 else []
             rows.append((label, candidate_settings["commit"][:12], runtime, changed or "none recorded",
-                         *counts, outcome or "none recorded", state))
+                         *counts, outcome or "none recorded", state, *warm))
         except (OSError, ValueError) as error:
             raise ValueError(f"{label}: {error}") from error
 
-    lines = ["# Frame replay sweep", "",
-             f"The cases share the same staged capture and baseline recipe at `{baseline_commit}`.", "",
-             "| Case | Candidate commit | Candidate runtime bytes vs. baseline | Changed environment keys | Baseline healthy / attempted | Candidate healthy / attempted | Candidate trial outcomes | Comparison state |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+    headers = list(BASE_HEADERS)
+    if repeat > 1:
+        headers.extend(title for _, title in WARM_COLUMNS)
+    intro = f"The cases share the same staged capture and baseline recipe at `{baseline_commit}`"
+    intro += f" (repeat {repeat})." if repeat > 1 else "."
+    lines = ["# Frame replay sweep", "", intro, "",
+             "| " + " | ".join(headers) + " |",
+             "| " + " | ".join(["---"] * len(headers)) + " |"]
     for label, *cells in rows:
         escaped_label = re.sub(r"([*_~])", r"\\\1", _markdown_cell(label))
         escaped_label = re.sub(r" {2,}", lambda spaces: " " + "&nbsp;" * (len(spaces[0]) - 1), escaped_label)
         lines.append("| " + " | ".join([escaped_label, *map(_markdown_cell, cells)]) + " |")
-    lines.extend(["", "The individual reports retain the trial logs and observed host and GPU context."])
+    note = "The individual reports retain the trial logs and observed host and GPU context."
+    if repeat > 1:
+        note = (f"Warm changes compare each case with its paired baseline trials using passes 2 to {repeat}. "
+                f"{note}")
+    lines.extend(["", note])
     return "\n".join(lines) + "\n"
 
 

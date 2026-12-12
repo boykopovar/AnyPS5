@@ -254,6 +254,21 @@ void Sei(std::span<const std::uint8_t> bytes, Videodec2Avc::PictureInfo& flags, 
 
 namespace Videodec2Avc {
 
+std::optional<std::pair<std::uint16_t, std::uint16_t>> ReadConfigurationAspect_nid_no_patch(std::span<const std::uint8_t> config) {
+    if (config.size() < 9 || config[0] != 1 || (config[5] & 0x1f) != 1) return std::nullopt;
+    const auto length = std::size_t{config[6]} * 256 + config[7];
+    if (length < 2 || length > config.size() - 8 || (config[8] & 0x9f) != 7) return std::nullopt;
+    try {
+        const auto bytes = Rbsp(config.subspan(9, length - 1));
+        Bits bits(bytes);
+        const auto info = ParseSps(bits).second.info;
+        if (info.aspectRatioInfoPresentFlag && info.aspectRatioIdc == 0) return {{1, 1}};
+        return {{info.sarWidth, info.sarHeight}};
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
 Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) {
     Metadata metadata;
     metadata.unsupported = state.unsupported;

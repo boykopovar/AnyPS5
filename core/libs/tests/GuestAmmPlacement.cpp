@@ -487,12 +487,16 @@ static void CheckPoolReserveIntoWatchedOutput(std::uint64_t page) {
     *out = nullptr;
     const auto address = reinterpret_cast<std::uintptr_t>(first);
 #ifdef _WIN32
-    for (int pass = 0; pass < 4 && GuestWritable_nid_no_patch(out, sizeof(*out)); ++pass) {
+    const auto armed = [&] {
+        MEMORY_BASIC_INFORMATION memory{};
+        return VirtualQuery(first, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY;
+    };
+    for (int pass = 0; pass < 4 && !armed(); ++pass) {
         std::array<void*, 64> pages{};
         std::size_t count = pages.size();
         GuestArena::GuestArenaCollectWrites_nid_postfix(address, bytes, pages.data(), &count, true);
     }
-    Require(!GuestWritable_nid_no_patch(out, sizeof(*out)), "the shared output view was not armed for write tracking");
+    Require(armed(), "the shared output view was not armed for write tracking");
 #else
     ArmReadTrap(address, bytes, "the read trap on a sceKernelMemoryPoolReserve output", "the read trap on a sceKernelMemoryPoolReserve output was not armed");
 #endif
