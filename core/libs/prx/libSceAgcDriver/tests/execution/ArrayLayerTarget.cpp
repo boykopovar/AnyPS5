@@ -78,6 +78,9 @@ alignas(256) constexpr std::array<std::uint32_t, 13> Sample2DCode{
     0x34080082, 0xbf8c3f70, 0xe0701000, 0x80000304, 0xbf810000,
 };
 alignas(256) std::array<std::uint32_t, 16> PixelCode{};
+alignas(256) constexpr std::array<std::uint32_t, 7> StoreArrayCode{
+    0x7e020280, 0x7e040280, 0x7e0602ff, 0x12345678, 0xf0200128, 0x00010300, 0xbf810000,
+};
 alignas(256) std::array<std::uint32_t, Threads> Output{};
 
 void SampleSliceZero(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t swizzleMode);
@@ -505,6 +508,47 @@ void OverlappingArrays(AgcDriver::VulkanDevice& device, std::uint8_t* texels, st
     AgcDriver::Graphics::ClearCachedTextures(device.Device());
 }
 
+void Protect(std::uint8_t* begin, std::size_t bytes, bool committed) {
+    GuestAllocations::Mutation().Protect(begin, bytes, committed, committed, committed, committed, [&] {
+#ifdef _WIN32
+        DWORD prior = 0;
+        Require(VirtualProtect(begin, bytes, committed ? PAGE_READWRITE : PAGE_NOACCESS, &prior) != 0, "array layer target: cannot change the protection of the surface's pages");
+#else
+        Require(mprotect(begin, bytes, committed ? PROT_READ | PROT_WRITE : PROT_NONE) == 0, "array layer target: cannot change the protection of the surface's pages");
+#endif
+    });
+}
+
+void NonResidentNeighbourSlices(AgcDriver::VulkanDevice& device) {
+    constexpr std::size_t Page = 0x1000;
+    constexpr std::size_t SliceWords = LayerBytes / sizeof(std::uint32_t);
+    GuestBlock block;
+    auto* texels = block.Data();
+    const auto surface = AddressOf(texels);
+    const auto drawn = std::bit_cast<std::uint32_t>(Drawn);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / sizeof(std::uint32_t), Initial);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    auto* missing = texels + LayerBytes - Page;
+    Protect(missing, 2u * Page, false);
+    std::vector<std::uint32_t> userData(16, 0u);
+    const auto texture = SurfaceDescriptor(surface, TileR64KBX, Type2DArray, Layers - 1u);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    Dispatch(device, StoreArrayCode, userData);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    Protect(missing, 2u * Page, true);
+    DrawSlice(device, surface, 0, TileR64KBX, false, Layers - 1u, Side);
+    StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "test");
+    device.WaitIdle();
+    const auto* words = reinterpret_cast<const std::uint32_t*>(texels);
+    const auto first = std::count(words, words + SliceWords, drawn);
+    const bool kept = std::all_of(words + SliceWords, words + 2u * SliceWords, [](std::uint32_t value) { return value == Initial; });
+    AgcDriver::Graphics::ClearCachedTextures(device.Device());
+    Require(first == Side * Side, "a draw into slice 0 once its last page was committed again, while slice 1 still discarded a store to its first page, wrote back " + std::to_string(first) + " of " + std::to_string(Side * Side) + " texels");
+    Require(kept, "slice 1 changed although only its first page, which was not committed, was stored to");
+}
+
 // A linear array tracks one unit per layer. A slice drawn as its own 2D target is whole layers of
 // the array's image: once both images exist, the array's refresh takes the slice's pending results
 // on the device, the slice stays pending and guest memory is not written. Without a host import
@@ -647,6 +691,7 @@ int main(int argc, char** argv) {
         RetiredArrayLayer(*device);
         UncommittedUnusedLayers(*device, 0u);
         UncommittedUnusedLayers(*device, Layers - 1u);
+        NonResidentNeighbourSlices(*device);
         std::puts("array layer target tests passed");
         return 0;
     } catch (const std::exception& error) {
