@@ -975,8 +975,6 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     if (const auto forced = forcedCacheBudget(); forced != 0) return forced;
     const auto staticBudget = [&cache](const VkPhysicalDeviceMemoryProperties& memory) {
         cache.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
-        cache.budgetHeap.reset();
-        cache.budgetRead = {};
         return TextureCacheBudget(memory);
     };
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return staticBudget(context.BudgetMemory());
@@ -2388,6 +2386,10 @@ void ClearCachedTextures(VkDevice device) {
         }
         sampled.spare.clear();
         sampled.spareBytes = 0;
+        if (sampled.budgetDevice == device) {
+            sampled.budgetDevice = VK_NULL_HANDLE;
+            sampled.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
+        }
     }
     auto& storage = StorageTextures();
     storage.allRecentAtPresent.store(0, std::memory_order_relaxed);
