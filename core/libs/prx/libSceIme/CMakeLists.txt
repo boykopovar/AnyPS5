@@ -1,8 +1,14 @@
-add_library(libSceIme SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/ModalDialog.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PsnDialogNotice.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libSceImeDialog/src/PadKeyboard.cpp)
-target_include_directories(libSceIme PRIVATE ${LIBS_INCLUDE_DIR})
+add_library(libSceIme SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/ModalDialog.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PsnDialogNotice.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/HostMessageBox.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../libSceImeDialog/src/PadKeyboard.cpp)
+target_include_directories(libSceIme PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
+target_link_libraries(libSceIme PRIVATE SDL2-static)
 configure_windows_unwind(libSceIme)
 
 if(BUILD_TESTING)
+    add_test_executable(ime_host_message_box_tests tests/HostMessageBox.cpp)
+    target_include_directories(ime_host_message_box_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(ime_host_message_box_tests)
+    add_test(NAME ime_host_message_box COMMAND ime_host_message_box_tests)
+
     add_test_executable(ime_clipboard_tests tests/ImeClipboard.cpp)
     target_include_directories(ime_clipboard_tests PRIVATE ${LIBS_INCLUDE_DIR})
     configure_host_test_executable(ime_clipboard_tests)
