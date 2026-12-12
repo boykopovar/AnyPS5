@@ -660,6 +660,8 @@ void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error);
 int APS5_VABI gethostname_nid_postfix(char* name, std::size_t length);
+int APS5_VABI radixsort_nid_postfix(const unsigned char** a, int n, const unsigned char* tab, std::uint32_t endch);
+int APS5_VABI sradixsort_nid_postfix(const unsigned char** a, int n, const unsigned char* tab, std::uint32_t endch);
 std::int32_t APS5_VABI uuid_compare_nid_postfix(const GuestUuid* a, const GuestUuid* b, std::uint32_t* status);
 void APS5_VABI uuid_create_nid_postfix(GuestUuid* uuid, std::uint32_t* status);
 void APS5_VABI uuid_create_nil_nid_postfix(GuestUuid* uuid, std::uint32_t* status);
