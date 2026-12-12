@@ -214,7 +214,7 @@ void CheckHeadroomIsReadLive() {
         const CompileBudget::Hold hold(budget, 1);
         secondRan = true;
     });
-    std::this_thread::sleep_for(50ms);
+    while (budget.Waiting() == 0 && !secondRan) std::this_thread::sleep_for(1ms);
     const bool early = secondRan;
     free = 10 * GiB;
     for (int waited = 0; waited < 2000 && !secondRan; ++waited) std::this_thread::sleep_for(1ms);
