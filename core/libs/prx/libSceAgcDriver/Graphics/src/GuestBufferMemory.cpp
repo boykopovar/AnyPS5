@@ -436,6 +436,15 @@ struct HostImports {
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
 #ifdef _WIN32
     std::vector<RetiredDirectImport> retiredDirect;
+    struct WaitingJoin {
+        std::uint64_t bytes = 0;
+        std::uint64_t frame = 0;
+        std::uint64_t attempts = 0;
+        std::uint64_t retired = 0;
+        std::uint64_t retiredBytes = 0;
+        bool waitingNow = false;
+    };
+    std::map<std::uint64_t, WaitingJoin> waitingJoins;
 #endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
@@ -736,6 +745,18 @@ void forgetTrapRefusals(HostImports& state, Forgotten forgotten) {
 
 void forgetTrapRefusals(HostImports& state) {
     forgetTrapRefusals(state, [](const auto&) { return true; });
+}
+
+#ifdef _WIN32
+constexpr std::uint64_t WaitingJoinFrames = 8;
+#endif
+
+void forgetWaitingJoins(HostImports& state) {
+#ifdef _WIN32
+    state.waitingJoins.clear();
+#else
+    static_cast<void>(state);
+#endif
 }
 
 void forgetTrapRefusalsBefore(HostImports& state, std::uint64_t generation) {
@@ -2596,6 +2617,46 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
     return pieces;
 }
 
+#ifdef _WIN32
+bool joinRetiresDirectImports() {
+    return !RuntimeSwitches::Set(RuntimeSwitch::NoJoinRetiresDirectImports);
+}
+
+bool residentInside(std::uint64_t base, std::uint64_t end, std::uint64_t otherBase, std::uint64_t otherBytes) {
+    const auto first = std::max(base, otherBase);
+    const auto last = std::min(end, otherBase + otherBytes);
+    std::uintptr_t residentBase = 0;
+    std::uintptr_t residentEnd = 0;
+    return first < last && GuestArena::GuestArenaResidentSpan_nid_postfix(first, last - first, &residentBase, &residentEnd);
+}
+
+std::pair<std::uint64_t, std::uint64_t> retireDirectImportsUnderJoin(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    std::pair<std::uint64_t, std::uint64_t> retired{0, 0};
+    const auto end = base + bytes;
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin()) --it;
+    while (it != state.imports.end() && it->first < end) {
+        const auto next = std::next(it);
+        if (it->second.alias == nullptr && residentInside(base, end, it->second.memoryBase, it->second.pinnedBytes)) {
+            ++retired.first;
+            retired.second += it->second.pinnedBytes;
+            noteRetiredUnwatched(unwatched, it->second, lease);
+            retireImport(context.device, state, it, lease);
+        }
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
+    return retired;
+}
+
+bool waitingJoinCovers(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    if (state.waitingJoins.empty() || !joinRetiresDirectImports()) return false;
+    return std::any_of(state.waitingJoins.begin(), state.waitingJoins.end(), [&](const auto& waiting) { return residentInside(base, base + bytes, waiting.first, waiting.second.bytes); });
+}
+
+#endif
+
 const HostImport* importJoined(const Context& context, HostImports& state, std::uint64_t begin, std::uint64_t end, const GuestAllocations::Lease& lease, bool straddling = false) {
     if (const auto* low = peekImport(state, begin, begin + 1); low != nullptr && low->joined) begin = low->base;
     if (const auto* high = peekImport(state, end - 1, end); high != nullptr && high->joined) end = high->base + high->bytes;
@@ -2604,8 +2665,23 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
     if (const auto failed = state.failedJoins.find(run.base); failed != state.failedJoins.end() && sameRun(failed->second, run)) return nullptr;
     const auto existing = state.imports.find(run.base);
     const bool existed = existing != state.imports.end() && sameRun(existing->second, run);
+#ifdef _WIN32
+    const auto runBase = run.base;
+    const auto runBytes = run.bytes;
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end()) waiting->second.waitingNow = false;
+#endif
     const auto* entry = importRunAt(context, state, std::move(run), true, begin, lease, end, true, ImportRequester::Join);
     if (entry != nullptr && !existed) ++state.epoch;
+#ifdef _WIN32
+    if (const auto waiting = state.waitingJoins.find(runBase); waiting != state.waitingJoins.end() && !waiting->second.waitingNow) {
+        if (entry != nullptr) {
+            static std::atomic<std::uint64_t> made{0};
+            const auto count = made.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) made after the %llu direct imports (%llu MiB) retired for it were released: attempt %llu, %llu flips after the first (#%llu)\n", static_cast<unsigned long long>(runBase), static_cast<unsigned long long>(runBytes), static_cast<unsigned long long>(runBytes >> 20u), static_cast<unsigned long long>(waiting->second.retired), static_cast<unsigned long long>(waiting->second.retiredBytes >> 20u), static_cast<unsigned long long>(waiting->second.attempts), static_cast<unsigned long long>(state.framesEnded - waiting->second.frame), static_cast<unsigned long long>(count));
+        }
+        state.waitingJoins.erase(waiting);
+    }
+#endif
     return entry;
 }
 
@@ -2650,8 +2726,25 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #ifdef _WIN32
     if (aliasOverlapsDirectImport(state, base, bytes)) {
         const auto pages = importPages(base, bytes);
-        if (pages.committed && !pages.writable && !pages.readOnly) return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
+        if (pages.committed && !pages.writable && !pages.readOnly) {
+            if (stepDown) return importAllocation(context, state, address, lease, requester, end, evict, bytes / 2);
+            if (!joined || !joinRetiresDirectImports()) return nullptr;
+            const auto [retired, retiredBytes] = retireDirectImportsUnderJoin(context, state, lease, base, bytes);
+            auto& waiting = state.waitingJoins[base];
+            if (waiting.bytes != bytes) waiting = HostImports::WaitingJoin{bytes, state.framesEnded};
+            ++waiting.attempts;
+            waiting.retired += retired;
+            waiting.retiredBytes += retiredBytes;
+            waiting.waitingNow = aliasOverlapsDirectImport(state, base, bytes);
+            if (waiting.waitingNow) {
+                static std::atomic<std::uint64_t> waits{0};
+                const auto count = waits.fetch_add(1, std::memory_order_relaxed) + 1;
+                if ((count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] join of 0x%llx+0x%llx (%llu MiB) waits for the direct imports over its resident pages to be released: retired %llu (%llu MiB) now, %llu so far, attempt %llu (#%llu)\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(retired), static_cast<unsigned long long>(retiredBytes >> 20u), static_cast<unsigned long long>(waiting.retired), static_cast<unsigned long long>(waiting.attempts), static_cast<unsigned long long>(count));
+                return nullptr;
+            }
+        }
     }
+    if (!joined && waitingJoinCovers(state, base, bytes)) return nullptr;
 #endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
@@ -3078,6 +3171,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
         forgetTrapRefusals(state);
+        forgetWaitingJoins(state);
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -3160,6 +3254,13 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     rewatchRetired(state, std::move(unwatched));
     for (auto it = state.failed.begin(); it != state.failed.end();) it = !affected(it->second.base, it->second.bytes) || sameRange(it->second, lease, budget) ? std::next(it) : state.failed.erase(it);
     for (auto it = state.failedJoins.begin(); it != state.failedJoins.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, joinedRun(lease, it->second.base, it->second.base + it->second.bytes)) ? std::next(it) : state.failedJoins.erase(it);
+#ifdef _WIN32
+    std::erase_if(state.waitingJoins, [&](const auto& waiting) {
+        if (!affected(waiting.first, waiting.second.bytes)) return false;
+        const auto run = joinedRun(lease, waiting.first, waiting.first + waiting.second.bytes);
+        return run.base != waiting.first || run.bytes != waiting.second.bytes;
+    });
+#endif
     for (auto it = state.failedBlocks.begin(); it != state.failedBlocks.end();) it = !affected(it->first.first, it->first.second) || sameRun(it->second, exactRun(lease, it->first.first, it->first.second)) ? std::next(it) : state.failedBlocks.erase(it);
     for (auto it = state.refusals.begin(); it != state.refusals.end();) it = !affected(it->first.first, it->first.second) || (stillRefused(state, &it->second, budget) && sameRun(it->second, exactRun(lease, it->first.first, it->first.second))) ? std::next(it) : state.refusals.erase(it);
     for (auto it = state.evictingRefusals.begin(); it != state.evictingRefusals.end();) it = !affected(it->first.first, it->first.second) || (evictingRefusalCurrent(state, it->second, budget) && sameRun(it->second, exactRun(lease, it->first.first, it->first.second))) ? std::next(it) : state.evictingRefusals.erase(it);
@@ -3276,6 +3377,11 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     for (const auto& [key, failure] : state.failedJoins) {
         if (touched(failure.base, failure.bytes)) return false;
     }
+#ifdef _WIN32
+    for (const auto& [base, waiting] : state.waitingJoins) {
+        if (touched(base, waiting.bytes)) return false;
+    }
+#endif
     for (const auto& [key, failure] : state.failedBlocks) {
         if (touched(key.first, key.second)) return false;
     }
@@ -5096,6 +5202,7 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
     forgetTrapRefusals(state);
+    forgetWaitingJoins(state);
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -5405,6 +5512,9 @@ void NoteHostImportFrame() {
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
     forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
+#ifdef _WIN32
+    std::erase_if(state.waitingJoins, [&](const auto& waiting) { return state.framesEnded - waiting.second.frame >= WaitingJoinFrames; });
+#endif
 }
 
 std::uint64_t HostImportEpoch() {

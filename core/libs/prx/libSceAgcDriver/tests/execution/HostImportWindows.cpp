@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -271,6 +272,81 @@ Outcome MixedBlocksImportInSmallerRuns() {
     return Outcome::Passed;
 }
 
+Outcome JoinRetiresResidentDirectImports() {
+#ifdef _WIN32
+    constexpr std::size_t piece = 64 * 1024;
+    constexpr std::size_t pieces = 8;
+    auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(pieces * piece, 8 * MiB));
+    Require(data != nullptr, "cannot allocate the resident join block");
+    std::array<HANDLE, 2> sections{};
+    for (auto& section : sections) {
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, piece, nullptr);
+        Require(section != nullptr, "cannot reserve the resident join backing");
+    }
+    const auto at = [&](std::size_t index) { return data + index * piece; };
+    const auto address = [&](std::size_t index) { return reinterpret_cast<std::uint64_t>(at(index)); };
+    const auto type = [](const std::uint8_t* where) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(where, &info, sizeof(info)) == sizeof(info), "cannot query the resident join block");
+        return info.Type;
+    };
+    GuestArena::GuestArenaMapDirect_nid_postfix(at(0), piece, sections[0], 0, PAGE_READWRITE);
+    GuestArena::GuestArenaMapDirect_nid_postfix(at(1), piece, sections[1], 0, PAGE_READWRITE);
+    GuestArena::GuestArenaMapDirect_nid_postfix(at(3), piece, sections[1], 0, PAGE_READWRITE);
+    std::memset(at(0), 0x5a, piece);
+    Require(type(at(0)) == MEM_PRIVATE && type(at(1)) == MEM_MAPPED, "the resident join block does not hold a resident run beside a shared view");
+    GuestAllocations::Mutation().Add(at(0), piece, true, true, true);
+    GuestAllocations::Mutation().Add(at(1), piece, true, true, true);
+    GuestBlock scratch(BlockBytes);
+    {
+        auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "resident join test lost its Vulkan device");
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        Graphics::SetHostImportRangeWindow(WindowBytes);
+        for (const bool retires : {false, true}) {
+            Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, !retires);
+            const std::string what = retires ? "joins retiring direct imports" : "with APS5_NO_JOIN_RETIRES_DIRECT_IMPORTS";
+            const Graphics::HostImport* joined = nullptr;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                const auto* direct = Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build);
+                Require(direct != nullptr && direct->alias == nullptr && direct->base == address(0) && direct->bytes == piece, what + ": the resident run was not imported directly");
+                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                if (!retires) {
+                    Require(joined == nullptr, what + ": a join demoted a resident run a direct import pins");
+                    Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == direct && type(at(0)) == MEM_PRIVATE, what + ": the refused join disturbed the resident import");
+                } else if (joined == nullptr) {
+                    Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == nullptr, what + ": the refused join did not retire the direct import over its resident run");
+                    Require(Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build) == nullptr, what + ": a direct import was made again over the resident run the join waits for");
+                }
+            }
+            for (unsigned int round = 0; retires && joined == nullptr && round < 3; ++round) {
+                Require(Fill(*device, scratch.Address()), what + ": the scratch fill failed");
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+            }
+            if (retires) {
+                Require(joined != nullptr && joined->base == address(0) && joined->bytes == 2 * piece && joined->alias != nullptr, what + ": the join was not made once the retired direct import was released");
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                Require(Graphics::ExistingHostImportFor(context, address(0), ProbeBytes) == joined, what + ": the join does not serve the resident range");
+                Require(at(0)[0] == 0x5a && at(0)[piece - 1] == 0x5a, what + ": demoting the resident run for the join lost its bytes");
+            }
+            Graphics::ClearHostImports(device->Device());
+        }
+        Graphics::RuntimeSwitches::Assign(Graphics::RuntimeSwitch::NoJoinRetiresDirectImports, false);
+    }
+    GuestAllocations::Mutation().Remove(at(0));
+    GuestAllocations::Mutation().Remove(at(1));
+    GuestArena::GuestArenaReset_nid_postfix(data, pieces * piece);
+    GuestArena::GuestArenaRelease_nid_postfix(data, pieces * piece);
+    for (const auto section : sections) {
+        GuestArena::GuestArenaForgetSection_nid_postfix(section);
+        CloseHandle(section);
+    }
+#endif
+    return Outcome::Passed;
+}
+
 Outcome SmallMappingsImportOnFirstUse() {
     GuestBlock small(GuestAlignment);
     GuestBlock large(2 * GuestAlignment);
@@ -521,6 +597,7 @@ int main(int argc, char** argv) {
         Require(PartlyCommittedWindow() == Outcome::Passed, "host import windows: the partial window lost its device");
         Require(ResidentMappingsImportAfterCollection() == Outcome::Passed, "resident import test failed");
         Require(MixedBlocksImportInSmallerRuns() == Outcome::Passed, "mixed import test failed");
+        Require(JoinRetiresResidentDirectImports() == Outcome::Passed, "resident join test failed");
         Require(SmallMappingsImportOnFirstUse() == Outcome::Passed, "mapped import test lost its Vulkan device or host import support");
         Require(SegmentsCoverAdjacentImports() == Outcome::Passed, "import segments test lost its Vulkan device or host import support");
         std::puts("host import windows tests passed");
