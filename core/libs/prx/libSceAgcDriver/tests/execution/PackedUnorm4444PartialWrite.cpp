@@ -29,10 +29,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -46,7 +48,7 @@ constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u) | (2u << 11u);
+constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u);
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t Float16Export = 4;
@@ -206,21 +208,25 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Registers ColorRegisters(const Block& block, std::uint32_t swap) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Unorm4_4_4_4Info;
+    cx[0x31c] = Unorm4_4_4_4Info | (swap << 11u);
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
-    auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16_UINT && color.componentMapping == 0x1bu && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
+    return cx;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t swap) {
+    auto color = AgcDriver::Graphics::DecodeColorBuffer(ColorRegisters(block, swap), 0);
+    Require(color.format == VK_FORMAT_R16_UINT && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
 }
 
-std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportedMask, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
+std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::State state, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -238,13 +244,9 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool partial = exportedMask != 0xfu;
-    color.partialWriteMask = partial ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
-    AgcDriver::Graphics::State state{};
+    const auto& color = state.color;
+    const bool mergeTarget = color.partialWriteMask != 0u;
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
-    state.colors = {color};
-    state.color = color;
-    state.hasColorTarget = true;
     state.renderExtent = {Width, Height};
     state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     state.viewport = {0, static_cast<float>(Height), static_cast<float>(Width), -static_cast<float>(Height), 0, 1};
@@ -252,11 +254,6 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.scissor = {{0, 0}, {ScissorWidth, Height}};
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = partial ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    state.blends = {blend};
-    state.blend = blend;
-    state.blendConstants = {};
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
@@ -282,12 +279,14 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
     Require(fragment.context.pixel->pixelKillEnable == ((setup.shaderControl & LateKill) != 0u) && !fragment.context.pixel->earlyZ && std::ranges::all_of(fragment.context.pixel->targetMerges, [&](const ShaderRecompiler::TargetMerge& merge) { return merge.depthStencilWrites == (setup.depth != 0 && setup.depthWrite); }), "the draw's pixel kill under late tests or its depth and stencil writes did not decode");
-    Require(fragment.context.pixel->targetMerges.size() == (partial ? 1u : 0u) && (!partial || fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask), "the draw's target merge disagrees with its write mask");
+    Require(fragment.context.pixel->targetMerges.size() == (mergeTarget ? 1u : 0u) &&
+        (!mergeTarget || (fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask &&
+            fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend)), "the draw's target merge disagrees with its write mask or blend");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
     const bool registered = pixelResult->variantId == ShaderRecompiler::GetPreparedArtifact(*handle).variantId;
-    Require(registered != partial, partial ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
+    Require(registered != mergeTarget, mergeTarget ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
         {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
@@ -295,6 +294,20 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(setup.vertices.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
     return color.partialWriteMask;
+}
+
+std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTarget color, std::uint32_t exportedMask, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const DrawSetup& setup = {}) {
+    const bool mergeTarget = exportedMask != 0xfu || color.mergeBlend != 0u;
+    color.partialWriteMask = mergeTarget ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = mergeTarget ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    AgcDriver::Graphics::State state{};
+    state.colors = {color};
+    state.color = color;
+    state.hasColorTarget = true;
+    state.blends = {blend};
+    state.blend = blend;
+    return Draw(device, std::move(state), exportFormat, pixelCode, setup);
 }
 
 std::vector<std::uint16_t> ReadBack(AgcDriver::VulkanDevice& device, const Block& block) {
@@ -325,6 +338,57 @@ std::vector<std::uint16_t> Fill(Block& block, std::uint32_t seed) {
     for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint16_t>(((index + seed) * 0x9e3779b9u) >> 11u);
     std::memcpy(block.data, words.data(), block.bytes);
     return words;
+}
+
+void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
+    namespace Packing = ShaderRecompiler::Packed4444Blend;
+    const auto rgb = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+    const auto alphaAdd = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+    const auto pixelCode = Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f});
+    auto color = DecodeTarget(block, 1u);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaAdd);
+    std::vector<std::uint16_t> before(block.bytes / 2u, 0xc369u);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, color, 0xfu, Float32Export, pixelCode) == 0xffffu, "a fully blended target must merge its entire packed word");
+    ExpectSurface(device, block, layout, before, 0xf885u, 0xffffu, "source-over RGB and additive alpha in the alternate component order");
+
+    const auto rgbMax = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX);
+    const auto alphaMin = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_OP_MIN);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgbMax, alphaMin);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Draw(device, color, 0xfu, Float32Export, pixelCode);
+    ExpectSurface(device, block, layout, before, 0x2669u, 0xffffu, "scaled MIN/MAX with independent RGB and alpha factors");
+
+    constexpr std::uint32_t SourceOverRgb = 4u | (5u << 8u);
+    constexpr std::uint32_t ReverseSubtractAlpha = 1u | (4u << 5u) | (1u << 8u);
+    constexpr std::uint32_t BlendControl = (1u << 30u) | (1u << 29u) | (ReverseSubtractAlpha << 16u) | SourceOverRgb;
+    AgcDriver::QueueState queue;
+    queue.userConfig[0x242] = 4;
+    queue.context = {
+        {0x2d5, 0x2000}, {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, 0x9}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, Float32Export}, {0x1c3, 4}, {0x1e0, BlendControl},
+        {0xc, 0}, {0xd, (Height << 16u) | Width},
+        {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
+        {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
+        {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
+        {0x10f, std::bit_cast<std::uint32_t>(static_cast<float>(Width) / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(static_cast<float>(Width) / 2.0f)},
+        {0x111, std::bit_cast<std::uint32_t>(-static_cast<float>(Height) / 2.0f)}, {0x112, std::bit_cast<std::uint32_t>(static_cast<float>(Height) / 2.0f)},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
+        {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)}
+    };
+    for (const auto& [offset, value] : ColorRegisters(block, 3u)) queue.context[offset] = value;
+    queue.shader[0x008] = 0x100;
+    queue.shader[0x009] = 0;
+    const auto reversed = AgcDriver::Graphics::DecodeState(queue);
+    std::fill(before.begin(), before.end(), 0x963cu);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, reversed, Float32Export, pixelCode) == 0x00ffu, "the decoded reversed blend must write only its red and alpha fields");
+    ExpectSurface(device, block, layout, before, 0x0086u, 0x00ffu, "a reversed-order partial blend with independent alpha subtraction");
 }
 
 struct Case {
@@ -482,7 +546,8 @@ int main() {
         }
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
         Block block(layout.Bytes());
-        const auto color = DecodeTarget(block);
+        const auto color = DecodeTarget(block, 2u);
+        BlendedWrites(*device, block, layout);
         Require(AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 1u) == 0xf000u && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 8u) == 0x000fu && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 5u) == 0xf0f0u, "the export components did not map to the guest nibbles (X in 15..12, W in 3..0)");
         const std::array<Case, 9> cases{{
             {0x1u, 0xf000u, {1.0f, 0.0f, 0.0f, 0.0f}},
@@ -527,7 +592,30 @@ int main() {
         SameDrawOverdraw(*device, block, layout, color, 0.8f, 0.2f, 402u);
         DepthRejection(*device, block, layout, color);
         CountedKill(*device, block, layout, color);
-        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge and a refused killing merge while samples are counted, into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 1u, Width, Height);
+        struct SwapCase {
+            std::uint32_t swap;
+            std::uint32_t redMask;
+            std::uint32_t alphaMask;
+            std::uint32_t packed;
+        };
+        const auto red = Float32Program({1.0f, 0.0f, 0.0f, 0.0f});
+        const auto distinct = Float32Program({1.0f / 15.0f, 2.0f / 15.0f, 7.0f / 15.0f, 14.0f / 15.0f});
+        const std::array<SwapCase, 3> swaps{{
+            {1u, 0x0f00u, 0xf000u, 0xe127u},
+            {0u, 0x000fu, 0xf000u, 0xe721u},
+            {3u, 0x00f0u, 0x000fu, 0x721eu},
+        }};
+        for (const auto& [swap, redMask, alphaMask, packed] : swaps) {
+            const auto target = DecodeTarget(block, swap);
+            before = Fill(block, 601u + swap);
+            DrawCase(*device, target, 1u, redMask, Float32Export, red);
+            ExpectSurface(*device, block, layout, before, redMask, redMask, "a red-only 4_4_4_4 write with component swap " + std::to_string(swap));
+            before = ReadBack(*device, block);
+            const auto redAlphaMask = redMask | alphaMask;
+            DrawCase(*device, target, 9u, redAlphaMask, Float32Export, distinct);
+            ExpectSurface(*device, block, layout, before, packed, redAlphaMask, "a red-and-alpha 4_4_4_4 write with component swap " + std::to_string(swap));
+        }
+        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge and a refused killing merge while samples are counted, into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 7u, Width, Height);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -13738,6 +13738,88 @@ void unorm4_4_4_4TargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Unorm4_4_4_4 && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the 4_4_4_4 unorm packing");
     Require(state.color.partialWriteMask == 0u && state.blends[0].colorWriteMask == 0xfu && AgcDriver::Graphics::ExportTargetMerges(state).empty(), "a full write of a 4_4_4_4 unorm target merged into the target");
+
+    {
+        auto blending = queue;
+        blending.context[0x31c] = (blending.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (1u << 11u);
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x61010001u;
+        const auto both = AgcDriver::Graphics::DecodeState(blending);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(both).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(!both.blend.blendEnable && both.blend.colorWriteMask == 0u && merge.mask == 0xffffu && !merge.blend.enabled &&
+            merge.packing == ColorExportPacking::Unorm4_4_4_4 && merge.blendControl == Packing::Encode(0xc6u, replace, add),
+            "a full 4_4_4_4 blend did not use its own packed target and separate alpha equation");
+
+        blending.context[0x8e] = 7u;
+        const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
+        Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
+
+        blending.context[0x8e] = 0xfu;
+        const auto rgbMax = 4u | (3u << 5u) | (1u << 8u);
+        const auto alphaMin = 1u | (2u << 5u) | (7u << 8u);
+        blending.context[0x1e0] = (1u << 30u) | (1u << 29u) | (alphaMin << 16u) | rgbMax;
+        const auto scaled = AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(blending)).at(0);
+        Require(scaled.blendControl == Packing::Encode(0xc6u,
+            Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX),
+            Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA, VK_BLEND_OP_MIN)),
+            "scaled MIN/MAX lost its RGB or alpha factors in the packed target");
+
+        for (const auto control : {13u | (2u << 5u) | (1u << 8u), 1u | (3u << 5u) | (15u << 8u)}) {
+            blending.context[0x1e0] = (1u << 30u) | control;
+            expectFailure([&] { AgcDriver::Graphics::DecodeState(blending); }, "with a constant or dual-source factor");
+        }
+        blending.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
+
+        blending.context[0x31d] = 0x20000u;
+        blending.context[0x1e0] = 0x67060001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation with an opaque destination must disable blending");
+    }
+
+    {
+        auto alphaOnly = queue;
+        alphaOnly.context[0x31c] &= ~((3u << 11u) | 0x10000u);
+        alphaOnly.context[0x8e] = 8u;
+        alphaOnly.context[0x1e0] = 0x60010504u;
+        const auto result = AgcDriver::Graphics::DecodeState(alphaOnly);
+        Require(!result.blend.blendEnable && result.color.partialWriteMask == 0xf000u, "an alpha-only 4_4_4_4 replacement must ignore the RGB blend equation");
+
+        alphaOnly.context[0x8e] = 0xfu;
+        const auto all = AgcDriver::Graphics::DecodeState(alphaOnly);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(all).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto over = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        Require(merge.mask == 0xffffu && merge.blendControl == Packing::Encode(0xe4u, over, replace), "4_4_4_4 RGB blend lost its separate alpha replacement");
+
+        alphaOnly.context[0x31c] &= ~0x8000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending unclamped color into a 4_4_4_4 unorm target");
+        alphaOnly.context[0x31c] |= 0x8000u;
+        alphaOnly.context[0x1e0] = 0x4000050du;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "with a constant or dual-source factor");
+    }
+
+    {
+        auto replacement = queue;
+        replacement.context[0x1e0] = 0x40000001u;
+        for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
+            replacement.context[0x31c] = (replacement.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (swap << 11u);
+            const auto result = AgcDriver::Graphics::DecodeState(replacement);
+            Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
+        }
+        replacement.context[0x1e0] = 0x61010001u;
+        const auto blended = AgcDriver::Graphics::DecodeState(replacement);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(blended).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(merge.blendControl == Packing::Encode(0x93u, replace, add) && !blended.dualSourceBlend,
+            "the reversed packed blend lost its component order or used the two-source attachment path");
+    }
+
     auto changed = queue;
     for (const auto& [targetMask, wordMask] : {std::pair{1u, 0xf000u}, std::pair{7u, 0xfff0u}, std::pair{8u, 0x000fu}, std::pair{0xau, 0x0f0fu}}) {
         changed.context[0x8e] = targetMask;
@@ -14074,10 +14156,23 @@ void unorm4_4_4_4TargetTests() {
         unmergedCounting.context.pixel->targetMerges = {};
         static_cast<void>(ShaderRecompiler::Recompile(unmergedCounting));
     }
-    for (const auto& [number, swap] : {std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{0u, 0u}, std::pair{0u, 1u}, std::pair{0u, 3u}}) {
+    for (const auto& [swap, redMask] : {std::pair{0u, 0x000fu}, std::pair{1u, 0x0f00u}, std::pair{2u, 0xf000u}, std::pair{3u, 0x00f0u}}) {
         changed = queue;
-        changed.context[0x31c] = (changed.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
+        changed.context[0x8e] = 1u;
+        const auto partial = AgcDriver::Graphics::DecodeState(changed);
+        Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
+
+        changed.context[0x202] = 0x10u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 4_4_4_4 unorm color target under a color logic operation");
+        changed.context[0x8e] = 0xfu;
+        const auto fullClear = AgcDriver::Graphics::DecodeState(changed);
+        Require(fullClear.color.partialWriteMask == 0u && AgcDriver::Graphics::LogicOpFromRop(fullClear.colorRop) == VK_LOGIC_OP_CLEAR, "a full 4_4_4_4 write with the CLEAR logic operation left the attachment path");
+    }
+    for (const auto number : {1u, 4u}) {
+        changed = queue;
+        changed.context[0x31c] |= number << 8u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap 2");
     }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;

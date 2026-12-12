@@ -99,6 +99,10 @@ struct ColorTarget {
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;
 
+    bool UnclampedBlend() const {
+        return packing == ShaderRecompiler::ColorExportPacking::None && partialWriteMask == UnclampedBlendMask;
+    }
+
     bool operator==(const ColorTarget& other) const {
         return address == other.address && extent.width == other.extent.width && extent.height == other.extent.height && format == other.format &&
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
