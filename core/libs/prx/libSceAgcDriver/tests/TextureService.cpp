@@ -90,6 +90,8 @@ struct Push {
     std::uint32_t iterations;
     std::uint32_t listMask;
     std::uint32_t pc;
+    std::uint32_t samplerClass;
+    std::array<std::uint32_t, 4> samplerWords;
 };
 
 class Device {
@@ -153,6 +155,7 @@ public:
                 if (extensions(physical, nullptr, &extCount, candidateExtensions.data()) != VK_SUCCESS) continue;
                 const auto candidateHas = [&](const char* name) { return std::any_of(candidateExtensions.begin(), candidateExtensions.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
                 if (!candidateHas(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) continue;
+                if (!candidateHas(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) continue;
                 VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
@@ -213,7 +216,7 @@ public:
             queue.queueCount = 1;
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-            if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
@@ -700,6 +703,7 @@ public:
             --failCommits;
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
+        if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
         if (std::exchange(remapDuringCommit, false)) {
             memory.Remap();
             throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
@@ -751,6 +755,7 @@ public:
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
     bool remapDuringCommit = false;
+    std::function<void()> onCommit;
 #ifdef APS5_AGC_ALLOCATION_COUNT
     int failAllocation = -1;
 #endif
@@ -830,7 +835,7 @@ struct Fixture {
     }
 
     void Dispatch(Recorder& recorder, std::uint32_t pc) {
-        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc};
+        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc, samplerClass, samplerWords};
         pipeline->Record(recorder.Commands(), table->Heap(), push, Groups);
         recorder.OweHostRead();
     }
@@ -864,6 +869,8 @@ struct Fixture {
     std::shared_ptr<TestResolver> resolver;
     std::vector<Record> records;
     std::uint32_t mask = Records - 1u;
+    std::uint32_t samplerClass = 0;
+    std::array<std::uint32_t, 4> samplerWords{};
 };
 
 std::uint32_t DistinctPages(std::uint64_t first, std::uint64_t last) {
@@ -1317,6 +1324,59 @@ void fittingMissTests(const Device& device) {
     std::cout << "fitting miss: admitted beside a deferred miss whose probe window held only served keys, the deferred miss admitted once the window was no longer served\n";
 }
 
+void mixedMissBatchTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    constexpr auto Blocked = Table::ProbeSteps;
+    constexpr auto Fitting = Table::ProbeSteps + 1u;
+    std::uint32_t salt = 300000u;
+    const auto steer = [&](std::uint32_t record, std::uint32_t home) {
+        for (std::uint32_t attempt = 0; attempt < 65536u; ++attempt) {
+            fixture.records[record].salt = salt++;
+            if ((Table::Hash(fixture.Key(record)) & 63u) != home) continue;
+            fixture.write(record, true);
+            return;
+        }
+        Require(false, "the mixed miss batch fixture could not fill its probe window");
+    };
+    for (std::uint32_t record = 0; record <= Blocked; ++record) steer(record, Window);
+    steer(Fitting, 40u);
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> ready{service.Register(fixture.Registration(0u, Table::ProbeSteps))};
+    service.Serve(ready, recorder);
+    Require(service.Totals().entries == Table::ProbeSteps, "the served table did not fill its probe window");
+    std::fill_n(order, Fixture::Records, Blocked);
+    service.Serve(ready, recorder);
+    fixture.Dispatch(recorder, 0x830u);
+    recorder.Sync();
+    std::fill_n(order, Fixture::Records, Fitting);
+    fixture.table->Publish(recorder);
+    fixture.Dispatch(recorder, 0x831u);
+    recorder.Sync();
+    const auto before = service.Totals();
+    const auto prepares = fixture.resolver->prepares.load();
+    service.Serve(ready, recorder);
+    const auto after = service.Totals();
+    Require(fixture.resolver->prepares.load() - prepares == 2u, "the blocked and the fitting miss were not staged together");
+    Require(service.Find(fixture.Key(Fitting)).has_value(), "a fitting miss after a blocked miss in the same batch was not admitted");
+    Require(!service.Find(fixture.Key(Blocked)).has_value(), "a key whose probe window holds only served keys was admitted");
+    Require(after.missesResolved - before.missesResolved == 1u && after.queued == 1u, "the blocked miss was not kept pending in its batch");
+    for (std::uint32_t record = 0; record < Table::ProbeSteps; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a miss displaced a key used by the served table");
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(Fitting, 1u))};
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(other, recorder);
+    Require(service.Find(fixture.Key(Blocked)).has_value(), "the blocked miss of a mixed batch was dropped instead of being admitted once its probe window had an unserved key");
+    recorder.Sync();
+    std::cout << "mixed miss batch: the fitting miss admitted behind a blocked miss in the same batch, the blocked miss kept and admitted later\n";
+}
+
 void pendingMissTests(const Device& device) {
     Fixture fixture(device, 128u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1384,6 +1444,61 @@ void retryTests(const Device& device) {
     Require(evicted > 16u, "the window was opened without retiring one of its own keys: " + std::to_string(evicted) + " entries evicted");
     recorder.Sync();
     std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
+}
+
+void tableSamplerProducerTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register({fixture.Address(0u), 2u, 32u, {BindlessUse{InterfaceId, Abi::TableSamplerClass, {}}}})};
+    service.Serve(served, recorder);
+    const std::array<std::uint32_t, 4> runtimeSampler{0x11u, 0x22u, 0x33u, 0x44u};
+    const auto runtimeKey = [&](std::uint32_t record) {
+        const auto words = Descriptor(fixture.records[record].image, fixture.records[record].mode, fixture.records[record].salt);
+        return Abi::MakeKey(words, InterfaceId, Abi::TableSamplerClass, runtimeSampler);
+    };
+    fixture.samplerClass = Abi::TableSamplerClass;
+    fixture.samplerWords = runtimeSampler;
+    fixture.mask = 1u;
+    const auto all = [](std::uint32_t) { return true; };
+    fixture.table->ForgetReportedMisses();
+    fixture.Dispatch(recorder, 0xc10u);
+    recorder.Sync();
+    service.Serve(served, recorder);
+    const auto first = service.Find(runtimeKey(0u));
+    const auto control = service.Find(runtimeKey(1u));
+    Require(first && first->fault == 0u && control && control->fault == 0u, "the sampler words read from the table were not installed from their misses");
+    fixture.Dispatch(recorder, 0xc11u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler lookup", all) == 0u, "the GPU lookup with sampler words from the table did not read the texels");
+
+    fixture.resolver->producer = fixture.resolver->Surface(fixture.records[0].image);
+    fixture.resolver->refuseWhilePending = false;
+    service.Serve(served, recorder);
+    const auto blocked = service.Find(runtimeKey(0u));
+    Require(blocked && blocked->fault != 0u, "a pending producer left a resident key with sampler words from the table visible");
+    Require(service.Find(runtimeKey(1u)) == control, "an unrelated key with sampler words from the table changed when the producer was examined");
+    fixture.Dispatch(recorder, 0xc12u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler producer lookup", [](std::uint32_t record) { return record == 1u; }) == 0u, "the GPU lookup after the producer refusal did not read zero for the blocked key and the texel for the control");
+
+    fixture.resolver->producer.reset();
+    fixture.resolver->reused.insert(fixture.records[0].image);
+    service.Serve(served, recorder);
+    const auto recovered = service.Find(runtimeKey(0u));
+    Require(recovered && recovered->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, recovered->slot), "the next serve did not retry the key refused for its producer");
+    fixture.Dispatch(recorder, 0xc13u);
+    recorder.Sync();
+    Require(fixture.Check("table sampler recovered lookup", all) == 0u, "the GPU lookup after the producer cleared did not read the replaced texel");
+    fixture.mask = Fixture::Records - 1u;
+    fixture.samplerClass = 0u;
+    fixture.samplerWords = {};
+    recorder.Sync();
+    std::cout << "table sampler producer: a resident key with sampler words from the table refused while its producer was pending and retried on the next serve\n";
 }
 
 void pendingProducerTests(const Device& device) {
@@ -1494,6 +1609,42 @@ void producerSettlesDuringServeTests(const Device& device) {
     Require(settled && settled->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, settled->slot), "a key whose producer settled during the serve was refused from the earlier scan");
     recorder.Sync();
     std::cout << "producer settled during a serve: a later key was rechecked instead of refused from the earlier scan\n";
+}
+
+void serveSubmitTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 10u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(100u, 10u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const auto grown = service.Register(fixture.Registration(200u, 16u));
+    std::uint64_t submitted = 0;
+    fixture.resolver->onCommit = [&] {
+        static_cast<void>(recorder.Commands());
+        recorder.Submit();
+        submitted = recorder.OpenSerial();
+    };
+    const auto before = recorder.OpenSerial();
+    const std::array<std::uint64_t, 2> both{older[0], grown};
+    service.Serve(both, recorder);
+    const auto counts = service.Totals();
+    Require(submitted == before + 1u, "the resolver did not submit inside the serve");
+    Require(counts.fullEvictions != 0u && counts.evicted != 0u, "the served tables did not overflow the key table");
+    for (std::uint32_t record = 0; record < 10u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a submit inside a serve let eviction take a table served earlier in the same call");
+    for (std::uint32_t record = 200u; record < 216u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "the table being served lost an entry to eviction");
+    std::uint32_t evictedIdle = 0;
+    for (std::uint32_t record = 100u; record < 110u; ++record) evictedIdle += service.Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    Require(evictedIdle == counts.evicted, "eviction inside the serve took entries other than the idle table's");
+    recorder.Sync();
+    std::cout << "submit inside a serve: " << counts.evicted << " idle entries evicted, both tables of the serve kept\n";
 }
 
 void perUseTests(const Device& device) {
@@ -2264,6 +2415,48 @@ void stateConsistencyTests(const Device& device) {
         }
         Require(failed != 0u, "the fixture did not inject a bindless placement failure");
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array warm{service.Register(fixture.Registration(32u, 1u))};
+        service.Serve(warm, recorder);
+        recorder.Sync();
+        auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+        unsigned failed = 0u;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const auto first = 100u + 2u * static_cast<std::uint32_t>(attempt);
+            const auto key = fixture.Key(first);
+            const std::array served{service.Register(fixture.Registration(first, 2u))};
+            fixture.resolver->failImage = fixture.records[first].image;
+            fixture.resolver->failCommits = 1u;
+            fixture.resolver->failAllocation = attempt;
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::bad_alloc&) {
+                ++failed;
+            }
+            SetAllocationFailureCountdown_nid_no_patch(-1);
+            fixture.resolver->failAllocation = -1;
+            fixture.table->ForgetReportedMisses();
+            std::fill_n(order, Fixture::Records, first);
+            fixture.table->Publish(recorder);
+            fixture.Dispatch(recorder, 0x840u);
+            recorder.Sync();
+            const auto prepares = fixture.resolver->prepares.load();
+            service.Serve(served, recorder);
+            Require(fixture.resolver->prepares.load() == prepares, "a queued retry was prepared again from its miss");
+            const auto installed = service.Find(key);
+            Require(installed.has_value() && installed->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, installed->slot), "a retried key was not installed from its queued batch");
+            fixture.resolver->failCommits = 0u;
+            recorder.Sync();
+        }
+        Require(failed != 0u, "the fixture did not inject an allocation failure while a retry was queued");
+    }
 #endif
     {
         Fixture fixture(device);
@@ -2581,6 +2774,7 @@ int main(int argc, char** argv) {
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
             producerSettlesDuringServeTests(*device);
+            tableSamplerProducerTests(*device);
             return 0;
         }
         if (mode == "--committed") {
@@ -2595,7 +2789,9 @@ int main(int argc, char** argv) {
         rewrittenServedTablesTests(*device);
         pendingMissTests(*device);
         fittingMissTests(*device);
+        mixedMissBatchTests(*device);
         retryTests(*device);
+        serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

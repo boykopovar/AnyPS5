@@ -339,6 +339,7 @@ private:
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
+    std::set<DeviceImageKeys::Key> tableSamplerKeys;
     std::set<DeviceImageKeys::Key> permanentRefusals;
     std::set<std::string> reportedReasons;
     std::vector<std::string> rejections;
@@ -360,6 +361,7 @@ private:
     std::uint64_t lastSeenClears = 0;
     std::uint64_t frame = 0;
     std::uint64_t seenSerial = 0;
+    std::uint64_t serveSerial = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;

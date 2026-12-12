@@ -237,12 +237,17 @@ void testDisplacement() {
     Expect(keys.Insert(first[0], {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "the first key of the window is inserted");
     for (std::uint32_t index = 0; index < pushed.size(); ++index) Expect(keys.Insert(pushed[index], {index + 2u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key homed one bucket later is inserted");
     static_cast<void>(keys.TakeChanged());
+    const std::vector<std::uint32_t> uploaded(keys.Words().begin(), keys.Words().end());
     Expect(keys.Insert(late[0], {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key whose probe window is full at a quarter load is inserted by moving a later-homed key out of the window");
     Expect(keys.Entries() == Abi::ProbeSteps + 1u, "the table counts every key");
     Expect(keys.Find(late[0]) == DeviceImageValue{99u, 0u, 0u} && keys.Find(first[0]) == DeviceImageValue{1u, 0u, 0u}, "the new key and the first key are found");
     for (std::uint32_t index = 0; index < pushed.size(); ++index) Expect(keys.Find(pushed[index]) == DeviceImageValue{index + 2u, 0u, 0u}, "every moved or kept key is found with its value");
-    const auto changed = keys.TakeChanged();
-    Expect(std::ranges::find(changed, home + Abi::ProbeSteps) != changed.end() && std::ranges::find(changed, home + 1u) != changed.end(), "the moved key's old and new buckets are reported for upload");
+    auto applied = uploaded;
+    for (const auto bucket : keys.TakeChanged()) {
+        const auto offset = static_cast<std::size_t>(bucket) * Abi::BucketWords;
+        std::copy_n(keys.Words().begin() + static_cast<std::ptrdiff_t>(offset), Abi::BucketWords, applied.begin() + static_cast<std::ptrdiff_t>(offset));
+    }
+    Expect(std::equal(applied.begin(), applied.end(), keys.Words().begin(), keys.Words().end()), "uploading only the reported buckets reproduces the table after a key moved out of the window");
     Expect(Reachable(keys), "every key stays within its probe window behind live buckets only");
 
     DeviceImageKeys wrapped(64u, 64u);
