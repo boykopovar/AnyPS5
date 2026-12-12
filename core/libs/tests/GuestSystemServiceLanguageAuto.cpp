@@ -82,9 +82,9 @@ int main(int argc, char** argv) {
     SetVariable("ANYPS5_LANGUAGE", argv[6]);
     Require(Query(SYSTEM_SERVICE_PARAM_ID_LANG) == expected, "auto again gives the same answer");
     SetVariable("ANYPS5_LANGUAGE", "");
-    Require(Query(SYSTEM_SERVICE_PARAM_ID_LANG) == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US, "empty after auto");
+    Require(Query(SYSTEM_SERVICE_PARAM_ID_LANG) == expected, "empty is the host language");
     SetVariable("ANYPS5_LANGUAGE", "-");
-    Require(Query(SYSTEM_SERVICE_PARAM_ID_LANG) == SYSTEM_SERVICE_PARAM_LANG_ENGLISH_US, "unset after auto");
+    Require(Query(SYSTEM_SERVICE_PARAM_ID_LANG) == expected, "unset is the host language");
     for (const char* value : {"auto ", " auto", "autoo", "aut", "a", "au to", "auto\n", "automatic", "-auto", "+auto", "31", "-1", "21a", "0x15", "arabic"}) {
         std::string message;
         Require(Rejected(value, message), value);

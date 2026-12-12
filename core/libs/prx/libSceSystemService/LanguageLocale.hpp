@@ -380,13 +380,34 @@ inline std::vector<std::string> HostLocales() {
 using HostLocaleSource = std::function<std::vector<std::string>()>;
 using HostLocaleNotice = std::function<void(const std::string&)>;
 
+inline std::string EscapeLocaleText(std::string_view text) {
+    constexpr char Hex[] = "0123456789abcdef";
+    std::string escaped;
+    escaped.reserve(text.size());
+    for (const unsigned char ch : text) {
+        if (ch == '\n') escaped += "\\n";
+        else if (ch == '\r') escaped += "\\r";
+        else if (ch == '\t') escaped += "\\t";
+        else if (ch == '\\') escaped += "\\\\";
+        else if (ch == '"') escaped += "\\\"";
+        else if (ch < 0x20 || ch == 0x7f) {
+            escaped += "\\x";
+            escaped += Hex[ch >> 4];
+            escaped += Hex[ch & 0x0f];
+        } else {
+            escaped += static_cast<char>(ch);
+        }
+    }
+    return escaped;
+}
+
 inline int ResolveHostLanguage(const HostLocaleSource& source, const HostLocaleNotice& notice) {
     const std::vector<std::string> locales = source();
     for (const std::string& locale : locales) {
         const Match match = MatchLocale(locale);
         if (match.recognised) return match.id;
     }
-    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + locales.front() + "\" has no console language";
+    const std::string detected = locales.empty() ? "the host reports no locale" : "the host locale \"" + EscapeLocaleText(locales.front()) + "\" has no console language";
     notice("ANYPS5_LANGUAGE=auto: " + detected + ", using English (United States), language number " + std::to_string(EnglishUs));
     return EnglishUs;
 }

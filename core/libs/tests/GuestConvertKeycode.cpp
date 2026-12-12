@@ -230,12 +230,11 @@ int main() {
         std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     }
 
-    // The exported function with the real UserService: unknown users fail, the initial user reports the US-English default (keyboard type 20 -> IME 4).
     std::uint32_t type = 0xFFFFFFFFu;
     Require(sceConvertKeycodeGetImeKeyboardType(-1, &type) == invalidUserId);
     Require(sceConvertKeycodeGetImeKeyboardType(0, &type) == invalidUserId);
     Require(type == 0xFFFFFFFFu);
-    SetLanguage(nullptr);
+    SetLanguage("1");
     Require(sceConvertKeycodeGetImeKeyboardType(0x10000000, &type) == 0 && type == 4);
     errno = 71;
     Require(sceConvertKeycodeGetImeKeyboardType(0x10000000, reinterpret_cast<uint32_t*>(0x10)) == invalidAddress && errno == 71);

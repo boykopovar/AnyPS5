@@ -308,6 +308,9 @@ void RequireHostResolution() {
     Require(notices[0] == "ANYPS5_LANGUAGE=auto: the host reports no locale, using English (United States), language number 1", notices[0]);
     notices.clear();
     Require(Resolve({"garbage!", "ja_JP"}, notices) == Japanese && notices.empty(), "malformed entry is skipped");
+    Require(Resolve({"bad\nline\r\t\x1f\""}, notices) == EnglishUs && notices.size() == 1, "control chars escaped");
+    Require(notices[0].find("\\nline\\r\\t\\x1f\\\"") != std::string::npos, notices[0]);
+    Require(notices[0].find('\n') == std::string::npos && notices[0].find('\r') == std::string::npos, "single-line notice");
 }
 
 void RequirePosixLanguageFallback() {
