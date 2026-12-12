@@ -647,6 +647,18 @@ int main(int argc, char** argv) {
     Require(scePlayGoSetInstallSpeed(validHandle, 2) == 0);
     Require(scePlayGoGetInstallSpeed(validHandle, &speed) == 0 && speed == 2);
     Require(scePlayGoPrefetch(-1, nullptr, 0, 0) == badHandleError);
+    std::filesystem::path snapshotRoot;
+    do {
+        snapshotRoot = std::filesystem::temp_directory_path() / ("anyps5-playgo-snapshot-" + std::to_string(std::random_device{}()));
+    } while (!std::filesystem::create_directories(snapshotRoot));
+    const std::filesystem::path snapshotPath = snapshotRoot / "anyps5-playgo-snapshot.txt";
+    Require(scePlayGoSnapshot(validHandle, nullptr) == 0);
+    Require(scePlayGoSnapshot(validHandle, snapshotPath.string().c_str()) == 0);
+    Require(!std::filesystem::exists(snapshotPath));
+    Require(scePlayGoSnapshot(-1, nullptr) == badHandleError);
+    Require(scePlayGoSnapshot(0x506C476F, snapshotPath.string().c_str()) == badHandleError);
+    Require(!std::filesystem::exists(snapshotPath));
+    std::filesystem::remove_all(snapshotRoot);
     Require(scePlayGoClose(validHandle) == 0);
     RunLayout(ArgumentPath(argv, 0), "--scenario-only", {{"playgo-scenario.json", "{}"}});
     RunLayout(ArgumentPath(argv, 0), "--scenario-only-installed", {{"playgo-scenario.json", "{}"}});
