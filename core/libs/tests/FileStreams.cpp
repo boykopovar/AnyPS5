@@ -2840,7 +2840,9 @@ int main(int argc, char** argv) {
     Require(errno == EINVAL);
     Require(fclose_nid_postfix(stream) == 0);
     ExpectException([] { fputs_nid_postfix("invalid stream", nullptr); });
-    ExpectException([] { fopen_nid_postfix(nullptr, "r"); });
+    errno = 777;
+    Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
+    ExpectException([] { fopen_nid_postfix("file", nullptr); });
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);
