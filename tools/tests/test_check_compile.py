@@ -87,6 +87,99 @@ class CheckCompileTests(CheckCompileFixture):
         self.assertIn("1 translation units compile", result.stdout)
 
 
+class CheckCompilePrepareTests(CheckCompileFixture):
+    def test_prepare_builds_every_object_output_once(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        absolute_entry = dict(entry, output=str(self.build / "unit.o"))
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            tasks = [(source, "unit.cpp", self.build, [entry, absolute_entry])]
+            self.assertTrue(check_compile.prepare_objects(self.build, tasks))
+        self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
+
+    def test_prepare_keeps_the_ninja_name_of_a_symlinked_object(self):
+        source = self.source("unit.cpp")
+        cached = self.root / "cached.o"
+        cached.touch()
+        object_path = self.build / "unit.o"
+        try:
+            object_path.symlink_to(cached)
+        except OSError as error:
+            self.skipTest(f"cannot create an object symlink: {error}")
+        entry = {"directory": str(self.build), "file": str(source), "output": str(object_path)}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
+        self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
+
+    def test_prepare_reports_a_failed_ninja_run(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "ninja: error\n")
+            self.assertFalse(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
+
+    def test_prepare_requires_an_object_output(self):
+        source = self.source("unit.cpp")
+        entry = {"directory": str(self.build), "file": str(source), "arguments": ["cc", "-c", str(source)]}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"):
+            with self.assertRaises(ValueError):
+                check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])])
+
+    def test_prepare_builds_generated_header_with_absolute_object_output(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CompileAudit C)
+add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/generated.h"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_SOURCE_DIR}/value.in" "${CMAKE_BINARY_DIR}/generated.h"
+    DEPENDS "${CMAKE_SOURCE_DIR}/value.in")
+add_library(unit OBJECT unit.c "${CMAKE_BINARY_DIR}/generated.h")
+target_include_directories(unit PRIVATE "${CMAKE_BINARY_DIR}")
+""")
+        self.source("unit.c", '#include "generated.h"\nint unit(void) { return Value; }\n')
+        self.source("value.in", "enum { Value = 7 };\n")
+        subprocess.run([cmake, "-S", str(self.root), "-B", str(self.build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                       check=True, capture_output=True)
+        database = self.build / "compile_commands.json"
+        entries = json.loads(database.read_text(encoding="utf-8"))
+        for entry in entries:
+            output = check_compile.compilation_output(entry)
+            self.assertIsNotNone(output)
+            entry["output"] = str(Path(entry["directory"]) / output)
+        self.manifest(entries)
+        self.assertFalse((self.build / "generated.h").exists())
+        self.assertEqual(self.tool("--build", str(self.build), "unit.c").returncode, 1)
+        result = self.tool("--build", str(self.build), "--prepare", "unit.c")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.build / "generated.h").is_file())
+        self.assertIn("1 translation units compile", result.stdout)
+
+    @unittest.skipIf(os.name == "nt", "the fake Ninja launcher is a POSIX script")
+    def test_prepare_builds_the_generated_headers_before_checking(self):
+        source = self.source("unit.cpp")
+        compiler = self.compiler("import pathlib\nimport sys\nsys.exit(0 if pathlib.Path('prepared').exists() else 1)\n")
+        ninja = self.root / "ninja"
+        ninja.write_text('#!/bin/sh\n: > "$2/prepared"\n', encoding="utf-8")
+        ninja.chmod(0o755)
+        (self.build / "CMakeCache.txt").write_text(
+            f"CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_MAKE_PROGRAM:FILEPATH={ninja}\n", encoding="utf-8")
+        self.manifest([{"directory": str(self.build), "arguments": [sys.executable, str(compiler), str(source)],
+                        "file": str(source), "output": "unit.o"}])
+        self.assertEqual(self.tool("unit.cpp").returncode, 1)
+        result = self.tool("--prepare", "unit.cpp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 translation units compile", result.stdout)
+
+
 class CheckCompileDatabaseNulTests(unittest.TestCase):
     def test_rejects_embedded_nul_in_command_fields(self):
         import check_compile
@@ -335,10 +428,10 @@ class CheckCompileRecordedCommandTests(CheckCompileFixture):
         self.assertEqual(json.loads(seen.read_text(encoding="utf-8")),
                          ["-fsyntax-only", *flags, str(source)])
 
-    def test_nothing_checked_is_a_failure(self):
+    def test_nothing_checked_is_a_distinct_result(self):
         self.manifest([])
         result = self.tool("orphan.cpp")
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 3)
         self.assertIn("orphan.cpp: no compile command in", result.stderr)
         self.assertIn("no translation unit to check in", result.stderr)
 
