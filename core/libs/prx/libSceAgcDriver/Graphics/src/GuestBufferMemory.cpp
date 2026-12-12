@@ -2372,6 +2372,17 @@ bool importsInPieces(const Context& context, const GuestAllocations::Range& rang
     return range.releasable && GuestMemory::Watched(range.address, range.bytes) && window != 0 && alignment != 0 && window % alignment == 0 && range.address % alignment == 0 && range.bytes > window;
 }
 
+std::optional<std::uint64_t> pieceEnd(const GuestAllocations::Range& range, std::uint64_t cursor, std::uint64_t room, std::uint64_t alignment) {
+    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+    if (room < window) return std::nullopt;
+    auto wanted = cursor + std::min(range.address + range.bytes - cursor, window);
+    if (const auto bounds = importWindowBounds(range, cursor, wanted, alignment); bounds && bounds->second - bounds->first > room) {
+        wanted = range.address + (range.bytes / window - 1) * window;
+        if (wanted <= cursor) return std::nullopt;
+    }
+    return wanted;
+}
+
 ImportRun windowRun(const HostImports& state, ImportRun run, std::uint64_t begin, std::uint64_t end, std::uint64_t alignment, std::uint64_t window = rangeImportWindow.load(std::memory_order_relaxed)) {
     if (run.ranges.size() != 1) return run;
     const auto& range = *run.ranges.front();
@@ -2478,18 +2489,19 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
     };
     const auto alignment = context.hostImportAlignment;
     const auto limit = importMaxBytes.load(std::memory_order_relaxed);
-    const auto importable = [&](std::size_t index) {
-        const auto& range = *lease[index];
-        if (!range.HostReadable() || !range.gpu || alignment == 0 || range.address % alignment != 0 || range.bytes % alignment != 0 || (limit != 0 && range.bytes > limit)) return false;
-        if (peekImport(state, range.address, range.address + range.bytes) != nullptr) return false;
-        const auto failed = state.failed.find(range.address);
-        return failed == state.failed.end() || !sameRun(failed->second, leasedRun(lease, index, index));
+    const auto importable = [&](const ImportRun& run) {
+        if (alignment == 0 || run.base % alignment != 0 || run.bytes % alignment != 0 || (limit != 0 && run.bytes > limit)) return false;
+        const auto failed = state.failed.find(run.base);
+        return (failed == state.failed.end() || !sameRun(failed->second, run)) && fits(run.base, run.bytes);
     };
-    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+    const auto whole = [&](std::size_t index) {
+        const auto& range = *lease[index];
+        return range.HostReadable() && range.gpu && peekImport(state, range.address, range.address + range.bytes) == nullptr && importable(leasedRun(lease, index, index));
+    };
     const auto pieceRoom = std::min(budget - std::min(budget, pinned), limit != 0 ? limit : std::numeric_limits<std::uint64_t>::max());
     const auto piece = [&](std::size_t index) {
         const auto& range = *lease[index];
-        if (pieceRoom < window || !range.HostReadable() || !range.gpu || !mirrorsEnabled() || !importsInPieces(context, range)) return false;
+        if (!range.HostReadable() || !range.gpu || !mirrorsEnabled() || !importsInPieces(context, range)) return false;
         const auto end = range.address + range.bytes;
         auto cursor = range.address;
         while (cursor < end) {
@@ -2498,14 +2510,16 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
             cursor = previous->base + previous->bytes;
         }
         if (cursor >= end) return false;
-        const auto bounds = importWindowBounds(range, cursor, cursor + std::min(end - cursor, window), alignment);
-        return !bounds || bounds->second - bounds->first <= pieceRoom || range.address + (range.bytes / window - 1) * window > cursor;
+        const auto wanted = pieceEnd(range, cursor, pieceRoom, alignment);
+        if (!wanted || !importWindowBounds(range, cursor, *wanted, alignment)) return false;
+        const auto run = windowRun(state, leasedRun(lease, index, index), cursor, *wanted, alignment);
+        return run.base <= cursor && importable(run);
     };
     for (const auto& [begin, run] : state.growth) {
         if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned >= run.pinnedBytes)) continue;
         if (fits(begin, run.end - begin)) return true;
         for (auto index = leasedIndexContaining(lease, begin); index < lease.size() && lease[index]->address < run.end; ++index) {
-            if ((importable(index) && fits(lease[index]->address, lease[index]->bytes)) || piece(index)) return true;
+            if (whole(index) || piece(index)) return true;
         }
     }
     Spaces().releasesWithoutRoom.fetch_add(1, std::memory_order_relaxed);
@@ -2630,7 +2644,6 @@ std::vector<ImportPiece> importPieces(const Context& context, HostImports& state
 }
 
 std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImports& state, const GuestAllocations::Range& range, const GuestAllocations::Lease& lease) {
-    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
     const auto alignment = context.hostImportAlignment;
     if (!importsInPieces(context, range)) return {};
     const auto end = range.address + range.bytes;
@@ -2644,13 +2657,9 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
             const auto budget = effectiveBudget(context, state);
             auto room = budget - std::min(budget, pinnedTotal(state));
             if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0) room = std::min(room, limit);
-            if (room < window) break;
-            auto wanted = cursor + std::min(end - cursor, window);
-            if (const auto bounds = importWindowBounds(range, cursor, wanted, alignment); bounds && bounds->second - bounds->first > room) {
-                wanted = range.address + (range.bytes / window - 1) * window;
-                if (wanted <= cursor) break;
-            }
-            entry = importAllocation(context, state, cursor, lease, ImportRequester::Build, wanted, false);
+            const auto wanted = pieceEnd(range, cursor, room, alignment);
+            if (!wanted) break;
+            entry = importAllocation(context, state, cursor, lease, ImportRequester::Build, *wanted, false);
         }
         if (entry == nullptr || entry->base > cursor) break;
         const auto to = std::min(end, entry->base + entry->bytes);
