@@ -239,7 +239,7 @@ struct SpirvEmitterState {
     bool nativeF16ModesEmitted = false;
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
-    std::uint32_t fmaScaleF32Function = 0;
+    std::array<std::uint32_t, 8> fmaScaleF32Functions{};
     std::array<std::uint32_t, 3> datapathTables {};
     std::array<std::uint32_t, 3> transcendentalTables {};
     std::array<std::uint32_t, 4> transcendentalFunctions {};
