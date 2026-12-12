@@ -66,16 +66,16 @@ const std::string& SystemLocaleId() {
     return id;
 }
 
-std::string Canonicalize(const char* id) {
+bool Canonicalize(const char* id, std::string& name) {
     std::int32_t status = 0;
     const std::int32_t length = uloc_canonicalize(id, nullptr, 0, &status);
-    if (status > 0 && status != Icu::BufferOverflow) NotImplemented_nid_no_patch("uloc_getDefault: the system locale ID does not canonicalize");
-    std::string name(static_cast<std::size_t>(length) + 1, '\0');
+    if (status > 0 && status != Icu::BufferOverflow) return false;
+    name.assign(static_cast<std::size_t>(length) + 1, '\0');
     status = 0;
     uloc_canonicalize(id, name.data(), length + 1, &status);
-    if (status > 0) NotImplemented_nid_no_patch("uloc_getDefault: the system locale ID does not canonicalize");
+    if (status > 0) return false;
     name.resize(static_cast<std::size_t>(length));
-    return name;
+    return true;
 }
 
 std::size_t LanguageLength(const std::string& name) {
@@ -95,9 +95,9 @@ std::set<std::string>& DefaultNames() {
 
 const char* SetSystemDefault() {
     const std::string& system = SystemLocaleId();
-    std::string name = Icu::DefaultLocaleId(system.c_str())
-                           ? Icu::CanonicalLocaleName(system.c_str())
-                           : Canonicalize(system.c_str());
+    std::string name;
+    if (Icu::DefaultLocaleId(system.c_str())) name = Icu::CanonicalLocaleName(system.c_str());
+    else if (!Canonicalize(system.c_str(), name)) return defaultName;
     if (LanguageLength(name) >= LanguageCapacity) name.clear();
     defaultName = DefaultNames().insert(std::move(name)).first->c_str();
     return defaultName;
@@ -121,7 +121,8 @@ const char* APS5_VABI uprv_getDefaultLocaleID_nid_postfix() {
 
 const char* APS5_VABI uloc_getDefault() {
     std::lock_guard lock(defaultMutex);
-    return defaultName ? defaultName : SetSystemDefault();
+    if (const char* name = defaultName ? defaultName : SetSystemDefault()) return name;
+    GuestFault_nid_no_patch(__func__);
 }
 
 }
@@ -138,7 +139,7 @@ bool CopyLocaleId(const char* source, std::string& copied) {
         errno = savedErrno;
         if (error == 0) return true;
         if (error == GuestOutOfMemory) return false;
-        if (error != GuestNameTooLong) NotImplemented_nid_no_patch("uloc_setDefault: unreadable locale ID");
+        if (error != GuestNameTooLong) GuestFault_nid_no_patch("uloc_setDefault");
         if (size == maxSize) return false;
     }
 }
@@ -174,12 +175,11 @@ void StoreExplicitDefault(std::string name) {
 extern "C" {
 
 void APS5_VABI uloc_setDefault_nid_postfix(const char* newDefaultLocale, std::int32_t* status) {
-    Icu::RequireStatus(status);
     std::int32_t incoming = 0;
     const int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming));
+    const bool readable = status && GuestCopyIn_nid_no_patch(&incoming, status, sizeof(incoming));
     errno = savedErrno;
-    if (!readable) NotImplemented_nid_no_patch("uloc_setDefault: unreadable UErrorCode");
+    if (!readable) GuestFault_nid_no_patch("uloc_setDefault");
     if (incoming > 0) return;
     if (!newDefaultLocale) {
         std::lock_guard lock(defaultMutex);

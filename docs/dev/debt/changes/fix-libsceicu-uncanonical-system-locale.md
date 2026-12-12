@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [Uncanonical system locale](../../../core/libs/prx/libSceIcu/DefaultLocale.cpp) - a system locale ID fails to canonicalize when it is a BCP 47 ID that does not convert into the 157-byte buffer of ICU 68.2 `_canonicalize` ([uloc.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uloc.cpp) 479-489, 1487-1488). Then `uloc_setDefault(NULL)` keeps the current default and `uloc_getDefault` faults while none is set, as `locale_set_default_internal` returns the null `gDefaultLocale` that `Locale::getDefault` dereferences ([locid.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/locid.cpp) 195-197, 1844-1855). The conversion is this module's `uloc_canonicalize` over ICU 78.1 `uloc_forLanguageTag`, not ICU 68.2's, and an `i-default` system ID that does not convert still becomes the default unconverted. Unverified on a console. Closes when: measured on a PS5.

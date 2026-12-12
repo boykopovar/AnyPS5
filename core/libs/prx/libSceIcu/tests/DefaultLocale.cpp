@@ -1,10 +1,13 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "prx/libc/include/Api.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <source_location>
 #include <string_view>
 #include <type_traits>
 #include <cerrno>
@@ -13,7 +16,18 @@
 namespace {
 
 using IcuRecoveredTest::Require;
-using IcuRecoveredTest::RequireThrows;
+
+template<typename TAction>
+void RequireFault(std::string_view function, TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::exception& error) {
+        const std::string expected = std::string(function) + " called with an input the console module faults on";
+        Require(std::string_view(error.what()).starts_with(expected), location);
+        return;
+    }
+    Require(false, location);
+}
 
 static_assert(std::is_same_v<decltype(&uloc_getDefault), const char* (APS5_VABI*)()>);
 static_assert(std::is_same_v<decltype(&uloc_setDefault_nid_postfix), void (APS5_VABI*)(const char*, std::int32_t*)>);
@@ -147,8 +161,8 @@ void CheckExplicitLocaleIds(const char* name, std::string_view defaultName) {
 
     errno = 73;
     status = 0;
-    RequireThrows([&] { uloc_setDefault_nid_postfix("fr_FR", unreadableStatus); });
-    RequireThrows([&] { uloc_setDefault_nid_postfix(unreadableLocale, &status); });
+    RequireFault("uloc_setDefault", [&] { uloc_setDefault_nid_postfix("fr_FR", unreadableStatus); });
+    RequireFault("uloc_setDefault", [&] { uloc_setDefault_nid_postfix(unreadableLocale, &status); });
     Require(status == 0 && errno == 73);
     Require(uloc_getDefault() == name);
 }
@@ -179,8 +193,33 @@ void Check(std::string_view systemId, std::string_view defaultName) {
 
     status = 0;
     CheckExplicitLocaleIds(name, defaultName);
-    RequireThrows([] { uloc_setDefault_nid_postfix(nullptr, nullptr); });
+    RequireFault("uloc_setDefault", [] { uloc_setDefault_nid_postfix(nullptr, nullptr); });
+    RequireFault("uloc_setDefault", [] { uloc_setDefault_nid_postfix("fr_FR", nullptr); });
     Require(uloc_getDefault() == name);
+}
+
+void CheckUncanonical(std::string_view systemId) {
+    Require(uprv_getDefaultLocaleID_nid_postfix() == systemId);
+    RequireFault("uloc_getDefault", [] { uloc_getDefault(); });
+    RequireFault("uloc_getDefault", [] { DefaultLanguage(); });
+    std::int32_t status = 0;
+    RequireFault("uloc_getDefault", [&] { ulistfmt_openForType_nid_postfix(nullptr, 0, 0, &status); });
+    Require(status == 0);
+
+    uloc_setDefault_nid_postfix(nullptr, &status);
+    Require(status == 0);
+    RequireFault("uloc_getDefault", [] { uloc_getDefault(); });
+
+    uloc_setDefault_nid_postfix("de-DE", &status);
+    Require(status == 0);
+    const char* german = uloc_getDefault();
+    Require(std::string_view(german) == "de_DE");
+    Require(DefaultLanguage() == "de" && DefaultCountry() == "DE");
+
+    uloc_setDefault_nid_postfix(nullptr, &status);
+    Require(status == 0);
+    Require(uloc_getDefault() == german);
+    Require(uprv_getDefaultLocaleID_nid_postfix() == systemId);
 }
 
 void CheckName(std::int32_t (APS5_VABI* function)(const char*, char*, std::int32_t, std::int32_t*),
@@ -251,6 +290,11 @@ int main(int argc, char** argv) {
         CheckName(uloc_canonicalize, "i-default", "en@x=i-default");
         CheckName(uloc_canonicalize, "i-default_US", "i-default_US");
         CheckName(uloc_canonicalize, "i-default@currency=EUR", "i-default_US@currency=EUR");
+    } else if (scenario == "uncanonical") {
+        std::string id = "en-x";
+        for (int index = 0; index < 20; ++index) id += "-abcdefgh";
+        SetEnvironment("LANG", id.c_str());
+        CheckUncanonical(id);
     } else {
         std::fprintf(stderr, "unknown default locale scenario\n");
         return 1;
