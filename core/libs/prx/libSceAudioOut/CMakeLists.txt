@@ -92,9 +92,10 @@ if(BUILD_TESTING)
     target_compile_definitions(audio_out_default_open_tests PRIVATE SDL_MAIN_HANDLED)
     target_include_directories(audio_out_default_open_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_SDL2_INCLUDE_DIR})
     add_test(NAME audio_out_default_open_startup_retry COMMAND audio_out_default_open_tests startup_retry)
-    set_tests_properties(audio_out_default_open_startup_retry PROPERTIES TIMEOUT 5)
+    add_test(NAME audio_out_default_open_observe COMMAND audio_out_default_open_tests observe)
+    set_tests_properties(audio_out_default_open_startup_retry audio_out_default_open_observe PROPERTIES TIMEOUT 5)
     if(WIN32)
-        set_tests_properties(audio_out_default_open_startup_retry PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(audio_out_default_open_startup_retry audio_out_default_open_observe PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     target_link_libraries(audio_out_default_open_tests PRIVATE libc libkernel libScePad)
