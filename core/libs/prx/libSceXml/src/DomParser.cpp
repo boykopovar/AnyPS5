@@ -1,7 +1,8 @@
 #include "prx/libSceXml/src/DomParser.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstring>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -28,9 +29,14 @@ void AppendLengthPrefix(Bytes& out, std::size_t n) {
     if (n < 0xf0) {
         out.push_back(static_cast<std::uint8_t>(n));
     } else if (n < 0x10000) {
-        out.insert(out.end(), {0xf0, static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)});
+        out.push_back(0xf0);
+        out.push_back(static_cast<std::uint8_t>(n >> 8));
+        out.push_back(static_cast<std::uint8_t>(n));
     } else if (n < 0x1000000) {
-        out.insert(out.end(), {0xf1, static_cast<std::uint8_t>(n >> 16), static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)});
+        out.push_back(0xf1);
+        out.push_back(static_cast<std::uint8_t>(n >> 16));
+        out.push_back(static_cast<std::uint8_t>(n >> 8));
+        out.push_back(static_cast<std::uint8_t>(n));
     } else {
         throw std::logic_error("libSceXml: a text entry of 16 MiB or more has no measured encoding");
     }
@@ -40,9 +46,14 @@ void AppendIndex(Bytes& out, std::size_t index) {
     if (index <= 0xef) {
         out.push_back(static_cast<std::uint8_t>(index));
     } else if (index < 0x10000) {
-        out.insert(out.end(), {0xf0, static_cast<std::uint8_t>(index >> 8), static_cast<std::uint8_t>(index)});
+        out.push_back(0xf0);
+        out.push_back(static_cast<std::uint8_t>(index >> 8));
+        out.push_back(static_cast<std::uint8_t>(index));
     } else if (index < 0x1000000) {
-        out.insert(out.end(), {0xf1, static_cast<std::uint8_t>(index >> 16), static_cast<std::uint8_t>(index >> 8), static_cast<std::uint8_t>(index)});
+        out.push_back(0xf1);
+        out.push_back(static_cast<std::uint8_t>(index >> 16));
+        out.push_back(static_cast<std::uint8_t>(index >> 8));
+        out.push_back(static_cast<std::uint8_t>(index));
     } else {
         throw std::logic_error("libSceXml: a table offset of 16 MiB or more has no measured encoding");
     }
@@ -54,36 +65,40 @@ void StoreBigEndian(Bytes& out, std::size_t at, std::uint64_t value, int width) 
 
 int NameHash(View name) {
     int h = 0;
-    for (char c : name) h = ((h << 8) + static_cast<signed char>(c)) % 211;
+    for (char c : name) h = ((h * 256) + static_cast<signed char>(c)) % 211;
     return h;
 }
 
 class NameTable {
 public:
+    NameTable() {
+        heads.fill(-1);
+    }
+
     std::uint32_t Add(View name) {
-        const int hash = NameHash(name);
-        auto& bucket = buckets[hash];
-        for (std::uint32_t index : bucket) {
+        const auto slot = static_cast<std::uint16_t>(NameHash(name) + 210);
+        for (std::int32_t cur = heads[slot]; cur >= 0; cur = entries[static_cast<std::size_t>(cur)].next) {
+            const std::uint32_t index = entries[static_cast<std::size_t>(cur)].index;
             if (PrefixMatches(name, index)) return index;
         }
         data.push_back(static_cast<std::uint8_t>(name.size()));
         const auto index = static_cast<std::uint32_t>(data.size());
         data.insert(data.end(), name.begin(), name.end());
         data.push_back(0);
-        bucket.insert(bucket.begin(), index);
-        undo.push_back(hash);
+        entries.push_back({index, heads[slot], slot});
+        heads[slot] = static_cast<std::int32_t>(entries.size() - 1);
         return index;
     }
 
     std::pair<std::size_t, std::size_t> Mark() const {
-        return {data.size(), undo.size()};
+        return {data.size(), entries.size()};
     }
 
     void Rewind(std::pair<std::size_t, std::size_t> mark) {
-        while (undo.size() > mark.second) {
-            auto& bucket = buckets[undo.back()];
-            bucket.erase(bucket.begin());
-            undo.pop_back();
+        while (entries.size() > mark.second) {
+            const Entry& entry = entries.back();
+            heads[entry.slot] = entry.next;
+            entries.pop_back();
         }
         data.resize(mark.first);
     }
@@ -91,8 +106,24 @@ public:
     Bytes data;
 
 private:
+    struct Entry {
+        std::uint32_t index;
+        std::int32_t next;
+        std::uint16_t slot;
+    };
+
     bool PrefixMatches(View name, std::uint32_t index) const {
-        for (std::size_t k = 0; k < name.size(); ++k) {
+        const std::size_t n = name.size();
+        if (index + n <= data.size()) {
+            const auto* stored = data.data() + index;
+            for (std::size_t k = 0; k < n; ++k) {
+                const char a = name[k];
+                if (static_cast<std::uint8_t>(a) != stored[k]) return false;
+                if (a == 0) return true;
+            }
+            return true;
+        }
+        for (std::size_t k = 0; k < n; ++k) {
             const std::uint8_t a = static_cast<std::uint8_t>(name[k]);
             const std::uint8_t b = index + k < data.size() ? data[index + k] : 0;
             if (a != b) return false;
@@ -101,8 +132,8 @@ private:
         return true;
     }
 
-    std::map<int, std::vector<std::uint32_t>> buckets;
-    std::vector<int> undo;
+    std::array<std::int32_t, 421> heads{};
+    std::vector<Entry> entries;
 };
 
 class TextTable {
@@ -123,7 +154,8 @@ public:
 struct Level {
     std::size_t owner;
     View raw;
-    Bytes block;
+    std::size_t blockOffset;
+    std::size_t blockSize;
     bool written;
     std::optional<std::size_t> previous;
     std::optional<std::size_t> stale;
@@ -132,7 +164,13 @@ struct Level {
 class NodeWriter {
 public:
     NodeWriter() : buffer{0x00, 0x10} {
-        levels.push_back(Level{1, {}, {}, true, std::nullopt, std::nullopt});
+        levels.push_back(Level{1, {}, 0, 0, true, std::nullopt, std::nullopt});
+    }
+
+    void Reserve(std::size_t nodeBytes) {
+        buffer.reserve(nodeBytes);
+        levels.reserve(16);
+        blockPool.reserve(256);
     }
 
     void Leaf(std::uint8_t code, std::uint32_t index) {
@@ -144,34 +182,39 @@ public:
 
     void Open(std::uint32_t name, View raw, const std::vector<std::pair<std::uint32_t, std::uint32_t>>& attributes) {
         if (name > 0xffff) throw std::logic_error("libSceXml: an element name offset above 0xffff has no measured encoding");
-        Bytes block;
-        if (attributes.size() == 1) {
-            block.push_back(0x01);
-            block.push_back(static_cast<std::uint8_t>(attributes[0].first));
-            AppendIndex(block, attributes[0].second);
-        } else if (!attributes.empty()) {
-            block.push_back(0x21);
-            block.push_back(static_cast<std::uint8_t>(attributes.size()));
-            for (std::size_t k = 0; k < attributes.size(); ++k) {
-                if (k != 0) block.push_back(0x01);
-                AppendIndex(block, attributes[k].first);
-                AppendIndex(block, attributes[k].second);
-            }
-        }
         Level& level = levels.back();
         if (Link(true)) Placed(level, buffer.size());
+        const std::size_t blockOffset = blockPool.size();
+        if (attributes.size() == 1) {
+            blockPool.push_back(0x01);
+            blockPool.push_back(static_cast<std::uint8_t>(attributes[0].first));
+            AppendIndex(blockPool, attributes[0].second);
+        } else if (!attributes.empty()) {
+            blockPool.push_back(0x21);
+            blockPool.push_back(static_cast<std::uint8_t>(attributes.size()));
+            for (std::size_t k = 0; k < attributes.size(); ++k) {
+                if (k != 0) blockPool.push_back(0x01);
+                AppendIndex(blockPool, attributes[k].first);
+                AppendIndex(blockPool, attributes[k].second);
+            }
+        }
+        const std::size_t blockSize = blockPool.size() - blockOffset;
         const std::size_t position = buffer.size();
         buffer.push_back(static_cast<std::uint8_t>(0x04 | (attributes.empty() ? 0 : 0x40)));
         buffer.push_back(static_cast<std::uint8_t>(name >> 8));
         buffer.push_back(static_cast<std::uint8_t>(name));
-        buffer.insert(buffer.end(), 4, 0);
-        levels.push_back(Level{position, raw, std::move(block), false, std::nullopt, std::nullopt});
+        buffer.resize(position + 7, 0);
+        levels.push_back(Level{position, raw, blockOffset, blockSize, false, std::nullopt, std::nullopt});
     }
 
     void Close() {
         Level level = std::move(levels.back());
         levels.pop_back();
-        if (!level.written) buffer.insert(buffer.end(), level.block.begin(), level.block.end());
+        if (!level.written) {
+            buffer.insert(buffer.end(), blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset),
+                    blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset + level.blockSize));
+            blockPool.resize(level.blockOffset);
+        }
     }
 
     void Unlinked(std::uint8_t code, std::uint32_t index) {
@@ -197,17 +240,22 @@ private:
     bool Link(bool element) {
         Level& level = levels.back();
         if (!level.written) {
-            const std::size_t size = 1 + level.block.size();
-            if (size >= 0xf0 && !level.block.empty() && level.block[0] == 0x21) {
+            const std::size_t size = 1 + level.blockSize;
+            if (size >= 0xf0 && level.blockSize > 0 && blockPool[level.blockOffset] == 0x21) {
                 const std::size_t field = size - 1 + (element ? 1 : 0);
                 if (field > 0xffff) throw std::logic_error("libSceXml: an attribute block above 0xffff bytes has no measured encoding");
-                buffer.insert(buffer.end(), {0xf0, static_cast<std::uint8_t>(field >> 8), static_cast<std::uint8_t>(field)});
-                buffer.insert(buffer.end(), level.block.begin() + 2, level.block.end());
+                buffer.push_back(0xf0);
+                buffer.push_back(static_cast<std::uint8_t>(field >> 8));
+                buffer.push_back(static_cast<std::uint8_t>(field));
+                buffer.insert(buffer.end(), blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset + 2),
+                        blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset + level.blockSize));
                 level.stale = level.owner + 7 + 0xf0;
             } else {
                 AppendIndex(buffer, size);
-                buffer.insert(buffer.end(), level.block.begin(), level.block.end());
+                buffer.insert(buffer.end(), blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset),
+                        blockPool.begin() + static_cast<std::ptrdiff_t>(level.blockOffset + level.blockSize));
             }
+            blockPool.resize(level.blockOffset);
             level.written = true;
             buffer[level.owner] |= 0x10;
         }
@@ -236,6 +284,7 @@ private:
     }
 
     std::vector<Level> levels;
+    Bytes blockPool;
 };
 
 std::optional<char> Predefined(View name) {
@@ -277,54 +326,73 @@ std::pair<NumericKind, std::uint32_t> Numeric(View name) {
     return {NumericKind::Valid, value};
 }
 
-std::string Utf8(std::uint32_t v) {
-    std::string out;
+std::size_t EncodeUtf8(std::uint32_t v, char out[4]) {
     if ((v & 0xffff) < 0x80) {
-        out.push_back(static_cast<char>(v & 0xff));
-    } else if (v < 0x800) {
-        out.push_back(static_cast<char>(0xc0 | (v >> 6)));
-        out.push_back(static_cast<char>(0x80 | (v & 0x3f)));
-    } else if (v < 0x10000) {
-        out.push_back(static_cast<char>(0xe0 | (v >> 12)));
-        out.push_back(static_cast<char>(0x80 | ((v >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (v & 0x3f)));
-    } else {
-        out.push_back(static_cast<char>(0xf0 | (v >> 18)));
-        out.push_back(static_cast<char>(0x80 | ((v >> 12) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | ((v >> 6) & 0x3f)));
-        out.push_back(static_cast<char>(0x80 | (v & 0x3f)));
+        out[0] = static_cast<char>(v & 0xff);
+        return 1;
     }
-    return out;
+    if (v < 0x800) {
+        out[0] = static_cast<char>(0xc0 | (v >> 6));
+        out[1] = static_cast<char>(0x80 | (v & 0x3f));
+        return 2;
+    }
+    if (v < 0x10000) {
+        out[0] = static_cast<char>(0xe0 | (v >> 12));
+        out[1] = static_cast<char>(0x80 | ((v >> 6) & 0x3f));
+        out[2] = static_cast<char>(0x80 | (v & 0x3f));
+        return 3;
+    }
+    out[0] = static_cast<char>(0xf0 | (v >> 18));
+    out[1] = static_cast<char>(0x80 | ((v >> 12) & 0x3f));
+    out[2] = static_cast<char>(0x80 | ((v >> 6) & 0x3f));
+    out[3] = static_cast<char>(0x80 | (v & 0x3f));
+    return 4;
 }
 
-std::optional<std::string> DecodeAttribute(View value) {
-    std::string out;
+bool DecodeAttributeInto(View value, std::size_t firstAmp, std::string& storage, std::uint32_t& outOffset, std::uint32_t& outLength) {
+    const std::size_t start = storage.size();
     std::size_t i = 0;
-    while (i < value.size()) {
-        if (value[i] != '&') {
-            out.push_back(value[i++]);
-            continue;
+    std::size_t amp = firstAmp;
+    while (amp != NotFound) {
+        if (amp > i) storage.append(value.data() + i, amp - i);
+        const std::size_t k = value.find(';', amp + 1);
+        if (k == NotFound) {
+            storage.resize(start);
+            return false;
         }
-        const std::size_t k = value.find(';', i + 1);
-        if (k == NotFound) return std::nullopt;
-        const View name = value.substr(i + 1, k - i - 1);
+        const View name = value.substr(amp + 1, k - amp - 1);
         if (const auto c = Predefined(name)) {
-            out.push_back(*c);
+            storage.push_back(*c);
         } else if (!name.empty() && name[0] == '#') {
             const auto [kind, code] = Numeric(name);
-            if (kind != NumericKind::Valid) return std::nullopt;
-            out += Utf8(code);
+            if (kind != NumericKind::Valid) {
+                storage.resize(start);
+                return false;
+            }
+            char utf8Buf[4];
+            const std::size_t utf8Len = EncodeUtf8(code, utf8Buf);
+            storage.append(utf8Buf, utf8Len);
         } else {
-            out.append(value.substr(i, k - i + 1));
+            storage.append(value.data() + amp, k - amp + 1);
         }
         i = k + 1;
+        amp = value.find('&', i);
     }
-    return out;
+    if (i < value.size()) storage.append(value.data() + i, value.size() - i);
+    outOffset = static_cast<std::uint32_t>(start);
+    outLength = static_cast<std::uint32_t>(storage.size() - start);
+    return true;
 }
 
 class Parser {
 public:
-    Parser(View source, const ParseOptions& options) : src(source), n(source.size()), options(options) {}
+    Parser(View source, const ParseOptions& options) : src(source), n(source.size()), options(options) {
+        writer.Reserve(std::min<std::size_t>(n / 4 + 64, 65536));
+        text.data.reserve(std::min<std::size_t>(n / 2 + 64, 262144));
+        const std::size_t nameReserve = std::min<std::size_t>(n / 8 + 64, 4096);
+        names.data.reserve(nameReserve);
+        attributeNames.data.reserve(nameReserve);
+    }
 
     void Run() {
         if (src.substr(0, 3) == "\xef\xbb\xbf") i = 3;
@@ -507,8 +575,8 @@ private:
         }
         const View raw = src.substr(i + 1, j - i - 1);
         const std::uint32_t name = names.Add(raw.substr(0, MaximumNameLength));
-        std::vector<std::pair<View, std::string>> attributes;
-        std::unordered_set<View> attributeNamesSeen;
+        pendingAttributes.clear();
+        decodedStorage.clear();
         std::optional<int> bad;
         bool insideTag = false;
         bool selfClose = false;
@@ -559,22 +627,39 @@ private:
                 bad = ErrorTruncated;
                 break;
             }
-            std::string value(src.substr(k + 1, e - k - 1));
-            if (options.resolveEntity) {
-                auto decoded = DecodeAttribute(value);
-                if (!decoded) {
-                    bad = ErrorTruncated;
-                    insideTag = true;
-                    break;
+            const View rawValue = src.substr(k + 1, e - k - 1);
+            bool duplicate = false;
+            if (pendingAttributes.size() < 16) {
+                for (const auto& existing : pendingAttributes) {
+                    if (existing.name == attributeName) {
+                        duplicate = true;
+                        break;
+                    }
                 }
-                value = std::move(*decoded);
+            } else {
+                if (pendingAttributes.size() == 16) {
+                    attrSeenScratch.clear();
+                    for (const auto& existing : pendingAttributes) attrSeenScratch.insert(existing.name);
+                }
+                duplicate = !attrSeenScratch.insert(attributeName).second;
             }
-            if (!attributeNamesSeen.insert(attributeName).second) {
+            PendingAttribute entry{attributeName, rawValue, 0, 0, false};
+            if (options.resolveEntity) {
+                if (const std::size_t amp = rawValue.find('&'); amp != NotFound) {
+                    if (!DecodeAttributeInto(rawValue, amp, decodedStorage, entry.decodedOffset, entry.decodedLength)) {
+                        bad = ErrorTruncated;
+                        insideTag = true;
+                        break;
+                    }
+                    entry.decoded = true;
+                }
+            }
+            if (duplicate) {
                 bad = ErrorTruncated;
                 insideTag = true;
                 break;
             }
-            attributes.emplace_back(attributeName, std::move(value));
+            pendingAttributes.push_back(entry);
             j = e + 1;
             if (j >= n) {
                 bad = ErrorTruncated;
@@ -595,14 +680,17 @@ private:
             }
             return false;
         }
-        const bool overflow = attributes.size() > MaximumAttributes;
-        if (overflow) attributes.resize(MaximumAttributes);
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> indices;
-        for (const auto& attribute : attributes) {
-            const std::uint32_t attributeIndex = attributeNames.Add(attribute.first);
-            indices.emplace_back(attributeIndex, text.Add(attribute.second));
+        const bool overflow = pendingAttributes.size() > MaximumAttributes;
+        if (overflow) pendingAttributes.resize(MaximumAttributes);
+        attrIndicesScratch.clear();
+        for (const auto& attribute : pendingAttributes) {
+            const View valueView = attribute.decoded
+                    ? View(decodedStorage.data() + attribute.decodedOffset, attribute.decodedLength)
+                    : attribute.rawValue;
+            const std::uint32_t attributeIndex = attributeNames.Add(attribute.name);
+            attrIndicesScratch.emplace_back(attributeIndex, text.Add(valueView));
         }
-        writer.Open(name, raw, indices);
+        writer.Open(name, raw, attrIndicesScratch);
         rootSeen = true;
         if (overflow) {
             error = ErrorTooManyAttributes;
@@ -624,14 +712,25 @@ private:
         if (options.skipWhiteSpace || afterSkip) {
             while (i < n && IsSpace(src[i])) ++i;
         }
-        std::string buffer;
+        const std::size_t lt = src.find('<', i);
+        const std::size_t limit = lt == NotFound ? n : lt;
+        const View slice = src.substr(i, limit - i);
+        if (!options.resolveEntity || slice.find('&') == NotFound) {
+            if (!slice.empty()) writer.Leaf(0x08, text.Add(slice));
+            i = limit;
+            return true;
+        }
+        textScratch.clear();
         auto flush = [&] {
-            if (!buffer.empty()) writer.Leaf(0x08, text.Add(buffer));
-            buffer.clear();
+            if (!textScratch.empty()) writer.Leaf(0x08, text.Add(textScratch));
+            textScratch.clear();
         };
         while (i < n && src[i] != '<') {
-            if (!options.resolveEntity || src[i] != '&') {
-                buffer.push_back(src[i++]);
+            const std::size_t delimiter = src.find_first_of("&<", i);
+            const std::size_t litEnd = delimiter == NotFound ? n : delimiter;
+            if (litEnd > i) {
+                textScratch.append(src.data() + i, litEnd - i);
+                i = litEnd;
                 continue;
             }
             const std::size_t k = src.find(';', i + 1);
@@ -644,7 +743,7 @@ private:
             if (name.empty()) {
                 flush();
             } else if (const auto c = Predefined(name)) {
-                buffer.push_back(*c);
+                textScratch.push_back(*c);
                 flush();
             } else {
                 flush();
@@ -660,7 +759,9 @@ private:
                         error = ErrorReference;
                         return false;
                     }
-                    writer.Leaf(0x02, text.Add(Utf8(code)));
+                    char utf8Buf[4];
+                    const std::size_t utf8Len = EncodeUtf8(code, utf8Buf);
+                    writer.Leaf(0x02, text.Add(View(utf8Buf, utf8Len)));
                 } else {
                     writer.MarkReference(false);
                     writer.Leaf(0x02, text.Add(name));
@@ -671,6 +772,14 @@ private:
         flush();
         return true;
     }
+
+    struct PendingAttribute {
+        View name;
+        View rawValue;
+        std::uint32_t decodedOffset;
+        std::uint32_t decodedLength;
+        bool decoded;
+    };
 
     View src;
     std::size_t n;
@@ -688,6 +797,11 @@ private:
     TextTable text;
     NameTable names;
     NameTable attributeNames;
+    std::vector<PendingAttribute> pendingAttributes;
+    std::string decodedStorage;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> attrIndicesScratch;
+    std::unordered_set<View> attrSeenScratch;
+    std::string textScratch;
 };
 
 }
