@@ -3,7 +3,9 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
 
@@ -196,6 +199,55 @@ static void CheckConstructor() {
     Require(threw, 54);
 }
 
+static void CheckGuardNesting() {
+    std::array<std::uint64_t, 200> deepGuards {};
+    for (std::size_t i = 0; i < deepGuards.size(); ++i)
+        Require(__cxa_guard_acquire_nid_postfix(&deepGuards[i]) == 1, 60);
+    for (std::size_t i = 0; i < deepGuards.size(); i += 2)
+        __cxa_guard_release_nid_postfix(&deepGuards[i]);
+    for (std::size_t i = deepGuards.size(); i > 0; --i) {
+        if ((i - 1) % 2 == 1) __cxa_guard_release_nid_postfix(&deepGuards[i - 1]);
+    }
+    for (std::size_t i = 0; i < deepGuards.size(); ++i)
+        Require(__cxa_guard_acquire_nid_postfix(&deepGuards[i]) == 0, 61);
+
+    std::uint64_t guardA {};
+    std::uint64_t guardB {};
+    Require(__cxa_guard_acquire_nid_postfix(&guardA) == 1, 62);
+    Require(__cxa_guard_acquire_nid_postfix(&guardB) == 1, 63);
+    __cxa_guard_release_nid_postfix(&guardA);
+    Require(__cxa_guard_acquire_nid_postfix(&guardA) == 0, 64);
+    __cxa_guard_abort_nid_postfix(&guardB);
+    Require(__cxa_guard_acquire_nid_postfix(&guardB) == 1, 65);
+    __cxa_guard_release_nid_postfix(&guardB);
+    Require(__cxa_guard_acquire_nid_postfix(&guardB) == 0, 66);
+
+    static std::atomic<bool> teardownOk {false};
+    teardownOk.store(false, std::memory_order_relaxed);
+    struct TeardownGuardProbe {
+        ~TeardownGuardProbe() {
+            std::array<std::uint64_t, 80> lateGuards {};
+            for (std::size_t i = 0; i < lateGuards.size(); ++i)
+                if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 1) return;
+            for (std::size_t i = lateGuards.size(); i > 0; --i)
+                __cxa_guard_release_nid_postfix(&lateGuards[i - 1]);
+            for (std::size_t i = 0; i < lateGuards.size(); ++i)
+                if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 0) return;
+            teardownOk.store(true, std::memory_order_release);
+        }
+    };
+    std::thread([] {
+        thread_local TeardownGuardProbe probe {};
+        static_cast<void>(probe);
+        std::array<std::uint64_t, 80> threadGuards {};
+        for (std::size_t i = 0; i < threadGuards.size(); ++i)
+            Require(__cxa_guard_acquire_nid_postfix(&threadGuards[i]) == 1, 67);
+        for (std::size_t i = threadGuards.size(); i > 0; --i)
+            __cxa_guard_release_nid_postfix(&threadGuards[i - 1]);
+    }).join();
+    Require(teardownOk.load(std::memory_order_acquire), 68);
+}
+
 static void CheckCErrorReturns(int code) {
     try {
         _ZSt14_Throw_C_errori_nid_postfix(code);
@@ -209,6 +261,7 @@ int main() {
     const std::array<void*, 10> api {};
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckConstructor();
+    CheckGuardNesting();
     FixtureOtherType = _ZTISt11logic_error_nid_postfix;
     for (int code = 0; code < static_cast<int>(std::size(Errors)); ++code) Catch(_ZTISt12system_error_nid_postfix, code);
     Catch(_ZTISt13runtime_error_nid_postfix, 5);
