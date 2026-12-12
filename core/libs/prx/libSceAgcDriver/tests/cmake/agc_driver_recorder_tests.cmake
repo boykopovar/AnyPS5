@@ -471,10 +471,11 @@ if(BUILD_TESTING)
         set_tests_properties(agc_copied_direct_ordering PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_copied_import_tail COMMAND agc_driver_recorder_tests --copied-import-tail)
     add_test(NAME agc_copied_write_back COMMAND agc_driver_recorder_tests --copied-write-back-only)
-    set_tests_properties(agc_copied_write_back PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    set_tests_properties(agc_copied_write_back agc_copied_import_tail PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_copied_write_back PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_copied_write_back agc_copied_import_tail PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_storage_dcc_mip_writeback COMMAND agc_driver_recorder_tests --dcc-mip-writeback-only)

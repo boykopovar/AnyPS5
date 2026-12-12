@@ -30,9 +30,11 @@ using ShaderRecompiler::ShaderStage;
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Record = 16;
 constexpr std::uint32_t Forms = 4;
-constexpr std::size_t BlockBytes = 65536;
+constexpr std::size_t BlockBytes = 2 * 65536;
+constexpr std::size_t SplitOffset = BlockBytes / 2;
 constexpr std::uint64_t NodeBytes = 64;
-constexpr std::uint32_t LastNode = 6;
+constexpr std::uint32_t SplitBoxNode = SplitOffset / NodeBytes - 1;
+constexpr std::uint32_t LastNode = SplitBoxNode + 3;
 constexpr std::uint32_t Invalid = 0xffffffffu;
 constexpr std::uint32_t BoxSort = 0x80000000u;
 constexpr std::uint32_t TriangleId = 0x00abc123u;
@@ -105,17 +107,18 @@ constexpr std::uint32_t Pointer(std::uint32_t node, std::uint32_t type) {
 
 constexpr std::array<std::uint32_t, 4> Missed{Invalid, Invalid, Invalid, Invalid};
 
-constexpr std::array<Case, 10> Cases{{
+constexpr std::array<Case, 11> Cases{{
     {Pointer(2, 5), Long, {Box32Children[2], Box32Children[0], Invalid, Invalid}, {Box32Children[2], Box32Children[0], Invalid, Invalid}},
     {Pointer(4, 4), Long, {Box16Children[2], Box16Children[0], Invalid, Invalid}, {Box16Children[2], Box16Children[0], Invalid, Invalid}},
     {Pointer(1, 0), Forward, {0xc0a00000u, 0xbf800000u, TriangleId, 1u}, {0xc0a00000u, 0xbf800000u, 0xbf000000u, 0xbf000000u}},
     {Pointer(1, 1), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 1u, 0u}, {0xff800000u, 0xbf800000u, 0x3f000000u, 0xbf400000u}},
     {Pointer(1, 7), Long, Missed, Missed},
-    {Pointer(6, 5), Long, Missed, Missed},
-    {Pointer(7, 0), Forward, Missed, Missed},
+    {Pointer(LastNode, 5), Long, Missed, Missed},
+    {Pointer(LastNode + 1, 0), Forward, Missed, Missed},
     {Pointer(2, 5), Short, {Box32Children[2], Invalid, Invalid, Invalid}, {Box32Children[2], Invalid, Invalid, Invalid}},
     {Pointer(1, 2), Forward, {0x7f800000u, 0x3f800000u, TriangleId + 2u, 0u}, {0x7f800000u, 0x3f800000u, 0x3fc00000u, 0x3f400000u}},
     {Pointer(1, 3), Forward, {0x41200000u, 0x40000000u, TriangleId + 3u, 1u}, {0x41200000u, 0x40000000u, 0x3f000000u, 0x3f000000u}},
+    {Pointer(SplitBoxNode, 5), Long, {Box32Children[2], Box32Children[0], Invalid, Invalid}, {Box32Children[2], Box32Children[0], Invalid, Invalid}},
 }};
 
 constexpr std::array<std::array<float, 6>, 4> Boxes{{
@@ -157,11 +160,17 @@ public:
 #endif
         Require(block != nullptr, "bvh64 intersect ray: cannot allocate the guest block");
         std::memset(block, 0, BlockBytes);
-        GuestAllocations::Mutation().Add(block, BlockBytes, true, false, true);
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, SplitOffset, true, false, true);
+        mutation.Add(block + SplitOffset, BlockBytes - SplitOffset, true, false, true, true);
     }
 
     ~GuestBlock() {
-        GuestAllocations::Mutation().Remove(block);
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(block);
+            mutation.Remove(block + SplitOffset);
+        }
 #ifdef _WIN32
         VirtualFree(block, 0, MEM_RELEASE);
 #else
@@ -208,8 +217,9 @@ void FillNodes(GuestBlock& guest) {
     WriteTriangles(guest, 1u);
     WriteBox32(guest, 2u, Box32Children);
     WriteBox16(guest, 4u, Box16Children);
-    WriteBox32(guest, 6u, PastEndChildren);
-    WriteTriangles(guest, 7u);
+    WriteBox32(guest, SplitBoxNode, Box32Children);
+    WriteBox32(guest, LastNode, PastEndChildren);
+    WriteTriangles(guest, LastNode + 1u);
 }
 
 void FillInput(std::uint64_t nodeBias) {

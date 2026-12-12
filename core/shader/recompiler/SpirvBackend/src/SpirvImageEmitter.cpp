@@ -4640,9 +4640,10 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
             const auto physical = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, u64, physical, state.bdaProbeFunction, nodeAddress, bytes, pc);
             const auto mapped = both(op(spv::OpINotEqual, boolean, physical, BdaConstant(state, 0u)), op(spv::OpIEqual, boolean, op(spv::OpBitwiseAnd, u64, physical, BdaConstant(state, 3u)), BdaConstant(state, 0u)));
-            EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, mapped), [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
+            const bool maySpanRanges = count > 16u;
+            if (!maySpanRanges) EmitIfCondition(state, Unary(state, spv::OpLogicalNot, boolean, mapped), [&] { RecordBdaFault(state, nodeAddress, bytes, pc, BdaAbi::FaultReason::Unmapped); });
             for (std::uint32_t first = 0; first < count; first += 4u) {
-                const auto quad = EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), [&] {
+                const auto loadMappedQuad = [&] {
                     std::array<std::uint32_t, 4> values{};
                     for (std::uint32_t i = 0; i < 4u; ++i) {
                         const auto pointer = state.module.AllocateId();
@@ -4651,7 +4652,12 @@ void EmitImageBvhIntersectRay(SpirvValueEmitContext& ctx, const IrValue& inst) {
                         state.module.AddFunction(spv::OpLoad, u32, values[i], pointer, spv::MemoryAccessAlignedMask, 4u);
                     }
                     return compose(values);
-                });
+                };
+                const auto quad = maySpanRanges
+                    ? EmitValueIfElse(state, mapped, result4, loadMappedQuad, [&] {
+                          return compose(EmitBdaDwordReads(ctx, inst, nodeAddress, first * 4u, 4u, true));
+                      })
+                    : EmitValueOrDefaultIfCondition(state, mapped, result4, ConstantU32CompositeZero(state, 4u), loadMappedQuad);
                 for (std::uint32_t i = 0; i < 4u; ++i) {
                     const auto value = state.module.AllocateId();
                     state.module.AddFunction(spv::OpCompositeExtract, u32, value, quad, i);

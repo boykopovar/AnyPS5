@@ -1326,6 +1326,78 @@ void copiedDirectOrderingTests(const Device& device, Recorder& recorder) {
     std::cout << "Copied producers precede fresh and reused direct consumers\n";
 }
 
+bool copiedImportTailTests(const Device& device, Recorder& recorder) {
+    auto context = device.GetContext();
+    if (context.hostImportAlignment == 0 || !context.bufferDeviceAddress || !AgcDriver::GuestMemory::WriteWatched()) return false;
+    recorder.Sync();
+    const auto unit = static_cast<std::size_t>(std::max<VkDeviceSize>(65536, context.hostImportAlignment));
+    const auto size = 5 * unit;
+    auto* block = static_cast<std::byte*>(AllocateWatched(size, unit));
+    Require(block != nullptr, "cannot allocate the two adjacent buffer registrations");
+    struct Release {
+        const Context& context;
+        Recorder& recorder;
+        std::byte* block;
+        std::size_t unit;
+        ~Release() {
+            recorder.Sync();
+            GuestAllocations::Mutation().Remove(block);
+            GuestAllocations::Mutation().Remove(block + unit);
+            ClearHostImports(context.device);
+            recorder.Sync();
+            SetHostImportWindow(0);
+            SetHostImportMaxBytes(0);
+            ReleaseWatched(block, 5 * unit);
+        }
+    } release{context, recorder, block, unit};
+    std::memset(block, 0x31, unit);
+    std::memset(block + unit, 0x73, size - unit);
+    std::array<std::byte, 32> expectedCrossing{};
+    std::memcpy(expectedCrossing.data(), block + unit - 16, expectedCrossing.size());
+    GuestAllocations::Mutation().Add(block, unit, true, false, true, true);
+    GuestAllocations::Mutation().Add(block + unit, size - unit, true, false, true, true);
+    SetHostImportWindow(unit / 2);
+    SetHostImportMaxBytes(size - unit);
+    const auto base = reinterpret_cast<std::uint64_t>(block);
+    const auto boundary = base + unit;
+    const auto tailWord = base + size - 4;
+    Require(HostImportFor(context, base, 16) != nullptr, "first buffer registration is not imported");
+    const auto* high = HostImportFor(context, boundary, 16);
+    Require(high != nullptr && high->bytes == size - unit, "second buffer registration is not imported in full");
+    const auto highBuffer = high->buffer;
+    const auto highAddress = high->address;
+    constexpr auto page = ShaderRecompiler::BdaAbi::StorePageBytes;
+    GuestBufferMemory memory(context);
+    memory.AcquireRegistered();
+    memory.AddSnapshot({boundary + 2 * page - 4, std::span(block + unit + 2 * page - 4, 8)});
+    memory.AddWritable(boundary - 16, 32);
+    memory.AddReadable(boundary + page - 4, 8);
+    memory.AddWritable(tailWord, 4);
+    memory.Upload(true);
+    std::uint32_t crossAdjustment = 0, tailAdjustment = 0;
+    const auto crossing = memory.Descriptor(boundary - 16, 32, crossAdjustment);
+    const auto tail = memory.Descriptor(tailWord, 4, tailAdjustment);
+    const auto copied = memory.CopiedBytes();
+    const auto ranges = memory.AddressRanges();
+    const auto suffix = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin <= tailWord && tailWord < range.end; });
+    Buffer readback(context, 32, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    const auto commands = recorder.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    CopyBuffer(context, commands, crossing.buffer, crossing.offset + crossAdjustment, readback.Handle(), 0, 32);
+    if (tail.buffer == highBuffer) context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, tail.buffer, tail.offset + tailAdjustment, 4, 0x1234abcd);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Sync();
+    memory.WriteBack();
+    Require(std::equal(expectedCrossing.begin(), expectedCrossing.end(), readback.Bytes().begin()), "the GPU read different bytes across the import boundary");
+    std::uint32_t word = 0;
+    std::memcpy(&word, block + size - 4, sizeof(word));
+    Require(copied == unit + 3 * page, "the copied span did not end after the last crossing buffer view and snapshot");
+    Require(tail.buffer == highBuffer && suffix != ranges.end() && suffix->deviceAddress + tailWord - suffix->begin == highAddress + tailWord - boundary, "the tail descriptor and BDA entry do not use the same retained import");
+    Require((suffix->permissions & ShaderRecompiler::BdaAbi::Write) != 0, "the retained writable import lost its BDA write permission");
+    Require(word == 0x1234abcd, "the GPU write through the tail import did not reach guest memory");
+    return true;
+}
+
 void copiedWriteBackTests(const Device& device, Recorder& recorder) {
     auto context = device.GetContext();
     context.hostImportAlignment = 0;
@@ -21785,6 +21857,7 @@ int main(int argc, char** argv) {
             copiedDirectOrderingTests(device, recorder);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--copied-import-tail") return copiedImportTailTests(device, recorder) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--copied-write-back-only") {
             copiedWriteBackTests(device, recorder);
             return 0;

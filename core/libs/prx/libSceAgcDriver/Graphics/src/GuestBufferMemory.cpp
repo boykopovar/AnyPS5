@@ -7091,6 +7091,8 @@ SnapshotService GuestBufferMemory::SnapshotsServedInPlace(std::span<const GuestM
 void GuestBufferMemory::AddSnapshot(const GuestMemorySnapshot& snapshot) {
     validate(snapshot.address, snapshot.bytes.size());
     const auto end = snapshot.address + snapshot.bytes.size();
+    constexpr auto page = ShaderRecompiler::BdaAbi::StorePageBytes;
+    if (snapshot.address / page != (end - 1) / page) snapshotsAcrossPages.emplace_back(snapshot.address, end);
     // A snapshot inside a region needs no copy: the region's bytes serve it (they are checked to
     // agree). Right after AcquireRegistered the regions are sorted and non-overlapping (registered
     // ranges), so the one that can contain the snapshot is found by search rather than by scanning
@@ -7859,6 +7861,42 @@ void GuestBufferMemory::completeSpaceWrites() const {
     }
 }
 
+bool GuestBufferMemory::splitImportedTail(std::size_t index, const HostImport& first, const HostImport& last) {
+    auto& region = regions[index];
+    if (first.base + first.bytes != last.base || last.ranges.size() != 1 || last.label || first.label) return false;
+    if (region.writable && !last.ranges.front()->HostWritable()) return false;
+    constexpr std::uint64_t page = ShaderRecompiler::BdaAbi::StorePageBytes;
+    if (last.base % page != 0 || region.end - last.base < page) return false;
+
+    auto cut = last.base;
+    for (;;) {
+        auto extended = cut;
+        const auto includeCrossing = [&](const auto& spans) {
+            for (const auto& [begin, end] : spans) {
+                if (begin < cut && end > cut) extended = std::max(extended, end);
+            }
+        };
+        includeCrossing(reads);
+        includeCrossing(writes);
+        includeCrossing(snapshotsAcrossPages);
+        if (extended == cut) break;
+        if (extended >= region.end) return false;
+        const auto alignment = (page - extended % page) % page;
+        if (alignment >= region.end - extended) return false;
+        cut = extended + alignment;
+    }
+    if (cut == last.base || !bindableInPlace(HostImportOffset(last, cut), true)) return false;
+
+    Region tail{cut, region.end, region.writable, {}, nullptr};
+    tail.hostBacked = true;
+    tail.pending = true;
+    tail.lastView = std::max(cut, region.lastView);
+    region.end = cut;
+    region.lastView = std::min(region.lastView, cut - 4);
+    regions.insert(regions.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(tail));
+    return true;
+}
+
 namespace {
 
 void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* reason);
@@ -7930,10 +7968,15 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (importsStale(context, state)) refreshImports(context, state, importRanges());
         importsRefreshed = true;
         const bool straddleJoins = joinStraddleEnabled();
-        for (const auto& region : regions) {
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            const auto& region = regions[index];
             if (!region.pending || region.mirror != nullptr || region.direct != nullptr || sparseHeapCandidate(region)) continue;
             if (findImport(state, region.begin, region.end) != nullptr || runCovers(importRanges(), region.begin, region.end)) continue;
-            static_cast<void>(importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable)));
+            const auto* joined = importJoined(context, state, region.begin, region.end, importRanges(), straddleJoins && !region.sparse && (region.hostBacked || region.writable));
+            if (joined != nullptr || !addressable || space != nullptr || !region.hostBacked || region.sparse || region.sparseHeap || region.buffer != nullptr || region.overlay) continue;
+            const auto* first = peekImport(state, region.begin, region.begin + 1);
+            const auto* last = peekImport(state, region.end - 1, region.end);
+            if (first != nullptr && last != nullptr && splitImportedTail(index, *first, *last)) ++index;
         }
     }
     if (space != nullptr && context.hostImportAlignment != 0) {
