@@ -7760,7 +7760,7 @@ void verifyBindlessHeapLowering() {
     require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
-    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses.Values().front().interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
@@ -10187,7 +10187,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA=", "NVNQQUsAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{

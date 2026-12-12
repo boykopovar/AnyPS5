@@ -3843,7 +3843,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         passWriteOnly = writeOnly;
     }
     const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
-    const bool fenced = state.depth.has_value() || !record.proxies.empty();
+    const bool fenced = heap || state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
     const bool parallelThis = ParallelAtlasEnabled() && !DrawFaultTokens() && state.depth.has_value() && !state.hasColorTarget && state.samples == 1u && !state.rasterizerDiscard && record.pipeline->DynamicRendering() && !record.pipeline->BindsColor() && !recorder->CountingSamples() && !gpuIndirect && !meshIndirect && !captured;
@@ -5519,7 +5519,11 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     if (heap) {
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
-        if (!recorded) heldRing = context.bindlessTable->HoldRing();
+        if (!recorded) {
+            heldRing = context.bindlessTable->HoldRing();
+            recorder->Submit();
+            recorder->Sync();
+        }
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {

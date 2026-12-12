@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <deque>
 #include <fstream>
 #include <limits>
@@ -755,7 +756,7 @@ void encodeInvocation(Writer& writer, const ShaderInvocation& invocation) {
         out.Value(table.base);
         out.Value(table.records);
         out.Value(table.stride);
-        out.List(table.uses, [](Writer& use, const BindlessImageAbi::TableUse& entry) {
+        out.List(table.uses.Values(), [](Writer& use, const BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (const auto word : entry.sampler) use.Value(word);
@@ -803,15 +804,18 @@ void decodeInvocation(Reader& reader, ShaderInvocation& invocation) {
     });
     reader.Value(invocation.imageTableShader);
     reader.Value(invocation.imageTableFaults);
-    reader.List(invocation.bindlessTables, 24, [](Reader& in, BindlessImageAbi::TableRegistration& table) {
+    std::set<BindlessImageAbi::TableUses> useLists;
+    reader.List(invocation.bindlessTables, 24, [&](Reader& in, BindlessImageAbi::TableRegistration& table) {
         in.Value(table.base);
         in.Value(table.records);
         in.Value(table.stride);
-        in.List(table.uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
+        std::vector<BindlessImageAbi::TableUse> uses;
+        in.List(uses, 28, [](Reader& use, BindlessImageAbi::TableUse& entry) {
             use.Value(entry.interfaceId);
             use.Value(entry.samplerClass);
             for (auto& word : entry.sampler) use.Value(word);
         });
+        table.uses = *useLists.emplace(std::move(uses)).first;
         in.Value(table.dwords);
     });
 }

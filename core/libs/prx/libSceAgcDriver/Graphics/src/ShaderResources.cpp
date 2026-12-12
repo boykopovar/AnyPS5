@@ -3146,7 +3146,10 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
-            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
+            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) {
+                guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
+                bindlessReads.emplace_back(base, base + bytes);
+            }
             std::uint64_t stageStorageBuffers = 0;
             std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0;
             Require(stageResources <= context.limits.maxPerStageResources, "shader descriptors exceed per-stage limits");
@@ -7271,6 +7274,10 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 const auto elementWords = std::span<const std::uint32_t, 4>(binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u, 4u);
                 const bool integerBorder = binding.samplerIntegerBorder.at(element);
                 auto resource = DecodeSamplerResource(elementWords, false, false, integerBorder);
+                for (std::uint32_t axis = 0u; axis < 3u; ++axis) {
+                    const auto clamp = (elementWords[0] >> (axis * 3u)) & 7u;
+                    Require(clamp != 4u && clamp != 5u && clamp != 7u, "a sampler table entry using half-border or mirrored-border addressing needs guest border coordinate handling, which is not implemented");
+                }
                 resource.compareEnable = binding.samplerDepthCompare.at(element);
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
@@ -8906,6 +8913,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
         }
         return snapshotted;
     });
+    reads.insert(reads.end(), bindlessReads.begin(), bindlessReads.end());
     return reads;
 }
 

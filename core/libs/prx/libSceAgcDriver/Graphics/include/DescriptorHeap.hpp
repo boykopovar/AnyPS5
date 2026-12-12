@@ -88,7 +88,7 @@ private:
     VkDescriptorSetLayout emptyLayout = VK_NULL_HANDLE;
     VkDescriptorBufferInfo header{VK_NULL_HANDLE, 0, 0};
     mutable std::mutex mutex;
-    std::deque<View> views;
+    std::vector<View> views;
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 
