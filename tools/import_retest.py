@@ -1,0 +1,125 @@
+"""Compare saved import tracker rows with the local HEAD and optional gh pr list JSON."""
+
+import argparse
+import gzip
+import json
+import re
+import subprocess
+import zlib
+from collections import Counter
+from pathlib import Path
+
+import pr_overlap
+from performance_compare import unique_json_object
+
+
+def read_input(path):
+    with path.open("rb") as stream:
+        compressed = stream.peek(2)[:2] == b"\x1f\x8b"
+        source = gzip.GzipFile(fileobj=stream) if compressed else stream
+        data = source.read(4194305)
+    if len(data) > 4194304:
+        raise ValueError("input exceeds 4 MiB")
+    return data.decode("utf-8-sig")
+
+
+def tracker_rows(text):
+    rows = {}
+    for line, raw in enumerate(text.splitlines(), 1):
+        cells = [cell.strip() for cell in raw.strip().strip("|").split("|")]
+        if len(cells) < 2 or cells[1] not in ("Function", "Data"):
+            continue
+        name = cells[0].removeprefix("`").removesuffix("`")
+        if len(cells) != 3 or not re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_.$]{0,511}", name):
+            raise ValueError(f"invalid import row at line {line}")
+        numbers = sorted({int(n) for n in re.findall(
+            r"\(https://github\.com/boykopovar/AnyPS5/pull/([1-9][0-9]{0,8})\)", cells[2])})
+        if name in rows or len(rows) >= 2048 or len(numbers) > 64:
+            raise ValueError(f"duplicate import or tracker limit at line {line}")
+        rows[name] = dict(line=line, kind=cells[1], links=numbers)
+    if not rows:
+        raise ValueError("expected | `symbol` | Function or Data | PR links | rows")
+    return rows
+
+
+def pull_snapshot(items):
+    if not isinstance(items, list):
+        raise ValueError("expected gh pr list JSON array")
+    result = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("invalid PR record")
+        number, state, mergeable, body = (item.get(k) for k in ("number", "state", "mergeable", "body"))
+        if (type(number) is not int or number <= 0 or number in result
+                or state not in ("OPEN", "CLOSED", "MERGED")
+                or mergeable not in ("MERGEABLE", "CONFLICTING", "UNKNOWN")
+                or not isinstance(body, str) or len(body) > 65536):
+            raise ValueError("invalid or duplicate PR metadata")
+        result[number] = dict(state=state, mergeable=mergeable,
+                              depends=sorted(pr_overlap.depends_on(body)))
+    return result
+
+
+def import_retest(rows, pulls, revision, observed):
+    names = [name for name, row in rows.items() if row["kind"] == "Function"]
+    status = pr_overlap.main_status(names, revision) if names else {}
+    imports = []
+    for name, row in rows.items():
+        libraries = status.get(pr_overlap.canonical(name), {})
+        if row["kind"] == "Data":
+            classification = "manual-data"
+        elif not libraries:
+            classification = "no-match"
+        elif len(libraries) > 1:
+            classification = "ambiguous"
+        else:
+            classification = next(iter(libraries.values()))
+        imports.append(dict(symbol=name, source=classification, libraries=libraries, **row))
+    linked = sorted({number for row in imports for number in row["links"]})
+    return dict(version=1, revision=revision, observed=observed,
+                revision_differs=observed != revision if observed else None,
+                counts=dict(Counter(row["source"] for row in imports)), imports=imports,
+                pulls={n: pulls.get(n, dict(state="unknown")) for n in linked},
+                limitations="Source estimates only. Review linked patches and data manually. "
+                            "Missing links do not exclude ongoing work. Rerun startup to verify.")
+
+
+def markdown(report):
+    yield f"Observed `{report['observed'] or 'unknown'}` / inspected `{report['revision']}`"
+    yield report["limitations"]
+    yield ", ".join(f"{key} {value}" for key, value in sorted(report["counts"].items()))
+    yield "\n| Symbol | Line | Source | Linked candidates |"
+    yield "|---|---|---|---|"
+    for row in report["imports"]:
+        links = []
+        for n in row["links"]:
+            pr = report["pulls"][n]
+            dep = ", ".join(f"#{d}" for d in pr.get("depends", []))
+            label = pr["state"]
+            if label == "OPEN":
+                label += " " + pr["mergeable"]
+            links.append(f"#{n} {label}" + (f" depends on {dep}" if dep else ""))
+        yield f"| `{row['symbol']}` | {row['line']} | {row['source']} | {', '.join(links) or 'unlinked'} |"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("tracker", type=Path, help="Markdown table with symbol, Function/Data and PR links")
+    parser.add_argument("--prs", type=Path, help="saved gh pr list --state all --json number,state,mergeable,body")
+    parser.add_argument("--observed", help="full commit ID of the startup capture")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.observed and not re.fullmatch("[a-f0-9]{40}", args.observed):
+        parser.error("expected a full lowercase commit ID")
+    try:
+        rows = tracker_rows(read_input(args.tracker))
+        pulls = pull_snapshot(json.loads(read_input(args.prs), object_pairs_hook=unique_json_object)) if args.prs else {}
+        revision = pr_overlap.git("rev-parse", "HEAD").strip()
+        result = import_retest(rows, pulls, revision, args.observed)
+        print(json.dumps(result, indent=2) if args.json else "\n".join(markdown(result)))
+    except (OSError, zlib.error, EOFError, ValueError, RecursionError, RuntimeError, subprocess.SubprocessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
