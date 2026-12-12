@@ -251,6 +251,7 @@ class Window:
         if command == "analyze":
             self.analyzed = None
             self.report = {}
+            self.tools = [x for x in self.tools if x["status"] != "output"]
             self.evidence_rows = []
             self.populate()
             self.display(self.details, {})

@@ -257,7 +257,9 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         graph = self.folder / "graph.json"
         graph.write_text(json.dumps(dict(version=1, total_calls=0, dropped_callsite_events=0, edges=[])))
         self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
-        graph.write_bytes(gzip.compress(graph.read_bytes()))
+        compressed = graph.with_suffix(".json.gz")
+        compressed.write_bytes(gzip.compress(graph.read_bytes()))
+        graph = compressed
         self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
 
     def test_timeout_cancel(self):
