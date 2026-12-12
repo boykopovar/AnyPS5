@@ -1292,6 +1292,21 @@ static void CheckExp2ConsoleBits() {
     }
 }
 
+static void CheckLogfNegativeFlags() {
+    for (const std::uint32_t bits : {0xbf800000u, 0x80000001u, 0xff7fffffu, 0xff800000u, 0xff812345u, 0xffc00000u, 0xffc12345u}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        *__error_nid_postfix() = 0;
+        const float result = logf_nid_postfix(std::bit_cast<float>(bits));
+        Require(std::isnan(result) && ((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x01 && *__error_nid_postfix() == 33);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    *__error_nid_postfix() = 0;
+    Require(std::isnan(logf_nid_postfix(std::bit_cast<float>(0x7fc12345u))));
+    Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0 && *__error_nid_postfix() == 0);
+}
+
 static void CheckLogEdgeFlags() {
     for (const double input : {-1.0, -std::numeric_limits<double>::infinity(), -std::numeric_limits<double>::quiet_NaN()}) {
         errno = 0;
@@ -5875,6 +5890,7 @@ int main() {
     CheckPowConsoleBits();
     CheckPowRangeFlags();
     CheckLogConsoleBits();
+    CheckLogfNegativeFlags();
     CheckLogEdgeFlags();
     CheckLog10ConsoleBits();
     CheckLog10EdgeFlags();
