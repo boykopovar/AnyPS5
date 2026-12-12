@@ -225,6 +225,10 @@ extern "C" bool AgcDriverSettled_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().Settled();
 }
 
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state) {
+    *state = AgcDriver::DriverDetail::Driver::Get().Unsettled();
+}
+
 extern "C" void AgcDriverSubmitFlip_nid_postfix(const AgcDriver::FlipInfo& info) try {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     if (recorder == nullptr) {
