@@ -4913,7 +4913,7 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
                         for (const auto& [begin, end] : publicationWrite.runs) stampWrittenRun(&runs, begin, end);
                     }
                     lost = size;
-                    return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                    return OwnStoreRanges{};
                 }
             }
             auto& tracker = Tracker();
@@ -4928,7 +4928,7 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
         if (publication) {
             if (std::memcmp(destination, original.data(), size) != 0) {
                 lost = size;
-                return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                return OwnStoreRanges{};
             }
             for (std::size_t index = 0; index < size; ++index) {
                 if (current[index] == original[index]) continue;
@@ -4938,11 +4938,12 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
             if (firstChanged < lastChanged) {
                 if (!writeOwnBytesAlias(address, current)) {
                     lost = size;
-                    return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                    return OwnStoreRanges{};
                 }
-                return std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged};
+                stored = {address + firstChanged, address + lastChanged};
+                return OwnStoreRanges{&stored, 1};
             }
-            return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+            return OwnStoreRanges{};
         }
         const auto exchange = [&](std::size_t index) {
             if (current[index] == original[index]) return;
