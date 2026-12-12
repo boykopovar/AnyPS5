@@ -4791,6 +4791,9 @@ int main(int argc, char** argv) {
             const auto outcome = RunDirect(*device, PointClamp, Image(FloatTexels.data(), Format32Float));
             Require(outcome.runtimeImageCount != 0u && !Faulted(outcome), "direct sampled image did not lower to runtime descriptor fields");
             RequireRed(outcome, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "direct sampled image with runtime descriptor fields");
+            const auto other = RunDirect(*device, PointClamp, Image(OtherFloatTexels.data(), Format32Float));
+            Require(other.runtimeImageCount != 0u && !Faulted(other), "a second direct T# did not lower to runtime descriptor fields");
+            RequireRed(other, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(OtherFloatTexels[x]); }, "second direct T# with runtime descriptor fields");
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
