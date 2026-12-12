@@ -799,13 +799,43 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
     if ((static_cast<unsigned>(options) & 4u) != 0) hostOptions |= static_cast<unsigned>(WCONTINUED);
     int encoded = 0;
     struct rusage native{};
-    const int result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    bool continued = false;
+    int result;
+    if ((static_cast<unsigned>(options) & 8u) != 0) {
+        if (usage != nullptr) {
+            NotImplemented_nid_no_patch("wait4: WNOWAIT with a resource usage pointer, which the host waitid does not report");
+            return -1;
+        }
+        if (pid == std::numeric_limits<int>::min()) {
+            *__error_nid_postfix() = errnoNoSuchProcess;
+            return -1;
+        }
+        int waitOptions = WEXITED | WNOWAIT;
+        if ((static_cast<unsigned>(options) & 1u) != 0) waitOptions |= WNOHANG;
+        if ((static_cast<unsigned>(options) & 2u) != 0) waitOptions |= WSTOPPED;
+        if ((static_cast<unsigned>(options) & 4u) != 0) waitOptions |= WCONTINUED;
+        const idtype_t type = pid > 0 ? P_PID : pid == -1 ? P_ALL : P_PGID;
+        const id_t id = pid > 0 ? static_cast<id_t>(pid) : pid == -1 ? 0 : static_cast<id_t>(pid == 0 ? ::getpgrp() : -pid);
+        siginfo_t info{};
+        result = ::waitid(type, id, &info, waitOptions) < 0 ? -1 : info.si_pid;
+        if (result > 0) {
+            switch (info.si_code) {
+            case CLD_EXITED: encoded = (info.si_status & 0xff) << 8; break;
+            case CLD_KILLED: encoded = info.si_status & 0x7f; break;
+            case CLD_DUMPED: encoded = (info.si_status & 0x7f) | 0x80; break;
+            case CLD_CONTINUED: continued = true; break;
+            default: encoded = ((info.si_status & 0xff) << 8) | 0x7f; break;
+            }
+        }
+    } else {
+        result = ::wait4(pid, &encoded, static_cast<int>(hostOptions), usage == nullptr ? nullptr : &native);
+    }
     if (result < 0) {
         *__error_nid_postfix() = errno;
         return -1;
     }
     if (result == 0) return 0;
-    if (WIFCONTINUED(encoded)) {
+    if (continued || WIFCONTINUED(encoded)) {
         encoded = 0x13;
     } else if (WIFSIGNALED(encoded) || WIFSTOPPED(encoded)) {
         const int hostSignal = WIFSIGNALED(encoded) ? WTERMSIG(encoded) : WSTOPSIG(encoded);
