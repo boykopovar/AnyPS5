@@ -15,4 +15,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_playgo PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayGo>")
     endif()
+
+    add_test_executable(guest_playgo_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestPlayGoBounds.cpp)
+    target_include_directories(guest_playgo_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_playgo_bounds_tests PRIVATE libScePlayGo libc)
+    configure_windows_unwind(guest_playgo_bounds_tests)
+    add_test(NAME guest_playgo_bounds COMMAND guest_playgo_bounds_tests)
+    set_tests_properties(guest_playgo_bounds PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_playgo_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayGo>")
+    endif()
 endif()
