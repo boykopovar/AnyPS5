@@ -26,6 +26,15 @@ def arguments(argv):
             sub.add_argument("--sanitize", action="store_true")
         sub.add_argument("--output", type=Path, required=name in ("timeline", "capture"),
                          help="new capture directory, new HTML timeline or new JSON file")
+        if name == "guide":
+            mode = sub.add_mutually_exclusive_group()
+            mode.add_argument("topic", nargs="?", choices=engine.WORKFLOWS, help="focus on one investigation")
+            mode.add_argument("--full", action="store_true", help="expand all workflows")
+            sub.add_argument("--input", type=Path, help="suggest checks from a local artifact or run directory")
+            sub.add_argument("--against", type=Path, help="check comparison with a second run")
+            sub.add_argument("--top", type=int, default=5, help="maximum finding and error references")
+            sub.add_argument("--budget-ms", type=float, help="target frame interval for timing checks")
+            sub.set_defaults(thread=[], address=None, length="1")
         if name == "list":
             sub.add_argument("--additional", action="store_true")
         if name == "capture":
@@ -58,6 +67,11 @@ def arguments(argv):
                 if name == "analyze":
                     sub.add_argument("--section", choices=engine.SECTIONS)
     options = parser.parse_args(argv)
+    if options.command == "guide":
+        if options.against and (not options.input or options.topic not in (None, "compare")):
+            parser.error("--against needs --input and the compare topic or no topic")
+        if options.budget_ms is not None and not options.input and not options.topic and not options.full:
+            parser.error("--budget-ms needs a topic, --full or --input")
     for name in ("timeout", "budget_ms", "top", "duration"):
         value = getattr(options, name, None)
         if value is not None and (value <= 0 or not math.isfinite(value)):
@@ -68,6 +82,8 @@ def arguments(argv):
 
 
 def execute(options):
+    if options.command == "guide":
+        return engine.diagnostic_guide(options)
     if options.command == "doctor":
         return {**engine.capabilities(), "integrations": [
             engine.registry_entry(engine.ROOT / (name + ".py")) for name in engine.TOOLS]}
@@ -94,7 +110,9 @@ def diagnostics_main(argv):
             diagnostics_gui.diagnostics_gui()
             return 0
         result = {"schema_version": 1, "status": "complete", "errors": [], **execute(options)}
-        if getattr(options, "sanitize", False):
+        if options.command == "guide" and options.sanitize:
+            result["errors"] = engine.sanitize(result["errors"])
+        elif getattr(options, "sanitize", False):
             result = engine.sanitize(result)
         compact = options.compact or options.command == "summary"
         text = json.dumps(result, allow_nan=False, sort_keys=True, indent=None if compact else 2,

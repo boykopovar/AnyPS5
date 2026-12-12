@@ -41,6 +41,54 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("gui", engine.capabilities()["unavailable"])
         self.assertIn("tools", self.cli("list", "--additional"))
 
+    def test_guide_workflows(self):
+        import diagnostics
+        topics = self.cli("guide", "--compact")["topics"]
+        self.assertEqual(sorted(topics), sorted(self.cli("capabilities")["guide_topics"]))
+        full = self.cli("guide", "--full")["workflows"]
+        self.assertEqual(topics.keys(), full.keys())
+        for topic, workflow in full.items():
+            self.assertEqual(workflow["question"], topics[topic])
+            for step in workflow["steps"]:
+                self.assertIn(diagnostics.arguments(step).command, ("summary", "findings", "analyze", "compare"))
+        self.cli("guide", "unknown", code=2)
+        self.cli("guide", "--against", self.trace, code=2)
+        self.cli("guide", "crash", "--full", code=2)
+
+    def test_guide_evidence(self):
+        report = FIXTURES / "stop-missing-function.json"
+        data = json.loads(report.read_text(encoding="utf8"))
+        data["stop"]["message"] = "untrusted command"
+        source = self.folder / "unknown & input.json"
+        source.write_text(json.dumps(data), encoding="utf8")
+        plan = self.cli("guide", "--input", source, "--top", "1")
+        self.assertIn("missing-function", plan["suggested_topics"])
+        self.assertNotIn("untrusted command", str(plan))
+        self.assertNotIn(source.name, str(plan))
+        self.assertEqual(plan["findings_omitted"], 1)
+        args = [source if x == "INPUT" else x for x in plan["inspect_finding"]]
+        self.assertEqual(self.cli(*args)["findings"][0]["id"], plan["findings"][0]["id"])
+        recovered = self.cli("guide", "--input", FIXTURES / "killed-recovered.json", code=7)
+        self.assertEqual(recovered["suggested_topics"][0], "quality")
+        pair = self.cli("guide", "--input", FIXTURES / "stop-none.json", "--against", report)
+        self.assertEqual(pair["comparability"]["report"], "incomparable")
+        self.cli("guide", "--input", self.trace, "--against", report, code=3)
+
+    def test_guide_limits(self):
+        import diagnostics
+        path = self.folder / "plan.json"
+        guide = self.cli("guide", "performance", "--input", self.trace, "--output", path)
+        self.assertEqual(guide, json.loads(path.read_text(encoding="utf8")))
+        self.assertIn("gpu", guide["workflows"]["performance"]["unavailable"])
+        self.cli("guide", "--output", path, code=3)
+        self.cli("guide", "performance", "--budget-ms", "nan", code=2)
+        opts = diagnostics.arguments(["guide", "performance", "--budget-ms", "16.667"])
+        for available in (False, True):
+            with mock.patch.object(engine, "available_budget", return_value=available):
+                workflow = diagnostics.execute(opts)["workflows"]["performance"]
+                self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
+                self.assertEqual("budget" in workflow["unavailable"], not available)
+
     def test_trace(self):
         first = self.cli("analyze", self.trace, "--thread", "presenter", "--compact")
         self.assertEqual(first, self.cli("analyze", self.trace, "--thread", "presenter"))
