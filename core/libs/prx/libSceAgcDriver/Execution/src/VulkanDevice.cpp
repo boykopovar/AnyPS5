@@ -58,6 +58,10 @@
 #include "prx/libSceAgcDriver/Execution/include/PresentationUpscaler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
+#include "prx/libSceAgcDriver/BootFeatureSwitches.hpp"
+#include "ShaderCacheDirectory.hpp"
+#include "ShaderCacheSourceVersion.hpp"
+#include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libSceAgcDriver/Execution/include/UpscaleMode.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
@@ -462,6 +466,27 @@ bool DeviceFaultGuestWordsNow(std::uint64_t address, std::uint32_t* words, std::
 AgcDriver::DeviceFaultCheckedWords DeviceFaultCheckedWordsNow(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
     return LostDeviceCheckedDispatchArguments::Instance().Read(token, words, count);
 }
+
+#if !defined(_WIN32) && !defined(__linux__)
+struct BootFeatureCapture {
+    std::vector<std::string> environment;
+    std::vector<std::string> redactions;
+    std::string failure;
+};
+
+const BootFeatureCapture bootFeatureCapture = [] {
+    BootFeatureCapture capture;
+    try {
+        capture.environment = BootFeatureEnvironment();
+        capture.redactions = SystemHostSources().redactions();
+    } catch (const std::exception& error) {
+        capture.failure = error.what();
+    } catch (...) {
+        capture.failure = "unknown error";
+    }
+    return capture;
+}();
+#endif
 
 class RdnaProbeShaders {
 public:
@@ -3164,6 +3189,31 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
+    static std::once_flag bootFeatures;
+    std::call_once(bootFeatures, [] {
+        try {
+#ifdef _WIN32
+            const auto environment = BootFeatureEnvironment();
+            const auto redactions = SystemHostSources().redactions();
+#elif defined(__linux__)
+            std::vector<std::string> redactions;
+            const auto environment = BootFeatureEnvironment(&redactions);
+#else
+            if (!bootFeatureCapture.failure.empty()) throw std::runtime_error(bootFeatureCapture.failure);
+            const auto& environment = bootFeatureCapture.environment;
+            const auto& redactions = bootFeatureCapture.redactions;
+#endif
+            const bool cached = !ShaderRecompiler::ShaderCacheDirectory().empty();
+            const auto manifest = FormatBootFeatureManifest(environment, BootFeatureSwitches, redactions,
+                    {APS5_TRACE_COMMIT, APS5_TRACE_DIRTY, ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion,
+                     cached ? std::optional(ShaderRecompiler::ShaderDiskCache::SourceVersion()) : std::nullopt});
+            std::fwrite(manifest.data(), 1, manifest.size(), stderr);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[features] manifest failed: %s\n", error.what());
+        } catch (...) {
+            std::fprintf(stderr, "[features] manifest failed: unknown error\n");
+        }
+    });
     if (!compileOnly) {
         std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
         if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();

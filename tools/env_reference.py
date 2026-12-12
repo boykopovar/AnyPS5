@@ -55,8 +55,9 @@ INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", 
                    "MebibytesFromEnvironment"}
 LITERAL_DEFAULT_READERS = {"kibSetting", "EnvInt", "environmentCount", "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
-                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
-STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
+                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment",
+                      "ReadVariable")
+STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString", "ReadVariable"}
 NULL_TEST = re.compile(r"[!=]=\s*(nullptr|NULL|0)\b|!\s*(?:std::)?_?w?getenv\s*\(")
 INTEGER_TEST = re.compile(r"\b(atoi|strtol|strtoul|strtoll|strtoull|stoi|stol|stoul|from_chars|atoi64|_wtoi|_wtol|_wtoi64)\s*\(")
 INTEGER = r"(?:0[xX][0-9A-Fa-f]+(?:'[0-9A-Fa-f]+)*|[0-9]+(?:'[0-9]+)*)"
@@ -84,7 +85,7 @@ def forms(prefixes=PREFIXES):
         ("configured", re.compile(r'\b(?:configured|PipelineSwitch)\(\s*"(?P<name>' + name + r')"'
                                   r'(?:\s*,\s*(?P<default>' + INTEGER + r')[uUlL]*)?')),
         ("environmentCount", re.compile(r'\benvironmentCount\(\s*"(?P<name>' + name + r')"\s*,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?')),
-        ("EnvironmentNumber", re.compile(r'\bEnvironmentNumber\(\s*"(?P<name>' + name + r')"\s*\)')),
+        ("EnvironmentNumber", re.compile(r'\bEnvironmentNumber\(\s*"(?P<name>' + name + r')"\s*(?:\)|,\s*(?:(?P<default>[+-]?' + INTEGER + r')[uUlL]*\s*(?=[,)]))?)')),
         ("GetEnvironmentVariableA", re.compile(r'GetEnvironmentVariableA\(\s*"(?P<name>' + name + r')"')),
         ("GetEnvironmentVariableW", re.compile(r'GetEnvironmentVariableW\(\s*L"(?P<name>' + name + r')"')),
         ("addWideString", re.compile(r'\baddWideString\(\s*u"(?P<name>' + name + r')"\s*\)')),
@@ -811,6 +812,34 @@ def table(found, out):
         out.write("\n")
 
 
+def listed(path, prefixes=PREFIXES):
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return set(re.findall(r'^[ \t]*\{"(' + _name(prefixes) + r')",[ \t]*"[^"\n]*"\},[ \t]*$', text, re.M))
+
+
+def check_header(found, header, prefixes, out):
+    names = listed(header, prefixes)
+    if names is None:
+        out.write(f"error: cannot read {header}\n")
+        return 1
+    read = set(found)
+    missing = sorted(read - names)
+    extra = sorted(names - read)
+    for name in missing:
+        source, number, _, _ = found[name][0]
+        out.write(f"error: {name} is read at {source}:{number} but is not listed in {header}\n")
+    for name in extra:
+        out.write(f"error: {name} is listed in {header} but the code does not read it\n")
+    if missing or extra:
+        out.write(f"{len(missing)} name(s) unlisted, {len(extra)} listed but not read\n")
+        return 1
+    out.write(f"{len(found)} name(s), all listed\n")
+    return 0
+
+
 def check(found, doc, prefixes, out):
     names = documented(doc, prefixes)
     if names is None:
@@ -883,6 +912,8 @@ def report(argv):
     output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
+    parser.add_argument("--header", default=None,
+                        help="compare the names the code reads with the quoted names of a generated header")
     parser.add_argument("--root", action="append", default=None,
                         help="directory to scan (default: %s); repeatable" % ", ".join(ROOTS))
     parser.add_argument("--prefix", action="append", default=None,
@@ -899,6 +930,8 @@ def report(argv):
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+    if args.header:
+        return check_header(found, args.header, prefixes, sys.stdout)
     if args.check:
         return check(found, args.doc, prefixes, sys.stdout)
     if args.table:
