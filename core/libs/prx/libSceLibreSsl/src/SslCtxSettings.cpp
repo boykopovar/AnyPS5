@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -55,6 +56,12 @@ std::uint16_t CurveId(int nid) {
 
 constexpr std::size_t GuestChunk = 4096;
 
+struct GuestFree {
+    void operator()(unsigned char* block) const {
+        free_nid_postfix(block);
+    }
+};
+
 std::string GuestText(const char* text, const char* function) {
     std::string result;
     char chunk[GuestChunk];
@@ -78,19 +85,16 @@ int APS5_VABI SSL_CTX_set_alpn_protos_nid_postfix(LibreSslCtx* ctx, const unsign
     unsigned char head[GuestChunk];
     const std::size_t first = std::min<std::size_t>(length, GuestChunk - reinterpret_cast<std::uintptr_t>(protos) % GuestChunk);
     if (!GuestCopyIn_nid_no_patch(head, protos, first)) GuestFault_nid_no_patch(__func__);
-    auto* list = static_cast<unsigned char*>(malloc_nid_postfix(length));
+    std::unique_ptr<unsigned char, GuestFree> list(static_cast<unsigned char*>(malloc_nid_postfix(length)));
     if (!list) {
         free_nid_postfix(internal.alpnClientProtoList);
         internal.alpnClientProtoList = nullptr;
         return 1;
     }
-    std::memcpy(list, head, first);
-    if (!GuestCopyIn_nid_no_patch(list + first, protos + first, length - first)) {
-        free_nid_postfix(list);
-        GuestFault_nid_no_patch(__func__);
-    }
+    std::memcpy(list.get(), head, first);
+    if (!GuestCopyIn_nid_no_patch(list.get() + first, protos + first, length - first)) GuestFault_nid_no_patch(__func__);
     free_nid_postfix(internal.alpnClientProtoList);
-    internal.alpnClientProtoList = list;
+    internal.alpnClientProtoList = list.release();
     internal.alpnClientProtoListLen = length;
     return 0;
 }
