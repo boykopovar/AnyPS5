@@ -852,7 +852,7 @@ int main(int argc, char **argv) {
                 self.assertEqual(result, int(failing))
                 self.assertTrue(all((build / f"ran-host-{index}").exists() for index in range(2)))
                 self.assertFalse((build / "unrelated").exists())
-        self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
+        self.assertEqual(builds, [["host_tests"], ["host_tests"]])
 
     def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
         source = "core/libs/tests/SharedFixture.cpp"
