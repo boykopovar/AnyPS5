@@ -1,7 +1,10 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "BindlessImageAbi.hpp"
+#include "PipelineSpecialization.hpp"
+#include "RuntimeAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <optional>
 #include <chrono>
 #include <cstdlib>
 #include <map>
@@ -157,6 +160,69 @@ std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32
     return result;
 }
 
+std::unordered_set<std::uint32_t> atomicLockPointers(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> specIds;
+    std::unordered_map<std::uint32_t, std::uint64_t> constants;
+    std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> definitions;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationSpecId) specIds[instruction[1]] = instruction[3];
+        if (opcode == spv::OpConstant && (instruction.size() == 4 || instruction.size() == 5)) constants[instruction[2]] = instruction[3] | (instruction.size() == 5 ? static_cast<std::uint64_t>(instruction[4]) << 32u : 0u);
+        const bool defined = opcode == spv::OpUConvert || opcode == spv::OpShiftLeftLogical || opcode == spv::OpBitwiseOr || opcode == spv::OpBitwiseAnd || opcode == spv::OpIAdd || opcode == spv::OpConvertUToPtr;
+        if (defined && instruction.size() > 3) definitions[instruction[2]] = instruction;
+    });
+    std::unordered_set<std::uint32_t> result;
+    if (std::none_of(specIds.begin(), specIds.end(), [](const auto& entry) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(entry.second); })) return result;
+    const auto definition = [&](std::uint32_t id, spv::Op opcode, std::size_t operands) -> std::span<const std::uint32_t> {
+        const auto found = definitions.find(id);
+        if (found == definitions.end() || (found->second[0] & 0xffffu) != static_cast<std::uint32_t>(opcode) || found->second.size() != 3u + operands) return {};
+        return found->second;
+    };
+    const auto tableWord = [&](std::uint32_t id, std::uint32_t word) {
+        const auto widened = definition(id, spv::OpUConvert, 1u);
+        if (widened.empty()) return false;
+        const auto spec = specIds.find(widened[3]);
+        return spec != specIds.end() && spec->second == ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase + word;
+    };
+    const auto tableBase = [&](std::uint32_t id) {
+        const auto joined = definition(id, spv::OpBitwiseOr, 2u);
+        if (joined.empty()) return false;
+        for (std::size_t low = 3; low < 5; ++low) {
+            const auto high = definition(joined[low == 3 ? 4 : 3], spv::OpShiftLeftLogical, 2u);
+            const auto shift = high.empty() ? constants.end() : constants.find(high[4]);
+            if (tableWord(joined[low], 0u) && shift != constants.end() && shift->second == 32u && tableWord(high[3], 1u)) return true;
+        }
+        return false;
+    };
+    const auto bound = [&](const auto& self, std::uint32_t id, int depth) -> std::optional<std::uint64_t> {
+        if (const auto found = constants.find(id); found != constants.end()) return found->second;
+        if (depth == 0) return std::nullopt;
+        if (const auto widened = definition(id, spv::OpUConvert, 1u); !widened.empty()) return self(self, widened[3], depth - 1);
+        if (const auto masked = definition(id, spv::OpBitwiseAnd, 2u); !masked.empty()) {
+            const auto left = self(self, masked[3], depth - 1);
+            const auto right = self(self, masked[4], depth - 1);
+            if (left && right) return std::min(*left, *right);
+            return left ? left : right;
+        }
+        if (const auto scaled = definition(id, spv::OpShiftLeftLogical, 2u); !scaled.empty()) {
+            const auto shift = constants.find(scaled[4]);
+            const auto value = self(self, scaled[3], depth - 1);
+            if (shift == constants.end() || shift->second >= 64u || !value || *value > (~std::uint64_t{0} >> shift->second)) return std::nullopt;
+            return *value << shift->second;
+        }
+        return std::nullopt;
+    };
+    const auto insideTable = [&](std::uint32_t id) {
+        const auto offset = bound(bound, id, 8);
+        return offset && *offset <= (ShaderRecompiler::RuntimeAbi::AtomicLockCount - 1u) * sizeof(std::uint32_t);
+    };
+    for (const auto& [id, instruction] : definitions) {
+        if ((instruction[0] & 0xffffu) != spv::OpConvertUToPtr || instruction.size() != 4u) continue;
+        const auto sum = definition(instruction[3], spv::OpIAdd, 2u);
+        if (tableBase(instruction[3]) || (!sum.empty() && ((tableBase(sum[3]) && insideTable(sum[4])) || (tableBase(sum[4]) && insideTable(sum[3]))))) result.insert(id);
+    }
+    return result;
+}
+
 bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
     static std::mutex mutex;
     static std::map<std::pair<std::uint64_t, std::uint64_t>, bool> known;
@@ -206,11 +272,12 @@ bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
         if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
     });
     const auto heapHeader = heapHeaderPointers(words);
+    const auto lockTable = atomicLockPointers(words);
     bool stores = false;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         const auto pointer = pointerOperandStored(opcode, instruction);
         const bool extendedWithPointer = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
-        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer));
+        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer) && !lockTable.contains(pointer));
     });
     return stores;
 }

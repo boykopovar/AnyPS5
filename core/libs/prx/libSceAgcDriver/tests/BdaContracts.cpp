@@ -1,5 +1,8 @@
 #include "BdaShader.hpp"
 #include "BindlessImageAbi.hpp"
+#include "PipelineSpecialization.hpp"
+#include "RuntimeAbi.hpp"
+#include "Recompiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
@@ -10,6 +13,9 @@
 #include <initializer_list>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <span>
+#include <ranges>
 #include <vector>
 #include <utility>
 #include <array>
@@ -159,6 +165,80 @@ void HeapHeaderStore(ScanWords& m, std::uint32_t binding, bool headerHigh) {
     m.Op(spv::OpStore, {IdBody + 11u, IdOne});
 }
 
+void LockTableUpdate(ScanWords& m, std::uint32_t firstSpecId, bool maskedSlot = true) {
+    m.Op(spv::OpDecorate, {IdBody, spv::DecorationSpecId, firstSpecId});
+    m.Op(spv::OpDecorate, {IdBody + 1u, spv::DecorationSpecId, firstSpecId + 1u});
+    m.Op(spv::OpSpecConstant, {IdUint, IdBody, 0u});
+    m.Op(spv::OpSpecConstant, {IdUint, IdBody + 1u, 0u});
+    m.Op(spv::OpConstant, {IdUint, IdBody + 12u, 32u});
+    m.Op(spv::OpConstant, {IdUint, IdBody + 13u, 2u});
+    m.Op(spv::OpConstant, {IdUint, IdBody + 14u, ShaderRecompiler::RuntimeAbi::AtomicLockCount - 1u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 2u, IdBody});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 3u, IdBody + 1u});
+    m.Op(spv::OpShiftLeftLogical, {IdUlong, IdBody + 4u, IdBody + 3u, IdBody + 12u});
+    m.Op(spv::OpBitwiseOr, {IdUlong, IdBody + 5u, IdBody + 2u, IdBody + 4u});
+    m.Op(spv::OpLoad, {IdUint, IdBody + 16u, IdPointer});
+    m.Op(spv::OpBitwiseAnd, {IdUint, IdBody + 15u, IdBody + 16u, IdBody + 14u});
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 6u, maskedSlot ? IdBody + 15u : IdBody + 16u});
+    m.Op(spv::OpShiftLeftLogical, {IdUlong, IdBody + 7u, IdBody + 6u, IdBody + 13u});
+    m.Op(spv::OpIAdd, {IdUlong, IdBody + 8u, IdBody + 5u, IdBody + 7u});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, IdBody + 9u, IdBody + 8u});
+    m.Op(spv::OpAtomicCompareExchange, {IdUint, IdBody + 10u, IdBody + 9u, IdDeviceScope, IdNoSemantics, IdNoSemantics, IdOne, IdNoSemantics});
+    m.Op(spv::OpAtomicExchange, {IdUint, IdBody + 11u, IdBody + 9u, IdDeviceScope, IdNoSemantics, IdNoSemantics});
+}
+
+void LockTableBaseStore(ScanWords& m) {
+    LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase);
+    m.Op(spv::OpUConvert, {IdUlong, IdBody + 17u, IdBody + 16u});
+    m.Op(spv::OpIAdd, {IdUlong, IdBody + 18u, IdBody + 5u, IdBody + 17u});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, IdBody + 19u, IdBody + 18u});
+    m.Op(spv::OpStore, {IdBody + 19u, IdOne});
+}
+
+void LockTablePastEndStore(ScanWords& m) {
+    LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase);
+    m.Op(spv::OpConstant, {IdUlong, IdBody + 17u, ShaderRecompiler::RuntimeAbi::AtomicLockCount * 4u, 0u});
+    m.Op(spv::OpIAdd, {IdUlong, IdBody + 18u, IdBody + 5u, IdBody + 17u});
+    m.Op(spv::OpConvertUToPtr, {IdUintPointer, IdBody + 19u, IdBody + 18u});
+    m.Op(spv::OpStore, {IdBody + 19u, IdOne});
+}
+
+bool TranslatedLockedImageAtomicStores(std::span<const std::uint32_t> setup, std::uint32_t coordinateRegister) {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Format32_32UInt = 62;
+    constexpr std::uint32_t Type2D = 9;
+    alignas(4096) static std::array<std::uint32_t, 512> texels{};
+    const auto texelAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texels.data()));
+    const std::array<std::uint32_t, 16> userData{
+        0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u,
+        static_cast<std::uint32_t>(texelAddress >> 8u), static_cast<std::uint32_t>((texelAddress >> 40u) & 0xffu) | (Format32_32UInt << 20u) | (3u << 30u), 7u | (7u << 14u), 0xfacu | (Type2D << 28u),
+        0u, 0u, 0u, 0u};
+    std::vector<std::uint32_t> imageAtomic(setup.begin(), setup.end());
+    imageAtomic.insert(imageAtomic.end(), {0xf03c0308u, 0x00020a00u | coordinateRegister, 0xbf810000u});
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::array<std::uint32_t, 6> capabilities{spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityShader};
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Compute, 0x58000u, imageAtomic, 0, {}};
+    request.context.waveSize = 32;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32;
+    request.target.bdaAbiVersion = BdaAbi::Version;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.fragmentShaderBarycentricEnabled = false;
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = false;
+    const auto result = Recompile(request);
+    const auto lockWords = std::ranges::count_if(result.specialization, [](const PipelineSpecializationConstant& constant) { return PipelineSpecialization::IsAtomicLockTable(constant.id); });
+    AgcDriver::Graphics::Require(lockWords == PipelineSpecialization::AtomicLockTableWords, "store scan: a 64-bit image atomic on a 32_32 image without 64-bit image atomics did not take the atomic lock table");
+    return AgcDriver::Graphics::SpirvStoresThroughAddresses(result.spirv.Words());
+}
+
 void RunAddressStoreScanTests() {
     using AgcDriver::Graphics::Require;
     Require(!ScanStores([](ScanWords& m) { HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true); }), "store scan: a store into the heap's miss ring, through the address in its header, was taken for a guest store");
@@ -168,6 +248,18 @@ void RunAddressStoreScanTests() {
         HeapHeaderStore(m, ShaderRecompiler::BindlessImageAbi::HeaderBinding, true);
         m.Op(spv::OpStore, {IdPointer, IdOne});
     }), "store scan: a guest store next to a heap header store was missed");
+    Require(!ScanStores([](ScanWords& m) { LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase); }), "store scan: taking and releasing an atomic lock table word was taken for a guest store");
+    Require(ScanStores([](ScanWords& m) { LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase + ShaderRecompiler::PipelineSpecialization::AtomicLockTableWords); }), "store scan: atomics through an address from other specialization constants were taken for lock table updates");
+    Require(ScanStores([](ScanWords& m) {
+        LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase);
+        m.Op(spv::OpStore, {IdPointer, IdOne});
+    }), "store scan: a guest store under an atomic lock table lock was missed");
+    Require(ScanStores([](ScanWords& m) { LockTableUpdate(m, ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase, false); }), "store scan: atomics through the lock table base plus an unmasked offset were taken for lock table updates");
+    Require(ScanStores(LockTableBaseStore), "store scan: a store through the lock table base plus a guest address was taken for a lock table update");
+    Require(ScanStores(LockTablePastEndStore), "store scan: a store through the lock table base plus a constant past the table's end was taken for a lock table update");
+    const std::array<std::uint32_t, 2> constantTexel{0x7e100285u, 0x7e120280u};
+    Require(!TranslatedLockedImageAtomicStores({}, 0u), "store scan: a translated 64-bit image atomic at a per-lane texel, done under an atomic lock table lock, was taken for a store through guest addresses");
+    Require(!TranslatedLockedImageAtomicStores(constantTexel, 8u), "store scan: a translated 64-bit image atomic at a constant texel, done under an atomic lock table lock, was taken for a store through guest addresses");
     Require(!ScanStores([](ScanWords& m) { m.Op(spv::OpLoad, {IdUint, IdBody, IdPointer}); }), "store scan: a load through a physical pointer was taken for a store");
     Require(!ScanStores([](ScanWords& m) { m.Op(spv::OpAtomicLoad, {IdUint, IdBody, IdPointer, IdDeviceScope, IdNoSemantics}); }), "store scan: an atomic load was taken for a store");
     Require(ScanStores([](ScanWords& m) { m.Op(spv::OpStore, {IdPointer, IdOne}); }), "store scan: a store was missed");
