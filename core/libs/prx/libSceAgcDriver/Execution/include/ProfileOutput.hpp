@@ -144,11 +144,11 @@ private:
 inline std::atomic<ProfileOutput*> createdProfileOutput{nullptr};
 
 inline ProfileOutput& ProfileOutput_nid_no_patch() {
-    static ProfileOutput output([](std::string_view text) {
+    static auto* output = new ProfileOutput([](std::string_view text) {
         if (!log_file::LogFileWriteStreamWhole_nid_no_patch(stderr, text.data(), text.size())) throw std::runtime_error("profile output write failed");
     });
-    createdProfileOutput.store(&output, std::memory_order_release);
-    return output;
+    createdProfileOutput.store(output, std::memory_order_release);
+    return *output;
 }
 
 inline void StopProfileOutput_nid_no_patch() {
