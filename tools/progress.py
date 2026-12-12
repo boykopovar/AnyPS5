@@ -3,6 +3,7 @@ import contextlib
 import errno
 import importlib.util
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -1473,7 +1474,7 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>AnyPS5 progress</title>',
         '<style>body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px}img{max-width:100%}'
-        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:1fr}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
+        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
         '</head><body>',
         "<h1>Progress</h1>",
         '<img src="progress.svg" alt="progress">',
@@ -1504,7 +1505,7 @@ def details(icon, title, column, items):
     if not items:
         return []
     rows = [f"<details>\n<summary>{icon} {len(items)} {title}</summary>\n", f"| {column} | Name |", "| - | - |"]
-    rows += [f"| {group} | `{name}` |" for group, name in sorted(items)[:REPORT_ROWS]]
+    rows += [f"| {group} | `{name}` |" for group, name in heapq.nsmallest(REPORT_ROWS, items)]
     if len(items) > REPORT_ROWS:
         rows.append(f"| ... | {len(items) - REPORT_ROWS} more |")
     return rows + ["\n</details>"]

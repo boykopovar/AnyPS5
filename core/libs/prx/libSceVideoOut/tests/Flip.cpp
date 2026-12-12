@@ -151,7 +151,7 @@ void testLifetime(bool reopen) {
         std::lock_guard lock(replacement->mutex);
         check(replacement->flipStatus.flipPendingNum == 0 && replacement->flipStatus.count == 0, "old request changed new port counters");
     } else {
-        check(expectFailure([&] { sceVideoOutWaitVblank(handle); }).find("closed") != std::string::npos, "closed port accepted a vblank wait");
+        check(sceVideoOutWaitVblank(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "closed port accepted a vblank wait");
     }
     if (reopen) sceVideoOutClose(handle);
     LibcRunShutdown_nid_postfix();
@@ -1419,6 +1419,11 @@ void testEop(bool overlay) {
     attribute.height = 64;
     attribute.pixel_format = 0x8000000000000000ull;
     check(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffer, 1, &attribute, 0, nullptr) == 0, "EOP-test buffer failed to register");
+    VideoOutFlipStatus tokenStatus{};
+    check(sceVideoOutGetFlipStatus(handle, &tokenStatus) == 0 && tokenStatus.flipPendingNum == 0, "the EOP test started with a reserved flip");
+    check(sceVideoOutSubmitEopFlip(handle, VIDEO_OUT_BUFFER_INDEX_BLACK, 1, 0, reinterpret_cast<std::uint32_t*>(1)) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "an EOP flip accepted an unwritable token output");
+    check(sceVideoOutSubmitEopFlip(handle, VIDEO_OUT_BUFFER_INDEX_BLACK, 1, 0, reinterpret_cast<std::uint32_t*>(UINTPTR_MAX - 2)) == VIDEO_OUT_ERROR_INVALID_ADDRESS, "an EOP flip accepted a wrapping token output");
+    check(sceVideoOutGetFlipStatus(handle, &tokenStatus) == 0 && tokenStatus.flipPendingNum == 0, "an EOP flip with an unwritable token reserved a flip");
     alignas(std::uint32_t) std::array<std::byte, 10> output;
     output.fill(std::byte{0x5a});
     constexpr std::int64_t argument = -0x1234567890abcdefLL;
