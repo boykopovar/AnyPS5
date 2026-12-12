@@ -427,6 +427,11 @@ struct RetiredDirectImport {
 };
 #endif
 
+struct UseMark {
+    std::chrono::steady_clock::time_point at;
+    std::uint64_t counter;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -504,6 +509,7 @@ struct HostImports {
     std::uint64_t previousFrameFloor = 0;
     std::uint64_t framesEnded = 0;
     bool mirrorsYield = false;
+    bool lastResort = false;
     std::array<HostImportRequesterCounts, ImportRequesterCount> counts{};
     VkPhysicalDevice reportedDevice = VK_NULL_HANDLE;
     std::chrono::steady_clock::time_point reportedAt{};
@@ -522,6 +528,10 @@ struct HostImports {
     std::uint64_t recentEpoch = std::numeric_limits<std::uint64_t>::max();
     std::size_t recentSize = 0;
     std::size_t recentNext = 0;
+    std::deque<UseMark> useMarks;
+    std::chrono::steady_clock::time_point idleSweptAt{};
+    std::uint64_t idleReleased = 0;
+    std::uint64_t idleReleasedBytes = 0;
 };
 
 HostImports& Imports() {
@@ -2148,6 +2158,7 @@ bool hasFrameHistory(const HostImports& state) {
 
 bool evictable(const HostImports& state, const HostImport& entry) {
     if (pointerHeld(state, entry)) return false;
+    if (state.lastResort) return true;
     if (state.mirrorsYield && mirrorStandsIn(entry)) return true;
     if (!hasFrameHistory(state)) return effectiveUse(state, entry) + ProtectedUses < state.useCounter;
     return effectiveUse(state, entry) < state.previousFrameFloor;
@@ -2168,8 +2179,23 @@ struct MirrorsYield {
     MirrorsYield& operator=(const MirrorsYield&) = delete;
 };
 
+struct LastResort {
+    HostImports& state;
+    explicit LastResort(HostImports& state) : state(state) {
+        state.lastResort = true;
+    }
+    ~LastResort() {
+        state.lastResort = false;
+    }
+    LastResort(const LastResort&) = delete;
+    LastResort& operator=(const LastResort&) = delete;
+};
+
+std::atomic<std::uint64_t> lastResortImports{0};
+std::atomic<std::uint64_t> addressCopyOverflows{0};
+
 bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& refusal, std::uint64_t budget) {
-    return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
+    return !state.lastResort && refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
 void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
@@ -2214,6 +2240,65 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
     }
     rewatchRetired(state, std::move(unwatched));
     return freed;
+}
+
+constexpr std::size_t UseMarkLimit = 1024;
+std::atomic<std::chrono::steady_clock::rep> idleOverride{0};
+
+std::chrono::steady_clock::duration importIdle() {
+    if (const auto set = idleOverride.load(std::memory_order_relaxed); set != 0) return std::chrono::steady_clock::duration(set);
+    static const auto configured = [] {
+        const char* value = std::getenv("APS5_HOST_IMPORT_IDLE_MS");
+        return std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(value != nullptr ? std::strtoull(value, nullptr, 10) : 0u));
+    }();
+    return configured;
+}
+
+void markUses(HostImports& state, std::chrono::steady_clock::time_point now) {
+    const auto keep = std::max<std::chrono::steady_clock::duration>(std::chrono::minutes(1), importIdle()) + std::chrono::seconds(1);
+    const auto every = std::max<std::chrono::steady_clock::duration>(std::chrono::milliseconds(1), keep / UseMarkLimit);
+    if (!state.useMarks.empty() && now - state.useMarks.back().at < every) return;
+    state.useMarks.push_back({now, state.useCounter});
+    while (state.useMarks.size() > 1 && (now - state.useMarks[1].at >= keep || state.useMarks.size() > 2 * UseMarkLimit)) state.useMarks.pop_front();
+}
+
+std::uint64_t usedBy(const HostImports& state, std::chrono::steady_clock::time_point at) {
+    std::uint64_t counter = 0;
+    for (const auto& mark : state.useMarks) {
+        if (mark.at > at) break;
+        counter = mark.counter;
+    }
+    return counter;
+}
+
+bool idleSweepDue(HostImports& state) {
+    const auto idle = importIdle();
+    if (idle <= std::chrono::steady_clock::duration::zero() || !GuestMemory::GpuMutex().HeldByThisThread()) return false;
+    const auto now = std::chrono::steady_clock::now();
+    markUses(state, now);
+    return now - state.idleSweptAt >= std::clamp<std::chrono::steady_clock::duration>(idle / 4, std::chrono::milliseconds(1), std::chrono::seconds(1));
+}
+
+void retireIdleImports(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t begin, std::uint64_t end) {
+    const auto now = std::chrono::steady_clock::now();
+    state.idleSweptAt = now;
+    const auto cutoff = usedBy(state, now - importIdle());
+    if (cutoff == 0) return;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    for (auto it = state.imports.begin(); it != state.imports.end();) {
+        const auto& entry = it->second;
+        if (entry.label || (entry.base < end && begin < entry.base + entry.bytes) || effectiveUse(state, entry) > cutoff || !evictable(state, entry)) {
+            ++it;
+            continue;
+        }
+        const auto next = std::next(it);
+        ++state.idleReleased;
+        state.idleReleasedBytes += entry.pinnedBytes;
+        noteRetiredUnwatched(unwatched, entry, lease);
+        retireImport(context.device, state, it, lease);
+        it = next;
+    }
+    rewatchRetired(state, std::move(unwatched));
 }
 
 std::uint64_t queryPhysicalMemoryBytes() {
@@ -4970,6 +5055,10 @@ std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t l
     return message;
 }
 
+AddressCopyBudgetCounts AddressCopyBudgetCounters() {
+    return {lastResortImports.load(std::memory_order_relaxed), addressCopyOverflows.load(std::memory_order_relaxed)};
+}
+
 MirrorStats MirrorCounters() {
     auto& state = Mirrors();
     std::lock_guard lock(state.mutex);
@@ -5405,6 +5494,11 @@ void NoteHostImportFrame() {
     state.frameFloor = state.useCounter + 1;
     ++state.framesEnded;
     forgetTrapRefusals(state, [&](const auto& refusal) { return state.framesEnded - refusal.second.frame >= TrapRefusalFrames; });
+    markUses(state, std::chrono::steady_clock::now());
+}
+
+void SetHostImportIdle(std::chrono::steady_clock::duration idle) {
+    idleOverride.store(idle.count(), std::memory_order_relaxed);
 }
 
 std::uint64_t HostImportEpoch() {
@@ -5548,7 +5642,7 @@ const char* ImportRequesterName(ImportRequester requester) {
 HostImportCounts HostImportCounters() {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    return {state.imports.size(), state.liveBytes, state.counts, state.growth.size(), state.budgetChecks, retiredPinnedBytes.load(std::memory_order_acquire), state.credited, state.creditedBytes, state.labelBytes};
+    return {state.imports.size(), state.liveBytes, state.counts, state.growth.size(), state.budgetChecks, retiredPinnedBytes.load(std::memory_order_acquire), state.credited, state.creditedBytes, state.labelBytes, state.idleReleased, state.idleReleasedBytes};
 }
 
 std::string FormatHostImportCounts(const HostImportCounts& counts) {
@@ -5582,6 +5676,11 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         char label[64];
         std::snprintf(label, sizeof(label), "; %.1f MiB of label windows", counts.labelBytes / 1048576.0);
         requesters += label;
+    }
+    if (counts.idleReleased != 0) {
+        char idle[96];
+        std::snprintf(idle, sizeof(idle), "; %llu (%.1f MiB) released while idle", static_cast<unsigned long long>(counts.idleReleased), counts.idleReleasedBytes / 1048576.0);
+        requesters += idle;
     }
     return text + requesters;
 }
@@ -5670,12 +5769,14 @@ const HostImport* HostImportFor(const Context& context, std::uint64_t address, s
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
+    const bool sweep = idleSweepDue(state);
     // A hit is only valid while the registry has not changed since the imports were reconciled.
-    if (!importsStale(context, state) || refreshedFromLoggedChanges(context, state)) {
+    if (!sweep && (!importsStale(context, state) || refreshedFromLoggedChanges(context, state))) {
         if (const auto* entry = findImport(state, address, address + bytes)) return entry;
     }
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
+    if (sweep) retireIdleImports(context, state, lease, address, address + bytes);
     return importAccess(context, state, address, address + bytes, lease, requester);
 }
 
@@ -6403,9 +6504,23 @@ void GuestBufferMemory::AcquireRegistered() {
             if (overBudget && copiedBytes + committed > cap) {
                 auto& state = Imports();
                 std::lock_guard lock(state.mutex);
+                bool usedLastResort = false;
                 {
                     const MirrorsYield yield(state, state.buildFloor);
                     entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, true);
+                }
+                if (entry == nullptr) {
+                    const LastResort resort(state);
+                    entry = importAllocation(context, state, range->address, lease, ImportRequester::Build, 0, true);
+                    if (entry != nullptr) {
+                        usedLastResort = true;
+                        lastResortImports.fetch_add(1, std::memory_order_relaxed);
+                        static auto lastResortReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+                        if (std::chrono::steady_clock::now() - lastResortReport > std::chrono::seconds(10)) {
+                            lastResortReport = std::chrono::steady_clock::now();
+                            std::fprintf(stderr, "[gpu] host import budget: 0x%llx+0x%llx imported by evicting imports the current or the previous frame used, as no older import could make room and copying it would pass APS5_ADDRESS_COPY_MAX_MIB (%llu so far)\n", static_cast<unsigned long long>(range->address), static_cast<unsigned long long>(range->bytes), static_cast<unsigned long long>(lastResortImports.load(std::memory_order_relaxed)));
+                        }
+                    }
                 }
                 if (entry != nullptr) {
                     covering = entry;
@@ -6413,7 +6528,7 @@ void GuestBufferMemory::AcquireRegistered() {
                     coveredEnd = entry->base + entry->bytes;
                 }
                 static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
-                if (entry != nullptr && std::chrono::steady_clock::now() - lastReport > std::chrono::seconds(10)) {
+                if (entry != nullptr && !usedLastResort && std::chrono::steady_clock::now() - lastReport > std::chrono::seconds(10)) {
                     lastReport = std::chrono::steady_clock::now();
                     std::fprintf(stderr, "[gpu] host import budget: 0x%llx+0x%llx imported by evicting idle imports, as copying it would pass APS5_ADDRESS_COPY_MAX_MIB\n", static_cast<unsigned long long>(range->address), static_cast<unsigned long long>(range->bytes));
                 }
@@ -6441,9 +6556,12 @@ void GuestBufferMemory::AcquireRegistered() {
             AddressCopyCounters::ThisThread().Count(copied);
         }
         if (const auto overflow = AddressCopyOverflow(std::move(copies), cap); !overflow.empty()) {
-            std::fprintf(stderr, "FATAL: %s\n", overflow.c_str());
-            std::fflush(stderr);
-            std::abort();
+            const auto overflows = addressCopyOverflows.fetch_add(1, std::memory_order_relaxed) + 1;
+            static std::atomic<std::chrono::steady_clock::rep> nextOverflowReport{0};
+            const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+            if (auto due = nextOverflowReport.load(std::memory_order_relaxed); now >= due && nextOverflowReport.compare_exchange_strong(due, now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::seconds(10)).count(), std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[gpu] %s; copied anyway, which is slow (%llu builds past the cap so far)\n", overflow.c_str(), static_cast<unsigned long long>(overflows));
+            }
         }
         lap(timing.importsUs, at);
         if (addressSpaceCacheEnabled()) {

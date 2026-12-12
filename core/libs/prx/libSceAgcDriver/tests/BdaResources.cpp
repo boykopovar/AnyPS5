@@ -17,6 +17,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -28,6 +29,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1754,6 +1756,10 @@ void hostImportReportTests() {
     counts.labelBytes = 3u << 19u;
     const auto labels = FormatHostImportCounts(counts);
     Require(labels == text + "; 1.5 MiB of label windows", "the host import report does not name the label windows: " + labels);
+    counts.idleReleased = 2;
+    counts.idleReleasedBytes = 1u << 20u;
+    const auto idle = FormatHostImportCounts(counts);
+    Require(idle == labels + "; 2 (1.0 MiB) released while idle", "the host import report does not name the idle releases: " + idle);
 }
 
 class PieceWindow {
@@ -5249,6 +5255,104 @@ void RunAddressCopyCapTests(const Context& context, const BdaTestAccess& access,
     std::cout << (remembered ? "an address-based build answered from a remembered budget refusal evicts instead of copying a partly unwatched heap past the cap\n" : "an address-based build serves a partly unwatched heap whose import is over the budget\n");
 }
 
+void RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& access) {
+    constexpr std::size_t block = 65536;
+    constexpr std::size_t heapBytes = 32 * block;
+    constexpr std::size_t idleBytes = 16 * block;
+    constexpr std::size_t busyBytes = block;
+#ifdef _WIN32
+    if (!GuestArena::GuestArenaAvailable_nid_postfix()) {
+        std::cout << "guest arena unavailable: the last-resort import not tested\n";
+        return;
+    }
+#endif
+    struct Piece {
+        void* pointer = nullptr;
+        void* mapping = nullptr;
+        std::size_t allocated = 0;
+        std::size_t bytes = 0;
+    };
+    std::array<Piece, 3> pieces{};
+    for (auto& piece : pieces) {
+        piece.allocated = heapBytes + block;
+#ifdef _WIN32
+        piece.pointer = GuestArena::GuestArenaAllocate_nid_postfix(piece.allocated, block);
+        Require(piece.pointer != nullptr, "cannot allocate the last-resort ranges in the guest arena");
+        GuestArena::GuestArenaCommit_nid_postfix(piece.pointer, piece.allocated, PAGE_READWRITE, piece.allocated);
+        piece.mapping = piece.pointer;
+#else
+        piece.mapping = mmap(nullptr, piece.allocated + block, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(piece.mapping != MAP_FAILED, "cannot map the last-resort ranges");
+        piece.pointer = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(piece.mapping) + block - 1) & ~std::uintptr_t{block - 1});
+#endif
+        std::memset(piece.pointer, 0x5a, piece.allocated);
+    }
+    std::sort(pieces.begin(), pieces.end(), [](const Piece& left, const Piece& right) { return left.pointer < right.pointer; });
+    const std::array<std::size_t, 3> sizes{heapBytes, idleBytes, busyBytes};
+    for (std::size_t index = 0; index < pieces.size(); ++index) pieces[index].bytes = sizes[index];
+    const auto heap = reinterpret_cast<std::uintptr_t>(pieces[0].pointer);
+    const auto idle = reinterpret_cast<std::uintptr_t>(pieces[1].pointer);
+    const auto busy = reinterpret_cast<std::uintptr_t>(pieces[2].pointer);
+    const auto registry = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        for (auto& piece : pieces) {
+            if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, piece.pointer, piece.bytes, true, false, true);
+            else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, piece.pointer);
+        }
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    registry(true);
+    auto importing = context;
+    importing.hostImportAlignment = block;
+    const auto served = [&](const GuestBufferMemory& leased, std::uintptr_t begin, bool bytes) {
+        const auto ranges = leased.AddressRanges();
+        const auto found = std::find_if(ranges.begin(), ranges.end(), [&](const auto& range) { return range.begin == begin; });
+        return found != ranges.end() && found->deviceAddress != 0u && (!bytes || access.addressBytes(found->deviceAddress)[3] == std::byte{0x5a});
+    };
+    SetHostImportBudget(heapBytes + idleBytes + busyBytes - block);
+    Require(HostImportFor(importing, idle, 64) != nullptr && HostImportFor(importing, busy, 64) != nullptr, "the idle and busy ranges were not imported");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(HostImportFor(importing, idle, 64) != nullptr && HostImportFor(importing, busy, 64) != nullptr, "the idle and busy ranges lost their imports");
+    const auto before = AddressCopyBudgetCounters();
+    {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        Require(HostImportCovers(importing, heap, heapBytes), "a build whose copy would pass the cap did not import the heap by evicting imports this frame used");
+        Require(!HostImportCovers(importing, idle, idleBytes) && HostImportCovers(importing, busy, busyBytes), "the last resort did not evict the least recently used import first, or evicted more than the heap needed");
+        Require(AddressCopyBudgetCounters().lastResortImports == before.lastResortImports + 1 && AddressCopyBudgetCounters().overflows == before.overflows, "the last-resort import was not counted, or the build still copied past the cap");
+        Require(served(leased, heap, false), "the heap imported as a last resort is not in the BDA table");
+        leased.WriteBack();
+    }
+    ClearHostImports(importing.device);
+    SetHostImportBudget(8 * block);
+    {
+        GuestBufferMemory leased(importing);
+        leased.AcquireRegistered();
+        leased.Upload(true);
+        Require(!HostImportCovers(importing, heap, heapBytes), "a heap larger than the whole budget was imported");
+        Require(AddressCopyBudgetCounters().overflows == before.overflows + 1, "a build that copies past the cap was not counted");
+        Require(served(leased, heap, true), "a heap copied past the cap is not served");
+        leased.WriteBack();
+    }
+    SetHostImportBudget(0);
+    registry(false);
+    ClearImageMirrors(importing.device);
+    ClearHostImports(importing.device);
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    for (const auto& piece : pieces) {
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(piece.pointer, piece.allocated);
+        GuestArena::GuestArenaRelease_nid_postfix(piece.pointer, piece.allocated);
+#else
+        munmap(piece.mapping, piece.allocated + block);
+#endif
+    }
+    std::cout << "a build under a full import budget evicts imports this frame used before copying past the cap, and copies past it instead of stopping\n";
+}
+
 void RunAddressCopyCapMirrorTests(const Context& context, const BdaTestAccess& access, int frames) {
     constexpr std::size_t block = 65536;
     constexpr std::size_t unwatchedBytes = 32 * block;
@@ -5937,6 +6041,98 @@ void RunHostImportValidityTests(const Context& context, const BdaTestAccess& acc
     importValidityGrowthBoundTests(context);
     importValidityCachedBudgetTests(context);
     std::cout << "host imports stay while their ranges are unchanged and retire when their backing changes\n";
+}
+
+namespace {
+
+struct IdleImportBlocks {
+    static constexpr std::size_t Bytes = 65536;
+    Context importing;
+    std::array<void*, 3> blocks{};
+    std::array<std::uintptr_t, 3> at{};
+
+    explicit IdleImportBlocks(const Context& context) : importing(context) {
+        ClearHostImports(context.device);
+        importing.hostImportAlignment = Bytes;
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            blocks[index] = ::operator new(Bytes, std::align_val_t{Bytes});
+            at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
+            Change(index, true);
+        }
+    }
+    IdleImportBlocks(const IdleImportBlocks&) = delete;
+    IdleImportBlocks& operator=(const IdleImportBlocks&) = delete;
+    ~IdleImportBlocks() {
+        for (std::size_t index = 0; index < blocks.size(); ++index) {
+            if (blocks[index] != nullptr) Change(index, false);
+        }
+        for (auto* block : blocks) ::operator delete(block, std::align_val_t{Bytes});
+    }
+
+    void Change(std::size_t index, bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, blocks[index], Bytes, true, false, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, blocks[index]);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    }
+
+    std::uint64_t Use(std::size_t index) {
+        GuestBufferMemory leased(importing);
+        leased.AddReadable(at[index], 32);
+        leased.Upload(false);
+        leased.WriteBack();
+        return HostImportSerial(importing, at[index], 16, false);
+    }
+
+    bool LookUnderGpuLock(std::size_t index) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return HostImportFor(importing, at[index], 16) != nullptr;
+    }
+
+    bool Covers(std::size_t index) const {
+        return HostImportCovers(importing, at[index], 16);
+    }
+};
+
+constexpr auto IdlePause = std::chrono::milliseconds(150);
+
+}
+
+void RunHostImportIdleTests(const Context& context) {
+    IdleImportBlocks fixture(context);
+    const auto first = fixture.Use(0);
+    Require(first != 0 && fixture.Use(1) != 0, "the idle release fixture did not import its ranges");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    std::this_thread::sleep_for(IdlePause);
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1), "the idle release fixture lost the import in use");
+    Require(fixture.Covers(0) && HostImportSerial(fixture.importing, fixture.at[0], 16, false) == first, "an import was released while no idle time was set");
+    const auto idleBefore = HostImportCounters().idleReleased;
+    const auto idleBytesBefore = HostImportCounters().idleReleasedBytes;
+    SetHostImportIdle(std::chrono::milliseconds(50));
+    const auto proof = HostImportsIdentity(fixture.importing);
+    const auto live = HostImportLiveBytes();
+    Require(fixture.LookUnderGpuLock(1), "the import in use was not found at the idle sweep");
+    Require(!fixture.Covers(0) && fixture.Covers(1), "an import unused for longer than the idle time was kept, or the import in use was released");
+    const auto after = HostImportCounters();
+    Require(HostImportLiveBytes() == live - IdleImportBlocks::Bytes && after.idleReleased == idleBefore + 1 && after.idleReleasedBytes == idleBytesBefore + IdleImportBlocks::Bytes, "the idle release did not count the released import and its bytes");
+    Require(!HostImportsUnchanged(fixture.importing, proof), "an idle release left a proof of the earlier imports valid");
+    Require(fixture.Use(2) != 0, "the import used in this frame was not made");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.LookUnderGpuLock(1) && fixture.Covers(2), "an import used in this frame was released before the idle time elapsed");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.Use(1) != 0 && fixture.LookUnderGpuLock(1) && fixture.Covers(2), "an import used in this frame was released for its idle time");
+    NoteHostImportFrame();
+    NoteHostImportFrame();
+    Require(fixture.Use(1) != 0, "the import in use was lost at a frame end");
+    std::this_thread::sleep_for(IdlePause);
+    Require(fixture.LookUnderGpuLock(1) && !fixture.Covers(2), "an import idle for two frames and the idle time was kept");
+    const auto again = fixture.Use(0);
+    Require(again != 0 && again != first && fixture.Covers(0), "a released range used again was not imported again");
+    SetHostImportIdle(std::chrono::steady_clock::duration::zero());
+    std::cout << "host imports unused for the idle time are released and imported again when used\n";
 }
 
 void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
