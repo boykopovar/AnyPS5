@@ -1,11 +1,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "CacheFileLock.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <mbedtls/sha256.h>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -202,6 +206,15 @@ const char* fieldName(std::uint32_t tag) {
         case PipelineInputField::Target: return "target";
         case PipelineInputField::Context: return "context";
         case PipelineInputField::ImageViews: return "image views";
+        case PipelineInputField::ShaderSha256: return "shader SHA-256";
+        case PipelineInputField::GuestAbi: return "guest ABI";
+        case PipelineInputField::EntryOffset: return "entry offset";
+        case PipelineInputField::GuestIsa: return "guest ISA";
+        case PipelineInputField::ShaderSource: return "shader source";
+        case PipelineInputField::LinkedShaders: return "linked shaders";
+        case PipelineInputField::FixedPushSlots: return "fixed push slots";
+        case PipelineInputField::GraphicsStages: return "graphics stages";
+        case PipelineInputField::GraphicsRecipe: return "graphics recipe";
     }
     return "unknown";
 }
@@ -210,11 +223,39 @@ std::span<const PipelineInputField> fieldsOf(PipelineInputKind kind) {
     using enum PipelineInputField;
     static constexpr std::array request{Id, Stage, Switches, Target, Context, ImageViews, Request, Output, Build};
     static constexpr std::array compute{Id, RequestId, PushConstants, Output};
+    static constexpr std::array portable{Id, Stage, ShaderSha256, GuestAbi, EntryOffset, PushConstants, GuestIsa, Request};
+    static constexpr std::array stage{Id, Stage, ShaderSource, ShaderSha256, GuestAbi, EntryOffset, GuestIsa, FixedPushSlots, LinkedShaders, Request};
+    static constexpr std::array graphics{Id, GraphicsStages, GraphicsRecipe};
     switch (kind) {
         case PipelineInputKind::Request: return request;
         case PipelineInputKind::Compute: return compute;
+        case PipelineInputKind::PortableCompute: return portable;
+        case PipelineInputKind::PortableStage: return stage;
+        case PipelineInputKind::PortableGraphics: return graphics;
     }
     return {};
+}
+
+std::span<const PipelineInputField> optionalFieldsOf(PipelineInputKind kind) {
+    using enum PipelineInputField;
+    static constexpr std::array output{Output};
+    switch (kind) {
+        case PipelineInputKind::PortableCompute:
+        case PipelineInputKind::PortableStage: return output;
+        default: return {};
+    }
+}
+
+bool knownKind(std::uint32_t kind) {
+    switch (static_cast<PipelineInputKind>(kind)) {
+        case PipelineInputKind::Request:
+        case PipelineInputKind::Compute:
+        case PipelineInputKind::PortableCompute:
+        case PipelineInputKind::PortableStage:
+        case PipelineInputKind::PortableGraphics:
+            return true;
+    }
+    return false;
 }
 
 using Fields = std::map<std::uint32_t, std::span<const std::byte>>;
@@ -232,8 +273,10 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
         position += static_cast<std::size_t>(header.bytes);
     }
     const auto known = fieldsOf(kind);
+    const auto optional = optionalFieldsOf(kind);
     for (const auto& [tag, bytes] : fields) {
-        if (std::ranges::find(known, static_cast<PipelineInputField>(tag)) == known.end()) return "incompatible: unknown field " + std::to_string(tag);
+        if (std::ranges::find(known, static_cast<PipelineInputField>(tag)) == known.end() &&
+            std::ranges::find(optional, static_cast<PipelineInputField>(tag)) == optional.end()) return "incompatible: unknown field " + std::to_string(tag);
     }
     for (const auto field : known) {
         if (!fields.contains(static_cast<std::uint32_t>(field))) return std::string("incompatible: input missing: ") + fieldName(static_cast<std::uint32_t>(field));
@@ -242,7 +285,7 @@ std::string parseFields(std::span<const std::byte> payload, PipelineInputKind ki
 }
 
 std::string recordProblem(const RecordHeader& record) {
-    if (record.kind < static_cast<std::uint32_t>(PipelineInputKind::Request) || record.kind > static_cast<std::uint32_t>(PipelineInputKind::Compute)) return "incompatible: unknown record kind " + std::to_string(record.kind);
+    if (!knownKind(record.kind)) return "incompatible: unknown record kind " + std::to_string(record.kind);
     if (record.version < PipelineInputsMinimumRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " below minimum " + std::to_string(PipelineInputsMinimumRecordVersion);
     if (record.version > PipelineInputsRecordVersion) return "incompatible: record version " + std::to_string(record.version) + " above this build's " + std::to_string(PipelineInputsRecordVersion);
     return {};
@@ -401,6 +444,612 @@ PipelineInputId requestIdOver(std::string_view text, const PipelineInputRequest&
     return hashId(bytes.out, 0x5049524551000002ull);
 }
 
+PipelineInputId portableId(const PortableComputeInput& input) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(input.stage)).Raw(input.shaderSha256).Raw(input.guestAbi)
+         .Raw(input.entryOffset).Raw(std::uint8_t{input.pushConstants}).Raw(std::uint8_t{input.gcnGuest});
+    bytes.Span(std::as_bytes(std::span(input.request)));
+    return hashId(bytes.out, 0x5049504300000001ull);
+}
+
+using Stage = ShaderRecompiler::ShaderStage;
+using Binary = ShaderRecompiler::ShaderBinary;
+
+bool graphicsStage(Stage stage) {
+    return stage >= Stage::Vertex && stage <= Stage::Mesh && stage != Stage::Local;
+}
+
+bool validSource(PortableShaderSource source, const PipelineShaderSha256& digest) {
+    return source <= PortableShaderSource::StencilCopyMsaa &&
+        (source == PortableShaderSource::Registered) == (digest != PipelineShaderSha256{});
+}
+
+bool validAbi(PortableShaderSource source, const PipelineShaderSha256& guestAbi) {
+    return source == PortableShaderSource::Registered || guestAbi == PipelineShaderSha256{};
+}
+
+bool validLinkedRef(const PortableLinkedShaderRef& ref) {
+    return validSource(ref.shaderSource, ref.shaderSha256) && validAbi(ref.shaderSource, ref.guestAbi) &&
+        ref.entryOffset % 4 == 0 && ref.wordCount != 0;
+}
+
+std::vector<std::byte> encodeLinked(std::span<const PortableLinkedShaderRef> linked) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(linked.size()));
+    for (const auto& shader : linked) {
+        bytes.Raw(shader.shaderSource).Raw(shader.shaderSha256).Raw(shader.entryOffset).Raw(shader.wordCount);
+        if (shader.shaderSource == PortableShaderSource::Registered) bytes.Raw(shader.guestAbi);
+    }
+    return std::move(bytes.out);
+}
+
+bool decodeLinked(std::span<const std::byte> bytes, std::vector<PortableLinkedShaderRef>& shaders) {
+    shaders.clear();
+    Cursor cursor(bytes);
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count > 64) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        PortableLinkedShaderRef ref{};
+        ref.shaderSource = cursor.Raw<PortableShaderSource>();
+        ref.shaderSha256 = cursor.Raw<PipelineShaderSha256>();
+        ref.entryOffset = cursor.Raw<std::uint32_t>();
+        ref.wordCount = cursor.Raw<std::uint32_t>();
+        if (cursor.Ok() && ref.shaderSource == PortableShaderSource::Registered) ref.guestAbi = cursor.Raw<PipelineShaderSha256>();
+        if (!cursor.Ok() || !validLinkedRef(ref)) return false;
+        shaders.push_back(ref);
+    }
+    return cursor.Done();
+}
+
+std::vector<std::byte> encodeStages(std::span<const PortableGraphicsStageRef> stages) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(stages.size()));
+    for (const auto& stage : stages) bytes.Raw(static_cast<std::uint32_t>(stage.stage)).Id(stage.stageInputId).Raw(stage.pushConstantOffset);
+    return std::move(bytes.out);
+}
+
+bool decodeStages(std::span<const std::byte> bytes, std::vector<PortableGraphicsStageRef>& stages) {
+    stages.clear();
+    Cursor cursor(bytes);
+    const auto count = cursor.Raw<std::uint32_t>();
+    if (!cursor.Ok() || count == 0 || count > 6) return false;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto rawStage = cursor.Raw<std::uint32_t>();
+        if (!cursor.Ok() || rawStage > static_cast<std::uint32_t>(Stage::Mesh) || !graphicsStage(static_cast<Stage>(rawStage))) return false;
+        const auto id = cursor.Id();
+        const auto offset = cursor.Raw<std::uint32_t>();
+        if (!cursor.Ok()) return false;
+        stages.push_back({static_cast<Stage>(rawStage), id, offset});
+    }
+    return cursor.Done();
+}
+
+PipelineInputId portableId(const PortableStageInput& input) {
+    Bytes bytes;
+    bytes.Raw(static_cast<std::uint32_t>(input.stage)).Raw(input.shaderSource).Raw(input.shaderSha256).Raw(input.guestAbi)
+         .Raw(input.entryOffset).Raw(std::uint8_t{input.fixedPushSlots}).Raw(std::uint8_t{input.gcnGuest});
+    bytes.Span(encodeLinked(input.linkedShaders)).Span(std::as_bytes(std::span(input.request)));
+    return hashId(bytes.out, 0x5049505300000001ull);
+}
+
+PipelineInputId portableId(const PortableGraphicsRecipe& input) {
+    Bytes bytes;
+    bytes.Span(encodeStages(input.stages)).Span(input.recipeBytes);
+    return hashId(bytes.out, 0x5049504700000001ull);
+}
+
+bool rangeOverlaps(const ShaderRecompiler::MemoryRegion& region, std::uint64_t address, std::size_t size) {
+    if (region.bytes.size() > std::numeric_limits<std::uint64_t>::max() - region.guestAddress ||
+        size > std::numeric_limits<std::uint64_t>::max() - address) return true;
+    return size != 0 && !region.bytes.empty() && address < region.guestAddress + region.bytes.size() && region.guestAddress < address + size;
+}
+
+bool memoryOverlaps(ShaderRecompiler::MemoryRegionView memory, const Binary& shader) {
+    for (const auto& region : memory) {
+        if (rangeOverlaps(region, shader.codeAddress, shader.code.size_bytes()) ||
+            rangeOverlaps(region, shader.headerAddress, shader.header.size())) return true;
+    }
+    return false;
+}
+
+void checkMemory(ShaderRecompiler::MemoryRegionView memory, const Binary& shader, const char* message) {
+    if (memoryOverlaps(memory, shader)) throw std::runtime_error(message);
+}
+
+bool supportedStageRequest(const ShaderRecompiler::RecompileRequest& request) {
+    return graphicsStage(request.shader.stage) && request.graphics && !request.context.compute &&
+        request.context.splitState.empty() && request.context.linkedCallFallbacks.empty() &&
+        !request.graphics->emulateBarycentrics && request.graphics->linkedPrograms.size() <= 64 &&
+        (request.context.waveSize == 32 || request.context.waveSize == 64);
+}
+
+bool emptyBinary(const Binary& binary) {
+    return binary.codeAddress == 0 && binary.code.empty() && binary.headerAddress == 0 && binary.header.empty();
+}
+
+std::uint32_t entryOffset(const Binary& request, const Binary& local) {
+    const auto offset = request.codeAddress - local.codeAddress;
+    if (request.stage != local.stage || request.codeAddress < local.codeAddress || offset > UINT32_MAX ||
+        offset % 4 != 0 || offset >= local.code.size_bytes() || request.code.empty() ||
+        request.code.size_bytes() > local.code.size_bytes() - offset ||
+        !std::ranges::equal(request.code, local.code.subspan(offset / 4, request.code.size())) ||
+        request.headerAddress != local.headerAddress || !std::ranges::equal(request.header, local.header)) {
+        throw std::runtime_error("portable stage request does not match the local shader");
+    }
+    return static_cast<std::uint32_t>(offset);
+}
+
+bool makeShaderSlice(const PortableLocalShader& local, const PortableLinkedShaderRef& ref, Stage stage, Binary& out) {
+    auto binary = local.binary;
+    if (!validSource(ref.shaderSource, ref.shaderSha256) || local.source != ref.shaderSource ||
+        local.digest != ref.shaderSha256 || binary.stage != stage ||
+        ref.entryOffset % 4 != 0 || ref.entryOffset >= binary.code.size_bytes() ||
+        ref.entryOffset > UINT64_MAX - binary.codeAddress ||
+        ref.wordCount > binary.code.size() - ref.entryOffset / 4) return false;
+    binary.codeAddress += ref.entryOffset;
+    binary.code = binary.code.subspan(ref.entryOffset / 4, ref.wordCount == 0 ? std::dynamic_extent : ref.wordCount);
+    out = binary;
+    return true;
+}
+
+bool validGraphicsRecipe(const GraphicsPipelineRecipe& recipe, std::span<const PortableGraphicsStageRef> refs) {
+    if (refs.empty() || refs.size() > 6 || recipe.stages.size() != refs.size() || recipe.state.tessellationCapture != nullptr) return false;
+    std::set<Stage> stages;
+    for (std::size_t i = 0; i < refs.size(); ++i) {
+        const auto& stage = recipe.stages[i];
+        const auto& ref = refs[i];
+        if (stage.generated || GeneratedPipelineStage(recipe.state, stage.stage) || !graphicsStage(stage.stage) ||
+            !stages.insert(stage.stage).second || ref.stage != stage.stage ||
+            ref.stageInputId == PipelineInputId{} || ref.pushConstantOffset != stage.pushConstantOffset) return false;
+    }
+    return true;
+}
+
+void applyLocalTarget(ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::SpirvTarget& target) {
+    request.target = target;
+    request.context.convertedSamples = false;
+    request.context.layerRowSamples = false;
+}
+
+std::string decodePortableCompute(const PipelineInputId& id, const Fields& fields, PortableComputeInput& input) {
+    using enum PipelineInputField;
+    input = PortableComputeInput{};
+    input.id = id;
+    std::uint32_t stage = 0;
+    std::uint8_t push = 0, gcn = 0;
+    if (!readRaw(at(fields, Stage), stage) || stage != static_cast<std::uint32_t>(input.stage) ||
+        !readRaw(at(fields, ShaderSha256), input.shaderSha256) || !readRaw(at(fields, GuestAbi), input.guestAbi) ||
+        !readRaw(at(fields, EntryOffset), input.entryOffset) || input.entryOffset % 4 != 0 ||
+        !readRaw(at(fields, PushConstants), push) || push > 1 ||
+        !readRaw(at(fields, GuestIsa), gcn) || gcn > 1) return "unreadable: malformed portable compute fields";
+    input.pushConstants = push != 0;
+    input.gcnGuest = gcn != 0;
+    if (const auto output = fields.find(static_cast<std::uint32_t>(Output)); output != fields.end() &&
+        !readIdentity(output->second, input.output)) return "unreadable: malformed portable compute output";
+    if (!expandRequest(at(fields, Request), input.request)) return "unreadable: request does not decompress";
+    if (portableId(input) != id) return "unreadable: input id mismatch";
+    return {};
+}
+
+std::string decodePortableStage(const PipelineInputId& id, const Fields& fields, PortableStageInput& input) {
+    using enum PipelineInputField;
+    input = PortableStageInput{};
+    input.id = id;
+    std::uint32_t stage = 0;
+    std::uint8_t fixed = 0, gcn = 0;
+    if (!readRaw(at(fields, Stage), stage) || stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh) ||
+        !readRaw(at(fields, ShaderSource), input.shaderSource) ||
+        !readRaw(at(fields, ShaderSha256), input.shaderSha256) || !validSource(input.shaderSource, input.shaderSha256) ||
+        !readRaw(at(fields, GuestAbi), input.guestAbi) ||
+        !validAbi(input.shaderSource, input.guestAbi) ||
+        !readRaw(at(fields, EntryOffset), input.entryOffset) || input.entryOffset % 4 != 0 ||
+        !readRaw(at(fields, FixedPushSlots), fixed) || fixed > 1 ||
+        !readRaw(at(fields, GuestIsa), gcn) || gcn > 1 ||
+        !decodeLinked(at(fields, LinkedShaders), input.linkedShaders)) return "unreadable: malformed portable stage fields";
+    input.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
+    if (!graphicsStage(input.stage)) return "unreadable: malformed graphics stage";
+    input.fixedPushSlots = fixed != 0;
+    input.gcnGuest = gcn != 0;
+    if (const auto output = fields.find(static_cast<std::uint32_t>(Output)); output != fields.end() &&
+        !readIdentity(output->second, input.output)) return "unreadable: malformed portable stage output";
+    if (!expandRequest(at(fields, Request), input.request)) return "unreadable: request does not decompress";
+    if (portableId(input) != id) return "unreadable: input id mismatch";
+    return {};
+}
+
+std::string decodePortableGraphics(const PipelineInputId& id, const Fields& fields, PortableGraphicsRecipe& input) {
+    input = PortableGraphicsRecipe{};
+    input.id = id;
+    if (!decodeStages(at(fields, PipelineInputField::GraphicsStages), input.stages)) return "unreadable: malformed graphics stages";
+    const auto bytes = at(fields, PipelineInputField::GraphicsRecipe);
+    if (bytes.size() > MaxRetainedRequestBytes) return "unreadable: decoded pipeline input requests exceed 512 MiB";
+    input.recipeBytes.assign(bytes.begin(), bytes.end());
+    if (portableId(input) != id) return "unreadable: input id mismatch";
+    if (!ResolvePortableGraphicsRecipe(input).has_value()) return "unreadable: malformed portable graphics recipe";
+    return {};
+}
+
+bool readablePortableRecord(PipelineInputKind kind, const Fields& fields, const PipelineInputId& id) {
+    if (kind == PipelineInputKind::PortableCompute) {
+        PortableComputeInput input;
+        return decodePortableCompute(id, fields, input).empty();
+    }
+    if (kind == PipelineInputKind::PortableStage) {
+        PortableStageInput input;
+        return decodePortableStage(id, fields, input).empty();
+    }
+    if (kind == PipelineInputKind::PortableGraphics) {
+        PortableGraphicsRecipe input;
+        return decodePortableGraphics(id, fields, input).empty();
+    }
+    return false;
+}
+
+struct PendingPortableRecord {
+    PipelineInputKind kind{};
+    PipelineInputId id{};
+    std::vector<std::byte> encoded;
+};
+
+std::size_t appendPortableBatch(const std::filesystem::path& path, std::span<const PendingPortableRecord> records) {
+    if (records.empty()) return 0;
+    std::set<std::pair<PipelineInputKind, PipelineInputId>> wanted;
+    for (const auto& record : records) wanted.emplace(record.kind, record.id);
+
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::runtime_error(error.message());
+#else
+    const auto& native = path;
+#endif
+    auto lockPath = native;
+    lockPath += ".lock";
+    const CacheFileLock lock(lockPath);
+    if (!lock.Held()) throw std::runtime_error("cannot lock portable pipeline inputs");
+    std::set<std::pair<PipelineInputKind, PipelineInputId>> existing;
+    const auto scan = scanFile(native, 0, [&](const ScannedRecord& record) {
+        if (!recordProblem(record.header).empty()) return;
+        const auto kind = static_cast<PipelineInputKind>(record.header.kind);
+        if (kind != PipelineInputKind::PortableCompute &&
+            kind != PipelineInputKind::PortableStage &&
+            kind != PipelineInputKind::PortableGraphics) return;
+        Fields fields;
+        PipelineInputId id{};
+        if (!parseFields(record.payload, kind, fields).empty() ||
+            !readId(at(fields, PipelineInputField::Id), id)) return;
+        const std::pair key{kind, id};
+        if (!wanted.contains(key) || existing.contains(key)) return;
+        if (readablePortableRecord(kind, fields, id)) existing.insert(key);
+    });
+    if (scan.present && (!scan.headerValid || scan.validBytes != scan.size)) throw std::runtime_error("cannot extend a damaged pipeline inputs file");
+
+    std::vector<std::size_t> writeIndices;
+    writeIndices.reserve(records.size());
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        if (existing.emplace(records[i].kind, records[i].id).second) writeIndices.push_back(i);
+    }
+    if (writeIndices.empty()) return 0;
+
+    auto temporary = native;
+    temporary += ".tmp";
+    try {
+        std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+        out.exceptions(std::ios::badbit | std::ios::failbit);
+        const auto append = [&](std::span<const std::byte> bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        if (scan.present) {
+            std::ifstream previous(native, std::ios::binary);
+            if (!previous) throw std::runtime_error("cannot read previous pipeline inputs");
+            out << previous.rdbuf();
+            if (previous.bad() || static_cast<std::uint64_t>(out.tellp()) != scan.size) throw std::runtime_error("cannot copy previous pipeline inputs");
+        } else {
+            append(EncodePipelineInputsHeader());
+        }
+        for (const auto index : writeIndices) append(records[index].encoded);
+        out.close();
+        std::filesystem::rename(temporary, native);
+    } catch (...) {
+        std::filesystem::remove(temporary, error);
+        throw;
+    }
+    return writeIndices.size();
+}
+
+}
+
+PipelineShaderSha256 ShaderCodeSha256(std::span<const std::uint32_t> code) {
+    static_assert(std::endian::native == std::endian::little);
+    const auto bytes = std::as_bytes(code);
+    PipelineShaderSha256 sha{};
+    if (mbedtls_sha256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), sha.data(), 0) != 0) {
+        throw std::runtime_error("could not hash shader words");
+    }
+    return sha;
+}
+
+ShaderRecompiler::DeserializedRequest DecodePipelineInputForTarget(
+        const PipelineInputRequest& input, const ShaderRecompiler::SpirvTarget& target) {
+    if (PipelineRequestInputId(input) != input.id) throw std::runtime_error("pipeline input ID mismatch");
+    auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+    if (decoded.request.shader.stage != input.stage) throw std::runtime_error("pipeline input stage mismatch");
+    applyLocalTarget(decoded.request, target);
+    return decoded;
+}
+
+PortableComputeInput MakePortableComputeInput(const ShaderRecompiler::RecompileRequest& request,
+        const ShaderRecompiler::ShaderBinary& registered, const PipelineShaderSha256& guestAbi, bool pushConstants, bool gcnGuest,
+        ShaderRecompiler::PipelineIdentity output) {
+    using ShaderRecompiler::ShaderStage;
+    if (registered.stage != ShaderStage::Compute || request.shader.stage != registered.stage || request.graphics ||
+        !request.context.compute || request.context.vertex || request.context.pixel ||
+        !request.context.splitState.empty() || !request.context.linkedCallFallbacks.empty() ||
+        (request.context.waveSize != 32 && request.context.waveSize != 64) ||
+        request.shader.codeAddress < registered.codeAddress) throw std::runtime_error("unsupported portable compute request");
+    const auto offset = request.shader.codeAddress - registered.codeAddress;
+    if (offset >= registered.code.size_bytes() || offset % sizeof(std::uint32_t) != 0 ||
+        offset > std::numeric_limits<std::uint32_t>::max() || request.shader.code.data() != registered.code.data() + offset / 4 ||
+        request.shader.code.size_bytes() != registered.code.size_bytes() - offset ||
+        request.shader.headerAddress != registered.headerAddress || request.shader.header.data() != registered.header.data() ||
+        request.shader.header.size() != registered.header.size()) throw std::runtime_error("request does not match the registered shader");
+    checkMemory(request.context.memory, registered, "portable compute memory overlaps the shader");
+    auto stripped = request;
+    stripped.shader = {registered.stage, 0, {}, 0, {}};
+    applyLocalTarget(stripped, {});
+    stripped.useCache = true;
+    PortableComputeInput input;
+    input.shaderSha256 = ShaderCodeSha256(registered.code);
+    input.guestAbi = guestAbi;
+    input.entryOffset = static_cast<std::uint32_t>(offset);
+    input.pushConstants = pushConstants;
+    input.gcnGuest = gcnGuest;
+    input.request = ShaderRecompiler::RequestSerializer{}.Serialize(stripped);
+    input.id = portableId(input);
+    input.output = output;
+    return input;
+}
+
+PortableResolveResult ResolvePortableComputeInput(const PortableComputeInput& input,
+        const PortableLocalShader* local, const ShaderRecompiler::SpirvTarget& target, bool gcnGuest) {
+    if (local == nullptr) return {PortableResolveStatus::MissingShader, std::nullopt};
+    if (input.stage != ShaderRecompiler::ShaderStage::Compute) return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    if (input.gcnGuest != gcnGuest) return {PortableResolveStatus::IsaMismatch, std::nullopt};
+    Binary resolvedBinary;
+    if (!makeShaderSlice(*local, {PortableShaderSource::Registered, input.shaderSha256, input.entryOffset, 0, input.guestAbi}, input.stage, resolvedBinary)) {
+        return {PortableResolveStatus::ShaderMismatch, std::nullopt};
+    }
+    if (input.guestAbi != local->guestAbi) return {PortableResolveStatus::AbiMismatch, std::nullopt};
+
+    ShaderRecompiler::DeserializedRequest decoded;
+    try {
+        decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+    } catch (const std::exception&) {
+        return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    }
+    auto& request = decoded.request;
+    if (request.shader.stage != input.stage || !emptyBinary(request.shader) || request.graphics || !request.context.compute ||
+        request.context.pixel || request.context.vertex || !request.context.splitState.empty() ||
+        !request.context.linkedCallFallbacks.empty() || (request.context.waveSize != 32 && request.context.waveSize != 64) ||
+        memoryOverlaps(request.context.memory, local->binary) || portableId(input) != input.id) {
+        return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    }
+    request.shader = resolvedBinary;
+    applyLocalTarget(request, target);
+    request.useCache = true;
+    return {PortableResolveStatus::Resolved, std::move(decoded)};
+}
+
+std::vector<std::byte> EncodePortableComputeInput(const PortableComputeInput& input) {
+    using enum PipelineInputField;
+    std::vector<std::pair<std::uint32_t, std::vector<std::byte>>> fields{
+        {static_cast<std::uint32_t>(Id), idBytes(input.id)},
+        {static_cast<std::uint32_t>(Stage), rawBytes(static_cast<std::uint32_t>(input.stage))},
+        {static_cast<std::uint32_t>(ShaderSha256), rawBytes(input.shaderSha256)},
+        {static_cast<std::uint32_t>(GuestAbi), rawBytes(input.guestAbi)},
+        {static_cast<std::uint32_t>(EntryOffset), rawBytes(input.entryOffset)},
+        {static_cast<std::uint32_t>(PushConstants), rawBytes(std::uint8_t{input.pushConstants})},
+        {static_cast<std::uint32_t>(GuestIsa), rawBytes(std::uint8_t{input.gcnGuest})},
+        {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
+    };
+    if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
+    return EncodePipelineInputRecord(PipelineInputKind::PortableCompute, PipelineInputsRecordVersion, fields);
+}
+
+bool AppendPortableComputeInput(const std::filesystem::path& path, const PortableComputeInput& input) {
+    return AppendPortableInputs(path, std::span{&input, 1}) == 1;
+}
+
+PortableStageInput MakePortableStageInput(const ShaderRecompiler::RecompileRequest& request,
+        const PortableLocalShader& primary, std::span<const PortableLocalShader> linked, bool gcnGuest,
+        ShaderRecompiler::PipelineIdentity output) {
+    if (!supportedStageRequest(request) || linked.size() != request.graphics->linkedPrograms.size() ||
+        !validSource(primary.source, primary.digest) || !validAbi(primary.source, primary.guestAbi)) {
+        throw std::runtime_error("unsupported portable stage request");
+    }
+    PortableStageInput input;
+    input.stage = request.shader.stage;
+    input.shaderSource = primary.source;
+    input.shaderSha256 = primary.digest;
+    input.guestAbi = primary.guestAbi;
+    input.entryOffset = entryOffset(request.shader, primary.binary);
+    if (request.shader.code.size_bytes() != primary.binary.code.size_bytes() - input.entryOffset) {
+        throw std::runtime_error("portable stage primary shader is not a registered suffix");
+    }
+    input.gcnGuest = gcnGuest;
+    input.fixedPushSlots = request.target.fixedPushSlots;
+    checkMemory(request.context.memory, primary.binary, "portable stage memory overlaps a shader");
+    auto stripped = request;
+    stripped.shader = {input.stage, 0, {}, 0, {}};
+    std::vector<ShaderRecompiler::LinkedProgram> programs(request.graphics->linkedPrograms.begin(), request.graphics->linkedPrograms.end());
+    for (std::size_t i = 0; i < linked.size(); ++i) {
+        const auto& local = linked[i];
+        auto& binary = programs[i].binary;
+        if (!validSource(local.source, local.digest) || !validAbi(local.source, local.guestAbi) ||
+            binary.code.size() > UINT32_MAX) throw std::runtime_error("invalid portable linked shader");
+        checkMemory(request.context.memory, local.binary, "portable stage memory overlaps a shader");
+        input.linkedShaders.push_back({local.source, local.digest, entryOffset(binary, local.binary),
+            static_cast<std::uint32_t>(binary.code.size()),
+            local.source == PortableShaderSource::Registered ? local.guestAbi : PipelineShaderSha256{}});
+        binary = {binary.stage, 0, {}, 0, {}};
+    }
+    stripped.graphics->draw.indexAddress = 0;
+    stripped.graphics->linkedPrograms = programs;
+    applyLocalTarget(stripped, {});
+    stripped.useCache = true;
+    input.request = ShaderRecompiler::RequestSerializer{}.Serialize(stripped);
+    input.id = portableId(input);
+    input.output = output;
+    return input;
+}
+
+PortableResolveResult ResolvePortableStageInput(const PortableStageInput& input,
+        const PortableLocalShader* primary, std::span<const PortableLocalShader* const> linked,
+        const ShaderRecompiler::SpirvTarget& target, bool gcnGuest) {
+    if (!validSource(input.shaderSource, input.shaderSha256) || !validAbi(input.shaderSource, input.guestAbi) ||
+        !graphicsStage(input.stage) ||
+        std::ranges::any_of(input.linkedShaders, [](const auto& ref) { return !validLinkedRef(ref); })) {
+        return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    }
+    if (primary == nullptr || linked.size() != input.linkedShaders.size() ||
+        std::ranges::any_of(linked, [](const auto* shader) { return shader == nullptr; })) {
+        return {PortableResolveStatus::MissingShader, std::nullopt};
+    }
+    if (input.gcnGuest != gcnGuest) return {PortableResolveStatus::IsaMismatch, std::nullopt};
+    if (input.fixedPushSlots != target.fixedPushSlots) return {PortableResolveStatus::TargetMismatch, std::nullopt};
+
+    Binary primaryBinary;
+    if (!makeShaderSlice(*primary, {input.shaderSource, input.shaderSha256, input.entryOffset, 0, input.guestAbi}, input.stage, primaryBinary)) {
+        return {PortableResolveStatus::ShaderMismatch, std::nullopt};
+    }
+    if (input.shaderSource == PortableShaderSource::Registered && input.guestAbi != primary->guestAbi) {
+        return {PortableResolveStatus::AbiMismatch, std::nullopt};
+    }
+
+    ShaderRecompiler::DeserializedRequest decoded;
+    try {
+        decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+    } catch (const std::exception&) {
+        return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    }
+    auto& request = decoded.request;
+    if (!supportedStageRequest(request) || request.shader.stage != input.stage || !emptyBinary(request.shader) ||
+        request.graphics->draw.indexAddress != 0 ||
+        !decoded.graphicsStorage || decoded.graphicsStorage->linkedPrograms.size() != linked.size() ||
+        memoryOverlaps(request.context.memory, primary->binary)) {
+        return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    }
+    request.shader = primaryBinary;
+    for (std::size_t i = 0; i < linked.size(); ++i) {
+        const auto& ref = input.linkedShaders[i];
+        auto& binary = decoded.graphicsStorage->linkedPrograms[i].binary;
+        if (!emptyBinary(binary) || memoryOverlaps(request.context.memory, linked[i]->binary)) {
+            return {PortableResolveStatus::InvalidRecord, std::nullopt};
+        }
+        if (!makeShaderSlice(*linked[i], ref, binary.stage, binary)) {
+            return {PortableResolveStatus::ShaderMismatch, std::nullopt};
+        }
+        if (ref.shaderSource == PortableShaderSource::Registered && ref.guestAbi != linked[i]->guestAbi) {
+            return {PortableResolveStatus::AbiMismatch, std::nullopt};
+        }
+    }
+    if (portableId(input) != input.id) return {PortableResolveStatus::InvalidRecord, std::nullopt};
+    applyLocalTarget(request, target);
+    request.useCache = true;
+    return {PortableResolveStatus::Resolved, std::move(decoded)};
+}
+
+std::vector<std::byte> EncodePortableStageInput(const PortableStageInput& input) {
+    using enum PipelineInputField;
+    std::vector<std::pair<std::uint32_t, std::vector<std::byte>>> fields{
+        {static_cast<std::uint32_t>(Id), idBytes(input.id)},
+        {static_cast<std::uint32_t>(Stage), rawBytes(static_cast<std::uint32_t>(input.stage))},
+        {static_cast<std::uint32_t>(ShaderSource), rawBytes(input.shaderSource)},
+        {static_cast<std::uint32_t>(ShaderSha256), rawBytes(input.shaderSha256)},
+        {static_cast<std::uint32_t>(GuestAbi), rawBytes(input.guestAbi)},
+        {static_cast<std::uint32_t>(EntryOffset), rawBytes(input.entryOffset)},
+        {static_cast<std::uint32_t>(GuestIsa), rawBytes(std::uint8_t{input.gcnGuest})},
+        {static_cast<std::uint32_t>(FixedPushSlots), rawBytes(std::uint8_t{input.fixedPushSlots})},
+        {static_cast<std::uint32_t>(LinkedShaders), encodeLinked(input.linkedShaders)},
+        {static_cast<std::uint32_t>(Request), compressRequest(input.request)},
+    };
+    if (!input.output.Empty()) fields.emplace_back(static_cast<std::uint32_t>(Output), identityBytes(input.output));
+    return EncodePipelineInputRecord(PipelineInputKind::PortableStage, PipelineInputsRecordVersion, fields);
+}
+
+bool AppendPortableStageInput(const std::filesystem::path& path, const PortableStageInput& input) {
+    return AppendPortableInputs(path, {}, std::span{&input, 1}) == 1;
+}
+
+PortableGraphicsRecipe MakePortableGraphicsRecipe(GraphicsPipelineRecipe recipe, std::span<const PortableGraphicsStageRef> stages) {
+    if (!validGraphicsRecipe(recipe, stages)) throw std::runtime_error("unsupported portable graphics recipe");
+    recipe.state = CanonicalPipelineState(recipe.state);
+    recipe.mainLayoutKey.clear();
+    recipe.fragmentLayoutKey.clear();
+    recipe.splitSets = false;
+    for (auto& stage : recipe.stages) stage.identity = {};
+    PortableGraphicsRecipe input{{}, {stages.begin(), stages.end()}, EncodeGraphicsPipelineRecipe(recipe)};
+    input.id = portableId(input);
+    if (!ResolvePortableGraphicsRecipe(input).has_value()) throw std::runtime_error("unsupported portable graphics recipe");
+    return input;
+}
+
+std::optional<GraphicsPipelineRecipe> ResolvePortableGraphicsRecipe(const PortableGraphicsRecipe& input) {
+    if (portableId(input) != input.id) return std::nullopt;
+    GraphicsPipelineRecipe recipe{};
+    if (!DecodeGraphicsPipelineRecipe(input.recipeBytes, recipe) || !validGraphicsRecipe(recipe, input.stages) ||
+        !recipe.mainLayoutKey.empty() || !recipe.fragmentLayoutKey.empty() || recipe.splitSets ||
+        std::ranges::any_of(recipe.stages, [](const auto& stage) { return !stage.identity.Empty(); })) {
+        return std::nullopt;
+    }
+    return recipe;
+}
+
+PipelineInputId PortableComputeInputId(const PortableComputeInput& input) {
+    return portableId(input);
+}
+
+PipelineInputId PortableStageInputId(const PortableStageInput& input) {
+    return portableId(input);
+}
+
+PipelineInputId PortableGraphicsRecipeId(const PortableGraphicsRecipe& input) {
+    return portableId(input);
+}
+
+std::vector<std::byte> EncodePortableGraphicsRecipe(const PortableGraphicsRecipe& input) {
+    using enum PipelineInputField;
+    const std::vector<std::pair<std::uint32_t, std::vector<std::byte>>> fields{
+        {static_cast<std::uint32_t>(Id), idBytes(input.id)},
+        {static_cast<std::uint32_t>(GraphicsStages), encodeStages(input.stages)},
+        {static_cast<std::uint32_t>(GraphicsRecipe), input.recipeBytes},
+    };
+    return EncodePipelineInputRecord(PipelineInputKind::PortableGraphics, PipelineInputsRecordVersion, fields);
+}
+
+bool AppendPortableGraphicsRecipe(const std::filesystem::path& path, const PortableGraphicsRecipe& input) {
+    return AppendPortableInputs(path, {}, {}, std::span{&input, 1}) == 1;
+}
+
+std::size_t AppendPortableInputs(const std::filesystem::path& path,
+        std::span<const PortableComputeInput> compute,
+        std::span<const PortableStageInput> stages,
+        std::span<const PortableGraphicsRecipe> graphics) {
+    std::vector<PendingPortableRecord> records;
+    records.reserve(compute.size() + stages.size() + graphics.size());
+    for (const auto& input : compute) {
+        if (input.id != portableId(input)) throw std::runtime_error("portable compute input ID mismatch");
+        records.push_back({PipelineInputKind::PortableCompute, input.id, EncodePortableComputeInput(input)});
+    }
+    for (const auto& input : stages) {
+        if (input.id != portableId(input)) throw std::runtime_error("portable stage input ID mismatch");
+        records.push_back({PipelineInputKind::PortableStage, input.id, EncodePortableStageInput(input)});
+    }
+    for (const auto& input : graphics) {
+        if (input.id != portableId(input)) throw std::runtime_error("portable graphics input ID mismatch");
+        records.push_back({PipelineInputKind::PortableGraphics, input.id, EncodePortableGraphicsRecipe(input)});
+    }
+    return appendPortableBatch(path, records);
 }
 
 PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
@@ -466,8 +1115,20 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
-    std::size_t retainedRequestBytes = 0;
+    std::set<PipelineInputId> seenPortable;
+    std::size_t retainedLegacyBytes = 0;
+    std::size_t retainedPortableBytes = 0;
+    std::vector<PipelineInputKind> portableOrder;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
+    const auto retainPortable = [&](PipelineInputKind kind, std::size_t bytes) {
+        if (bytes > MaxRetainedRequestBytes - retainedLegacyBytes - retainedPortableBytes) {
+            skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
+            return false;
+        }
+        retainedPortableBytes += bytes;
+        portableOrder.push_back(kind);
+        return true;
+    };
     Scan scan;
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
@@ -497,10 +1158,29 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
                 if (!build.Done()) return skipped("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return skipped("unreadable: input id mismatch");
                 if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
-                if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
+                if (request.request.size() > MaxRetainedRequestBytes - retainedLegacyBytes) {
                     return skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
                 }
-                retainedRequestBytes += request.request.size();
+                while (!portableOrder.empty() &&
+                       request.request.size() > MaxRetainedRequestBytes - retainedLegacyBytes - retainedPortableBytes) {
+                    const auto displaced = portableOrder.back();
+                    portableOrder.pop_back();
+                    if (displaced == PipelineInputKind::PortableCompute) {
+                        seenPortable.erase(contents.portableCompute.back().id);
+                        retainedPortableBytes -= contents.portableCompute.back().request.size();
+                        contents.portableCompute.pop_back();
+                    } else if (displaced == PipelineInputKind::PortableStage) {
+                        seenPortable.erase(contents.portableStages.back().id);
+                        retainedPortableBytes -= contents.portableStages.back().request.size();
+                        contents.portableStages.pop_back();
+                    } else {
+                        seenPortable.erase(contents.portableGraphics.back().id);
+                        retainedPortableBytes -= contents.portableGraphics.back().recipeBytes.size();
+                        contents.portableGraphics.pop_back();
+                    }
+                    skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
+                }
+                retainedLegacyBytes += request.request.size();
                 contents.requests.push_back(std::move(request));
             } else if (kind == PipelineInputKind::Compute) {
                 PipelineInputCompute compute;
@@ -513,6 +1193,30 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
                 if (ComputePipelineInputId(compute.request) != id) return skipped("unreadable: input id mismatch");
                 if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
                 contents.compute.push_back(compute);
+            } else if (kind == PipelineInputKind::PortableCompute) {
+                PortableComputeInput input;
+                if (const auto problem = decodePortableCompute(id, fields, input); !problem.empty()) return skipped(problem);
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.request.size())) {
+                    seenPortable.insert(id);
+                    contents.portableCompute.push_back(std::move(input));
+                }
+            } else if (kind == PipelineInputKind::PortableStage) {
+                PortableStageInput input;
+                if (const auto problem = decodePortableStage(id, fields, input); !problem.empty()) return skipped(problem);
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.request.size())) {
+                    seenPortable.insert(id);
+                    contents.portableStages.push_back(std::move(input));
+                }
+            } else if (kind == PipelineInputKind::PortableGraphics) {
+                PortableGraphicsRecipe input;
+                if (const auto problem = decodePortableGraphics(id, fields, input); !problem.empty()) return skipped(problem);
+                if (seenPortable.contains(id)) return skipped("duplicate: record held twice");
+                if (retainPortable(kind, input.recipeBytes.size())) {
+                    seenPortable.insert(id);
+                    contents.portableGraphics.push_back(std::move(input));
+                }
             }
         });
     } catch (const std::exception& error) {
