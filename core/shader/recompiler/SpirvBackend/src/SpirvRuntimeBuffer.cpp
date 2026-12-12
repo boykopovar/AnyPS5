@@ -350,7 +350,7 @@ RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instru
     if (AlignsRawDwordAddress(context, instruction)) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
     const auto mode = fields != nullptr ? 0u : field(state, resource.word3, 28u, 2u);
     const auto indexInBounds = less(resource.index, resource.records);
-    const auto structured = both(state, indexInBounds, less(offset, resource.stride));
+    const auto structured = both(state, indexInBounds, fits(offset, resource.stride));
     const bool noSoffset = soffset == constant(0u);
     const auto rawRecords = noSoffset ? resource.records : Binary(state, spv::OpISub, u32, resource.records, soffset);
     const auto rawIndexInBounds = noSoffset ? indexInBounds : less(resource.index, rawRecords);
