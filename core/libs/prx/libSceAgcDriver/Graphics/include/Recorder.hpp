@@ -465,6 +465,9 @@ public:
     bool QueuesSampleDumps() const;
     void PrepareSampleSlot();
     void EndPassSamples();
+    bool CanHoldSampledDraws(std::uint32_t resumes) const;
+    void HoldSampledDraws();
+    void ResumeSampledDraws();
     void RecordUncounted(const std::function<void(CommandState&)>& record);
     CommandState& GraphicsState();
     struct SampleDumpStatistics {
@@ -1052,6 +1055,7 @@ private:
     std::vector<SampleSegment> pendingSamples;
     std::uint64_t sampleBatches = 0;
     bool countingSamples = false;
+    bool sampledDrawsHeld = false;
     int meshArgumentState = 0;
     VkPipelineLayout meshArgumentLayout = VK_NULL_HANDLE;
     VkPipeline meshArgumentPipeline = VK_NULL_HANDLE;

@@ -591,6 +591,21 @@ int main() {
         Check([](std::uint32_t, std::uint32_t) { return false; }, "an unbounded replace export behind the depth draws no color");
         Draw(*device, PlainPixelCode, plain, equal(0x77u));
         Check(all, "an unbounded replace export behind the depth keeps the stencil");
+        const VkStencilOpState replaceOnDepthFailure{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_COMPARE_OP_ALWAYS, 0xffu, 0xffu, 0u};
+        Draw(*device, PlainPixelCode, plain, replace(0x77u));
+        Draw(*device, depthColumns, 0x53u, replaceOnDepthFailure, 3u, 1u, false, depthLess);
+        Require(LastDraws == plainDraws + (bitPasses ? 9u : 255u), "an unbounded export that replaces on a depth failure recorded " + std::to_string(LastDraws + 1u - plainDraws) + " passes");
+        Check([](std::uint32_t, std::uint32_t) { return false; }, "an unbounded export that replaces on a depth failure draws no color behind the depth");
+        columnsHold([](std::uint32_t x) { return x; }, "an unbounded export that replaces on a depth failure stores its value behind the depth");
+        Draw(*device, PlainPixelCode, plain, replace(0x77u), 3u, 1u, false, [](AgcDriver::Graphics::State& state) {
+            state.depthTest = true;
+            state.depthWrite = true;
+            state.depthCompare = VK_COMPARE_OP_ALWAYS;
+        }, {}, farColumns);
+        Draw(*device, depthColumns, 0x53u, replaceOnDepthFailure, 3u, 1u, false, depthLess);
+        Require(LastDraws == plainDraws + (bitPasses ? 9u : 255u), "an unbounded export that replaces on a depth failure recorded " + std::to_string(LastDraws + 1u - plainDraws) + " passes where its depth passes");
+        Check(all, "an unbounded export that replaces on a depth failure draws where its depth passes");
+        columnsHold([](std::uint32_t x) { return x; }, "an unbounded export that replaces on a depth failure stores its value where its depth passes");
         bool earlyRefused = false;
         try { Draw(*device, alternating, 0x1012u, replace()); } catch (const std::exception& error) { earlyRefused = std::string(error.what()).find("late tests") != std::string::npos; }
         Require(earlyRefused, "early stencil testing was not refused");
@@ -1174,6 +1189,17 @@ int main() {
                 }
             }
         }
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            auto* recorder = AgcDriver::Graphics::Recorder::Active();
+            Require(recorder != nullptr, "the driver has no command recorder to count samples");
+            recorder->CountSamples();
+        }
+        Draw(*device, PlainPixelCode, plain, replace(0x77u));
+        Draw(*device, depthColumns, 0x53u, replaceOnDepthFailure, 3u, 1u, false, depthLess);
+        Require(LastDraws == plainDraws + 255u, "an unbounded export that replaces on a depth failure recorded " + std::to_string(LastDraws + 1u - plainDraws) + " passes while samples are counted");
+        Check([](std::uint32_t, std::uint32_t) { return false; }, "an unbounded export that replaces on a depth failure draws no color behind the depth while samples are counted");
+        columnsHold([](std::uint32_t x) { return x; }, "an unbounded export that replaces on a depth failure stores its value behind the depth while samples are counted");
         std::puts("stencil replay tests passed");
         return 0;
     } catch (const std::exception& error) {
