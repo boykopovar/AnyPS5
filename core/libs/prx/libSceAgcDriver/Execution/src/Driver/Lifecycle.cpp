@@ -332,15 +332,23 @@ Driver::Driver() {
 }
 
 void Driver::WaitIdle() {
+    waitIdle(false);
+}
+
+void Driver::waitIdle(bool allowHeldCapture) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     {
         std::unique_lock lock(mutex);
         const auto target = accepted;
-        ++idleWaiters;
-        changed.wait(lock, [&] { return failure != nullptr || stopping || completed >= target; });
-        --idleWaiters;
+        const bool held = allowHeldCapture && captureHold.load(std::memory_order_relaxed);
+        if (!held) {
+            ++idleWaiters;
+            changed.wait(lock, [&] { return failure != nullptr || stopping || completed >= target; });
+            --idleWaiters;
+        }
         rethrowFailure();
         checkStopping();
+        if (held) require(completed >= target || parkedOnTitle(), "native depth capture lost its settled queue boundary");
     }
     std::exception_ptr waitFailure;
     {
@@ -368,7 +376,7 @@ void Driver::WaitDeviceIdle() {
 
 std::vector<NativeDepthSnapshot> Driver::CaptureNativeDepth() {
     std::shared_lock replacing(deviceReplacement);
-    WaitIdle();
+    waitIdle(true);
     const auto localDevice = device.Load();
     return localDevice != nullptr ? localDevice->CaptureNativeDepth() : std::vector<NativeDepthSnapshot>{};
 }

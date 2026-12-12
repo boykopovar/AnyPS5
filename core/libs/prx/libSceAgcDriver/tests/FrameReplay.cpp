@@ -1941,10 +1941,19 @@ void testSettledBesideReleasedTail() {
     const bool held = AgcDriverSettledHeld_nid_postfix();
     release(control);
     const bool settledUnread = AgcDriverSettled_nid_postfix();
+    std::string rejection;
+    if (captured) {
+        try {
+            AgcDriver::DriverDetail::Driver::Get().CaptureNativeDepth();
+        } catch (const std::runtime_error& error) {
+            rejection = error.what();
+        }
+    }
     AgcDriverReleaseSettled_nid_postfix();
     const auto snapshots = capture.get();
     check(captured, "native depth capture waited for a REWIND that only the title can release");
     check(held && snapshots.empty(), "native depth capture released the queue hold or invented a depth surface");
+    check(rejection.find("lost its settled queue boundary") != std::string::npos, "native depth capture accepted a released REWIND with an unread tail: " + rejection);
     check(!settledUnread, "the driver counted as settled while a released REWIND tail was unread, so a replay holding it would wait for a tail its queue cannot copy");
     const bool settled = AgcDriverHoldSettled_nid_postfix(10000);
     const bool unread = AgcDriverRewindTailsUnread_nid_postfix();
