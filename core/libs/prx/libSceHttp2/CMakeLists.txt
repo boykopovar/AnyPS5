@@ -148,3 +148,4 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceHttp2>")
     endif()
 endif()
+# SPDX-License-Identifier: GPL-2.0-only
