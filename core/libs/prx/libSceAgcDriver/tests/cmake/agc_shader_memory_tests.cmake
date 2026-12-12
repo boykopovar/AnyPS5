@@ -16,6 +16,10 @@ configure_windows_unwind(agc_shader_memory_tests)
 target_include_directories(agc_driver_image_table_cache_bounds_tests PRIVATE $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
 
 if(BUILD_TESTING)
+    add_test(NAME agc_shader_shared_runtime_image_modes COMMAND agc_shader_memory_tests --shared-runtime-image-modes)
+    if(WIN32)
+        set_tests_properties(agc_shader_shared_runtime_image_modes PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     foreach(mode IN ITEMS on off)
         add_test(NAME agc_shader_table_repeat_counter_${mode} COMMAND agc_shader_memory_tests --table-repeat-counter)
         set_tests_properties(agc_shader_table_repeat_counter_${mode} PROPERTIES TIMEOUT 30

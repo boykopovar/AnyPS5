@@ -1793,9 +1793,12 @@ KernelCpumask APS5_VABI sceKernelGetAvailableCpumask(void) {
 
 int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     if (!thread || !mask) return SCE_KERNEL_ERROR_EINVAL;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    const KernelCpumask affinity = thread->affinity.load(std::memory_order_relaxed);
+    KernelCpumask affinity;
+    {
+        auto registered = LockRegisteredGuestThread(thread);
+        if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+        affinity = thread->affinity.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(mask, &affinity, sizeof(affinity))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
@@ -1803,25 +1806,28 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
     if (!thread) return SCE_KERNEL_ERROR_ESRCH;
     if (!name) return SCE_KERNEL_ERROR_EFAULT;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     char copy[THREAD_NAME_CAPACITY];
     std::size_t length = 0;
     {
+        auto registered = LockRegisteredGuestThread(thread);
+        if (!registered) return SCE_KERNEL_ERROR_ESRCH;
         std::lock_guard lock(thread->nameLock);
         length = std::min<std::size_t>(thread->name.size(), THREAD_NAME_CAPACITY - 1);
         std::memcpy(copy, thread->name.data(), length);
+        copy[length] = '\0';
     }
-    copy[length] = '\0';
     if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadGetprio(Pthread thread, int* prio) {
     if (!prio) return SCE_KERNEL_ERROR_EINVAL;
-    const auto live = LockLiveGuestThread(thread);
-    if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    const int priority = thread->priority.load(std::memory_order_relaxed);
+    int priority;
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(prio, &priority, sizeof(priority))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -87,6 +88,15 @@ static void Require(bool condition, std::source_location location = std::source_
 
 template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
     try { action(); } catch (const std::exception&) { return; }
+    Require(false, location);
+}
+
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
     Require(false, location);
 }
 
@@ -338,16 +348,16 @@ static void TestDispatch() {
     method = *defaultMethod;
     method.operations[2] = nullptr;
     method.operations[3] = nullptr;
-    RequireThrows([&] { Encrypt(key, 20, digest, out, PaddingPkcs1); });
-    RequireThrows([&] { Decrypt(key, Pkcs1Empty, out, PaddingPkcs1); });
-    RequireThrows([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, key.rsa); });
+    RequireFault([&] { Encrypt(key, 20, digest, out, PaddingPkcs1); }, "RSA_private_encrypt_nid_postfix");
+    RequireFault([&] { Decrypt(key, Pkcs1Empty, out, PaddingPkcs1); }, "RSA_private_decrypt_nid_postfix");
+    RequireFault([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, key.rsa); }, "RSA_private_encrypt_nid_postfix");
     key.rsa->meth = nullptr;
-    RequireThrows([&] { Encrypt(key, 20, digest, out, PaddingPkcs1); });
-    RequireThrows([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, key.rsa); });
+    RequireFault([&] { Encrypt(key, 20, digest, out, PaddingPkcs1); }, "RSA_private_encrypt_nid_postfix");
+    RequireFault([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, key.rsa); }, "RSA_private_encrypt_nid_postfix");
     key.rsa->meth = defaultMethod;
-    RequireThrows([&] { RSA_private_encrypt_nid_postfix(20, digest.data(), out.data(), nullptr, PaddingPkcs1); });
-    RequireThrows([&] { RSA_private_decrypt_nid_postfix(64, Hex(Pkcs1Empty).data(), out.data(), nullptr, PaddingPkcs1); });
-    RequireThrows([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, nullptr); });
+    RequireFault([&] { RSA_private_encrypt_nid_postfix(20, digest.data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_private_encrypt_nid_postfix");
+    RequireFault([&] { RSA_private_decrypt_nid_postfix(64, Hex(Pkcs1Empty).data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_private_decrypt_nid_postfix");
+    RequireFault([&] { RSA_sign_nid_postfix(DigestSha256, digest.data(), 32, out.data(), &length, nullptr); }, "RSA_sign_nid_postfix");
     key.numbers[0].number.top = 9;
     RequireThrows([&] { Encrypt(key, 20, digest, out, PaddingPkcs1); });
     key.numbers[0].number.top = 8;
