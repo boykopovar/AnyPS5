@@ -930,6 +930,76 @@ static void CheckSparseDirectMemoryBacking() {
     Require(sceKernelReleaseDirectMemory(physical, size) == 0);
 }
 
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+static void CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain() {
+    constexpr std::size_t size = 16u << 20;
+    constexpr int rounds = 8;
+    const auto hostPage = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    const auto faults = [] {
+        rusage usage{};
+        Require(getrusage(RUSAGE_THREAD, &usage) == 0);
+        return usage.ru_minflt;
+    };
+    std::int64_t physical = 0;
+    long allocationFaults = 0;
+    for (int round = 0; round < rounds; ++round) {
+        std::int64_t current = 0;
+        const auto before = faults();
+        Require(sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &current) == 0);
+        if (round > 1) allocationFaults += faults() - before;
+        if (round == 0) physical = current;
+        Require(current == physical);
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, current, 0) == 0);
+        auto* bytes = static_cast<unsigned char*>(mapped);
+        Require(std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; }));
+        std::memset(bytes, 0xA5, size);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+        Require(sceKernelReleaseDirectMemory(current, size) == 0);
+    }
+    Require(allocationFaults < static_cast<long>(size / hostPage));
+}
+#endif
+
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+static std::size_t VirtualBytes() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmSize:", 0) == 0) return static_cast<std::size_t>(std::stoull(line.substr(7))) * 1024;
+    }
+    Require(false);
+    return 0;
+}
+
+static void CheckReusedDirectMemoryIsZeroedUnderAddressSpaceLimit() {
+    constexpr std::size_t size = 16u << 20;
+    std::int64_t physical = 0;
+    void* mapped = nullptr;
+    Require(sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &physical) == 0);
+    Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, physical, 0) == 0);
+    std::memset(mapped, 0xA5, size);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, size) == 0);
+    rlimit previous{};
+    Require(getrlimit(RLIMIT_AS, &previous) == 0);
+    const rlimit limited{static_cast<rlim_t>(VirtualBytes() + (512u << 20)), previous.rlim_max};
+    Require(setrlimit(RLIMIT_AS, &limited) == 0);
+    std::int64_t again = 0;
+    errno = 0;
+    const int allocated = sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &again);
+    const int allocationErrno = errno;
+    Require(setrlimit(RLIMIT_AS, &previous) == 0);
+    Require(allocated == 0 && again == physical && allocationErrno == 0);
+    mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, again, 0) == 0);
+    auto* bytes = static_cast<unsigned char*>(mapped);
+    Require(std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; }));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+    Require(sceKernelReleaseDirectMemory(again, size) == 0);
+}
+#endif
+
 static void CheckSavedDirectMemorySurvivesCachePressure() {
 #ifdef _WIN32
     constexpr std::size_t bytes = 0x200000;
@@ -5737,6 +5807,14 @@ int main(int argc, char** argv) {
         return 0;
     }
 #if defined(__linux__) || defined(_WIN32)
+    if (argc == 2 && std::strcmp(argv[1], "reused-direct-memory-address-limit") == 0) {
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+        CheckReusedDirectMemoryIsZeroedUnderAddressSpaceLimit();
+        return 0;
+#else
+        return 77;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "executable-mappings") == 0) {
         return CheckExecutableSharedMappings() ? 0 : 77;
     }
@@ -5792,6 +5870,9 @@ int main(int argc, char** argv) {
 #endif
     CheckSparseDirectMemoryBacking();
     CheckSavedDirectMemorySurvivesCachePressure();
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain();
+#endif
     CheckReusedDirectMemorySections();
     CheckAllocateMainDirectMemory();
     CheckAllocateDirectMemoryRejectsInvalidArguments();
