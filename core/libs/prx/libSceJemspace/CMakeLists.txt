@@ -51,6 +51,16 @@ if(BUILD_TESTING)
         add_test(NAME guest_jemspace_allocator_syscall COMMAND guest_jemspace_allocator_tests)
         set_tests_properties(guest_jemspace_allocator_syscall PROPERTIES TIMEOUT 25 ENVIRONMENT "APS5_GUEST_COPY_SYSCALL=1")
     endif()
+    add_test_executable(guest_jemspace_fault_tests
+        ${LIBS_INCLUDE_DIR}/tests/GuestJemspaceAllocator.cpp Export.cpp GuestPages.cpp)
+    target_include_directories(guest_jemspace_fault_tests PRIVATE
+        ${LIBS_INCLUDE_DIR} ${jemspaceBuild}/include ${jemspaceSource}/include)
+    target_compile_definitions(guest_jemspace_fault_tests PRIVATE ANYPS5_JEMSPACE_FAULT_TEST JEMALLOC_EXPORT=)
+    target_link_libraries(guest_jemspace_fault_tests PRIVATE libc)
+    configure_windows_unwind(guest_jemspace_fault_tests)
+    foreach(fault IN ITEMS destroy unmap commit purge fixed_page no_reservation aligned_page aligned_extent cleanup)
+        add_test(NAME guest_jemspace_fault_${fault} COMMAND guest_jemspace_fault_tests ${fault})
+    endforeach()
     if(WIN32)
         set_tests_properties(guest_jemspace_stats guest_jemspace_allocator PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceJemspace>")
