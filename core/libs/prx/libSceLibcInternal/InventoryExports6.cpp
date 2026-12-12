@@ -112,22 +112,10 @@ void APS5_VABI _ZNSt7codecvtIcc9_MbstatetED2Ev_nid_postfix(void* self) {
     (void)self;
 }
 
-int APS5_VABI sceLibcInternalUnknown6_043_iHILAmwYRGY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("iHILAmwYRGY", sceLibcInternalUnknown6_043_iHILAmwYRGY_nid_no_patch);
-
 int APS5_VABI sceLibcMspaceGetAddressRanges_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
-
-int APS5_VABI sceLibcInternalUnknown6_045_y1dYQsc67ys_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("y1dYQsc67ys", sceLibcInternalUnknown6_045_y1dYQsc67ys_nid_no_patch);
 
 int APS5_VABI sceLibcInternalUnknown6_046_6b3KIjPD33k_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
