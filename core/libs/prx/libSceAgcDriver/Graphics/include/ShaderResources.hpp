@@ -698,7 +698,7 @@ private:
     void release() noexcept;
     void prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots);
     VkDescriptorBufferInfo descriptor(Allocation& allocation);
-    VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info) const;
+    VkDescriptorBufferInfo wholeDwordRange(VkDescriptorBufferInfo info, bool written) const;
     void noteReusable();
     std::optional<BorderColor> readBorderColor(std::span<const std::uint32_t> words);
     void reportDescriptorCaches() const;
