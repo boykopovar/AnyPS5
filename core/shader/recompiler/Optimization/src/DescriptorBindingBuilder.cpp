@@ -1,6 +1,7 @@
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "SpirvBackend/SpirvEmitterHelpers.hpp"
 #include "SpirvBackend/SpirvBufferFormat.hpp"
 #include <spirv/unified1/spirv.hpp>
@@ -559,7 +560,8 @@ DescriptorBindingPlan DescriptorBindingBuilder::Prepare(const IrBindingLayout& l
             for (std::uint32_t component = 0; component < 4u; ++component) {
                 if ((buffer.formattedReadMask & (1u << component)) == 0u) continue;
                 const auto selector = (fields.word3 >> (component * 3u)) & 7u;
-                if (selector == 2u || selector == 3u) fail("buffer specialization has a reserved component selector");
+                const bool ownChannel = selector == 2u && !GcnGuestShaders() && format <= static_cast<std::uint32_t>(IrBufferFormat::Format32_32_32_32Float) && component < GetFormatInfo(static_cast<IrBufferFormat>(format)).componentCount;
+                if ((selector == 2u && !ownChannel) || selector == 3u) fail("buffer specialization has a reserved component selector");
             }
         }
     }

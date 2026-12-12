@@ -622,10 +622,18 @@ std::uint32_t formatted(SpirvValueEmitContext& context, const IrValue& instructi
     std::array<std::uint32_t, 4> selected{};
     std::array<RuntimeAddress, 4> addresses{};
     auto inBounds = ConstantBool(state, true);
+    auto reserved = ConstantBool(state, false);
+    const bool ownChannels = !memory.typed && !store && !GcnGuestShaders();
     for (std::uint32_t output = 0; output < components; ++output) {
         selectors[output] = memory.typed ? ConstantU32(state, output < info.componentCount ? 4u + output : 0u) : field(state, resource.word3, output * 3u, 3u);
+        if (ownChannels) {
+            const auto own = equal(state, selectors[output], ConstantU32(state, 2u));
+            if (output >= info.componentCount) reserved = Binary(state, spv::OpLogicalOr, TypeBool(state), reserved, own);
+            selectors[output] = Select(state, u32, own, ConstantU32(state, output < info.componentCount ? 4u + output : 0u), selectors[output]);
+        }
         selected[output] = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selectors[output], ConstantU32(state, 4u)), ConstantU32(state, info.componentCount));
     }
+    if (ownChannels && memory.gpuDescriptor && components > info.componentCount) faultIf(context, instruction, reserved, resource.base, 0u, BdaAbi::FaultReason::InvalidDescriptor);
     std::array<std::uint32_t, 4> required{};
     for (std::uint32_t component = 0; component < info.componentCount; ++component) {
         required[component] = ConstantBool(state, store);
@@ -858,9 +866,20 @@ std::uint32_t genericFormattedLoad(SpirvValueEmitContext& context, const IrValue
     }
     std::array<std::uint32_t, 4> selectors{};
     std::array<std::uint32_t, 4> selected{};
+    auto reserved = ConstantBool(state, false);
     for (std::uint32_t output = 0; output < components; ++output) {
         selectors[output] = field(state, resource.word3, output * 3u, 3u);
+        if (!GcnGuestShaders()) {
+            const auto own = equal(state, selectors[output], constant(2u));
+            if (memory.gpuDescriptor) reserved = Binary(state, spv::OpLogicalOr, boolean, reserved, both(state, own, Binary(state, spv::OpUGreaterThanEqual, boolean, constant(output), componentCount)));
+            const auto ownSelector = Select(state, u32, Binary(state, spv::OpULessThan, boolean, constant(output), componentCount), constant(4u + output), constant(0u));
+            selectors[output] = Select(state, u32, own, ownSelector, selectors[output]);
+        }
         selected[output] = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selectors[output], constant(4u)), componentCount);
+    }
+    if (memory.gpuDescriptor && !GcnGuestShaders()) {
+        EmitIfCondition(state, reserved, [&] { RecordBdaFault(state, resource.base, constant(0u), BdaInstructionPc(state, instruction), BdaAbi::FaultReason::InvalidDescriptor); });
+        StopBdaInvocationIf(state, reserved);
     }
     std::array<std::uint32_t, 4> required{};
     std::array<RuntimeAddress, 4> addresses{};
@@ -991,7 +1010,8 @@ std::uint32_t formattedDispatch(SpirvValueEmitContext& context, const IrValue& i
         auto invalid = ConstantBool(state, false);
         for (std::uint32_t component = 0; component < components; ++component) {
             const auto selector = field(state, resource.word3, component * 3u, 3u);
-            invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, selector, ConstantU32(state, 2u)), equal(state, selector, ConstantU32(state, 3u))));
+            const auto reserved = equal(state, selector, ConstantU32(state, 3u));
+            invalid = Binary(state, spv::OpLogicalOr, TypeBool(state), invalid, GcnGuestShaders() ? Binary(state, spv::OpLogicalOr, TypeBool(state), equal(state, selector, ConstantU32(state, 2u)), reserved) : reserved);
         }
         if (!faultCheckCovered(state, faultCheckKey(context, instruction, 9u + components), context.Arg(instruction, instruction.ArgumentCount() - 1u))) faultIf(context, instruction, invalid, resource.base, 0u, BdaAbi::FaultReason::InvalidDescriptor);
     }
