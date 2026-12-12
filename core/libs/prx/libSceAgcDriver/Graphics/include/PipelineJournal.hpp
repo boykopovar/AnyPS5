@@ -7,15 +7,21 @@
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "Recompiler.hpp"
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+inline constexpr std::uint32_t PipelineJournalFileFormat = 22u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
@@ -42,7 +48,7 @@ struct GraphicsPipelineRecipe {
 };
 
 [[nodiscard]] State CanonicalPipelineState(const State& state);
-[[nodiscard]] bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage);
+[[nodiscard]] bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage);
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
@@ -80,7 +86,18 @@ struct PipelineJournalCounters {
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+using SetPipelineInputGeneration = std::function<void(std::uint64_t)>;
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes);
 void FlushPipelineJournal();
+void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout = std::chrono::seconds(60));
+struct JournalPipelineRecipes {
+    std::uint64_t sourceVersion = 0;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+    std::set<std::vector<std::byte>> graphics;
+};
+
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
+
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
     bool pushConstants = false;
@@ -102,6 +119,7 @@ public:
     virtual void Cancel() = 0;
     virtual void Wait() = 0;
     [[nodiscard]] virtual bool Done() const = 0;
+    [[nodiscard]] virtual bool WaitedForJournalLock() const = 0;
 };
 
 struct PipelineJournalHooks {
