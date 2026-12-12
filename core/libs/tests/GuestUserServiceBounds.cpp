@@ -31,9 +31,14 @@ void Require(bool condition, const char* what) {
 template <typename Fn>
 int RequireErrno(int expectedErrno, Fn&& fn, const char* what) {
     errno = expectedErrno;
-    const int rc = fn();
-    Require(errno == expectedErrno, what);
-    return rc;
+    try {
+        const int rc = fn();
+        Require(errno == expectedErrno, what);
+        return rc;
+    } catch (...) {
+        Require(errno == expectedErrno, what);
+        throw;
+    }
 }
 
 template <typename Fn>
