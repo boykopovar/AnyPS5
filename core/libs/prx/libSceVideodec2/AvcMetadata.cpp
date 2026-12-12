@@ -254,6 +254,21 @@ void Sei(std::span<const std::uint8_t> bytes, Videodec2Avc::PictureInfo& flags, 
 
 namespace Videodec2Avc {
 
+std::optional<std::pair<std::uint16_t, std::uint16_t>> ReadConfigurationAspect_nid_no_patch(std::span<const std::uint8_t> config) {
+    if (config.size() < 9 || config[0] != 1 || (config[5] & 0x1f) != 1) return std::nullopt;
+    const auto length = std::size_t{config[6]} * 256 + config[7];
+    if (length < 2 || length > config.size() - 8 || (config[8] & 0x9f) != 7) return std::nullopt;
+    try {
+        const auto bytes = Rbsp(config.subspan(9, length - 1));
+        Bits bits(bytes);
+        const auto info = ParseSps(bits).second.info;
+        if (info.aspectRatioInfoPresentFlag && info.aspectRatioIdc == 0) return {{1, 1}};
+        return {{info.sarWidth, info.sarHeight}};
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+}
+
 Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) {
     Metadata metadata;
     metadata.unsupported = state.unsupported;
@@ -286,10 +301,6 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                 flags.sequenceParameterSetPresentFlag = 1;
                 auto [id, sps] = ParseSps(bits);
                 sps.bytes = bytes;
-                if (state.sps[id]) {
-                    if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                    if (state.sps[id]->bytes != bytes) sps.unsupported = "H.264 SPS replacement metadata is unsupported until decoder recreation";
-                }
                 state.sps[id] = std::move(sps);
             } else if (type == 8) {
                 flags.pictureParameterSetPresentFlag = 1;
@@ -332,8 +343,10 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
         if (metadata.unsupported.empty()) metadata.unsupported = "H.264 access unit carries no picture";
         return metadata;
     }
-    if (first->idr || !state.activeSps) state.activeSps = first->sps;
-    else if (*state.activeSps != first->sps && metadata.unsupported.empty()) metadata.unsupported = "H.264 sequence parameter set changed without an IDR picture";
+    if (!state.activeSps || state.activeSps->first != first->sps || state.activeSps->second != selected->bytes) {
+        if (first->idr || !state.activeSps) state.activeSps.emplace(first->sps, std::move(selected->bytes));
+        else if (metadata.unsupported.empty()) metadata.unsupported = "H.264 sequence parameter set changed without an IDR picture";
+    }
     auto& info = metadata.info;
     info = selected->info;
     if (!selected->unsupported.empty() && metadata.unsupported.empty()) metadata.unsupported = selected->unsupported;

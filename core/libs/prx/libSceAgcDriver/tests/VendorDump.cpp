@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,7 +45,8 @@ VkDevice FakeDevice() {
 }
 
 std::string TempFile() {
-    return (std::filesystem::temp_directory_path() / "aps5-vendor-dump-test.bin").string();
+    static const std::string name = "aps5-vendor-dump-test-" + std::to_string(std::random_device{}()) + ".bin";
+    return (std::filesystem::temp_directory_path() / name).string();
 }
 
 std::vector<std::byte> ReadFile(const std::string& path) {

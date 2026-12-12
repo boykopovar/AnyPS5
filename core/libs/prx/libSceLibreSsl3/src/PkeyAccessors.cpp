@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <stdexcept>
 #include <string>
@@ -13,9 +14,34 @@ constexpr int EcType = 408;
 constexpr int EvpLibrary = 6;
 constexpr int AnyFunction = 0xfff;
 constexpr int ExpectingRsaKey = 127;
+constexpr int UnsupportedAlgorithm = 156;
 
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, reason);
+}
+
+int Asn1BaseType(int type) {
+    switch (type) {
+    case 6:
+    case 19:
+        return RsaType;
+    case 66:
+    case 67:
+    case 70:
+    case 113:
+    case 116:
+        return 116;
+    case 28:
+    case 408:
+    case 855:
+    case 894:
+    case 912:
+    case 950:
+    case 952:
+        return type;
+    default:
+        return 0;
+    }
 }
 
 LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* function) {
@@ -32,7 +58,11 @@ LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* f
 
 void EnsureWritableKey_nid_no_patch(LibreSsl3EvpPkey* key, const char* function) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(key, sizeof(*key));
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(key, sizeof(*key));
+        writable = guard.Open() && GuestWritable_nid_no_patch(key, sizeof(*key));
+    }
     errno = savedErrno;
     if (!writable)
         throw std::invalid_argument(std::string(function) + ": unwritable EVP_PKEY");
@@ -46,14 +76,16 @@ void WriteKey_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& value,
         throw std::invalid_argument(std::string(function) + ": unwritable EVP_PKEY");
 }
 
-bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, LibreSsl3EvpPkey& value, const char* function) {
+bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, int baseType, LibreSsl3EvpPkey& value, const char* function) {
     value = ReadKey_nid_no_patch(key, function);
-    if (!data)
-        return false;
     EnsureWritableKey_nid_no_patch(key, function);
     if (value.method || value.key)
         NotImplemented_nid_no_patch((std::string(function) + " of existing native key data").c_str());
-    return true;
+    if (data)
+        return true;
+    value.type = baseType;
+    WriteKey_nid_no_patch(key, value, function);
+    return false;
 }
 
 }
@@ -67,15 +99,14 @@ LibreSsl3Rsa* APS5_VABI EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(LibreSsl3Evp
         return nullptr;
     }
     auto* rsa = static_cast<LibreSsl3Rsa*>(value.key);
-    if (!rsa)
-        throw std::invalid_argument(std::string(__func__) + ": RSA key is null");
+    if (!rsa) return nullptr;
     RSA_up_ref_nid_postfix(rsa);
     return rsa;
 }
 
 int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3EcKey* ec) {
     LibreSsl3EvpPkey value{};
-    if (!PrepareAssign_nid_no_patch(key, ec, value, __func__))
+    if (!PrepareAssign_nid_no_patch(key, ec, EcType, value, __func__))
         return 0;
     EC_KEY_up_ref_nid_postfix(ec);
     value.type = EcType;
@@ -85,10 +116,18 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
 }
 
 int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void* data) {
-    LibreSsl3EvpPkey value{};
-    if (!PrepareAssign_nid_no_patch(key, data, value, __func__))
+    const LibreSsl3EvpPkey current = ReadKey_nid_no_patch(key, __func__);
+    const int baseType = Asn1BaseType(type);
+    if (!current.method && !current.key && !baseType) {
+        PutError(UnsupportedAlgorithm);
         return 0;
-    value.type = type;
+    }
+    LibreSsl3EvpPkey value{};
+    if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
+        return 0;
+    if (baseType != RsaType && baseType != RsaPssType && baseType != EcType)
+        NotImplemented_nid_no_patch("EVP_PKEY_assign of a key type other than RSA, RSA-PSS and EC");
+    value.type = baseType;
     value.key = data;
     WriteKey_nid_no_patch(key, value, __func__);
     return 1;

@@ -1,8 +1,10 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTALLOCATIONS_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTALLOCATIONS_HPP
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <functional>
 #include <mutex>
@@ -22,20 +24,93 @@ struct Range {
     bool gpu = false;
     std::uint64_t backingSerial = 0;
     bool gpuWritable = false;
+    std::uint64_t mappingSerial = backingSerial;
 
     bool HostReadable() const noexcept { return readable || gpu; }
     bool HostWritable() const noexcept { return writable || gpuWritable; }
+};
+
+class RangeList {
+public:
+    using Element = std::shared_ptr<const Range>;
+    using Block = std::vector<Element>;
+
+    class const_iterator {
+    public:
+        using iterator_category = std::random_access_iterator_tag;
+        using value_type = Element;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const Element*;
+        using reference = const Element&;
+
+        const_iterator() = default;
+        explicit const_iterator(const Element* const* slot) : slot(slot) {}
+
+        reference operator*() const { return **slot; }
+        pointer operator->() const { return *slot; }
+        reference operator[](difference_type offset) const { return *slot[offset]; }
+        const_iterator& operator++() {
+            ++slot;
+            return *this;
+        }
+        const_iterator operator++(int) { return const_iterator(slot++); }
+        const_iterator& operator--() {
+            --slot;
+            return *this;
+        }
+        const_iterator operator--(int) { return const_iterator(slot--); }
+        const_iterator& operator+=(difference_type offset) {
+            slot += offset;
+            return *this;
+        }
+        const_iterator& operator-=(difference_type offset) {
+            slot -= offset;
+            return *this;
+        }
+        friend const_iterator operator+(const_iterator from, difference_type offset) { return from += offset; }
+        friend const_iterator operator+(difference_type offset, const_iterator from) { return from += offset; }
+        friend const_iterator operator-(const_iterator from, difference_type offset) { return from -= offset; }
+        friend difference_type operator-(const const_iterator& left, const const_iterator& right) { return left.slot - right.slot; }
+        friend bool operator==(const const_iterator& left, const const_iterator& right) = default;
+        friend std::strong_ordering operator<=>(const const_iterator& left, const const_iterator& right) = default;
+
+    private:
+        const Element* const* slot = nullptr;
+    };
+
+    RangeList() = default;
+    explicit RangeList(Block ranges) : RangeList(std::vector<std::shared_ptr<const Block>>{std::make_shared<const Block>(std::move(ranges))}) {}
+    explicit RangeList(std::vector<std::shared_ptr<const Block>> parts) : blocks(std::move(parts)) {
+        std::size_t count = 0;
+        for (const auto& block : blocks) count += block->size();
+        slots.reserve(count);
+        for (const auto& block : blocks) {
+            for (const auto& range : *block) slots.push_back(&range);
+        }
+    }
+
+    const_iterator begin() const { return const_iterator(slots.data()); }
+    const_iterator end() const { return const_iterator(slots.data() + slots.size()); }
+    std::size_t size() const { return slots.size(); }
+    bool empty() const { return slots.empty(); }
+    const Element& operator[](std::size_t index) const { return *slots[index]; }
+    const Element& front() const { return *slots.front(); }
+    const Element& back() const { return *slots.back(); }
+
+private:
+    std::vector<std::shared_ptr<const Block>> blocks;
+    std::vector<const Element*> slots;
 };
 
 class Lease {
 public:
     using Ranges = std::vector<std::shared_ptr<const Range>>;
     using value_type = Ranges::value_type;
-    using const_iterator = Ranges::const_iterator;
+    using const_iterator = RangeList::const_iterator;
     using iterator = const_iterator;
 
     Lease() = default;
-    explicit Lease(std::shared_ptr<const Ranges> ranges) : ranges(std::move(ranges)) {}
+    explicit Lease(std::shared_ptr<const RangeList> ranges) : ranges(std::move(ranges)) {}
 
     const_iterator begin() const { return held().begin(); }
     const_iterator end() const { return held().end(); }
@@ -45,15 +120,15 @@ public:
     const value_type& front() const { return held().front(); }
     const value_type& back() const { return held().back(); }
     void clear() { ranges.reset(); }
-    const std::shared_ptr<const Ranges>& Snapshot() const { return ranges; }
+    const std::shared_ptr<const RangeList>& Snapshot() const { return ranges; }
 
 private:
-    const Ranges& held() const {
-        static const Ranges none;
+    const RangeList& held() const {
+        static const RangeList none;
         return ranges != nullptr ? *ranges : none;
     }
 
-    std::shared_ptr<const Ranges> ranges;
+    std::shared_ptr<const RangeList> ranges;
 };
 using Mapped = std::vector<std::weak_ptr<const Range>>;
 
@@ -73,6 +148,7 @@ void GuestAllocationsGuestPages_nid_postfix(std::uintptr_t address, std::size_t 
 bool GuestAllocationsOverlaps_nid_postfix(void* mutation, const void* pointer, std::size_t bytes);
 bool GuestAllocationsForRegistered_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t)>& visit);
 Range GuestAllocationsFind_nid_postfix(void* mutation, const void* pointer);
+std::shared_ptr<const Range> GuestAllocationsMutationLookup_nid_no_patch(void* mutation, std::uintptr_t address);
 std::size_t GuestAllocationsUsableSize_nid_no_patch(const void* pointer);
 void GuestAllocationsRemove_nid_postfix(void* mutation, const void* pointer);
 void GuestAllocationsProtect_nid_postfix(void* mutation, const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply);
@@ -82,10 +158,12 @@ Lease GuestAllocationsAcquire_nid_postfix();
 Lease GuestAllocationsAcquireMapped_nid_no_patch(const Mapped& mapped);
 Lease GuestAllocationsAcquireAll_nid_postfix();
 Lease GuestAllocationsAcquireRegistered_nid_postfix();
+std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes, std::vector<Range>* pieces);
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next);
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges);
 // Changes whenever a mutation ends, so callers can cache facts about guest mappings between changes.
 std::uint64_t GuestAllocationsGeneration_nid_postfix();
+std::uint64_t GuestAllocationsMapGeneration_nid_postfix();
 // Precise invalidation for such caches: the callback runs, after the generation changed, for every
 // range whose mapping or protection changed (registry mutations and guest heap decommits).
 void GuestAllocationsSetInvalidator_nid_postfix(void (*callback)(std::uintptr_t address, std::size_t bytes));
@@ -121,6 +199,7 @@ public:
     bool Overlaps(const void* pointer, std::size_t bytes) const { return GuestAllocationsOverlaps_nid_postfix(handle, pointer, bytes); }
     bool ForRegistered(const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t)>& visit) const { return GuestAllocationsForRegistered_nid_postfix(handle, pointer, bytes, visit); }
     Range Find(const void* pointer) const { return GuestAllocationsFind_nid_postfix(handle, pointer); }
+    std::shared_ptr<const Range> Lookup(std::uintptr_t address) const { return GuestAllocationsMutationLookup_nid_no_patch(handle, address); }
     void Remove(const void* pointer) { GuestAllocationsRemove_nid_postfix(handle, pointer); }
     void Unmap(const void* pointer, std::size_t bytes, const std::function<void(const void*, std::size_t, const void*, bool)>& apply) { GuestAllocationsUnmap_nid_postfix(handle, pointer, bytes, apply); }
     void Protect(const void* pointer, std::size_t bytes, bool readable, bool writable, bool gpu, const std::function<void()>& apply) { GuestAllocationsProtect_nid_postfix(handle, pointer, bytes, readable, writable, gpu, apply); }

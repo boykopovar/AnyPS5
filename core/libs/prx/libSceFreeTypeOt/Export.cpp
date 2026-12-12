@@ -95,55 +95,6 @@ std::string ReadGuestCString(const char* source) {
 
 extern "C" {
 
-int APS5_VABI sceFreeTypeOtUnknown_UD7IFu7ML2U_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("UD7IFu7ML2U", sceFreeTypeOtUnknown_UD7IFu7ML2U_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_2T7lbS_CSzA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("2T7lbS+CSzA", sceFreeTypeOtUnknown_2T7lbS_CSzA_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_MGEIQsujKaY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("MGEIQsujKaY", sceFreeTypeOtUnknown_MGEIQsujKaY_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_mkmgcRnAJog_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("mkmgcRnAJog", sceFreeTypeOtUnknown_mkmgcRnAJog_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_m18bTUNF_0g_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("m18bTUNF-0g", sceFreeTypeOtUnknown_m18bTUNF_0g_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_vTZ34rw1sfg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("vTZ34rw1sfg", sceFreeTypeOtUnknown_vTZ34rw1sfg_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_PvCNusrp9xQ_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("PvCNusrp9xQ", sceFreeTypeOtUnknown_PvCNusrp9xQ_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_dlM4ASZdcjk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("dlM4ASZdcjk", sceFreeTypeOtUnknown_dlM4ASZdcjk_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_Ev3BqJ_U1Fg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("Ev3BqJ-U1Fg", sceFreeTypeOtUnknown_Ev3BqJ_U1Fg_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtUnknown_ZhtAXOoLNyo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ZhtAXOoLNyo", sceFreeTypeOtUnknown_ZhtAXOoLNyo_nid_no_patch);
 
 void APS5_VABI sceFreeTypeOtGlyphGetCBox_nid_no_patch(FreeType::GuestGlyphRec* glyph, std::uint32_t mode, FreeType::GuestBBox* box) {
     FreeTypeGlyphGetCBox_nid_no_patch(glyph, mode, box);
@@ -181,16 +132,6 @@ int APS5_VABI sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch() {
 }
 APS5_EXPORT("GiuNQjoj4fs", sceFreeTypeOtLibrarySetLcdFilterWeights_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtUnknown_4LY5pyZ5IQk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("4LY5pyZ5IQk", sceFreeTypeOtUnknown_4LY5pyZ5IQk_nid_no_patch);
-
-int APS5_VABI sceFreeTypeOtNewLibrary_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("yrtsLmTfa48", sceFreeTypeOtNewLibrary_nid_no_patch);
-
 int APS5_VABI sceFreeTypeOtUnknown_C_PpdS5zris_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -207,13 +148,16 @@ int APS5_VABI sceFreeTypeOtOutlineGetBitmap_nid_no_patch(FreeType::GuestLibrary*
 }
 APS5_EXPORT("4RRjK-Wd1lU", sceFreeTypeOtOutlineGetBitmap_nid_no_patch);
 
-int APS5_VABI sceFreeTypeOtUnknown_qAPXM5DN62Q_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("qAPXM5DN62Q", sceFreeTypeOtUnknown_qAPXM5DN62Q_nid_no_patch);
-
 int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* library, FreeType::GuestGlyphSlotRec* slot, std::int32_t renderMode) {
-    if (!library || !slot || !slot->face || slot->library != library) NotImplemented_nid_no_patch(__func__);
+    if (!library || !slot || !FreeTypeIsRegisteredLibrary_nid_no_patch(library)) NotImplemented_nid_no_patch(__func__);
+    FreeType::GuestGlyphSlotRec guestSlot{};
+    {
+        const int savedErrno = errno;
+        const bool copiedSlot = GuestCopyIn_nid_no_patch(&guestSlot, slot, sizeof(guestSlot));
+        errno = savedErrno;
+        if (!copiedSlot) NotImplemented_nid_no_patch(__func__);
+    }
+    if (!library->host || !guestSlot.face || guestSlot.library != library) NotImplemented_nid_no_patch(__func__);
     bool owned = false;
     for (const auto& face : library->faces) owned = owned || &face->slot == slot;
     if (!owned) NotImplemented_nid_no_patch(__func__);
@@ -364,12 +308,12 @@ void APS5_VABI FT_Vector_Transform_Scaled_nid_postfix(FreeType::GuestVector* vec
     std::uint64_t jumpBuffer[12];
     const auto address = reinterpret_cast<std::uintptr_t>(validator);
     if (!validator || address > std::numeric_limits<std::uintptr_t>::max() - (JumpBufferOffset + sizeof(jumpBuffer) - 1))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     const auto* guestBuffer = reinterpret_cast<const void*>(address + JumpBufferOffset);
     auto* guestError = reinterpret_cast<void*>(address + ErrorOffset);
-    if (!GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer)) ||
-        !GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error)) ||
+        !GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer))) GuestFault_nid_no_patch(__func__);
     longjmp_nid_postfix(jumpBuffer, 1);
 }
 
@@ -415,6 +359,10 @@ void APS5_VABI ft_synthesize_vertical_metrics_nid_postfix(FreeType::GuestGlyphMe
     errno = writeErrno;
 }
 
+int APS5_VABI ft_validator_run_nid_postfix(void*) {
+    return -1;
+}
+
 void* APS5_VABI ft_service_list_lookup_nid_postfix(const GuestServiceDesc* descriptors, const char* service_id) {
     if (!descriptors || !service_id) {
         return nullptr;
@@ -444,7 +392,7 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     };
     static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
     const Fields fields{base, limit, level, 0};
-    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
 }
 
 }

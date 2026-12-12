@@ -31,6 +31,19 @@ struct WVorbisSetupPacketParameter {
 constexpr int SCE_AJM_PRIORITY_MIN = 20;
 constexpr int SCE_AJM_PRIORITY_MAX = 100;
 
+inline constexpr std::uint32_t AJM_CODEC_AC3_ENCODER = 7;
+inline constexpr std::uint64_t AJM_AC3_ENCODER_SETUP_FLAGS = 0x6001;
+
+struct AjmAc3EncoderSetup {
+    std::uint32_t channels;
+    std::uint32_t sampleRate;
+    std::uint32_t bitrate;
+    std::uint32_t mode;
+    std::uint32_t options[5];
+};
+
+static_assert(sizeof(AjmAc3EncoderSetup) == 0x24);
+
 extern "C" {
 
 int APS5_VABI sceAjmBatchJobEncode(AjmBatchInfo* info, uint32_t instance, const void* pcmInput, size_t pcmInputSize, void* bitstreamOutput, size_t bitstreamOutputSize, void* result);

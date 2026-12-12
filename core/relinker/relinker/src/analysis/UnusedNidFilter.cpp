@@ -10,6 +10,46 @@
 
 namespace Relinker {
 
+namespace {
+
+class MergedRelativeRelocationIndex : public UnusedNidFilter::IRelativeRelocationIndex {
+public:
+    MergedRelativeRelocationIndex(
+        std::unique_ptr<UnusedNidFilter::IRelativeRelocationIndex> base,
+        const std::map<VirtualAddress, VirtualAddress>& extra
+    ) : _targets(base->SlotTargets()) {
+        for (const auto& [slot, target] : extra) {
+            if (slot > std::numeric_limits<VirtualAddress>::max() - 8)
+                throw RelinkerException("Relocation target address overflow", slot);
+            const auto [it, inserted] = _targets.emplace(slot, target);
+            if (!inserted && it->second != target)
+                throw RelinkerException("Conflicting relative relocation targets for slot", slot);
+        }
+    }
+
+    std::optional<VirtualAddress> TargetOfSlot(VirtualAddress slotVaddr) const override {
+        const auto it = _targets.find(slotVaddr);
+        if (it == _targets.end()) return std::nullopt;
+        return it->second;
+    }
+
+    std::vector<VirtualAddress> Targets() const override {
+        std::vector<VirtualAddress> result;
+        result.reserve(_targets.size());
+        for (const auto& entry : _targets) result.push_back(entry.second);
+        return result;
+    }
+
+    std::map<VirtualAddress, VirtualAddress> SlotTargets() const override {
+        return _targets;
+    }
+
+private:
+    std::map<VirtualAddress, VirtualAddress> _targets;
+};
+
+}
+
 class CfgBackedNidFilter : public IUnusedNidFilter {
 public:
     std::vector<NidReference> Filter(
@@ -17,7 +57,8 @@ public:
         const std::vector<std::uint8_t>& elfBytes,
         const std::vector<std::uint8_t>& textSection,
         VirtualAddress textVAddr,
-        const std::vector<VirtualAddress>& extraEntries
+        const std::vector<VirtualAddress>& extraEntries,
+        const std::map<VirtualAddress, VirtualAddress>& extraPointers
     ) override {
         if (textSection.empty()) throw RelinkerException("Cannot filter NIDs: text section is empty");
         if (textSection.size() > std::numeric_limits<VirtualAddress>::max() - textVAddr)
@@ -28,6 +69,8 @@ public:
         }
 
         auto relativeRelocations = UnusedNidFilter::BuildRelativeRelocationIndex(elfBytes);
+        if (!extraPointers.empty())
+            relativeRelocations = std::make_unique<MergedRelativeRelocationIndex>(std::move(relativeRelocations), extraPointers);
         auto collector = UnusedNidFilter::MakeEntryPointCollector();
         auto entries = collector->Collect(elfBytes, textVAddr, textSection.size(), *relativeRelocations);
         for (const auto entry : extraEntries)

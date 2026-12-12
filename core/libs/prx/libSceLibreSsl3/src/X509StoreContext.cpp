@@ -120,6 +120,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -185,14 +186,34 @@ LibreSslX509VerifyParam* NewVerifyParam() {
 
 void CheckReleasable(const LibreSslX509VerifyParam* param) {
     if (!param->id) throw std::invalid_argument("X509_STORE_CTX_free: verify parameters without identity");
-    const auto* const policies = static_cast<const LibreSslStack*>(param->policies);
-    if (policies && policies->num > 0) NotImplemented_nid_no_patch("X509_STORE_CTX_free: verify parameter policies");
+}
+
+constexpr int ObjectDynamic = 0x01;
+
+void APS5_VABI FreePolicy(void* policy) {
+    ASN1_OBJECT_free_nid_postfix(static_cast<Asn1Object_nid_no_patch*>(policy));
+}
+
+LibreSslStack* CopyPolicies(const LibreSslStack* policies) {
+    auto* const copy = sk_new_nid_postfix(nullptr);
+    if (!copy) return nullptr;
+    for (int index = 0; index < sk_num_nid_postfix(policies); ++index) {
+        auto* const policy = static_cast<Asn1Object_nid_no_patch*>(sk_value_nid_postfix(policies, index));
+        Asn1Object_nid_no_patch* duplicate = policy;
+        if (policy && (policy->flags & ObjectDynamic)) duplicate = DuplicateObject_nid_no_patch(policy);
+        if (!duplicate || sk_push_nid_postfix(copy, duplicate) <= 0) {
+            if (duplicate != policy) FreePolicy(duplicate);
+            sk_pop_free_nid_postfix(copy, FreePolicy);
+            return nullptr;
+        }
+    }
+    return copy;
 }
 
 void FreeVerifyParam(LibreSslX509VerifyParam* param) {
     auto* const id = param->id;
     free_nid_postfix(param->name);
-    sk_free_nid_postfix(static_cast<LibreSslStack*>(param->policies));
+    sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(param->policies), FreePolicy);
     sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(id->hosts), free_nid_postfix);
     free_nid_postfix(id->peerName);
     free_nid_postfix(id->email);
@@ -263,8 +284,12 @@ bool Inherit(LibreSslX509VerifyParam* destination, const LibreSslX509VerifyParam
     }
     if (flags & InheritResetFlags) destination->flags = 0;
     destination->flags |= source->flags;
-    if (copy(source->policies, destination->policies) && (source->policies || destination->policies))
-        NotImplemented_nid_no_patch("X509_STORE_CTX_init: verify parameter policies");
+    if (copy(source->policies, destination->policies)) {
+        sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(destination->policies), FreePolicy);
+        destination->policies = nullptr;
+        if (source->policies && !(destination->policies = CopyPolicies(static_cast<const LibreSslStack*>(source->policies))))
+            return false;
+    }
     if (copy(from->hostFlags != 0, to->hostFlags != 0)) to->hostFlags = from->hostFlags;
     if (copy(from->hosts, to->hosts)) {
         sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(to->hosts), free_nid_postfix);
@@ -299,13 +324,10 @@ T CopyIn(const T* source, const char* function) {
     return value;
 }
 
-std::int32_t* StoreReferences(LibreSslX509Store* store, const char* function) {
-    std::int32_t* const references = &store->references;
-    std::int32_t current{};
-    if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    return references;
-}
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
 
 }
 
@@ -317,8 +339,12 @@ LibreSslX509StoreContext* APS5_VABI X509_STORE_CTX_new_nid_postfix(void) {
 
 int APS5_VABI X509_STORE_CTX_init_nid_postfix(LibreSslX509StoreContext* context, LibreSslX509Store* store, LibreSsl3X509* leaf, LibreSslStack* untrusted) {
     if (!context) throw std::invalid_argument("X509_STORE_CTX_init: null context");
-    if (!GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(context, sizeof(LibreSslX509StoreContext));
+        if (!write.Open() || !GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     const LibreSslX509Store guestStore = store ? CopyIn(store, __func__) : LibreSslX509Store{};
     LibreSslX509StoreContext initialised{};
     initialised.error = InvalidCall;
@@ -374,7 +400,15 @@ void* APS5_VABI X509_STORE_CTX_get0_param_nid_postfix(LibreSslX509StoreContext* 
 
 int APS5_VABI X509_STORE_up_ref_nid_postfix(LibreSslX509Store* store) {
     if (!store) throw std::invalid_argument("X509_STORE_up_ref: null store");
-    std::atomic_ref<std::int32_t> count(*StoreReferences(store, __func__));
+    std::int32_t* const references = &store->references;
+    std::int32_t current{};
+    if (!CopyGuestInPreservingErrno(current, references))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(references, sizeof(current));
+    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(current)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::atomic_ref<std::int32_t> count(*references);
     auto previous = count.load();
     for (;;) {
         if (previous == std::numeric_limits<std::int32_t>::max()) throw std::overflow_error("X509_STORE_up_ref: reference count overflow");

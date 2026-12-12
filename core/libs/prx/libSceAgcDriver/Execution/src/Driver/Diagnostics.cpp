@@ -100,12 +100,26 @@ bool SkipRefusedDraws() {
     return skip;
 }
 
+namespace {
+
+struct SynchronousDrawCompileTag;
+
+}
+
 bool AsyncDrawCompile() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_ASYNC_DRAW_COMPILE");
         return text != nullptr && std::strcmp(text, "0") != 0;
     }();
-    return enabled;
+    return enabled && !HostThreadSlot<bool, SynchronousDrawCompileTag>::Get();
+}
+
+SynchronousDrawCompileScope::SynchronousDrawCompileScope() : previous(HostThreadSlot<bool, SynchronousDrawCompileTag>::Get()) {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(true);
+}
+
+SynchronousDrawCompileScope::~SynchronousDrawCompileScope() {
+    HostThreadSlot<bool, SynchronousDrawCompileTag>::Set(previous);
 }
 
 std::size_t AsyncComputePipelineWords() {
@@ -215,10 +229,10 @@ BackgroundWaitScope::~BackgroundWaitScope() {
     HostThreadSlot<bool, BackgroundWaitTag>::Set(previous);
 }
 
-bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
+bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited, bool expected) {
     {
         std::lock_guard lock(mutex);
-        if (finished) return true;
+        if (finished == expected) return true;
         if (waited || !HostThreadSlot<bool, BackgroundWaitTag>::Get() || AsyncDispatchWait().count() <= 0) return false;
         waited = true;
     }
@@ -230,7 +244,7 @@ bool AwaitBackgroundJob(std::mutex& mutex, const bool& finished, bool& waited) {
     while (true) {
         {
             std::lock_guard lock(mutex);
-            done = finished;
+            done = finished == expected;
         }
         if (done || std::chrono::steady_clock::now() >= deadline) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -263,7 +277,7 @@ struct RefusedShaders {
 };
 
 RefusedShaders& refusedShaders() {
-    static RefusedShaders shaders;
+    static auto& shaders = *new RefusedShaders;
     return shaders;
 }
 
@@ -278,6 +292,17 @@ void ReportRefusedDraw(const RefusedDraw& refused) {
     const std::string_view what = refused.what();
     const auto line = what.substr(0, what.find('\n'));
     std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws that use shader 0x%llx: %.*s\n", static_cast<unsigned long long>(refused.address), static_cast<int>(line.size()), line.data());
+}
+
+void ReportRejectedDraw(std::string_view reason) {
+    static std::mutex mutex;
+    static std::set<std::string, std::less<>> reported;
+    const auto line = reason.substr(0, reason.find('\n'));
+    {
+        std::lock_guard lock(mutex);
+        if (!reported.emplace(line).second) return;
+    }
+    std::fprintf(stderr, "[gpu] APS5_SKIP_REFUSED_DRAWS: skipping the draws rejected with: %.*s\n", static_cast<int>(line.size()), line.data());
 }
 
 bool SkipRefusedDispatches() {

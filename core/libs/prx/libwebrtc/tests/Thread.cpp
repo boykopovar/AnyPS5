@@ -640,8 +640,8 @@ void TestVirtualDispatch() {
         postTask(memory, &task.invocable, nullptr, nullptr);
     }
     Require(overrides.isQuitting.load() == 1 && overrides.postTask.load() == 0);
+    Record delayed;
     {
-        Record delayed;
         GuestTask task(delayed);
         postDelayedTask(memory, &task.invocable, 3600000000, nullptr, nullptr);
         Require(overrides.isQuitting.load() == 2 && delayed.moves.load() >= 1);

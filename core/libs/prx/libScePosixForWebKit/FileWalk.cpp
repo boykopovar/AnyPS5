@@ -88,11 +88,11 @@ int Visit(Walk& walk, const std::string& path) {
 }
 
 extern "C" int APS5_VABI ftw_nid_postfix(const char* path, int (APS5_VABI *fn)(const char*, const void*, int), int nfds) {
-    if (path == nullptr || fn == nullptr) throw std::invalid_argument("ftw: null path or function");
-    if (nfds < 1) {
+    if (nfds < 1 || path == nullptr) {
         *__error_nid_postfix() = GuestEinval;
         return -1;
     }
+    if (fn == nullptr) throw std::invalid_argument("ftw: null function");
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) {
         *__error_nid_postfix() = error;

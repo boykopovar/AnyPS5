@@ -768,6 +768,40 @@ void converterInPlaceFollower() {
     require(tail(ripSite, 8) == Bytes{0xF2, 0x0F, 0x11, 0x05, 0x00, 0x00, 0x00, 0x00} && ripSite.Relocations.size() == 1 && ripSite.Relocations[0].SiteTarget == 12 + 0x40 && ripSite.Relocations[0].InstructionEnd == ripSite.ReturnBranchOffset, "Moved MOVNTSD has the wrong bytes or relocation");
     const auto monitor = convert({0x0F, 0x01, 0xFA});
     require(monitor.Trampolines.size() == 1 && monitor.Trampolines[0].Length == 7 && tail(monitor.Trampolines[0], 3) == Bytes{0x0F, 0x1F, 0x00}, "MONITORX after a short EXTRQ was not moved into its stub as a NOP");
+    const auto intelXsaveopt = convert({0x0F, 0xAE, 0x37});
+    require(intelXsaveopt.Trampolines.size() == 1 && intelXsaveopt.Trampolines[0].Length == 7 && tail(intelXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x37}, "XSAVEOPT after a short EXTRQ was rewritten for an Intel host");
+
+    const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto rosettaKeepSegment = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
+    const auto convertWith = [&](const auto& lowering, const Bytes& leading, const Bytes& following) {
+        Bytes file(0x300, 0xCC);
+        Bytes text = leading;
+        text.insert(text.end(), following.begin(), following.end());
+        text.push_back(0xC3);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return lowering->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto xsaveopt = convertWith(rosetta, {0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x37});
+    require(xsaveopt.Trampolines.size() == 1 && xsaveopt.Trampolines[0].Length == 7 && tail(xsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "XSAVEOPT after a short EXTRQ was not moved into its stub as XSAVE");
+    const auto ripXsaveopt = convertWith(rosetta, {0x66, 0x0F, 0x79, 0xCA}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00});
+    require(ripXsaveopt.Trampolines.size() == 1 && ripXsaveopt.Trampolines[0].Length == 11, "RIP-relative XSAVEOPT after a short EXTRQ was not moved into its stub");
+    const auto& ripXsaveSite = ripXsaveopt.Trampolines[0];
+    require(tail(ripXsaveSite, 7) == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00} && ripXsaveSite.Relocations.size() == 1 && ripXsaveSite.Relocations[0].SiteTarget == 11 + 0x40 && ripXsaveSite.Relocations[0].InstructionEnd == ripXsaveSite.ReturnBranchOffset, "Moved RIP-relative XSAVEOPT has the wrong bytes or relocation");
+    const auto rdtscpXsaveopt = convertWith(rosetta, {0x0F, 0x01, 0xF9}, {0x0F, 0xAE, 0x37});
+    require(rdtscpXsaveopt.KeptCount == 0 && rdtscpXsaveopt.Trampolines.size() == 1 && rdtscpXsaveopt.Trampolines[0].Length == 6 && tail(rdtscpXsaveopt.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "RDTSCP followed by XSAVEOPT was not lowered together in one stub");
+    const auto rdtscpXsaveoptKeepSegment = convertWith(rosettaKeepSegment, {0x0F, 0x01, 0xF9}, {0x0F, 0xAE, 0x37});
+    require(rdtscpXsaveoptKeepSegment.KeptCount == 0 && rdtscpXsaveoptKeepSegment.Trampolines.size() == 1 && rdtscpXsaveoptKeepSegment.Trampolines[0].Length == 6 && tail(rdtscpXsaveoptKeepSegment.Trampolines[0], 3) == Bytes{0x0F, 0xAE, 0x27}, "Unprefixed XSAVEOPT after RDTSCP was not lowered together when segment accesses must stay in place");
+    for (const auto& [prefixed, rewritten] : {
+        std::pair{Bytes{0x65, 0x0F, 0xAE, 0x37}, Bytes{0x65, 0x0F, 0xAE, 0x27}},
+        std::pair{Bytes{0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00}, Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}}
+    }) {
+        const auto kept = convertWith(rosettaKeepSegment, {0x0F, 0x01, 0xF9}, prefixed);
+        require(kept.KeptCount == 1 && kept.ReplacedCount == 1 && kept.Trampolines.empty(), "RDTSCP before a segment-prefixed XSAVEOPT moved the segment access instead of falling back to in-place XSAVE");
+        require(Bytes(kept.Bytes.begin() + 0x203, kept.Bytes.begin() + 0x203 + static_cast<std::ptrdiff_t>(rewritten.size())) == rewritten, "Segment-prefixed XSAVEOPT after kept RDTSCP was not rewritten in place to XSAVE");
+        requireFailure([&] { (void)convertWith(rosettaKeepSegment, {0x66, 0x0F, 0x79, 0xCA}, prefixed); }, "Short EXTRQ moved a segment-prefixed XSAVEOPT when segment accesses must stay in place");
+        const auto moved = convertWith(rosetta, {0x0F, 0x01, 0xF9}, prefixed);
+        require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Length == 3 + prefixed.size() && tail(moved.Trampolines[0], rewritten.size()) == rewritten, "Without keepSegmentAccesses, RDTSCP followed by segment-prefixed XSAVEOPT was not lowered together in one stub");
+    }
 }
 
 void converterClzero() {
@@ -823,6 +857,27 @@ void converterClzero() {
     const Bytes fsClzero = {0x64, 0x0F, 0x01, 0xFC};
     std::copy(fsClzero.begin(), fsClzero.end(), segmentRelative.begin() + 0x20A);
     require(failureOffset([&] { (void)converter->Convert(segmentRelative, {segmentHeader(text.size())}); }, "FS-relative CLZERO was accepted") == 0x20A, "CLZERO operand failure does not carry the file offset");
+}
+
+void rosettaHostFeatureReporting() {
+    using Codegen::Amd64OnlyLowering;
+    const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto features = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta, true);
+    const Bytes cpuid{0x0F, 0xA2};
+    require(!rosetta->Match(cpuid.data(), cpuid.size()).has_value(), "CPUID was converted without --rosetta-report-host-features");
+    const auto match = features->Match(cpuid.data(), cpuid.size());
+    require(match.has_value() && match->Lowering == Amd64OnlyLowering::Trampoline, "CPUID was not moved to a feature-reporting stub");
+    const auto& body = match->StubBody;
+    const auto has = [&](const Bytes& bytes) { return std::search(body.begin(), body.end(), bytes.begin(), bytes.end()) != body.end(); };
+    require(has(Bytes{0x0F, 0xA2}), "the CPUID stub does not run CPUID");
+    require(has(Bytes{0x81, 0xC9, 0x00, 0x10, 0x40, 0x7C}), "the CPUID stub does not set the leaf 1 features");
+    require(has(Bytes{0x81, 0xCB, 0x28, 0x01, 0x00, 0x00}), "the CPUID stub does not set the leaf 7 features");
+    require(has(Bytes{0x83, 0xC9, 0x20}), "the CPUID stub does not set LZCNT");
+    require(has(Bytes{0x9C}) && has(Bytes{0x9D}), "the CPUID stub does not preserve the flags");
+    const Bytes rex{0x48, 0x0F, 0xA2};
+    require(features->Match(rex.data(), rex.size()).has_value(), "a REX-prefixed CPUID was not converted");
+    const Bytes segment{0x65, 0x0F, 0xA2};
+    require(!features->Match(segment.data(), segment.size()).has_value(), "a segment-prefixed CPUID was converted");
 }
 
 void rosettaSubstitutions() {
@@ -1075,6 +1130,16 @@ void converterWideStoreWindows() {
     expected.insert(expected.end(), {0x0F, 0xC7, 0xF0});
     require(withRdseed.Trampolines.size() == 1 && withRdseed.Trampolines[0].Length == 7 && body(withRdseed.Trampolines[0]) == expected && withRdseed.Reports.size() == 1, "A 256-bit store followed by an in-place site did not move its replacement into the stub");
 
+    const auto withXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x37, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x27});
+    require(withXsaveopt.Trampolines.size() == 1 && withXsaveopt.Trampolines[0].Length == 7 && body(withXsaveopt.Trampolines[0]) == expected && withXsaveopt.Reports.size() == 1, "A 256-bit store followed by XSAVEOPT did not move its XSAVE replacement into the stub");
+
+    const auto withRipXsaveopt = convert(withStore({}, {0x0F, 0xAE, 0x35, 0x40, 0x00, 0x00, 0x00, 0xC3}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0xAE, 0x25, 0x00, 0x00, 0x00, 0x00});
+    require(withRipXsaveopt.Trampolines.size() == 1 && withRipXsaveopt.Trampolines[0].Length == 11 && body(withRipXsaveopt.Trampolines[0]) == expected && withRipXsaveopt.Trampolines[0].Relocations.size() == 1 && withRipXsaveopt.Trampolines[0].Relocations[0].SiteTarget == 0x4B && withRipXsaveopt.Trampolines[0].Relocations[0].InstructionEnd == 18, "A 256-bit store followed by a RIP-relative XSAVEOPT did not relocate its XSAVE replacement");
+
     const auto withClwb = convert(withStore({}, {0x66, 0x0F, 0xAE, 0x37, 0xC3}));
     expected = halves;
     expected.insert(expected.end(), {0x0F, 0x1F, 0x40, 0x00});
@@ -1106,12 +1171,18 @@ void converterWideStoreWindows() {
     require(relaxed.Trampolines.size() == 1 && relaxed.Trampolines[0].Length == 10 && body(relaxed.Trampolines[0]) == expected && relaxed.Trampolines[0].Relocations.size() == 2 && relaxed.Trampolines[0].Relocations[1].SiteTarget == 10 + 0x10, "A call with an address-size prefix was not moved like a call");
 
     const Bytes add = {0x48, 0x83, 0xC1, 0x01};
-    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}, Bytes{0x66, 0x0F, 0xAE, 0x37}}) {
+    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}}) {
         const auto preceded = convert(withStore(add, follower));
         expected = add;
         expected.insert(expected.end(), halves.begin(), halves.end());
         require(!preceded.Trampolines.empty() && preceded.Trampolines[0].Offset == 0x200 && preceded.Trampolines[0].Length == 8 && body(preceded.Trampolines[0]) == expected, "A 256-bit store moved a following instruction that cannot leave its place instead of the one before it");
     }
+    const auto flushed = convert(withStore(add, {0x66, 0x0F, 0xAE, 0x37}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0x1F, 0x40, 0x00});
+    require(flushed.Trampolines.size() == 1 && flushed.ReplacedCount == 1 && flushed.Trampolines[0].Offset == 0x204 &&
+            flushed.Trampolines[0].Length == 8 && body(flushed.Trampolines[0]) == expected,
+            "A 256-bit store did not move its following CLWB as a NOP");
 
     const Bytes fsRead = {0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
     const Bytes gsRead = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
@@ -1232,6 +1303,26 @@ void converterWideStoreKeepsSegmentAccesses() {
         }
         require(refused, "A 256-bit store whose only room is an FS or GS access did not fail when segment accesses must stay in place");
     }
+    for (const auto& [prefixedXsaveopt, rewrittenXsave] : {
+        std::pair{Bytes{0x65, 0x0F, 0xAE, 0x37}, Bytes{0x65, 0x0F, 0xAE, 0x27}},
+        std::pair{Bytes{0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00}, Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}}
+    }) {
+        Bytes text = {0xE8, 0x00, 0x00, 0x00, 0x00};
+        text.insert(text.end(), store.begin(), store.end());
+        text.insert(text.end(), prefixedXsaveopt.begin(), prefixedXsaveopt.end());
+        for (int index = 0; index < 4; ++index)
+            text.insert(text.end(), add.begin(), add.end());
+        const auto access = 5 + store.size();
+        const auto kept = convert(converter, text);
+        require(kept.KeptCount == 0 && kept.ReplacedCount == 1 && kept.Trampolines.size() == 2, "A 256-bit store before a segment-prefixed XSAVEOPT did not use an island and rewrite XSAVEOPT in place");
+        require(!covers(kept, access, access + prefixedXsaveopt.size()), "A 256-bit store moved a segment-prefixed XSAVEOPT that must stay in place");
+        require(Bytes(kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access), kept.Bytes.begin() + 0x200 + static_cast<std::ptrdiff_t>(access + rewrittenXsave.size())) == rewrittenXsave, "Kept segment-prefixed XSAVEOPT after a 256-bit store was not rewritten to XSAVE in place");
+        const auto moved = convert(fallback, text);
+        require(covers(moved, access, access + prefixedXsaveopt.size()), "Without keepSegmentAccesses, a 256-bit store did not fall back to a following segment-prefixed XSAVEOPT");
+        Bytes alone = store;
+        alone.insert(alone.end(), prefixedXsaveopt.begin(), prefixedXsaveopt.end());
+        requireFailure([&] { (void)convert(converter, alone); }, "A 256-bit store whose only room is a segment-prefixed XSAVEOPT did not fail when segment accesses must stay in place");
+    }
 }
 
 void converterIslandIndirectEntries() {
@@ -1265,6 +1356,41 @@ void converterIslandInTrapPadding() {
     require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A 256-bit store before int3 padding and a function that cannot move was not lowered through an island");
     for (const auto& site : result.Trampolines)
         require(site.Offset + site.Length <= entry, "An island in the int3 padding after a jump ran into the next function");
+}
+
+void converterIslandAfterTargetedReturn() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
+    const auto convert = [&](bool entryIntoPadding, bool regularIsland = false) {
+        Bytes text = {
+            0x75, 0x14,
+            0x74, 0x09,
+            0xC5, 0xFC, 0x11, 0x47, 0x10,
+            0xC5, 0xFC, 0x11, 0x07,
+            0xC3
+        };
+        if (entryIntoPadding)
+            text[1] = 0x0D;
+        text.insert(text.end(), 8, 0xCC);
+        text.push_back(0xC3);
+        if (regularIsland)
+            text.insert(text.end(), {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0xC3});
+        Bytes file(0x200 + text.size());
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return converter->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto result = convert(false);
+    require(result.Trampolines.size() == 2 && result.KeptCount == 0, "A short store next to a targeted return did not use the trap padding");
+    require(result.Bytes[0x209] == 0xEB && result.Bytes[0x20A] == 4, "The short jump did not land in the trap padding");
+    require(result.Bytes[0x20D] == 0xC3, "The targeted return was changed");
+    require(result.Bytes[0x20E] == 0xCC, "The first trap after the return was changed");
+    const auto& island = result.Trampolines.back();
+    require(island.Offset == 0x20F && island.Length == 5, "The island was not confined to the trap padding");
+    require(!island.Relocations.empty() && island.Relocations.back().SiteTarget == -2, "The island did not return to the original return instruction");
+    requireFailure([&] { (void)convert(true); }, "The island replaced a branch target in the trap padding");
+
+    const auto regular = convert(false, true);
+    require(regular.KeptCount == 0 && !regular.Trampolines.empty() && regular.Trampolines.back().Offset >= 0x217, "The return padding took precedence over a regular island");
+    require(regular.Bytes[0x20F] == 0xCC, "The return padding was used when a regular island was available");
 }
 
 void converterClaimedFollower() {
@@ -1483,6 +1609,67 @@ void cacheFlushSubstitutions() {
         const auto xsaveopt = match(matcher, {0x0F, 0xAE, 0x37});
         require(!xsaveopt || xsaveopt->InstructionName == std::string("XSAVEOPT"), "XSAVEOPT was taken for CLFLUSH");
     }
+}
+
+void flushOnlySubstitutions() {
+    using Codegen::Amd64OnlyLowering;
+    const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
+        const auto found = match(matcher, bytes);
+        require(found && found->Lowering == Amd64OnlyLowering::InPlace && found->InstructionName == std::string(name) && found->ReplacementBytes == replacement, (std::string(name) + " was not replaced by a NOP of the same length in the flush-only lowering").c_str());
+    };
+    expect({0x0F, 0xAE, 0x38}, "CLFLUSH", {0x0F, 0x1F, 0x00});
+    expect({0x0F, 0xAE, 0x7C, 0x24, 0x08}, "CLFLUSH", {0x0F, 0x1F, 0x44, 0x00, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x38}, "CLFLUSHOPT", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x30}, "CLWB", {0x0F, 0x1F, 0x40, 0x00});
+    expect({0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08}, "CLWB", {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00});
+    require(!match(matcher, {0xF0, 0x0F, 0xAE, 0x3F}).has_value(), "LOCK CLFLUSH was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x66, 0xF0, 0x0F, 0xAE, 0x38}).has_value(), "LOCK CLFLUSHOPT was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0xF0, 0x66, 0x0F, 0xAE, 0x30}).has_value(), "LOCK CLWB was not left unchanged in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xAE, 0xF8}).has_value(), "SFENCE (the register form of 0F AE /7) was taken for CLFLUSH in the flush-only lowering");
+    require(!match(matcher, {0x66, 0x0F, 0xAE, 0xF1}).has_value(), "TPAUSE (the register form of 66 0F AE /6) was taken for CLWB in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0x01, 0xFC}).has_value(), "CLZERO was lowered in the flush-only lowering");
+    require(!match(matcher, {0xF3, 0x0F, 0x2B, 0x07}).has_value(), "MOVNTSS was lowered in the flush-only lowering");
+    require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
+    require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
+}
+
+void cacheFlushTrampolineNeighbours() {
+    const auto convert = [](Codegen::Amd64OnlyTarget target, const Bytes& text) {
+        Bytes file(0x200, 0xCC);
+        file.insert(file.end(), text.begin(), text.end());
+        return Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto intel = convert(Codegen::Amd64OnlyTarget::Intel,
+                               {0x0F, 0x01, 0xFD, 0x50, 0x0F, 0xAE, 0x38, 0xC3});
+    require(intel.Trampolines.size() == 1 && intel.ReplacedCount == 1, "A short RDPRU cannot move a cache flush after a trailing instruction");
+    const auto& shortSite = intel.Trampolines.front();
+    require(shortSite.ReturnBranchOffset >= 4 && shortSite.ReturnBranchOffset < shortSite.Body.size(),
+            "The RDPRU trampoline has an invalid return branch offset");
+    const auto shortReturn = shortSite.Body.begin() + static_cast<std::ptrdiff_t>(shortSite.ReturnBranchOffset);
+    require(shortSite.OriginalBytes == Bytes{0x0F, 0x01, 0xFD, 0x50, 0x0F, 0x1F, 0x00} &&
+            Bytes(shortReturn - 4, shortReturn) == Bytes{0x50, 0x0F, 0x1F, 0x00},
+            "The RDPRU trampoline did not move the PUSH and cache-flush NOP in order");
+
+    const auto avx = convert(Codegen::Amd64OnlyTarget::Avx,
+                             {0x66, 0x0F, 0xAE, 0x38, 0xF3, 0x0F, 0xBC, 0xC1, 0xC3, 0xEB, 0xFD});
+    require(avx.Trampolines.size() == 1 && avx.ReplacedCount == 1, "A short TZCNT cannot move the preceding cache flush");
+    const auto& window = avx.Trampolines.front();
+    require(window.Offset == 0x200 && window.Length == 8 && window.Body.size() >= 4 &&
+            Bytes(window.Body.begin(), window.Body.begin() + 4) == Bytes{0x0F, 0x1F, 0x40, 0x00},
+            "The TZCNT trampoline did not begin with the cache-flush NOP");
+
+    const auto rosetta = convert(Codegen::Amd64OnlyTarget::Rosetta,
+        {0xE8, 0, 0, 0, 0, 0xC5, 0xFC, 0x11, 0x07, 0xC3, 0xEB, 0xFD,
+         0x0F, 0xAE, 0x3D, 0, 0, 0, 0, 0x66, 0x0F, 0xAE, 0x35, 0, 0, 0, 0});
+    require(rosetta.Trampolines.size() == 2 && rosetta.ReplacedCount == 2, "Cache flushes cannot make room for a nearby branch island");
+    const auto& moved = rosetta.Trampolines.front();
+    const Bytes nops = {0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x90};
+    require(moved.Offset == 0x20C && moved.Length == 7 && moved.Relocations.size() == 1 && moved.Body.size() >= nops.size() &&
+            moved.Relocations.front().SiteTarget == static_cast<std::int64_t>(nops.size()) &&
+            Bytes(moved.Body.begin(), moved.Body.begin() + static_cast<std::ptrdiff_t>(nops.size())) == nops,
+            "The branch island did not move whole NOPs and discard the cache flushes' RIP displacements");
 }
 
 void rosettaScalarCompares() {
@@ -2229,8 +2416,9 @@ void clzeroExecution() {
     }
     for (const auto& item : cases) {
         require(item.Match.has_value(), item.Name);
-        auto* buffer = static_cast<std::uint8_t*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (item.Low ? MAP_32BIT : 0), -1, 0));
+        auto* buffer = static_cast<std::uint8_t*>(mmap(item.Low ? reinterpret_cast<void*>(std::uintptr_t{0x40000000}) : nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | (item.Low ? MAP_32BIT : 0), -1, 0));
         require(buffer != MAP_FAILED, "cannot map the CLZERO buffer");
+        require(!item.Low || reinterpret_cast<std::uintptr_t>(buffer) + 4096 <= (std::uintptr_t{1} << 32), "the CLZERO buffer for the 32-bit address form is not below 4 GiB");
         for (const std::size_t offset : {std::size_t{0x80}, std::size_t{0xAD}, std::size_t{0xFF}}) {
             std::memset(buffer, 0xA5, 4096);
             const auto address = reinterpret_cast<std::uint64_t>(buffer + offset);
@@ -2783,6 +2971,274 @@ void scannerUnwindRanges() {
     require(Codegen::MakeInstructionScanner()->ScanCodeSection(crossing, 0, crossing.size()).front().Length == 5, "Without unwind ranges the crossing instruction must decode whole");
 }
 
+void converterUnwindRanges() {
+    const Bytes text{
+        0xC3,
+        0x48, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xF3, 0x0F, 0x2B, 0x07, 0xC3
+    };
+    Bytes file(0x200, 0);
+    file.insert(file.end(), text.begin(), text.end());
+    const auto header = segmentHeader(text.size());
+    const auto converter = Codegen::MakeAmd64OnlyConverter();
+    const auto result = converter->Convert(file, {header}, {}, {{0x1000, 0x1001}, {0x1011, 0x1016}});
+    require(result.ReplacedCount == 1 && result.Reports.size() == 1 && result.Reports[0].InstructionName == "MOVNTSS" && result.Reports[0].Offset == 0x211, "Converter must skip undecodable inter-function gap bytes and lower instructions inside unwind ranges");
+    require(result.Bytes[0x213] == 0x11, "Converter did not lower MOVNTSS after an undecodable gap");
+    requireFailure([&] { (void)converter->Convert(file, {header}, {}, {{0x1000, 0x1016}}); }, "Converter must still fail on undecodable bytes inside an unwind range");
+    requireFailure([&] { (void)converter->Convert(file, {header}); }, "Converter must still fail on undecodable bytes when no unwind ranges are given");
+}
+
+constexpr std::array<std::uint8_t, 8> kWideStoreScaffoldHead{0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51};
+constexpr std::array<std::uint8_t, 11> kWideStoreScaffoldTail{0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
+
+Bytes wideStoreSlice(const Bytes& bytes, const std::size_t begin, const std::size_t end) {
+    return Bytes(bytes.begin() + static_cast<std::ptrdiff_t>(begin), bytes.begin() + static_cast<std::ptrdiff_t>(end));
+}
+
+Bytes wideStoreExtractHeader(const std::uint8_t source) {
+    return {0xC4, static_cast<std::uint8_t>((source & 8) != 0 ? 0x63 : 0xE3), 0x7D};
+}
+
+Bytes wideStoreLowHalf(const std::uint8_t source) {
+    auto bytes = wideStoreExtractHeader(source);
+    bytes.insert(bytes.end(), {0x19, 0x00, 0x00});
+    return bytes;
+}
+
+Bytes wideStoreHighHalf(const std::uint8_t source) {
+    auto bytes = wideStoreExtractHeader(source);
+    bytes.insert(bytes.end(), {0x19, 0x40, 0x10, 0x01});
+    return bytes;
+}
+
+Codegen::Amd64OnlyMatch wideStoreLoweredStub(const Bytes& site) {
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto match = matcher->Match(site.data(), site.size());
+    require(match && match->Lowering == Codegen::Amd64OnlyLowering::Trampoline && match->InstructionName == "256-bit store" && !match->Optional,
+        "A 32-bit addressed wide store did not lower through a required stub");
+    require(match->Relocations.empty(), "A materialized wide store stub carries a relocation");
+    return *match;
+}
+
+Bytes wideStoreStubBody(const Bytes& site) {
+    const auto match = wideStoreLoweredStub(site);
+    const auto body = wideStoreSlice(match.StubBody, 0, match.ReturnBranchOffset);
+    require(body.size() > kWideStoreScaffoldHead.size() + kWideStoreScaffoldTail.size(), "The wide-store stub is shorter than its scaffold");
+    require(std::equal(kWideStoreScaffoldHead.begin(), kWideStoreScaffoldHead.end(), body.begin()), "The wide-store stub does not open with the shared spill scaffold");
+    require(std::equal(kWideStoreScaffoldTail.begin(), kWideStoreScaffoldTail.end(), body.end() - static_cast<std::ptrdiff_t>(kWideStoreScaffoldTail.size())),
+        "The wide-store stub does not restore its spill slots and its stack");
+    return body;
+}
+
+void wideStoreMaterializedBodies() {
+    struct Case {
+        Bytes Site;
+        Bytes Address;
+        Bytes StorePrefix;
+        std::uint8_t Source;
+        const char* Name;
+    };
+    const std::vector<Case> cases = {
+        {{0x67, 0xC5, 0xFC, 0x11, 0x47, 0x68}, {0x67, 0x48, 0x8D, 0x47, 0x68}, {}, 0, "vmovups 0x68(%edi)"},
+        {{0x67, 0xC5, 0xFD, 0x11, 0x01}, {0x67, 0x48, 0x8D, 0x01}, {}, 0, "vmovupd (%ecx)"},
+        {{0x67, 0xC5, 0xFE, 0x7F, 0x04, 0x0D, 0x00, 0x00, 0x00, 0x00}, {0x67, 0x48, 0x8D, 0x04, 0x0D, 0x00, 0x00, 0x00, 0x00}, {}, 0, "vmovdqu (%ecx)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x44, 0x8A, 0xF8}, {0x67, 0x48, 0x8D, 0x44, 0x8A, 0xF8}, {}, 0, "vmovups -8(%edx,%ecx,4)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x87, 0xF8, 0xFF, 0xFF, 0x7F}, {0x67, 0x48, 0x8D, 0x87, 0xF8, 0xFF, 0xFF, 0x7F}, {}, 0, "vmovups 0x7ffffff8(%edi)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00}, {0x67, 0x48, 0x8D, 0x84, 0x24, 0x98, 0x01, 0x00, 0x00}, {}, 0, "vmovups 0x100(%esp)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x84, 0x24, 0xFF, 0xFF, 0xFF, 0x7F}, {0x67, 0x48, 0x8D, 0x84, 0x24, 0x97, 0x00, 0x00, 0x80}, {}, 0, "vmovups 0x7fffffff(%esp)"},
+        {{0x64, 0x67, 0xC5, 0xFC, 0x11, 0x07}, {0x64, 0x67, 0x48, 0x8D, 0x07}, {0x64}, 0, "vmovups %fs:(%edi)"},
+        {{0x67, 0xC4, 0x01, 0x7C, 0x11, 0x84, 0x91, 0x10, 0x00, 0x00, 0x00}, {0x67, 0x4B, 0x8D, 0x84, 0x91, 0x10, 0x00, 0x00, 0x00}, {}, 8, "vmovups 0x10(%r9,%r10,4)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x00}, {0x67, 0x48, 0x8D, 0x00}, {}, 0, "vmovups (%eax)"}};
+    for (const auto& item : cases) {
+        const auto body = wideStoreStubBody(item.Site);
+        auto low = item.StorePrefix;
+        const auto lowHalfBytes = wideStoreLowHalf(item.Source);
+        low.insert(low.end(), lowHalfBytes.begin(), lowHalfBytes.end());
+        auto high = item.StorePrefix;
+        const auto highHalfBytes = wideStoreHighHalf(item.Source);
+        high.insert(high.end(), highHalfBytes.begin(), highHalfBytes.end());
+        Bytes expected(kWideStoreScaffoldHead.begin(), kWideStoreScaffoldHead.end());
+        expected.insert(expected.end(), item.Address.begin(), item.Address.end());
+        expected.insert(expected.end(), low.begin(), low.end());
+        expected.insert(expected.end(), high.begin(), high.end());
+        expected.insert(expected.end(), kWideStoreScaffoldTail.begin(), kWideStoreScaffoldTail.end());
+        require(body == expected, (std::string("A 32-bit addressed wide store did not materialize its effective address once: ") + item.Name).c_str());
+        const auto addressEnd = kWideStoreScaffoldHead.size() + item.Address.size() + item.StorePrefix.size();
+        require(body[addressEnd] == 0xC4 && body[addressEnd + 4] == 0x00 && body[addressEnd + 5] == 0x00,
+            "The lower half is not a 64-bit addressed store from the materialized register");
+        const auto highStart = addressEnd + item.StorePrefix.size() + lowHalfBytes.size();
+        require(body[highStart] == 0xC4 && body[highStart + 4] == 0x40 && body[highStart + 5] == 0x10 && body[highStart + 6] == 0x01,
+            "The upper half is not a 64-bit addressed store 16 bytes above the materialized register");
+    }
+    const Bytes nearBoundary = {0x67, 0xC5, 0xFC, 0x11, 0x87, 0xF8, 0xFF, 0xFF, 0x7F};
+    const auto nearBody = wideStoreStubBody(nearBoundary);
+    const auto upper = wideStoreHighHalf(0);
+    require(std::search(nearBody.begin(), nearBody.end(), upper.begin(), upper.end()) != nearBody.end(),
+        "The upper half of a store whose displacement ends at 4 GiB is not addressed from the materialized register");
+    const Bytes upperDisplacement = {0x87, 0x08, 0x00, 0x00, 0x80};
+    require(std::search(nearBody.begin(), nearBody.end(), upperDisplacement.begin(), upperDisplacement.end()) == nearBody.end(),
+        "The upper half of a store whose displacement ends at 4 GiB adds 16 to its displacement");
+}
+
+void wideStoreSpillFrame() {
+    const auto rejects = [](const std::int32_t displacement) {
+        Bytes site{0x67, 0xC5, 0xFC, 0x11, 0x84, 0x24};
+        for (unsigned shift = 0; shift < 32; shift += 8)
+            site.push_back(static_cast<std::uint8_t>(static_cast<std::uint32_t>(displacement) >> shift));
+        try {
+            (void)wideStoreStubBody(site);
+        } catch (const Codegen::CodegenException&) {
+            return true;
+        }
+        return false;
+    };
+    for (const auto displacement : {-160, -153, -152, -129})
+        require(rejects(displacement), "A 32-bit stack operand inside the wide-store spill frame was accepted");
+    for (const auto displacement : {-184, -185, -128, -120, -96, 0, 256})
+        require(!rejects(displacement), "A 32-bit stack operand outside the wide-store spill frame was rejected");
+    const Bytes indexed = {0x67, 0xC5, 0xFC, 0x11, 0x04, 0x0C};
+    require(!wideStoreStubBody(indexed).empty(), "A 32-bit stack operand with an index was rejected");
+}
+
+#if LOWERING_EXECUTION_AVAILABLE
+
+constexpr std::uintptr_t kWideStoreBoundaryBase = 0xFFFF0000;
+constexpr std::size_t kWideStoreBoundaryBytes = 0x20000;
+constexpr std::uint64_t kWideStoreFlagMask = 0x8D5;
+
+alignas(32) std::array<std::uint8_t, 32> wideStoreBoundarySource{};
+
+struct WideStoreRegisters {
+    std::uint64_t Rax = 0;
+    std::uint64_t Rcx = 0;
+    std::uint64_t Rdx = 0;
+    std::uint64_t Rsi = 0;
+    std::uint64_t Rdi = 0;
+    std::uint64_t Flags = 0;
+};
+
+WideStoreRegisters wideStoreObserved{};
+
+std::uint8_t* wideStoreBoundaryPages() {
+#if defined(_WIN32)
+    auto* const pages = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(kWideStoreBoundaryBase), kWideStoreBoundaryBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    return pages;
+#else
+#if defined(MAP_FIXED_NOREPLACE)
+    constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
+#else
+    constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#endif
+    void* const pages = mmap(reinterpret_cast<void*>(kWideStoreBoundaryBase), kWideStoreBoundaryBytes, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (pages == MAP_FAILED)
+        return nullptr;
+    if (reinterpret_cast<std::uintptr_t>(pages) != kWideStoreBoundaryBase) {
+        munmap(pages, kWideStoreBoundaryBytes);
+        return nullptr;
+    }
+    return static_cast<std::uint8_t*>(pages);
+#endif
+}
+
+void wideStoreRun(const std::uint8_t* code, const WideStoreRegisters& input) {
+    asm volatile(
+        "vmovdqu %[source], %%ymm0\n\t"
+        "mov %[inRax], %%rax\n\t"
+        "mov %[inRcx], %%rcx\n\t"
+        "mov %[inRdx], %%rdx\n\t"
+        "mov %[inRsi], %%rsi\n\t"
+        "mov %[inRdi], %%rdi\n\t"
+        "sub $128, %%rsp\n\t"
+        "push %[inFlags]\n\t"
+        "popfq\n\t"
+        "call *%[code]\n\t"
+        "pushfq\n\t"
+        "pop %[outFlags]\n\t"
+        "mov %%rax, %[outRax]\n\t"
+        "mov %%rcx, %[outRcx]\n\t"
+        "mov %%rdx, %[outRdx]\n\t"
+        "mov %%rsi, %[outRsi]\n\t"
+        "mov %%rdi, %[outRdi]\n\t"
+        "add $128, %%rsp\n\t"
+        "vzeroupper\n\t"
+        : [outRax] "=m" (wideStoreObserved.Rax), [outRcx] "=m" (wideStoreObserved.Rcx), [outRdx] "=m" (wideStoreObserved.Rdx),
+          [outRsi] "=m" (wideStoreObserved.Rsi), [outRdi] "=m" (wideStoreObserved.Rdi), [outFlags] "=m" (wideStoreObserved.Flags)
+        : [source] "m" (wideStoreBoundarySource), [inRax] "r" (input.Rax), [inRcx] "r" (input.Rcx), [inRdx] "r" (input.Rdx),
+          [inRsi] "r" (input.Rsi), [inRdi] "r" (input.Rdi), [inFlags] "r" (input.Flags), [code] "r" (code)
+        : "rax", "rcx", "rdx", "rsi", "rdi", "cc", "memory", "xmm0");
+}
+
+void wideStoreBoundaryExecution() {
+    if (!LoweringExecution::HostExecutes(Bytes{0xC5, 0xFC, 0x11, 0x07})) {
+        std::cout << "skipped: wide store execution, the host does not execute a 32-byte store\n";
+        return;
+    }
+    auto* const region = wideStoreBoundaryPages();
+    if (region == nullptr) {
+        std::cout << "skipped: wide store execution, the 4 GiB boundary page is not available\n";
+        return;
+    }
+    for (std::size_t index = 0; index < wideStoreBoundarySource.size(); ++index)
+        wideStoreBoundarySource[index] = static_cast<std::uint8_t>(0x80 + index * 3);
+    struct Scenario {
+        Bytes Site;
+        WideStoreRegisters Input;
+        std::uint64_t Address;
+        const char* Name;
+    };
+    const std::vector<Scenario> scenarios = {
+        {{0x67, 0xC5, 0xFC, 0x11, 0x07}, {0x11, 0x22, 0x33, 0x44, 0xFFFFFFF8, kWideStoreFlagMask}, 0xFFFFFFF8, "vmovups (%edi)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x07}, {0x11, 0x22, 0x33, 0x44, 0xFFFFFFFFFFFFFFF8, 0x002}, 0xFFFFFFF8, "vmovups (%edi) beyond 4 GiB"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x07}, {0x11, 0x22, 0x33, 0x44, 0xFFFFFFF0, kWideStoreFlagMask}, 0xFFFFFFF0, "vmovups (%edi) at the boundary"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x07}, {0x11, 0x22, 0x33, 0x44, 0xFFFFFFE8, kWideStoreFlagMask}, 0xFFFFFFE8, "vmovups (%edi) below the boundary"},
+        {{0x67, 0xC5, 0xFD, 0x11, 0x87, 0xF8, 0xFF, 0xFF, 0x7F}, {0x11, 0x22, 0x33, 0x44, 0x80000000, kWideStoreFlagMask}, 0xFFFFFFF8, "vmovupd 0x7ffffff8(%edi)"},
+        {{0x67, 0xC5, 0xFE, 0x7F, 0x04, 0x0D, 0x00, 0x00, 0x00, 0x00}, {0x11, 0xFFFFFFF8, 0x33, 0x44, 0x55, 0x002}, 0xFFFFFFF8, "vmovdqu (%ecx)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x44, 0x8A, 0xF8}, {0x11, 0x40, 0xFFFFFF00, 0x44, 0x55, kWideStoreFlagMask}, 0xFFFFFFF8, "vmovups -8(%edx,%ecx,4)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x00}, {0xFFFFFFF8, 0x22, 0x33, 0x44, 0x55, kWideStoreFlagMask}, 0xFFFFFFF8, "vmovups (%eax)"},
+        {{0x67, 0xC5, 0xFC, 0x11, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00}, {0xFFFFFFF0, 0x22, 0x33, 0x44, 0x55, 0x002}, 0xFFFFFFF0, "vmovups (,%eax)"}};
+    auto* const code = LoweringExecution::AllocatePages(4096);
+    require(code != nullptr, "Cannot allocate the wide store execution page");
+    std::vector<std::pair<const std::uint8_t*, const Scenario*>> placements;
+    std::size_t offset = 0;
+    for (const auto& scenario : scenarios) {
+        auto match = wideStoreLoweredStub(scenario.Site);
+        match.StubBody.at(match.ReturnBranchOffset) = 0xC3;
+        const auto length = match.ReturnBranchOffset + 1;
+        require(offset + length <= 4096, "The wide store stubs exceed their code page");
+        std::memcpy(code + offset, match.StubBody.data(), length);
+        placements.emplace_back(code + offset, &scenario);
+        offset = (offset + length + 31) & ~std::size_t{31};
+    }
+    require(LoweringExecution::ProtectPages(code, 4096, true, false), "Cannot make the wide store stubs executable");
+    std::uint64_t runs = 0;
+    for (const auto& [entry, scenario] : placements) {
+        std::memset(region, 0x5A, kWideStoreBoundaryBytes);
+        wideStoreRun(entry, scenario->Input);
+        ++runs;
+        require(wideStoreObserved.Rax == scenario->Input.Rax && wideStoreObserved.Rcx == scenario->Input.Rcx && wideStoreObserved.Rdx == scenario->Input.Rdx &&
+            wideStoreObserved.Rsi == scenario->Input.Rsi && wideStoreObserved.Rdi == scenario->Input.Rdi,
+            (std::string("A wide store stub changed a general register: ") + scenario->Name).c_str());
+        require((wideStoreObserved.Flags & kWideStoreFlagMask) == (scenario->Input.Flags & kWideStoreFlagMask),
+            (std::string("A wide store stub changed the arithmetic flags: ") + scenario->Name).c_str());
+        const auto at = scenario->Address - kWideStoreBoundaryBase;
+        for (std::size_t index = 0; index < 16; ++index) {
+            require(region[at + index] == wideStoreBoundarySource[index], (std::string("A wide store stub lost the lower half: ") + scenario->Name).c_str());
+            require(region[at + 16 + index] == wideStoreBoundarySource[16 + index], (std::string("A wide store stub lost the upper half above 4 GiB: ") + scenario->Name).c_str());
+            require(region[at - 16 + index] == 0x5A, (std::string("A wide store stub wrote before its operand: ") + scenario->Name).c_str());
+            require(region[at + 32 + index] == 0x5A, (std::string("A wide store stub wrote past its operand: ") + scenario->Name).c_str());
+        }
+    }
+    std::cout << runs << " wide store executions across the 4 GiB boundary\n";
+    LoweringExecution::FreePages(code, 4096);
+    LoweringExecution::FreePages(region, kWideStoreBoundaryBytes);
+}
+
+#else
+
+void wideStoreBoundaryExecution() { std::cout << "Wide store execution checks require an x86-64 build\n"; }
+
+#endif
+
 int main() {
     try {
         decoderLengths();
@@ -2816,9 +3272,12 @@ int main() {
         converterInPlaceFollower();
         converterClzero();
         rosettaSubstitutions();
+        rosettaHostFeatureReporting();
         xsaveoptExecution();
         converterRosetta();
         cacheFlushSubstitutions();
+        flushOnlySubstitutions();
+        cacheFlushTrampolineNeighbours();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
@@ -2833,11 +3292,15 @@ int main() {
         clwbExecution();
         converterAddressSizeJumpTableTargets();
         wideStoreSplit();
+        wideStoreMaterializedBodies();
+        wideStoreSpillFrame();
+        wideStoreBoundaryExecution();
         converterWideStoreWindows();
         converterWideStoreKeepsSegmentAccesses();
         converterWideStoreIslandAcrossInt64Max();
         converterIslandIndirectEntries();
         converterIslandInTrapPadding();
+        converterIslandAfterTargetedReturn();
         converterClaimedFollower();
         converterJumpTableTargets();
         converterDataRanges();
@@ -2851,6 +3314,7 @@ int main() {
         linuxStackSynthesis();
         scannerZeroTail();
         scannerUnwindRanges();
+        converterUnwindRanges();
         std::cout << "AMD64-only converter tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -1,5 +1,6 @@
 #include "PortabilitySubset.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GpuIndex.hpp"
 #include "prx/libSceAgcDriver/Execution/include/KeyboardOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PresentationScaler.hpp"
@@ -47,7 +48,7 @@ using AgcDriver::PresentationUpscaler;
 constexpr int VulkanTestSkipped = 77;
 constexpr std::uint64_t Bgra8 = 0x8000000000000000ull;
 
-std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request) {
+std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperties> devices, std::string_view request, std::optional<std::size_t> requestedIndex = std::nullopt) {
     const auto rankDeviceType = [](VkPhysicalDeviceType type) {
         switch (type) {
             case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 3;
@@ -61,11 +62,12 @@ std::optional<std::size_t> selectDevice(std::span<const VkPhysicalDeviceProperti
     for (std::size_t index = 0; index < devices.size(); ++index) {
         const auto& candidate = devices[index];
         if (candidate.apiVersion < VK_API_VERSION_1_1) continue;
+        if (requestedIndex.has_value() && index != *requestedIndex) continue;
         const std::string_view name(candidate.deviceName);
         if (!request.empty() && std::search(name.begin(), name.end(), request.begin(), request.end(), [](char left, char right) {
             return std::tolower(static_cast<unsigned char>(left)) == std::tolower(static_cast<unsigned char>(right));
         }) == name.end()) continue;
-        const int rank = request.empty() ? rankDeviceType(candidate.deviceType) : 4;
+        const int rank = request.empty() && !requestedIndex.has_value() ? rankDeviceType(candidate.deviceType) : 4;
         if (rank <= selectedRank) continue;
         selected = index;
         selectedRank = rank;
@@ -88,6 +90,10 @@ void deviceSelectionTests() {
         properties("CPU", VK_PHYSICAL_DEVICE_TYPE_CPU),
     };
     Require(!selectDevice({}, {}).has_value(), "an empty device list selected a device");
+    Require(selectDevice(devices, {}, 0u) == 0u, "ANYPS5_GPU_INDEX=0 did not select the first device over the discrete GPU");
+    Require(selectDevice(devices, "rtx 5080", 1u) == 1u, "ANYPS5_GPU_INDEX with a matching name did not select the device");
+    Require(!selectDevice(devices, "rtx 5080", 0u).has_value(), "ANYPS5_GPU_INDEX selected a device whose name does not match ANYPS5_GPU");
+    Require(!selectDevice(devices, {}, devices.size()).has_value(), "an out-of-range ANYPS5_GPU_INDEX selected a device");
     Require(selectDevice(devices, {}) == 1u, "default selection did not prefer the discrete GPU");
     Require(selectDevice(devices, "AMD") == 0u, "the AMD request did not select the integrated GPU");
     Require(selectDevice(devices, "NVIDIA") == 1u, "the NVIDIA request did not select the discrete GPU");
@@ -143,7 +149,9 @@ public:
             std::vector<VkPhysicalDeviceProperties> deviceProperties(devices.size());
             for (std::size_t index = 0; index < devices.size(); ++index) physicalProperties(devices[index], &deviceProperties[index]);
             const char* requestedName = std::getenv("ANYPS5_GPU");
-            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "");
+            const auto requestedIndex = AgcDriver::RequestedGpuIndex();
+            const auto selectedIndex = selectDevice(deviceProperties, requestedName != nullptr ? requestedName : "", requestedIndex);
+            Require(selectedIndex.has_value() || !requestedIndex.has_value(), "no Vulkan 1.1 device at ANYPS5_GPU_INDEX=" + std::to_string(requestedIndex.value_or(0)) + (requestedName != nullptr && *requestedName != '\0' ? std::string(" matching ANYPS5_GPU=\"") + requestedName + "\"" : std::string()));
             Require(selectedIndex.has_value(), requestedName != nullptr && *requestedName != '\0' ? std::string("no Vulkan 1.1 device matching ANYPS5_GPU=\"") + requestedName + "\"" : "no Vulkan 1.1 device");
             context.physical = devices[*selectedIndex];
             const auto queues = function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>("vkGetPhysicalDeviceQueueFamilyProperties");
@@ -181,6 +189,7 @@ public:
             function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")(context.physical, &properties);
             context.limits = properties.limits;
             name = properties.deviceName;
+            software = properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
             context.formatProperties = function<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
             context.imageFormatProperties = function<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
             context.Function<PFN_vkGetDeviceQueue>("vkGetDeviceQueue")(context.device, family, 0, &context.queue);
@@ -199,6 +208,7 @@ public:
     const std::string& Name() const { return name; }
     std::uint32_t TimestampBits() const { return timestampBits; }
     bool MemoryBudget() const { return memoryBudget; }
+    bool Software() const { return software; }
 
     void VerifySelection() const {
         VkPhysicalDeviceProperties properties{};
@@ -230,6 +240,7 @@ private:
     Context context{};
     std::string name;
     std::uint32_t timestampBits = 0;
+    bool software = false;
     bool memoryBudget = false;
 };
 
@@ -804,18 +815,18 @@ void presentCostReport(const Device& device) {
         return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - began).count() / calls;
     };
     volatile bool shown = false;
-    const auto hiddenNs = perCall(10'000'000, [&](int) { shown = PerformanceOverlay::Visible(); });
-    const auto passNs = perCall(10'000'000, [](int) { PerformanceTrace::Count(PerformanceTrace::RenderPassScope); });
+    const auto hiddenNs = perCall(1'000'000, [&](int) { shown = PerformanceOverlay::Visible(); });
+    const auto passNs = perCall(1'000'000, [](int) { PerformanceTrace::Count(PerformanceTrace::RenderPassScope); });
     auto& copies = AgcDriver::Graphics::AddressCopyCounters::ThisThread();
-    const auto copyNs = perCall(10'000'000, [&](int) { copies.Count(4096); });
+    const auto copyNs = perCall(1'000'000, [&](int) { copies.Count(4096); });
     PerformanceOverlay::Toggle();
-    const auto pageOneNs = perCall(20'000, [&](int frame) {
+    const auto pageOneNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(start + std::chrono::microseconds(16667) * frame, extent);
         static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlay(overlay.Statistics(), PerformanceCounters::GpuEnabled(), PerformanceCounters::DriverEnabled(), overlay.Details()), extent, PerformanceOverlay::Corner()));
     });
     PerformanceOverlay::Toggle();
     const auto later = start + std::chrono::hours(1);
-    const auto pageTwoNs = perCall(20'000, [&](int frame) {
+    const auto pageTwoNs = perCall(2'000, [&](int frame) {
         overlay.NotePresent(later + std::chrono::microseconds(16667) * frame, extent, AgcDriver::OverlayPresentInfo{0x1000u + static_cast<std::uint64_t>(frame % 2), VK_PRESENT_MODE_FIFO_KHR, 0});
         static_cast<void>(AgcDriver::LayOutOverlay(AgcDriver::ComposeOverlayDetails(overlay.DetailSample()), extent, PerformanceOverlay::Corner()));
     });
@@ -1100,12 +1111,14 @@ void costReport(const Device& device, PerformanceOverlay& overlay) {
     for (int run = 0; run < 100; ++run) static_cast<void>(AgcDriver::ReadVramBudget(context));
     const auto vramUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sampled).count() / 100;
     std::printf("VRAM budget read in %.1f us (%s), once a second while the overlay is shown\n", vramUs, device.MemoryBudget() ? "VK_EXT_memory_budget" : "no VK_EXT_memory_budget");
+    if (device.Software()) std::printf("software Vulkan device: the 3840x2160 overlay cost is not measured\n");
     for (const VkExtent2D extent : {VkExtent2D{1920, 1080}, VkExtent2D{3840, 2160}}) {
+        if (device.Software() && extent.width > 1920) continue;
         Image destination(context, VK_FORMAT_B8G8R8A8_UNORM, extent, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         const auto content = fullPanel(fixedDetails(extent, extent));
         std::vector<double> gpuMs;
         std::vector<double> cpuMs;
-        for (int run = 0; run < 12; ++run) {
+        for (int run = 0; run < 4; ++run) {
             CommandBatch batch(context);
             const auto commands = batch.Handle();
             context.Function<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool")(commands, queries, 0, 2);
@@ -1148,7 +1161,7 @@ int main(int argc, char** argv) {
     ColorblindPaletteChangesOnlyGraphAndAccent();
     try {
         const std::string_view mode = argc > 1 ? argv[1] : "";
-        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu"), "unknown performance-overlay test mode");
+        Require(argc <= 2 && (mode.empty() || mode == "device-selection" || mode == "device-selection-cpu" || mode == "cost"), "unknown performance-overlay test mode");
         if (mode == "device-selection-cpu") {
             deviceSelectionTests();
             return 0;
@@ -1160,13 +1173,23 @@ int main(int argc, char** argv) {
             device = std::make_unique<Device>();
         } catch (const std::exception& error) {
             const char* requestedName = std::getenv("ANYPS5_GPU");
-            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr || (requestedName != nullptr && *requestedName != '\0')) throw;
+            const char* requestedIndex = std::getenv("ANYPS5_GPU_INDEX");
+            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr || (requestedName != nullptr && *requestedName != '\0') || (requestedIndex != nullptr && *requestedIndex != '\0')) throw;
             std::printf("skipped, no usable Vulkan device: %s\n", error.what());
             return VulkanTestSkipped;
         }
         device->VerifySelection();
         if (mode == "device-selection") return 0;
         const auto& context = device->GetContext();
+        if (mode == "cost") {
+            {
+                PerformanceOverlay overlay(context, 1);
+                costReport(*device, overlay);
+            }
+            presentCostReport(*device);
+            std::cout << "performance overlay cost report done\n";
+            return 0;
+        }
         {
             PerformanceOverlay keyboard(context, 1);
             PerformanceOverlay overlay(context, 1);
@@ -1182,12 +1205,10 @@ int main(int argc, char** argv) {
             cornerTest(context, overlay);
             fullPanelTest(*device, overlay);
             pageTwoTest(context, overlay);
-            costReport(*device, overlay);
         }
         notePresentTest(*device);
         pageCycleTest(*device);
         pageTwoSamplerTest(*device);
-        presentCostReport(*device);
         disabledIsUnchangedTest(context);
         keyboardPresentTest(context);
         std::cout << "performance overlay tests passed\n";

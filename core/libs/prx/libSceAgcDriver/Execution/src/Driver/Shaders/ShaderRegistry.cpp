@@ -1,4 +1,5 @@
 #include "prx/libc/include/general/LogMacros.hpp"
+#include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -7,6 +8,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/DriverMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -14,6 +16,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparationScope.hpp"
 #include "CompiledVariant.hpp"
+#include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
@@ -72,7 +75,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
         if (pipeline.Busy() && pipeline.Overlaps(first, bytes)) pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "shader_code");
     };
     static std::mutex cacheMutex;
-    static std::list<std::shared_ptr<const ShaderSnapshot>> cache;
+    static auto& cache = *new std::list<std::shared_ptr<const ShaderSnapshot>>;
     static std::size_t cacheBytes = 0;
     std::shared_ptr<const ShaderSnapshot> cached = retained != nullptr && retained->codeAddress == address && retained->header.empty() && !retained->code.empty() ? retained : nullptr;
     if (cached == nullptr) {
@@ -158,7 +161,7 @@ std::shared_ptr<const ShaderSnapshot> ProgramSnapshot(const ShaderRegistry& shad
 namespace {
 std::atomic<bool> rawGraphicsDrawn{false};
 std::mutex rawGraphicsMutex;
-std::map<std::uint64_t, std::uint64_t> rawGraphicsRanges;
+std::map<std::uint64_t, std::uint64_t>& rawGraphicsRanges = *new std::map<std::uint64_t, std::uint64_t>;
 }
 
 void NoteRawGraphicsDraw(const ShaderSnapshot& snapshot) {
@@ -199,6 +202,7 @@ namespace {
 
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending) PrioritizeRegistrationPreparation(prepared);
+    const HostStall::Scope stall(prepared.pending);
     prepared.settled.wait(lock, [&] { return !prepared.pending; });
     if (prepared.failure != nullptr) std::rethrow_exception(prepared.failure);
 }
@@ -223,8 +227,15 @@ std::optional<std::vector<std::weak_ptr<const ShaderSnapshot>>> CommittedGraphic
     return found->stages;
 }
 
-bool CommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType) {
-    if (primitiveType == 7 || primitiveType == 17) return false;
+bool RectListFrontStage(const ShaderSnapshot& snapshot) {
+    if (snapshot.type == 3 || snapshot.type == 4 || snapshot.type == 5 || snapshot.type == 6 || snapshot.type == 7) return false;
+    if (snapshot.registeredState == nullptr) return true;
+    const auto stages = snapshot.registeredState->context.find(0x2d5u);
+    return stages == snapshot.registeredState->context.end() || (stages->second & 0x24u) == 0u;
+}
+
+bool CommittedLink(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, bool allowRectangle) {
+    if ((primitiveType == 7 || primitiveType == 17) && allowRectangle) return false;
     std::unique_lock lock(front.prepared->mutex);
     AwaitRegisteredPreparation(*front.prepared, lock);
     const auto& fragments = front.prepared->fragments;
@@ -474,7 +485,8 @@ std::uint32_t PositionExportLayout(const ShaderSnapshot* snapshot, std::size_t c
         used = std::any_of(decoded.instructions.begin(), decoded.instructions.end(), [](const auto& instruction) {
             return instruction.family == ShaderRecompiler::RdnaInstructionFamily::EXP && instruction.exportTarget >= 0x0du && instruction.exportTarget <= 0x0fu && instruction.exportEnableMask != 0;
         });
-    } catch (const std::invalid_argument& error) {
+    } catch (const std::invalid_argument&) {
+    } catch (const ShaderRecompiler::UnsupportedInstructionError& error) {
         if (std::strstr(error.what(), "opcode is not implemented") == nullptr) throw;
     }
     if (cached) snapshot->positionVectorUse->store(used ? Used : Unused, std::memory_order_release);
@@ -833,6 +845,7 @@ bool LazyShaderPreparation() {
 using PreparedAtUse = std::optional<std::vector<const ShaderRecompiler::SourceHandle*>>;
 
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock);
+std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredAbisInBackground(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock);
 
 struct DeferredAbiUseCounters {
     std::atomic<std::uint64_t> firstUses{0};
@@ -933,8 +946,11 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> SourceHandleFor(const Shad
     }
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, request);
+    lock.unlock();
     auto handle = PrepareShaderWithDiagnostics(request);
-    snapshot.prepared->entries.push_back({codeOffset, handle});
+    lock.lock();
+    const auto duplicate = std::ranges::any_of(snapshot.prepared->entries, [&](const auto& existing) { return existing.codeOffset == codeOffset && existing.handle->artifact == handle->artifact; });
+    if (!duplicate) snapshot.prepared->entries.push_back({codeOffset, handle});
     return handle;
 }
 
@@ -956,7 +972,7 @@ ShaderRecompiler::RectListShaders DrawRectangle(const ShaderSnapshot& front, con
     };
     if (prepared()) return PreparedRectangle(front, vertexId, fragmentId);
     APS5_LOG_ERR("Rect-list draw of shader 0x%llx has no rectangle for fragment shader 0x%llx; preparing it at draw", static_cast<unsigned long long>(front.codeAddress), static_cast<unsigned long long>(fragment->codeAddress));
-    ResolvePreparedGraphics(front, fragment, 17, target);
+    ResolvePreparedGraphics(front, fragment, 17, target, false, true);
     return PreparedRectangle(front, vertexId, fragmentId);
 }
 
@@ -1010,7 +1026,7 @@ void RecordLinkDependency(std::uint64_t address, std::span<const std::byte> byte
     RecordLinkDependency(std::move(block), dependencies);
 }
 
-std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32_t linkRegister, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool allowGetpc = false) {
+std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32_t linkRegister, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool allowGetpc = false, bool record = true) {
     constexpr std::uint64_t page = 4096u;
     constexpr std::size_t limitWords = 1024u * 1024u / 4u;
     if (address % 4u != 0u) throw std::runtime_error("its callee address " + hexText(address) + " is not dword aligned");
@@ -1026,7 +1042,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         std::vector<std::uint32_t> current(cached->size());
         GuestMemory::Read(address, std::as_writable_bytes(std::span(current)));
         if (current == *cached) {
-            RecordLinkDependency(address, std::as_bytes(std::span(current)), dependencies);
+            if (record) RecordLinkDependency(address, std::as_bytes(std::span(current)), dependencies);
             return current;
         }
     }
@@ -1035,7 +1051,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         const auto length = ShaderRecompiler::UserDataCalleeLength(words, linkRegister, allowGetpc);
         if (length) {
             words.resize(*length);
-            RecordLinkDependency(address, std::as_bytes(std::span(words)), dependencies);
+            if (record) RecordLinkDependency(address, std::as_bytes(std::span(words)), dependencies);
             std::lock_guard lock(knownMutex);
             if (known.size() >= 4096u) known.clear();
             known.insert_or_assign(key, std::make_shared<const std::vector<std::uint32_t>>(words));
@@ -1070,10 +1086,11 @@ std::vector<std::uint8_t> ReadGuestBytes(std::uint64_t address, std::uint64_t by
     return data;
 }
 
+constexpr std::size_t LinkedTableCallees = 64u;
+
 std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompiler::RecompileRequest& request, const ShaderRecompiler::TableCall& call, std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>& dependencies, bool split = false) {
     constexpr std::uint64_t limitBytes = 64u << 20u;
-    constexpr std::size_t splitCallees = 1024u;
-    constexpr std::size_t limitCallees = 64u;
+    constexpr std::size_t limitCallees = LinkedTableCallees;
     const auto slot = call.userDataRegister - request.context.userDataBaseRegister;
     ShaderRecompiler::ShaderBufferResource descriptor{};
     if (call.descriptorInUserData) {
@@ -1083,12 +1100,12 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         std::memcpy(descriptor.fields.data(), words, sizeof(words));
     } else {
         const auto pointer = call.constantPointer ? *call.constantPointer : static_cast<std::uint64_t>(request.context.userData[slot]) | static_cast<std::uint64_t>(request.context.userData[slot + 1u]) << 32u;
-        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies);
+        const auto words = ReadGuestBytes(pointer + call.descriptorOffset, 16u, "call table descriptor", dependencies, !split);
         std::memcpy(descriptor.fields.data(), words.data(), words.size());
     }
     if (call.nestedDescriptorOffset) {
         if (*call.nestedDescriptorOffset + 16ull > descriptor.GetSize()) throw std::runtime_error("the buffer holding its call table descriptor has " + std::to_string(descriptor.GetSize()) + " bytes, too few for offset " + hexText(*call.nestedDescriptorOffset));
-        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies);
+        const auto nested = ReadGuestBytes(descriptor.Base48() + *call.nestedDescriptorOffset, 16u, "nested call table descriptor", dependencies, !split);
         std::memcpy(descriptor.fields.data(), nested.data(), nested.size());
     }
     const auto bytes = descriptor.GetSize();
@@ -1109,16 +1126,25 @@ std::vector<ShaderRecompiler::TableCallee> ReadTableCallees(const ShaderRecompil
         if (target != 0u) targets.insert(target);
         if (call.entryStride == 0u) break;
     }
-    for (const auto& [address, count] : dependency->runs) {
-        const auto offset = dependency->words.size();
-        dependency->words.resize(offset + count);
-        std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+    if (split && targets.size() > SplitTableCallMaxTargets) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(SplitTableCallMaxTargets) + " are split");
+    if (!split) {
+        for (const auto& [address, count] : dependency->runs) {
+            const auto offset = dependency->words.size();
+            dependency->words.resize(offset + count);
+            std::memcpy(dependency->words.data() + offset, table.data() + address - descriptor.Base48(), count * sizeof(std::uint32_t));
+        }
+        RecordLinkDependency(std::move(dependency), dependencies);
     }
-    RecordLinkDependency(std::move(dependency), dependencies);
-    if (split && targets.size() > splitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(splitCallees) + " are split");
     if (!split && targets.size() > limitCallees) throw std::runtime_error("its call table holds " + std::to_string(targets.size()) + " distinct targets; at most " + std::to_string(limitCallees) + " are linked");
     std::vector<ShaderRecompiler::TableCallee> callees;
-    for (const auto target : targets) callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true)});
+    std::uint64_t calleeBytes = 0;
+    for (const auto target : targets) {
+        callees.push_back({target, ReadUserDataCallee(target, call.linkRegister, dependencies, true, !split)});
+        calleeBytes += callees.back().code.size() * sizeof(std::uint32_t);
+        if (split && calleeBytes > SplitTableCallMaxCalleeBytes) {
+            throw std::runtime_error("its call table's " + std::to_string(targets.size()) + " distinct targets hold more than " + std::to_string(SplitTableCallMaxCalleeBytes) + " bytes of callee code; at most " + std::to_string(SplitTableCallMaxCalleeBytes) + " are split");
+        }
+    }
     return callees;
 }
 
@@ -1365,10 +1391,12 @@ std::shared_ptr<OwnedRecompileRequest> OwnRecompileRequest(const ShaderRecompile
 }
 
 struct SplitTableCallParts {
-    std::vector<ShaderRecompiler::SplitTableCallProgram> programs;
+    std::vector<std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram>> programs;
     std::uint32_t vectorCount = 0;
     bool continuation = false;
-    std::vector<std::uint64_t> targets;
+    std::shared_ptr<const ShaderRecompiler::TableCallContinuationFrame> frame;
+    std::vector<ShaderRecompiler::TableCallee> callees;
+    std::unordered_map<std::uint64_t, std::size_t> partOf;
     std::mutex mutex;
     std::vector<std::shared_ptr<const ShaderRecompiler::SourceHandle>> handles;
     std::vector<std::pair<bool, bool>> samples;
@@ -1391,7 +1419,7 @@ std::uint64_t HashWords(std::uint64_t hash, std::span<const std::uint32_t> words
 
 }
 
-std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount) {
+std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount, const std::function<void()>& beforeRead) {
     if (!SplitTableCallsEnabled() || request.shader.stage != ShaderRecompiler::ShaderStage::Compute) return nullptr;
     const auto code = request.shader.code;
     if (std::none_of(code.begin(), code.end(), [](std::uint32_t word) { return (word & 0xff80ff00u) == 0xbe802100u; })) return nullptr;
@@ -1423,12 +1451,17 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     if (!site->call.has_value()) return nullptr;
     const auto& program = site->program;
     const auto& call = *site->call;
+#ifdef __APPLE__
+    if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
+#endif
+    if (beforeRead) beforeRead();
+    PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
         callees = ReadTableCallees(request, call, dependencies, true);
     } catch (const std::exception& error) {
-        return nullptr;
+        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
     }
     ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
@@ -1436,6 +1469,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         key.push_back(callee.target);
         key.push_back(HashWords(0xcbf29ce484222325ull, callee.code));
     }
+    reading.Finish();
     static std::mutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SplitTableCallParts>> known;
     {
@@ -1452,17 +1486,24 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     }
     std::string refusal;
     const auto split = ShaderRecompiler::SplitTableCall(program, call, callees, request.context.waveSize, refusal);
-    ShaderRecompiler::SplitTableCallPrograms built;
+    auto parts = std::make_shared<SplitTableCallParts>();
+    for (std::size_t index = 0; index < callees.size(); ++index) parts->partOf.emplace(callees[index].target, index + 1u);
     if (split) {
-        built = ShaderRecompiler::BuildSplitTableCallPrograms(program, call, callees, *split, vectorCount);
+        auto built = ShaderRecompiler::BuildSplitTableCallPrograms(program, call, callees, *split, vectorCount);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.entry)));
+        for (auto& callee : built.callees) parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(callee)));
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(built.resume)));
+        parts->vectorCount = built.stateVectors;
+        parts->continuation = built.continuation;
     } else {
         std::string continuationRefusal;
         const auto continuation = ShaderRecompiler::ContinueTableCall(program, call, callees, vectorCount, continuationRefusal);
         static std::mutex reportMutex;
-        static std::set<std::uint64_t> reported;
+        static std::set<std::array<std::uint64_t, 3>> reported;
         {
             std::lock_guard reportLock(reportMutex);
-            if (reported.insert(request.shader.codeAddress).second) {
+            const std::uint64_t slots = continuation ? ShaderRecompiler::SplitStateAbi::SlotCount(continuation->registers) : 0u;
+            if (reported.insert({request.shader.codeAddress, callees.size(), slots}).second) {
                 if (continuation) {
                     std::fprintf(stderr, "[gpu] compute shader 0x%llx: table call at pc 0x%x continues across dispatches from the loop at pc 0x%x, replaying from pc 0x%x, %zu callees, %u state slots\n", static_cast<unsigned long long>(request.shader.codeAddress), call.programCounter, continuation->headerProgramCounter, continuation->replayProgramCounter, callees.size(), ShaderRecompiler::SplitStateAbi::SlotCount(continuation->registers));
                 } else {
@@ -1470,16 +1511,20 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
                 }
             }
         }
+        if (!continuation && callees.size() > LinkedTableCallees) {
+            throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " calls a target loaded from a table at program counter " + hexText(call.programCounter) + ", but its call table holds " + std::to_string(callees.size()) +
+                " distinct targets, more than the " + std::to_string(LinkedTableCallees) + " that are linked, and the call neither splits (" + refusal + ") nor continues (" + continuationRefusal + ")");
+        }
         if (!continuation) return nullptr;
-        built = ShaderRecompiler::BuildTableCallContinuation(program, call, callees, *continuation);
+        auto frame = ShaderRecompiler::PrepareTableCallContinuation(program, call, *continuation);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(frame.entry)));
+        parts->programs.resize(callees.size() + 1u);
+        parts->programs.push_back(std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(std::move(frame.resume)));
+        parts->vectorCount = frame.slots;
+        parts->continuation = true;
+        parts->frame = std::make_shared<const ShaderRecompiler::TableCallContinuationFrame>(std::move(frame));
+        parts->callees = std::move(callees);
     }
-    auto parts = std::make_shared<SplitTableCallParts>();
-    parts->continuation = built.continuation;
-    for (const auto& callee : callees) parts->targets.push_back(callee.target);
-    parts->programs.push_back(std::move(built.entry));
-    for (auto& callee : built.callees) parts->programs.push_back(std::move(callee));
-    parts->programs.push_back(std::move(built.resume));
-    parts->vectorCount = built.stateVectors;
     parts->handles.resize(parts->programs.size());
     parts->samples.resize(parts->programs.size());
     std::lock_guard lock(mutex);
@@ -1496,9 +1541,9 @@ bool SplitTableCallContinues(const SplitTableCallParts& parts) {
 }
 
 std::optional<std::size_t> SplitTableCallPartOf(const SplitTableCallParts& parts, std::uint64_t target) {
-    const auto found = std::ranges::find(parts.targets, target);
-    if (found == parts.targets.end()) return std::nullopt;
-    return static_cast<std::size_t>(found - parts.targets.begin()) + 1u;
+    const auto found = parts.partOf.find(target);
+    if (found == parts.partOf.end()) return std::nullopt;
+    return found->second;
 }
 
 std::uint32_t SplitTableCallTargetSlot(const SplitTableCallParts& parts) {
@@ -1513,9 +1558,21 @@ namespace {
 
 ShaderRecompiler::PreparedShaderInvocation SplitTableCallPartInvocation(SplitTableCallParts& parts, std::size_t part, const ShaderRecompiler::RecompileRequest& request) {
     require(part < parts.programs.size(), "split table call part is out of range");
+    std::shared_ptr<const ShaderRecompiler::SplitTableCallProgram> program;
+    {
+        std::lock_guard lock(parts.mutex);
+        program = parts.programs[part];
+    }
+    if (program == nullptr) {
+        require(parts.frame != nullptr && part - 1u < parts.callees.size(), "split table call part has no program");
+        auto built = std::make_shared<const ShaderRecompiler::SplitTableCallProgram>(ShaderRecompiler::BuildTableCallContinuationCallee(*parts.frame, parts.callees[part - 1u]));
+        std::lock_guard lock(parts.mutex);
+        if (parts.programs[part] == nullptr) parts.programs[part] = std::move(built);
+        program = parts.programs[part];
+    }
     auto source = request;
-    source.shader.code = parts.programs[part].code;
-    source.context.splitState = parts.programs[part].plan;
+    source.shader.code = program->code;
+    source.context.splitState = program->plan;
     source.context.linkedCallFallbacks = {};
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
     {
@@ -1656,6 +1713,7 @@ namespace {
 
 struct PendingPreparation {
     std::mutex mutex;
+    std::condition_variable done;
     bool finished = false;
     bool waited = false;
     std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
@@ -1672,10 +1730,17 @@ PendingPreparations& pendingPreparations() {
     return *pending;
 }
 
-std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source, std::span<const std::uint64_t> key) {
+std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareAtUse(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source, std::span<const std::uint64_t> key, bool deferPreparation) {
+    const std::array<std::uint32_t, 4> layoutWords{
+        source.layout.descriptorSet,
+        source.layout.firstBinding,
+        source.layout.pushConstantOffsetBytes,
+        source.layout.pushConstantSizeBytes
+    };
     const auto keyWords = std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(key.data()), key.size() * 2u);
     const auto flags = (source.context.convertedSamples ? 1u : 0u) | (source.context.layerRowSamples ? 2u : 0u);
-    const std::tuple id{&snapshot, codeOffset, ShaderRecompiler::HashSpirvWords(source.shader.code, ShaderRecompiler::HashSpirvWords(keyWords, flags))};
+    const auto layoutHash = ShaderRecompiler::HashSpirvWords(layoutWords, flags);
+    const std::tuple id{&snapshot, codeOffset, ShaderRecompiler::HashSpirvWords(source.shader.code, ShaderRecompiler::HashSpirvWords(keyWords, layoutHash))};
     auto& pending = pendingPreparations();
     std::shared_ptr<PendingPreparation> job;
     bool started = false;
@@ -1688,6 +1753,41 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const 
         }
         job = slot;
     }
+    if (!deferPreparation) {
+        if (!started) {
+            std::unique_lock jobLock(job->mutex);
+            job->done.wait(jobLock, [&] { return job->finished; });
+            if (job->failure != nullptr) std::rethrow_exception(job->failure);
+            return job->handle;
+        }
+        std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+        struct Complete {
+            PendingPreparations& pending;
+            const std::tuple<const ShaderSnapshot*, std::size_t, std::uint64_t>& id;
+            const std::shared_ptr<PendingPreparation>& job;
+            std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+            std::exception_ptr failure;
+            ~Complete() {
+                {
+                    std::lock_guard jobLock(job->mutex);
+                    job->handle = std::move(handle);
+                    job->failure = failure;
+                    job->finished = true;
+                }
+                job->done.notify_all();
+                std::lock_guard lock(pending.mutex);
+                if (const auto found = pending.byKey.find(id); found != pending.byKey.end() && found->second == job) pending.byKey.erase(found);
+            }
+        } complete{pending, id, job, {}, {}};
+        try {
+            handle = PrepareShaderWithDiagnostics(source);
+            complete.handle = handle;
+        } catch (...) {
+            complete.failure = std::current_exception();
+            throw;
+        }
+        return handle;
+    }
     if (started) {
         const auto owned = OwnRecompileRequest(source, source.context.memory);
         SubmitLibraryPrebuild([job, owned] {
@@ -1698,23 +1798,30 @@ std::shared_ptr<const ShaderRecompiler::SourceHandle> PrepareInBackground(const 
             } catch (...) {
                 failure = std::current_exception();
             }
-            std::lock_guard lock(job->mutex);
-            job->handle = std::move(handle);
-            job->failure = failure;
-            job->finished = true;
+            {
+                std::lock_guard lock(job->mutex);
+                job->handle = std::move(handle);
+                job->failure = failure;
+                job->finished = true;
+            }
+            job->done.notify_all();
         });
     }
     AwaitBackgroundJob(job->mutex, job->finished, job->waited);
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle;
+    std::exception_ptr failure;
     {
         std::lock_guard lock(job->mutex);
         if (!job->finished) throw DrawCompilePending("the draw's shader is still being prepared in the background");
+        handle = job->handle;
+        failure = job->failure;
     }
     {
         std::lock_guard lock(pending.mutex);
         if (const auto found = pending.byKey.find(id); found != pending.byKey.end() && found->second == job) pending.byKey.erase(found);
     }
-    if (job->failure != nullptr) std::rethrow_exception(job->failure);
-    return job->handle;
+    if (failure != nullptr) std::rethrow_exception(failure);
+    return handle;
 }
 
 }
@@ -1735,6 +1842,17 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
         source.context.linkedCallFallbacks = linked.fallbacks;
     }
     std::unique_lock lock(snapshot.prepared->mutex);
+    if (deferPreparation && snapshot.prepared->pending) {
+        PrioritizeRegistrationPreparation(*snapshot.prepared);
+        auto& prepared = *snapshot.prepared;
+        lock.unlock();
+        const bool settled = AwaitBackgroundJob(prepared.mutex, prepared.pending, prepared.pendingWaited, false);
+        lock.lock();
+        if (!settled || prepared.pending) {
+            lock.unlock();
+            throw DrawCompilePending("the draw's shader is still being prepared at registration");
+        }
+    }
     AwaitRegisteredPreparation(*snapshot.prepared, lock);
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
@@ -1743,7 +1861,10 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, PreparedKeyStorage>();
     ShaderRecompiler::BuildPreparedShaderKey(source, key);
     PreparedAtUse preparedAtUse;
-    if (!snapshot.prepared->deferredAbis.empty() || snapshot.prepared->deferredPreparing) preparedAtUse = PrepareDeferredAbis(snapshot, lock);
+    if (!snapshot.prepared->deferredAbis.empty() || snapshot.prepared->deferredPreparing) {
+        if (deferPreparation) static_cast<void>(StartDeferredAbisInBackground(snapshot, lock));
+        else preparedAtUse = PrepareDeferredAbis(snapshot, lock);
+    }
     for (auto& entry : snapshot.prepared->entries) {
         if (entry.codeOffset != codeOffset) continue;
         invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*entry.handle);
@@ -1755,17 +1876,20 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
     }
     NoteOwnPreparation(preparedAtUse);
     ReportPreparedAtUse(snapshot, source);
-    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle = deferPreparation ? PrepareInBackground(snapshot, codeOffset, source, key) : PrepareShaderWithDiagnostics(source);
+    lock.unlock();
+    std::shared_ptr<const ShaderRecompiler::SourceHandle> handle = PrepareAtUse(snapshot, codeOffset, source, key, deferPreparation);
     invocationRequest = source;
     invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
     auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
-    if (!invocation.has_value() && deferPreparation) {
+    if (!invocation.has_value()) {
         handle = PrepareShaderWithDiagnostics(source);
         invocationRequest.shader.code = ShaderRecompiler::GetPreparedCode(*handle);
         invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(invocationRequest, handle, key);
     }
     if (!invocation.has_value()) throw std::runtime_error("AGC driver: an artifact prepared at use does not match its invocation");
-    snapshot.prepared->entries.push_back({codeOffset, std::move(handle)});
+    lock.lock();
+    const auto duplicate = std::ranges::any_of(snapshot.prepared->entries, [&](const auto& existing) { return existing.codeOffset == codeOffset && existing.handle->artifact == handle->artifact; });
+    if (!duplicate) snapshot.prepared->entries.push_back({codeOffset, std::move(handle)});
     return std::move(*invocation);
 }
 
@@ -2078,6 +2202,7 @@ std::vector<PreparedShaders::Entry> PrepareRegistered(const ShaderSnapshot& snap
 PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
     auto& prepared = *snapshot.prepared;
     if (prepared.deferredPreparing) {
+        const HostStall::Scope stall;
         prepared.settled.wait(lock, [&] { return !prepared.deferredPreparing; });
         return std::nullopt;
     }
@@ -2127,6 +2252,113 @@ PreparedAtUse PrepareDeferredAbis(const ShaderSnapshot& snapshot, std::unique_lo
     }
     DeferredAbiCounters().entries.fetch_add(added.size(), std::memory_order_relaxed);
     return added;
+}
+
+std::optional<std::vector<const ShaderRecompiler::SourceHandle*>> StartDeferredAbisInBackground(const ShaderSnapshot& snapshot, std::unique_lock<std::mutex>& lock) {
+    auto& prepared = *snapshot.prepared;
+    if (prepared.deferredPreparing) {
+        lock.unlock();
+        static_cast<void>(AwaitBackgroundJob(prepared.mutex, prepared.deferredPreparing, prepared.deferredWaited, false));
+        lock.lock();
+        if (prepared.deferredPreparing) {
+            lock.unlock();
+            throw DrawCompilePending("the draw's deferred ABI is still being prepared in the background");
+        }
+        if (prepared.deferredAbis.empty()) return std::nullopt;
+    }
+    if (prepared.deferredAbis.empty()) return std::nullopt;
+    std::vector<PreparedShaders::DeferredAbi> deferred;
+    deferred.swap(prepared.deferredAbis);
+    prepared.deferredPreparing = true;
+    prepared.deferredWaited = false;
+    lock.unlock();
+    bool submitted = false;
+    struct ResetPreparing {
+        std::shared_ptr<PreparedShaders> prepared;
+        bool& submitted;
+        ~ResetPreparing() {
+            if (submitted) return;
+            std::lock_guard guard(prepared->mutex);
+            prepared->deferredPreparing = false;
+            prepared->settled.notify_all();
+        }
+    } reset{snapshot.prepared, submitted};
+    struct OwnedDeferredPlans {
+        ShaderSnapshot snapshot;
+        std::vector<std::unique_ptr<RegisteredPreparation>> plans;
+    };
+    auto owned = std::make_shared<OwnedDeferredPlans>(OwnedDeferredPlans{snapshot, {}});
+    for (const auto& abi : deferred) {
+        const auto device = abi.device.lock();
+        if (device == nullptr || owned->snapshot.registeredState == nullptr) continue;
+        QueueState state{};
+        state.shader = owned->snapshot.registeredState->shader.Expand();
+        state.context = owned->snapshot.registeredState->context.Expand();
+        state.userConfig = owned->snapshot.registeredState->userConfig.Expand();
+        for (const auto& [offset, value] : abi.context) state.context[offset] = value;
+        for (const auto& [offset, value] : abi.primitive) state.userConfig[offset] = value;
+        try {
+            auto plan = PlanRegistered(owned->snapshot, *device, state, false);
+            if (plan == nullptr) continue;
+            plan->prebuildDevice = device;
+            owned->plans.push_back(std::move(plan));
+        } catch (const std::exception& error) {
+            APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(owned->snapshot.codeAddress), error.what());
+        }
+    }
+    if (owned->plans.empty()) {
+        submitted = true;
+        lock.lock();
+        prepared.deferredPreparing = false;
+        prepared.settled.notify_all();
+        return std::nullopt;
+    }
+    submitted = true;
+    const auto preparedPtr = snapshot.prepared;
+    const auto codeAddress = snapshot.codeAddress;
+    try {
+        SubmitLibraryPrebuild([preparedPtr, codeAddress, owned = std::move(owned)] {
+            std::vector<PreparedShaders::Entry> entries;
+            struct Finish {
+                std::shared_ptr<PreparedShaders> prepared;
+                std::vector<PreparedShaders::Entry>& entries;
+                ~Finish() {
+                    std::lock_guard finishLock(prepared->mutex);
+                    std::size_t added = 0;
+                    for (auto& entry : entries) {
+                        const auto duplicate = std::ranges::any_of(prepared->entries, [&](const auto& existing) { return existing.codeOffset == entry.codeOffset && existing.handle->artifact == entry.handle->artifact; });
+                        if (duplicate) continue;
+                        entry.fromDeferredAbi = true;
+                        prepared->entries.push_back(std::move(entry));
+                        ++added;
+                    }
+                    if (added != 0) DeferredAbiCounters().entries.fetch_add(added, std::memory_order_relaxed);
+                    prepared->deferredPreparing = false;
+                    prepared->settled.notify_all();
+                }
+            } finish{preparedPtr, entries};
+            for (const auto& plan : owned->plans) {
+                try {
+                    auto made = PrepareRegistered(*plan);
+                    std::ranges::move(made, std::back_inserter(entries));
+                } catch (const std::exception& error) {
+                    APS5_LOG_ERR("Shader 0x%llx could not be prepared at its first use for its resolved ABI (%s); preparing it for the use instead", static_cast<unsigned long long>(codeAddress), error.what());
+                }
+            }
+        }, codeAddress);
+    } catch (...) {
+        std::lock_guard errorLock(preparedPtr->mutex);
+        preparedPtr->deferredPreparing = false;
+        preparedPtr->settled.notify_all();
+        throw;
+    }
+    static_cast<void>(AwaitBackgroundJob(preparedPtr->mutex, preparedPtr->deferredPreparing, preparedPtr->deferredWaited, false));
+    lock.lock();
+    if (preparedPtr->deferredPreparing) {
+        lock.unlock();
+        throw DrawCompilePending("the draw's deferred ABI is still being prepared in the background");
+    }
+    return std::nullopt;
 }
 
 void DeferPipelineStage(PreparedShaderState& prepared, const ShaderSnapshot& snapshot, const char* reason) {
@@ -2287,16 +2519,24 @@ private:
 
 public:
 
-    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0) {
+    void Submit(std::function<void()> task, const PreparedShaders* prepared = nullptr, bool budgeted = false, std::uint64_t program = 0, bool urgent = false) {
         {
             std::unique_lock lock(mutex);
             if (threads != 0 && !closed) {
-                const auto sequence = ++submitted;
-                if (prepared != nullptr && prepared->demanded.load()) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
-                else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                const auto sequence = submitted + 1;
+                const auto position = unfinished.insert(sequence).first;
+                auto owner = owned.end();
+                try {
+                    if (prepared != nullptr) owner = owned.emplace(prepared, sequence);
+                    if (urgent || (prepared != nullptr && prepared->demanded.load())) tasks.push_front({std::move(task), prepared, sequence, budgeted, program});
+                    else tasks.push_back({std::move(task), prepared, sequence, budgeted, program});
+                } catch (...) {
+                    if (owner != owned.end()) owned.erase(owner);
+                    unfinished.erase(position);
+                    throw;
+                }
+                submitted = sequence;
                 if (program != 0) waitingPrograms.fetch_add(1, std::memory_order_relaxed);
-                unfinished.insert(sequence);
-                if (prepared != nullptr) owned.emplace(prepared, sequence);
                 lock.unlock();
                 ready.notify_one();
                 return;
@@ -2447,6 +2687,7 @@ private:
     static void* Main(void* argument) {
         Libc::SetHostMxcsr();
         auto& pool = *static_cast<RegistrationPreparePool*>(argument);
+        NameDriverThread("shader prepare");
         PerformanceTrace::BindThread("shader prepare", TraceThread::DefaultCapacity / 8);
         for (;;) {
             Task task;
@@ -2544,13 +2785,13 @@ std::uint64_t RegistrationPrepareCommitBudgetBytes() {
 
 bool RegistrationPrepareWithinMemoryBudget() {
     const auto privateBytes = ReadProcessPrivateBytes();
-    return !privateBytes || RegistrationPreparationAllowed(*privateBytes, RegistrationPrepareCommitBudgetBytes());
+    return !privateBytes || RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(*privateBytes, ShaderRecompiler::ShaderDiskCache::MappedBytes()), RegistrationPrepareCommitBudgetBytes());
 }
 
 void LogRegistrationPrepareDeferred() {
     static std::atomic<bool> reported{false};
     if (reported.exchange(true, std::memory_order_relaxed)) return;
-    APS5_LOG_OUT("%s", "process private memory reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
+    APS5_LOG_OUT("%s", "process private memory and mapped shader cache files reached the registered shader preparation budget; later registrations are prepared when first used (APS5_REGISTRATION_PREPARE_COMMIT_GB)");
 }
 
 void PrepareRegisteredInBackground(std::shared_ptr<const ShaderSnapshot> snapshot, std::shared_ptr<RegisteredPreparation> plan) {
@@ -2611,6 +2852,7 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
                 if (!prepared.pending) continue;
             }
             prepared.demanded.store(true);
+            const HostStall::Scope stall;
             if (auto* pool = RegistrationPreparePool::Existing()) pool->AwaitOwned(prepared);
         }
     }
@@ -2618,6 +2860,10 @@ void AwaitReferencedPreparations(const ShaderRegistry& registry, std::span<const
 
 void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program) {
     RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, program);
+}
+
+void SubmitUrgentLibraryPrebuild(std::function<void()> task) {
+    RegistrationPreparePool::Prebuild().Submit(std::move(task), nullptr, false, 0, true);
 }
 
 bool LibraryPrebuildsWaiting() {
@@ -2801,10 +3047,14 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     BuildRegisteredAbiKey(state, *localDevice, key);
     const auto primitiveType = state.userConfig.find(0x242u);
     const auto resolveStages = [&](const std::vector<std::weak_ptr<const ShaderSnapshot>>& stages) {
-        for (const auto& stage : stages) {
-            const auto snapshot = stage.lock();
-            require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
-            if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+        const auto stagesEn = state.context.find(0x2d5u);
+        const bool vertexPath = (stagesEn == state.context.end() || (stagesEn->second & 0x24u) == 0u) && !VertexWorkgroupRequired(state, *registry);
+        if (vertexPath) {
+            for (const auto& stage : stages) {
+                const auto snapshot = stage.lock();
+                require(snapshot != nullptr, "prepared graphics ABI lost a registered stage");
+                if (snapshot->type != 1) ResolvePreparedGraphics(*snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true, true);
+            }
         }
         transaction.Commit();
     };
@@ -2836,13 +3086,16 @@ void Driver::ResolveGraphicsStagesAbi(std::span<const Shader* const> stages, std
     }
     for (auto& stage : prepared) {
         if (stage.entry.handle == nullptr) continue;
+        ShaderRecompiler::ReleaseUndrawnResourcePlan(*stage.entry.handle);
         const auto& entries = transaction.Read(*stage.snapshot).entries;
         const auto duplicate = std::ranges::any_of(entries, [&](const auto& existing) { return existing.codeOffset == stage.entry.codeOffset && existing.handle->artifact == stage.entry.handle->artifact; });
         if (!duplicate) transaction.Edit(*stage.snapshot).entries.push_back(std::move(stage.entry));
     }
-    for (const auto& stage : prepared) {
-        if (stage.snapshot->type == 1) continue;
-        ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true);
+    if (decoded.state.stages.path == Graphics::ShaderPath::Vertex) {
+        for (const auto& stage : prepared) {
+            if (stage.snapshot->type == 1) continue;
+            ResolvePreparedGraphics(*stage.snapshot, {}, primitiveType == state.userConfig.end() ? 0u : primitiveType->second, localDevice->Target(), true, true);
+        }
     }
     PreparedShaderState::GraphicsAbi abi{key, registry, {}};
     for (const auto& stage : prepared) abi.stages.push_back(stage.snapshot);
@@ -3132,7 +3385,7 @@ void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
     for (const auto& snapshot : snapshots) static_cast<void>(FailedRegistration(*snapshot));
 }
 
-void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared) {
+void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<const ShaderSnapshot>& fragment, std::uint32_t primitiveType, const ShaderRecompiler::SpirvTarget& target, bool deferUnprepared, std::optional<bool> allowRectangle) {
     ShaderPreparationTransaction transaction;
     require(fragment.get() != &front, "rectangle stages refer to the same shader");
     if (deferUnprepared) {
@@ -3142,7 +3395,8 @@ void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<
             return;
         }
     }
-    if (!transaction.Tracks(front) && CommittedLink(front, fragment, primitiveType)) {
+    const bool rectangleFront = allowRectangle.value_or(RectListFrontStage(front));
+    if (!transaction.Tracks(front) && CommittedLink(front, fragment, primitiveType, rectangleFront)) {
         transaction.Commit();
         return;
     }
@@ -3150,7 +3404,7 @@ void ResolvePreparedGraphics(const ShaderSnapshot& front, const std::shared_ptr<
     {
         const auto& current = transaction.Read(front);
         const bool newFragment = fragment && !std::ranges::any_of(current.fragments, [&](const auto& entry) { return entry.lock() == fragment; });
-        const bool newRequest = !current.rectangleRequested && (primitiveType == 7 || primitiveType == 17);
+        const bool newRequest = !current.rectangleRequested && (primitiveType == 7 || primitiveType == 17) && rectangleFront;
         const bool expiredFragment = std::ranges::any_of(current.fragments, [](const auto& entry) { return entry.expired(); });
         if (newFragment || newRequest || expiredFragment) {
             auto& prepared = transaction.Edit(front);
