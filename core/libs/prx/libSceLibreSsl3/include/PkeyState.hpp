@@ -70,6 +70,7 @@ inline constexpr std::int32_t LibreSsl3RsaFlagNoBlinding = 0x0080;
 inline constexpr std::int32_t LibreSsl3MaximumDigestSize = 64;
 
 bool IsNativePkeyMethod_nid_no_patch(const void* method);
+bool ReleasePkeyPayload_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& copy, const char* function);
 LibreSsl3EvpPkey* DecodeTraditionalPrivateKey_nid_no_patch(int type, LibreSsl3EvpPkey** output,
     const unsigned char** input, std::int64_t length);
 bool ReadDerObjectFromBio_nid_no_patch(LibreSsl::Bio* bio, std::vector<unsigned char>& result);

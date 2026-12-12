@@ -1,4 +1,5 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -78,12 +79,23 @@ void WriteKey_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& value,
 
 bool PrepareAssign_nid_no_patch(LibreSsl3EvpPkey* key, void* data, int baseType, LibreSsl3EvpPkey& value, const char* function) {
     value = ReadKey_nid_no_patch(key, function);
+    if (value.method || value.key) {
+        EnsureWritableKey_nid_no_patch(key, function);
+        if (ReleasePkeyPayload_nid_no_patch(key, value, function)) {
+            value = ReadKey_nid_no_patch(key, function);
+            value.key = nullptr;
+            WriteKey_nid_no_patch(key, value, function);
+        }
+    }
+    if (!baseType) {
+        PutError(UnsupportedAlgorithm);
+        return false;
+    }
     EnsureWritableKey_nid_no_patch(key, function);
-    if (value.method || value.key)
-        NotImplemented_nid_no_patch((std::string(function) + " of existing native key data").c_str());
+    value.method = nullptr;
+    value.type = baseType;
     if (data)
         return true;
-    value.type = baseType;
     WriteKey_nid_no_patch(key, value, function);
     return false;
 }
@@ -116,12 +128,7 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
 }
 
 int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void* data) {
-    const LibreSsl3EvpPkey current = ReadKey_nid_no_patch(key, __func__);
     const int baseType = Asn1BaseType(type);
-    if (!current.method && !current.key && !baseType) {
-        PutError(UnsupportedAlgorithm);
-        return 0;
-    }
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, baseType, value, __func__))
         return 0;
