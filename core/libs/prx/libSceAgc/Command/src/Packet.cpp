@@ -98,21 +98,7 @@ std::uint32_t* StoreRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, s
     return packet;
 }
 
-std::uint32_t available(const CommandBuffer& buffer, const char* function) {
-    const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
-    const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
-    const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
-    const auto down = buffer.cursor_down != nullptr ? reinterpret_cast<std::uintptr_t>(buffer.cursor_down) : top;
-    Require(((bottom | top | up | down) & 3u) == 0, function, "misaligned command buffer");
-    Require(bottom <= up && up <= down && down <= top, function, "invalid command buffer cursors");
-    Require(bottom != 0 || top == 0, function, "null command buffer storage");
-    const auto count = (down - up) / sizeof(std::uint32_t);
-    if (count <= buffer.reserved_dw) return 0;
-    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
-    return static_cast<std::uint32_t>(count - buffer.reserved_dw);
-}
-
-struct Growing {
+struct Allocating {
     const CommandBuffer* buffer;
     std::thread::id thread;
     std::uint32_t depth;
@@ -120,11 +106,34 @@ struct Growing {
 
 struct AllocationStripe {
     std::mutex mutex;
-    std::condition_variable grown;
-    std::vector<Growing> growing;
+    std::condition_variable available;
+    std::vector<Allocating> allocating;
 
-    std::vector<Growing>::iterator find(const CommandBuffer* buffer) {
-        return std::find_if(growing.begin(), growing.end(), [buffer](const Growing& entry) { return entry.buffer == buffer; });
+    std::vector<Allocating>::iterator find(const CommandBuffer* buffer) {
+        return std::find_if(allocating.begin(), allocating.end(), [buffer](const Allocating& entry) { return entry.buffer == buffer; });
+    }
+
+    void wait(std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) {
+        available.wait(lock, [&] {
+            const auto entry = find(buffer);
+            return entry == allocating.end() || entry->thread == std::this_thread::get_id();
+        });
+    }
+
+    void enter(const CommandBuffer* buffer) {
+        if (const auto entry = find(buffer); entry != allocating.end()) {
+            ++entry->depth;
+        } else {
+            allocating.push_back({buffer, std::this_thread::get_id(), 1});
+        }
+    }
+
+    void leave(const CommandBuffer* buffer) {
+        const auto entry = find(buffer);
+        if (--entry->depth == 0) {
+            allocating.erase(entry);
+            available.notify_all();
+        }
     }
 };
 
@@ -136,21 +145,13 @@ AllocationStripe& allocationStripe(const CommandBuffer* buffer) {
 class GrowScope {
 public:
     GrowScope(AllocationStripe& stripe, std::unique_lock<std::mutex>& lock, const CommandBuffer* buffer) : stripe(stripe), lock(lock), buffer(buffer) {
-        if (const auto entry = stripe.find(buffer); entry != stripe.growing.end()) {
-            ++entry->depth;
-        } else {
-            stripe.growing.push_back({buffer, std::this_thread::get_id(), 1});
-        }
+        stripe.enter(buffer);
         lock.unlock();
     }
 
     ~GrowScope() {
         lock.lock();
-        const auto entry = stripe.find(buffer);
-        if (--entry->depth == 0) {
-            stripe.growing.erase(entry);
-            stripe.grown.notify_all();
-        }
+        stripe.leave(buffer);
     }
 
     GrowScope(const GrowScope&) = delete;
@@ -171,15 +172,39 @@ std::uint32_t* advanceCommandCursor(CommandBuffer* buffer, std::uint32_t count) 
 
 }
 
+CommandBufferAllocationScope::CommandBufferAllocationScope(const CommandBuffer* buffer) : buffer(buffer) {
+    auto& stripe = allocationStripe(buffer);
+    std::unique_lock lock(stripe.mutex);
+    stripe.wait(lock, buffer);
+    stripe.enter(buffer);
+}
+
+CommandBufferAllocationScope::~CommandBufferAllocationScope() {
+    auto& stripe = allocationStripe(buffer);
+    std::lock_guard lock(stripe.mutex);
+    stripe.leave(buffer);
+}
+
+std::uint32_t AvailableWords(const CommandBuffer& buffer, const char* function) {
+    const auto bottom = reinterpret_cast<std::uintptr_t>(buffer.bottom);
+    const auto top = reinterpret_cast<std::uintptr_t>(buffer.top);
+    const auto up = reinterpret_cast<std::uintptr_t>(buffer.cursor_up);
+    const auto down = buffer.cursor_down != nullptr ? reinterpret_cast<std::uintptr_t>(buffer.cursor_down) : top;
+    Require(((bottom | top | up | down) & 3u) == 0, function, "misaligned command buffer");
+    Require(bottom <= up && up <= down && down <= top, function, "invalid command buffer cursors");
+    Require(bottom != 0 || top == 0, function, "null command buffer storage");
+    const auto count = (down - up) / sizeof(std::uint32_t);
+    if (count <= buffer.reserved_dw) return 0;
+    Require(count - buffer.reserved_dw <= std::numeric_limits<std::uint32_t>::max(), function, "command buffer capacity overflow");
+    return static_cast<std::uint32_t>(count - buffer.reserved_dw);
+}
+
 void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (available(*buffer, function) < count) {
+    stripe.wait(serialized, buffer);
+    if (AvailableWords(*buffer, function) < count) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
         bool grew = false;
@@ -188,7 +213,7 @@ void Reserve(CommandBuffer* buffer, std::uint32_t count, const char* function) {
             grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
         }
         Require(grew, function, "command buffer allocation callback failed");
-        Require(available(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
+        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
     }
 }
 
@@ -196,11 +221,8 @@ std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* 
     Require(buffer != nullptr && count != 0, function, "null command buffer or empty allocation");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (available(*buffer, function) < count) {
+    stripe.wait(serialized, buffer);
+    if (AvailableWords(*buffer, function) < count) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         Require(count <= std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw, function, "command buffer allocation overflow");
         bool grew = false;
@@ -209,7 +231,7 @@ std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* 
             grew = buffer->callback(buffer, count + buffer->reserved_dw, buffer->user_data);
         }
         Require(grew, function, "command buffer allocation callback failed");
-        Require(available(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
+        Require(AvailableWords(*buffer, function) >= count, function, "command buffer allocation callback returned insufficient space");
     }
     return advanceCommandCursor(buffer, count);
 }
@@ -219,18 +241,15 @@ std::uint32_t* TryAllocateQueuePacket(CommandBuffer* buffer, std::uint32_t requi
     Require(required >= count, function, "packet exceeds its required capacity");
     auto& stripe = allocationStripe(buffer);
     std::unique_lock serialized(stripe.mutex);
-    stripe.grown.wait(serialized, [&] {
-        const auto entry = stripe.find(buffer);
-        return entry == stripe.growing.end() || entry->thread == std::this_thread::get_id();
-    });
-    if (available(*buffer, function) < required) {
+    stripe.wait(serialized, buffer);
+    if (AvailableWords(*buffer, function) < required) {
         Require(buffer->callback != nullptr, function, "command buffer exhausted");
         if (required > std::numeric_limits<std::uint32_t>::max() - buffer->reserved_dw) return nullptr;
         {
             const GrowScope growing(stripe, serialized, buffer);
             buffer->callback(buffer, required + buffer->reserved_dw, buffer->user_data);
         }
-        if (available(*buffer, function) < required) return nullptr;
+        if (AvailableWords(*buffer, function) < required) return nullptr;
     }
     return advanceCommandCursor(buffer, count);
 }

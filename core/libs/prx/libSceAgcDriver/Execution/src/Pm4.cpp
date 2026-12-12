@@ -1360,7 +1360,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             return;
         }
         case 0x69: case 0x76: case 0x79: case 0x7a: {
-            if (IsTagMarker(packet)) return;
+            if (IsTagMarker(packet)) {
+                if ((packet[2] & 0xff800000u) == 0xce000000u) queue = std::move(*std::make_unique<QueueState>());
+                return;
+            }
             const auto offset = registerOffset(packet[1]);
             if (offset.has_value()) for (std::size_t i = 2; i < packet.size(); ++i) writeRegister(queue, opcode, *offset + static_cast<std::uint32_t>(i - 2), packet[i]);
             return;

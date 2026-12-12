@@ -946,6 +946,17 @@ void testTagMarkers() {
         check(!state.userConfig.contains(0x342u), "a tag marker wrote register state");
     }
     check(!AgcDriver::Pm4::IsTagMarker(makePacket(0x79, {0x343u, 0xc6000005u}, 4)), "a write to another register was a tag marker");
+    for (const auto prefix : {0xce000000u, 0xce200003u, 0xce208142u}) {
+        AgcDriver::QueueState reset;
+        execute(reset, makePacket(0x26, {0x1000, 1}));
+        execute(reset, makePacket(0x2f, {3}));
+        execute(reset, makePacket(0x10, {0x00636261}, 0x2c));
+        execute(reset, makePacket(0x79, {0x342u, (prefix & 0xcf600000u) | 0x800000u}, 4));
+        check(reset.indexBase == 0x100001000ull && reset.instanceCount == 3 && !reset.markers.empty(), "a queue reset suffix tag cleared queue state");
+        execute(reset, makePacket(0x79, {0x342u, prefix}, 4));
+        check(reset.indexBase == 0 && reset.instanceCount != 3 && reset.markers.empty() && reset.context == AgcDriver::InitialContextRegisters(),
+              "a queue reset tag left queue state in place");
+    }
     expectFailure([] { AgcDriver::Pm4::Validate(makePacket(0x79, {0x343u, 0xc6000005u}), 0x20u); }, "graphics packet in compute queue");
 }
 
