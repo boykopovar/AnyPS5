@@ -71,7 +71,7 @@ public:
         std::lock_guard lock(mutex);
         if (!contexts.contains(*context)) fail("unknown context");
         if (decoders.contains(state)) fail("state already owns a decoder");
-        auto decoder = std::make_unique<Decoder>();
+        auto decoder = std::make_shared<Decoder>();
         decoder->context = *context;
         decoder->channels = channels;
         decoder->sampleRate = sampleRate;
@@ -105,10 +105,15 @@ public:
         if (bytes < 0) return error(7);
         if (!pcm) return error(8);
         if (capacity < 0) return error(9);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
+        std::shared_ptr<Decoder> decoderPtr;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoderPtr = found->second;
+        }
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
         if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
         const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
@@ -119,7 +124,13 @@ public:
             }
         };
         int samples;
-        std::vector<Sample> decoded;
+        auto& decoded = [&]() -> auto& {
+            if constexpr (std::is_same_v<Sample, float>) {
+                return decoder.floatScratch;
+            } else {
+                return decoder.int16Scratch;
+            }
+        }();
         if (bytes == 0) {
             const int plcFrameSamples = decoder.sampleRate / 400;
             opus_int32 lastDuration = 0;
@@ -183,10 +194,15 @@ public:
 
     int Ctl(void* state, int request, const CtlArguments& arguments) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
+        std::shared_ptr<Decoder> decoderPtr;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoderPtr = found->second;
+        }
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
@@ -447,7 +463,10 @@ private:
         std::uint32_t context;
         int channels;
         int sampleRate;
+        std::mutex mutex;
         std::unique_ptr<OpusDecoder, void (*)(OpusDecoder*)> codec{nullptr, opus_decoder_destroy};
+        std::vector<std::int16_t> int16Scratch;
+        std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
         std::int32_t inbandFec = 0;
@@ -476,7 +495,7 @@ private:
     bool celtOnly;
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
-    std::unordered_map<void*, std::unique_ptr<Decoder>> decoders;
+    std::unordered_map<void*, std::shared_ptr<Decoder>> decoders;
     std::unordered_map<void*, std::unique_ptr<MultistreamDecoder>> multistreamDecoders;
     std::uint32_t nextContext = 1;
     std::uint32_t moduleContext = 0;
