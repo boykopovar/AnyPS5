@@ -2464,6 +2464,8 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     std::unique_lock lock(socket->modeMutex);
 #ifdef __linux__
     if (socket->type == 1 && socket->connectFailure) return Fail(socket->connectFailure);
+#endif
+#if defined(__linux__) || defined(__APPLE__)
     const bool retried = socket->type == 1 && socket->connectStarted;
 #endif
     socket->options.reportedError = 0;
@@ -2484,7 +2486,7 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
 #elif defined(__APPLE__)
-        if (errno == EISCONN && DroppedTcpConnection(*socket)) return Fail(61);
+        if ((errno == EISCONN || (retried && errno == EINVAL)) && DroppedTcpConnection(*socket)) return Fail(61);
 #endif
 #ifdef __linux__
         const int host = errno;
