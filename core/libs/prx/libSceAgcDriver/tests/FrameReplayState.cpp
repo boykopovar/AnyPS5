@@ -630,6 +630,9 @@ bool testNativeRepeatHtileOrphan(const std::filesystem::path& directory) {
     std::printf("orphan HTILE independent controls: unnoted_A=%u unnoted_B=%u noted_A=%u noted_B=%u\n", unnoted.first, unnoted.second, noted.first, noted.second);
     check(!AgcDriver::Graphics::ActiveDepthExtent(device->Device(), begin).has_value() && AgcDriver::Graphics::ResidentDepthOwnersOver(begin, CapturedBytes, false) == 0u, "orphan HTILE tested range already has a resident owner before reset");
     check(!AgcDriver::Graphics::NoteHtileDepthClear(begin + Block, DepthFastClearHarness::HtileBytes), "orphan HTILE tested note unexpectedly found a native completion owner");
+    AgcDriver::Graphics::PendingHtileFill refill;
+    AgcDriver::Graphics::NoteHtileDepthClear(begin + Block, DepthFastClearHarness::HtileBytes, 0u, refill.note);
+    check(refill.note.previousBytes.has_value(), "orphan HTILE refill did not cover the earlier clear");
     check(!AgcDriver::Graphics::NoteHtileDepthClear(address(outsideBytes) + Block, DepthFastClearHarness::HtileBytes), "orphan HTILE outside-range note unexpectedly found a native completion owner");
     Runs changed;
     static_cast<void>(changedSince(begin, CapturedBytes, since, changed));
@@ -647,6 +650,7 @@ bool testNativeRepeatHtileOrphan(const std::filesystem::path& directory) {
     const std::vector<AgcDriver::NativeDepthSnapshot> emptyNative;
     const auto reset = resetMemory(reader, skipped, since, ResetFault::None, true, &emptyNative);
     check(reset.compared == 0u && reset.rewritten == 0u && std::equal(expected.begin(), expected.end(), bytes), "orphan HTILE reset test became covered by generic changed-page retirement or altered captured bytes");
+    AgcDriver::Graphics::DropHtileFill(refill.note);
     const auto restored = firstHtileBind(begin);
     const auto outside = firstHtileBind(address(outsideBytes));
     std::printf("orphan HTILE reset: changed=0 owned=0 compared=%llu rewritten=%llu restored_A=%u restored_B=%u outside_A=%u outside_B=%u\n", static_cast<unsigned long long>(reset.compared), static_cast<unsigned long long>(reset.rewritten), restored.first, restored.second, outside.first, outside.second);
