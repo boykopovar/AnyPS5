@@ -1024,6 +1024,15 @@ void capacityTests() {
     indexed.maxUpdateAfterBindDescriptorsInAllPools = ~0u;
     const auto wide = DescriptorHeap::DeviceCapacities(context);
     Require(wide.samplers == 4000u && wide.storageImages == ShaderRecompiler::BindlessImageAbi::StorageImageSlots && wide.sampledImages == ShaderRecompiler::BindlessImageAbi::SampledImageSlots, "heap capacities shrank on a device whose pools have room");
+    {
+        auto unbounded = context;
+        auto& samplerLimits = unbounded.descriptorIndexingLimits;
+        samplerLimits.maxDescriptorSetUpdateAfterBindSamplers = samplerLimits.maxPerStageDescriptorUpdateAfterBindSamplers = ~0u;
+        samplerLimits.maxUpdateAfterBindDescriptorsInAllPools = 0u;
+        unbounded.limits.maxSamplerAllocationCount = ~0u;
+        const auto capacities = DescriptorHeap::DeviceCapacities(unbounded);
+        Require(capacities.samplers == Abi::SlotMask + 1u, "a device with unbounded sampler limits got " + std::to_string(capacities.samplers) + " heap samplers, more than a packed slot can name");
+    }
     for (const std::uint32_t pools : {1u << 20u, 1u << 22u, 5000000u}) {
         indexed.maxUpdateAfterBindDescriptorsInAllPools = pools;
         const auto narrow = DescriptorHeap::DeviceCapacities(context);
