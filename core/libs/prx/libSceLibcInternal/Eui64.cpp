@@ -84,15 +84,14 @@ namespace {
 constexpr std::size_t Eui64TextBytes = 23;
 constexpr std::size_t Eui64ScanBytes = 1024;
 
-std::string ReadGuestText(const char* text, const char* name) {
-    std::string copy;
+bool ReadGuestText(const char* text, const char* name, std::string& copy) {
     for (std::size_t i = 0; i < Eui64ScanBytes; ++i) {
         char byte = 0;
         if (!GuestCopyIn_nid_no_patch(&byte, text + i, 1)) GuestFault_nid_no_patch(name);
-        if (byte == '\0') break;
+        if (byte == '\0') return true;
         copy.push_back(byte);
     }
-    return copy;
+    return false;
 }
 
 }
@@ -100,7 +99,8 @@ std::string ReadGuestText(const char* text, const char* name) {
 extern "C" int APS5_VABI eui64_aton_nid_postfix(const char* text, GuestEui64* id) {
     if (text == nullptr) throw std::runtime_error("eui64_aton: null text");
     if (id == nullptr) return -1;
-    const std::string copy = ReadGuestText(text, __func__);
+    std::string copy;
+    if (!ReadGuestText(text, __func__, copy)) return -1;
     text = copy.c_str();
     unsigned int o0 = 0, o1 = 0, o2 = 0, o3 = 0, o4 = 0, o5 = 0, o6 = 0, o7 = 0;
     int converted = std::sscanf(text, "%x-%x-%x-%x-%x-%x-%x-%x", &o0, &o1, &o2, &o3, &o4, &o5, &o6, &o7);

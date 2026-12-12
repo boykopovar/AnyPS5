@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
@@ -117,6 +118,19 @@ static void CheckGuestPointers(int only) {
         Require(std::memcmp(edge, "00-11-22-3", 9) == 0 && edge[9] == '\0');
     }
     if (selected(12)) Require(eui64_ntoa_nid_postfix(&wanted, reinterpret_cast<char*>(frozen + page), 0) == -1);
+    if (selected(13)) {
+        std::string longest(1000, ' ');
+        longest += identifier;
+        Require(longest.size() == 1023);
+        GuestEui64 parsed{};
+        Require(eui64_aton_nid_postfix(longest.c_str(), &parsed) == 0);
+        Require(std::memcmp(parsed.octet, canonical, sizeof(canonical)) == 0);
+        std::string tooLong(1001, ' ');
+        tooLong += identifier;
+        GuestEui64 untouched{{1, 2, 3, 4, 5, 6, 7, 8}};
+        Require(eui64_aton_nid_postfix(tooLong.c_str(), &untouched) == -1);
+        Require(untouched.octet[0] == 1 && untouched.octet[7] == 8);
+    }
 }
 
 int main(int argc, char** argv) {
