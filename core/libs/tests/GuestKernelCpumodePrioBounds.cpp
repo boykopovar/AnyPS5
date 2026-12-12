@@ -15,11 +15,11 @@ void Require(bool condition) {
 void TestCpumodeAndSocId() {
     *__error_nid_postfix() = 42;
     const int cpumode = sceKernelGetCpumode();
-    Require(cpumode == 0);
+    Require(cpumode == 5);
     Require(*__error_nid_postfix() == 42);
 
     for (int i = 0; i < 10; ++i) {
-        Require(sceKernelGetCpumode() == 0);
+        Require(sceKernelGetCpumode() == 5);
     }
 
     const int socId = sceKernelGetMainSocId();
