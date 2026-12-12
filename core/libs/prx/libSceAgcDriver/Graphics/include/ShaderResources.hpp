@@ -724,6 +724,7 @@ private:
         std::uint64_t committedGeneration = 0;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
         bool committedProved = false;
+        std::array<std::uint64_t, 4> untracked{};
     };
     bool keepsTemplateRecords() const;
     bool recordsEveryTexture() const;
@@ -897,6 +898,7 @@ private:
     std::vector<DirectRegion> directRegions;
     std::vector<ValidatedSurface> validatedTextures;
     std::vector<ShaderRecompiler::RegisteredImageView> registeredImageViews;
+    std::vector<std::array<std::uint64_t, 4>> storageUntracked;
     // The pending registry's serial at the last Revalidate that proved this object, taken before
     // its checks and kept only when unchanged after them (0: none): while it is still the serial,
     // no image other than the object's own sources has results pending over its surfaces and
