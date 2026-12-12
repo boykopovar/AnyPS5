@@ -38,6 +38,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -248,7 +249,7 @@ private:
     std::size_t size;
 };
 
-std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
+std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path, std::uint64_t expectedBytes = 0) {
 #ifdef _WIN32
     std::error_code error;
     const auto filename = NativeCachePath_nid_no_patch(path, error);
@@ -256,7 +257,8 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
     const HANDLE file = CreateFileW(filename.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return nullptr;
     LARGE_INTEGER length{};
-    if (!GetFileSizeEx(file, &length) || length.QuadPart <= 0 || static_cast<unsigned long long>(length.QuadPart) > std::numeric_limits<std::size_t>::max()) {
+    if (!GetFileSizeEx(file, &length) || length.QuadPart <= 0 || static_cast<unsigned long long>(length.QuadPart) > std::numeric_limits<std::size_t>::max() ||
+        (expectedBytes != 0 && static_cast<std::uint64_t>(length.QuadPart) != expectedBytes)) {
         CloseHandle(file);
         return nullptr;
     }
@@ -277,7 +279,7 @@ std::shared_ptr<const MappedFile> MapFile(const std::filesystem::path& path) {
     if (descriptor < 0) return nullptr;
     struct stat status{};
     void* data = MAP_FAILED;
-    if (fstat(descriptor, &status) == 0 && status.st_size > 0) data = mmap(nullptr, static_cast<std::size_t>(status.st_size), PROT_READ, MAP_PRIVATE, descriptor, 0);
+    if (fstat(descriptor, &status) == 0 && status.st_size > 0 && (expectedBytes == 0 || static_cast<std::uint64_t>(status.st_size) == expectedBytes)) data = mmap(nullptr, static_cast<std::size_t>(status.st_size), PROT_READ, MAP_PRIVATE, descriptor, 0);
     close(descriptor);
     if (data == MAP_FAILED) return nullptr;
     try {
@@ -1818,20 +1820,33 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
+        if (pending != nullptr) *pending = false;
+        std::shared_ptr<const std::vector<std::uint32_t>> queued;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = pendingWords.find(key); found != pendingWords.end()) queued = found->second;
+        }
+        if (queued != nullptr && (expectedWords == 0 || queued->size() == expectedWords)) {
+            words = *queued;
+            specializedHits.fetch_add(1, std::memory_order_relaxed);
+            if (pending != nullptr) *pending = true;
+            return true;
+        }
         return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
             if (status != LoadStatus::Loaded) return status;
             if (payload.size() < 5u * sizeof(std::uint32_t) || payload.size() % sizeof(std::uint32_t) != 0) return LoadStatus::Rejected;
+            if (expectedWords != 0 && payload.size() != expectedWords * sizeof(std::uint32_t)) return LoadStatus::Rejected;
             words.resize(payload.size() / sizeof(std::uint32_t));
             std::memcpy(words.data(), payload.data(), payload.size());
             return LoadStatus::Loaded;
-        }, specializedHits, specializedMisses, specializedLoadFailures);
+        }, specializedHits, specializedMisses, specializedLoadFailures, expectedWords != 0 ? PayloadOffset(key.size()) + expectedWords * sizeof(std::uint32_t) : 0);
     }
 
     void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
-        enqueue({std::move(key), nullptr, nullptr, std::move(words)});
+        enqueue({std::move(key), nullptr, nullptr, std::make_shared<const std::vector<std::uint32_t>>(std::move(words))});
     }
 
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
@@ -1854,6 +1869,14 @@ public:
     void Flush() {
         std::unique_lock lock(mutex);
         idle.wait(lock, [&] { return jobs.empty() && !writing; });
+    }
+
+    void HoldWrites(bool held) {
+        {
+            std::lock_guard lock(mutex);
+            holding = held;
+        }
+        wake.notify_all();
     }
 
     void Shutdown() {
@@ -1943,7 +1966,7 @@ private:
         std::vector<std::byte> key;
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
-        std::vector<std::uint32_t> words;
+        std::shared_ptr<const std::vector<std::uint32_t>> words;
     };
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
@@ -1996,7 +2019,7 @@ private:
     }
 
     template<typename TDecode>
-    bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount) {
+    bool load(std::span<const std::byte> key, TDecode&& decode, std::atomic<std::uint64_t>& hitCount, std::atomic<std::uint64_t>& missCount, std::atomic<std::uint64_t>& failureCount, std::uint64_t expectedBytes = 0) {
         const auto started = std::chrono::steady_clock::now();
         const auto name = EntryName(key);
         thread_local std::vector<std::byte>* fileSlot = nullptr;
@@ -2004,15 +2027,22 @@ private:
         bool loaded = false;
         std::span<const std::byte> bytes;
         std::shared_ptr<const void> owner;
-        if (auto mapped = MapFile(directory / name)) {
+        std::error_code sizeError;
+        const auto size = expectedBytes != 0 ? std::filesystem::file_size(directory / name, sizeError) : 0;
+        const bool sized = expectedBytes == 0 || sizeError || size == expectedBytes;
+        const bool readable = sized && !sizeError;
+        if (!sized) {
+            const auto failures = failureCount.fetch_add(1, std::memory_order_relaxed);
+            if (failures < 8) std::fprintf(stderr, "[shader-disk-cache] rejected %s (%llu bytes): its module needs %llu bytes; recompiling\n", name.c_str(), static_cast<unsigned long long>(size), static_cast<unsigned long long>(expectedBytes));
+        } else if (auto mapped = readable ? MapFile(directory / name, expectedBytes) : nullptr) {
             bytes = mapped->Bytes();
             owner = std::move(mapped);
         }
-        const bool present = owner != nullptr || ReadWholeFile(directory / name, file);
+        const bool present = readable && (owner != nullptr || ReadWholeFile(directory / name, file, expectedBytes));
         if (owner == nullptr) bytes = file;
-        if (!present) {
+        if (sized && !present) {
             missCount.fetch_add(1, std::memory_order_relaxed);
-        } else {
+        } else if (present) {
             switch (decode(bytes, std::move(owner))) {
                 case LoadStatus::Loaded:
                     hitCount.fetch_add(1, std::memory_order_relaxed);
@@ -2037,6 +2067,8 @@ private:
     }
 
     void enqueue(Job job) {
+        std::vector<std::byte> indexKey;
+        if (job.words != nullptr) indexKey = job.key;
         {
             std::unique_lock lock(mutex);
             if (stopping) {
@@ -2044,7 +2076,29 @@ private:
                 write(job);
                 return;
             }
-            jobs.push_back(std::move(job));
+            if (job.words == nullptr) {
+                jobs.push_back(std::move(job));
+            } else {
+                const auto words = job.words;
+                auto indexed = pendingWords.find(indexKey);
+                const bool created = indexed == pendingWords.end();
+                std::shared_ptr<const std::vector<std::uint32_t>> previous;
+                if (created) {
+                    indexed = pendingWords.emplace(std::move(indexKey), words).first;
+                } else {
+                    previous = std::exchange(indexed->second, words);
+                }
+                try {
+                    jobs.push_back(std::move(job));
+                } catch (...) {
+                    if (created) {
+                        pendingWords.erase(indexed);
+                    } else {
+                        indexed->second = std::move(previous);
+                    }
+                    throw;
+                }
+            }
         }
         wake.notify_one();
     }
@@ -2054,13 +2108,22 @@ private:
         housekeeping();
         std::unique_lock lock(mutex);
         while (true) {
-            wake.wait_for(lock, std::chrono::seconds(10), [&] { return !jobs.empty() || stopping; });
-            while (!jobs.empty()) {
+            wake.wait_for(lock, std::chrono::seconds(10), [&] { return (!jobs.empty() && !holding) || stopping; });
+            while (!jobs.empty() && (!holding || stopping)) {
                 auto job = std::move(jobs.front());
                 jobs.pop_front();
                 writing = true;
                 lock.unlock();
-                write(job);
+                try {
+                    write(job);
+                } catch (const std::exception&) {
+                    writeFailures.fetch_add(1, std::memory_order_relaxed);
+                }
+                lock.lock();
+                if (job.words != nullptr) {
+                    if (const auto found = pendingWords.find(job.key); found != pendingWords.end() && found->second == job.words) pendingWords.erase(found);
+                }
+                lock.unlock();
                 job = {};
                 lock.lock();
                 writing = false;
@@ -2075,9 +2138,9 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : job.words != nullptr ? wrapEntry(job.key, std::as_bytes(std::span(*job.words))) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
-            (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
+            (job.plan != nullptr ? planWrites : job.words != nullptr ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
         } else {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
@@ -2253,8 +2316,14 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Job> jobs;
+    struct KeyLess {
+        using is_transparent = void;
+        bool operator()(std::span<const std::byte> left, std::span<const std::byte> right) const { return std::ranges::lexicographical_compare(left, right); }
+    };
+    std::map<std::vector<std::byte>, std::shared_ptr<const std::vector<std::uint32_t>>, KeyLess> pendingWords;
     bool writing = false;
     bool stopping = false;
+    bool holding = false;
     std::thread writer;
     std::atomic<std::uint64_t> hits{0}, misses{0}, writes{0}, loadFailures{0}, writeFailures{0}, bytesRead{0}, bytesWritten{0}, loadNanoseconds{0};
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
@@ -2464,18 +2533,19 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending, std::size_t expectedWords) {
     auto& instance = store();
+    if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return false;
     const auto& switches = switchKey();
     std::vector<std::byte> full(key.begin(), key.end());
     full.insert(full.end(), switches.begin(), switches.end());
-    return instance.LoadSpecialized(full, words);
+    return instance.LoadSpecialized(full, words, pending, expectedWords);
 }
 
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
     auto& instance = store();
-    if (!instance.Enabled() || words.empty()) return;
+    if (!instance.Enabled() || words.size() < 5u) return;
     const auto& switches = switchKey();
     key.insert(key.end(), switches.begin(), switches.end());
     instance.StoreSpecialized(std::move(key), std::move(words));
@@ -2489,6 +2559,11 @@ std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, c
 void Flush() {
     auto& instance = store();
     if (instance.Enabled()) instance.Flush();
+}
+
+void HoldWrites(bool held) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.HoldWrites(held);
 }
 
 void ReleaseMapped(const SharedSpirv& spirv) noexcept {
