@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## add Functional
+
+- [X509V3_EXT_d2i policyConstraints and policyMappings](../../../core/libs/prx/libSceLibreSsl3/src/X509V3ExtD2i.cpp) (libSceLibreSsl3) - not checked on a console. Methods 401 and 747, which the `X509V3_EXT_d2i` entry lists as throwing, follow LibreSSL 4.0.0 [`x509_pcons.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pcons.c#L99-L125) and [`x509_pmaps.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_pmaps.c#L97-L135): 401 gives the 16-byte `POLICY_CONSTRAINTS` of two optional implicit integers, 747 a `STACK_OF(POLICY_MAPPING)` of 16-byte object pairs. Malformed values give `tasn_dec.c` reason queues for the tested vectors; integer content errors are those of `d2i_ASN1_INTEGER` plus one nested error. Indefinite lengths throw. No `POLICY_CONSTRAINTS_free` or `POLICY_MAPPINGS_free` exists yet. Closes when: the BER forms are decoded and the module is measured.
