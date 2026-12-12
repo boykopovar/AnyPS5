@@ -1,5 +1,6 @@
 #include "prx/libc/include/general/LogMacros.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
@@ -1705,10 +1706,6 @@ std::vector<SplitTableCallPart> CompileSplitTableCallParts(std::span<ShaderMemor
     return compiled;
 }
 
-void ForEachSplitTableCallPart(std::size_t count, const std::function<void(std::size_t)>& work) {
-    RunParallel(count, work);
-}
-
 namespace {
 
 struct PendingPreparation {
@@ -2156,7 +2153,8 @@ void PrebuildStageLibrary(const std::shared_ptr<VulkanDevice>& device, const Gra
     SubmitLibraryPrebuild([device, stages, stage, result = std::move(result), pushOffset] {
         const std::array<Graphics::CompiledShader, 1> shaders{{{stage, result.get(), pushOffset}}};
         try {
-            static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
+            const CompileMemory::Background admission(PipelineCompileMemory(), result->spirv.size() * sizeof(std::uint32_t));
+            if (admission.Admitted()) static_cast<void>(device->PrebuildGraphicsLibraries(stages, shaders));
         } catch (const std::exception& error) {
             APS5_LOG_OUT("shader library prebuild skipped: %s", error.what());
         }
