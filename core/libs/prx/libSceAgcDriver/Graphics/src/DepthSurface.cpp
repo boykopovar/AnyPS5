@@ -4799,7 +4799,10 @@ static void invalidateDepthMetadataForReplay(std::uint64_t address, std::size_t 
     std::lock_guard lock(surfacesMutex());
     if (invalidateCopies) forgetReplacedCopies(address, end);
     forgetHtileReads(address, bytes);
-    std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.second != 0u && cleared.first < end && (cleared.first >= address || cleared.second > address - cleared.first); });
+    const auto erased = std::erase_if(clearedHtiles(), [&](const auto& cleared) {
+        return cleared.second != 0u && cleared.first < end && (cleared.first >= address || cleared.second > address - cleared.first);
+    });
+    if (erased != 0u) publishRegisteredHtileFills();
 }
 
 void InvalidateDepthMetadataForReplay(std::uint64_t address, std::size_t bytes) {
@@ -4814,7 +4817,6 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     InvalidateDepthMetadataForReplay(address, bytes);
-    publishRegisteredHtileFills();
     for (const auto& surface : surfaces()) {
         const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
         if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) {

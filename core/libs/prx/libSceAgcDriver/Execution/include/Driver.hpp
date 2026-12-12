@@ -52,7 +52,6 @@ struct DrawProfileTotals {
     std::array<double, MaxPhases> phaseMicroseconds{};
 };
 
-
 void PreflightNativeDepthForReplay_nid_no_patch(std::span<const NativeDepthSnapshot> snapshots);
 void InvalidateNativeDepthMetadataForReplay_nid_no_patch(std::uint64_t address, std::size_t bytes);
 RetiredOwners DiscardNativeDepthForReplay_nid_no_patch();
