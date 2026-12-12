@@ -86,6 +86,9 @@ inline Options Parse(std::span<const std::string_view> arguments) {
     if (seenCpu) throw std::runtime_error("--cpu-percent caps the CPU rate of the Windows job object; other hosts have no such cap");
 #endif
     if (seenCpu && !options.job) throw std::runtime_error("--cpu-percent needs the job object that --no-job turns off");
+#ifdef _WIN32
+    if (seenCap && !options.job) throw std::runtime_error("--memory-cap-mib is enforced by the job object that --no-job turns off");
+#endif
     if (options.cacheRoot.empty()) throw std::runtime_error("--cache-root DIRECTORY is required: the root the title's shader cache uses");
     if (options.probe) options.dryRun = true;
     if (options.killMiB >= options.stopMiB) throw std::runtime_error("--kill-free-mib must be below --stop-free-mib");
@@ -100,6 +103,9 @@ inline MemoryAction Judge(std::uint64_t availableBytes, const Options& options) 
 }
 
 inline std::uint64_t MemoryCapBytes(std::uint64_t availableBytes, const Options& options) {
+#ifdef _WIN32
+    if (!options.job) return 0;
+#endif
     if (options.capMiB) return *options.capMiB * MiB;
     const auto reserve = options.reserveMiB * MiB;
     if (availableBytes <= reserve) return 0;

@@ -380,6 +380,7 @@ int main(int argc, char** argv) {
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
+                         "On Windows that job object also enforces the memory cap, so --no-job runs without a cap and refuses --memory-cap-mib.\n"
                          "Exit codes: 0 done, 1 failed, 2 no journal, 3 stopped or refused for memory, 4 the cache is in use, 5 journal records rejected and left unbuilt.\n";
             return Done;
         }
