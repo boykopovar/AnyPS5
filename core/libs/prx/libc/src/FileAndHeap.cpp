@@ -560,14 +560,17 @@ static std::FILE* OpenDirectoryHandle(const std::filesystem::path& path) {
     return native;
 }
 
-static FileStream* OpenDirectoryStream(const std::filesystem::path& path) {
+static FileStream* OpenDirectoryStream(const std::filesystem::path& path, bool archived = false) {
     const auto release = [](void* pointer) { ::operator delete(pointer); };
     std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
     auto preallocatedGate = std::make_shared<std::recursive_mutex>();
     auto* native = OpenDirectoryHandle(path);
     if (!native) return nullptr;
     auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
-    stream->MarkDirectory();
+    if (archived)
+        stream->MarkArchivedDirectory();
+    else
+        stream->MarkDirectory();
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     storage.release();
     return stream;
@@ -680,9 +683,7 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     if (parsed.writes) { errno = 30; return nullptr; }
     if (node.Directory) {
 #ifdef _WIN32
-        FileStream* stream = OpenDirectoryStream(path);
-        if (stream) stream->MarkArchivedDirectory();
-        return stream;
+        return OpenDirectoryStream(path, true);
 #else
         const int placeholder = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (placeholder < 0) {
@@ -697,9 +698,11 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
             return nullptr;
         }
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
-        auto stream = std::make_unique<FileStream>(handle.get(), true);
-        handle.release();
+        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
         stream->MarkArchivedDirectory();
+        stream->Register_nid_no_patch(std::move(preallocatedGate));
+        handle.release();
         return stream.release();
 #endif
     }
