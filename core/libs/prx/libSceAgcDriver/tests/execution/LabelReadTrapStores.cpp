@@ -1,7 +1,3 @@
-#include <cstdio>
-#ifndef _WIN32
-int main() { std::puts("skipped, this test drives the Windows label read traps"); return 77; }
-#else
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -21,6 +17,7 @@ int main() { std::puts("skipped, this test drives the Windows label read traps")
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -307,4 +304,3 @@ int main() {
         return 1;
     }
 }
-#endif
