@@ -985,7 +985,7 @@ void FrameRecorder::start() {
         const auto nativeDepth = driver.CaptureNativeDepth();
         nativeDepthSurfaces = nativeDepth.size();
         nativeDepthBytes = ValidateNativeDepthSnapshots(nativeDepth);
-        WriteNativeDepthCapture(directory / NativeDepthCaptureName, nativeDepth);
+        WriteNativeDepthCapture(writer->Directory() / FrameCaptureWriter::DepthName, nativeDepth);
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     for (auto& range : ranges) {

@@ -141,6 +141,12 @@ void FilterFrameCapture(const std::filesystem::path& source, const std::filesyst
             else if (chunk.kind == AgcDriver::FrameMemoryKind::Reference) writer.WriteReference(chunk.group, chunk.address, bytes);
             else throw std::runtime_error("frame capture filter: unknown memory kind");
         }
+        const auto depth = source / AgcDriver::FrameCaptureWriter::DepthName;
+        const auto status = std::filesystem::symlink_status(depth);
+        if (std::filesystem::exists(status)) {
+            requireFilter(std::filesystem::is_regular_file(status), "expected a regular native depth file at " + depth.string());
+            std::filesystem::copy_file(depth, destination / AgcDriver::FrameCaptureWriter::DepthName);
+        }
         writer.Finish(reader.Header());
     } catch (...) {
         if (createdDestination) {

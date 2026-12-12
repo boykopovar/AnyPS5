@@ -18,7 +18,6 @@ struct NativeDepthSnapshot {
     std::vector<std::byte> stencil;
 };
 
-inline constexpr std::string_view NativeDepthCaptureName = "depth.bin";
 inline constexpr std::string_view NativeDepthCaptureMagic = "aps5-native-depth 2\n";
 inline constexpr std::uint64_t NativeDepthSurfaceLimit = std::uint64_t{1} << 30u;
 inline constexpr std::uint64_t NativeDepthCaptureLimit = std::uint64_t{4} << 30u;

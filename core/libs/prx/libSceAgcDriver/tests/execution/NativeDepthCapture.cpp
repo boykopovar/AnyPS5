@@ -364,7 +364,7 @@ bool Capture(const std::filesystem::path& tool) {
     Require(recorder != nullptr, "native depth recorder is disabled");
     recorder->FrameBoundary();
     recorder->FrameBoundary();
-    Check(AgcDriver::ReadNativeDepthCapture(std::filesystem::path(directory) / AgcDriver::NativeDepthCaptureName), base);
+    Check(AgcDriver::ReadNativeDepthCapture(std::filesystem::path(directory) / AgcDriver::FrameCaptureWriter::DepthName), base);
     const AgcDriver::FrameCaptureReader capture(directory);
     Require(!capture.Truncated() && capture.Header().find("\"native_depth_surfaces\":9") != std::string::npos, "frame recorder did not count native depth contents");
     const auto log = std::filesystem::path(directory) / "native-replay.log";
