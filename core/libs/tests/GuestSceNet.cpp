@@ -1007,6 +1007,28 @@ static void CheckUnboundDatagramShutdown() {
 #endif
 }
 
+static void CheckUnconnectedDatagramShutdown() {
+    const int socket = sceNetSocket("unconnected-shutdown", 2, 2, 17);
+    Require(socket >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(socket, address.data(), address.size()) == 0);
+    auto waiter = std::async(std::launch::async, [socket] {
+        char ignored[4];
+        return sceNetRecvfrom(socket, ignored, sizeof(ignored), 0, nullptr, nullptr);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    Require(Failed(sceNetShutdown(socket, 0), 57));
+    Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready && waiter.get() == 0);
+    char buffer[4]{};
+    std::array<std::uint8_t, 16> source{};
+    source.fill(0xaa);
+    std::uint32_t size = source.size();
+    Require(sceNetRecv(socket, buffer, sizeof(buffer), 0) == 0);
+    Require(sceNetRecvfrom(socket, buffer, sizeof(buffer), 0, source.data(), &size) == 0 && size == 0);
+    Require(sceNetSocketClose(socket) == 0);
+}
+
 static void CheckUnboundDatagramLaterAddress() {
     for (const bool connect : {false, true}) {
         const int waiting = sceNetSocket("unbound-later", 2, 2, 17);
@@ -3934,6 +3956,9 @@ int main(int argc, char** argv) {
     CheckConnectedDatagramSendto();
     CheckReceiveWaitAll();
     CheckUnboundDatagramShutdown();
+#ifndef __APPLE__
+    CheckUnconnectedDatagramShutdown();
+#endif
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();
     CheckUnspecifiedIpv6();
