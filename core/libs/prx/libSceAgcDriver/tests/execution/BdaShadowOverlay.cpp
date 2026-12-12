@@ -330,7 +330,7 @@ int main() {
             return VulkanTestSkipped;
         }
         if (!AgcDriver::GuestMemory::Watched(unit1Begin, 3 * Unit)) {
-            std::puts("skipped, guest units are not write-watched after import");
+            std::puts("skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only (on Linux APS5_WRITE_WATCH_IMPORTS=watch keeps imports watched)");
             return VulkanTestSkipped;
         }
 

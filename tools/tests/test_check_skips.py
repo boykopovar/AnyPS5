@@ -44,6 +44,7 @@ LIMITATIONS = [
     "skipped, host import of the test block refused: carried shadows not tested",
     "skipped, host imports are compared, not watched: carried shadows not tested",
     "skipped, the surface's host import is compared, not write-watched",
+    "skipped, the guest units' host import is compared, not write-watched: shadow overlays cover write-watched imports only (on Linux APS5_WRITE_WATCH_IMPORTS=watch keeps imports watched)",
     "skipped, the device has no settle or sparse queue; nothing to check",
 ]
 
