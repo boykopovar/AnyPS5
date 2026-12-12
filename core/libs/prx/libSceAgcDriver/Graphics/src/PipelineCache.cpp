@@ -27,6 +27,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace AgcDriver::Graphics {
@@ -49,7 +54,7 @@ const char* payloadProblem(std::span<const std::byte> data, const VkPhysicalDevi
     VulkanHeader vulkan{};
     if (data.size() < sizeof(vulkan)) return "no Vulkan header";
     std::memcpy(&vulkan, data.data(), sizeof(vulkan));
-    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
+    if (vulkan.headerSize != sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
     return nullptr;
 }
 
@@ -109,6 +114,15 @@ std::size_t saveWindowBytes() {
 }
 #endif
 
+std::filesystem::path hostPath(const std::filesystem::path& path, std::error_code& error) {
+#ifdef _WIN32
+    return ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+#else
+    (void)error;
+    return path;
+#endif
+}
+
 std::mutex& pathMutex(const std::filesystem::path& path) {
     struct Registry {
         std::mutex mutex;
@@ -162,6 +176,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
+        if (loadFromFile && saving) seedFromSibling();
         if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
@@ -187,46 +202,154 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
 }
 
 PipelineCache::File PipelineCache::readFile() const {
+    return readFile(path);
+}
+
+PipelineCache::File PipelineCache::readFile(const std::filesystem::path& from) const {
     File file;
-    if (path.empty()) {
+    if (from.empty()) {
         file.state = FileState::Missing;
         return file;
     }
-    if (!ShaderRecompiler::ReadWholeFile(path, file.contents)) {
+    if (!ShaderRecompiler::ReadWholeFile(from, file.contents)) {
         std::error_code error;
 #ifdef _WIN32
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(from, error);
         const bool exists = !error && std::filesystem::exists(native, error);
 #else
-        const bool exists = std::filesystem::exists(path, error);
+        const bool exists = std::filesystem::exists(from, error);
 #endif
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
     }
+    check(file);
+    return file;
+}
+
+void PipelineCache::check(File& file) const {
     file.state = FileState::Invalid;
     if (file.contents.size() < sizeof(FileHeader)) {
         file.invalidReason = "truncated";
-        return file;
+        return;
     }
     std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
     if (file.header.magic != FileMagic || file.header.format != FileFormat) {
         file.invalidReason = "another format";
-        return file;
+        return;
     }
     if (file.header.dataBytes != file.contents.size() - sizeof(FileHeader)) {
         file.invalidReason = "truncated";
-        return file;
+        return;
     }
     const auto data = file.Payload();
     if (ShaderRecompiler::HashBytes(data) != file.header.dataHash) {
         file.invalidReason = "checksum mismatch";
-        return file;
+        return;
     }
     if (const auto problem = payloadProblem(data, properties); problem != nullptr) {
         file.invalidReason = problem;
-        return file;
+        return;
     }
     file.state = FileState::Valid;
+}
+
+PipelineCache::File PipelineCache::readSibling(const std::filesystem::path& folder) const {
+    File file;
+    file.state = FileState::Unreadable;
+    constexpr std::size_t Prefix = sizeof(FileHeader) + sizeof(VulkanHeader);
+    std::uint64_t fileBytes = 0;
+    const auto refuse = [&](const char* reason) {
+        file.state = FileState::Invalid;
+        file.invalidReason = reason;
+        file.contents.clear();
+        return file;
+    };
+#ifdef _WIN32
+    std::error_code error;
+    const auto nativeFolder = hostPath(folder, error);
+    if (error) return file;
+    const auto directory = CreateFileW(nativeFolder.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) file.state = FileState::Missing;
+        return file;
+    }
+    struct Close { HANDLE handle; ~Close() { CloseHandle(handle); } } closeDirectory{directory};
+    FILE_ATTRIBUTE_TAG_INFO tag{};
+    if (!GetFileInformationByHandleEx(directory, FileAttributeTagInfo, &tag, sizeof(tag))) return file;
+    if ((tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (tag.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return refuse("its folder is a link or not a directory");
+    const auto nativeFile = hostPath(folder / path.filename(), error);
+    if (error) return file;
+    const auto handle = CreateFileW(nativeFile.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        if (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) file.state = FileState::Missing;
+        return file;
+    }
+    Close closeFile{handle};
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &tag, sizeof(tag))) return file;
+    if ((tag.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 || GetFileType(handle) != FILE_TYPE_DISK) return refuse("not a regular file");
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(handle, &size) || size.QuadPart < 0) return file;
+    fileBytes = static_cast<std::uint64_t>(size.QuadPart);
+    const auto read = [&](std::byte* to, std::size_t bytes) {
+        while (bytes != 0) {
+            DWORD count = 0;
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, MAXDWORD));
+            if (!ReadFile(handle, to, chunk, &count, nullptr) || count == 0) return false;
+            to += count;
+            bytes -= count;
+        }
+        return true;
+    };
+#else
+    const int directory = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory < 0) {
+        if (errno == ENOENT) file.state = FileState::Missing;
+        if (errno == ELOOP || errno == ENOTDIR) return refuse("its folder is a link or not a directory");
+        return file;
+    }
+    const int descriptor = ::openat(directory, path.filename().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    const int openError = errno;
+    ::close(directory);
+    if (descriptor < 0) {
+        if (openError == ENOENT) file.state = FileState::Missing;
+        if (openError == ELOOP) return refuse("not a regular file");
+        return file;
+    }
+    struct Close { int descriptor; ~Close() { ::close(descriptor); } } closeFile{descriptor};
+    struct stat status{};
+    if (::fstat(descriptor, &status) != 0) return file;
+    if (!S_ISREG(status.st_mode)) return refuse("not a regular file");
+    if (status.st_size < 0) return file;
+    fileBytes = static_cast<std::uint64_t>(status.st_size);
+    const auto read = [&](std::byte* to, std::size_t bytes) {
+        while (bytes != 0) {
+            const auto count = ::read(descriptor, to, bytes);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return false;
+            to += count;
+            bytes -= static_cast<std::size_t>(count);
+        }
+        return true;
+    };
+#endif
+    if (fileBytes > file.contents.max_size()) return refuse("larger than this host can hold");
+    file.contents.resize(static_cast<std::size_t>(std::min<std::uint64_t>(fileBytes, Prefix)));
+    if (!read(file.contents.data(), file.contents.size())) {
+        file.contents.clear();
+        return file;
+    }
+    if (file.contents.size() < sizeof(FileHeader)) return refuse("truncated");
+    std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
+    if (file.header.magic != FileMagic || file.header.format != FileFormat) return refuse("another format");
+    if (file.header.dataBytes != fileBytes - sizeof(FileHeader)) return refuse("truncated");
+    if (const auto problem = payloadProblem(std::span<const std::byte>(file.contents).subspan(sizeof(FileHeader)), properties); problem != nullptr) return refuse(problem);
+    const auto prefix = file.contents.size();
+    file.contents.resize(static_cast<std::size_t>(fileBytes));
+    if (!read(file.contents.data() + prefix, file.contents.size() - prefix)) {
+        file.contents.clear();
+        return file;
+    }
+    check(file);
     return file;
 }
 
@@ -250,6 +373,101 @@ std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
 #endif
     if (header.magic != FileMagic || header.format != FileFormat) return std::nullopt;
     return header;
+}
+
+void PipelineCache::seedFromSibling() try {
+    if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
+    std::lock_guard pathLock(pathMutex(path));
+    std::error_code error;
+    auto marker = path;
+    marker += ".seeded";
+    const auto nativeMarker = hostPath(marker, error);
+    if (error) return;
+    const bool marked = std::filesystem::exists(nativeMarker, error);
+    if (error || (marked && !seedLost(marker))) return;
+    const auto own = path.parent_path();
+    const auto root = own.parent_path();
+    const auto nativeRoot = hostPath(root, error);
+    if (error) return;
+    const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+    std::filesystem::path newest;
+    std::filesystem::file_time_type newestTime{};
+    for (std::filesystem::directory_iterator it(nativeRoot, error), end; !error && it != end; it.increment(error)) {
+        std::error_code entryError;
+        const auto folder = it->path().filename();
+        const auto& key = folder.native();
+        if (key.size() != 16 || key.find_first_not_of(hexDigits) != key.npos || folder == own.filename()) continue;
+        const auto kind = it->symlink_status(entryError).type();
+        if (entryError == std::errc::no_such_file_or_directory) continue;
+        if (entryError) return;
+        if (kind != std::filesystem::file_type::directory) continue;
+        const auto candidate = root / folder / path.filename();
+        const auto nativeCandidate = hostPath(candidate, entryError);
+        if (entryError) return;
+        const auto status = std::filesystem::symlink_status(nativeCandidate, entryError);
+        if (status.type() == std::filesystem::file_type::not_found) continue;
+        if (entryError) return;
+        if (status.type() != std::filesystem::file_type::regular) continue;
+        const auto time = std::filesystem::last_write_time(nativeCandidate, entryError);
+        if (entryError == std::errc::no_such_file_or_directory) continue;
+        if (entryError) return;
+        if (newest.empty() || time > newestTime || (time == newestTime && candidate < newest)) {
+            newest = candidate;
+            newestTime = time;
+        }
+    }
+    if (error && error != std::errc::no_such_file_or_directory) return;
+    if (newest.empty()) {
+        markSeeded("none");
+        return;
+    }
+    auto file = readSibling(newest.parent_path());
+    if (file.state != FileState::Valid) {
+        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: %s\n", newest.string().c_str(), file.state == FileState::Invalid ? file.invalidReason : "unreadable");
+        if (file.state == FileState::Invalid) markSeeded("refused " + newest.parent_path().filename().string());
+        return;
+    }
+    const auto data = file.Payload();
+    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+    info.initialDataSize = data.size();
+    info.pInitialData = data.data();
+    VkPipelineCache sibling = VK_NULL_HANDLE;
+    const auto createResult = context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(context.device, &info, nullptr, &sibling);
+    if (createResult != VK_SUCCESS) {
+        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: driver cache creation failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(createResult));
+        if (createResult != VK_ERROR_OUT_OF_HOST_MEMORY && createResult != VK_ERROR_OUT_OF_DEVICE_MEMORY) markSeeded("refused " + newest.parent_path().filename().string());
+        return;
+    }
+    const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &sibling);
+    context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, sibling, nullptr);
+    if (result != VK_SUCCESS) {
+        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: merge failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(result));
+        return;
+    }
+    pendingSeed = newest.parent_path().filename().string();
+    std::fprintf(stderr, "[pipeline-cache] seeded %.1f KiB from %s into this recompiler's cache\n", static_cast<double>(data.size()) / 1024.0, newest.string().c_str());
+} catch (const std::bad_alloc&) {
+    throw;
+} catch (const std::exception& failure) {
+    std::fprintf(stderr, "[pipeline-cache] seeding skipped: %s\n", failure.what());
+}
+
+bool PipelineCache::seedLost(const std::filesystem::path& marker) const {
+    if (settledFile.has_value()) return false;
+    std::vector<std::byte> note;
+    if (!ShaderRecompiler::ReadWholeFile(marker, note)) return false;
+    const std::string_view text(reinterpret_cast<const char*>(note.data()), note.size());
+    if (text.empty() || text == "none\n" || text.starts_with("refused ")) return false;
+    std::fprintf(stderr, "[pipeline-cache] %s was seeded before but is missing or was not loaded; seeding it again\n", path.string().c_str());
+    return true;
+}
+
+bool PipelineCache::markSeeded(std::string_view note) const {
+    auto marker = path;
+    marker += ".seeded";
+    std::string line(note);
+    line += '\n';
+    return ShaderRecompiler::WriteFileAtomically(marker, std::as_bytes(std::span(line.data(), line.size())));
 }
 
 void PipelineCache::load(std::vector<std::byte>& initialData) {
@@ -325,7 +543,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return;
+    if (pendingSeed.empty() && liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
     const auto started = std::chrono::steady_clock::now();
@@ -333,7 +551,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         settledBytes = liveBytes;
         settledFile = file;
     };
-    auto disk = fileUnchanged ? File{} : readFile();
+    const auto markPersistedSeed = [&] {
+        if (!pendingSeed.empty() && markSeeded(pendingSeed)) pendingSeed.clear();
+    };
+    auto disk = fileUnchanged && pendingSeed.empty() ? File{} : readFile();
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return;
@@ -361,6 +582,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (result == VK_SUCCESS) {
             floor = std::max(loadedBytes, data.size());
             mergedWithFile = true;
+        } else if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            merged = VK_NULL_HANDLE;
+            std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver ran out of memory reading it (Vulkan result %d); merging it on the next save\n", path.string().c_str(), static_cast<int>(result));
+            return;
         } else {
             merged = VK_NULL_HANDLE;
             std::fprintf(stderr, "[pipeline-cache] replacing %s: the driver refused it (Vulkan result %d)\n", path.string().c_str(), static_cast<int>(result));
@@ -393,10 +618,6 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             return;
         }
         if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
-        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
-            settle(disk.header);
-            return;
-        }
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
             const auto memory = hostMemory();
@@ -450,6 +671,15 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         return;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
+    if ((disk.state == FileState::Valid && header == disk.header) || (fileUnchanged && pendingSeed.empty() && header == *settledFile)) {
+        settle(header);
+        markPersistedSeed();
+        return;
+    }
+    if (readHeader() != (disk.state == FileState::Valid ? std::optional(disk.header) : onDisk)) {
+        std::fprintf(stderr, "[pipeline-cache] not saving to %s: another writer replaced it during this save; merging it on the next save\n", path.string().c_str());
+        return;
+    }
     std::memcpy(contents, &header, sizeof(header));
     bool throughMapping = false;
 #ifdef _WIN32
@@ -474,6 +704,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     }
     settle(header);
     if (source == cache) holdsFile = true;
+    markPersistedSeed();
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
 } catch (const std::bad_alloc&) {
