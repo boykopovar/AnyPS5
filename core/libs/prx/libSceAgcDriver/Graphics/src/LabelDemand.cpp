@@ -1,4 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
@@ -7,8 +9,10 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver::Graphics::LabelDemand {
@@ -93,6 +97,34 @@ bool Owns(std::uintptr_t begin, std::uintptr_t end) {
     return std::find(state.pages.begin(), state.pages.end(), static_cast<std::uint64_t>(begin)) != state.pages.end();
 }
 
+void Resolve(std::uintptr_t begin, std::uintptr_t end) {
+    if (PerformanceTrace::Configured()) PerformanceTrace::BindThread("read traps");
+    PerformanceTimer timing("LabelDemand.Resolve");
+    auto& mutex = GuestMemory::GpuMutex();
+    if (mutex.HeldByThisThread()) {
+        Count("Graphics.LabelDemand.read_under_lock");
+        Resolved(begin, end);
+        return;
+    }
+    std::unique_lock lock(mutex, std::defer_lock);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+    while (!lock.try_lock()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            Count("Graphics.LabelDemand.read_lock_busy");
+            Resolved(begin, end);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    auto* recorder = Recorder::Active();
+    if (recorder != nullptr && Owns(begin, end)) {
+        const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelRead);
+        recorder->Submit();
+        Count("Graphics.LabelDemand.read_submit");
+    }
+    Resolved(begin, end);
+}
+
 void Resolved(std::uintptr_t begin, std::uintptr_t end) {
     static_cast<void>(end);
     auto& state = State();
@@ -146,6 +178,9 @@ bool Owns(std::uintptr_t, std::uintptr_t) {
 }
 
 void Resolved(std::uintptr_t, std::uintptr_t) {
+}
+
+void Resolve(std::uintptr_t, std::uintptr_t) {
 }
 
 void ReleaseAll() {
