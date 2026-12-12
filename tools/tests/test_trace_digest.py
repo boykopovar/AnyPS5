@@ -101,6 +101,57 @@ class FrameDiagnosticTests(unittest.TestCase):
         self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
                           for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
 
+    def test_batch_delays(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    *EVENTS])
+        trace.batched = [(1, 0, 6000, "work", 7), (1, 0, 8000, "last", 7), (3, 10000, 200, "batch", 7),
+                         (1, 10000, 2000, "more", "7"), (3, 9000, 500, "batch", "7"),
+                         (3, 0, 10, "batch", 8), (3, 0, 20, "batch", 8), (3, 0, 5, "batch", 9),
+                         (1, 0, 20, "work", 10), (3, 11000, 20, "draw", 7)]
+        result = trace_digest.batch_delays(trace, trace.frames(None), 10)
+        self.assertEqual([result[key] for key in ("matched", "negative", "ambiguous", "gpu_only", "cpu_only")],
+                         [2, 1, 1, 1, 1])
+        self.assertEqual([(row["batch"], row["gap_ms"], row["frame_shift"]) for row in result["negative_gaps"] + result["gaps"]],
+                         [("7", -3, -1), (7, 2, 1)])
+
+        report = trace_digest.frame_diagnostics(trace, None, 10, 10)
+        markdown = trace_digest.diagnostic_markdown(report)
+        self.assertIn("| &quot;7&quot; |", markdown)
+        self.assertIn("| 7 |", markdown)
+        self.assertEqual(report["batches"], result)
+
+        trace = trace_digest.Trace([*EVENTS, {"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    dict(complete(3, "batch", 10000, 1000), args={"batch": 1}),
+                                    dict(complete(4, "record", 15000, 5000), args={"batch": 1}),
+                                    dict(complete(3, "batch", 21000, 1000), args={"batch": 2}),
+                                    dict(complete(3, "batch", 23000, 1000), args={"batch": 2})])
+        report = trace_digest.frame_diagnostics(trace, None, 10, 1)
+        batches = report["batches"]
+        self.assertEqual(batches["gaps"], [])
+        self.assertEqual(batches["negative_gaps"][0]["gap_ms"], -10)
+        self.assertTrue(batches["negative_gaps"][0]["gpu_finished_before_cpu"])
+        self.assertEqual((batches["negative"], batches["ambiguous"], batches["gpu_only"]), (1, 1, 0))
+        self.assertIn("Unique GPU-only IDs: 0", trace_digest.diagnostic_markdown(report))
+
+        trace.batched = [(1, 0, 8000, "record", 0), (3, 10000, 100, "batch", 0),
+                         (1, 0, 9000, "record", 1), (3, 9000, 100, "batch", 1)]
+        for batch in range(2, 275):
+            trace.batched.extend([(1, 0, 10000 + batch, "record", batch), (3, 10000, 500, "batch", batch)])
+        trace.batched.append((1, 9900000, 731, "late", 2))
+        report = trace_digest.frame_diagnostics(trace, None, 10, 1)
+        batches = report["batches"]
+        self.assertEqual((batches["matched"], batches["negative"]), (275, 273))
+        self.assertEqual([row["gap_ms"] for row in batches["gaps"]], [2])
+        self.assertEqual([row["gap_ms"] for row in batches["negative_gaps"]], [-9890.731])
+        self.assertEqual(batches["gpu_finished_before_cpu"], 1)
+        markdown = trace_digest.diagnostic_markdown(report)
+        self.assertLess(markdown.index("| 2.000 | 1 |"), markdown.index("-9890.731"))
+        full = trace_digest.batch_delays(trace, trace.frames(None), 2)
+        self.assertEqual([row["gap_ms"] for row in full["gaps"]], [2, 0])
+        self.assertFalse(full["negative_gaps"][1]["gpu_finished_before_cpu"])
+        counts = trace_digest.batch_delays(trace, trace.frames(None), 0)
+        self.assertEqual((counts["gaps"], counts["negative_gaps"], counts["negative"]), ([], [], 273))
+
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
             trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)

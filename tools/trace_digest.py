@@ -1018,15 +1018,57 @@ def concurrency_times(trace, frames, budget, top):
             "phases": phase_deltas(trace, costs, counts, top), "waits": wait_context(trace, waits, top)}
 
 
+def batch_delays(trace, frames, top):
+    recorded = {}
+    batches = {}
+    duplicates = set()
+    starts = [frame[1] for frame in frames]
+    for tid, ts, duration, name, batch in trace.batched:
+        if trace.name(tid) != "gpu":
+            if batch not in recorded or ts + duration > recorded[batch][0]:
+                recorded[batch] = (ts + duration, tid, name, ts)
+        elif name == "batch":
+            if batch in batches:
+                duplicates.add(batch)
+            batches[batch] = (ts, ts + duration)
+    gaps = []
+    negative = []
+    unmatched = 0
+    for batch, (start, end) in batches.items():
+        if batch in duplicates:
+            continue
+        if batch not in recorded:
+            unmatched += 1
+            continue
+        finish, tid, name, begin = recorded[batch]
+        cpu = bisect.bisect_right(starts, finish) - 1
+        gpu = bisect.bisect_right(starts, start) - 1
+        inside = min(cpu, gpu) >= 0 and max(start, finish) < frames[-1][2]
+        row = {"batch": batch, "thread": trace.name(tid), "tid": tid, "name": name,
+               "cpu_end_ms": finish / 1000, "gpu_start_ms": start / 1000,
+               "gap_ms": (start - finish) / 1000, "frame_shift": gpu - cpu if inside else None}
+        if start < finish:
+            row.update(cpu_start_ms=begin / 1000, gpu_end_ms=end / 1000, gpu_finished_before_cpu=end <= begin)
+            negative.append(row)
+        else:
+            gaps.append(row)
+    return {"matched": len(gaps) + len(negative), "gpu_only": unmatched,
+            "cpu_only": len(recorded.keys() - batches.keys()), "ambiguous": len(duplicates),
+            "negative": len(negative), "gpu_finished_before_cpu": sum(row["gpu_finished_before_cpu"] for row in negative),
+            "gaps": heapq.nlargest(top, gaps, key=lambda row: row["gap_ms"]),
+            "negative_gaps": heapq.nsmallest(top, negative, key=lambda row: row["gap_ms"])}
+
+
 def frame_diagnostics(trace, end, budget, top):
     frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
     if not frames:
         raise ValueError("--budget-ms needs at least one positive frame interval")
     return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
-            **concurrency_times(trace, frames, budget, top)}
+            **concurrency_times(trace, frames, budget, top), "batches": batch_delays(trace, frames, top)}
 
 
 def diagnostic_markdown(report):
+    batches = report["batches"]
     lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
              f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
              "Only retained slices are measured. Gaps do not establish idle time.", ""]
@@ -1038,14 +1080,29 @@ def diagnostic_markdown(report):
          ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
         ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms")),
         ("Wait time by concurrent activity (GPU takes priority)", report["waits"],
-         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms"))]
+         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms")),
+        ("Nonnegative gaps from last tagged CPU slice end to GPU batch start", batches["gaps"],
+         ("batch", "thread", "tid", "name", "cpu_end_ms", "gpu_start_ms", "gap_ms", "frame_shift")),
+        ("Negative gaps by magnitude (check CPU tags)", batches["negative_gaps"],
+         ("batch", "thread", "tid", "name", "cpu_start_ms", "cpu_end_ms", "gpu_start_ms", "gpu_end_ms",
+          "gap_ms", "frame_shift", "gpu_finished_before_cpu"))]
     for title, rows, fields in sections:
         lines.extend(["", f"### {title}", ""])
+        if rows is batches["gaps"]:
+            lines.extend([f"Matched IDs: {batches['matched']}. Negative gaps: {batches['negative']}. "
+                          f"CPU-only IDs: {batches['cpu_only']}. Unique GPU-only IDs: {batches['gpu_only']}. "
+                          f"Duplicate GPU IDs: {batches['ambiguous']}.",
+                          "CPU tags can persist across scopes. Gaps do not measure submission latency.", ""])
+        if rows is batches["negative_gaps"]:
+            lines.extend(["The GPU started before the last tagged CPU slice ended. "
+                          f"In {batches['gpu_finished_before_cpu']} of {batches['negative']} cases the GPU had "
+                          "already finished when that slice began.", ""])
         if rows:
             lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
                           "|" + "---|" * len(fields)])
             for row in rows:
-                values = [row[field] for field in fields]
+                values = [json.dumps(row[field], ensure_ascii=False) if field == "batch" else row[field]
+                          for field in fields]
                 lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
                                                else table_cell(value) for value in values) + " |")
         else:
@@ -1073,7 +1130,7 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
-    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame budget overruns")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame overruns, exclusive costs, overlap, waits and batch gaps")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
     if options.budget_ms is not None and interval_input:
