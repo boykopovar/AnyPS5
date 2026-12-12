@@ -81,7 +81,13 @@ produce no build outputs. A regular expression that matches no tests is an error
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
-CTest can add fixtures when it runs the selection.
+`executable_outputs` lists distinct build outputs recorded as the selected tests' executables. It omits
+scripts without a build executable and does not list every argument or fixture target. CTest can add fixtures
+when it runs the selection. Use `targets` on the configured tree to resolve a test regex before building.
+`paths_without_exact_match` lists changed paths absent from selected executable inputs, command arguments
+and registration files, even when a directory fallback selects tests. Both fields are null for a full run.
+Use repository-relative Git paths with forward slashes. Review unmatched paths against the wider component
+and check the graph's configuration and age. An exact input match does not establish behavioral coverage.
 
 [`tools/build_changed_guest_tests.py`](../../tools/build_changed_guest_tests.py) builds and runs the guest and host-only `core/libs` tests that a change touches, from the build directory and an optional changed-paths argument; `--output-log` writes its log to a file. [`tools/build_mingw_host_only_tests.py`](../../tools/build_mingw_host_only_tests.py) builds the `core/libs` test executables that do not link guest libc. It prints the executables it selects, and `--list-only` stops there without building them.
 
