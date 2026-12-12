@@ -372,6 +372,7 @@ struct Ngs2SamplerShape {
     std::uintptr_t lastUserData;
     bool decodePending;
     std::uint32_t tailBytes;
+    bool pcmStarted = false;
 };
 
 static bool IsAddBlocks(const Ngs2Voice& voice, std::uint32_t id) {
@@ -405,9 +406,13 @@ void Ngs2PublishBlockQueue(Ngs2Voice& voice) {
 
 static Ngs2SamplerShape CurrentShape(const Ngs2Voice& voice) {
     const bool jobs = voice.rack->system != nullptr && voice.rack->system->jobsExecuting;
+    const bool rendering = jobs || (voice.rack->system != nullptr && voice.rack->system->processingVoices);
+    const auto count = std::atomic_ref<std::uint32_t>(voice.queuedBlocks).load(std::memory_order_acquire);
+    const bool pcmStarted = voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
+                            (rendering ? count != 0 : !voice.blocks.empty() && voice.blocks.front().started);
     return {voice.channels, voice.waveformType, {voice.atrac9.frameSamples, voice.atrac9.framesInSuperframe, voice.atrac9.superframeBytes},
-            std::atomic_ref<std::uint32_t>(voice.queuedBlocks).load(std::memory_order_acquire), voice.acceptsBlocks, voice.queuedTailEnd, voice.queuedTailUserData,
-            jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes};
+            count, voice.acceptsBlocks, voice.queuedTailEnd, voice.queuedTailUserData,
+            jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes, pcmStarted};
 }
 
 static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& blocks, std::uint32_t maxBlocks) {
@@ -432,6 +437,7 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
         lastUserData = block.user_data;
     }
     if (size > std::max(1u, maxBlocks)) return false;
+    if (reset && (size == 0 || (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) != 0)) shape.pcmStarted = false;
     shape.blocks = size;
     shape.accepts = (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE) != 0;
     shape.end = end;
@@ -440,7 +446,7 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
     return true;
 }
 
-static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param, std::uint32_t index, std::size_t frameBytes) {
+static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param, std::uint32_t index, std::size_t frameBytes, bool preservePcm) {
     const auto& block = param.blocks[index];
     if (block.num_repeats <= 1 || block.num_skip_samples != 0 || block.data_size < frameBytes || block.data_size % frameBytes != 0) return false;
     const auto nonempty = [](const Ngs2WaveformBlock& entry) { return entry.num_samples != 0 || entry.data_size != 0; };
@@ -452,6 +458,7 @@ static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param,
         });
     }
     if (PS4_LIBRARY || next == end || next->num_samples == 0 || next->data_size % frameBytes != 0) return false;
+    if (preservePcm && std::none_of(param.blocks, param.blocks + index, nonempty)) return false;
     const auto nextSamples = static_cast<std::uint64_t>(next->num_skip_samples) + next->num_samples;
     const auto frames = block.data_size / frameBytes;
     const auto passes = 1 + (block.num_samples - 1) / frames;
@@ -495,7 +502,7 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
         const bool streaming = block.num_samples != 0 && bytes > block.data_size && streamablePcm &&
                                block.num_skip_samples == 0 && block.num_repeats == 0 && block.data_size >= frameBytes && block.data_size % frameBytes == 0;
         const bool compressedStream = atrac9 && accepts && block.num_repeats == 0;
-        const bool loopsPastData = !compressed && bytes > block.data_size && CanLoopPcmPastData(param, i, frameBytes);
+        const bool loopsPastData = !compressed && bytes > block.data_size && CanLoopPcmPastData(param, i, frameBytes, reset && shape.pcmStarted);
         if (block.num_samples == 0 || (bytes > block.data_size && !streaming && !compressedStream && !loopsPastData)) {
             throw std::invalid_argument("NGS2: waveform block " + std::to_string(i) + " does not fit its data");
         }

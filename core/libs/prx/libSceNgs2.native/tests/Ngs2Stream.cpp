@@ -341,6 +341,42 @@ static void TestFinitePcmWrap(std::uint32_t frames, std::uint32_t samples, std::
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
+static void TestFinitePcmWrapReset() {
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+    const auto voice = RackVoice(rack, 0);
+    const Ngs2SamplerVoiceSetupParam setup{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}};
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, setup);
+    Patch(voice, master);
+    std::int16_t pcm[2000];
+    for (std::uint32_t i = 0; i < 2000; ++i) pcm[i] = static_cast<std::int16_t>(1024 + i);
+    AddBlock(voice, pcm, sizeof(pcm), 1000, 0);
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+    RenderF32(system, 2);
+
+    const std::int16_t replacement[400]{};
+    const Ngs2WaveformBlock blocks[] = {{}, {0, 400, 2, 0, 200, 0, 101}, {400, 400, 0, 0, 100, 0, 202}};
+    const auto reset = [&](uintptr_t target, std::uint32_t first) {
+        Control(target, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+            Ngs2SamplerVoiceWaveformBlocksParam{{}, replacement, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 3 - first, blocks + first});
+    };
+    const auto fresh = RackVoice(rack, 1);
+    Control(fresh, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, setup);
+    reset(fresh, 1);
+    for (std::uint32_t first : {1u, 0u}) {
+        Require(Throws([&] { reset(voice, first); }));
+        const auto state = SamplerState(voice);
+        Require(state.num_decoded_samples == Grain && state.decoded_data_size == 4 * Grain);
+        Require(state.waveform_data == pcm + 2 * Grain);
+    }
+    const auto out = RenderF32(system, 2);
+    for (std::uint32_t i = 0; i < out.size(); ++i) Require(out[i] == pcm[2 * (Grain - 3) + i] / 32768.0f);
+    const auto state = SamplerState(voice);
+    Require(state.num_decoded_samples == 2 * Grain && state.waveform_data == pcm + 4 * Grain);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestFinitePcmWrapBounds() {
     const auto system = CreateSystem();
     const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
@@ -665,6 +701,7 @@ int main() {
     TestFinitePcmWrap(100, 200, 2, order);
     TestFinitePcmWrap(3, 5, 4, {0, 1, 2, 0, 1, 0, 1, 2, 0, 1});
     TestFinitePcmWrapBounds();
+    TestFinitePcmWrapReset();
     TestStreamEndsAtDeclaredSamples();
     TestStreamClosedBeforeDeclaredSamples();
     TestStreamRejections();
