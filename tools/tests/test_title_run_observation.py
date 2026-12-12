@@ -1,4 +1,5 @@
 import concurrent.futures
+import contextlib
 import itertools
 import json
 import os
@@ -99,10 +100,18 @@ class ShortObservationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             executable = root / "runtime"
-            executable.write_text("#!" + sys.executable + "\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+            executable.write_text("#!" + sys.executable + "\nimport time\ntime.sleep(5)\n", encoding="utf-8")
             executable.chmod(0o700)
-            clock = itertools.chain([0.0], itertools.repeat(19.96))
-            with patch.object(title_run.time, "monotonic", side_effect=lambda: next(clock)):
+            running = title_run.running
+
+            @contextlib.contextmanager
+            def measured_run(*args, **kwargs):
+                with running(*args, **kwargs) as session:
+                    clock = itertools.chain([0.0], itertools.repeat(19.96))
+                    with patch.object(title_run.time, "monotonic", side_effect=clock):
+                        yield session
+
+            with patch.object(title_run, "running", measured_run):
                 result = title_run.run_title(executable, root, root / "run", 19, {})
             self.assertEqual(result["seconds"], 20.0)
             self.assertEqual(result["outcome"], "incomplete")
