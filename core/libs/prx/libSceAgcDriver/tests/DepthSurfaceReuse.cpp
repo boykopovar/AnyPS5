@@ -1706,6 +1706,34 @@ void RunDepthSurfaceReuseTests() {
     ClearDepthSurfaces(context.device);
 }
 
+bool CountsTestAllocations() {
+#if defined(__GLIBC__) || defined(APS5_AGC_ALLOCATION_COUNT)
+    return true;
+#else
+    return false;
+#endif
+}
+
+void BeginTestAllocationCount() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    BeginAllocationCount_nid_no_patch();
+#elif defined(__GLIBC__)
+    countedAllocations = 0;
+    countingAllocations = true;
+#endif
+}
+
+std::size_t EndTestAllocationCount() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    return EndAllocationCount_nid_no_patch();
+#elif defined(__GLIBC__)
+    countingAllocations = false;
+    return countedAllocations;
+#else
+    return 0;
+#endif
+}
+
 #ifdef __GLIBC__
 void* operator new(std::size_t bytes) {
     if (countingAllocations) ++countedAllocations;

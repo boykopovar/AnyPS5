@@ -38,5 +38,8 @@ void RunDepthSurfaceReuseTests();
 void RunGuestSamplerResourceTests();
 void RunLastRecordIndicesTests();
 void RunTextureDetilerTests(const AgcDriver::Graphics::Context& context, const TextureDetilerTestAccess& access);
+bool CountsTestAllocations();
+void BeginTestAllocationCount();
+std::size_t EndTestAllocationCount();
 
 #endif

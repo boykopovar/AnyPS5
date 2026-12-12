@@ -8975,6 +8975,31 @@ void descriptorRecycleTests() {
     }
     Require(mock.live == 0, "the recycling descriptor cache leaked a pool or layout");
     mock = MockVulkan{};
+    {
+        DescriptorCache cache(context);
+        const VkDescriptorSetLayoutBinding item{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const std::array<std::uint32_t, 4> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+        const auto layout = cache.Layout(key, std::span(&item, 1));
+        const std::array<VkDescriptorPoolSize, 1> fitting{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        auto single = cache.AllocateRewritten(layout, fitting);
+        const auto set = single.set;
+        for (std::uint32_t warm = 0; warm != 2u; ++warm) {
+            cache.Recycle(layout, std::move(single));
+            single = cache.AllocateRewritten(layout, fitting);
+        }
+        const auto sets = cache.Counters().sets;
+        BeginTestAllocationCount();
+        for (std::uint32_t cycle = 0; cycle != 16u; ++cycle) {
+            cache.Recycle(layout, std::move(single));
+            single = cache.AllocateRewritten(layout, fitting);
+        }
+        const auto allocations = EndTestAllocationCount();
+        Require(single.set == set && cache.Counters().sets == sets && cache.Counters().recycledSets == 0, "a single retired chain set was not taken back on each warmed cycle");
+        Require(!CountsTestAllocations() || allocations == 0, "16 warmed take and return cycles of a single chain set allocated " + std::to_string(allocations) + " times: the recycle entry or its key's bucket was not reused");
+        cache.Free(single);
+    }
+    Require(mock.live == 0, "the single-set recycling test leaked a pool or layout");
+    mock = MockVulkan{};
     mock.deferFences = true;
     {
         DescriptorCache cache(context);
