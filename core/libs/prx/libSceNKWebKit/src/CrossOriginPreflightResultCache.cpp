@@ -181,6 +181,7 @@
 #include "prx/libSceIcu/Properties.hpp"
 
 #include <algorithm>
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -188,10 +189,8 @@
 #include <deque>
 #include <initializer_list>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -238,17 +237,19 @@ struct PlannedRelease {
 struct PreparedTable {
     void* metadataToFree{nullptr};
     std::vector<StringImpl*> entriesToRelease;
-    std::set<std::u16string> values;
+    std::vector<std::u16string> values;
 };
 
 struct CopiedCommonHeader {
     HTTPHeaderName key{};
-    std::u16string value;
+    std::size_t valueOffset{0};
+    std::size_t valueLength{0};
 };
 
 struct CopiedUncommonHeader {
     bool hasKey{false};
-    std::u16string key;
+    std::size_t keyOffset{0};
+    std::size_t keyLength{0};
 };
 
 void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char* function) {
@@ -268,28 +269,90 @@ T ReadGuestValue(const void* pointer, const char* function) {
     return value;
 }
 
-std::u16string ReadGuestStringUnits(const StringImpl* impl, const char* function) {
-    if (!impl) return {};
-    const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
-    if (!header.length) return {};
+bool ValidateAndMeasureGuestString(const StringImpl* impl, const char* function, StringImpl& header, std::size_t& byteLength) {
+    if (!impl) return false;
+    header = ReadGuestValue<StringImpl>(impl, function);
+    if (!header.length) return false;
     if (!header.data) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     const bool is8Bit = (header.hashAndFlags & kStringImplFlag8Bit) != 0;
     const std::size_t unitSize = is8Bit ? 1u : sizeof(char16_t);
     if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    const std::size_t byteLength = static_cast<std::size_t>(header.length) * unitSize;
+    byteLength = static_cast<std::size_t>(header.length) * unitSize;
     RequireReadableGuestBytes(header.data, byteLength, function);
-    std::u16string text(header.length, u'\0');
-    if (is8Bit) {
-        std::vector<unsigned char> raw(header.length);
-        if (!GuestCopyIn_nid_no_patch(raw.data(), header.data, byteLength))
+    return true;
+}
+
+void CopyGuestStringUnits(const StringImpl& header, std::size_t byteLength, const char* function, char16_t* dst) {
+    if ((header.hashAndFlags & kStringImplFlag8Bit) != 0) {
+        std::array<unsigned char, 256> stackRaw;
+        std::vector<unsigned char> heapRaw;
+        unsigned char* raw = stackRaw.data();
+        if (header.length > stackRaw.size()) {
+            heapRaw.resize(header.length);
+            raw = heapRaw.data();
+        }
+        if (!GuestCopyIn_nid_no_patch(raw, header.data, byteLength))
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-        for (unsigned index = 0; index < header.length; ++index) text[index] = raw[index];
-    } else {
-        if (!GuestCopyIn_nid_no_patch(text.data(), header.data, byteLength))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+        for (unsigned index = 0; index < header.length; ++index) dst[index] = raw[index];
+        return;
     }
+    if (!GuestCopyIn_nid_no_patch(dst, header.data, byteLength))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+struct HeaderTextArena {
+    std::array<char16_t, 512> stack{};
+    std::vector<char16_t> heap;
+    std::size_t size{0};
+
+    std::pair<std::size_t, std::size_t> AppendGuest(const StringImpl* impl, const char* function) {
+        StringImpl header{};
+        std::size_t byteLength = 0;
+        if (!ValidateAndMeasureGuestString(impl, function, header, byteLength)) return {0, 0};
+        const std::size_t offset = size;
+        char16_t* dst = nullptr;
+        if (heap.empty() && offset + header.length <= stack.size()) {
+            dst = stack.data() + offset;
+        } else {
+            if (heap.empty() && offset != 0) heap.assign(stack.data(), stack.data() + offset);
+            heap.resize(offset + header.length);
+            dst = heap.data() + offset;
+        }
+        CopyGuestStringUnits(header, byteLength, function, dst);
+        size = offset + header.length;
+        return {offset, header.length};
+    }
+
+    std::u16string_view View(std::size_t offset, std::size_t length) const {
+        const char16_t* base = heap.empty() ? stack.data() : heap.data();
+        return std::u16string_view(base + offset, length);
+    }
+};
+
+std::u16string ReadGuestStringUnits(const StringImpl* impl, const char* function) {
+    StringImpl header{};
+    std::size_t byteLength = 0;
+    if (!ValidateAndMeasureGuestString(impl, function, header, byteLength)) return {};
+    std::u16string text(header.length, u'\0');
+    CopyGuestStringUnits(header, byteLength, function, text.data());
     return text;
+}
+
+template <typename Fn>
+auto WithReadGuestUnits(const StringImpl* impl, const char* function, Fn&& fn) {
+    StringImpl header{};
+    std::size_t byteLength = 0;
+    if (!ValidateAndMeasureGuestString(impl, function, header, byteLength)) return fn(std::u16string_view{});
+    constexpr std::size_t kStackUnits = 256;
+    if (header.length <= kStackUnits) {
+        std::array<char16_t, kStackUnits> units;
+        CopyGuestStringUnits(header, byteLength, function, units.data());
+        return fn(std::u16string_view(units.data(), header.length));
+    }
+    std::u16string text(header.length, u'\0');
+    CopyGuestStringUnits(header, byteLength, function, text.data());
+    return fn(std::u16string_view(text));
 }
 
 struct GuestAllocationHeader {
@@ -359,8 +422,63 @@ struct Key {
 
 struct Cache {
     bool hasTable = false;
-    std::map<Key, std::unique_ptr<Item>> entries;
+    std::vector<std::pair<Key, std::unique_ptr<Item>>> entries;
 };
+
+template <typename Fn>
+auto WithUnits(const StringImpl* impl, bool foldCase, Fn&& fn) {
+    const StringView view = NKWebKit::WtfAbi::ViewOf(impl);
+    constexpr std::size_t kStackUnits = 256;
+    if (view.length <= kStackUnits) {
+        std::array<char16_t, kStackUnits> buffer;
+        for (unsigned index = 0; index < view.length; ++index) {
+            char16_t unit = NKWebKit::WtfAbi::CodeUnitAt(view, index);
+            if (foldCase && unit >= u'A' && unit <= u'Z') unit = static_cast<char16_t>(unit + (u'a' - u'A'));
+            buffer[index] = unit;
+        }
+        return fn(std::u16string_view(buffer.data(), view.length));
+    }
+    std::u16string text(view.length, u'\0');
+    for (unsigned index = 0; index < view.length; ++index) {
+        char16_t unit = NKWebKit::WtfAbi::CodeUnitAt(view, index);
+        if (foldCase && unit >= u'A' && unit <= u'Z') unit = static_cast<char16_t>(unit + (u'a' - u'A'));
+        text[index] = unit;
+    }
+    return fn(std::u16string_view(text));
+}
+
+auto FindCacheEntry(std::vector<std::pair<Key, std::unique_ptr<Item>>>& entries, std::u16string_view origin, std::u16string_view url) {
+    return std::lower_bound(entries.begin(), entries.end(), std::pair<std::u16string_view, std::u16string_view>{origin, url},
+        [](const auto& entry, const auto& key) {
+            if (entry.first.origin != key.first) return std::u16string_view(entry.first.origin) < key.first;
+            return std::u16string_view(entry.first.url) < key.second;
+        });
+}
+
+constexpr std::array<bool, 128> MakeAsciiTable(std::u16string_view chars, bool includeAlnum) {
+    std::array<bool, 128> table{};
+    if (includeAlnum) {
+        for (unsigned char c = '0'; c <= '9'; ++c) table[c] = true;
+        for (unsigned char c = 'A'; c <= 'Z'; ++c) table[c] = true;
+        for (unsigned char c = 'a'; c <= 'z'; ++c) table[c] = true;
+    }
+    for (const char16_t c : chars) {
+        if (c < table.size()) table[static_cast<std::size_t>(c)] = true;
+    }
+    return table;
+}
+
+constexpr std::array<bool, 128> kTokenCharTable = MakeAsciiTable(u"!#$%&'*+-.^_`|~", true);
+constexpr std::array<bool, 128> kDelimiterTable = MakeAsciiTable(u"(),/:;<=>?@[\\]{}\"", false);
+constexpr std::array<bool, 128> kValidLanguageCharTable = MakeAsciiTable(u" *,-.;=", true);
+constexpr std::array<bool, 128> kUnsafeHeaderByteTable = [] {
+    auto table = MakeAsciiTable(u"\"():<>?@[\\]{}", false);
+    for (std::size_t c = 0; c < 0x20; ++c) {
+        if (c != '\t') table[c] = true;
+    }
+    table[0x7F] = true;
+    return table;
+}();
 
 CrossOriginPreflightResultCache instance{};
 
@@ -426,11 +544,11 @@ bool IsHTTPSpace(char16_t c) {
 }
 
 bool IsTokenCharacter(char16_t c) {
-    return IsASCIIAlphanumeric(c) || (c && std::u16string_view(u"!#$%&'*+-.^_`|~").find(c) != std::u16string_view::npos);
+    return c < kTokenCharTable.size() && kTokenCharTable[c];
 }
 
 bool IsDelimiter(char16_t c) {
-    return c && std::u16string_view(u"(),/:;<=>?@[\\]{}\"").find(c) != std::u16string_view::npos;
+    return c < kDelimiterTable.size() && kDelimiterTable[c];
 }
 
 bool IsValidHTTPToken(std::u16string_view value) {
@@ -462,27 +580,30 @@ std::optional<unsigned> ToUIntStrict(const String& value) {
     return result;
 }
 
-bool AddToAllowList(const std::u16string& text, std::size_t start, std::size_t end, bool foldCase, std::set<std::u16string>& set) {
+bool AddToAllowList(const std::u16string& text, std::size_t start, std::size_t end, bool foldCase, std::vector<std::u16string>& list) {
     while (start <= end && IsHTTPSpace(text[start])) ++start;
     if (start > end) return true;
     while (end && IsHTTPSpace(text[end])) --end;
     std::u16string token = text.substr(start, end - start + 1);
     if (!IsValidHTTPToken(token)) return false;
-    set.insert(foldCase ? LowerASCII(std::move(token)) : std::move(token));
+    list.push_back(foldCase ? LowerASCII(std::move(token)) : std::move(token));
     return true;
 }
 
-std::optional<std::set<std::u16string>> ParseAllowList(const String& value, bool foldCase) {
+std::optional<std::vector<std::u16string>> ParseAllowList(const String& value, bool foldCase) {
     const std::u16string text = Units(value.impl);
-    std::set<std::u16string> set;
+    std::vector<std::u16string> list;
     std::size_t start = 0;
     std::size_t end = 0;
     while ((end = text.find(u',', start)) != std::u16string::npos) {
-        if (start != end && !AddToAllowList(text, start, end - 1, foldCase, set)) return std::nullopt;
+        if (start != end && !AddToAllowList(text, start, end - 1, foldCase, list)) return std::nullopt;
         start = end + 1;
     }
-    if (start != text.size() && !AddToAllowList(text, start, text.size() - 1, foldCase, set)) return std::nullopt;
-    return set;
+    if (start != text.size() && !AddToAllowList(text, start, text.size() - 1, foldCase, list)) return std::nullopt;
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+    if (list.capacity() > list.size() * 2) list.shrink_to_fit();
+    return list;
 }
 
 bool IsValidAcceptHeaderValue(std::u16string_view value) {
@@ -496,16 +617,14 @@ bool IsValidAcceptHeaderValue(std::u16string_view value) {
 
 bool IsValidLanguageHeaderValue(std::u16string_view value) {
     for (const char16_t c : value) {
-        if (IsASCIIAlphanumeric(c) || (c && std::u16string_view(u" *,-.;=").find(c) != std::u16string_view::npos)) continue;
-        return false;
+        if (c >= kValidLanguageCharTable.size() || !kValidLanguageCharTable[c]) return false;
     }
     return true;
 }
 
 bool ContainsCORSUnsafeRequestHeaderBytes(std::u16string_view value) {
     for (const char16_t c : value) {
-        if ((c < 0x20 && c != u'\t') || c == 0x7F || (c && std::u16string_view(u"\"():<>?@[\\]{}").find(c) != std::u16string_view::npos))
-            return true;
+        if (c < kUnsafeHeaderByteTable.size() && kUnsafeHeaderByteTable[c]) return true;
     }
     return false;
 }
@@ -542,7 +661,9 @@ bool IsCrossOriginSafeRequestHeaderValue(HTTPHeaderName name, std::u16string_vie
 }
 
 bool IsCrossOriginSafeRequestHeader(HTTPHeaderName name, const String& header) {
-    return IsCrossOriginSafeRequestHeaderValue(name, Units(header.impl));
+    return WithUnits(header.impl, false, [&](std::u16string_view value) {
+        return IsCrossOriginSafeRequestHeaderValue(name, value);
+    });
 }
 
 template<class TEntry>
@@ -551,21 +672,54 @@ void Validate(const HeaderVector<TEntry>& vector) {
     if (vector.size && !vector.buffer) throw std::invalid_argument("null WebCore::HTTPHeaderMap vector storage");
 }
 
-bool Contains(const std::set<std::u16string>& set, bool hasTable, const StringImpl* key, bool foldCase) {
+bool ContainsSorted(const std::vector<std::u16string>& list, std::u16string_view key) {
+    return std::binary_search(list.begin(), list.end(), key,
+        [](const auto& a, const auto& b) { return std::u16string_view(a) < std::u16string_view(b); });
+}
+
+bool ContainsLowerSorted(const std::vector<std::u16string>& list, std::u16string_view key) {
+    constexpr std::size_t kStackUnits = 256;
+    if (key.size() <= kStackUnits) {
+        std::array<char16_t, kStackUnits> buffer;
+        for (std::size_t i = 0; i < key.size(); ++i) {
+            char16_t unit = key[i];
+            if (unit >= u'A' && unit <= u'Z') unit = static_cast<char16_t>(unit + (u'a' - u'A'));
+            buffer[i] = unit;
+        }
+        return ContainsSorted(list, std::u16string_view(buffer.data(), key.size()));
+    }
+    return ContainsSorted(list, LowerASCII(std::u16string(key)));
+}
+
+bool ContainsCommonHeaderSorted(const std::vector<std::u16string>& list, std::string_view name) {
+    std::array<char16_t, 64> lowerName;
+    if (name.size() <= lowerName.size()) {
+        for (std::size_t i = 0; i < name.size(); ++i) {
+            char c = name[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            lowerName[i] = static_cast<unsigned char>(c);
+        }
+        return ContainsSorted(list, std::u16string_view(lowerName.data(), name.size()));
+    }
+    return ContainsSorted(list, LowerASCII(std::u16string(name.begin(), name.end())));
+}
+
+bool Contains(const std::vector<std::u16string>& list, bool hasTable, const StringImpl* key, bool foldCase) {
     if (!hasTable) return false;
     if (!key) throw std::invalid_argument("null WTF::String looked up in a WebCore::CrossOriginPreflightResultCacheItem set");
-    return set.contains(foldCase ? LowerASCII(Units(key)) : Units(key));
+    return WithUnits(key, foldCase, [&](std::u16string_view text) { return ContainsSorted(list, text); });
 }
 
 bool AllowsCrossOriginMethod(const Item& item, const String& method, StoredCredentialsPolicy storedCredentialsPolicy) {
     if (Contains(item.methods, item.hasMethodsTable, method.impl, false)) return true;
-    if (item.methods.contains(u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use) return true;
-    const std::u16string text = Units(method.impl);
-    return text == u"GET" || text == u"HEAD" || text == u"POST";
+    if (ContainsSorted(item.methods, u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use) return true;
+    return WithUnits(method.impl, false, [](std::u16string_view text) {
+        return text == u"GET" || text == u"HEAD" || text == u"POST";
+    });
 }
 
 std::optional<String> ValidateCrossOriginHeaders(const Item& item, const HTTPHeaderMap& requestHeaders, StoredCredentialsPolicy storedCredentialsPolicy) {
-    const bool validWildcard = item.headers.contains(u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use;
+    const bool validWildcard = ContainsSorted(item.headers, u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use;
     Validate(requestHeaders.common);
     Validate(requestHeaders.uncommon);
     for (unsigned index = 0; index < requestHeaders.common.size; ++index) {
@@ -574,7 +728,7 @@ std::optional<String> ValidateCrossOriginHeaders(const Item& item, const HTTPHea
         if (nameIndex >= NKWebKit::HttpAbi::headerNames.size()) throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
         if (IsCrossOriginSafeRequestHeader(header.key, header.value)) continue;
         const std::string_view name(NKWebKit::HttpAbi::headerNames[nameIndex]);
-        if (!item.headers.contains(LowerASCII(std::u16string(name.begin(), name.end()))) && !validWildcard)
+        if (!validWildcard && !ContainsCommonHeaderSorted(item.headers, name))
             return String(_ZN3WTF10StringImpl6createEPKhj(reinterpret_cast<const unsigned char*>(name.data()), static_cast<unsigned>(name.size())));
     }
     for (unsigned index = 0; index < requestHeaders.uncommon.size; ++index) {
@@ -600,46 +754,59 @@ PreparedTable PrepareGuestTable(StringImpl** table, bool foldCase, const char* f
     if (__builtin_mul_overflow(tableSize, sizeof(StringImpl*), &slotBytes))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     RequireReadableGuestBytes(table, slotBytes, function);
-    std::vector<StringImpl*> slots(tableSize, nullptr);
-    if (slotBytes && !GuestCopyIn_nid_no_patch(slots.data(), table, slotBytes))
+    std::array<StringImpl*, 64> stackSlots{};
+    std::vector<StringImpl*> heapSlots;
+    StringImpl** slots = stackSlots.data();
+    if (tableSize > stackSlots.size()) {
+        heapSlots.assign(tableSize, nullptr);
+        slots = heapSlots.data();
+    }
+    if (slotBytes && !GuestCopyIn_nid_no_patch(slots, table, slotBytes))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    for (StringImpl* entry : slots) {
+    for (unsigned index = 0; index < tableSize; ++index) {
+        StringImpl* entry = slots[index];
         if (!entry || entry == reinterpret_cast<StringImpl*>(static_cast<std::intptr_t>(-1))) continue;
         std::u16string text = ReadGuestStringUnits(entry, function);
         PlanRelease(entry, function, planned, writeGuards);
-        result.values.insert(foldCase ? LowerASCII(std::move(text)) : std::move(text));
+        result.values.push_back(foldCase ? LowerASCII(std::move(text)) : std::move(text));
         result.entriesToRelease.push_back(entry);
     }
+    std::sort(result.values.begin(), result.values.end());
+    result.values.erase(std::unique(result.values.begin(), result.values.end()), result.values.end());
     result.metadataToFree = metadata;
     return result;
 }
 
 bool AllowsRequestFromCopied(
-    const Item& item, StoredCredentialsPolicy storedCredentialsPolicy, bool hasMethod, const std::u16string& methodText,
-    const std::vector<CopiedCommonHeader>& commonHeaders, const std::vector<CopiedUncommonHeader>& uncommonHeaders) {
+    const Item& item, StoredCredentialsPolicy storedCredentialsPolicy, bool hasMethod, std::u16string_view methodText,
+    const CopiedCommonHeader* commonHeaders, std::size_t commonCount,
+    const CopiedUncommonHeader* uncommonHeaders, std::size_t uncommonCount,
+    const HeaderTextArena& arena) {
     if (item.absoluteExpiryTime < _ZN3WTF13MonotonicTime3nowEv().m_value) return false;
     if (storedCredentialsPolicy == StoredCredentialsPolicy::Use && item.storedCredentialsPolicy == StoredCredentialsPolicy::DoNotUse) return false;
     bool methodAllowed = false;
     if (item.hasMethodsTable) {
         if (!hasMethod) throw std::invalid_argument("null WTF::String looked up in a WebCore::CrossOriginPreflightResultCacheItem set");
-        methodAllowed = item.methods.contains(methodText);
+        methodAllowed = ContainsSorted(item.methods, methodText);
     }
-    if (!methodAllowed && item.methods.contains(u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use) methodAllowed = true;
+    if (!methodAllowed && ContainsSorted(item.methods, u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use) methodAllowed = true;
     if (!methodAllowed) methodAllowed = methodText == u"GET" || methodText == u"HEAD" || methodText == u"POST";
     if (!methodAllowed) return false;
 
-    const bool validWildcard = item.headers.contains(u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use;
-    for (const auto& header : commonHeaders) {
-        if (IsCrossOriginSafeRequestHeaderValue(header.key, header.value)) continue;
+    const bool validWildcard = ContainsSorted(item.headers, u"*") && storedCredentialsPolicy != StoredCredentialsPolicy::Use;
+    for (std::size_t i = 0; i < commonCount; ++i) {
+        const auto& header = commonHeaders[i];
+        if (IsCrossOriginSafeRequestHeaderValue(header.key, arena.View(header.valueOffset, header.valueLength))) continue;
         const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(header.key));
         const std::string_view name(NKWebKit::HttpAbi::headerNames[nameIndex]);
-        if (!item.headers.contains(LowerASCII(std::u16string(name.begin(), name.end()))) && !validWildcard) return false;
+        if (!validWildcard && !ContainsCommonHeaderSorted(item.headers, name)) return false;
     }
-    for (const auto& header : uncommonHeaders) {
+    for (std::size_t i = 0; i < uncommonCount; ++i) {
+        const auto& header = uncommonHeaders[i];
         bool found = false;
         if (item.hasHeadersTable) {
             if (!header.hasKey) throw std::invalid_argument("null WTF::String looked up in a WebCore::CrossOriginPreflightResultCacheItem set");
-            found = item.headers.contains(LowerASCII(header.key));
+            found = ContainsLowerSorted(item.headers, arena.View(header.keyOffset, header.keyLength));
         }
         if (!found && !validWildcard) return false;
     }
@@ -732,7 +899,13 @@ void NKWebKit::PreflightCache::Append(const String& origin, const URL& url, std:
     if (!url.impl) throw std::invalid_argument("null URL string for WebCore::CrossOriginPreflightResultCache");
     Cache& cache = State();
     cache.hasTable = true;
-    cache.entries[Key{Units(origin.impl), Units(url.impl)}] = std::move(item);
+    Key key{Units(origin.impl), Units(url.impl)};
+    const auto it = FindCacheEntry(cache.entries, key.origin, key.url);
+    if (it != cache.entries.end() && it->first == key) {
+        it->second = std::move(item);
+        return;
+    }
+    cache.entries.emplace(it, std::move(key), std::move(item));
 }
 
 String NKWebKit::PreflightCache::UnsafeRequestHeaderNames(const HTTPHeaderMap& requestHeaders) {
@@ -789,7 +962,12 @@ void APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF
 
     if (!guestPtr) {
         Cache& cache = State();
-        cache.entries[Key{std::move(originText), std::move(urlText)}] = nullptr;
+        const auto it = FindCacheEntry(cache.entries, originText, urlText);
+        if (it != cache.entries.end() && it->first.origin == originText && it->first.url == urlText) {
+            it->second.reset();
+        } else {
+            cache.entries.emplace(it, Key{std::move(originText), std::move(urlText)}, nullptr);
+        }
         cache.hasTable = true;
         return;
     }
@@ -809,13 +987,17 @@ void APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF
     item->headers = std::move(headersTable.values);
 
     Cache& cache = State();
-    auto [slot, inserted] = cache.entries.try_emplace(Key{std::move(originText), std::move(urlText)});
+    auto it = FindCacheEntry(cache.entries, originText, urlText);
+    const bool exists = it != cache.entries.end() && it->first.origin == originText && it->first.url == urlText;
+    if (!exists) {
+        it = cache.entries.emplace(it, Key{std::move(originText), std::move(urlText)}, nullptr);
+    }
     CrossOriginPreflightResultCacheItem* const nullItem = nullptr;
     if (!GuestCopyOut_nid_no_patch(preflightResult, &nullItem, sizeof(nullItem))) {
-        if (inserted) cache.entries.erase(slot);
+        if (!exists) cache.entries.erase(it);
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
-    slot->second = std::move(item);
+    it->second = std::move(item);
     cache.hasTable = true;
     for (StringImpl* entry : methodsTable.entriesToRelease) NKWebKit::WtfAbi::Release(entry);
     if (methodsTable.metadataToFree) _ZN3WTF8fastFreeEPv(methodsTable.metadataToFree);
@@ -831,69 +1013,99 @@ bool APS5_VABI _ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERK
     if (!origin || !method) throw std::invalid_argument("null WTF::String");
     if (!url) throw std::invalid_argument("null WTF::URL");
     if (!requestHeaders) throw std::invalid_argument("null WebCore::HTTPHeaderMap");
-    auto* const originImpl = ReadGuestValue<StringImpl*>(origin, __func__);
-    const URL urlLocal = ReadGuestValue<URL>(url, __func__);
-    auto* const methodImpl = ReadGuestValue<StringImpl*>(method, __func__);
-    const HTTPHeaderMap headersLocal = ReadGuestValue<HTTPHeaderMap>(requestHeaders, __func__);
+    const char* const caller = __func__;
+    auto* const originImpl = ReadGuestValue<StringImpl*>(origin, caller);
+    const URL urlLocal = ReadGuestValue<URL>(url, caller);
+    auto* const methodImpl = ReadGuestValue<StringImpl*>(method, caller);
+    const HTTPHeaderMap headersLocal = ReadGuestValue<HTTPHeaderMap>(requestHeaders, caller);
 
     Cache& cache = State();
     if (!cache.hasTable) return false;
     if (!originImpl) throw std::invalid_argument("null origin string for WebCore::CrossOriginPreflightResultCache");
     if (!urlLocal.impl) throw std::invalid_argument("null URL string for WebCore::CrossOriginPreflightResultCache");
-    const std::u16string originText = ReadGuestStringUnits(originImpl, __func__);
-    const std::u16string urlText = ReadGuestStringUnits(urlLocal.impl, __func__);
-    const auto entry = cache.entries.find(Key{originText, urlText});
-    if (entry == cache.entries.end()) return false;
-    if (!entry->second) throw std::invalid_argument("null WebCore::CrossOriginPreflightResultCacheItem in WebCore::CrossOriginPreflightResultCache");
+    return WithReadGuestUnits(originImpl, caller, [&](std::u16string_view originView) {
+        return WithReadGuestUnits(urlLocal.impl, caller, [&](std::u16string_view urlView) {
+            const auto entry = FindCacheEntry(cache.entries, originView, urlView);
+            if (entry == cache.entries.end() || entry->first.origin != originView || entry->first.url != urlView) return false;
+            if (!entry->second) throw std::invalid_argument("null WebCore::CrossOriginPreflightResultCacheItem in WebCore::CrossOriginPreflightResultCache");
 
-    const std::u16string methodText = ReadGuestStringUnits(methodImpl, __func__);
-    Validate(headersLocal.common);
-    Validate(headersLocal.uncommon);
-    std::size_t commonBytes = 0;
-    std::size_t uncommonBytes = 0;
-    if (__builtin_mul_overflow(headersLocal.common.size, sizeof(NKWebKit::HttpAbi::CommonHeader), &commonBytes) ||
-        __builtin_mul_overflow(headersLocal.uncommon.size, sizeof(NKWebKit::HttpAbi::UncommonHeader), &uncommonBytes))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    RequireReadableGuestBytes(headersLocal.common.buffer, commonBytes, __func__);
-    RequireReadableGuestBytes(headersLocal.uncommon.buffer, uncommonBytes, __func__);
+            return WithReadGuestUnits(methodImpl, caller, [&](std::u16string_view methodText) {
+                Validate(headersLocal.common);
+                Validate(headersLocal.uncommon);
+                std::size_t commonBytes = 0;
+                std::size_t uncommonBytes = 0;
+                if (__builtin_mul_overflow(headersLocal.common.size, sizeof(NKWebKit::HttpAbi::CommonHeader), &commonBytes) ||
+                    __builtin_mul_overflow(headersLocal.uncommon.size, sizeof(NKWebKit::HttpAbi::UncommonHeader), &uncommonBytes))
+                    NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+                RequireReadableGuestBytes(headersLocal.common.buffer, commonBytes, caller);
+                RequireReadableGuestBytes(headersLocal.uncommon.buffer, uncommonBytes, caller);
 
-    std::vector<CopiedCommonHeader> commonHeaders;
-    commonHeaders.reserve(headersLocal.common.size);
-    if (commonBytes) {
-        std::vector<unsigned char> raw(commonBytes);
-        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.common.buffer, commonBytes))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        for (unsigned index = 0; index < headersLocal.common.size; ++index) {
-            const unsigned char* base = raw.data() + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::CommonHeader);
-            HTTPHeaderName key{};
-            StringImpl* valueImpl = nullptr;
-            std::memcpy(&key, base + offsetof(NKWebKit::HttpAbi::CommonHeader, key), sizeof(key));
-            std::memcpy(&valueImpl, base + offsetof(NKWebKit::HttpAbi::CommonHeader, value), sizeof(valueImpl));
-            const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(key));
-            if (nameIndex >= NKWebKit::HttpAbi::headerNames.size())
-                throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
-            commonHeaders.push_back({key, ReadGuestStringUnits(valueImpl, __func__)});
-        }
-    }
+                HeaderTextArena arena;
+                std::array<CopiedCommonHeader, 16> stackCommon;
+                std::vector<CopiedCommonHeader> heapCommon;
+                CopiedCommonHeader* commonPtr = stackCommon.data();
+                if (headersLocal.common.size > stackCommon.size()) {
+                    heapCommon.resize(headersLocal.common.size);
+                    commonPtr = heapCommon.data();
+                }
+                if (commonBytes) {
+                    std::array<unsigned char, 512> stackRaw;
+                    std::vector<unsigned char> heapRaw;
+                    unsigned char* raw = stackRaw.data();
+                    if (commonBytes > stackRaw.size()) {
+                        heapRaw.resize(commonBytes);
+                        raw = heapRaw.data();
+                    }
+                    if (!GuestCopyIn_nid_no_patch(raw, headersLocal.common.buffer, commonBytes))
+                        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+                    for (unsigned index = 0; index < headersLocal.common.size; ++index) {
+                        const unsigned char* base = raw + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::CommonHeader);
+                        HTTPHeaderName key{};
+                        StringImpl* valueImpl = nullptr;
+                        std::memcpy(&key, base + offsetof(NKWebKit::HttpAbi::CommonHeader, key), sizeof(key));
+                        std::memcpy(&valueImpl, base + offsetof(NKWebKit::HttpAbi::CommonHeader, value), sizeof(valueImpl));
+                        const auto nameIndex = static_cast<std::size_t>(static_cast<std::uint32_t>(key));
+                        if (nameIndex >= NKWebKit::HttpAbi::headerNames.size())
+                            throw std::invalid_argument("unknown WebCore::HTTPHeaderName in a WebCore::HTTPHeaderMap");
+                        const auto [offset, len] = arena.AppendGuest(valueImpl, caller);
+                        commonPtr[index] = {key, offset, len};
+                    }
+                }
 
-    std::vector<CopiedUncommonHeader> uncommonHeaders;
-    uncommonHeaders.reserve(headersLocal.uncommon.size);
-    if (uncommonBytes) {
-        std::vector<unsigned char> raw(uncommonBytes);
-        if (!GuestCopyIn_nid_no_patch(raw.data(), headersLocal.uncommon.buffer, uncommonBytes))
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        for (unsigned index = 0; index < headersLocal.uncommon.size; ++index) {
-            const unsigned char* base = raw.data() + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::UncommonHeader);
-            StringImpl* keyImpl = nullptr;
-            std::memcpy(&keyImpl, base + offsetof(NKWebKit::HttpAbi::UncommonHeader, key), sizeof(keyImpl));
-            uncommonHeaders.push_back({keyImpl != nullptr, ReadGuestStringUnits(keyImpl, __func__)});
-        }
-    }
+                std::array<CopiedUncommonHeader, 16> stackUncommon;
+                std::vector<CopiedUncommonHeader> heapUncommon;
+                CopiedUncommonHeader* uncommonPtr = stackUncommon.data();
+                if (headersLocal.uncommon.size > stackUncommon.size()) {
+                    heapUncommon.resize(headersLocal.uncommon.size);
+                    uncommonPtr = heapUncommon.data();
+                }
+                if (uncommonBytes) {
+                    std::array<unsigned char, 512> stackRaw;
+                    std::vector<unsigned char> heapRaw;
+                    unsigned char* raw = stackRaw.data();
+                    if (uncommonBytes > stackRaw.size()) {
+                        heapRaw.resize(uncommonBytes);
+                        raw = heapRaw.data();
+                    }
+                    if (!GuestCopyIn_nid_no_patch(raw, headersLocal.uncommon.buffer, uncommonBytes))
+                        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+                    for (unsigned index = 0; index < headersLocal.uncommon.size; ++index) {
+                        const unsigned char* base = raw + static_cast<std::size_t>(index) * sizeof(NKWebKit::HttpAbi::UncommonHeader);
+                        StringImpl* keyImpl = nullptr;
+                        std::memcpy(&keyImpl, base + offsetof(NKWebKit::HttpAbi::UncommonHeader, key), sizeof(keyImpl));
+                        const auto [offset, len] = arena.AppendGuest(keyImpl, caller);
+                        uncommonPtr[index] = {keyImpl != nullptr, offset, len};
+                    }
+                }
 
-    if (AllowsRequestFromCopied(*entry->second, storedCredentialsPolicy, methodImpl != nullptr, methodText, commonHeaders, uncommonHeaders))
-        return true;
-    cache.entries.erase(entry);
-    return false;
+                if (AllowsRequestFromCopied(*entry->second, storedCredentialsPolicy, methodImpl != nullptr, methodText,
+                        commonPtr, headersLocal.common.size, uncommonPtr, headersLocal.uncommon.size, arena))
+                    return true;
+                cache.entries.erase(entry);
+                return false;
+            });
+        });
+    });
 }
 
 }
