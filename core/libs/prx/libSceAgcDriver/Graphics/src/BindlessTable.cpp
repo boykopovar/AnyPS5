@@ -46,11 +46,12 @@ std::uint32_t BindlessRingRecords() {
 }
 
 std::optional<std::string> BindlessUnsupported(const BindlessFeatureSupport& support) {
-    const std::array<std::pair<bool, const char*>, 9> required{{
+    const std::array<std::pair<bool, const char*>, 10> required{{
         {support.bufferDeviceAddress, "bufferDeviceAddress"},
         {support.nullDescriptor, "robustness2 nullDescriptor"},
         {support.runtimeDescriptorArray, "runtimeDescriptorArray"},
         {support.partiallyBound, "descriptorBindingPartiallyBound"},
+        {support.sampledDynamicIndexing, "shaderSampledImageArrayDynamicIndexing"},
         {support.sampledNonUniform, "shaderSampledImageArrayNonUniformIndexing"},
         {support.storageNonUniform, "shaderStorageImageArrayNonUniformIndexing"},
         {support.sampledUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind"},
@@ -112,7 +113,7 @@ std::uint32_t BindlessTable::Retire(const std::function<bool(const Key&, const D
     return dropped;
 }
 
-void BindlessTable::Publish(Recorder& recorder) {
+void BindlessTable::Publish(Recorder& recorder, bool exactSamplerLookup) {
     std::lock_guard lock(mutex);
     heap.Collect(recorder.CompletedThrough());
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
@@ -120,6 +121,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     const auto batch = recorder.OpenSerial();
     const bool discarded = std::exchange(republish, false);
     const bool assign = discarded || ring == nullptr || ringBatch != batch;
+    const bool changedMode = this->exactSamplerLookup != exactSamplerLookup;
     const bool grown = table == nullptr || keys.Buckets() != tableBuckets;
     const bool rebuilt = grown || discarded || keys.Rebuilt();
     const auto changed = keys.TakeChanged();
@@ -129,7 +131,7 @@ void BindlessTable::Publish(Recorder& recorder) {
         clear = std::exchange(rings->clearSeen, false);
     }
     ++totals.publications;
-    if (!assign && !rebuilt && changed.empty() && !clear) return;
+    if (!assign && !rebuilt && changed.empty() && !clear && !changedMode) return;
     if (discarded || discardBatch != batch) {
         batchClearedSeen = false;
         recorder.OnDiscard([this] {
@@ -160,7 +162,7 @@ void BindlessTable::Publish(Recorder& recorder) {
         std::memcpy(staging->Bytes().data(), words.data(), bytes);
         const VkBufferCopy region{0, 0, bytes};
         context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
-        recorder.Keep(std::move(staging));
+        recorder.Keep(std::move(staging), bytes);
         ++totals.uploads;
     } else {
         for (std::size_t first = 0; first < changed.size();) {
@@ -172,7 +174,7 @@ void BindlessTable::Publish(Recorder& recorder) {
             first = last + 1u;
         }
     }
-    if (assign || grown) {
+    if (assign || grown || changedMode) {
         if (assign) {
             {
                 std::lock_guard ringLock(rings->mutex);
@@ -203,7 +205,9 @@ void BindlessTable::Publish(Recorder& recorder) {
         fields[Abi::HeaderSeenLow] = static_cast<std::uint32_t>(seenAddress);
         fields[Abi::HeaderSeenHigh] = static_cast<std::uint32_t>(seenAddress >> 32u);
         fields[Abi::HeaderSeenSlots] = seenSlots;
+        fields[Abi::HeaderFlags] = exactSamplerLookup ? Abi::ExactSamplerLookup : 0u;
         context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), 0, sizeof(fields), fields.data());
+        this->exactSamplerLookup = exactSamplerLookup;
     }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
@@ -259,8 +263,9 @@ void BindlessTable::ForgetReportedMisses() {
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
     std::lock_guard lock(rings->mutex);
-    const auto misses = std::exchange(rings->misses, {});
-    return DistinctDeviceImageMisses(misses);
+    auto misses = DistinctDeviceImageMisses(rings->misses);
+    rings->misses.clear();
+    return misses;
 }
 
 BindlessTable::Counts BindlessTable::Totals() const {

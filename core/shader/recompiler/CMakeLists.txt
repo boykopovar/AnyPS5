@@ -315,6 +315,7 @@ function(add_shader_recompiler target runtimeTarget)
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
             PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
@@ -361,6 +362,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail

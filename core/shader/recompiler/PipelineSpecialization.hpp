@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 
 namespace ShaderRecompiler {
 
@@ -89,6 +90,21 @@ inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
 
 inline bool RuntimeBufferStride(bool compute) {
     static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return compute && enabled;
+}
+
+inline bool SwitchValueOn(const char* value) {
+    return value != nullptr && std::string_view(value) != "" && std::string_view(value) != "0";
+}
+
+inline bool SwitchOn(const char* name) {
+    return SwitchValueOn(std::getenv(name));
+}
+
+inline constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
+
+inline bool RuntimeDescriptorFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeDescriptorFieldsSwitch);
     return compute && enabled;
 }
 

@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ImageMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -621,10 +622,14 @@ void TestMultisampleDepthOwnership(Context context) {
     context.imageFormatProperties = sampledDepthProperties;
     Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a supported sampled MSAA format must retain attachment rendering without import eligibility");
     Require((lastImageUsage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0, "a native MSAA depth attachment must keep sampled usage off when the shadow path is available");
+    const auto released = ImageMemoryReleasedBytes();
     ClearDepthSurfaces(context.device);
+    Require(ImageMemoryReleasedBytes() - released == 65536u, "the native MSAA depth owner must carry and release the size of its allocation");
     const auto destroyed = imagesDestroyed;
     auto owner = std::make_shared<OwnedImage>(context, newHandle<VkImage>(), newHandle<VkDeviceMemory>());
+    owner->memoryBytes = 0x30000;
     auto texture = std::make_shared<Texture>(context, owner->image, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VkComponentMapping{}, VK_IMAGE_VIEW_TYPE_2D, 0, owner);
+    Require(texture->AllocationIdentity() == owner.get() && texture->RetainedBytes() == owner->memoryBytes, "a sampled view of a native depth image must report the allocation it retains");
     owner.reset();
     Require(imagesDestroyed == destroyed, "a depth image must stay alive while its sampled view is held");
     texture.reset();
@@ -696,6 +701,11 @@ void TestRetiredSurfaceRelease(const Context& context) {
     const auto sampledImage = lastImage;
     auto view = lookup(context, {sampled, FormatR32Float, 256, 256});
     Require(view != nullptr, "an R32F view of a D32 surface's own extent must sample its depth plane");
+    auto raw = lookup(context, {sampled, FormatR32Uint, 256, 256});
+    Require(raw != nullptr && raw != view, "a raw depth bits view of a D32 surface must be a second view of its depth plane");
+    Require(view->RetainedBytes() == 65536u && raw->RetainedBytes() == 65536u, "a sampled view of a single-sample depth surface must report the allocation it keeps alive");
+    Require(view->AllocationIdentity() == raw->AllocationIdentity() && view->AllocationIdentity() != view.get(), "two views of one single-sample depth surface must name its one allocation");
+    raw.reset();
     RetireDepthSurfaces(context.device, sampled, bytes);
     DepthSurfaceView(context, {sampled + 0x100000u, 0, extent, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     Require(!destroyed(sampledImage), "a retired depth surface must keep its image while its sampled view is held");

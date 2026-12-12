@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -156,12 +157,12 @@ void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
     auto bytes = variantBytes(variant);
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
-            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
         } else {
             const auto found = drawCacheResultReferences.find(result);
             assert(found != drawCacheResultReferences.end());
             if (--found->second == 0) {
-                bytes += ShaderRecompiler::MetadataBytes(*result);
+                bytes += ShaderRecompiler::MetadataBytes(*result) + Graphics::GraphicsPipelineStageInputBytes(*result);
                 drawCacheResultReferences.erase(found);
             }
         }

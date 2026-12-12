@@ -355,6 +355,25 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     std::puts(("image table draw cache bounds passed" + counts).c_str());
 }
 
+void HeapSeed(const GuestBlock& block) {
+    Dispatch(block, 0);
+    std::memcpy(block.Bytes(VertexOffset), TriangleVertexCode.data(), sizeof(TriangleVertexCode));
+    std::memcpy(block.Bytes(PixelOffset), TablePixelCode.data(), sizeof(TablePixelCode));
+    for (std::uint32_t record = 0; record < Records; ++record) SetRecord(block, record, 3u * Aliases);
+    auto* srt = reinterpret_cast<std::uint32_t*>(block.Bytes(SrtOffset));
+    std::fill(srt, srt + DrawSrtBytes / 4u, 0u);
+    const auto heap = V(block.At(HeapOffset), Stride, Records);
+    std::copy(heap.begin(), heap.end(), srt);
+    unsigned draws = 0;
+    do {
+        std::memset(block.Bytes(OutputOffset), 0, ColorBytes);
+        Draw(block, 0);
+        ++draws;
+    } while (draws < 4u && BrightestColor(block) != 3u);
+    Require(BrightestColor(block) == 3u, "image table heap seed: " + std::to_string(draws) + " draws through the table wrote " + std::to_string(BrightestColor(block)) + ", expected 3");
+    std::printf("image table heap seed: one dispatch and %u draws read their images through a table (a lazy heap serves an entry after its first miss)\n", draws);
+}
+
 std::array<std::uint32_t, 8> TextureWords(const GuestBlock& block, std::uint32_t element) {
     const auto address = block.At(TexturesOffset + static_cast<std::size_t>(element / Aliases) * TextureBytes);
     return {static_cast<std::uint32_t>(address >> 8u), static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (3u << 30u), 7u << 14u, 0xfacu | (Type2D << 28u), 0u, 0u, element % Aliases, 0u};
@@ -570,6 +589,10 @@ int main(int argc, char** argv) {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if (argc == 2 && std::string(argv[1]) == "--heap-seed" && !device->BindlessImagesEnabled()) {
+                std::puts("image table heap seed: skipped, the descriptor heap is off (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+                return VulkanTestSkipped;
+            }
 #ifdef _WIN32
             if (argc == 2 && std::string(argv[1]) == "--vouched-lookups" &&
                 !WindowsImportsStayWatchedThroughReads(device->graphicsContext())) return VulkanTestSkipped;
@@ -581,6 +604,11 @@ int main(int argc, char** argv) {
         Prepare(block);
         if (argc == 2 && std::string(argv[1]) == "--vouched-lookups") {
             VouchedLookups(block);
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--heap-seed") {
+            HeapSeed(block);
             AgcDriverShutdown_nid_postfix();
             return 0;
         }
