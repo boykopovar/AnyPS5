@@ -129,7 +129,7 @@ bool ContainerIsAvailable(const XmlHandle* self) {
 
 int ContainerAddAttribute(XmlHandle* self, const XmlString* name, const XmlString* value) {
     RequireHandle(self, "sce::Xml: addAttribute");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml: addAttribute on a container that was not initialized was not measured");
+    if (self->impl == nullptr) return NotInitialized;
     if (name == nullptr || value == nullptr) throw std::invalid_argument("sce::Xml: addAttribute with a null string");
     AttributeContainer* state = StateOf(self);
     state->attributes.push_back(Attribute{ReadGuest(name, "sce::Xml: addAttribute"), ReadGuest(value, "sce::Xml: addAttribute")});
@@ -138,7 +138,7 @@ int ContainerAddAttribute(XmlHandle* self, const XmlString* name, const XmlStrin
 
 int ContainerClear(XmlHandle* self) {
     RequireHandle(self, "sce::Xml: clear");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml: clear on a container that was not initialized was not measured");
+    if (self->impl == nullptr) return NotInitialized;
     AttributeContainer* state = StateOf(self);
     state->attributes.clear();
     return 0;
@@ -186,7 +186,7 @@ XmlString* ContainerGetAttributeByIndex(XmlString* result, const XmlHandle* self
 
 int ContainerSetName(XmlHandle* self, const XmlString* name) {
     RequireHandle(self, "sce::Xml: setName");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml: setName on an object that was not initialized was not measured");
+    if (self->impl == nullptr) return NotInitialized;
     if (name == nullptr) throw std::invalid_argument("sce::Xml: setName with a null string");
     StateOf(self)->name = ReadGuest(name, "sce::Xml: setName");
     return 0;
@@ -194,7 +194,7 @@ int ContainerSetName(XmlHandle* self, const XmlString* name) {
 
 int ContainerSetValue(XmlHandle* self, const XmlString* value) {
     RequireHandle(self, "sce::Xml: setValue");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml: setValue on an object that was not initialized was not measured");
+    if (self->impl == nullptr) return NotInitialized;
     if (value == nullptr) throw std::invalid_argument("sce::Xml: setValue with a null string");
     StateOf(self)->value = ReadGuest(value, "sce::Xml: setValue");
     return 0;

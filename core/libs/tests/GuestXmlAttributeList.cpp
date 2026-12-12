@@ -105,6 +105,10 @@ void TestAttributeListLifecycle() {
     Require(!_ZNK3sce3Xml13AttributeList11isAvailableEv(&list), "an uninitialized list is not available");
     Require(_ZNK3sce3Xml13AttributeList9getLengthEv(&list) == 0, "an uninitialized list has no attributes");
     Require(_ZN3sce3Xml13AttributeList9terminateEv(&list) == static_cast<int>(0x80850002), "terminate before initialize");
+    const XmlString name = Text("alpha");
+    const XmlString value = Text("one");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &name, &value) == static_cast<int>(0x80850002), "addAttribute before initialize");
+    Require(_ZN3sce3Xml13AttributeList5clearEv(&list) == static_cast<int>(0x80850002), "clear before initialize");
 
     XmlHandle never{nullptr};
     Require(_ZN3sce3Xml13AttributeList10initializeEPKNS0_11InitializerE(&list, nullptr) == static_cast<int>(0x80850002), "a null initializer is not initialized");
@@ -119,6 +123,8 @@ void TestAttributeListLifecycle() {
     Require(_ZN3sce3Xml13AttributeList9terminateEv(&list) == 0, "terminate");
     Require(list.impl == nullptr, "terminate clears the object");
     Require(!_ZNK3sce3Xml13AttributeList11isAvailableEv(&list), "a terminated list is not available");
+    Require(_ZN3sce3Xml13AttributeList12addAttributeEPKNS0_6StringES4_(&list, &name, &value) == static_cast<int>(0x80850002), "addAttribute after terminate");
+    Require(_ZN3sce3Xml13AttributeList5clearEv(&list) == static_cast<int>(0x80850002), "clear after terminate");
     Require(_ZN3sce3Xml13AttributeList9terminateEv(&list) == static_cast<int>(0x80850002), "terminate again");
 }
 
@@ -233,6 +239,10 @@ void TestAttr() {
     Require(attr.impl == nullptr, "the constructor clears the object");
     Require(!_ZNK3sce3Xml4Attr11isAvailableEv(&attr), "an uninitialized attr is not available");
     Require(_ZN3sce3Xml4Attr9terminateEv(&attr) == static_cast<int>(0x80850002), "terminate before initialize");
+    const XmlString name = Text("colour");
+    const XmlString value = Text("green");
+    Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &name) == static_cast<int>(0x80850002), "setName before initialize");
+    Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &value) == static_cast<int>(0x80850002), "setValue before initialize");
     Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, nullptr) == static_cast<int>(0x80850002), "a null initializer is not initialized");
 
     Require(_ZN3sce3Xml4Attr10initializeEPKNS0_11InitializerE(&attr, &f.initializer) == 0, "initialize");
@@ -245,8 +255,6 @@ void TestAttr() {
     _ZNK3sce3Xml4Attr8getValueEv(&result, &attr);
     Require(result.buffer == nullptr && result.size == 0, "a new attr has no value");
 
-    const XmlString name = Text("colour");
-    const XmlString value = Text("green");
     Require(_ZN3sce3Xml4Attr7setNameEPKNS0_6StringE(&attr, &name) == 0, "setName");
     Require(_ZN3sce3Xml4Attr8setValueEPKNS0_6StringE(&attr, &value) == 0, "setValue");
     _ZNK3sce3Xml4Attr7getNameEv(&result, &attr);
