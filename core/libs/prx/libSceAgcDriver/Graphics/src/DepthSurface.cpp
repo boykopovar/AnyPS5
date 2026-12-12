@@ -3066,7 +3066,46 @@ bool DepthPlaneReuse() {
 
 class DepthPlaneCopy {
 public:
-    DepthPlaneCopy(const Context& context, VkExtent2D extent, VkFormat format, std::uint32_t layers) : context(context), extent(extent), format(format), layers(layers), guestLayers(layers), surfaceLayers(layers) {
+    DepthPlaneCopy(const Context& context, VkExtent2D extent, VkFormat format, std::uint32_t layers, std::uint32_t backed) : context(context), extent(extent), format(format), layers(layers), resident(layers), guestLayers(layers), surfaceLayers(layers) {
+        auto info = PlaneCopyInfo(extent, format, layers);
+        const std::array<std::uint32_t, 2> families{context.queueFamily, context.sparseFamily};
+        try {
+            if (backed < layers && PlaneCopyCanBeSparse(context, info)) {
+                info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+                if (context.sparseQueue != VK_NULL_HANDLE && context.sparseFamily != context.queueFamily) {
+                    info.sharingMode = VK_SHARING_MODE_CONCURRENT;
+                    info.queueFamilyIndexCount = static_cast<std::uint32_t>(families.size());
+                    info.pQueueFamilyIndices = families.data();
+                }
+                Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage sparse depth plane copy");
+                owned = std::make_shared<OwnedImage>(context, image, VK_NULL_HANDLE);
+                VkMemoryRequirements requirements{};
+                context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
+                const auto sparse = SparseRequirements(context, image);
+                std::optional<SparseLevelBinds> plan;
+                if (!SparseLayersShareTail(sparse, info.mipLevels, aspect())) plan = PlanSparseLevels(info.extent, info.mipLevels, std::max(backed, 1u), requirements.alignment, sparse, 0u, aspect(), layers);
+                if (plan) {
+                    imageBytes = BindSparseLevels(context, *owned, *plan, requirements);
+                    memory = owned->memory;
+                    resident = std::max(backed, 1u);
+                    return;
+                }
+                release();
+                info = PlaneCopyInfo(extent, format, layers);
+            }
+            Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage depth plane copy");
+            owned = std::make_shared<OwnedImage>(context, image, VK_NULL_HANDLE);
+            owned->Allocate(context, info, "vkAllocateMemory depth plane copy");
+            memory = owned->allocation.Memory();
+            Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, owned->allocation.Offset()), "vkBindImageMemory depth plane copy");
+            imageBytes = owned->memoryBytes;
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    static VkImageCreateInfo PlaneCopyInfo(VkExtent2D extent, VkFormat format, std::uint32_t layers) {
         VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         info.flags = layers % 6u == 0 && extent.width == extent.height ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
         info.imageType = VK_IMAGE_TYPE_2D;
@@ -3079,17 +3118,12 @@ public:
         info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        try {
-            Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage depth plane copy");
-            owned = std::make_shared<OwnedImage>(context, image, VK_NULL_HANDLE);
-            owned->Allocate(context, info, "vkAllocateMemory depth plane copy");
-            memory = owned->allocation.Memory();
-            Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, owned->allocation.Offset()), "vkBindImageMemory depth plane copy");
-            imageBytes = owned->memoryBytes;
-        } catch (...) {
-            release();
-            throw;
-        }
+        return info;
+    }
+
+    static bool PlaneCopyCanBeSparse(const Context& context, const VkImageCreateInfo& info) {
+        const auto aspect = info.format == VK_FORMAT_R16_UINT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+        return context.residencyNonResidentStrict && SparseImageSupported(context, info, aspect);
     }
     ~DepthPlaneCopy() { release(); }
     DepthPlaneCopy(const DepthPlaneCopy&) = delete;
@@ -3108,7 +3142,7 @@ public:
             throw std::runtime_error(text);
         }
         const auto stagingLayerStride = (std::max<VkDeviceSize>(geometry.sliceLinearBytes, sliceBytes()) + 3u) & ~VkDeviceSize{3u};
-        const auto stagingBytes = static_cast<std::size_t>(stagingLayerStride * requested);
+        const auto stagingBytes = static_cast<std::size_t>(stagingLayerStride * std::min(requested, resident));
         const VkDeviceSize paddedSliceBytes = static_cast<VkDeviceSize>(paddedDepthRowTexels(extent.width)) * extent.height * 2u;
         const bool hasFallback = std::any_of(slices.begin(), slices.end(), [](const auto& slice) { return slice.convert; });
         const auto stagingBaseBytes = (stagingBytes + 3u) & ~std::size_t{3u};
@@ -3118,6 +3152,10 @@ public:
         std::vector<GuestLayer> uploadGuest;
         std::vector<std::uint32_t> copiedLayers;
         for (std::uint32_t layer = 0; layer < requested; ++layer) {
+            if (layer >= resident) {
+                Require(slices[layer].image == VK_NULL_HANDLE, "a depth surface slice lies in the unbound part of a sparse depth plane copy");
+                continue;
+            }
             auto& held = guestLayers[layer];
             const auto& surface = surfaceLayers[layer];
             if (slices[layer].image != VK_NULL_HANDLE) {
@@ -3180,6 +3218,7 @@ public:
     const VkExtent2D extent;
     const VkFormat format;
     const std::uint32_t layers;
+    std::uint32_t resident;
     VkDeviceSize imageBytes = 0;
     std::uint64_t lastUse = 0;
     std::uint64_t lastPresent = 0;
@@ -3340,6 +3379,25 @@ private:
         memory = VK_NULL_HANDLE;
     }
 };
+
+std::uint32_t backedPlaneLayers(std::uint64_t address, const SurfaceGeometry& geometry, std::span<const DepthPlaneSlice> slices) {
+    const auto declared = static_cast<std::uint32_t>(slices.size());
+    if (geometry.thick || geometry.layerBytes == 0u) return declared;
+    std::uint32_t backed = 0;
+    for (auto layer = declared; layer > 0u; --layer) {
+        if (slices[layer - 1u].image != VK_NULL_HANDLE) {
+            backed = layer;
+            break;
+        }
+    }
+    const auto bytes = geometry.GuestLayerOffset(declared);
+    const auto ranges = GuestMemory::CommittedRanges(address, static_cast<std::size_t>(bytes));
+    if (!ranges.empty()) {
+        const auto end = std::min(ranges.back().second, address + bytes);
+        if (end > address) backed = std::max(backed, static_cast<std::uint32_t>((end - address - 1u) / geometry.layerBytes) + 1u);
+    }
+    return backed;
+}
 
 std::map<std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat>, std::unique_ptr<DepthPlaneCopy>>& planeCopies() {
     static auto* copies = new std::map<std::tuple<VkDevice, std::uint64_t, std::uint32_t, std::uint32_t, VkFormat>, std::unique_ptr<DepthPlaneCopy>>();
@@ -5731,6 +5789,18 @@ std::size_t DepthPlaneCopyCount() {
     return planeCopies().size();
 }
 
+bool DepthPlaneCopyCanBeSparse(const Context& context, VkExtent2D extent, VkFormat format, std::uint32_t layers) {
+    auto info = DepthPlaneCopy::PlaneCopyInfo(extent, format, layers);
+    if (!DepthPlaneCopy::PlaneCopyCanBeSparse(context, info)) return false;
+    info.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    VkImage image = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage sparse depth plane copy query");
+    const auto sparse = SparseRequirements(context, image);
+    context.Function<PFN_vkDestroyImage>("vkDestroyImage")(context.device, image, nullptr);
+    const auto aspect = format == VK_FORMAT_R16_UINT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    return !SparseLayersShareTail(sparse, info.mipLevels, aspect);
+}
+
 VkDeviceSize DepthPlaneCopyBytes() {
     VkDeviceSize total = 0;
     for (const auto& entry : planeCopies()) total += entry.second->HeldBytes();
@@ -5847,7 +5917,8 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     }
     const CopyKey copyKey{context.device, viewedAddress, extent.width, extent.height, imageFormat};
     auto& copy = copies[copyKey];
-    if (copy == nullptr || copy->layers < viewedLayers) copy = std::make_unique<DepthPlaneCopy>(context, extent, imageFormat, viewedLayers);
+    const auto backed = layered && !cube ? backedPlaneLayers(viewedAddress, geometry, slices) : viewedLayers;
+    if (copy == nullptr || copy->layers < viewedLayers || copy->resident < std::min(backed, viewedLayers)) copy = std::make_unique<DepthPlaneCopy>(context, extent, imageFormat, viewedLayers, backed);
     copy->lastUse = ++planeCopyClock();
     copy->lastPresent = Recorder::Presents();
     auto texture = copy->Refresh(slices, viewed, components, cube || resource.dimension == TextureDimension::k2DArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, layered && !cube ? viewed.baseArray : 0u);

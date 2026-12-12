@@ -312,6 +312,19 @@ void CheckPlans() {
     Require(!PlanSparseLevels(extent, 8, 1, Block, withDepth, 1).has_value(), "sparse level plan: an aspect other than color and metadata was planned");
     const std::array metadataOnly{singleMetadata};
     Require(!PlanSparseLevels(extent, 8, 1, Block, metadataOnly, 1).has_value(), "sparse level plan: requirements without a color aspect were planned");
+    using AgcDriver::Graphics::SparseLayersShareTail;
+    const std::array sharedDepthTail{Requirement(VK_IMAGE_ASPECT_DEPTH_BIT, {128, 128, 1}, VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT, 0, 0x400000, 0, 0)};
+    Require(SparseLayersShareTail(sharedDepthTail, 1, VK_IMAGE_ASPECT_DEPTH_BIT), "sparse level plan: a single mip tail from level 0 of a one-level depth image is not seen as shared by every layer");
+    const auto sharedPlan = PlanSparseLevels(extent, 1, 2, Block, sharedDepthTail, 0, VK_IMAGE_ASPECT_DEPTH_BIT);
+    Require(sharedPlan.has_value() && sharedPlan->levels.empty() && sharedPlan->tails.size() == 1u, "sparse level plan: a single mip tail from level 0 is not bound once for the whole image");
+    const std::array layerDepthTail{Requirement(VK_IMAGE_ASPECT_DEPTH_BIT, {128, 128, 1}, 0, 0, 0x40000, 0, 0x40000)};
+    Require(!SparseLayersShareTail(layerDepthTail, 1, VK_IMAGE_ASPECT_DEPTH_BIT), "sparse level plan: a mip tail per layer is seen as shared");
+    const std::array lateSingleTail{Requirement(VK_IMAGE_ASPECT_DEPTH_BIT, {128, 128, 1}, VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT, 3, 0x10000, 0x400000, 0)};
+    Require(!SparseLayersShareTail(lateSingleTail, 1, VK_IMAGE_ASPECT_DEPTH_BIT), "sparse level plan: a single mip tail past the image's only level is seen as shared");
+    Require(!SparseLayersShareTail(sharedDepthTail, 1, VK_IMAGE_ASPECT_COLOR_BIT), "sparse level plan: a shared tail of another aspect is seen as shared");
+    const std::array prefixMetadata{Requirement(VK_IMAGE_ASPECT_DEPTH_BIT, {128, 128, 1}, 0, 0, 0x40000, 0, 0x40000), Requirement(VK_IMAGE_ASPECT_METADATA_BIT, {128, 128, 1}, VK_SPARSE_IMAGE_FORMAT_ALIGNED_MIP_SIZE_BIT, 0, Block, 0x800000, Block)};
+    const auto prefix = PlanSparseLevels(extent, 1, 1, Block, prefixMetadata, 0, VK_IMAGE_ASPECT_DEPTH_BIT, 3);
+    Require(prefix.has_value() && std::count_if(prefix->tails.begin(), prefix->tails.end(), [](const VkSparseMemoryBind& bind) { return bind.flags == VK_SPARSE_MEMORY_BIND_METADATA_BIT; }) == 3 && std::count_if(prefix->tails.begin(), prefix->tails.end(), [](const VkSparseMemoryBind& bind) { return bind.flags == 0; }) == 1, "sparse level plan: a prefix of one bound layer in an image of 3 does not bind metadata for all 3 layers");
 }
 
 std::string AspectText(VkImageAspectFlags aspects) {
