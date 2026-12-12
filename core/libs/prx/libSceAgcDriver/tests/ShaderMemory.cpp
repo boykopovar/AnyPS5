@@ -648,6 +648,114 @@ void verifyResultMemoMaskedWays() {
     expectPatched(0x10000200u, colliding[0], false, "result memo masked ways: the 17th masked donor in one set did not evict the least recently used entry");
 }
 
+void verifyResultMemoImageAddress() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Format8888UNorm = 56;
+    constexpr std::uint32_t Type2D = 9;
+    struct alignas(256) Texture { std::array<std::uint8_t, 256> bytes{}; };
+    static std::array<Texture, 3> textures;
+    const auto image = [](const Texture& texture, std::uint32_t width) {
+        const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data()));
+        return std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (width << 30u), 3u << 14u, 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
+    };
+    std::array<std::uint32_t, 4> output{};
+    const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
+    const std::array<std::uint32_t, 4> outputV{static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 16u, 0xfacu};
+    std::array<std::uint32_t, 32> srt{};
+    const auto srtAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(srt.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u)};
+    const std::array<std::uint32_t, 4> capabilities{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess};
+    const std::array<std::string_view, 2> extensions{"SPV_KHR_physical_storage_buffer", "SPV_KHR_8bit_storage"};
+    const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Compute, 0x27000u, code, 0, {}};
+    request.context.waveSize = 32;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderComputeStageInfo{{32u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.target.vulkanVersion = 0x00401000u;
+    request.target.spirvVersion = 0x00010300u;
+    request.target.subgroupSize = 32;
+    request.target.supportedCapabilities = capabilities;
+    request.target.supportedExtensions = extensions;
+    request.target.bdaAbiVersion = BdaAbi::Version;
+    request.target.fragmentShaderBarycentricEnabled = false;
+    request.layout.pushConstantSizeBytes = 128;
+    request.useCache = true;
+    struct Compiled {
+        std::shared_ptr<const RecompileResult> result;
+        bool hit = false;
+        bool inserted = false;
+    };
+    const auto compile = [&](const std::array<std::uint32_t, 8>& words) {
+        std::copy(words.begin(), words.end(), srt.begin());
+        std::copy(outputV.begin(), outputV.end(), srt.begin() + 16);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(request);
+        const auto regions = memory.Regions();
+        auto compileRequest = request;
+        compileRequest.context.memory = regions;
+        const auto before = ResultMemoBytes();
+        Compiled compiled;
+        compiled.result = Recompile(compileRequest, *capture, &compiled.hit);
+        compiled.inserted = ResultMemoBytes() != before;
+        return compiled;
+    };
+    const auto imageWords = [](const RecompileResult& result) {
+        for (const auto& binding : result.bindings) {
+            if (binding.role == DescriptorRole::GuestImages) return binding.guestDescriptor;
+        }
+        return std::vector<std::uint32_t>{};
+    };
+    const auto shaderDataWords = [](const RecompileResult& result) {
+        std::vector<std::uint32_t> words(result.pushConstants.size() / sizeof(std::uint32_t));
+        std::memcpy(words.data(), result.pushConstants.data(), words.size() * sizeof(std::uint32_t));
+        for (const auto& binding : result.bindings) {
+            if (binding.role == DescriptorRole::ShaderData) words.insert(words.end(), binding.guestDescriptor.begin(), binding.guestDescriptor.end());
+        }
+        return words;
+    };
+    const auto sameBindings = [](const RecompileResult& left, const RecompileResult& right) {
+        if (left.bindings.size() != right.bindings.size() || left.pushConstants != right.pushConstants || left.spirv.ContentHash() != right.spirv.ContentHash()) return false;
+        for (std::size_t index = 0; index < left.bindings.size(); ++index) {
+            if (left.bindings[index].role != right.bindings[index].role || left.bindings[index].guestDescriptor != right.bindings[index].guestDescriptor) return false;
+        }
+        return true;
+    };
+    const auto holdsAddress = [](const std::vector<std::uint32_t>& words, const std::array<std::uint32_t, 8>& descriptor) {
+        return std::search(words.begin(), words.end(), descriptor.begin(), descriptor.begin() + 2) != words.end();
+    };
+    for (const bool registration : {false, true}) {
+        request.shader.codeAddress = registration ? 0x28000u : 0x27000u;
+        request.target.registrationModules = registration;
+        if (registration) {
+            request.shader.stage = ShaderStage::Fragment;
+            request.context.compute.reset();
+            request.context.pixel = ShaderPixelStageInfo{};
+            request.context.pixel->wave32 = true;
+        }
+        SetResultMemoBudget(1u);
+        SetResultMemoBudget(0u);
+        const auto first = compile(image(textures[0], 3u));
+        const bool metadata = holdsAddress(shaderDataWords(*first.result), image(textures[0], 3u));
+        require(!first.hit && first.inserted && (registration ? metadata : imageWords(*first.result).size() == 8u), registration ? "result memo image address: a registration module compile did not carry its image in the shader data" : "result memo image address: the first compile was not a miss with one guest image");
+        const auto moved = image(textures[1], 3u);
+        const auto patched = compile(moved);
+        require(!patched.hit && !patched.inserted, "result memo image address: an image that only moved to another address was materialized again instead of patched from the memo");
+        const auto words = imageWords(*patched.result);
+        require(words.empty() || (std::equal(moved.begin(), moved.begin() + 2, words.begin()) && words[2] == moved[2]), "result memo image address: the patched result does not hold the moved image's address");
+        require(!metadata || holdsAddress(shaderDataWords(*patched.result), moved),"result memo image address: the patched shader data does not hold the moved image's address");
+        require(patched.result->spirv.ContentHash() == first.result->spirv.ContentHash(), "result memo image address: the patched result changed its module");
+        SetResultMemoBudget(1u);
+        SetResultMemoBudget(0u);
+        const auto full = compile(moved);
+        require(!full.hit && full.inserted && sameBindings(*full.result, *patched.result), "result memo image address: the patched result differs from materializing the moved image in full");
+        const auto resized = compile(image(textures[2], 1u));
+        require(!resized.hit && resized.inserted, "result memo image address: an image that changed more than its address was patched from the memo");
+    }
+}
+
 std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
     std::uint64_t misses = 0;
     for (std::uint32_t value = first; value < first + count; ++value) {
@@ -15376,6 +15484,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways") {
             verifyResultMemoWays();
             std::cout << "Each result memo set keeps 16 results and evicts the least recently used entry\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-image-address") {
+            verifyResultMemoImageAddress();
+            std::cout << "A result whose images only moved to other addresses is patched from the masked result memo\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways-masked") {
