@@ -97,6 +97,7 @@ bool BasicEvaluator<TNode>::EvaluateWide(TNode value, std::uint64_t& result) {
     if (_masked && IsRuntimeSelect(inst.Opcode()) && inst.ArgumentCount() == 3 && ActiveMaskImplies(_program, _activeMask, inst.Argument(0))) {
         return EvaluateWide(inst.Argument(1), result);
     }
+    if (_runtime.userDataUse != nullptr && (inst.Opcode() == IrOpcode::LoadAddressU32 || inst.Opcode() == IrOpcode::ReadConstBuffer) && IsRawRead(_program, inst.Opcode(), inst.template Flags<MemoryFlags>().index)) _runtime.userDataUse->operandReads.push_back(inst.Identity());
     if (inst.Id() < _dense.Size()) {
         auto& slot = _dense.At(inst.Id());
         if (slot.stamp == _dense.Done()) {
@@ -264,7 +265,10 @@ bool BasicEvaluator<TNode>::EvaluateRawRead(const TNode& inst, std::uint64_t& re
         result = 0;
         return true;
     }
-    if (_runtime.userDataUse != nullptr) _runtime.userDataUse->reads.emplace_back(address, origin);
+    if (_runtime.userDataUse != nullptr) {
+        _runtime.userDataUse->reads.emplace_back(address, origin);
+        _runtime.userDataUse->readInstructions.push_back(inst.Identity());
+    }
     if (_inaccessible != nullptr && _runtime.accessible != nullptr && !_runtime.accessible(_runtime.userContext, address, sizeof(std::uint32_t)) && LoadedFromMemoryNode(handle)) {
         *_inaccessible = {true, inst.template Flags<MemoryFlags>().pc, address};
         return false;

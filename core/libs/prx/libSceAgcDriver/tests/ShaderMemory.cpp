@@ -15499,6 +15499,11 @@ int main(int argc, char** argv) {
             std::cout << "Image limits (" << part << ") passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--srt-buffer-origins") {
+            verifySrtTape();
+            std::cout << "SRT tape/interpreter read, operand and source origins agree\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--srt-read-patching") {
             verifyUniformVectorComponents();
             verifyWaterfallRuntimeValues();
