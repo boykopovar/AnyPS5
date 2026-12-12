@@ -714,13 +714,35 @@ namespace Private { int internal_nid_postfix = 0; }
     def test_exported_data_prevents_a_conflicting_rename_suggestion(self):
         name = "exampleData"
         nid = nid_names.compute_nid(name)
-        self.write_source(f'APS5_EXPORT("{nid}", exampleUnknown00);\n'
-                          'extern "C" int exampleData_nid_postfix = 0;\n')
         database = self.root / "aerolib.csv"
         database.write_text(f"{nid} {name}\n", encoding="utf-8")
-        result = self.cli("--db", database, "--json")
-        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
-        self.assertEqual(json.loads(result.stdout)["rows"][0]["status"], "name-in-use")
+        for initializer in (" = 0", "(sizeof(int))", "(static_cast<int>(1))"):
+            with self.subTest(initializer=initializer):
+                self.write_source(f'APS5_EXPORT("{nid}", exampleUnknown00);\n'
+                                  f'extern "C" int exampleData_nid_postfix{initializer};\n')
+                result = self.cli("--db", database, "--json")
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+                self.assertEqual(json.loads(result.stdout)["rows"][0]["status"], "name-in-use")
+
+    def test_expression_initializers_are_distinct_from_function_parameters(self):
+        self.write_source('''using sizeof_type = int;
+extern "C" {
+int size_nid_postfix((sizeof(int))), alignment_nid_postfix(alignof(int));
+bool check_nid_postfix(!noexcept(1));
+int cast_nid_postfix(static_cast<int>(1));
+int parameter_nid_postfix(decltype(static_cast<int>(1)));
+int default_nid_postfix(int value = sizeof(int));
+int similar_nid_postfix(sizeof_type);
+int function_nid_postfix() noexcept;
+const int local_nid_postfix(sizeof(int));
+static int hidden_nid_postfix(alignof(int));
+}
+int cpp_nid_postfix(sizeof(int));
+''')
+        names = {"size", "alignment", "check", "cast"}
+        self.assertEqual(nid_names.collect_real_names(), names | {name + "_nid_postfix" for name in names})
+        locations = nid_names.source_locations({nid_names.compute_nid(name) for name in names})
+        self.assertEqual({match["name"] for match in locations}, {name + "_nid_postfix" for name in names})
 
     def test_helper_function_bodies_do_not_consume_following_data(self):
         self.write_source('''void helper(int value = 0) {}

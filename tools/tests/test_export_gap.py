@@ -272,6 +272,20 @@ class ExportGapTests(unittest.TestCase):
             self.assertEqual(set(out.read_text().splitlines()), set(nids[1:]))
             self.assertIn("defined as data", report)
 
+    def test_expression_initialized_data_counts_as_provided(self):
+        cases = (
+            "int data_nid_postfix(sizeof(int));",
+            "int data_nid_postfix(alignof(int));",
+            "bool data_nid_postfix(noexcept(1));",
+            "int data_nid_postfix(static_cast<int>(1));",
+            "int *data_nid_postfix(reinterpret_cast<int *>(1));",
+            "extern const int *p; int *data_nid_postfix(const_cast<int *>(p));",
+            "struct Base { virtual ~Base(); }; extern Base *p; void *data_nid_postfix(dynamic_cast<void *>(p));",
+        )
+        for declaration in cases:
+            with self.subTest(declaration=declaration):
+                self.assertTrue(provides_with('extern "C" { ' + declaration + ' }', nid_of("data")))
+
     def test_assembly_postfix_name_counts_as_provided(self):
         name = "sceExampleAsm_nid_postfix"
         source = f'asm(APS5_ASM_FUNCTION("{name}") "ret");\n'

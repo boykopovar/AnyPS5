@@ -50,7 +50,6 @@ _RAW_PREFIXES = frozenset(("R", "u8R", "uR", "UR", "LR"))
 _ASM_MACROS = tuple(sorted(nid_names.ASM_FUNCTION_MACROS))
 _DATA_NID_RE = re.compile(r"\b[A-Za-z_]\w*_nid_postfix\b")
 _WS_RE = re.compile(r"\s*")
-_DIRECT_INIT_WORDS = frozenset(("true", "false", "nullptr"))
 
 
 def _blank_span(span):
@@ -394,7 +393,7 @@ def _may_have_data_definition(joined):
         if word_match is None:
             return True
         word = word_match.group()
-        if word in _DIRECT_INIT_WORDS or (word in _RAW_PREFIXES or word in _STRING_PREFIXES):
+        if word in nid_names.DIRECT_INIT_WORDS or word in _RAW_PREFIXES or word in _STRING_PREFIXES:
             return True
     return False
 

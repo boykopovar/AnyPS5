@@ -31,6 +31,10 @@ CPP_TOKEN = re.compile(
 DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:->\s*[^;{]+)?(?:try\s*)?\{")
 NID_POSTFIX = "_nid_postfix"
 ASM_FUNCTION_MACROS = {"APS5_ASM_FUNCTION", "APS5_SIGNAL_ASM_FUNCTION"}
+DIRECT_INIT_WORDS = frozenset((
+    "true", "false", "nullptr", "sizeof", "alignof", "noexcept",
+    "static_cast", "reinterpret_cast", "const_cast", "dynamic_cast",
+))
 _DISAMBIG_SUFFIX = re.compile(r"_nid_disambig[0-9]+$")
 _NID_VALUE = re.compile(r"[A-Za-z0-9+\-]{11}")
 _NID_LITERAL = re.compile(r'"[A-Za-z0-9+\-]{11}"')
@@ -402,7 +406,7 @@ def data_declarations(tokens, c_linkage):
             while argument_index < len(tokens) and tokens[argument_index] in {"+", "-", "!", "~", "("}:
                 argument_index += 1
             argument = tokens[argument_index] if argument_index < len(tokens) else ""
-            direct_init = following == "(" and (_DIRECT_INIT_ARG.match(argument) or argument in {"true", "false", "nullptr"})
+            direct_init = following == "(" and (_DIRECT_INIT_ARG.match(argument) or argument in DIRECT_INIT_WORDS)
             if (not groups or pointer) and (following != "(" or direct_init) and previous not in {"struct", "class", "union", "enum"}:
                 name = token
                 pointers = [offset for offset, item in enumerate(prefix) if item in {"*", "&"}]
