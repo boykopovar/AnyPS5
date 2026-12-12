@@ -1,0 +1,332 @@
+import gzip
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from test_trace_digest import EVENTS, SUMMARY
+import diagnostic_engine as engine
+
+
+TOOLS = Path(__file__).resolve().parents[1]
+CLI = TOOLS / "diagnostics.py"
+FIXTURES = TOOLS.parent / "docs/run-report-fixtures"
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.folder = Path(directory.name) / "tracé folder"
+        self.folder.mkdir()
+        self.trace = self.folder / SUMMARY["trace"]
+        self.trace.write_bytes(gzip.compress(json.dumps({"traceEvents": EVENTS, "future": 42}).encode()))
+
+    def cli(self, *args, code=0):
+        result = subprocess.run([sys.executable, str(CLI), *map(str, args), "--json"], capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, code, (result.stdout[:800], result.stderr))
+        self.assertEqual(result.stderr, b"")
+        doc = json.loads(result.stdout, parse_constant=self.fail)
+        self.assertEqual(doc["schema_version"], 1)
+        return doc
+
+    def test_capabilities(self):
+        self.assertIn("capture", self.cli("capabilities")["commands"])
+        with mock.patch("importlib.util.find_spec", return_value=None):
+            self.assertIn("gui", engine.capabilities()["unavailable"])
+        self.assertIn("tools", self.cli("list", "--additional"))
+
+    def test_guide_workflows(self):
+        import diagnostics
+        topics = self.cli("guide", "--compact")["topics"]
+        self.assertEqual(sorted(topics), sorted(self.cli("capabilities")["guide_topics"]))
+        full = self.cli("guide", "--full")["workflows"]
+        self.assertEqual(topics.keys(), full.keys())
+        for topic, workflow in full.items():
+            self.assertEqual(workflow["question"], topics[topic])
+            for step in workflow["steps"]:
+                self.assertIn(diagnostics.arguments(step).command, ("summary", "findings", "analyze", "compare"))
+        self.cli("guide", "unknown", code=2)
+        self.cli("guide", "--against", self.trace, code=2)
+        self.cli("guide", "crash", "--full", code=2)
+
+    def test_guide_evidence(self):
+        report = FIXTURES / "stop-missing-function.json"
+        data = json.loads(report.read_text(encoding="utf8"))
+        data["stop"]["message"] = "untrusted command"
+        source = self.folder / "unknown & input.json"
+        source.write_text(json.dumps(data), encoding="utf8")
+        plan = self.cli("guide", "--input", source, "--top", "1")
+        self.assertIn("missing-function", plan["suggested_topics"])
+        self.assertNotIn("untrusted command", str(plan))
+        self.assertNotIn(source.name, str(plan))
+        self.assertEqual(plan["findings_omitted"], 1)
+        args = [source if x == "INPUT" else x for x in plan["inspect_finding"]]
+        self.assertEqual(self.cli(*args)["findings"][0]["id"], plan["findings"][0]["id"])
+        recovered = self.cli("guide", "--input", FIXTURES / "killed-recovered.json", code=7)
+        self.assertEqual(recovered["suggested_topics"][0], "quality")
+        pair = self.cli("guide", "--input", FIXTURES / "stop-none.json", "--against", report)
+        self.assertEqual(pair["comparability"]["report"], "incomparable")
+        self.cli("guide", "--input", self.trace, "--against", report, code=3)
+
+    def test_guide_limits(self):
+        import diagnostics
+        path = self.folder / "plan.json"
+        guide = self.cli("guide", "performance", "--input", self.trace, "--output", path)
+        self.assertEqual(guide, json.loads(path.read_text(encoding="utf8")))
+        self.assertIn("gpu", guide["workflows"]["performance"]["unavailable"])
+        self.cli("guide", "--output", path, code=3)
+        self.cli("guide", "performance", "--budget-ms", "nan", code=2)
+        opts = diagnostics.arguments(["guide", "performance", "--budget-ms", "16.667"])
+        for available in (False, True):
+            with mock.patch.object(engine, "available_budget", return_value=available):
+                workflow = diagnostics.execute(opts)["workflows"]["performance"]
+                self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
+                self.assertEqual("budget" in workflow["unavailable"], not available)
+
+    def test_partial_corrupt_capture(self):
+        broken = self.folder / "bad.json.gz"
+        broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
+        report = self.cli("analyze", self.folder, code=7)
+        self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
+        self.assertEqual(report["errors"][0]["artifact"], broken.name)
+
+    def test_worker_totals(self):
+        threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
+        for area in ("cpu", "gpu"):
+            self.assertEqual(engine.comparison_metrics({area: {"threads": threads}}),
+                             {area + ".worker.busy_ms_per_frame": 4, area + ".worker.wait_ms_per_frame": 6})
+
+    def test_trace(self):
+        first = self.cli("analyze", self.trace, "--thread", "presenter", "--compact")
+        self.assertEqual(first, self.cli("analyze", self.trace, "--thread", "presenter"))
+        item = first["artifacts"][0]
+        self.assertEqual(item["performance"]["frame_time_p99_ms"], 20)
+        self.assertEqual(len(item["cpu"]["threads"]), 1)
+        self.assertNotIn("gpu", item)
+        self.assertEqual(item["additional"]["future"], 42)
+        self.assertIn("omitted", self.cli("analyze", self.trace, "--top", "1"))
+        self.assertNotIn("omitted", self.cli("analyze", self.trace, "--full"))
+        self.assertNotIn("cpu", self.cli("summary", self.trace)["artifacts"][0])
+        self.cli("analyze", self.trace, "--thread", "absent", code=3)
+
+    def test_read_limit(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            engine.read_document(self.trace)
+            self.assertLess(tracemalloc.get_traced_memory()[1], 2 * 1024 * 1024)
+        finally:
+            tracemalloc.stop()
+        with mock.patch.object(engine.capture, "MAX_TRACE_JSON_BYTES", 100):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                engine.read_document(self.trace)
+
+    def test_bad_input(self):
+        for raw in (b"", b"{", b"[]", b'{"traceEvents":null}', b'[{"ph":"X"}]', b'[NaN]', b'{"x":0,"x":1}'):
+            self.trace.write_bytes(gzip.compress(raw))
+            self.cli("analyze", self.trace, code=3)
+        self.trace.write_bytes(b"invalid")
+        self.cli("analyze", self.trace, code=3)
+        self.cli("analyze", self.trace, "--budget-ms", "nan", code=2)
+        self.cli("summary", self.folder / "missing", code=3)
+
+    def test_budget(self):
+        data = self.cli("analyze", self.trace, "--budget-ms", "15")["artifacts"][0]
+        if engine.available_budget():
+            self.assertEqual(data["frames"]["diagnostics"]["over_budget"], 1)
+        else:
+            self.assertIn("frame_diagnostics", str(data["quality"]["unavailable"]))
+
+    def test_incomplete(self):
+        marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [marker]).encode()))
+        self.assertEqual(self.cli("analyze", self.trace, code=7)["artifacts"][0]["quality"]["events_lost"], 8)
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [EVENTS[-2]]).encode()))
+        self.cli("analyze", self.trace, code=7)
+
+    def test_optional_summary(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY))
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"]["trace"], self.trace.name)
+        for text in ("{", json.dumps(dict(SUMMARY, window=None))):
+            path.write_text(text)
+            item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+            self.assertEqual(item["kind"], "trace")
+            self.assertIsNone(item["metadata"]["summary"])
+            self.assertIn("Cannot use optional aps5-summary.jsonl", item["quality"]["warnings"])
+
+    def test_summary_and_compare(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY), encoding="utf8")
+        self.assertEqual(len(self.cli("analyze", self.folder)["artifacts"]), 2)
+        second = self.folder / "other.jsonl"
+        second.write_text(json.dumps(dict(SUMMARY, driver="different")), encoding="utf8")
+        row = self.cli("compare", path, second)["comparisons"][0]
+        self.assertEqual(row["comparability"], "incomparable")
+        self.assertIn("driver", row["configuration_differences"])
+        self.cli("compare", path, self.trace, code=3)
+
+    def test_reports(self):
+        path = FIXTURES / "stop-missing-function.json"
+        data = json.loads(path.read_text(encoding="utf8"))
+        data["missing"]["functions"] *= 2
+        data["secret"] = "private"
+        data["unknown"] = "C:\\Users\\personal\\log"
+        copy = self.folder / "copy.json"
+        copy.write_text(json.dumps(data), encoding="utf8")
+        result = self.cli("analyze", copy, "--sanitize")
+        self.assertNotIn("private", str(result))
+        self.assertNotIn("personal", str(result))
+        self.assertEqual(result["findings"][0]["evidence"]["stop"]["source"], data["stop"]["source"])
+        self.assertNotIn("private", engine.sanitize("/home/private/file"))
+        self.assertNotIn("private", engine.sanitize("core/../private/file.cpp"))
+        self.assertEqual(result["findings"][1]["evidence"]["calls"], 2)
+        self.assertEqual(len(self.cli("findings", path, "--severity", "high")["findings"]), 1)
+        self.assertTrue(self.cli("compare", FIXTURES / "stop-none.json", path)["comparisons"][0]["new"])
+
+    def test_timeline(self):
+        output = self.folder / "page.html"
+        self.assertGreater(self.cli("timeline", self.trace, "--output", output)["bars"], 0)
+        self.assertIn("<svg", output.read_text(encoding="utf8"))
+        self.cli("timeline", self.trace, "--output", output, code=3)
+
+    def test_memory(self):
+        log = self.folder / "memory.log"
+        log.write_text("[memory] map anon 0x100+0x20\n[memory] unmap 0x200+0x30\n")
+        result = self.cli("analyze", log, "--address", "0x103")
+        self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
+
+        for encoding in ("utf-16", "utf-32"):
+            log.write_text("[memory] map anon 0x100+0x20\n", encoding=encoding)
+            result = self.cli("analyze", log, "--address", "0x103")
+            self.assertEqual(result["artifacts"][0]["memory"]["operations"], {"map anon": 1})
+
+    def test_headless(self):
+        program = "import sys;sys.modules['tkinter']=None;sys.path.insert(0,sys.argv[1]);import diagnostics;sys.exit(diagnostics.diagnostics_main(['summary',sys.argv[2],'--json']))"
+        result = subprocess.run([sys.executable, "-c", program, str(TOOLS), str(self.trace)],
+                                capture_output=True, timeout=60, check=True)
+        self.assertEqual(json.loads(result.stdout)["status"], "complete")
+
+    def test_discovery(self):
+        script = self.folder / "unknown.py"
+        script.write_text("raise RuntimeError()\n")
+        script.with_suffix(".diagnostic.json").write_text(json.dumps(
+            dict(version=1, description="test", inputs=["a"], parameters=[], outputs=["b"])))
+        self.assertEqual(engine.registry_entry(script)["inputs"], ["a"])
+        self.assertEqual(engine.registry_entry(script)["status"], "inspection only")
+
+    def test_capture(self):
+        out = self.folder / "capture"
+        args = ["capture", "--exe", sys.executable, "--output", out, "--cwd", self.folder, "--arg=-c",
+                "--arg=import os,sys;print(sys.argv[1],os.environ['APS5_TRACE_SECONDS']);print('x'*200000)",
+                "--arg=one two & three"]
+        self.cli(*args, code=7)
+        self.assertIn("one two & three 0:30", (out / "stdout.log").read_text())
+        self.cli(*args, code=3)
+        self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=raise SystemExit(8)",
+                 "--output", self.folder / "failed", code=5)
+
+    def test_native_window(self):
+        from test_performance_capture import CaptureFixture
+        fixture = CaptureFixture()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        fixture.write_summary()
+        fixture.write_trace()
+        output = self.folder / "native"
+        program = """
+import gzip, json, os, pathlib
+pid = os.getpid()
+out = pathlib.Path(os.environ['APS5_TRACE_DIR'])
+summary = json.loads(pathlib.Path("aps5-summary.jsonl").read_text())
+trace = json.loads(gzip.decompress(pathlib.Path(summary['trace']).read_bytes()))
+for event in trace['traceEvents']:
+    event['pid'] = pid
+summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
+(out / summary['trace']).write_bytes(gzip.compress(json.dumps(trace).encode()))
+(out / 'aps5-summary.jsonl').write_text(json.dumps(summary) + chr(10))
+"""
+        result = self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=" + program,
+                          "--cwd", fixture.directory, "--output", output, "--profile", "frames",
+                          "--delay", "3", "--duration", "2")
+        self.assertEqual(result["state"], "complete")
+
+    def test_omission_paths(self):
+        result = engine.bounded({"a/b": [1, 2], "a": {"b": [1, 2, 3]}}, 1)
+        self.assertEqual(result["omitted"], {"/a~1b": 1, "/a/b": 2})
+
+    def test_audio_graph(self):
+        log = self.folder / "audio.log"
+        log.write_text("[audioout] port 1: device 3 did not drain in 200 ms\n" * 2)
+        self.assertEqual(self.cli("analyze", log)["findings"][0]["evidence"]["lines"], 2)
+        graph = self.folder / "graph.json"
+        graph.write_text(json.dumps(dict(version=1, total_calls=0, dropped_callsite_events=0, edges=[])))
+        self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
+        compressed = graph.with_suffix(".json.gz")
+        compressed.write_bytes(gzip.compress(graph.read_bytes()))
+        graph = compressed
+        self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
+
+    def test_timeout_cancel(self):
+        for name, flags in (("cancel", ["--cancel-file", self.trace]), ("timeout", ["--timeout", "0.3"])):
+            out = self.folder / name
+            self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=import time,pathlib;time.sleep(1);"
+                     "pathlib.Path('orphan').touch()", "--cwd", self.folder, "--output", out, *flags, code=6)
+        time.sleep(1.2)
+        self.assertFalse((self.folder / "orphan").exists())
+
+    @unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
+    def test_gui(self):
+        import diagnostics_gui
+        root = diagnostics_gui.tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        window = diagnostics_gui.Window(root)
+        root.clipboard_clear = mock.Mock()
+        root.clipboard_append = mock.Mock()
+        for action in ("startup", "analyze", "summary"):
+            window.path.set(str(self.trace))
+            if action != "startup":
+                getattr(window, action)()
+            deadline = time.monotonic() + 60
+            while window.child and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.02)
+            self.assertIsNone(window.child)
+        window.section.set("cpu")
+        window.show_section()
+        self.assertIn("presenter", window.details.get("1.0", "end"))
+        export = self.folder / "export.json"
+        with mock.patch.object(diagnostics_gui.filedialog, "asksaveasfilename", return_value=str(export)):
+            window.export()
+        self.assertEqual(json.loads(export.read_text())["schema_version"], 1)
+        self.assertTrue(window.tools)
+        self.assertEqual(window.report["artifacts"][0]["performance"]["frames"], 2)
+        root.clipboard_append.assert_called_once()
+        window.tabs.select(3)
+        key = window.extra.get_children()[0]
+        window.extra.selection_set(key)
+        expected = window.extra.data[key]
+        window.show_selection()
+        window.copy_row()
+        self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected]))
+        window.copy_row(True)
+        self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected["name"]]))
+        with mock.patch.object(diagnostics_gui.subprocess, "Popen", side_effect=OSError("failed")):
+            window.analyze()
+        self.assertIsNone(window.analyzed)
+        window.report["omitted"] = {"/findings": 5}
+        with mock.patch.object(window, "start") as start:
+            window.summary()
+            start.assert_called_once_with("summary", str(self.trace))
+
+
+if __name__ == "__main__":
+    unittest.main()
