@@ -32,6 +32,13 @@ class TrackerTests(unittest.TestCase):
                                     "[z](https://github.com/other/AnyPS5/pull/9) |")
         self.assertEqual(rows["a"]["links"], [7, 8])
 
+    def test_bare_and_titled_links(self):
+        rows = tracker.tracker_rows('| a | Function | [PR](https://github.com/boykopovar/AnyPS5/pull/7 "Fix") '
+                                    'https://github.com/boykopovar/AnyPS5/pull/8, '
+                                    '<https://github.com/boykopovar/AnyPS5/pull/9> '
+                                    'https://github.com/boykopovar/AnyPS5/pull/10bad |')
+        self.assertEqual(rows["a"]["links"], [7, 8, 9])
+
     def test_ownership(self):
         rows = tracker.tracker_rows("| a | Function | |\n| b | Function | |")
         status = {"a": {"lib": "stub"}, "b": {"lib": "implemented", "other": "declared"}}
