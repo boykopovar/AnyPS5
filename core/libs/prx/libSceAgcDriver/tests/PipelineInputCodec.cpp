@@ -1,10 +1,16 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <optional>
 #include <random>
 #include <stdexcept>
 
@@ -307,6 +313,23 @@ int main() try {
         RequireCodec(keptGaps.recordErrors && keptGaps.gaps.empty() && keptGaps.records == 1u &&
                      !allGaps.recordErrors && allGaps.gaps.size() == 1u && allGaps.gaps.front().reason == lost.reason,
                      "the reader kept a loss record past its memory limit");
+    }
+    {
+        const auto marked = root / "marked-inputs";
+        auto lockPath = marked;
+        lockPath += ".incomplete.lock";
+        const std::array<std::uint64_t, 1> lost{7u};
+        std::future<bool> marking;
+        std::optional<CacheFileLock> held(std::in_place, lockPath);
+        RequireCodec(held->Held(), "could not hold the shutdown marker lock");
+        marking = std::async(std::launch::async, [&] { return MarkPipelineInputsIncomplete(marked, 1u, lost); });
+        RequireCodec(marking.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout,
+                     "the shutdown marker was written while another writer held its lock");
+        held.reset();
+        RequireCodec(marking.get(), "the shutdown marker was not written after its lock was released");
+        const auto read = ReadPipelineInputs(marked);
+        RequireCodec(std::ranges::any_of(read.skipped, [](const auto& entry) { return entry.first.starts_with("incomplete:"); }),
+                     "the shutdown marker written after the lock was released is not reported");
     }
     return 0;
 } catch (const std::exception& error) {

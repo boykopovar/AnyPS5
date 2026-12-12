@@ -162,7 +162,7 @@ std::int32_t ReadStatus(std::int32_t* error, const char* caller) {
     const int savedErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(&status, error, sizeof(status));
     errno = savedErrno;
-    if (!read) NotImplemented_nid_no_patch(caller);
+    if (!read) GuestFault_nid_no_patch(caller);
     return status;
 }
 
@@ -171,14 +171,14 @@ void WriteStatus(std::int32_t* error, std::int32_t status, std::int32_t previous
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(error, &status, sizeof(status));
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(caller);
+    if (!written) GuestFault_nid_no_patch(caller);
 }
 
 void WriteOutput(void* destination, const void* source, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
-    if (!written) NotImplemented_nid_no_patch(caller);
+    if (!written) GuestFault_nid_no_patch(caller);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
@@ -189,7 +189,7 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
         writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
     }
     errno = savedErrno;
-    if (!writable) NotImplemented_nid_no_patch(caller);
+    if (!writable) GuestFault_nid_no_patch(caller);
 }
 
 GuestFromU TranslateFromU(UConverterFromUCallback action, const void* context) {
