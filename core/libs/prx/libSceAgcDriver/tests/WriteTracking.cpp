@@ -1178,6 +1178,71 @@ void CheckUnwatchKeepsRewatchOfOtherPages() {
     Require(written.size() == 1 && written[0] == std::pair(import, import + 4096), "a rewatched page was listed as a CPU store after another page of its block left the watch");
 }
 
+void CheckStoreWhileUnwatchedIsListed(bool privateWalk) {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    const auto since = CollectWrittenBlocks(import, Block, std::numeric_limits<std::uint64_t>::max(), written);
+    UnwatchImport(import, Block / 2);
+    *reinterpret_cast<volatile std::uint8_t*>(import + 4096) = 0x22;
+    if (privateWalk) Require(RewatchPrivate(import, Block / 2), "a private range did not return to the write watch");
+    else Rewatch(PageSpan(import, Block / 2));
+    Require(Watched(import, Block), "the rewatched range is not watched");
+    Require(!OnlyRewatchedSince(import, Block, since), "a CPU store made while unwatched read as only a rewatch");
+    CollectWrittenBlocks(import, Block, since, written, true);
+    Require(written.size() == 1 && written[0] == std::pair(import + 4096, import + 8192), "a CPU store made while unwatched was hidden by the rewatch");
+}
+
+void CheckStoreWhileUnwatchedIsListedAfterRewatch() {
+    CheckStoreWhileUnwatchedIsListed(false);
+}
+
+void CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch() {
+    CheckStoreWhileUnwatchedIsListed(true);
+}
+
+void ReleaseToPlaceholder(void* granule, std::size_t bytes) {
+    Require(VirtualFree(granule, bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0, "cannot return a granule to a placeholder");
+}
+
+void CommitPlaceholder(void* granule, std::size_t bytes, ULONG watch) {
+    using Allocate = PVOID(WINAPI*)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER*, ULONG);
+    static const auto allocate = reinterpret_cast<Allocate>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
+    Require(allocate != nullptr && allocate(GetCurrentProcess(), granule, bytes, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER | watch, PAGE_READWRITE, nullptr, 0) != nullptr, "cannot commit a granule over its placeholder");
+}
+
+void CheckFailedPrivateRewatchKeepsStore(bool throws) {
+    constexpr std::size_t Granule = 16384;
+    auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * Block, Block));
+    Require(memory != nullptr, "cannot reserve the failed private rewatch fixture");
+    GuestArena::GuestArenaCommit_nid_postfix(memory, 2 * Block, PAGE_READWRITE, Granule);
+    const auto covered = reinterpret_cast<std::uint64_t>(memory);
+    std::memset(memory, 0x11, 2 * Block);
+    BumpCollectEpoch();
+    const auto before = CollectWrites(covered, 2 * Block);
+    Require(before != 0, "the failed private rewatch fixture was not collected");
+    Unwatch(covered + Block, Block);
+    memory[8] = 0x22;
+    auto* failing = memory + Block;
+    ReleaseToPlaceholder(failing, Granule);
+    if (throws) CommitPlaceholder(failing, Granule, 0);
+    const bool rewatched = RewatchPrivate(covered, 2 * Block);
+    if (throws) ReleaseToPlaceholder(failing, Granule);
+    CommitPlaceholder(failing, Granule, MEM_WRITE_WATCH);
+    Require(!rewatched, "a private rewatch whose walk failed succeeded");
+    Require(!UnchangedSince(covered, Block, before), "a CPU store consumed by a failed private rewatch read as unchanged");
+    GuestArena::GuestArenaReset_nid_postfix(memory, 2 * Block);
+    GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * Block);
+}
+
+void CheckRefusedPrivateRewatchKeepsStore() {
+    CheckFailedPrivateRewatchKeepsStore(false);
+}
+
+void CheckThrowingPrivateRewatchKeepsStore() {
+    CheckFailedPrivateRewatchKeepsStore(true);
+}
+
 void CheckUnwatchKeepsRewatchProofOfOtherPages() {
     ImportFixture fixture(2 * Block, 2 * Block);
     const auto import = fixture.Base();
@@ -1210,7 +1275,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckUnwatchKeepsRewatchProofOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore}) {
         try {
             check();
         } catch (const std::exception& error) {
@@ -1260,6 +1325,41 @@ void CheckRewatchedDirectMemoryComparedWhenShared() {
     Require(memory[bytes + 8] == 0x5a, "the second mapping does not see a store into the first");
     Require(CollectWritesUncached(base + Block, Block) != 0, "shared direct memory that never left the watch stopped being collected");
     std::cout << "rewatched direct memory: compared once shared, not armed; other shared direct memory still collected\n";
+}
+
+void CheckPrivateRewatchRefusesSharedDirectMemory() {
+    constexpr std::size_t bytes = 2 * Block;
+    auto* memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(2 * bytes, Block));
+    Require(memory != nullptr, "cannot reserve the shared private rewatch fixture");
+    struct Cleanup {
+        std::uint8_t* memory;
+        HANDLE section = nullptr;
+        ~Cleanup() {
+            GuestArena::GuestArenaReset_nid_postfix(memory, 2 * bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(memory, 2 * bytes);
+            if (section == nullptr) return;
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+        }
+    } cleanup{memory};
+    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(cleanup.section != nullptr, "cannot create the shared private rewatch backing");
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    const auto native = [](const std::uint8_t* address) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info), "cannot query the shared private rewatch fixture");
+        return info;
+    };
+    GuestArena::GuestArenaMapDirect_nid_postfix(memory, bytes, cleanup.section, 0, PAGE_READWRITE);
+    Require(native(memory).Type == MEM_PRIVATE && Watched(base, bytes), "the direct memory is not resident and watched");
+    Unwatch(base, Block);
+    Require(RewatchPrivate(base, Block) && Watched(base, Block), "resident direct memory did not return to the write watch through a private rewatch");
+    GuestArena::GuestArenaMapDirect_nid_postfix(memory + bytes, bytes, cleanup.section, 0, PAGE_READWRITE);
+    Require(native(memory).Type == MEM_MAPPED && native(memory + bytes).Type == MEM_MAPPED, "a second mapping kept the direct memory resident");
+    Unwatch(base, Block);
+    Require(!RewatchPrivate(base, Block), "a private rewatch restored tracking over a shared view");
+    Require(!Watched(base, Block), "a refused private rewatch left a shared view watched");
+    std::cout << "private rewatch: resident direct memory restored, shared direct memory refused\n";
 }
 
 struct ComparedSharing {
@@ -3036,6 +3136,7 @@ int main(int argc, char** argv) {
         if (std::wstring_view(GetCommandLineW()).ends_with(RewatchedSharedMode)) {
             CheckRewatchedDirectMemoryComparedWhenShared();
             CheckImportedDirectMemoryComparedWhenShared();
+            CheckPrivateRewatchRefusesSharedDirectMemory();
             return 0;
         }
         if (std::wstring_view(GetCommandLineW()).ends_with(ImportAliasSharedMode)) {

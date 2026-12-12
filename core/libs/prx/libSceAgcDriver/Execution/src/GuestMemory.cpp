@@ -15,6 +15,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <cerrno>
+#include <deque>
 #include <unordered_set>
 #include <condition_variable>
 #include <mutex>
@@ -330,6 +331,70 @@ std::atomic<std::uint64_t> collectEpochBumps{0};
 std::atomic<std::uint64_t> prefetchRanges{0};
 std::atomic<std::uint64_t> prefetchWalks{0};
 std::atomic<std::uint64_t> unwatchSerial{0};
+
+struct UnwatchChange {
+    std::uint64_t serial;
+    std::uint64_t begin;
+    std::uint64_t end;
+};
+
+struct UnwatchLog {
+    std::mutex mutex;
+    std::deque<UnwatchChange> entries;
+    std::uint64_t incompleteThrough = 0;
+};
+
+UnwatchLog* makeUnwatchLog() noexcept {
+    try {
+        return new UnwatchLog;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+
+UnwatchLog* unwatchLog() noexcept {
+    static auto* const log = makeUnwatchLog();
+    return log;
+}
+
+void bumpUnwatchSerial(std::span<const std::pair<std::uint64_t, std::uint64_t>> spans) {
+    constexpr std::size_t LogEntries = 4096;
+#ifdef _WIN32
+    constexpr std::uint64_t page = 4096;
+#else
+    const auto page = std::max<std::uint64_t>(4096, ::getpagesize());
+#endif
+    auto* const history = unwatchLog();
+    if (history == nullptr) {
+        unwatchSerial.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    auto& log = *history;
+    const std::lock_guard lock(log.mutex);
+    const auto serial = unwatchSerial.fetch_add(1, std::memory_order_release) + 1;
+    try {
+        for (const auto& [begin, end] : spans) {
+            if (end < begin || end > std::numeric_limits<std::uint64_t>::max() - (page - 1)) {
+                log.incompleteThrough = serial;
+                continue;
+            }
+            if (begin == end) continue;
+            log.entries.push_back({serial, begin & ~(page - 1), (end + page - 1) & ~(page - 1)});
+        }
+    } catch (const std::bad_alloc&) {
+        log.incompleteThrough = serial;
+    }
+    while (log.entries.size() > LogEntries) {
+        log.incompleteThrough = std::max(log.incompleteThrough, log.entries.front().serial);
+        log.entries.pop_front();
+    }
+}
+
+void bumpUnwatchSerial(std::uint64_t address, std::size_t bytes) {
+    const bool wraps = bytes > std::numeric_limits<std::uint64_t>::max() - address;
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{address, wraps ? 0 : address + bytes}}};
+    bumpUnwatchSerial(span);
+}
 // Walks that reported at least one written page (the ones the probe pass used to double), and the
 // tracker mutex acquisitions that had to wait (APS5_PROFILE_DRAW; see lockTracker).
 std::atomic<std::uint64_t> collectDirty{0};
@@ -1854,6 +1919,10 @@ struct WriteTracker {
         leafFor(block).hintBlocks[block % LeafBlocks] = generation;
     }
 
+    void clearHint(std::uint64_t block) {
+        if (const auto& leaf = leaves[block / LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % LeafBlocks] = 0;
+    }
+
     std::uint64_t hintOf(std::uint64_t block) const {
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->hintBlocks[block % LeafBlocks] : 0;
@@ -2151,11 +2220,11 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
-        if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
+        tracker.clearHint(block);
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
-    unwatchSerial.fetch_add(1, std::memory_order_release);
+    bumpUnwatchSerial(address, bytes);
 }
 #endif
 
@@ -2244,13 +2313,13 @@ void stampWindowRuns(StampRuns& runs) {
 #ifdef _WIN32
 std::atomic<FreshCollectHook> freshCollectHook{nullptr};
 
-bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t stop, bool armedOnly) {
+bool collectWindowsWrites(StampRuns& runs, std::uint64_t first, std::uint64_t stop, bool armedOnly, bool privateOnly = false) {
     auto& tracker = runs.tracker;
     const bool fresh = runs.kind == StampKind::Fresh;
     if (fresh) {
         if (const auto hook = freshCollectHook.load(std::memory_order_acquire)) return hook(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
     }
-    const auto collect = fresh ? &GuestArena::GuestArenaCollectFreshWrites_nid_postfix : armedOnly ? &GuestArena::GuestArenaCollectArmedWrites_nid_postfix : &GuestArena::GuestArenaCollectWrites_nid_postfix;
+    const auto collect = privateOnly ? &GuestArena::GuestArenaCollectPrivateWrites_nid_no_patch : fresh ? &GuestArena::GuestArenaCollectFreshWrites_nid_postfix : armedOnly ? &GuestArena::GuestArenaCollectArmedWrites_nid_postfix : &GuestArena::GuestArenaCollectWrites_nid_postfix;
     static const bool singlePass = std::getenv("APS5_NO_SINGLE_PASS_COLLECT") == nullptr;
     const auto walk = [&](bool clear) {
         auto cursor = first;
@@ -2289,13 +2358,14 @@ void noteRefusedWalk(WriteTracker& tracker, std::uint64_t first, std::uint64_t s
 }
 #endif
 
-bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, StampKind kind, bool armedOnly = false, const WindowCopy* window = nullptr) {
+bool walkWrites(WriteTracker& tracker, std::uint64_t first, std::uint64_t stop, StampKind kind, bool armedOnly = false, const WindowCopy* window = nullptr, bool privateOnly = false) {
     ++tracker.generation;
     observationPoint(1);
     StampRuns runs{tracker, kind, 0, window, {}};
 #ifdef _WIN32
-    const bool complete = collectWindowsWrites(runs, first, stop, armedOnly);
+    const bool complete = collectWindowsWrites(runs, first, stop, armedOnly, privateOnly);
 #else
+    static_cast<void>(privateOnly);
     const auto dirtyRuns = collectDirtyRuns.load(std::memory_order_relaxed);
     const auto collect = armedOnly ? &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix : &GuestWriteWatch::GuestWriteWatchCollect_nid_postfix;
     const bool complete = collect(static_cast<std::uintptr_t>(first), static_cast<std::size_t>(stop - first), &stampWrittenRun, &runs);
@@ -2736,6 +2806,21 @@ std::uint64_t UnwatchSerial() {
     return unwatchSerial.load(std::memory_order_acquire);
 }
 
+bool UnwatchChangesSince(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+    auto* const history = unwatchLog();
+    if (history == nullptr) {
+        current = UnwatchSerial();
+        return false;
+    }
+    auto& log = *history;
+    const std::lock_guard lock(log.mutex);
+    current = UnwatchSerial();
+    if (since < log.incompleteThrough || since > current) return false;
+    const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const UnwatchChange& entry) { return value < entry.serial; });
+    for (auto it = first; it != log.entries.end(); ++it) spans.emplace_back(it->begin, it->end);
+    return true;
+}
+
 void AdoptLatestCollectEpoch() {
     const auto latest = lastBumpedEpoch.load(std::memory_order_acquire);
     if (latest > HostThreadSlot<std::uint64_t, CollectEpochSlot>::Get()) HostThreadSlot<std::uint64_t, CollectEpochSlot>::Set(latest);
@@ -2888,7 +2973,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
 #ifdef _WIN32
     tracker.startHints(address, bytes);
     if (tracker.coverage.Exclude(address, bytes, GuestArena::GuestArenaCommitGeneration_nid_postfix())) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -2899,7 +2984,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
     }
 #else
     if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes, true)) {
-        unwatchSerial.fetch_add(1, std::memory_order_release);
+        bumpUnwatchSerial(address, bytes);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
@@ -3016,6 +3101,28 @@ void Unwatch(std::uint64_t address, std::size_t bytes) {
     unwatchLocked(tracker, address, bytes);
 }
 
+#ifdef _WIN32
+static void StampRewatchedPages(WriteTracker& tracker, std::uint64_t begin, std::uint64_t end) {
+    const auto walked = tracker.generation.load(std::memory_order_relaxed);
+    ++tracker.generation;
+    for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
+        const auto blockStart = tracker.blockBegin(block);
+        const auto noted = tracker.cpuPages.find(block);
+        bool stored = false;
+        for (auto page = std::max(begin, blockStart); page < std::min<std::uint64_t>(end, blockStart + WriteBlockBytes); page += WritePageBytes) {
+            if (noted != tracker.cpuPages.end() && noted->second.pages[(page - blockStart) / WritePageBytes] == walked) stored = true;
+            else tracker.notePages(tracker.rewatchPages, page, page + WritePageBytes, tracker.generation);
+        }
+        if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
+        tracker.stamp(block, tracker.generation, StampKind::Cpu);
+        if (stored) continue;
+        tracker.rewatchStamps[block] = tracker.stampOf(block);
+        tracker.anyRewatchStamp.store(true, std::memory_order_release);
+    }
+    tracker.noteCpuStore(begin, end, tracker.generation);
+}
+#endif
+
 void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
 #ifdef _WIN32
     auto& tracker = Tracker();
@@ -3029,20 +3136,62 @@ void Rewatch(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) {
         if (tracker.coverage.Covers(begin, bytes)) continue;
         GuestArena::GuestArenaCompareWhenShared_nid_no_patch(static_cast<std::uintptr_t>(begin), bytes);
         if (!walkWrites(tracker, begin, end, StampKind::Cpu) || !tracker.coverage.Restore(begin, bytes)) continue;
-        ++tracker.generation;
-        tracker.noteCpuStore(begin, end, tracker.generation);
-        tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
-        for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
-            if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
-            tracker.stamp(block, tracker.generation, StampKind::Cpu);
-            tracker.rewatchStamps[block] = tracker.stampOf(block);
-            tracker.anyRewatchStamp.store(true, std::memory_order_release);
-        }
+        StampRewatchedPages(tracker, begin, end);
         restored = true;
     }
-    if (restored) unwatchSerial.fetch_add(1, std::memory_order_release);
+    if (restored) bumpUnwatchSerial(ranges);
 #else
     static_cast<void>(ranges);
+#endif
+}
+
+bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
+#ifdef _WIN32
+    if (bytes == 0 || bytes > UINTPTR_MAX - address || address + bytes > UINTPTR_MAX - (WriteBlockBytes - 1u)) return false;
+    const auto first = address & ~std::uint64_t{WritePageBytes - 1u};
+    const auto stop = (address + bytes + WritePageBytes - 1u) & ~std::uint64_t{WritePageBytes - 1u};
+    const auto blockFirst = first & ~std::uint64_t{WriteBlockBytes - 1u};
+    const auto blockStop = (stop + WriteBlockBytes - 1u) & ~std::uint64_t{WriteBlockBytes - 1u};
+    const auto span = static_cast<std::size_t>(stop - first);
+    const auto blockBytes = static_cast<std::size_t>(blockStop - blockFirst);
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    if (!tracker.watched || first < tracker.base || stop - tracker.base > tracker.size || tracker.coverage.Covers(first, span)) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered;
+    try {
+        for (auto page = first; page < stop; page += WritePageBytes) {
+            if (tracker.coverage.Covers(page, WritePageBytes)) continue;
+            if (!uncovered.empty() && uncovered.back().second == page) uncovered.back().second = page + WritePageBytes;
+            else uncovered.emplace_back(page, page + WritePageBytes);
+        }
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(blockFirst, blockBytes) || !GuestArena::GuestArenaCompareWhenUnshared_nid_no_patch(blockFirst, blockBytes)) return false;
+    const auto refuse = [&] {
+        for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) tracker.clearHint(block);
+        unwatchLocked(tracker, first, span);
+        return false;
+    };
+    try {
+        if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return refuse();
+    } catch (const std::system_error&) {
+        return refuse();
+    }
+    if (!tracker.coverage.Restore(first, span)) return false;
+    if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
+        for (const auto& [begin, end] : uncovered) unwatchLocked(tracker, begin, static_cast<std::size_t>(end - begin));
+        return false;
+    }
+    StampRewatchedPages(tracker, first, stop);
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> changed{{{blockFirst, blockStop}}};
+    bumpUnwatchSerial(changed);
+    return true;
+#else
+    static_cast<void>(address);
+    static_cast<void>(bytes);
+    return false;
 #endif
 }
 
