@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Module/ModuleArgs.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include "GuestDeferredModule.hpp"
 #include "tests/CommandLineArgument.hpp"
@@ -75,9 +76,13 @@ static void APS5_VABI ProviderStartedFirst(const char* path) {
 }
 
 static void APS5_VABI NestedLoad(const char* path) {
+    const auto* pending = static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch());
+    const auto outer = *pending;
+    Require(outer.args == sizeof(GuestDeferredModuleArgs) && outer.argp != nullptr, "outer module arguments are present");
     int result = -1;
     const int id = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &result);
     Require(id >= 0, "nested load from a dependency");
+    Require(pending->args == outer.args && pending->argp == outer.argp, "nested load restores outer module arguments");
     Require(sceKernelStopUnloadModule(id, 0, nullptr, 0, nullptr, nullptr) == 0, "nested close");
 }
 
