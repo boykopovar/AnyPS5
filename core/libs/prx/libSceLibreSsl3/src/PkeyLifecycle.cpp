@@ -288,6 +288,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -383,6 +384,36 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
     key->key = nullptr;
 }
 
+template<typename TKey, std::size_t Count>
+int CopyBignumParameters(const LibreSsl3EvpPkey& from, const LibreSsl3EvpPkey& to, const void* TKey::* const (&fields)[Count]) {
+    constexpr const char* function = "EVP_PKEY_copy_parameters_nid_postfix";
+    if (!from.key) GuestFault_nid_no_patch(function);
+    const TKey source = ReadGuestValue(static_cast<const TKey*>(from.key), function, "unreadable source key");
+    for (const auto field : fields) {
+        if (!(source.*field)) {
+            LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, MissingParameters);
+            return 0;
+        }
+    }
+    auto* destination = static_cast<TKey*>(to.key);
+    for (const auto field : fields) {
+        auto* copy = BN_dup_nid_postfix(static_cast<const Bignum*>(ReadGuestValue(&(static_cast<const TKey*>(from.key)->*field), function, "unreadable source parameter")));
+        if (!copy) return 0;
+        if (!destination) {
+            BN_free_nid_postfix(copy);
+            GuestFault_nid_no_patch(function);
+        }
+        const void* previous = ReadGuestValue(&(destination->*field), function, "unreadable destination parameter");
+        RequireWritableGuest(&(destination->*field), function, "unwritable destination parameter");
+        BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(previous)));
+        destination->*field = copy;
+    }
+    return 1;
+}
+
+constexpr const void* LibreSsl3Dsa::* DsaParameters[] = {&LibreSsl3Dsa::p, &LibreSsl3Dsa::q, &LibreSsl3Dsa::g};
+constexpr const void* LibreSsl3Dh::* DhParameters[] = {&LibreSsl3Dh::p, &LibreSsl3Dh::g};
+
 } // namespace
 
 extern "C" {
@@ -466,8 +497,9 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(LibreSsl3EvpPke
         LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, DifferentKeyTypes);
         return 0;
     }
-    if (toCopy.type == NoneType || toCopy.type == RsaType || toCopy.type == Rsa2Type || toCopy.type == RsaPssType) return 0;
-    if (toCopy.type != EcType) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters for non-EC key types");
+    if (toCopy.type == DsaType) return CopyBignumParameters(fromCopy, toCopy, DsaParameters);
+    if (toCopy.type == DhType) return CopyBignumParameters(fromCopy, toCopy, DhParameters);
+    if (toCopy.type != EcType) return 0;
     const auto* sourceKey = static_cast<const EcKey*>(fromCopy.key);
     auto* destinationKey = static_cast<EcKey*>(toCopy.key);
     if (!sourceKey) {
