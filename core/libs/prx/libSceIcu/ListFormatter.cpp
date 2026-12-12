@@ -3,7 +3,6 @@
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
-#include <algorithm>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -62,7 +61,7 @@ std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
     std::int32_t value = 0;
     const bool ok = GuestCopyIn_nid_no_patch(&value, status, sizeof(value));
     errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -71,7 +70,7 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     const int savedErrno = errno;
     const bool ok = GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing));
     errno = savedErrno;
-    if (!ok) NotImplemented_nid_no_patch(caller);
+    if (!ok) GuestFault_nid_no_patch(caller);
 }
 
 std::string ReadGuestCString(const char* source, const char* caller) {
@@ -83,7 +82,7 @@ std::string ReadGuestCString(const char* source, const char* caller) {
         const int savedErrno = errno;
         const bool ok = GuestCopyIn_nid_no_patch(chunk, source + text.size(), count);
         errno = savedErrno;
-        if (!ok) NotImplemented_nid_no_patch(caller);
+        if (!ok) GuestFault_nid_no_patch(caller);
         const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
         text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
         if (end) return text;
@@ -91,7 +90,7 @@ std::string ReadGuestCString(const char* source, const char* caller) {
 }
 
 std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, const char* caller) {
-    if (!source && length == 0) return {};
+    if (!source || length < -1) return {};
     std::u16string text;
     if (length >= 0) {
         text.resize(static_cast<std::size_t>(length));
@@ -99,7 +98,7 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
             const int savedErrno = errno;
             const bool ok = GuestCopyIn_nid_no_patch(text.data(), source, static_cast<std::size_t>(length) * sizeof(char16_t));
             errno = savedErrno;
-            if (!ok) NotImplemented_nid_no_patch(caller);
+            if (!ok) GuestFault_nid_no_patch(caller);
         }
         return text;
     }
@@ -108,7 +107,7 @@ std::u16string ReadGuestU16String(const char16_t* source, std::int32_t length, c
         const int savedErrno = errno;
         const bool ok = GuestCopyIn_nid_no_patch(&ch, source + text.size(), sizeof(ch));
         errno = savedErrno;
-        if (!ok) NotImplemented_nid_no_patch(caller);
+        if (!ok) GuestFault_nid_no_patch(caller);
         if (ch == 0) return text;
         text.push_back(ch);
     }
@@ -130,7 +129,7 @@ HostStrings ReadGuestStrings(const char16_t* const strings[], const std::int32_t
         const bool ok = GuestCopyIn_nid_no_patch(
             guestPtrs.data(), strings, static_cast<std::size_t>(stringCount) * sizeof(const char16_t*));
         errno = savedErrno;
-        if (!ok) NotImplemented_nid_no_patch(caller);
+        if (!ok) GuestFault_nid_no_patch(caller);
     }
     if (stringLengths != nullptr) {
         host.lengths.resize(static_cast<std::size_t>(stringCount));
@@ -138,7 +137,7 @@ HostStrings ReadGuestStrings(const char16_t* const strings[], const std::int32_t
         const bool ok = GuestCopyIn_nid_no_patch(
             host.lengths.data(), stringLengths, static_cast<std::size_t>(stringCount) * sizeof(std::int32_t));
         errno = savedErrno;
-        if (!ok) NotImplemented_nid_no_patch(caller);
+        if (!ok) GuestFault_nid_no_patch(caller);
     }
     host.storage.reserve(static_cast<std::size_t>(stringCount));
     host.pointers.reserve(static_cast<std::size_t>(stringCount));
@@ -190,15 +189,12 @@ std::int32_t APS5_VABI ulistfmt_format_nid_postfix(const UListFormatter* listfmt
         listfmt, host.pointers.empty() ? nullptr : host.pointers.data(),
         host.lengths.empty() ? nullptr : host.lengths.data(), stringCount,
         resultCapacity > 0 ? buffer.data() : nullptr, resultCapacity, &local);
-    if (resultCapacity > 0 && length >= 0 && local != Icu::IllegalArgument) {
-        const std::size_t count = (std::min)(static_cast<std::size_t>(resultCapacity),
-                                             static_cast<std::size_t>(length) + (length < resultCapacity ? 1u : 0u));
-        if (count > 0) {
-            const int savedErrno = errno;
-            const bool ok = GuestCopyOut_nid_no_patch(result, buffer.data(), count * sizeof(char16_t));
-            errno = savedErrno;
-            if (!ok) NotImplemented_nid_no_patch(__func__);
-        }
+    if (resultCapacity > 0 && local <= 0 && length >= 0 && length <= resultCapacity) {
+        const std::size_t count = static_cast<std::size_t>(length) + (length < resultCapacity ? 1u : 0u);
+        const int savedErrno = errno;
+        const bool ok = GuestCopyOut_nid_no_patch(result, buffer.data(), count * sizeof(char16_t));
+        errno = savedErrno;
+        if (!ok) GuestFault_nid_no_patch(__func__);
     }
     WriteStatus(status, incoming, local, __func__);
     return length;

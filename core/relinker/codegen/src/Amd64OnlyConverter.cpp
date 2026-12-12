@@ -71,7 +71,7 @@ public:
                 if (auto placement = _relocate(index, *first, index))
                     return placement;
             }
-            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1))
+            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1) && !_claimed.contains(index + 1) && !_keptSegment(index + 1, avoidSegment))
                 fallback = _relocate(index, index, index + 1, true);
         }
         return fallback;
@@ -165,8 +165,12 @@ private:
         return kind != ControlFlowKind::Sequential && kind != ControlFlowKind::ConditionalBranch;
     }
 
+    [[nodiscard]] bool _keptSegment(const std::size_t index, const bool avoidSegment) const {
+        return (avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0;
+    }
+
     [[nodiscard]] bool _movable(const std::size_t index, const bool last, const bool avoidSegment = false) const {
-        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !((avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0);
+        return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !_keptSegment(index, avoidSegment);
     }
 
     [[nodiscard]] TrampolineSite _site(const std::uint64_t start, const std::size_t length, LoweredBody body) const {
@@ -189,8 +193,12 @@ private:
     [[nodiscard]] std::optional<std::size_t> _forwardEnd(const std::size_t index, const bool avoidSegment) const {
         for (auto last = index + 1; last < _matches.size(); ++last) {
             const bool spans = _spansJump(index, last);
-            if (!_pending.contains(last) && !_movable(last, spans, avoidSegment))
+            if (_pending.contains(last)) {
+                if (_claimed.contains(last) || _keptSegment(last, avoidSegment))
+                    return std::nullopt;
+            } else if (!_movable(last, spans, avoidSegment)) {
                 return std::nullopt;
+            }
             if (spans)
                 return last;
         }
@@ -332,7 +340,8 @@ public:
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
-        const std::vector<Domain::CodeRange>& dataRanges
+        const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges
     ) const override;
 
 private:
@@ -352,6 +361,7 @@ private:
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -444,6 +454,7 @@ void Amd64OnlyConverter::_convertSegment(
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -463,7 +474,11 @@ void Amd64OnlyConverter::_convertSegment(
         if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
             data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
     data = MergeCodeRanges(std::move(data));
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, {}, _tolerantScan);
+    std::vector<Domain::CodeRange> unwind;
+    for (const auto& range : unwindRanges)
+        if (range.End > range.Begin && range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            unwind.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, std::move(unwind), _tolerantScan);
     auto matches = _atFileOffset(ph.Offset, [&] {
         if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
         auto masked = seg;
@@ -570,10 +585,11 @@ void Amd64OnlyConverter::_convertSegment(
                         const std::span<const std::uint8_t> bytes(seg.data() + following.Offset, following.Length);
                         const auto info = decoder.DecodeInstruction(bytes.data(), bytes.size());
                         const bool amdOnly = _matcher->Match(bytes.data(), bytes.size()).has_value();
-                        if (amdOnly && trailingBytes == 0) {
+                        const bool keepSegment = _keepSegmentAccesses && info.SegmentPrefix != 0;
+                        if (amdOnly && trailingBytes == 0 && !keepSegment) {
                             sequence.push_back(bytes);
                             taken.push_back(next);
-                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || (_keepSegmentAccesses && info.SegmentPrefix != 0)) {
+                        } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || keepSegment) {
                             throw CodegenException("AMD-only instruction too short for a jump is followed by an instruction that cannot move", ph.Offset + following.Offset);
                         } else {
                             trailingBytes += following.Length;
@@ -629,7 +645,8 @@ void Amd64OnlyConverter::_convertSegment(
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
-    const std::vector<Domain::CodeRange>& dataRanges
+    const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -642,7 +659,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);

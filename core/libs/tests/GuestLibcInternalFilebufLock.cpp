@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 
@@ -31,6 +33,17 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "filebuf lock: %s\n", message);
     std::abort();
+}
+
+void RequireFault(Operation operation, const char* message) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        operation(nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, message);
 }
 
 int TryFromOtherThread(FileStream* stream) {
@@ -79,6 +92,10 @@ void Check(Operation lock, Operation unlock) {
 }
 
 int main() {
+    RequireFault(_ZNSt13basic_filebufIcSt11char_traitsIcEE5_LockEv_nid_postfix, "a null narrow file buffer faults on lock");
+    RequireFault(_ZNSt13basic_filebufIwSt11char_traitsIwEE5_LockEv_nid_postfix, "a null wide file buffer faults on lock");
+    RequireFault(_ZNSt13basic_filebufIcSt11char_traitsIcEE7_UnlockEv_nid_postfix, "a null narrow file buffer faults on unlock");
+    RequireFault(_ZNSt13basic_filebufIwSt11char_traitsIwEE7_UnlockEv_nid_postfix, "a null wide file buffer faults on unlock");
     Check(_ZNSt13basic_filebufIcSt11char_traitsIcEE5_LockEv_nid_postfix,
         _ZNSt13basic_filebufIcSt11char_traitsIcEE7_UnlockEv_nid_postfix);
     Check(_ZNSt13basic_filebufIwSt11char_traitsIwEE5_LockEv_nid_postfix,
