@@ -219,6 +219,8 @@ struct CachedTexture {
 // Entries in use order (front = most recent) with a hash index by key: a lookup is O(1) and the
 // eviction takes the back. APS5_NO_TEXTURE_HASH=1 finds entries by scanning the list (the index is
 // still kept), the linear lookup of before.
+enum class SampledPressure { Healthy, Observed, Floor, Reclaiming };
+
 struct TextureCache {
     AgcDriver::Mutex mutex;
     std::list<CachedTexture> entries;
@@ -241,7 +243,14 @@ struct TextureCache {
         std::uint64_t reclaimedBytes = 0;
     } counts;
     std::chrono::steady_clock::time_point countsReported = std::chrono::steady_clock::now();
-    VkPhysicalDevice budgetDevice = VK_NULL_HANDLE;
+    VkPhysicalDevice budgetPhysical = VK_NULL_HANDLE;
+    VkDevice budgetDevice = VK_NULL_HANDLE;
+    SampledPressure sampledPressure = SampledPressure::Healthy;
+    std::optional<std::uint32_t> budgetHeap;
+    std::uint64_t sampledReclaimCredit = 0;
+    std::uint64_t sampledReclaimBudget = 0;
+    std::uint64_t sampledReclaimCharge = 0;
+    std::uint64_t hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
     std::chrono::steady_clock::time_point budgetRead{};
     std::uint64_t budget = 0;
     std::uint64_t reportedBudget = 0;
@@ -872,6 +881,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     static struct {
         AgcDriver::Mutex mutex;
         VkPhysicalDevice device{VK_NULL_HANDLE};
+        VkDevice logicalDevice{VK_NULL_HANDLE};
         std::chrono::steady_clock::time_point read{};
         std::uint64_t budget{0};
         std::uint64_t ceiling{0};
@@ -887,17 +897,20 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
         const auto read = [&] {
             reported.emplace(context.ReportedBudget());
             cached.device = context.physical;
+            cached.logicalDevice = context.device;
             cached.read = now;
-            const auto sampled = SampledTextureMemory();
+            const auto budgetMemory = context.BudgetMemory();
+            const auto heap = largestDeviceLocalHeap(budgetMemory);
+            const auto sampled = heap ? SampledTextureMemory(context.device)[*heap] : SampledTextureMemory();
             const auto storage = storageCacheBytes();
             const auto owned = UsageWithoutHostImports(context.memory, *reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-            snapshot = CalculateStorageTextureBudget(context.BudgetMemory(), &owned, sampled, storage, demandBudget());
+            snapshot = CalculateStorageTextureBudget(budgetMemory, &owned, sampled, storage, demandBudget());
             cached.budget = snapshot.selectedBudget;
             cached.ceiling = snapshot.ceiling;
             cached.calculatedAt = std::chrono::steady_clock::now();
             cached.last = snapshot;
         };
-        if (cached.device != context.physical || now - cached.read >= std::chrono::seconds(1)) read();
+        if (cached.device != context.physical || cached.logicalDevice != context.device || now - cached.read >= std::chrono::seconds(1)) read();
         const auto needed = std::min(required, cached.ceiling);
         if (needed > cached.budget && context.bufferPool != nullptr && context.bufferPool->ReclaimIdleDevice(needed - cached.budget, now) != 0) read();
         if (evictsRecent && needed > cached.budget) {
@@ -925,21 +938,113 @@ std::optional<std::size_t> storageEntries() {
     return entries;
 }
 
+constexpr std::uint64_t SampledBudgetFloor = 2048ull << 20u;
+constexpr std::uint64_t SampledPressureMargin = 16ull << 20u;
+constexpr std::uint64_t SampledReclaimHeadroom = 4ull << 20u;
+constexpr std::uint64_t DemandStorageSlack = 256ull << 20u;
+constexpr std::uint64_t DemandHeadroomDivisor = 16;
+
+std::uint64_t addBudgetBytes(std::uint64_t left, std::uint64_t right) {
+    return left + std::min(right, std::numeric_limits<std::uint64_t>::max() - left);
+}
+
+std::uint64_t sampledBaseReserve(const VkPhysicalDeviceMemoryProperties& memory, std::uint64_t budget, std::uint64_t storageBytes, bool demand) {
+    if (demand) return addBudgetBytes(storageBytes, DemandStorageSlack + budget / DemandHeadroomDivisor);
+    return addBudgetBytes(std::max(TextureCacheBudget(memory), storageBytes), budget / 8u);
+}
+
+void reportSampledPressure(const Context& context, std::uint32_t heap, SampledPressure pressure, std::uint64_t initialBudget, std::uint64_t initialReserved, const std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS>& sampled, VkDeviceSize reclaimed, const VkPhysicalDeviceMemoryBudgetPropertiesEXT& reported, std::uint64_t budget, std::uint64_t hostBudget) {
+    const char* state = "clear";
+    if (pressure == SampledPressure::Observed) state = "observe";
+    if (pressure == SampledPressure::Floor) state = "floor";
+    if (pressure == SampledPressure::Reclaiming) state = "reclaim";
+    char live[VK_MAX_MEMORY_HEAPS * 24 + 1]{};
+    char* out = live;
+    for (std::uint32_t index = 0; index < std::min<std::uint32_t>(context.memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++index) {
+        out += std::snprintf(out, sizeof(live) - (out - live), "%s%u:%llu", index == 0 ? "" : ",", index, static_cast<unsigned long long>(sampled[index]));
+    }
+    const bool negative = initialReserved > initialBudget;
+    const auto magnitude = negative ? initialReserved - initialBudget : initialBudget - initialReserved;
+    std::fprintf(stderr, "[gpu-memory] sampled-pressure=%s heap=%u unclamped_bytes=%s%llu live_sampled_bytes_by_heap=%s reclaimed_bytes=%llu heap_budget_bytes=%llu heap_usage_bytes=%llu sampled_budget_bytes=%llu host_admission_budget_bytes=%llu\n",
+        state, heap, negative ? "-" : "", static_cast<unsigned long long>(magnitude), live,
+        static_cast<unsigned long long>(reclaimed), static_cast<unsigned long long>(reported.heapBudget[heap]),
+        static_cast<unsigned long long>(reported.heapUsage[heap]), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(hostBudget));
+}
+
 std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     if (const auto forced = forcedCacheBudget(); forced != 0) return forced;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.BudgetMemory());
+    const auto staticBudget = [&cache](const VkPhysicalDeviceMemoryProperties& memory) {
+        cache.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
+        return TextureCacheBudget(memory);
+    };
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return staticBudget(context.BudgetMemory());
     const auto now = std::chrono::steady_clock::now();
-    if (cache.budgetDevice == context.physical && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
+    const bool fresh = cache.budgetPhysical != context.physical || cache.budgetDevice != context.device;
+    if (!fresh && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
     const auto budgetMemory = context.BudgetMemory();
-    const auto reported = context.ReportedBudget();
-    const auto sampled = SampledTextureMemory();
-    const auto storage = storageCacheBytes();
-    const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-    const auto budget = SampledTextureBudget(budgetMemory, &owned, sampled + storage, storage, demandBudget());
-    const bool fresh = cache.budgetDevice != context.physical;
+    const auto heap = largestDeviceLocalHeap(budgetMemory);
+    if (!heap) return staticBudget(budgetMemory);
+
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{};
+    std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> sampled{};
+    VkDeviceSize storageBytes = 0;
+    std::uint64_t baseReserve = 0;
+    std::uint64_t reserved = 0;
+    const auto read = [&] {
+        reported = context.ReportedBudget();
+        const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
+        sampled = SampledTextureMemory(context.device);
+        const auto [storageAllocated, storageBudgeted] = StorageTexture::CachedMemoryOnHeap(context.device, *heap);
+        storageBytes = storageAllocated;
+        baseReserve = sampledBaseReserve(budgetMemory, reported.heapBudget[*heap], storageBudgeted, demandBudget());
+        const auto usage = owned.heapUsage[*heap];
+        const auto credited = std::min(usage, addBudgetBytes(sampled[*heap], storageBytes));
+        reserved = addBudgetBytes(usage - credited, baseReserve);
+    };
+    read();
+    const auto initialBudget = reported.heapBudget[*heap];
+    const auto initialReserved = reserved;
+    const auto desired = addBudgetBytes(reserved, SampledBudgetFloor);
+    const bool pressure = initialBudget != 0 && desired >= initialBudget;
+    const auto deficit = desired - std::min(desired, initialBudget);
+    const auto previous = fresh ? SampledPressure::Healthy : cache.sampledPressure;
+    const bool poolCanReclaim = !context.integratedGpu && context.bufferPool != nullptr && context.bufferPool->CanReclaimIdleDeviceOnHeap(*heap);
+    const bool canRecover = poolCanReclaim && initialBudget > addBudgetBytes(baseReserve, SampledBudgetFloor);
+    const bool observe = pressure && canRecover && previous == SampledPressure::Healthy && !fresh &&
+        cache.budget > SampledBudgetFloor && deficit < SampledPressureMargin;
+    VkDeviceSize reclaimed = 0;
+    if (poolCanReclaim && initialBudget != 0) {
+        const auto target = pressure && canRecover && !observe ? addBudgetBytes(deficit, SampledReclaimHeadroom) : 0u;
+        reclaimed = context.bufferPool->ReclaimIdleDeviceOnHeap(*heap, target, now);
+        if (reclaimed != 0) read();
+    }
+    const auto granted = reported.heapBudget[*heap];
+    const auto limit = [&](std::uint64_t heapBudget, std::uint64_t charge) {
+        return heapBudget == 0 ? TextureCacheBudget(budgetMemory) : std::max(SampledBudgetFloor, heapBudget - std::min(heapBudget, charge));
+    };
+    const auto budget = observe ? std::min(cache.budget, SampledBudgetFloor + SampledPressureMargin) : limit(granted, reserved);
+    auto state = pressure ? SampledPressure::Floor : SampledPressure::Healthy;
+    if (observe) state = SampledPressure::Observed;
+    if (reclaimed != 0) state = SampledPressure::Reclaiming;
+    cache.sampledPressure = state;
+    const auto storedCredit = fresh || cache.budgetHeap != heap || !poolCanReclaim ? 0 : cache.sampledReclaimCredit;
+    const auto beforeReclaim = addBudgetBytes(initialBudget, cache.sampledReclaimCharge);
+    const auto previousCredit = std::min(storedCredit, beforeReclaim - std::min(beforeReclaim, addBudgetBytes(initialReserved, cache.sampledReclaimBudget)));
+    if (previousCredit == 0) {
+        cache.sampledReclaimBudget = initialBudget;
+        cache.sampledReclaimCharge = initialReserved;
+    }
+    const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
+    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
+    const auto increasedGrant = granted - std::min(granted, initialBudget);
+    const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
+    cache.sampledReclaimCredit = std::min(addBudgetBytes(previousCredit, credit), retentionHeadroom);
+    if (state != previous && MemoryAccounting::Enabled()) reportSampledPressure(context, *heap, state, initialBudget, initialReserved, sampled, reclaimed, reported, budget, cache.hostAdmissionBudget);
+    cache.budgetHeap = heap;
     std::optional<std::chrono::steady_clock::time_point> storageCalculatedAt;
     const auto storageLimit = storageBudget(context, 0, &storageCalculatedAt);
-    if (const auto heap = largestDeviceLocalHeap(budgetMemory); heap && (fresh || SampledBudgetReportDue(cache.reportedBudget, budget, now - cache.reportedAt) || SampledBudgetReportDue(cache.reportedStorage, storageLimit, now - cache.reportedAt))) {
+    if (fresh || SampledBudgetReportDue(cache.reportedBudget, budget, now - cache.reportedAt) || SampledBudgetReportDue(cache.reportedStorage, storageLimit, now - cache.reportedAt)) {
         char was[48] = "";
         char wasStorage[48] = "";
         char storageLimitAge[32] = "unavailable";
@@ -951,12 +1056,13 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
             std::snprintf(was, sizeof(was), " (was %llu MiB)", static_cast<unsigned long long>(cache.reportedBudget >> 20u));
             std::snprintf(wasStorage, sizeof(wasStorage), " (was %llu MiB)", static_cast<unsigned long long>(cache.reportedStorage >> 20u));
         }
-        std::fprintf(stderr, "[gpu] sampled texture cache budget %llu MiB%s: device-local heap %u has a VK_EXT_memory_budget budget of %llu MiB and uses %llu MiB, %llu MiB of it sampled textures (%llu MiB in the cache) and %llu MiB cached storage images; active storage image cache budget %llu MiB%s; storage_limit_age_ms=%s\n", static_cast<unsigned long long>(budget >> 20u), was, *heap, static_cast<unsigned long long>(reported.heapBudget[*heap] >> 20u), static_cast<unsigned long long>(reported.heapUsage[*heap] >> 20u), static_cast<unsigned long long>(sampled >> 20u), static_cast<unsigned long long>(cache.bytes >> 20u), static_cast<unsigned long long>(storage >> 20u), static_cast<unsigned long long>(storageLimit >> 20u), wasStorage, storageLimitAge);
+        std::fprintf(stderr, "[gpu] sampled texture cache budget %llu MiB%s: device-local heap %u has a VK_EXT_memory_budget budget of %llu MiB and uses %llu MiB, %llu MiB of it sampled textures (%llu MiB in the cache) and %llu MiB cached storage images; active storage image cache budget %llu MiB%s; storage_limit_age_ms=%s\n", static_cast<unsigned long long>(budget >> 20u), was, *heap, static_cast<unsigned long long>(reported.heapBudget[*heap] >> 20u), static_cast<unsigned long long>(reported.heapUsage[*heap] >> 20u), static_cast<unsigned long long>(sampled[*heap] >> 20u), static_cast<unsigned long long>(cache.bytes >> 20u), static_cast<unsigned long long>(storageBytes >> 20u), static_cast<unsigned long long>(storageLimit >> 20u), wasStorage, storageLimitAge);
         cache.reportedBudget = budget;
         cache.reportedStorage = storageLimit;
         cache.reportedAt = now;
     }
-    cache.budgetDevice = context.physical;
+    cache.budgetPhysical = context.physical;
+    cache.budgetDevice = context.device;
     cache.budgetRead = now;
     cache.budget = budget;
     return budget;
@@ -1495,7 +1601,12 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         }
         return record;
     };
-    if (!admitTexture(cache, key, entry.accounted, budget)) {
+    auto admissionBudget = budget;
+    if (budget > cache.hostAdmissionBudget && forcedCacheBudget() == 0 &&
+        (!entry.bytes.empty() || (entry.accounted != 0 && (texture->AllocationHeap() != cache.budgetHeap || (source != nullptr && !source->Cached()))))) {
+        admissionBudget = cache.hostAdmissionBudget;
+    }
+    if (!admitTexture(cache, key, entry.accounted, admissionBudget)) {
         markReleased(texture);
         logLookup(madeRecord());
         reportCacheCounts(cache, budget);
@@ -2115,12 +2226,6 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
 
 }
 
-namespace {
-constexpr std::uint64_t SampledBudgetFloor = 2048ull << 20u;
-constexpr std::uint64_t DemandStorageSlack = 256ull << 20u;
-constexpr std::uint64_t DemandHeadroomDivisor = 16;
-}
-
 std::uint64_t TextureCacheBudget(const VkPhysicalDeviceMemoryProperties& memory) {
     const auto heap = largestDeviceLocalHeap(memory);
     return std::max<std::uint64_t>(2048ull << 20u, heap ? memory.memoryHeaps[*heap].size / 4u : 0u);
@@ -2168,7 +2273,7 @@ std::uint64_t SampledTextureBudget(const VkPhysicalDeviceMemoryProperties& memor
     const auto budget = reported->heapBudget[*heap];
     const auto usage = reported->heapUsage[*heap];
     const auto other = usage - std::min<std::uint64_t>(usage, textureBytes);
-    const auto reserved = demand ? other + storageBytes + DemandStorageSlack + budget / DemandHeadroomDivisor : other + std::max(TextureCacheBudget(memory), storageBytes) + budget / 8u;
+    const auto reserved = addBudgetBytes(other, sampledBaseReserve(memory, budget, storageBytes, demand));
     return std::max<std::uint64_t>(SampledBudgetFloor, budget > reserved ? budget - reserved : 0u);
 }
 
@@ -2269,6 +2374,10 @@ void ClearCachedTextures(VkDevice device) {
         }
         sampled.spare.clear();
         sampled.spareBytes = 0;
+        if (sampled.budgetDevice == device) {
+            sampled.budgetDevice = VK_NULL_HANDLE;
+            sampled.hostAdmissionBudget = std::numeric_limits<std::uint64_t>::max();
+        }
     }
     auto& storage = StorageTextures();
     storage.allRecentAtPresent.store(0, std::memory_order_relaxed);
