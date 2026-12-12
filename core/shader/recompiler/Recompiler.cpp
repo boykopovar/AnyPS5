@@ -197,7 +197,7 @@ std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, 
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
+    return request.target.bindlessImages;
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
