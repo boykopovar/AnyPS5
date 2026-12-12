@@ -12,7 +12,7 @@ if(NOT DEFINED ENV{ANYPS5_REQUIRE_VULKAN} AND DEFINED VULKAN_PROBE)
             RESULT_VARIABLE probeResult OUTPUT_VARIABLE probeOutput ERROR_VARIABLE probeError TIMEOUT 20
     )
     file(WRITE "${runDirectory}/vulkan-probe.log" "${probeOutput}\n${probeError}")
-    if(probeResult STREQUAL "77")
+    if(probeResult STREQUAL "77" AND NOT probeOutput MATCHES "the device does not export a pipeline cache with a valid Vulkan header")
         message(STATUS "compute pipeline inspection: skipped, no usable Vulkan device")
         return()
     endif()
