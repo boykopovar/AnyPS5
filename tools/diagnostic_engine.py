@@ -479,12 +479,19 @@ def analyze_capture(path, options):
                 else:
                     companion = file.with_name("aps5-summary.jsonl")
                     if not path.is_dir() and not companion.is_symlink() and companion.is_file():
-                        matches = [r for r in digest.load_summary_lines(companion)
-                                   if r.get("trace") == file.name and "window" in r]
-                        if len(matches) == 1:
-                            summaries[file.name] = matches[0]
-                        elif matches:
-                            item["quality"]["warnings"].append("Multiple matching summaries")
+                        try:
+                            if companion.stat().st_size > 4194304:
+                                raise ValueError("oversized companion")
+                            matches = [r for r in digest.load_summary_lines(companion)
+                                       if r.get("trace") == file.name and "window" in r]
+                            if len(matches) == 1:
+                                performance.check_finite_json(matches[0])
+                                performance.validate(matches[0])
+                                summaries[file.name] = matches[0]
+                            elif matches:
+                                item["quality"]["warnings"].append("Multiple matching summaries")
+                        except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                            item["quality"]["warnings"].append("Cannot use optional aps5-summary.jsonl")
                     trace_data(item, data, options, summaries.get(file.name))
                 del data
             items.append(item)

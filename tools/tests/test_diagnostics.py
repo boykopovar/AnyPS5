@@ -150,6 +150,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [EVENTS[-2]]).encode()))
         self.cli("analyze", self.trace, code=7)
 
+    def test_optional_summary(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY))
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"]["trace"], self.trace.name)
+        for text in ("{", json.dumps(dict(SUMMARY, window=None))):
+            path.write_text(text)
+            item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+            self.assertEqual(item["kind"], "trace")
+            self.assertIsNone(item["metadata"]["summary"])
+            self.assertIn("Cannot use optional aps5-summary.jsonl", item["quality"]["warnings"])
+
     def test_summary_and_compare(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
