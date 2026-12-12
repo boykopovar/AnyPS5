@@ -378,3 +378,4 @@ if(BUILD_TESTING)
         endif()
     endforeach()
 endif()
+# SPDX-License-Identifier: GPL-2.0-only
