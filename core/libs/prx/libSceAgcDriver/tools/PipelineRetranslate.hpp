@@ -14,6 +14,7 @@ namespace AgcDriver::Tools {
 
 struct RetranslateReport {
     std::size_t builds = 0;
+    bool memoryRefused = false;
     std::size_t verified = 0;
     std::size_t deferred = 0;
     std::size_t uncovered = 0;

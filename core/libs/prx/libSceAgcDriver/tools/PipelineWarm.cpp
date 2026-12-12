@@ -384,7 +384,7 @@ int Run(const Options& options) {
         std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
         if (samplingFailed) return Failed;
-        if (stopped) return Memory;
+        if (stopped || retranslated.memoryRefused) return Memory;
         if (retranslated.uncovered != 0) return Uncovered;
         return retranslated.deferred == 0 ? Done : Deferred;
     }

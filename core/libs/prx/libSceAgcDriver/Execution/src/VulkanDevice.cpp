@@ -3504,7 +3504,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     }
     const auto start = std::chrono::steady_clock::now();
     const auto replay = warmComputePipeline(shader, pushConstants);
-    if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::Refused, "not enough host memory to compile"};
+    if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::MemoryRefused, "not enough host memory to compile"};
     if (replay != Graphics::ComputePipelineReplayStatus::Built && replay != Graphics::ComputePipelineReplayStatus::Present) return {Outcome::Cancelled, {}};
     Graphics::RecordComputePipeline(shader, pushConstants);
     return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()};
