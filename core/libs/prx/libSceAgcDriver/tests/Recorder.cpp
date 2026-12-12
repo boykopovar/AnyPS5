@@ -15425,6 +15425,15 @@ public:
         return continued;
     }
 
+    bool DrawWith(Recorder& recorder, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}) const {
+        const auto start = recorder.StartDrawPass(PassKey, false, false, access);
+        if (!start.continued) begin(start.commands);
+        recorder.GraphicsState().BindPipeline(context, pipeline, 0);
+        context.Function<PFN_vkCmdDraw>("vkCmdDraw")(start.commands, 3, 1, 0, 0);
+        recorder.LeaveRenderPassOpen(PassKey, Recorder::NoTiming, false, access, std::move(afterPass));
+        return start.continued;
+    }
+
     auto DrawSecondary(Recorder& recorder) const {
         const auto start = recorder.StartDrawPass(PassKey, false, false, PassAccess{}, true);
         if (!start.continued) begin(start.commands, true);
@@ -16046,6 +16055,61 @@ void discardedSampleTests(const Device& device) {
     Require(Recorder::SampleDumpCounts().capacityFolds == capacityFolds + 1, "a discarded batch at the fold capacity did not fold");
     restoredTotal("a discarded batch that folded earlier samples at capacity", beforeCapacity, shortOfCapacity);
     std::cout << "Recorder discarded sample tests passed\n";
+}
+
+void deferPastPassTests(const Device& device) {
+    auto context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context);
+    CoverPass cover(context);
+    constexpr std::uint64_t Base = 0x7d0000000000ull;
+    const std::pair<std::uint64_t, std::uint64_t> read{Base, Base + 256};
+    const std::pair<std::uint64_t, std::uint64_t> deferred{Base + 4096, Base + 4352};
+    const std::pair<std::uint64_t, std::uint64_t> unrelated{Base + 8192, Base + 8448};
+    const PassAccess reading{std::span(&read, 1), {}, {}, {}, false, false};
+    const PassAccess readingDeferred{std::span(&deferred, 1), {}, {}, {}, false, false};
+    const PassAccess unknownReads{{}, {}, {}, {}, true, false};
+    int ran = 0;
+    const auto count = [&](Recorder& after) {
+        Require(!after.RenderPassOpen(), "deferred work ran inside the pass it was deferred past");
+        ++ran;
+    };
+    Require(!recorder.DeferPastPass(deferred, count), "work was deferred past a pass while none was open");
+    Require(!cover.DrawWith(recorder, reading), "the first draw of a batch continued a pass");
+    Require(!recorder.DeferPastPass(read, count), "a write over a range the open pass reads was deferred past it");
+    Require(recorder.DeferPastPass(deferred, count), "a write the open pass does not touch was not deferred past it");
+    Require(cover.DrawWith(recorder, reading), "a draw that does not touch the deferred write did not continue the pass");
+    Require(ran == 0, "deferred work ran while its pass was open");
+    Require(!cover.DrawWith(recorder, readingDeferred), "a draw reading the deferred write continued the pass it was deferred past");
+    Require(ran == 1, "the deferred write did not run before the draw that reads it");
+    Require(recorder.DeferPastPass(unrelated, count), "a write the new pass does not touch was not deferred past it");
+    recorder.Commands();
+    Require(ran == 2, "deferred work did not run when a command closed its pass");
+    Require(!cover.DrawWith(recorder, unknownReads), "a draw after a command continued a pass");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass that reads unknown memory");
+    Require(cover.DrawWith(recorder, reading), "a draw reading known memory did not continue a pass that reads unknown memory");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass that reads unknown memory");
+    recorder.Commands();
+    Require(ran == 2, "work that was not deferred ran");
+    Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
+    for (std::size_t index = 0; index < Recorder::MaxDeferredPastPass; ++index) {
+        const std::uint64_t begin = Base + 0x10000 + (Recorder::MaxDeferredPastPass - index) * 32;
+        Require(recorder.DeferPastPass({begin, begin + 16}, count), "a write below the per-pass limit was not deferred past the pass");
+    }
+    Require(!recorder.DeferPastPass(unrelated, count), "a write beyond the per-pass limit was deferred past the pass");
+    Require(ran == 2, "deferred work ran while its pass was open");
+    recorder.Commands();
+    Require(ran == 2 + static_cast<int>(Recorder::MaxDeferredPastPass), "the writes deferred up to the per-pass limit did not all run when a command closed their pass");
+    Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
+    Require(recorder.DeferPastPass(unrelated, count), "a write was not deferred past a new pass after the previous pass reached the per-pass limit");
+    recorder.Submit();
+    Require(ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "deferred work did not run when its batch was submitted");
+    int finished = 0;
+    Require(!cover.DrawWith(recorder, reading, [&](CommandState&) { ++finished; }), "the first draw of a batch continued a pass");
+    Require(!recorder.DeferPastPass(unrelated, count), "a write was deferred past a pass with a finalizer");
+    recorder.Submit();
+    Require(finished == 1 && ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "work that was not deferred ran, or the pass finalizer did not run once");
+    recorder.Sync();
 }
 
 void discardActionTests(const Device& device) {
@@ -21627,6 +21691,15 @@ int main(int argc, char** argv) {
         Device& device = *created;
         if (drawIndexFlush) return drawIndexFlushTests(device) ? 0 : 77;
         if (argc == 2 && std::string_view(argv[1]) == "--multisample-use-collect-only") return multisampleUseCollectTests(device) ? 0 : 77;
+        if (argc == 2 && std::string_view(argv[1]) == "--defer-past-pass-only") {
+            if (!device.Graphics()) {
+                std::cout << "skipped, the test queue has no graphics\n";
+                return 77;
+            }
+            deferPastPassTests(device);
+            std::cout << "Defer past pass tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-lifetime-only") return RunHostImportLifetimeTests(device.GetContext());
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-mutation-race-only") return RunHostImportMutationRaceTests(device.GetContext());
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {

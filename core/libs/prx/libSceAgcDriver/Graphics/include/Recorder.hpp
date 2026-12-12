@@ -202,6 +202,8 @@ public:
     DrawPassStart StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents = false);
     void LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool fenced, const PassAccess& access, std::function<void(CommandState&)> afterPass = {}, bool secondaryContents = false);
     void AfterRenderPass(std::function<void(Recorder&)> work);
+    static constexpr std::size_t MaxDeferredPastPass = 256;
+    bool DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work);
     void SealPassWriteOnly();
     static bool HasWriteOnlyHazards();
     // DCC "uncompressed" key stores (DccMetadata.cpp StoreUncompressedOnGpu): queued on the open
@@ -996,6 +998,7 @@ private:
             std::uint32_t timing = NoTiming;
             std::function<void(CommandState&)> afterPass;
             std::vector<std::function<void(Recorder&)>> afterEnd;
+            std::size_t deferredPastPass = 0;
             PassBreak closedBy = PassBreak::NewBatch;
         } renderPass;
         PassHazards passHazards;
