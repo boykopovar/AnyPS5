@@ -598,6 +598,40 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
     const std::uint32_t brackets[]{0x62F, '(', 0x62F, ')'};
     const std::uint32_t bracketVisual[]{'(', 0x62F, ')', 0x62F};
     checkArabic(brackets, bracketVisual, iconOrder, 4, 0x11);
+
+    const std::vector<std::uint32_t> longRtl(3000, 0x62F);
+    for (bool warm : {false, true}) {
+        ParsedCodes input{longRtl.data(), longRtl.size(), 0, font};
+        FontTextSource src{};
+        FontString str = nullptr;
+        Require(sceFontTextSourceInit(&src, parsed.text, 3, ParseCodes, &input) == SCE_FONT_OK);
+        Require(sceFontCreateString(memory, &src, nullptr, &str) == SCE_FONT_OK);
+        std::uint32_t n = 0;
+        auto* text = sceFontStringRefersTextCharacters(str, &n);
+        Require(text && n == longRtl.size());
+        const auto select = [&](unsigned offset) {
+            const auto* view = sceFontStringRefersRenderCharacters(str, text + offset, text + longRtl.size() - 1, &n);
+            Require(view && n == longRtl.size() - offset);
+            return view;
+        };
+        const auto* full = select(0);
+        const auto* prior = warm ? select(1) : nullptr;
+        const auto* target = select(2);
+        Require(target[0].textOrder == longRtl.data() + 2999 && target[2997].textOrder == longRtl.data() + 2);
+        const auto* again = select(1);
+        if (warm) Require(again == prior);
+        Require(select(2) == target && select(0) == full);
+        if (warm) {
+            FontWriting cursor{};
+            Require(sceFontWritingInit(&cursor, str, prior) == SCE_FONT_OK);
+            for (unsigned i = 2999; i > 0; --i) {
+                Require(sceFontWritingRefersRenderStep(&cursor));
+                Require(sceFontWritingRefersRenderStepCharacter(&cursor, nullptr) == text + i);
+            }
+            Require(!sceFontWritingRefersRenderStep(&cursor));
+        }
+        Require(sceFontDestroyString(&str) == SCE_FONT_OK);
+    }
 #endif
 
     FontTextCodes codes;

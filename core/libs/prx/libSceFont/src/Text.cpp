@@ -567,11 +567,6 @@ const FontTextCharacter* APS5_VABI sceFontStringRefersRenderCharacters(FontStrin
 
         for (const auto& range : *data->ranges)
             if (range.first == start && range.last == last) return range.glyphs.data();
-        std::size_t cached = 0;
-        for (const auto& view : *data->ranges) cached += view.glyphs.size();
-        if (cached + count > MAX_PARSED_CHARACTERS * 2) {
-            return none();
-        }
         RenderRange range{start, last, {}};
         range.glyphs.reserve(count);
         std::copy_if(first, limit, std::back_inserter(range.glyphs), selected);
