@@ -185,6 +185,65 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("<svg", output.read_text(encoding="utf8"))
         self.cli("timeline", self.trace, "--output", output, code=3)
 
+    def report_file(self, number, title="PPSA12345", missing=True, partial=False):
+        data = json.loads((FIXTURES / "stop-missing-function.json").read_text(encoding="utf8"))
+        data["game"]["titleId"] = title
+        data["run"]["id"] = f"{number:032x}"
+        data["truncated"]["functions"] = int(partial)
+        if not missing:
+            data["missing"]["functions"] = []
+            data["stop"]["kind"] = "none"
+            data["run"]["exit"] = "normal"
+        path = self.folder / f"report{number}.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_aggregate_runs(self):
+        first = self.report_file(1)
+        self.report_file(2)
+        self.report_file(3, "PPSA98765")
+        (self.folder / "duplicate.json").write_bytes(first.read_bytes())
+        result = self.cli("aggregate", self.folder, "--group-by", "library")
+        self.assertEqual(result["duplicates"], 1)
+        row = result["groups"][0]
+        self.assertEqual((row["titles"], row["runs"], row["calls"]), (2, 3, 3))
+        first.write_text(first.read_text().replace("PPSA12345", "PPSA45678"))
+        (self.folder / "invalid.json").write_text("{")
+        result = self.cli("aggregate", self.folder, "--group-by", "finding", code=7)
+        self.assertEqual(result["runs"], 2)
+        self.assertEqual(result["total_groups"], 2)
+        self.assertEqual(len(result["errors"]), 2)
+
+    def test_evidence_index(self):
+        import diagnostic_history as history
+
+        path = self.report_file(1)
+        archive = self.folder / "archive.json"
+        result = self.cli("aggregate", path, "--full", "--output", archive)
+        path.unlink()
+        row = result["groups"][0]
+        for option, key in (("--group", "group"), ("--finding", "sample")):
+            data = self.cli("evidence", archive, option, row[key])
+            self.assertEqual(data["evidence"], result["evidence"])
+        self.cli("evidence", archive, "--group", "unknown", code=3)
+        self.assertEqual(history.source_links("../lib", "name", {}), {})
+        source = self.folder / "core/libs/prx/libTest/Export.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text("int APS5_VABI testCall()")
+        with mock.patch.object(engine, "ROOT", self.folder / "tools"):
+            self.assertEqual(history.source_links("libTest", "testCall", {})["declaration"],
+                             "core/libs/prx/libTest/Export.cpp:1")
+
+    def test_compare_series(self):
+        first, second, third = self.report_file(1), self.report_file(2, missing=False), self.report_file(3)
+        steps = self.cli("history", first, second, third)["transitions"]
+        self.assertTrue(steps[0]["no_longer_observed"])
+        self.assertEqual(steps[0]["no_longer_observed"], steps[1]["seen_again"])
+        last = self.report_file(4, missing=False, partial=True)
+        self.assertIn("unconfirmed", self.cli("history", first, last, code=7)["transitions"][0])
+        self.cli("history", first, first, code=3)
+        self.cli("history", first, self.report_file(5, "PPSA99999"), code=3)
+
     def test_memory(self):
         log = self.folder / "memory.log"
         log.write_text("[memory] map anon 0x100+0x20\n[memory] unmap 0x200+0x30\n")

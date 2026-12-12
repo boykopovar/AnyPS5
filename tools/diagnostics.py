@@ -26,6 +26,19 @@ def arguments(argv):
             sub.add_argument("--sanitize", action="store_true")
         sub.add_argument("--output", type=Path, required=name in ("timeline", "capture"),
                          help="new capture directory, new HTML timeline or new JSON file")
+        if name in ("aggregate", "evidence"):
+            sub.add_argument("path", type=Path)
+            sub.add_argument("--top", type=int, default=10)
+            if name == "aggregate":
+                sub.add_argument("--group-by", choices=("function", "library", "finding"), default="function")
+                sub.add_argument("--rank-by", choices=("titles", "runs", "calls"), default="titles")
+                sub.add_argument("--full", action="store_true", help="include all groups and reusable evidence")
+            else:
+                selector = sub.add_mutually_exclusive_group(required=True)
+                selector.add_argument("--finding")
+                selector.add_argument("--group")
+        if name == "history":
+            sub.add_argument("paths", nargs="+", type=Path, help="same title, oldest first")
         if name == "guide":
             mode = sub.add_mutually_exclusive_group()
             mode.add_argument("topic", nargs="?", choices=engine.WORKFLOWS, help="focus on one investigation")
@@ -84,6 +97,10 @@ def arguments(argv):
 def execute(options):
     if options.command == "guide":
         return engine.diagnostic_guide(options)
+    if options.command in ("aggregate", "history", "evidence"):
+        import diagnostic_history as history
+        return {"aggregate": history.aggregate_runs, "history": history.compare_series,
+                "evidence": history.evidence_index}[options.command](options)
     if options.command == "doctor":
         return {**engine.capabilities(), "integrations": [
             engine.registry_entry(engine.ROOT / (name + ".py")) for name in engine.TOOLS]}

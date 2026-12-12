@@ -321,6 +321,35 @@ Use the same scene and machine for both captures. Check the recorded configurati
 before interpreting deltas. For a speed claim, include the [required evidence](../../CONTRIBUTING.md)
 from `tools/trace_digest.py` on main and the change.
 
+### Compare report collections
+
+Use a dedicated directory of AnyPS5 run reports. Start with one fixture in PowerShell.
+
+```powershell
+$sample = 'docs/run-report-fixtures/stop-missing-function.json'
+$archive = Join-Path $env:TEMP ("diagnostics-" + [guid]::NewGuid() + ".json")
+$result = python tools/diagnostics.py aggregate $sample --full --output $archive | ConvertFrom-Json
+$result.groups | Format-Table
+python tools/diagnostics.py evidence $archive --group $result.groups[0].group
+python tools/diagnostics.py evidence $archive --finding $result.groups[0].sample
+```
+
+Replace the sample with a folder to scan JSON and gzipped JSON reports recursively.
+Use `--group-by function`, `library` or `finding` (includes stops) and `--rank-by titles`, `runs` or `calls`.
+Inspect errors, duplicate counts and missing title IDs. Identical copies count once.
+Conflicting reports for one run ID are excluded. A frequent call alone does not establish a cause.
+
+Save the full archive outside the input folder. It includes evidence and can contain private stop messages.
+Review it before sharing. Evidence reads the saved snapshot without reopening the reports.
+A finding ID can match several reports with the same filename. Check the run key and content hash.
+Use `--top` to increase the default ten matches. Source locations and debt links reflect the checkout
+where the archive was created. Check that revision before relying on a line number.
+
+Run `python tools/diagnostics.py history before.json middle.json after.json` with distinct runs of one title
+in time order. The transitions record first observations, persistent findings and findings seen again.
+A change in stage or content version, missing coverage or a partial report makes disappearances uncertain.
+Check the scene, build and settings before concluding a regression or fix.
+
 ### Input and output limits
 
 The artifact ID uses the basename within one directory. Finding IDs also include the category
