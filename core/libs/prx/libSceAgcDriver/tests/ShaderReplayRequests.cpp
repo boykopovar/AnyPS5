@@ -73,11 +73,11 @@ int main(int argc, char** argv) try {
     if (argc != 2) return 2;
     using namespace ShaderRecompiler;
 #ifdef _WIN32
-    const bool runtimeFields = _putenv_s(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1") == 0;
+    const bool runtimeFields = _putenv_s(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1") == 0 && _putenv_s(PipelineSpecialization::RuntimeGraphicsFieldsSwitch, "") == 0;
 #else
-    const bool runtimeFields = setenv(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1", 1) == 0;
+    const bool runtimeFields = setenv(PipelineSpecialization::RuntimeDescriptorFieldsSwitch, "1", 1) == 0 && unsetenv(PipelineSpecialization::RuntimeGraphicsFieldsSwitch) == 0;
 #endif
-    if (!runtimeFields || !PipelineSpecialization::RuntimeDescriptorFields(true)) throw std::runtime_error("cannot turn on run-time descriptor fields to write a request captured with them");
+    if (!runtimeFields || !PipelineSpecialization::RuntimeDescriptorFields(true) || PipelineSpecialization::RuntimeGraphicsFields(false)) throw std::runtime_error("cannot turn on run-time descriptor fields alone to write a request captured with them");
     const std::filesystem::path directory = argv[1];
     std::filesystem::create_directories(directory);
     const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xbf068010u, 0xbf850006u, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};

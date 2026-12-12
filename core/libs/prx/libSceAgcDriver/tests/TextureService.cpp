@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -475,6 +476,15 @@ private:
 class HostMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
+        {
+            std::unique_lock gate(gateMutex);
+            if (heldAddress == address) {
+                ++heldReaders;
+                gateChanged.notify_all();
+                gateChanged.wait(gate, [&] { return heldAddress != address; });
+                --heldReaders;
+            }
+        }
         std::lock_guard lock(mutex);
         reads += words.size();
         if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
@@ -526,6 +536,19 @@ public:
         std::lock_guard lock(mutex);
         failRead = true;
     }
+    void HoldReadsAt(std::uint64_t address) {
+        std::lock_guard gate(gateMutex);
+        heldAddress = address;
+    }
+    bool WaitHeldReader(std::uint32_t milliseconds) {
+        std::unique_lock gate(gateMutex);
+        return gateChanged.wait_for(gate, std::chrono::milliseconds(milliseconds), [&] { return heldReaders != 0u; });
+    }
+    void ReleaseReads() {
+        std::lock_guard gate(gateMutex);
+        heldAddress = 0;
+        gateChanged.notify_all();
+    }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
         return reads;
@@ -543,6 +566,10 @@ private:
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
     bool failRead = false;
+    std::mutex gateMutex;
+    std::condition_variable gateChanged;
+    std::uint64_t heldAddress = 0;
+    std::uint32_t heldReaders = 0;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -551,7 +578,7 @@ public:
         for (std::uint32_t image = 0; image < DistinctImages; ++image) owners.push_back(std::make_shared<std::uint32_t>(image));
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
-        ++prepares;
+        const auto count = ++prepares;
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
@@ -562,6 +589,7 @@ public:
         if (!memory.Mapped(prepared.address, static_cast<std::size_t>(prepared.bytes))) throw std::runtime_error("AGC graphics: the test surface is not mapped");
         prepared.generation = memory.Collect(prepared.address, static_cast<std::size_t>(prepared.bytes));
         prepared.state = std::make_shared<std::uint32_t>(image);
+        if (count == unmapAfter.load()) memory.Unmap(unmapAddress, unmapBytes);
         return prepared;
     }
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
@@ -589,6 +617,11 @@ public:
         return true;
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
+    void UnmapAfterPrepares(std::uint64_t count, std::uint64_t address, std::size_t bytes) {
+        unmapAddress = address;
+        unmapBytes = bytes;
+        unmapAfter.store(prepares.load() + count);
+    }
 
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
@@ -600,6 +633,9 @@ private:
     const Images& images;
     HostMemory& memory;
     std::uint64_t surfaces;
+    std::atomic<std::uint64_t> unmapAfter{0};
+    std::uint64_t unmapAddress = 0;
+    std::size_t unmapBytes = 0;
     std::vector<std::shared_ptr<std::uint32_t>> owners;
 };
 
@@ -1647,6 +1683,38 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->HoldReadsAt(fixture.Address(0u));
+        const auto busy = service.Register(fixture.Registration(0u, 1u));
+        const bool held = fixture.memory->WaitHeldReader(10000u);
+        bool failed = false;
+        std::uint64_t id = 0;
+        if (held) {
+            fixture.memory->FailNextRead();
+            id = service.Register(fixture.Registration(1u, 1u));
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            const std::array served{id};
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()) == "injected texture table read failure";
+            }
+        }
+        fixture.memory->ReleaseReads();
+        Require(held, "the worker did not start reading the first table");
+        Require(failed, "Serve did not propagate the foreground table read failure");
+        Require(service.WaitPrimed(id, 10000u) && service.WaitPrimed(busy, 10000u), "a table whose foreground read failed was left off the worker queue");
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array served{id};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(1u)).has_value(), "the worker's retry of a failed foreground read did not install the record");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
     for (const bool descriptorTable : {false, true}) {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
@@ -1666,6 +1734,37 @@ void stateConsistencyTests(const Device& device) {
         const auto entry = service.Find(fixture.Key(0u));
         Require(entry.has_value() && entry->fault == 0u && entry->slot != 0u, "Serve published a stale snapshot after remapping");
         recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        fixture.mask = 15u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(0u)).has_value(), "the registered record was not served before the misses");
+        constexpr std::uint32_t Missed = 15u;
+        const auto mapping = fixture.memory->MappingSerial();
+        fixture.resolver->UnmapAfterPrepares(Missed, fixture.resolver->Surface(1u), static_cast<std::size_t>(Missed) * TextureService::PageBytes);
+        fixture.table->ForgetReportedMisses();
+        fixture.Dispatch(recorder, 0xd00u);
+        recorder.Submit();
+        recorder.Sync();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (fixture.memory->MappingSerial() == mapping && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(fixture.memory->MappingSerial() != mapping, "the worker did not prepare the missed records before the unmap");
+        service.Serve(served, recorder);
+        for (std::uint32_t record = 1; record <= Missed; ++record) {
+            const auto entry = service.Find(fixture.Key(record));
+            Require(entry.has_value() && entry->fault != 0u, "a miss prepared before its surface was unmapped was installed after the mapping check, record " + std::to_string(record));
+        }
+        fixture.Dispatch(recorder, 0xd01u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check("misses prepared before an unmap", [](std::uint32_t record) { return record == 0u; }) == 0u, "a dispatch sampled a miss prepared before its surface was unmapped");
         recorder.FlushDeferredReleases();
     }
     {
@@ -1897,7 +1996,7 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
-    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, idle table reclamation, and eviction of keys reached through misses passed\n";
+    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, misses prepared before an unmap, prepared redecode, idle table reclamation, and eviction of keys reached through misses passed\n";
 }
 
 }
