@@ -937,9 +937,6 @@ bool asyncTimelineReturnTests() {
     return true;
 }
 
-    return true;
-}
-
 bool drawIndexFlushTests(const Device& device) {
     if (!device.TimelineSemaphores()) {
         std::cout << "skipped, draw index flush requires Vulkan timeline semaphores\n";
