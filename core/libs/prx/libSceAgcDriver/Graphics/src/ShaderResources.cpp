@@ -7070,7 +7070,8 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
     for (std::uint32_t element = 0; element < binding.count; ++element) {
         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
         const bool sameAsPrevious = SameAsPreviousStorageElement(binding, element);
-        if (sameAsPrevious) ++mipOffset;
+        if (element < binding.imageMips.size()) mipOffset = binding.imageMips[element];
+        else if (sameAsPrevious) ++mipOffset;
         else mipOffset = 0;
         const auto* record = nextRecord();
         if (IsNullTextureResource(words)) {
