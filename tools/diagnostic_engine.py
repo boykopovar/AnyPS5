@@ -368,6 +368,9 @@ def trace_data(item, data, options, summary):
                   and len(value) == options.top}
         if len(item["waits"]) == options.top:
             ranked["waits"] = options.top
+        batches = item.get("gpu", {}).get("largest_gpu_batches", [])
+        if len(batches) >= options.top:
+            ranked["largest_gpu_batches"] = len(batches)
         if ranked:
             quality["rankings_at_limit"] = ranked
     if options.budget_ms is not None and count:
@@ -582,8 +585,11 @@ def check_readiness(options):
         raise ValueError("cannot execute file or enter working directory")
     if os.path.lexists(folder):
         raise ValueError("choose a new capture directory")
-    parent = next(path for path in folder.parents if os.path.lexists(path))
-    if not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
+    for part in folder.parents:
+        if part.is_symlink() or (os.path.lexists(part) and getattr(part.lstat(), "st_file_attributes", 0) & 0x400):
+            raise ValueError("capture directory cannot contain links or reparse points")
+    parent = next((path for path in folder.parents if os.path.lexists(path)), None)
+    if parent is None or not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
         raise ValueError("output parent must be a writable directory")
     warnings = []
     if options.profile == "performance" and options.timeout <= sum(window):
