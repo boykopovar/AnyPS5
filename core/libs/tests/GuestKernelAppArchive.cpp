@@ -710,7 +710,9 @@ std::int64_t MappingAioRead(int fd, void* buffer, std::size_t length, std::int64
     KernelAioResult result{-1, 0};
     KernelAioRwRequest request{offset, length, buffer, &result, fd};
     std::int32_t id = 0;
-    Check(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && result.state == 3);
+    Check(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0);
+    std::int32_t state = 0;
+    Check(sceKernelAioWaitRequest(id, &state, nullptr) == 0 && state == 3 && result.state == 3);
     std::int32_t removed = -1;
     Check(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
     return result.return_value;

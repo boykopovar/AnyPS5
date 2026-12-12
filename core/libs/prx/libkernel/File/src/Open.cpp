@@ -192,16 +192,6 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     } while (done < n);
     return static_cast<std::int64_t>(done);
 }
-extern "C" _invalid_parameter_handler _set_thread_local_invalid_parameter_handler(_invalid_parameter_handler);
-static void IgnoreInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
-static int NativeClose(int fd) {
-    const int shared = File::CloseSharedMemoryDescriptor_nid_no_patch(fd);
-    if (shared != -2) return shared;
-    const auto previous = _set_thread_local_invalid_parameter_handler(IgnoreInvalidParameter);
-    const int result = ::_close(fd);
-    _set_thread_local_invalid_parameter_handler(previous);
-    return result;
-}
 static int NativeUnlink(const std::filesystem::path& p) {
     const auto path = p.wstring();
     struct _stat64 status{};
@@ -269,7 +259,6 @@ static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const auto parts = File::TransferInParts(fd, &whole, 1, nullptr, true);
     return parts == -2 ? ::write(fd, buf, n) : parts;
 }
-static int NativeClose(int fd) { return ::close(fd); }
 static int NativeUnlink(const std::filesystem::path& p) {
     return ::unlink(p.c_str());
 }
@@ -510,13 +499,18 @@ void* BeginClosingStreamDescriptor(int descriptor) {
     File::ForgetClosedDescriptor(descriptor);
     return positioned.release();
 #else
+    void* closing = File::BeginClosingRecordLockDescriptor(descriptor);
     File::ForgetClosedDescriptor(descriptor);
-    return nullptr;
+    return closing;
 #endif
 }
 
 void EndClosingStreamDescriptor(void* closing) {
+#ifdef _WIN32
     delete static_cast<File::PositionedTransferLock*>(closing);
+#else
+    File::EndClosingRecordLockDescriptor(closing);
+#endif
 }
 
 struct ClosedDescriptorRegistration {
@@ -583,12 +577,7 @@ int APS5_VABI sceKernelClose(int d) {
         int socketError = 0;
         if (KernelCloseSocket_nid_no_patch(d, &socketError)) return socketError == 0 ? 0 : SceKernelError(socketError);
         if (GuestSockets::IsOpen(d)) return GuestSockets::Close(d) == 0 ? 0 : SceKernelError(*__error_nid_postfix());
-        EqueueDescriptorClosed(d);
-#ifdef _WIN32
-        const auto positioned = File::LockPositionedTransfer(d);
-#endif
-        File::ForgetClosedDescriptor(d);
-        if (NativeClose(d) != 0) {
+        if (File::CloseGuestDescriptor(d) != 0) {
             if (errno == EBADF) return SCE_KERNEL_ERROR_EBADF;
             throw std::runtime_error(std::string("sceKernelClose") + ": close failed, fd=" + std::to_string(d) + ", errno=" + std::to_string(errno));
         }
