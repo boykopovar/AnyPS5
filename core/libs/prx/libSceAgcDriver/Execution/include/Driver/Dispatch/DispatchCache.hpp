@@ -17,7 +17,7 @@
 #include <memory>
 #include <set>
 #include <span>
-#include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
@@ -41,6 +41,16 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 }
 
 inline constexpr std::size_t MaxDispatchVariants = 8;
+
+struct CapturedChunk {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    std::vector<std::uint32_t> words;
+    std::uint64_t hash = 0;
+};
+
+std::uint64_t CapturedChunkBytes(const CapturedChunk& chunk);
+bool SameCapturedChunk(const CapturedChunk& left, const CapturedChunk& right);
+std::vector<std::shared_ptr<const CapturedChunk>> ChunkCapturedRuns(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words);
 
 struct DispatchVariant {
 
@@ -81,6 +91,35 @@ struct DispatchVariant {
     std::vector<ShaderRecompiler::MemoryRegion> captured;
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
+    std::vector<std::shared_ptr<const CapturedChunk>> chunks;
+};
+
+std::size_t CapturedWordCount(const DispatchVariant& variant);
+std::vector<std::uint32_t> CapturedWords(const DispatchVariant& variant);
+void ShareCapturedWords(DispatchVariant& variant);
+bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right);
+
+struct CapturedChunkFootprint {
+    std::uint64_t chunks = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t references = 0;
+    std::uint64_t referencedBytes = 0;
+};
+
+class CapturedChunkTable {
+public:
+    std::uint64_t Intern(DispatchVariant& variant) const;
+    std::uint64_t Account(const DispatchVariant& variant, bool added);
+    void Clear();
+    const CapturedChunkFootprint& Footprint() const { return footprint; }
+
+private:
+    struct Reference {
+        std::shared_ptr<const CapturedChunk> chunk;
+        std::uint64_t references = 0;
+    };
+    std::unordered_map<std::uint64_t, std::vector<Reference>> held;
+    CapturedChunkFootprint footprint;
 };
 
 struct DispatchEntry {

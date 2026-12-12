@@ -172,7 +172,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
                         if (result != EntryOutcome::Equal && result != EntryOutcome::EqualData) continue;
                         if (result == EntryOutcome::EqualData) {
                             auto& hit = stageData[i];
-                            hit.words = variant->words;
+                            hit.words = CapturedWords(*variant);
                             for (const auto& [position, value] : liveData) hit.words[position] = value;
                             regions.clear();
                             appendEntryRegions(*variant, regions, &hit.words);

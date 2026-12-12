@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -51,6 +52,110 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<DispatchVariant> Variant(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words, bool share) {
+        auto variant = std::make_shared<DispatchVariant>();
+        variant->runs.assign(runs.begin(), runs.end());
+        variant->words.assign(words.begin(), words.end());
+        variant->compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+        if (share) ShareCapturedWords(*variant);
+        return variant;
+    }
+
+    static bool Insert(std::uint64_t key, const std::shared_ptr<DispatchVariant>& variant) {
+        std::vector<std::shared_ptr<DispatchVariant>> fresh{variant};
+        auto& driver = Driver::Get();
+        driver.insertDrawEntry(key, fresh, nullptr);
+        std::lock_guard lock(driver.drawCacheMutex);
+        return driver.drawCache.contains(key);
+    }
+
+    static bool Has(std::uint64_t key) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.drawCacheMutex);
+        return driver.drawCache.contains(key);
+    }
+
+    static void Erase(std::uint64_t key) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.drawCacheMutex);
+        if (const auto found = driver.drawCache.find(key); found != driver.drawCache.end()) {
+            const auto entry = found->second;
+            driver.eraseDrawEntry(key, entry);
+        }
+    }
+
+    static void Clear() {
+        auto& driver = Driver::Get();
+        std::vector<std::uint64_t> keys;
+        {
+            std::lock_guard lock(driver.drawCacheMutex);
+            for (const auto& [key, entry] : driver.drawCache) keys.push_back(key);
+        }
+        for (const auto key : keys) Erase(key);
+    }
+
+    static std::uint64_t Bytes() {
+        return Driver::Get().DrawCacheSize().variantBytes;
+    }
+
+    static std::shared_ptr<DispatchVariant> DispatchVariantOver(std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::uint32_t> words, bool share = true) {
+        auto variant = std::make_shared<DispatchVariant>();
+        variant->runs.assign(runs.begin(), runs.end());
+        variant->words.assign(words.begin(), words.end());
+        variant->compiled = std::make_shared<ShaderRecompiler::RecompileResult>();
+        if (share) Driver::ShareDispatchWords(*variant);
+        return variant;
+    }
+
+    static bool InsertDispatch(std::uint64_t key, std::shared_ptr<DispatchVariant> variant) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        std::shared_ptr<DispatchVariant> attached;
+        driver.storeDispatchVariant(key, std::move(variant), nullptr, attached);
+        return driver.dispatchCache.contains(key);
+    }
+
+    static bool HasDispatch(std::uint64_t key) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        return driver.dispatchCache.contains(key);
+    }
+
+    static void EraseDispatch(std::uint64_t key) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        if (const auto found = driver.dispatchCache.find(key); found != driver.dispatchCache.end()) driver.eraseDispatchEntry(found);
+    }
+
+    static void ClearDispatch() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        while (!driver.dispatchCache.empty()) driver.eraseDispatchEntry(driver.dispatchCache.begin());
+    }
+
+    static std::uint64_t DispatchBytes() {
+        return Driver::Get().DispatchCacheSize().variantBytes;
+    }
+
+    static std::vector<ShaderRecompiler::MemoryRegion> Regions(const DispatchVariant& variant) {
+        std::vector<ShaderRecompiler::MemoryRegion> regions;
+        Driver::Get().appendEntryRegions(variant, regions);
+        return regions;
+    }
+
+    static EntryOutcome Validate(const DispatchVariant& variant) {
+        const auto regions = Regions(variant);
+        std::uint64_t imagesFlushed = 0, runsSynced = 0;
+        std::optional<SampledReadScope> sampling;
+        return Driver::Get().validateVariant(0x1000, 0, variant, regions, imagesFlushed, runsSynced, sampling);
+    }
+};
+
+}
 
 namespace {
 
@@ -3581,12 +3686,187 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
     check(std::atomic_ref<std::uint32_t>(done).load() == 1, "the predicated indirect buffer behind a busy draw pipeline did not run");
 }
 
+void testDrawCacheSharedPages() {
+    using namespace AgcDriver::DriverDetail;
+    using Access = DriverTestAccess;
+    constexpr std::size_t PageWords = 1024;
+    constexpr std::size_t SharedPages = 64;
+    check(Driver::DrawCacheBytes() == std::uint64_t{2} << 20u, "the shared pages test needs APS5_DRAW_CACHE_BYTES=2097152");
+    check(Driver::DrawCacheSharedPages(), "draw-cache entries do not share captured pages by default");
+    std::vector<std::uint32_t> storage((SharedPages + 2) * PageWords + PageWords);
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(storage.data()) + 4095u) / 4096u * 4096u;
+    auto* memory = reinterpret_cast<std::uint32_t*>(aligned);
+    for (std::size_t index = 0; index < (SharedPages + 1) * PageWords; ++index) memory[index] = static_cast<std::uint32_t>(index * 2654435761u + 1u);
+    const auto base = static_cast<std::uint64_t>(aligned);
+    const auto capture = [&](std::size_t entry, std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs, std::vector<std::uint32_t>& words) {
+        runs.clear();
+        words.clear();
+        for (std::size_t page = 0; page < SharedPages; ++page) {
+            runs.emplace_back(base + page * 4096u, base + (page + 1u) * 4096u);
+            words.insert(words.end(), memory + page * PageWords, memory + (page + 1u) * PageWords);
+        }
+        const auto own = SharedPages * PageWords + (entry % 256u) * 4u;
+        runs.emplace_back(base + own * sizeof(std::uint32_t), base + (own + 4u) * sizeof(std::uint32_t));
+        words.insert(words.end(), memory + own, memory + own + 4u);
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    std::vector<std::uint32_t> words;
+    Access::Clear();
+    constexpr std::size_t Entries = 40;
+    std::vector<std::shared_ptr<DispatchVariant>> kept;
+    for (std::size_t entry = 0; entry < Entries; ++entry) {
+        capture(entry, runs, words);
+        auto variant = Access::Variant(runs, words, true);
+        check(variant->words.empty() && variant->chunks.size() == SharedPages + 1u, "a draw-cache variant did not move its captured words into page groups");
+        check(Access::Insert(1000 + entry, variant), "a draw-cache entry over shared pages was not kept");
+        kept.push_back(std::move(variant));
+    }
+    for (std::size_t entry = 0; entry < Entries; ++entry) check(Access::Has(1000 + entry), "an entry over pages other entries share was evicted although the distinct bytes fit the budget");
+    auto chunks = Driver::Get().DrawCacheChunks();
+    check(chunks.chunks == SharedPages + Entries && chunks.references == Entries * (SharedPages + 1u), ("the draw cache did not hold each shared page once: " + std::to_string(chunks.chunks) + " groups, " + std::to_string(chunks.references) + " references").c_str());
+    check(Access::Bytes() < (std::uint64_t{1} << 20u), ("forty entries over the same 256 KiB of pages were charged " + std::to_string(Access::Bytes()) + " bytes").c_str());
+    const auto entryBytes = static_cast<double>(chunks.referencedBytes) / Entries;
+    const auto shared = 1.0 - static_cast<double>(chunks.bytes) / static_cast<double>(chunks.referencedBytes);
+    std::printf("draw-cache shared pages: %zu entries, %.1f KiB of captured pages each, %.1f%% of referenced page bytes shared, cache charged %.1f KiB in all (per-entry copies: %.1f KiB)\n", Entries, entryBytes / 1024.0, shared * 100.0, static_cast<double>(Access::Bytes()) / 1024.0, static_cast<double>(chunks.referencedBytes) / 1024.0);
+    check(kept[1]->chunks[0] == kept[2]->chunks[0] && kept[1]->chunks[SharedPages] != kept[2]->chunks[SharedPages], "entries did not share the pages they both read, or shared the words only one of them read");
+    for (std::size_t entry = 0; entry < Entries; ++entry) check(Access::Validate(*kept[entry]) == EntryOutcome::Equal, "an entry over shared pages did not validate against unchanged memory");
+    Access::Erase(1000);
+    chunks = Driver::Get().DrawCacheChunks();
+    check(Access::Has(1001) && chunks.chunks == SharedPages + Entries - 1u, "evicting one entry dropped pages another entry still references, or kept its own page group");
+    check(Access::Validate(*kept[1]) == EntryOutcome::Equal, "an entry no longer validated after another entry over the same pages was evicted");
+    const std::weak_ptr<const CapturedChunk> page = kept[1]->chunks[3];
+    const std::weak_ptr<const CapturedChunk> own = kept[1]->chunks[SharedPages];
+    kept.clear();
+    check(!page.expired(), "a page group was freed while cached entries still referenced it");
+    Access::Clear();
+    chunks = Driver::Get().DrawCacheChunks();
+    check(page.expired() && own.expired() && chunks.chunks == 0 && chunks.bytes == 0 && chunks.references == 0 && Access::Bytes() == 0, "the last reference to a page group did not free it");
+
+    capture(0, runs, words);
+    auto before = Access::Variant(runs, words, true);
+    check(Access::Insert(2000, before) && Access::Validate(*before) == EntryOutcome::Equal, "an entry did not validate against the memory it captured");
+    memory[10 * PageWords + 17] ^= 0x40u;
+    check(Access::Validate(*before) == EntryOutcome::Differing, "an entry whose page content changed did not miss");
+    capture(0, runs, words);
+    auto after = Access::Variant(runs, words, true);
+    check(Access::Insert(2001, after) && Access::Validate(*after) == EntryOutcome::Equal && Access::Validate(*before) == EntryOutcome::Differing, "after a page changed, the new entry did not hit or the old entry did not miss");
+    check(after->chunks[10] != before->chunks[10] && after->chunks[9] == before->chunks[9], "a page whose content changed was shared with the entry that recorded the old content, or an unchanged page was not shared");
+    Access::Clear();
+
+    std::size_t privateKept = 0;
+    for (std::size_t entry = 0; entry < Entries; ++entry) {
+        capture(entry, runs, words);
+        auto variant = Access::Variant(runs, words, false);
+        static_cast<void>(Access::Insert(3000 + entry, variant));
+    }
+    for (std::size_t entry = 0; entry < Entries; ++entry) privateKept += Access::Has(3000 + entry) ? 1u : 0u;
+    std::printf("draw-cache per-entry copies: %zu of %zu entries kept in the same budget\n", privateKept, Entries);
+    check(privateKept < 10, "private copies of the captured pages fit the budget that only shared pages should fit");
+    Access::Clear();
+}
+
+void testDispatchCacheSharedPages() {
+    using namespace AgcDriver::DriverDetail;
+    using Access = DriverTestAccess;
+    constexpr std::size_t PageWords = 1024;
+    constexpr std::size_t SharedPages = 64;
+    check(Driver::DispatchCacheBytes() == std::uint64_t{2} << 20u, "the dispatch shared pages test needs APS5_DISPATCH_CACHE_BYTES=2097152");
+    check(Driver::DispatchCacheSharedPages(), "dispatch-cache entries do not share captured pages by default");
+    std::vector<std::uint32_t> storage((SharedPages + 2) * PageWords + PageWords);
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(storage.data()) + 4095u) / 4096u * 4096u;
+    auto* memory = reinterpret_cast<std::uint32_t*>(aligned);
+    for (std::size_t index = 0; index < (SharedPages + 1) * PageWords; ++index) memory[index] = static_cast<std::uint32_t>(index * 2246822519u + 7u);
+    const auto base = static_cast<std::uint64_t>(aligned);
+    const auto capture = [&](std::size_t entry, std::vector<std::pair<std::uint64_t, std::uint64_t>>& runs, std::vector<std::uint32_t>& words) {
+        runs.clear();
+        words.clear();
+        for (std::size_t page = 0; page < SharedPages; ++page) {
+            runs.emplace_back(base + page * 4096u, base + (page + 1u) * 4096u);
+            words.insert(words.end(), memory + page * PageWords, memory + (page + 1u) * PageWords);
+        }
+        const auto own = SharedPages * PageWords + (entry % 256u) * 4u;
+        runs.emplace_back(base + own * sizeof(std::uint32_t), base + (own + 4u) * sizeof(std::uint32_t));
+        words.insert(words.end(), memory + own, memory + own + 4u);
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
+    std::vector<std::uint32_t> words;
+    Access::ClearDispatch();
+    constexpr std::size_t Entries = 40;
+    std::vector<std::shared_ptr<DispatchVariant>> kept;
+    for (std::size_t entry = 0; entry < Entries; ++entry) {
+        capture(entry, runs, words);
+        auto variant = Access::DispatchVariantOver(runs, words);
+        static_cast<void>(Access::InsertDispatch(5000 + entry, variant));
+        kept.push_back(std::move(variant));
+    }
+    std::size_t sharedKept = 0;
+    for (std::size_t entry = 0; entry < Entries; ++entry) sharedKept += Access::HasDispatch(5000 + entry) ? 1u : 0u;
+    auto chunks = Driver::Get().DispatchCacheChunks();
+    const auto shared = 1.0 - static_cast<double>(chunks.bytes) / static_cast<double>(chunks.referencedBytes);
+    std::printf("dispatch-cache shared pages: %zu of %zu entries kept, %llu page groups held for %llu references, %.1f%% of referenced page bytes shared, cache charged %.1f KiB (per-entry copies: %.1f KiB)\n", sharedKept, Entries, static_cast<unsigned long long>(chunks.chunks), static_cast<unsigned long long>(chunks.references), shared * 100.0, static_cast<double>(Access::DispatchBytes()) / 1024.0, static_cast<double>(chunks.referencedBytes) / 1024.0);
+    check(sharedKept == Entries, ("only " + std::to_string(sharedKept) + " of 40 dispatch entries over the same 256 KiB of pages were kept in a 2 MiB budget").c_str());
+    for (const auto& variant : kept) check(variant->words.empty() && variant->chunks.size() == SharedPages + 1u, "a dispatch-cache variant did not move its captured words into page groups");
+    check(chunks.chunks == SharedPages + Entries && chunks.references == Entries * (SharedPages + 1u), ("the dispatch cache did not hold each shared page once: " + std::to_string(chunks.chunks) + " groups, " + std::to_string(chunks.references) + " references").c_str());
+    check(Access::DispatchBytes() < (std::uint64_t{1} << 20u), ("forty dispatch entries over the same 256 KiB of pages were charged " + std::to_string(Access::DispatchBytes()) + " bytes").c_str());
+    check(kept[1]->chunks[0] == kept[2]->chunks[0] && kept[1]->chunks[SharedPages] != kept[2]->chunks[SharedPages], "dispatch entries did not share the pages they both read, or shared the words only one of them read");
+    for (std::size_t entry = 0; entry < Entries; ++entry) check(Access::Validate(*kept[entry]) == EntryOutcome::Equal, "a dispatch entry over shared pages did not validate against unchanged memory");
+    capture(1, runs, words);
+    auto again = Access::DispatchVariantOver(runs, words);
+    check(Access::InsertDispatch(5001, again) && Driver::Get().DispatchCacheChunks().references == chunks.references, "inserting the same capture again under its key added references instead of keeping the entry");
+    Access::EraseDispatch(5000);
+    chunks = Driver::Get().DispatchCacheChunks();
+    check(Access::HasDispatch(5001) && chunks.chunks == SharedPages + Entries - 1u, "evicting one dispatch entry dropped pages another entry still references, or kept its own page group");
+    check(Access::Validate(*kept[1]) == EntryOutcome::Equal, "a dispatch entry no longer validated after another entry over the same pages was evicted");
+    const std::weak_ptr<const CapturedChunk> page = kept[1]->chunks[3];
+    kept.clear();
+    again.reset();
+    check(!page.expired(), "a page group was freed while cached dispatch entries still referenced it");
+    Access::ClearDispatch();
+    chunks = Driver::Get().DispatchCacheChunks();
+    check(page.expired() && chunks.chunks == 0 && chunks.bytes == 0 && chunks.references == 0 && Access::DispatchBytes() == 0, "the last dispatch reference to a page group did not free it");
+
+    capture(0, runs, words);
+    auto before = Access::DispatchVariantOver(runs, words);
+    check(Access::InsertDispatch(6000, before) && Access::Validate(*before) == EntryOutcome::Equal, "a dispatch entry did not validate against the memory it captured");
+    memory[10 * PageWords + 17] ^= 0x40u;
+    check(Access::Validate(*before) == EntryOutcome::Differing, "a dispatch entry whose page content changed did not miss");
+    capture(0, runs, words);
+    auto after = Access::DispatchVariantOver(runs, words);
+    check(Access::InsertDispatch(6000, after), "the recaptured dispatch entry was not kept");
+    check(after->chunks[10] != before->chunks[10] && after->chunks[9] == before->chunks[9], "a page whose content changed was shared with the dispatch entry that recorded the old content, or an unchanged page was not shared");
+    check(Access::Validate(*after) == EntryOutcome::Equal && Access::Validate(*before) == EntryOutcome::Differing, "after a page changed, the new dispatch variant did not hit or the old one did not miss");
+    Access::ClearDispatch();
+
+    std::size_t privateKept = 0;
+    for (std::size_t entry = 0; entry < Entries; ++entry) {
+        capture(entry, runs, words);
+        auto variant = Access::DispatchVariantOver(runs, words, false);
+        static_cast<void>(Access::InsertDispatch(7000 + entry, variant));
+    }
+    for (std::size_t entry = 0; entry < Entries; ++entry) privateKept += Access::HasDispatch(7000 + entry) ? 1u : 0u;
+    std::printf("dispatch-cache per-entry copies: %zu of %zu entries kept in the same budget\n", privateKept, Entries);
+    check(privateKept < 10, "private copies of the captured pages fit the dispatch budget that only shared pages should fit");
+    Access::ClearDispatch();
+}
+
 int main(int argc, char** argv) {
     mainStart = std::chrono::steady_clock::now();
     try {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
             std::puts("PM4 CONTEXT_REG_RMW test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "draw-cache-shared-pages") {
+            testDrawCacheSharedPages();
+            LibcRunShutdown_nid_postfix();
+            std::puts("PM4 draw cache shared pages test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "dispatch-cache-shared-pages") {
+            testDispatchCacheSharedPages();
+            LibcRunShutdown_nid_postfix();
+            std::puts("PM4 dispatch cache shared pages test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "rewind-call") {
