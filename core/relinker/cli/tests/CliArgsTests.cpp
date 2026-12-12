@@ -198,7 +198,7 @@ void executableModules() {
     expectThrows({"--executable-module"}, missing);
     expectThrows({"--executable-module", "--windows", "input.elf", "output.exe"}, missing);
     expectThrows({"--executable-module", "--dry-run", "--windows", "input.elf", "output.exe"}, missing);
-    for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
+    for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame", "unused-filter", "unused-filter=2", "unused-filter="})
         expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
     expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");
     expectThrows({"--executable-module", "GbxGame", "--executable", "picker/picker.bin", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
