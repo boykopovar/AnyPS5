@@ -13601,6 +13601,58 @@ void uintTargetTests() {
     Require(AgcDriver::Graphics::DecodeState(unorm).color.packing == ColorExportPacking::None, "a 32-bit float target got the unsigned integer export packing");
 }
 
+void sintTargetTests() {
+    using ShaderRecompiler::ColorExportPacking;
+    auto queue = makeState();
+    queue.context[0x31c] = (queue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    queue.context[0x1e0] = 1u << 30u;
+    for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = 0;
+    const auto state = AgcDriver::Graphics::DecodeState(queue);
+    Require(state.color.format == VK_FORMAT_R32_SINT && state.color.elementBytes == 4 && state.color.bytes == colorMemory.size() && state.color.packing == ColorExportPacking::Sint, "a 32-bit SINT target did not get the signed integer export packing");
+    const auto packings = AgcDriver::Graphics::ExportPackings(state);
+    Require(packings[0] == ColorExportPacking::Sint && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the signed integer packing");
+    Require(!state.blends.at(0).blendEnable && state.blends.at(0).colorWriteMask != 0, "blending into a SINT target was not dropped");
+    for (const auto exportFormat : {1u, 2u, 3u, 9u}) {
+        queue.context[0x1c5] = exportFormat;
+        const auto exported = AgcDriver::Graphics::DecodeState(queue);
+        Require(exported.color.packing == ColorExportPacking::Sint && AgcDriver::Graphics::ExportPackings(exported)[0] == ColorExportPacking::Sint, "a raw 32-bit export into a SINT target did not get the signed integer packing");
+    }
+    queue.context[0x1c5] = 4u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 5u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "signed integer target");
+    queue.context[0x1c5] = 7u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "not unsigned integer");
+    auto pair = makeState();
+    pair.context[0x31c] = (pair.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x31du}) pair.context[offset + 0xfu] = pair.context.at(offset);
+    for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) pair.context[offset + 1u] = pair.context.at(offset);
+    pair.context[0x31c + 0xfu] = (pair.context.at(0x31c + 0xfu) & ~0x1f7cu) | (12u << 2u) | (7u << 8u) | (1u << 11u);
+    pair.context[0x1c5] = 0x99u;
+    pair.context[0x8e] = pair.context[0x8f] = 0xffu;
+    pair.context[0x1e0] = pair.context[0x1e1] = (1u << 30u) | 13u;
+    for (std::uint32_t i = 0; i < 4; ++i) pair.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
+    const auto both = AgcDriver::Graphics::DecodeState(pair);
+    Require(both.colors.size() == 2 && !both.blends.at(0).blendEnable && both.blends.at(1).blendEnable && both.blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "blending into a SINT target constrained the blend constants of the float target beside it");
+    auto compressedQueue = makeState();
+    compressedQueue.context[0x31c] = (compressedQueue.context.at(0x31c) & ~0x1f7cu) | (4u << 2u) | (5u << 8u);
+    compressedQueue.context[0x1c5] = 1u;
+    compressedQueue.context[0x1b3] = compressedQueue.context[0x1b4] = 0;
+    const auto compressedState = AgcDriver::Graphics::DecodeState(compressedQueue);
+    constexpr std::array<std::uint32_t, 3> compressedCode{0xf8001c0fu, 0x00000504u, 0xbf810000u};
+    const auto compressedRequest = packedExportRequest(compressedQueue, compressedState, compressedCode);
+    auto floatRequest = compressedRequest;
+    floatRequest.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequest));
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequest)); }, "signed integer");
+    constexpr std::array<std::uint32_t, 3> compressedCodeOther{0xf8001c0fu, 0x00000505u, 0xbf810000u};
+    const auto compressedRequestOther = packedExportRequest(compressedQueue, compressedState, compressedCodeOther);
+    expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(compressedRequestOther)); }, "signed integer");
+    auto floatRequestOther = compressedRequestOther;
+    floatRequestOther.context.pixel->targetExportPacking.fill(ColorExportPacking::None);
+    static_cast<void>(ShaderRecompiler::Recompile(floatRequestOther));
+}
+
 void unorm10_11_11TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -14237,7 +14289,7 @@ void float11_11_10TargetTests() {
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &packed, 0}}};
     Require(AgcDriver::Graphics::ValidateShaders(shaders, state, subgroup, false) == std::set<std::uint32_t>{0u}, "the packed float export did not reach attachment 0");
     auto invalid = request;
-    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::UintMask10_10_10_2) + 1u);
+    invalid.context.pixel->targetExportPacking[0] = static_cast<ColorExportPacking>(static_cast<std::uint8_t>(ColorExportPacking::Sint) + 1u);
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(invalid)); }, "invalid prepared fragment export packing");
 }
 
@@ -17611,6 +17663,7 @@ int main(int argc, char** argv) {
         float11_11_10TargetTests();
         unorm4_4_4_4TargetTests();
         uintTargetTests();
+        sintTargetTests();
         DepthBoundsBiasTests();
         conservativeZExportTests();
         interpolatorSettingsPastCountTests();
