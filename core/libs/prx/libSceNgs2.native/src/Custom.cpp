@@ -903,6 +903,42 @@ void Ngs2ApplyCustomParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
     throw std::runtime_error("NGS2: voice param " + Ngs2Hex(param.id) + " is not implemented");
 }
 
+struct UserFxProcessFrame {
+    Ngs2UserFxProcessContext context;
+    std::array<float*, 2 * NGS2_MAX_RACK_CHANNELS> channels;
+};
+static_assert(offsetof(UserFxProcessFrame, channels) == sizeof(Ngs2UserFxProcessContext));
+
+static void SetUserFxBuffers(Ngs2Voice& voice, std::size_t module, UserFxProcessFrame& frame, std::vector<float*>& channels) {
+    const auto& rack = *voice.rack;
+    if (PS4_LIBRARY || rack.rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rack.numBuffers > 3 || module + 1 != rack.customModules.size()) {
+        throw std::runtime_error("NGS2: this multi-buffer UserFx handler layout is not implemented");
+    }
+    if ((voice.channels != 2 && voice.channels != 4) || voice.InputChannels() != voice.channels ||
+        std::any_of(voice.customBuffers.begin(), voice.customBuffers.end(), [&](const auto& buffer) { return buffer.size() != voice.samples.size(); })) {
+        throw std::runtime_error("NGS2: these multi-buffer UserFx channel counts are not implemented");
+    }
+    const auto& info = rack.customModules[module];
+    const bool useRackTable = info.source_buffer_id == 0 && info.extra_buffer_id == 0;
+    const auto extra = useRackTable ? 1u : info.extra_buffer_id;
+    if (extra != info.source_buffer_id && extra != info.dest_buffer_id) {
+        for (std::size_t p = 0; p < voice.ports.size(); p++) {
+            if (voice.ports[p].dest != nullptr && rack.customPortBuffers[p] == extra) {
+                throw std::runtime_error("NGS2: output from a separate UserFx extra buffer is not verified");
+            }
+        }
+    }
+    if (useRackTable) channels.resize(rack.numBuffers * NGS2_MAX_RACK_CHANNELS);
+    auto** table = useRackTable ? channels.data() : frame.channels.data();
+    const auto extraSlot = useRackTable ? NGS2_MAX_RACK_CHANNELS : voice.channels;
+    for (std::uint32_t c = 0; c < voice.channels; c++) {
+        const auto offset = static_cast<std::size_t>(c) * frame.context.num_grain_samples;
+        table[c] = voice.Samples(info.source_buffer_id).data() + offset;
+        table[extraSlot + c] = voice.Samples(extra).data() + offset;
+    }
+    frame.context.channel_data = table;
+}
+
 void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t sampleRate) {
     if (voice.userFx.empty() && voice.customUserFx.empty()) return;
     const auto revision = voice.waveformRevision;
@@ -967,21 +1003,20 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             const auto& info = voice.rack->customModules[m];
             CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
             if (m < voice.customUserFx.size() && voice.customUserFx[m].handler != nullptr) {
-                if (!voice.customBuffers.empty()) {
-                    throw std::runtime_error("NGS2: a custom UserFx handler in a submixer with multiple custom buffers needs the extra buffer's channel count and the meaning of extra buffer 0, which are not known");
-                }
                 auto& fx = voice.customUserFx[m];
-                Ngs2UserFxProcessContext context{channels.data(), fx.data[0], fx.data[1], fx.data[2],
-                                                 voice.UserFxFlags(fx.flags), voice.channels, grain, sampleRate};
+                UserFxProcessFrame frame{{channels.data(), fx.data[0], fx.data[1], fx.data[2],
+                                          voice.UserFxFlags(fx.flags), voice.channels, grain, sampleRate}, {}};
+                if (!voice.customBuffers.empty()) SetUserFxBuffers(voice, m, frame, channels);
                 int result;
                 {
                     const Ngs2Unlocked unlocked;
-                    result = fx.handler(&context);
+                    result = fx.handler(&frame.context);
                 }
                 checkLayout();
                 if (result != SCE_NGS2_OK) throw std::runtime_error("NGS2: the UserFx process handler failed with " + std::to_string(result));
                 fx.flags = 0;
-                RefreshHasSamples(voice);
+                if (info.source_buffer_id == info.dest_buffer_id) RefreshHasSamples(voice);
+                else CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
             }
         }
     }
