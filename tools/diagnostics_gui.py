@@ -49,7 +49,7 @@ class Window:
             ttk.Label(bar, text=key).pack(side="left", padx=5)
             value = self.fields[key] = tk.StringVar(value=default)
             ttk.Entry(bar, textvariable=value, width=8).pack(side="left")
-        self.buttons(bar, [("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
+        self.buttons(bar, [("Check setup", lambda: self.launch(True)), ("Launch and Record", self.launch), ("Stop / Cancel", self.cancel)])
         line = self.row()
         ttk.Entry(line, textvariable=self.path).pack(side="left", fill="x", expand=True)
         self.buttons(line, [("Open file", lambda: self.open(False)), ("Open folder", lambda: self.open(True)),
@@ -70,6 +70,14 @@ class Window:
         self.section.bind("<<ComboboxSelected>>", lambda _: self.show_section())
         self.buttons(line, [("Open output folder", self.open_output)])
         ttk.Label(line, text="Double-click any result row for details. Additional tools are inspection only.").pack(side="left")
+        line = self.row()
+        self.topic = ttk.Combobox(line, values=["auto", *engine.WORKFLOWS], state="readonly", width=18)
+        self.topic.current(0)
+        self.topic.pack(side="left")
+        self.buttons(line, [("Guide", self.show_guide)])
+        self.step = ttk.Combobox(line, state="readonly", width=20)
+        self.step.pack(side="left", padx=5)
+        self.buttons(line, [("View evidence", self.run_guide_step)])
         self.tabs = ttk.Notebook(root)
         self.tabs.pack(fill="both", expand=True, padx=8, pady=5)
         self.overview = self.viewer("Overview")
@@ -77,6 +85,7 @@ class Window:
         self.details = self.viewer("Evidence")
         self.extra = self.grid("Additional Diagnostics", ("name", "status", "description", "parameters"))
         self.raw = self.viewer("Raw JSON")
+        self.guide = self.viewer("Guide")
         self.filter.trace_add("write", lambda *_: self.populate())
         self.progress = ttk.Progressbar(root, mode="indeterminate")
         self.progress.pack(fill="x", padx=8)
@@ -220,7 +229,30 @@ class Window:
         if path and self.path.get() and Path(path).suffix.lower() == ".html":
             self.start("timeline", self.path.get(), "--output", path)
 
-    def launch(self):
+    def show_guide(self):
+        if not self.path.get():
+            self.status.set("Open a report or capture first.")
+            return
+        if self.child:
+            self.status.set("Wait for the current operation.")
+            return
+        self.guide_input = self.path.get(), self.budget()
+        self.step.set("")
+        self.step.configure(values=[])
+        topic = [] if self.topic.get() == "auto" else [self.topic.get()]
+        self.start("guide", *topic, "--input", self.path.get(), *self.budget())
+
+    def run_guide_step(self):
+        section = self.step.get()
+        if section not in engine.SECTIONS:
+            self.status.set("Run Guide and choose an available section.")
+            return
+        if self.guide_input != (self.path.get(), self.budget()):
+            self.status.set("Input changed. Run Guide again.")
+            return
+        self.start("analyze", self.path.get(), "--section", section, *self.budget())
+
+    def launch(self, check=False):
         values = {k: v.get() for k, v in self.fields.items()}
         try:
             args = json.loads(values["Arguments (JSON array)"] or "[]")
@@ -232,7 +264,7 @@ class Window:
             self.status.set(str(error))
             return
         cwd = values["Working directory"]
-        self.start("capture", "--exe", values["Executable"], "--output", values["Output (new)"],
+        self.start("readiness" if check else "capture", "--exe", values["Executable"], "--output", values["Output (new)"],
                    "--profile", self.profile.get(), "--delay", values["Delay"], "--duration", values["Seconds / frames"],
                    "--timeout", values["Timeout s"], *(["--cwd", cwd] if cwd else []), *("--arg=" + x for x in args))
 
@@ -240,9 +272,9 @@ class Window:
         if self.child:
             self.status.set("Operation in progress. Cancel or wait for completion.")
             return
-        self.operation = command
+        self.operation = "guide-section" if command == "analyze" and "--section" in args else command
         self.source = (args[0], list(args[1:])) if command == "analyze" else None
-        if command == "analyze":
+        if self.operation == "analyze":
             self.analyzed = None
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
@@ -288,6 +320,23 @@ class Window:
         if self.operation == "discover":
             self.tools = [x for x in data["tools"] if x["status"] != "integrated"] + [
                 x for x in self.tools if x["status"] == "output"]
+        elif self.operation == "guide-section":
+            self.evidence_rows = []
+            self.display(self.details, data)
+            self.tabs.select(2)
+        elif self.operation in ("guide", "readiness"):
+            if self.operation == "guide":
+                sections = list(dict.fromkeys(step[3] for flow in data["workflows"].values()
+                                              for step in flow["steps"] if step[:3] == ["analyze", "INPUT", "--section"]
+                                              and step[3] in engine.SECTIONS))
+                self.step.configure(values=sections)
+                if sections:
+                    self.step.current(0)
+                data = {"investigations": [{"topic": topic, **{k: flow[k] for k in ("question", "check", "unavailable")}}
+                                           for topic, flow in data["workflows"].items()],
+                        "coverage_advice": data["coverage_advice"], "errors": data["errors"]}
+            self.display(self.guide, data)
+            self.tabs.select(5)
         elif self.operation == "summary":
             self.copy(data)
         elif self.operation == "timeline":

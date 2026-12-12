@@ -238,6 +238,15 @@ as exhaustive. `--against` checks both inputs using the comparison rules below.
 budget to suggested commands when the installed digest supports it. Use `guide --full` for all
 workflows. The topic index and static workflows need no input files.
 
+### Check capture settings and inspect evidence
+
+In the desktop window, open a report, choose a topic or keep **auto**, then select **Guide**.
+Read the proposed checks and missing evidence. Choose a section and select **View evidence**.
+The original report remains available. To check the recording fields without launching anything,
+select **Check setup** or run `python tools/diagnostics.py readiness --exe PATH --output NEW_DIRECTORY`.
+This checks the capture window, directory and permissions, and reports free space.
+Only an actual recording can confirm runtime support.
+
 ### Choose an investigation
 
 For automation, run `python tools/diagnostics.py capabilities --compact` once per checkout.
