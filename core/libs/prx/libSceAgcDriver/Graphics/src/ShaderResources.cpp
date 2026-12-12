@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include <algorithm>
 #include <atomic>
@@ -3157,7 +3158,8 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             const auto requireStageLimits = [&] {
                 if (stageStorageBuffers <= context.limits.maxPerStageDescriptorStorageBuffers && stageResources <= context.limits.maxPerStageResources) return;
                 const auto& limits = context.descriptorIndexingLimits;
-                Require(stageStorageBuffers <= limits.maxPerStageDescriptorUpdateAfterBindStorageBuffers && stageResources <= limits.maxPerStageUpdateAfterBindResources, "shader descriptors exceed per-stage limits");
+                const auto storageLimit = context.storageBufferUpdateAfterBind ? UpdateAfterBindPoolLimit(context.limits.maxPerStageDescriptorStorageBuffers, limits.maxPerStageDescriptorUpdateAfterBindStorageBuffers) : context.limits.maxPerStageDescriptorStorageBuffers;
+                Require(stageStorageBuffers <= storageLimit && stageResources <= limits.maxPerStageUpdateAfterBindResources, "shader descriptors exceed per-stage limits");
                 updateAfterBind = true;
             };
             for (const auto& binding : shader.program->bindings) {
@@ -3300,7 +3302,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
             tableBindings[set] = bindings.size() - 1u;
         }
         if (storageBuffers > context.limits.maxDescriptorSetStorageBuffers) {
-            const auto maxPipelineStorageBuffers = context.storageBufferUpdateAfterBind ? context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers : context.limits.maxDescriptorSetStorageBuffers;
+            const auto maxPipelineStorageBuffers = context.storageBufferUpdateAfterBind ? UpdateAfterBindPoolLimit(context.limits.maxDescriptorSetStorageBuffers, context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers) : context.limits.maxDescriptorSetStorageBuffers;
             if (storageBuffers > maxPipelineStorageBuffers) throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", storageBuffers, maxPipelineStorageBuffers));
             updateAfterBind = true;
         }
@@ -3318,7 +3320,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         for (const auto& binding : bindings) {
             const auto set = setOf(binding);
             descriptions[set].push_back(binding.layout);
-            (set == 0 ? layoutBindingFlags : fragmentBindingFlags).push_back(binding.flags | (updateAfterBind && binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0));
+            (set == 0 ? layoutBindingFlags : fragmentBindingFlags).push_back(binding.flags | (updateAfterBind && context.storageBufferUpdateAfterBind && binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0));
             tablesUpdateAfterBind |= (binding.flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0;
             auto& key = set == 0 ? layoutKey : fragmentLayoutKey;
             key.insert(key.end(), {binding.layout.binding, static_cast<std::uint32_t>(binding.layout.descriptorType), binding.layout.descriptorCount, binding.layout.stageFlags});
@@ -3449,24 +3451,45 @@ bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders)
     return std::any_of(shaders.begin(), shaders.end(), fragmentSet) || (context.graphicsPipelineLibrary && std::any_of(shaders.begin(), shaders.end(), fragmentStage));
 }
 
-DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders) {
-    Require(context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
-    DescribedSetLayouts result;
+namespace {
+
+std::uint32_t ResourceBindingSet(bool split, std::uint32_t binding) {
+    constexpr auto count = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
+    return split && binding / count == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Stage::Fragment) ? 1u : 0u;
+}
+
+struct SetLayoutPlan {
+    bool split = false;
     std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
-    const bool split = SplitsSets(context, shaders);
     std::array<std::vector<VkDescriptorBindingFlags>, 2> bindingFlags;
+    bool builderFits = true;
+    bool updateAfterBind = false;
+    std::uint64_t storageBuffers = 0;
+    std::uint64_t maxPipelineStorageBuffers = 0;
+};
+
+SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
+    SetLayoutPlan plan;
+    auto& descriptions = plan.descriptions;
+    auto& bindingFlags = plan.bindingFlags;
+    const bool split = SplitsSets(context, shaders);
+    plan.split = split;
     std::array<VkShaderStageFlags, 2> tableFlags{};
     std::array<VkShaderStageFlags, 2> storageTableFlags{};
     bool updateAfterBind = false;
     bool tablesUpdateAfterBind = false;
     std::uint64_t storageBuffers = 0;
+    std::uint64_t samplers = 0;
+    std::uint64_t sampledImages = 0;
+    const auto& limits = context.limits;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
         const VkShaderStageFlags flags = VulkanStage(shader.stage);
         std::uint64_t stageStorageBuffers = 0;
-        std::uint64_t stageResources = 0;
+        std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        plan.builderFits &= stageResources <= limits.maxPerStageResources;
         for (const auto& binding : shader.program->bindings) {
-            const auto set = binding.descriptorSet == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet ? 1 : 0;
+            const auto set = ResourceBindingSet(split, binding.binding);
             if (binding.role == ShaderRecompiler::DescriptorRole::ImageTable) {
                 tableFlags[split && shader.stage == ShaderRecompiler::ShaderStage::Fragment ? 1 : 0] |= flags;
                 continue;
@@ -3483,15 +3506,26 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
             }
             const bool image = binding.role == ShaderRecompiler::DescriptorRole::GuestImages || binding.role == ShaderRecompiler::DescriptorRole::GuestSamplers;
             const auto type = !image ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding.kind == ShaderRecompiler::DescriptorKind::StorageImage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : binding.kind == ShaderRecompiler::DescriptorKind::SampledImage ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
-            if (type != VK_DESCRIPTOR_TYPE_SAMPLER) stageResources += binding.count;
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                samplers += binding.count;
+                plan.builderFits &= binding.count <= limits.maxPerStageDescriptorSamplers && samplers <= limits.maxDescriptorSetSamplers;
+            } else {
+                stageResources += binding.count;
+            }
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                sampledImages += binding.count;
+                plan.builderFits &= binding.count <= limits.maxPerStageDescriptorSampledImages && sampledImages <= limits.maxDescriptorSetSampledImages;
+            }
+            if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) plan.builderFits &= binding.count <= limits.maxPerStageDescriptorStorageImages;
             if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                 stageStorageBuffers += binding.count;
                 storageBuffers += binding.count;
             }
-            if (stageStorageBuffers > context.limits.maxPerStageDescriptorStorageBuffers || stageResources > context.limits.maxPerStageResources) updateAfterBind = true;
+            if (stageStorageBuffers > limits.maxPerStageDescriptorStorageBuffers || stageResources > limits.maxPerStageResources) updateAfterBind = true;
             descriptions[set].push_back({binding.binding, type, binding.count, flags, nullptr});
             bindingFlags[set].push_back(0);
         }
+        if (!context.storageBufferUpdateAfterBind) plan.builderFits &= stageStorageBuffers <= limits.maxPerStageDescriptorStorageBuffers;
     }
     for (std::size_t set = 0; set < storageTableFlags.size(); ++set) {
         if (storageTableFlags[set] == 0) continue;
@@ -3505,25 +3539,120 @@ DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const C
         tablesUpdateAfterBind |= context.imageTableUpdateAfterBind;
     }
     if (storageBuffers > context.limits.maxDescriptorSetStorageBuffers) updateAfterBind = true;
-    const auto maxPipelineStorageBuffers = (context.storageBufferUpdateAfterBind && updateAfterBind) ? context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers : context.limits.maxDescriptorSetStorageBuffers;
-    if (storageBuffers > maxPipelineStorageBuffers) {
-        throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", storageBuffers, maxPipelineStorageBuffers));
-    }
+    plan.storageBuffers = storageBuffers;
+    plan.maxPipelineStorageBuffers = (context.storageBufferUpdateAfterBind && updateAfterBind) ? UpdateAfterBindPoolLimit(context.limits.maxDescriptorSetStorageBuffers, context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers) : context.limits.maxDescriptorSetStorageBuffers;
     for (std::size_t set = 0; set < descriptions.size(); ++set) {
         for (std::size_t index = 0; index < descriptions[set].size(); ++index) {
-            if (updateAfterBind && descriptions[set][index].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) bindingFlags[set][index] |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+            if (updateAfterBind && context.storageBufferUpdateAfterBind && descriptions[set][index].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) bindingFlags[set][index] |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
         }
     }
-    updateAfterBind = updateAfterBind || tablesUpdateAfterBind;
-    for (std::size_t set = 0; set < descriptions.size(); ++set) {
-        auto& key = set == 0 ? result.mainKey : result.fragmentKey;
-        for (const auto& binding : descriptions[set]) key.insert(key.end(), {binding.binding, static_cast<std::uint32_t>(binding.descriptorType), binding.descriptorCount, binding.stageFlags});
-        if (updateAfterBind && (set == 0 || split)) key.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
+    plan.updateAfterBind = updateAfterBind || tablesUpdateAfterBind;
+    return plan;
+}
+
+struct LayoutDescriptors {
+    VkShaderStageFlags stages;
+    VkDescriptorType type;
+    std::uint64_t count;
+    bool updateAfterBindPool;
+};
+
+}
+
+bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
+    const auto plan = PlanSetLayouts(context, shaders, colorAttachments);
+    if (!plan.builderFits || plan.storageBuffers > plan.maxPipelineStorageBuffers) return false;
+    std::vector<LayoutDescriptors> layout;
+    for (std::size_t set = 0; set < plan.descriptions.size(); ++set) {
+        if (set == 1u && !plan.split) continue;
+        for (const auto& binding : plan.descriptions[set]) layout.push_back({binding.stageFlags, binding.descriptorType, binding.descriptorCount, plan.updateAfterBind});
     }
-    result.layouts.split = split;
-    result.layouts.main = context.descriptorCache->Layout(result.mainKey, descriptions[0], updateAfterBind, bindingFlags[0]);
-    if (split) result.layouts.fragment = context.descriptorCache->Layout(result.fragmentKey, descriptions[1], updateAfterBind, bindingFlags[1]);
-    result.mainFlags = std::move(bindingFlags[0]);
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program->functionLdsBuffer; })) layout.push_back({VK_SHADER_STAGE_FRAGMENT_BIT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, false});
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program->meshWindowBuffer; })) layout.push_back({VK_SHADER_STAGE_MESH_BIT_EXT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, false});
+    if (const auto heapStages = BindlessHeapStages(shaders); heapStages != 0u && context.bindlessTable != nullptr) {
+        auto& heap = context.bindlessTable->Heap();
+        layout.push_back({heapStages, VK_DESCRIPTOR_TYPE_SAMPLER, heap.Capacity(DescriptorHeap::Array::Samplers), true});
+        layout.push_back({heapStages, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, heap.Capacity(DescriptorHeap::Array::SampledImages), true});
+        layout.push_back({heapStages, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, heap.Capacity(DescriptorHeap::Array::StorageImages), true});
+        layout.push_back({heapStages, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, true});
+    }
+    const bool updateAfterBindLimits = std::ranges::any_of(layout, [](const LayoutDescriptors& descriptors) { return descriptors.updateAfterBindPool; });
+    const auto& limits = context.limits;
+    const auto& indexed = context.descriptorIndexingLimits;
+    struct Counts {
+        std::uint64_t storageBuffers = 0;
+        std::uint64_t resources = 0;
+        std::uint64_t samplers = 0;
+        std::uint64_t sampledImages = 0;
+        std::uint64_t storageImages = 0;
+        void add(const LayoutDescriptors& descriptors) {
+            if (descriptors.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                samplers += descriptors.count;
+                return;
+            }
+            resources += descriptors.count;
+            if (descriptors.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) storageBuffers += descriptors.count;
+            if (descriptors.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) sampledImages += descriptors.count;
+            if (descriptors.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) storageImages += descriptors.count;
+        }
+    };
+    VkShaderStageFlags stages = 0;
+    for (const auto& shader : shaders) stages |= VulkanStage(shader.stage);
+    for (VkShaderStageFlags remaining = stages; remaining != 0u; remaining &= remaining - 1u) {
+        const VkShaderStageFlags stage = remaining & (~remaining + 1u);
+        Counts direct;
+        direct.resources = stage == VK_SHADER_STAGE_FRAGMENT_BIT ? colorAttachments : 0u;
+        Counts all = direct;
+        for (const auto& descriptors : layout) {
+            if ((descriptors.stages & stage) == 0u) continue;
+            all.add(descriptors);
+            if (!descriptors.updateAfterBindPool) direct.add(descriptors);
+        }
+        if (direct.storageBuffers > limits.maxPerStageDescriptorStorageBuffers || direct.resources > limits.maxPerStageResources || direct.samplers > limits.maxPerStageDescriptorSamplers || direct.sampledImages > limits.maxPerStageDescriptorSampledImages || direct.storageImages > limits.maxPerStageDescriptorStorageImages) return false;
+        if (!updateAfterBindLimits) continue;
+        if (all.storageBuffers > UpdateAfterBindPoolLimit(limits.maxPerStageDescriptorStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers) || all.resources > indexed.maxPerStageUpdateAfterBindResources) return false;
+        if (all.samplers > UpdateAfterBindPoolLimit(limits.maxPerStageDescriptorSamplers, indexed.maxPerStageDescriptorUpdateAfterBindSamplers) || all.sampledImages > UpdateAfterBindPoolLimit(limits.maxPerStageDescriptorSampledImages, indexed.maxPerStageDescriptorUpdateAfterBindSampledImages) || all.storageImages > UpdateAfterBindPoolLimit(limits.maxPerStageDescriptorStorageImages, indexed.maxPerStageDescriptorUpdateAfterBindStorageImages)) return false;
+    }
+    Counts direct;
+    Counts all;
+    for (const auto& descriptors : layout) {
+        all.add(descriptors);
+        if (!descriptors.updateAfterBindPool) direct.add(descriptors);
+    }
+    if (direct.storageBuffers > limits.maxDescriptorSetStorageBuffers || direct.samplers > limits.maxDescriptorSetSamplers || direct.sampledImages > limits.maxDescriptorSetSampledImages || direct.storageImages > limits.maxDescriptorSetStorageImages) return false;
+    if (!updateAfterBindLimits) return true;
+    return all.storageBuffers <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers) && all.samplers <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetSamplers, indexed.maxDescriptorSetUpdateAfterBindSamplers) && all.sampledImages <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetSampledImages, indexed.maxDescriptorSetUpdateAfterBindSampledImages) && all.storageImages <= UpdateAfterBindPoolLimit(limits.maxDescriptorSetStorageImages, indexed.maxDescriptorSetUpdateAfterBindStorageImages);
+}
+
+std::array<std::vector<CompiledShader>, 2> TessellationGeometryPasses(std::span<const CompiledShader> shaders) {
+    std::array<std::vector<CompiledShader>, 2> passes;
+    for (const auto& shader : shaders) passes[shader.stage == ShaderRecompiler::ShaderStage::Mesh || shader.stage == ShaderRecompiler::ShaderStage::Fragment ? 1 : 0].push_back(shader);
+    return passes;
+}
+
+bool DrawDescriptorsFit(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    const auto colorAttachments = static_cast<std::uint32_t>(state.colors.size());
+    if (!state.stages.tessellationGeometry) return DrawDescriptorsFit(context, shaders, colorAttachments);
+    const auto passes = TessellationGeometryPasses(shaders);
+    return std::ranges::all_of(passes, [&](const std::vector<CompiledShader>& pass) { return DrawDescriptorsFit(context, pass, colorAttachments); });
+}
+
+DescribedSetLayouts DescribeSetLayouts(const Context& context, std::span<const CompiledShader> shaders) {
+    Require(context.descriptorCache != nullptr, "described set layouts need the descriptor cache");
+    DescribedSetLayouts result;
+    const auto plan = PlanSetLayouts(context, shaders, 0u);
+    if (plan.storageBuffers > plan.maxPipelineStorageBuffers) {
+        throw std::runtime_error(DescriptorLimitError("typed heaps exceed descriptor set storage buffer capacity", plan.storageBuffers, plan.maxPipelineStorageBuffers));
+    }
+    for (std::size_t set = 0; set < plan.descriptions.size(); ++set) {
+        auto& key = set == 0 ? result.mainKey : result.fragmentKey;
+        for (const auto& binding : plan.descriptions[set]) key.insert(key.end(), {binding.binding, static_cast<std::uint32_t>(binding.descriptorType), binding.descriptorCount, binding.stageFlags});
+        if (plan.updateAfterBind && (set == 0 || plan.split)) key.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
+    }
+    result.layouts.split = plan.split;
+    result.layouts.main = context.descriptorCache->Layout(result.mainKey, plan.descriptions[0], plan.updateAfterBind, plan.bindingFlags[0]);
+    if (plan.split) result.layouts.fragment = context.descriptorCache->Layout(result.fragmentKey, plan.descriptions[1], plan.updateAfterBind, plan.bindingFlags[1]);
+    result.mainFlags = plan.bindingFlags[0];
     return result;
 }
 
@@ -6242,7 +6371,7 @@ DescriptorCache::~DescriptorCache() {
 VkDescriptorSetLayout DescriptorCache::Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind, std::span<const VkDescriptorBindingFlags> flags) {
     std::vector<VkDescriptorBindingFlags> defaults;
     if (flags.empty()) {
-        for (const auto& binding : bindings) defaults.push_back(updateAfterBind && binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
+        for (const auto& binding : bindings) defaults.push_back(updateAfterBind && context.storageBufferUpdateAfterBind && binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
         flags = defaults;
     }
     Require(flags.size() == bindings.size(), "descriptor binding flag count differs from layout");
@@ -6279,13 +6408,14 @@ namespace {
 std::uint32_t SetDescriptorLimit(const Context& context, VkDescriptorType type, bool updateAfterBind) {
     const auto& limits = context.limits;
     const auto& indexed = context.descriptorIndexingLimits;
-    const bool storageUpdateAfterBind = updateAfterBind && context.storageBufferUpdateAfterBind;
-    const bool sampledUpdateAfterBind = updateAfterBind && context.sampledImageUpdateAfterBind;
+    const auto pooled = [updateAfterBind](std::uint32_t regular, std::uint32_t inPool) {
+        return updateAfterBind ? UpdateAfterBindPoolLimit(regular, inPool) : regular;
+    };
     switch (type) {
-        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return storageUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindStorageBuffers : limits.maxDescriptorSetStorageBuffers;
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return sampledUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindSampledImages : limits.maxDescriptorSetSampledImages;
-        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return limits.maxDescriptorSetStorageImages;
-        case VK_DESCRIPTOR_TYPE_SAMPLER: return sampledUpdateAfterBind ? indexed.maxDescriptorSetUpdateAfterBindSamplers : limits.maxDescriptorSetSamplers;
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return context.storageBufferUpdateAfterBind ? pooled(limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers) : limits.maxDescriptorSetStorageBuffers;
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return pooled(limits.maxDescriptorSetSampledImages, indexed.maxDescriptorSetUpdateAfterBindSampledImages);
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return pooled(limits.maxDescriptorSetStorageImages, indexed.maxDescriptorSetUpdateAfterBindStorageImages);
+        case VK_DESCRIPTOR_TYPE_SAMPLER: return pooled(limits.maxDescriptorSetSamplers, indexed.maxDescriptorSetUpdateAfterBindSamplers);
         default: throw std::runtime_error("AGC graphics: descriptor set uses an unsupported descriptor type " + std::to_string(type));
     }
 }
@@ -6314,11 +6444,12 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &layout;
-    if (!fits) {
+    const auto reusable = [&](const SetAllocation& set) {
+        return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
+    };
+    const auto allocateDedicated = [&]() -> SetAllocation {
         dedicated.reserve(dedicated.size() + 1);
-        const auto same = std::find_if(kept.begin(), kept.end(), [&](const SetAllocation& set) {
-            return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
-        });
+        const auto same = std::find_if(kept.begin(), kept.end(), reusable);
         if (same != kept.end()) {
             auto reused = std::move(*same);
             kept.erase(same);
@@ -6339,7 +6470,8 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
         ++stats.dedicatedPools;
         ++stats.sets;
         return {set, pool, 0, updateAfterBind, layout, std::vector<VkDescriptorPoolSize>(sizes.begin(), sizes.end()), variableCount, {}};
-    }
+    };
+    if (!fits) return allocateDedicated();
     auto& chain = updateAfterBind ? updateAfterBindPools : pools;
     for (std::size_t index = chain.size(); index != 0; --index) {
         auto& pool = chain[index - 1];
@@ -6363,7 +6495,16 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     poolInfo.pPoolSizes = ChainPoolCreateSizes.data();
     chain.reserve(chain.size() + 1);
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool");
+    const auto create = context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &poolInfo, nullptr, &pool);
+    if (updateAfterBind && (create == VK_ERROR_FRAGMENTATION || create == VK_ERROR_OUT_OF_DEVICE_MEMORY || create == VK_ERROR_OUT_OF_POOL_MEMORY)) {
+        std::erase_if(kept, [&](const SetAllocation& set) {
+            if (!set.updateAfterBind || reusable(set)) return false;
+            destroyPool(context.device, set.pool, nullptr);
+            return true;
+        });
+        return allocateDedicated();
+    }
+    Check(create, "vkCreateDescriptorPool");
     chain.push_back({pool});
     ++stats.pools;
     allocation.descriptorPool = pool;
@@ -8331,9 +8472,8 @@ void ShaderResources::release() noexcept {
 }
 
 std::uint32_t ShaderResources::setOf(const Binding& binding) const {
-    constexpr auto count = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
     if (binding.set >= 0) return static_cast<std::uint32_t>(binding.set);
-    return splitSets && binding.layout.binding / count == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Stage::Fragment) ? 1u : 0u;
+    return ResourceBindingSet(splitSets, binding.layout.binding);
 }
 
 VkDescriptorSetLayout ShaderResources::Layout() const {

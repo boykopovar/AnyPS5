@@ -323,6 +323,7 @@ void Driver::relocateDrawEntry(const QueueState& queue, std::uint64_t alias, std
             copy->dataSlots = variant->dataSlots;
             copy->flatBinding = variant->flatBinding;
             copy->pushOffset = variant->pushOffset;
+            copy->specializedSelectors = variant->specializedSelectors;
             copy->vertexInfo = variant->vertexInfo;
             for (const auto& move : moves) {
                 if (move.program != i) continue;

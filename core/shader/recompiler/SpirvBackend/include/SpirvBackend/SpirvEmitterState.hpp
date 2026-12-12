@@ -160,6 +160,7 @@ struct SpirvEmitterState {
     bool depthRangeRemap = false;
     std::uint32_t depthRemapClipIndex = 0;
     bool registrationModules = false;
+    bool runtimeImageHeaps = false;
     bool fragmentDescriptorSet = false;
     bool float16DenormPreserve = false;
     bool robustBufferAccess2 = false;
@@ -219,6 +220,8 @@ struct SpirvEmitterState {
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
     std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t bufferElementOverride = 0;
+    std::uint32_t bufferByteOffsetOverride = 0;
     std::uint32_t nestedRegionDepth = 0;
     std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
