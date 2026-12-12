@@ -34,6 +34,12 @@ the last 40 matches. Raise `--limit` to inspect earlier events, such as the mapp
 records, not confirmation that each attempted operation succeeded; no matching event does not prove the address was
 unmapped.
 
+Use the guest virtual address for `--address`. For example, `--address 0x100000010` finds the mapping
+`[memory] map direct 0x100000000+0x4000 phys=0x8000`. To find the physical offset of the queried byte,
+calculate `phys + (guest address - mapping start)`. Here that gives `0x8000 + (0x100000010 - 0x100000000) = 0x8010`.
+The query skips `allocate physical` and `release physical` records. Check the original log for records whose
+physical ranges contain the calculated offset, especially when only part of a mapping is released.
+
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
 from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
 `address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
@@ -115,6 +121,7 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 | `APS5_TRACE_SECONDS=<start>:<length>` | Records a window of presents by elapsed seconds after the first present. Cannot be set with `APS5_TRACE_FRAMES`. |
 | `APS5_TRACE_SUMMARY_EVERY=<seconds>` | Writes periodic summary lines without recording trace events. Can be combined with either window switch. |
 | `APS5_TRACE_EVENTS=<count>` | Sets the per-thread event-buffer capacity for a frame or seconds window (1–4,194,304; default 262,144). |
+| `APS5_PROFILE_GPU_EVERY=<n>` | Times the recorder's command classes in one present of `<n>` (`[gputime]` on stderr); inside a window the `gpu` track holds the class slices of those presents' batches, and `python tools/trace_digest.py <trace>` lists their time per present with the mean batch time with and without class ranges. Not a capture switch for a performance report: the sampled presents run slower. |
 | `APS5_TRACE_DIR=<path>` | Writes performance capture and summary files to this directory instead of the working directory. |
 | `APS5_AB=<seconds>:<switch>[+<switch>...]` | Alternates phase A (the environment's settings) and phase B (the listed switches toggled) at flip packets within one run, each phase at least `<seconds>` long. Every phase change prints `[ab] phase A\|B <k> begins at present <n> (t <s> s)` and, `APS5_AB_SETTLE` seconds (default 2) later, `[ab] phase A\|B <k> settled at present <n> (t <s> s)`; `t` counts from the first flip. `APS5_AB_START=<n>` starts at flip `<n>`, `APS5_AB_START=<n>s` `<n>` seconds after the first flip. Only runtime switches (`RuntimeSwitch` in `core/libs/prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp`; their rows in `docs/dev/ENVIRONMENT.md` say that `APS5_AB` can toggle them) can be listed; any other name fails the first flip. `APS5_AB=<seconds>:<arm>\|<arm>[\|...]` runs more than two arms in turn (phase `k` uses arm `k` modulo the arm count; with `APS5_AB_ROTATE` set, cycle `c` of that many phases begins with arm `c` modulo the arm count, so no arm always comes first, and the `[ab]` header says so): `A` is the environment's settings, `<name>=<switch>[+<switch>...]` defines a group that is toggled, a name defined earlier is reused, and a bare switch list is an arm too; the `[ab]` lines then carry the arm's name in place of `A` or `B`, and `tools/ab_split.py` gives every arm other than `A` its own rows. `python tools/ab_split.py <log>` prints the mean of each periodic report (`[present]`, `[gputime]`, `[draw] pipelined`, `[syncwait]`) per phase, counting only reports that lie wholly inside a settled phase, and each B phase against its neighbouring A phases (with more than two arms or a rotation, each phase of an arm against the A phases of its own cycle). |
 | `APS5_VIDEOOUT_TELEMETRY_DIR=<path>` | Writes the presents and the pad changes of a run to `<path>/videoout.jsonl`; see [Usage](../user/USAGE.md#video-out-and-pad-telemetry). |

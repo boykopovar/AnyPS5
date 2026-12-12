@@ -339,7 +339,7 @@ void testEnumStats() {
         {"enumId":1,"enumValueArray":[{"id":1,"name":"red"},{"id":2,"name":"blue"}]},
         {"enumId":2,"enumValueArray":[{"id":1,"name":"on"},{"id":2,"name":"off"}]}]})";
     const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", extraction}}));
-    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues.at("blue") == 2,
+    check(rules.skipped.empty() && rules.stats.at(10).enumScalar && rules.stats.at(20).enumSet && rules.stats.at(30).statusSet && rules.stats.at(20).enumValues->at("blue") == 2,
           "enum definitions or enum statistics were not read");
     NpTrophy2::StatStore stats("enum");
     const auto color = NpTrophy2::ApplyStatRules(rules, event("COLOR", {{"color", std::nullopt, "\"blue\"", true, {}, "blue"}}), stats, InitialUser, 0);
@@ -369,6 +369,27 @@ void testEnumStats() {
     bool reverseRejected = false;
     for (const auto& message : reverseRules.skipped) if (message.find("for MOVE has convert \"reverse\" for a stat that is not an enum set") != std::string::npos) reverseRejected = true;
     check(reverseRejected && reverseRules.events.empty(), "a reverse conversion on a numeric statistic was accepted");
+}
+
+void testSharedEnumValues() {
+    constexpr std::size_t Names = 256;
+    constexpr std::size_t Stats = 256;
+    std::string enums = R"({"enumArray":[{"enumId":1,"enumValueArray":[)";
+    for (std::size_t name = 0; name < Names; ++name) enums += (name == 0 ? "" : ",") + std::string(R"({"id":)") + std::to_string(name) + R"(,"name":"value)" + std::to_string(name) + "\"}";
+    enums += R"(]},{"enumId":2,"enumValueArray":[{"id":1,"name":"value1"}]}]})";
+    std::string definitions = R"({"statDefinitionArray":[)";
+    for (std::size_t stat = 0; stat < Stats; ++stat)
+        definitions += (stat == 0 ? "" : ",") + std::string(R"({"statId":)") + std::to_string(stat + 1) + R"(,"dataType":"enum","aggregation":"latest","enumDefinition":{"enumId":1}})";
+    definitions += R"(,{"statId":1000,"dataType":"enumSet","aggregation":"collection","enumDefinition":{"enumId":2}}]})";
+    const auto rules = NpTrophy2::ParseStatRules(ucp({{"enum_definition.json", enums}, {"stats_definition.json", definitions}, {"stats_extraction.json", R"({"statsExtractionRuleArray":[]})"}}));
+    check(rules.skipped.empty() && rules.stats.size() == Stats + 1, "the enum statistics were not read");
+    const auto& first = rules.stats.at(1).enumValues;
+    check(first != nullptr && first->size() == Names && first->at("value255") == 255, "the enum values of a statistic were not read");
+    bool shared = true;
+    for (std::size_t stat = 1; stat <= Stats; ++stat) shared = shared && rules.stats.at(stat).enumValues == first;
+    check(shared && first.use_count() == static_cast<long>(Stats), "statistics that name one enum hold separate copies of its values");
+    const auto& other = rules.stats.at(1000).enumValues;
+    check(other != nullptr && other != first && other->size() == 1 && other->at("value1") == 1, "a statistic shares the values of an enum it does not name");
 }
 
 void testStatRules() {
@@ -669,6 +690,7 @@ int main() {
     testPackage();
     testProgressAndPlatinum();
     testEnumStats();
+    testSharedEnumValues();
     testStatRules();
     testConditions();
     testStatStore();
