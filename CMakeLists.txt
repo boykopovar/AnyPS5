@@ -450,6 +450,8 @@ if(BUILD_TESTING)
             set_tests_properties(${shader_cache_sources_test_name} PROPERTIES TIMEOUT 180)
         endforeach()
         add_test(NAME tools_nid_name_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/tests/test_audit_nid_names.py)
+        add_test(NAME investigate_runs COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_investigate.py)
         add_test(NAME run_report_summary COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_report_summary.py)
         set_tests_properties(run_report_summary PROPERTIES TIMEOUT 30)
