@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/SrtWalker.hpp"
+#include <algorithm>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -42,7 +43,11 @@ std::size_t Driver::dispatchCacheEntries() {
         const auto parsed = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
         if (parsed != 0) return static_cast<std::size_t>(parsed);
         if (stampValidate()) return std::size_t{4096};
-        return dispatchVariants() > 2 ? std::size_t{8192} : std::size_t{16384};
+        constexpr std::uint64_t EntryBytes = 4096;
+        constexpr std::size_t MaximumEntries = 262144;
+        const std::size_t floor = dispatchVariants() > 2 ? std::size_t{8192} : std::size_t{16384};
+        const auto scaled = static_cast<std::size_t>(std::min<std::uint64_t>(DispatchCacheBytes() / EntryBytes, MaximumEntries));
+        return std::max(floor, scaled);
     }();
     return entries;
 }
