@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <initializer_list>
 #include <string>
 #include <limits>
@@ -56,13 +57,20 @@ class Gate final : public AgcDriver::IVideoOutput, public AgcDriver::IFlipReques
 public:
     std::mutex mutex;
     std::condition_variable changed;
+    bool entered = false;
     bool released = false;
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return shared_from_this(); }
     void GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>&) override {
         std::unique_lock lock(mutex);
+        entered = true;
+        changed.notify_all();
         if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return released; })) throw std::runtime_error("test gate timed out");
     }
     void Fail(std::exception_ptr error) noexcept override { if (!error) std::terminate(); }
+    bool WaitForEntry() {
+        std::unique_lock lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(3), [&] { return entered; });
+    }
     void Release() {
         std::lock_guard lock(mutex);
         released = true;
@@ -154,6 +162,90 @@ void testLifetime(bool reopen) {
         check(expectFailure([&] { sceVideoOutWaitVblank(handle); }).find("closed") != std::string::npos, "closed port accepted a vblank wait");
     }
     if (reopen) sceVideoOutClose(handle);
+    LibcRunShutdown_nid_postfix();
+}
+
+void testReopenUnrelated() {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    auto oldConfig = VideoOutDriver::Get().GetConfig(handle);
+    std::uintptr_t oldLabels = 0;
+    check(sceVideoOutGetBufferLabelAddress(handle, &oldLabels) == VIDEO_OUT_BUFFER_NUM_MAX && oldLabels != 0, "could not expose the old buffer labels");
+    sceVideoOutClose(handle);
+
+    auto gate = std::make_shared<Gate>();
+    AgcDriverRegisterVideoOutput_nid_postfix(7, gate);
+    std::array<std::uint32_t, 6> words{0xc004105c, 7, 0xfffffffeu, 1, 0, 0};
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "unrelated gated submission was not queued");
+    if (!gate->WaitForEntry()) {
+        gate->Release();
+        throw std::runtime_error("unrelated submission did not reach its gate");
+    }
+
+    std::packaged_task<int()> open([] { return sceVideoOutOpen(255, 0, 0, nullptr); });
+    auto result = open.get_future();
+    std::thread opener(std::move(open));
+    const bool returnedBeforeRelease = result.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    gate->Release();
+    opener.join();
+    const int reopened = result.get();
+    check(reopened == handle, "reopen changed handle");
+    auto newConfig = VideoOutDriver::Get().GetConfig(reopened);
+    check(newConfig != oldConfig && newConfig->generation > oldConfig->generation, "reopen reused old port state");
+    sceVideoOutClose(reopened);
+    check(returnedBeforeRelease, "reopen waited for an unrelated GPU submission");
+    LibcRunShutdown_nid_postfix();
+}
+
+void testReopenMemoryWait(bool overlaps) {
+    const int handle = sceVideoOutOpen(255, 0, 0, nullptr);
+    const auto oldConfig = VideoOutDriver::Get().GetConfig(handle);
+    std::uintptr_t oldLabels = 0;
+    check(sceVideoOutGetBufferLabelAddress(handle, &oldLabels) == VIDEO_OUT_BUFFER_NUM_MAX && oldLabels != 0, "could not expose the old buffer labels");
+    sceVideoOutClose(handle);
+
+    alignas(std::atomic_ref<std::uint32_t>::required_alignment) std::uint32_t unrelated = 0;
+    const auto address = overlaps ? static_cast<std::uint64_t>(oldLabels) : reinterpret_cast<std::uint64_t>(&unrelated);
+    const auto low = static_cast<std::uint32_t>(address);
+    const auto high = static_cast<std::uint32_t>(address >> 32u);
+    std::array<std::uint32_t, 9> wait64{0xc0079300u, 0x13u, low, high, 1u, 0u, 0xffffffffu, 0xffffffffu, 0x19u};
+    std::array<std::uint32_t, 7> wait32{0xc0053c00u, 0x13u, low, high, 1u, 0xffffffffu, 0x19u};
+    Packet packet{overlaps ? wait64.data() : wait32.data(), overlaps ? 9u : 7u, 0, {}};
+    check(sceAgcDriverSubmitDcb(&packet) == 0, "memory wait was not submitted");
+
+    const auto release = [&] {
+        if (overlaps) std::atomic_ref(oldConfig->bufferLabels.front()).store(1, std::memory_order_release);
+        else std::atomic_ref(unrelated).store(1, std::memory_order_release);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    bool waiting = false;
+    do {
+        AgcDriver::AwaitedWait wait{};
+        waiting = AgcDriverAwaitedWaits_nid_postfix(&wait, 1) == 1 && wait.address == address;
+        if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (!waiting && std::chrono::steady_clock::now() < deadline);
+    if (!waiting) {
+        release();
+        AgcDriverWaitIdle_nid_postfix();
+        throw std::runtime_error("graphics worker did not reach the submitted memory wait");
+    }
+
+    std::packaged_task<int()> open([] { return sceVideoOutOpen(255, 0, 0, nullptr); });
+    auto result = open.get_future();
+    std::thread opener(std::move(open));
+    const auto timeout = overlaps ? std::chrono::milliseconds(500) : std::chrono::milliseconds(2000);
+    const bool returnedBeforeRelease = result.wait_for(timeout) == std::future_status::ready;
+    release();
+    opener.join();
+    AgcDriverWaitIdle_nid_postfix();
+
+    const int reopened = result.get();
+    check(reopened == handle, "reopen changed handle");
+    const auto newConfig = VideoOutDriver::Get().GetConfig(reopened);
+    check(newConfig != oldConfig && newConfig->generation > oldConfig->generation, "reopen reused old port state");
+    sceVideoOutClose(reopened);
+    if (overlaps) check(!returnedBeforeRelease, "reopen skipped a memory wait reading an old buffer label");
+    else check(returnedBeforeRelease, "reopen waited for an unrelated memory wait");
     LibcRunShutdown_nid_postfix();
 }
 
@@ -1722,6 +1814,9 @@ int runTests(int argc, char** argv) {
         else if (argc == 2 && std::string(argv[1]) == "unavailable") testUnavailable();
         else if (argc == 2 && std::string(argv[1]) == "labels") testLabels(true);
         else if (argc == 2 && std::string(argv[1]) == "labels_main") testLabels(false);
+        else if (argc == 2 && std::string(argv[1]) == "reopen_unrelated") testReopenUnrelated();
+        else if (argc == 2 && std::string(argv[1]) == "reopen_wait_unrelated") testReopenMemoryWait(false);
+        else if (argc == 2 && std::string(argv[1]) == "reopen_wait_label") testReopenMemoryWait(true);
         else if (argc == 2 && std::string(argv[1]) == "onedevice") testOneDevice();
         else if (argc == 2 && std::string(argv[1]) == "unopened") testUnopenedEventRegistration();
         else if (argc == 2 && std::string(argv[1]) == "eop_aftergpu") testFlipAfterGpuWork(true);

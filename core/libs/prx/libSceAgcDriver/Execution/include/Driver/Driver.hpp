@@ -71,6 +71,7 @@ public:
     ~Driver();
     void Shutdown();
     void WaitIdle();
+    void WaitForVideoOutReopen(std::uint32_t handle, std::uint64_t address, std::size_t bytes);
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
     void SetAheadAdoptHook(void (*hook)());
@@ -480,6 +481,7 @@ private:
     void deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context);
     static std::optional<std::uint32_t> releaseInterrupt(std::span<const std::uint32_t> packet, std::uint32_t opcode, bool carriesFlip);
     void markCompleted(std::uint64_t serial);
+    void waitVulkanIdle();
     static const std::atomic<std::uint64_t>*& workerQueued();
     static std::atomic<std::uint64_t>*& workerPacket();
     void reapCompletionLabels();
@@ -583,6 +585,12 @@ private:
     std::map<std::uint32_t, EopFlip> eopFlips;
     std::set<std::pair<std::uint32_t, std::uint32_t>> renderingWaitTargets;
     std::uint32_t nextEopToken = EopFlipTokenBase;
+    struct ReopenExemption {
+        std::uint32_t flipHandle = 0;
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+    };
+    std::map<std::uint64_t, ReopenExemption> reopenExemptions;
     DevicePointer device;
 
     AgcDriver::Mutex labelStoresMutex;
