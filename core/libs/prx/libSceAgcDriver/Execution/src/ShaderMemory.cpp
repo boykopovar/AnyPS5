@@ -1358,12 +1358,13 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.snapshotCurrent = &snapshotCurrent;
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     try {
-        capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+        capture = invocation != nullptr ? invocation->Capture(runtime, GuestMemory::RefusingWaits()) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
     } catch (...) {
         if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
         throw;
     }
     if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+    if (capture == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
         totals.resolveNanoseconds += capture->sourceNanoseconds;

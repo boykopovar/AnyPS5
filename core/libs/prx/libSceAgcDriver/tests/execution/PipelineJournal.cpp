@@ -355,6 +355,7 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    Require(device.PrebuildComputePipeline(shader, address) == VulkanDevice::ComputePrebuildOutcome::Pending, "an in-progress build was reported as a resident pipeline");
     device.Dispatch(shader, 1, 1, 1, {}, address);
     device.WaitIdle();
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
