@@ -1823,6 +1823,99 @@ void EcdhDerivation() {
     Require(copied->group != nullptr && copied->group->curve.nid == P256);
     EVP_PKEY_free_nid_disambig1_nid_postfix(source);
     EVP_PKEY_free_nid_disambig1_nid_postfix(destination);
+
+    const auto newBignum = [](std::uint64_t value) {
+        auto* number = BN_new_nid_postfix();
+        Require(number != nullptr && BN_set_word_nid_postfix(number, value) == 1);
+        return number;
+    };
+    const auto byteValue = [](const void* number) {
+        unsigned char value = 0;
+        Require(number != nullptr && BN_num_bits_nid_postfix(static_cast<const Bignum*>(number)) <= 8);
+        BN_bn2bin_nid_postfix(static_cast<const Bignum*>(number), &value);
+        return value;
+    };
+    const auto requireFault = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string_view message = error.what();
+            Require(message.starts_with("EVP_PKEY_copy_parameters_nid_postfix") && message.find("faults on") != std::string_view::npos);
+            return;
+        }
+        Require(false);
+    };
+    const auto newTypedKey = [](int type, void* key) {
+        auto* pkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(pkey != nullptr);
+        pkey->type = type;
+        pkey->key = key;
+        return pkey;
+    };
+    const auto releaseTypedKey = [](LibreSsl3EvpPkey* pkey) {
+        pkey->key = nullptr;
+        pkey->type = 0;
+        ReleaseKey(pkey);
+    };
+
+    auto* sourceDsa = static_cast<LibreSsl3Dsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dsa)));
+    auto* destinationDsa = static_cast<LibreSsl3Dsa*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dsa)));
+    auto* dsaSource = newTypedKey(116, sourceDsa);
+    auto* dsaDestination = newTypedKey(116, destinationDsa);
+    sourceDsa->p = newBignum(23);
+    sourceDsa->q = newBignum(11);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource) == 0);
+    ExpectErrors({EvpCode(103)});
+    Require(destinationDsa->p == nullptr);
+    sourceDsa->g = newBignum(4);
+    destinationDsa->q = newBignum(99);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource) == 1);
+    ExpectErrors({});
+    Require(byteValue(destinationDsa->p) == 23 && byteValue(destinationDsa->q) == 11 && byteValue(destinationDsa->g) == 4);
+    Require(destinationDsa->p != sourceDsa->p && destinationDsa->q != sourceDsa->q && destinationDsa->g != sourceDsa->g);
+    Require(destinationDsa->pubKey == nullptr && destinationDsa->privKey == nullptr);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaSource, dsaSource) == 1);
+    Require(byteValue(sourceDsa->p) == 23 && byteValue(sourceDsa->q) == 11 && byteValue(sourceDsa->g) == 4);
+    dsaDestination->key = nullptr;
+    requireFault([&] { EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaDestination, dsaSource); });
+    requireFault([&] { EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dsaSource, dsaDestination); });
+    for (const void* number : {sourceDsa->p, sourceDsa->q, sourceDsa->g, destinationDsa->p, destinationDsa->q, destinationDsa->g})
+        BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(number)));
+    free_nid_postfix(sourceDsa);
+    free_nid_postfix(destinationDsa);
+    releaseTypedKey(dsaSource);
+    releaseTypedKey(dsaDestination);
+
+    auto* sourceDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
+    auto* destinationDh = static_cast<LibreSsl3Dh*>(calloc_nid_postfix(1, sizeof(LibreSsl3Dh)));
+    auto* dhSource = newTypedKey(28, sourceDh);
+    auto* dhDestination = newTypedKey(28, destinationDh);
+    sourceDh->p = newBignum(23);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dhSource) == 0);
+    ExpectErrors({EvpCode(103)});
+    sourceDh->g = newBignum(5);
+    sourceDh->q = newBignum(11);
+    destinationDh->p = newBignum(7);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dhSource) == 1);
+    ExpectErrors({});
+    Require(byteValue(destinationDh->p) == 23 && byteValue(destinationDh->g) == 5 && destinationDh->q == nullptr);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(dhDestination, dsaSource) == 0);
+    ExpectErrors({EvpCode(101)});
+    for (const void* number : {sourceDh->p, sourceDh->g, sourceDh->q, destinationDh->p, destinationDh->g})
+        BN_free_nid_postfix(static_cast<Bignum*>(const_cast<void*>(number)));
+    free_nid_postfix(sourceDh);
+    free_nid_postfix(destinationDh);
+    releaseTypedKey(dhSource);
+    releaseTypedKey(dhDestination);
+
+    for (const int type : {894, 950, 952, 855}) {
+        auto* first = newTypedKey(type, nullptr);
+        auto* second = newTypedKey(type, nullptr);
+        Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(first, second) == 0);
+        ExpectErrors({});
+        releaseTypedKey(first);
+        releaseTypedKey(second);
+    }
 }
 
 template<class T>
