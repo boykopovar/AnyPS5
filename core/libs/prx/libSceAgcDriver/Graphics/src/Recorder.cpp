@@ -2262,11 +2262,12 @@ void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
 }
 
 bool Recorder::DeferPastPass(std::pair<std::uint64_t, std::uint64_t> writes, std::function<void(Recorder&)> work) {
-    if (open == nullptr || !open->renderPass.open || writes.first >= writes.second) return false;
+    if (open == nullptr || !open->renderPass.open || writes.first >= writes.second || open->renderPass.deferredPastPass >= MaxDeferredPastPass) return false;
     const PassAccess access{{}, std::span(&writes, 1), {}, {}, false, false};
     if (open->passHazards.Check(access, false) != PassHazard::None) return false;
     open->passHazards.Add(access);
     open->renderPass.afterEnd.push_back(std::move(work));
+    ++open->renderPass.deferredPastPass;
     return true;
 }
 

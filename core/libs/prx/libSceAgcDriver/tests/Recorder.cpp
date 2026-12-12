@@ -15734,9 +15734,18 @@ void deferPastPassTests(const Device& device) {
     recorder.Commands();
     Require(ran == 2, "work that was not deferred ran");
     Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
-    Require(recorder.DeferPastPass(unrelated, count), "a write the open pass does not touch was not deferred past it");
+    for (std::size_t index = 0; index < Recorder::MaxDeferredPastPass; ++index) {
+        const std::uint64_t begin = Base + 0x10000 + (Recorder::MaxDeferredPastPass - index) * 32;
+        Require(recorder.DeferPastPass({begin, begin + 16}, count), "a write below the per-pass limit was not deferred past the pass");
+    }
+    Require(!recorder.DeferPastPass(unrelated, count), "a write beyond the per-pass limit was deferred past the pass");
+    Require(ran == 2, "deferred work ran while its pass was open");
+    recorder.Commands();
+    Require(ran == 2 + static_cast<int>(Recorder::MaxDeferredPastPass), "the writes deferred up to the per-pass limit did not all run when a command closed their pass");
+    Require(!cover.DrawWith(recorder, reading), "a draw after a command continued a pass");
+    Require(recorder.DeferPastPass(unrelated, count), "a write was not deferred past a new pass after the previous pass reached the per-pass limit");
     recorder.Submit();
-    Require(ran == 3, "deferred work did not run when its batch was submitted");
+    Require(ran == 3 + static_cast<int>(Recorder::MaxDeferredPastPass), "deferred work did not run when its batch was submitted");
     recorder.Sync();
 }
 

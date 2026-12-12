@@ -4004,7 +4004,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     };
     static const bool deferFills = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr;
     const std::pair<std::uint64_t, std::uint64_t> filled{address, address + bytes};
-    const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes) && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) {
+    const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !Graphics::Recorder::GpuTimingEnabled() && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes) && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) {
         const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         record(context, after);
         if (!profile) return;
