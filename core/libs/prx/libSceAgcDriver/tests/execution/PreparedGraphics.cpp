@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderPreparation.hpp"
 #include "SceShaders.hpp"
@@ -35,6 +36,40 @@ void Reject(TAction action, const char* expected) {
         return;
     }
     throw std::runtime_error(std::string("invalid graphics ABI was accepted; expected: ") + expected);
+}
+
+void RuntimeImageTableLimits() {
+    using Kind = ShaderRecompiler::DescriptorKind;
+    using Role = ShaderRecompiler::DescriptorRole;
+    using Stage = ShaderRecompiler::ShaderStage;
+    AgcDriver::Graphics::Context context{};
+    context.imageTableCapacity = 4u;
+    context.samplerTableCapacity = 4u;
+    context.limits.maxPerStageResources = 64u;
+    context.limits.maxPerStageDescriptorSampledImages = 5u;
+    context.limits.maxPerStageDescriptorStorageImages = 16u;
+    context.limits.maxPerStageDescriptorSamplers = 5u;
+    context.limits.maxDescriptorSetSampledImages = 5u;
+    context.limits.maxDescriptorSetStorageImages = 16u;
+    context.limits.maxDescriptorSetSamplers = 5u;
+
+    ShaderRecompiler::RecompileResult pixel;
+    const std::array stages{AgcDriver::Graphics::CompiledShader{Stage::Fragment, &pixel, 0u}};
+    const auto check = [&](Kind kind, Role table, Role direct, std::uint32_t binding, std::uint32_t directCount) {
+        pixel.bindings = {{kind, table, 0u, binding, 1u, {}}, {kind, direct, 0u, 0u, directCount, {}}};
+        Require(AgcDriver::Graphics::DrawDescriptorsFit(context, stages, 1u), "image table at the descriptor limit should fit");
+        ++pixel.bindings.back().count;
+        Require(!AgcDriver::Graphics::DrawDescriptorsFit(context, stages, 1u), "image table and a direct binding above the descriptor limit should not fit");
+    };
+    check(Kind::SampledImage, Role::ImageTable, Role::GuestImages, ShaderRecompiler::RuntimeAbi::ImageTableBinding, 1u);
+    check(Kind::StorageImage, Role::ImageStorageTable, Role::GuestImages, ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding, 12u);
+    check(Kind::Sampler, Role::SamplerTable, Role::GuestSamplers, 1u, 1u);
+    context.limits.maxPerStageResources = 4u;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 64u;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindSampledImages = 16u;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSampledImages = 16u;
+    pixel.bindings = {{Kind::SampledImage, Role::GuestImages, 0u, ShaderRecompiler::RuntimeAbi::FirstImageBinding, 6u, {}}};
+    Require(!AgcDriver::Graphics::DrawDescriptorsFit(context, stages, 1u), "an image binding beyond the builder's regular limit fitted in an update-after-bind pool");
 }
 
 struct Fixture {
@@ -818,6 +853,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         const auto dump = argc == 2 ? std::filesystem::path(argv[1]) : std::filesystem::path{};
+        RuntimeImageTableLimits();
         PushBudgetBoundaries(*device);
         RetainedPixelMatchesNullProgram(*device);
         NullPixelMatchesRegistration(*device);
