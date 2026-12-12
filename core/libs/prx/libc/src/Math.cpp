@@ -172,6 +172,7 @@
  * ====================================================
  */
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include <mutex>
 #include <array>
 #include <bit>
@@ -2755,11 +2756,19 @@ float APS5_VABI tanf_nid_postfix(float x) {
     return TrigfKernelTan(y, 1 - ((n & 1) << 1));
 }
 
+static void StoreSincosOutput(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (GuestStacks::GuestStackWritable_nid_no_patch(destination, bytes)) {
+        std::memcpy(destination, source, bytes);
+        return;
+    }
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) GuestFault_nid_no_patch(function);
+}
+
 void APS5_VABI sincosf_nid_postfix(float x, float* sinp, float* cosp) {
     const float sine = sinf_nid_postfix(x);
     const float cosine = cosf_nid_postfix(x);
-    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) GuestFault_nid_no_patch(__func__);
-    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) GuestFault_nid_no_patch(__func__);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
 }
 
 static std::int32_t HighWord(double x) {
@@ -4052,8 +4061,8 @@ extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine) 
 void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
     double sine, cosine;
     SincosHost_nid_no_patch(x, &sine, &cosine);
-    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) GuestFault_nid_no_patch(__func__);
-    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) GuestFault_nid_no_patch(__func__);
+    StoreSincosOutput(sinp, &sine, sizeof(sine), __func__);
+    StoreSincosOutput(cosp, &cosine, sizeof(cosine), __func__);
 }
 
 float APS5_VABI atanf_nid_postfix(float x) {
