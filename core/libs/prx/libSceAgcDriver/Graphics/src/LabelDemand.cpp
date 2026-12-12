@@ -163,6 +163,27 @@ std::size_t Armed() {
     return State().armed.load(std::memory_order_acquire);
 }
 
+bool StillClosed() {
+    auto& state = State();
+    if (state.armed.load(std::memory_order_acquire) == 0) return true;
+    static std::atomic<std::int64_t> lastCheck{0};
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::microseconds(250)).count();
+    auto last = lastCheck.load(std::memory_order_relaxed);
+    if (now - last < interval || !lastCheck.compare_exchange_strong(last, now, std::memory_order_acq_rel)) return true;
+    std::vector<std::uint64_t> pages;
+    {
+        std::lock_guard lock(state.mutex);
+        pages = state.pages;
+    }
+    for (const auto page : pages) {
+        if (ClosedBytes(page) == PageBytes) continue;
+        Count("Graphics.LabelDemand.opened_pending");
+        return false;
+    }
+    return true;
+}
+
 #else
 
 bool Enabled() {
@@ -188,6 +209,10 @@ void ReleaseAll() {
 
 std::size_t Armed() {
     return 0;
+}
+
+bool StillClosed() {
+    return true;
 }
 
 #endif

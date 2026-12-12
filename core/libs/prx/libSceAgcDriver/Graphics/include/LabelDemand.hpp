@@ -17,6 +17,7 @@ void Resolve(std::uintptr_t begin, std::uintptr_t end);
 void Resolved(std::uintptr_t begin, std::uintptr_t end);
 void ReleaseAll();
 std::size_t Armed();
+bool StillClosed();
 
 }
 
