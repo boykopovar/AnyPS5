@@ -1,0 +1,5 @@
+# libSceLibcInternal
+
+## add Functional
+
+- [money_put<char>::do_put and _Putmfld](../../../core/libs/prx/libSceLibcInternal/MoneyGetPut.cpp) (libSceLibcInternal) follow [microsoft/STL xlocmon](https://github.com/microsoft/STL/blob/b711cea795a06ecc98df5df4bd7955d8a34eb88c/stl/inc/xlocmon) and were not compared with the console's `libSceLibcInternal.sprx`; no title was seen calling them. A stream locale without `ctype<char>`, `moneypunct<char, false>` or `moneypunct<char, true>` throws `std::runtime_error`, where the STL's `use_facet` builds the facet through `_Getcat`; `moneypunct<char, bool>::_Getcat` and its constructors are still stubs. `moneypunct<char, false>::id` and `moneypunct<char, true>::id` are defined in libc beside the other facet ids; the module that exports them on the console is unverified. A null stream, locale, digit string or `_Putmfld` value throws `std::invalid_argument`, where the console faults. The `money_put<char>` vtable in libc stays empty, so only callers that name these members reach them.
