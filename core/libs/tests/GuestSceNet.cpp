@@ -1029,6 +1029,34 @@ static void CheckUnconnectedDatagramShutdown() {
     Require(sceNetSocketClose(socket) == 0);
 }
 
+#ifndef __APPLE__
+static void CheckListenerShutdown() {
+    const int listener = sceNetSocket("listener-shutdown", 2, 1, 6);
+    Require(listener >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 4) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    auto waiter = std::async(std::launch::async, [listener] { return Failed(sceNetAccept(listener, nullptr, nullptr), 53); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    Require(Failed(sceNetShutdown(listener, 0), 57));
+    Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready && waiter.get());
+#ifdef _WIN32
+    const int client = sceNetSocket("listener-shutdown-client", 2, 1, 6);
+    Require(client >= 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int queued = sceNetAccept(listener, nullptr, nullptr);
+    Require(queued >= 0);
+    for (const int descriptor : {queued, client}) Require(sceNetSocketClose(descriptor) == 0);
+#endif
+    Require(Failed(sceNetAccept(listener, nullptr, nullptr), 53));
+    const int nonblocking = 1;
+    Require(sceNetSetsockopt(listener, 0xffff, 0x1200, &nonblocking, sizeof(nonblocking)) == 0);
+    Require(Failed(sceNetAccept(listener, nullptr, nullptr), 35));
+    Require(sceNetSocketClose(listener) == 0);
+}
+#endif
+
 static void CheckUnboundDatagramLaterAddress() {
     for (const bool connect : {false, true}) {
         const int waiting = sceNetSocket("unbound-later", 2, 2, 17);
@@ -3958,6 +3986,7 @@ int main(int argc, char** argv) {
     CheckUnboundDatagramShutdown();
 #ifndef __APPLE__
     CheckUnconnectedDatagramShutdown();
+    CheckListenerShutdown();
 #endif
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();

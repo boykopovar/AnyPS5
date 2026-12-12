@@ -1829,12 +1829,21 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     if (!listener.listening) return fail(NET_EINVAL);
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
+    bool readShut = false;
     const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
         peer_length = sizeof(peer);
-        return ::accept(listener.native->value,
+        const NativeSocket result = ::accept(listener.native->value,
             addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
+#ifdef _WIN32
+        readShut = WSAGetLastError() == WSAEWOULDBLOCK;
+        if (readShut) WSASetLastError(WSAECONNABORTED);
+#else
+        readShut = errno == EINVAL || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+        return result;
     }, false);
-    if (accepted == INVALID_NATIVE_SOCKET) return fail(native_error());
+    if (accepted == INVALID_NATIVE_SOCKET) return fail(readShut ? (listener.native->nonblock ? NET_EAGAIN : NET_ECONNABORTED) : native_error());
     std::shared_ptr<NativeSocketHandle> handle;
     try {
         handle = std::make_shared<NativeSocketHandle>(accepted, true);
@@ -2645,8 +2654,8 @@ int APS5_VABI sceNetShutdown(int s, int how) {
     if (how < 0 || how > 2) return fail(NET_EINVAL);
     sockaddr_storage peer{};
     NativeLength peerLength = sizeof(peer);
-    const bool unconnected = socket.type == NET_SOCK_DGRAM &&
-        ::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&peer), &peerLength) != 0;
+    const bool unconnected = socket.listening || (socket.type == NET_SOCK_DGRAM &&
+        ::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&peer), &peerLength) != 0);
     unsigned flags = 0;
     if (how != 1) flags |= KernelSocketPoll::ReceiveShut;
     if (how != 0) flags |= KernelSocketPoll::SendShut;
