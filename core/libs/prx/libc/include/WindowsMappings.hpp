@@ -409,22 +409,31 @@ public:
         }
         disown(address, end);
         forgetZero(address, end);
-        ownedHostAccess.emplace(address, end);
-        if (store) ownedHostStores.emplace(address, end);
+        for (auto it = first; it != views.end() && it->first < end; ++it) {
+            auto& view = it->second;
+            const auto written = subpagesOf(it->first, address, end);
+            if (store) invalidate(it->first, view, written);
+            else if (view.resident) forgetClean(it->first, it->first + pageBytes);
+            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
+            if (opened == 0) continue;
+            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes, &view.armed);
+        }
+        const auto access = ownedHostAccess.emplace(address, end);
+        if (store) {
+            try {
+                ownedHostStores.emplace(address, end);
+            } catch (...) {
+                ownedHostAccess.erase(access);
+                throw;
+            }
+        }
         for (auto it = first; it != views.end() && it->first < end; ++it) {
             auto& view = it->second;
             if (store) ++view.hostWrites;
-            else ++view.hostImports;
-            const auto written = subpagesOf(it->first, address, end);
-            if (store) invalidate(it->first, view, written);
-            else if (view.resident) {
-                forgetClean(it->first, it->first + pageBytes);
-                markImported(it->first);
+            else {
+                ++view.hostImports;
+                if (view.resident) markImported(it->first);
             }
-            const auto opened = static_cast<std::uint8_t>((store || view.resident) ? view.armed & written : 0);
-            if (opened == 0) continue;
-            protectSubpages(it->first, opened, view.protection, "open shared memory to a host write", view.viewBytes);
-            view.armed &= static_cast<std::uint8_t>(~opened);
         }
         return true;
     }
@@ -1741,7 +1750,8 @@ private:
         return static_cast<std::uint8_t>(((1u << (last + 1)) - 1) & ~((1u << first) - 1));
     }
 
-    static void protectSubpages(std::uintptr_t base, std::uint8_t mask, DWORD protection, const char* operation, std::size_t viewBytes = pageBytes) {
+    static void protectSubpages(std::uintptr_t base, std::uint8_t mask, DWORD protection, const char* operation,
+        std::size_t viewBytes = pageBytes, std::uint8_t* armed = nullptr) {
         for (std::size_t sub = 0; sub < subpages;) {
             if ((mask & (1u << sub)) == 0) {
                 ++sub;
@@ -1751,6 +1761,10 @@ private:
             while (stop < subpages && (mask & (1u << stop)) != 0 && stop * subpageBytes != viewBytes) ++stop;
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(base + sub * subpageBytes), (stop - sub) * subpageBytes, protection, &previous)) fail(operation);
+            if (armed != nullptr) {
+                const auto changed = static_cast<std::uint8_t>(((1u << stop) - 1) & ~((1u << sub) - 1));
+                *armed &= static_cast<std::uint8_t>(~changed);
+            }
             sub = stop;
         }
     }
