@@ -25,6 +25,8 @@
 
 namespace AgcDriver {
 
+struct NativeDepthSnapshot;
+
 namespace Graphics {
 class StorageTexture;
 class TextureService;
@@ -143,6 +145,10 @@ public:
     // resize, device replacement, CPU fill fallback and APS5_DRAIN_ALL; the packet-loop drains use the
     // three-step form below so the GPU wait happens without the mutex.
     void WaitIdle();
+    std::vector<NativeDepthSnapshot> CaptureNativeDepth();
+    void RestoreNativeDepth(std::span<const NativeDepthSnapshot> snapshots);
+    void PreflightNativeDepthWhileIdle(std::span<const NativeDepthSnapshot> snapshots) const;
+    void RestoreNativeDepthWhileIdle(std::span<const NativeDepthSnapshot> snapshots);
     void PrepareForReplacement();
     void DropGraphicsPipelines();
     void startJournalReplay();

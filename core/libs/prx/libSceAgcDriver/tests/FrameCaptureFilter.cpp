@@ -86,6 +86,31 @@ void testCallFilter(const std::filesystem::path& root) {
     check(description.find("\"memory_group\":null") != std::string::npos, "capture inspection omitted non-memory call group markers");
 }
 
+void testNativeDepthFilter(const std::filesystem::path& root) {
+    const auto source = root / "depth-source";
+    const auto output = root / "depth-filtered";
+    writeCapture(source);
+    const auto depth = source / "depth.bin";
+    const std::string payload("aps5-native-depth 2\n\0\0\0\0", 24);
+    std::ofstream(depth, std::ios::binary).write(payload.data(), payload.size());
+    AgcDriverTools::FilterFrameCapture(source, output, {});
+    {
+        std::ifstream copy(output / "depth.bin", std::ios::binary);
+        std::string data(payload.size(), '\0');
+        copy.read(data.data(), data.size());
+        check(copy && data == payload && copy.peek() == std::char_traits<char>::eof(), "filtering lost or changed the native depth file");
+    }
+    check(!std::filesystem::equivalent(depth, output / "depth.bin"), "the filtered capture shares its depth file with the source");
+    writeCapture(source);
+    check(!std::filesystem::exists(depth), "reusing a capture directory retained native depth from the old capture");
+    AgcDriverTools::FilterFrameCapture(source, root / "no-depth", {});
+    check(!std::filesystem::exists(root / "no-depth" / "depth.bin"), "filtering an older capture created a depth file");
+    std::filesystem::create_directory(depth);
+    const auto refused = root / "invalid-depth";
+    checkThrows([&] { AgcDriverTools::FilterFrameCapture(source, refused, {}); }, "filtering accepted a directory as native depth");
+    check(!std::filesystem::exists(refused), "a failed depth copy left a partial capture");
+}
+
 void testChunkFilter(const std::filesystem::path& root) {
     const auto source = root / "source";
     const auto output = root / "chunk-filtered";
@@ -360,6 +385,7 @@ int main() {
     std::filesystem::create_directories(root);
     testCallFilter(root);
     testChunkFilter(root);
+    testNativeDepthFilter(root);
     testInvalidPlan(root);
 #ifndef _WIN32
     testDanglingSymlinkDestination(root);

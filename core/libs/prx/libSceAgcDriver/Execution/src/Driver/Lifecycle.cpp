@@ -8,11 +8,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/NativeDepthCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
@@ -330,15 +332,23 @@ Driver::Driver() {
 }
 
 void Driver::WaitIdle() {
+    waitIdle(false);
+}
+
+void Driver::waitIdle(bool allowHeldCapture) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     {
         std::unique_lock lock(mutex);
         const auto target = accepted;
-        ++idleWaiters;
-        changed.wait(lock, [&] { return failure != nullptr || stopping || completed >= target; });
-        --idleWaiters;
+        const bool held = allowHeldCapture && captureHold.load(std::memory_order_relaxed);
+        if (!held) {
+            ++idleWaiters;
+            changed.wait(lock, [&] { return failure != nullptr || stopping || completed >= target; });
+            --idleWaiters;
+        }
         rethrowFailure();
         checkStopping();
+        if (held) require(completed >= target || parkedOnTitle(), "native depth capture lost its settled queue boundary");
     }
     std::exception_ptr waitFailure;
     {
@@ -362,6 +372,46 @@ void Driver::WaitIdle() {
 
 void Driver::WaitDeviceIdle() {
     if (const auto localDevice = device.Load()) localDevice->WaitIdle();
+}
+
+std::vector<NativeDepthSnapshot> Driver::CaptureNativeDepth() {
+    std::shared_lock replacing(deviceReplacement);
+    waitIdle(true);
+    const auto localDevice = device.Load();
+    return localDevice != nullptr ? localDevice->CaptureNativeDepth() : std::vector<NativeDepthSnapshot>{};
+}
+
+void Driver::RestoreNativeDepth(std::span<const NativeDepthSnapshot> snapshots) {
+    static_cast<void>(ValidateNativeDepthSnapshots(snapshots));
+    if (snapshots.empty()) return;
+    std::shared_lock replacing(deviceReplacement);
+    WaitIdle();
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (device == nullptr) device = std::make_shared<VulkanDevice>();
+    device->RestoreNativeDepth(snapshots);
+}
+
+void Driver::PreflightNativeDepthForReplay(std::span<const NativeDepthSnapshot> snapshots) {
+    require(GuestMemory::GpuMutex().HeldByThisThread(), "native replay preflight requires the guest memory transaction lock");
+    if (snapshots.empty()) return;
+    const auto localDevice = device.Load();
+    require(localDevice != nullptr, "native replay preflight requires an initialized device");
+    localDevice->PreflightNativeDepthWhileIdle(snapshots);
+}
+
+RetiredOwners Driver::DiscardNativeDepthForReplay() {
+    require(GuestMemory::GpuMutex().HeldByThisThread(), "native replay discard requires the guest memory transaction lock");
+    const auto localDevice = device.Load();
+    if (localDevice == nullptr) return {};
+    const auto retired = Graphics::DiscardDepthSurfacesForReplay(localDevice->Device());
+    return {0u, retired.owners, retired.surfaces, retired.planes};
+}
+
+void Driver::RestoreNativeDepthForReplay(std::span<const NativeDepthSnapshot> snapshots) {
+    require(GuestMemory::GpuMutex().HeldByThisThread(), "native replay restoration requires the guest memory transaction lock");
+    if (snapshots.empty()) return;
+    if (device == nullptr) device = std::make_shared<VulkanDevice>();
+    device->RestoreNativeDepthWhileIdle(snapshots);
 }
 
 bool Driver::WaitIdleFor(std::chrono::milliseconds timeout) {

@@ -79,6 +79,7 @@ class FrameCaptureWriter {
 public:
     static constexpr std::string_view CallsName = "calls.bin";
     static constexpr std::string_view MemoryName = "memory.bin";
+    static constexpr std::string_view DepthName = "depth.bin";
     static constexpr std::string_view HeaderName = "capture.json";
     static constexpr std::string_view CallsMagic = "aps5-frame-calls 2\n";
     static constexpr std::uint32_t CallsVersionResumed = 5;
