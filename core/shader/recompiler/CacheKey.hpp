@@ -410,6 +410,7 @@ private:
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
         append(key, value.twoLaneSpanReadInline);
+        append(key, value.allowBdaLookupUnroll);
     }
 };
 

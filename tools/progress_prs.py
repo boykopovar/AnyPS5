@@ -204,6 +204,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT, help="Git checkout used for fetching and scanning")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.output.is_dir():
+        parser.error(f"--output must be a file, not a directory: {args.output}")
     result = estimate(args.repo, args.root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

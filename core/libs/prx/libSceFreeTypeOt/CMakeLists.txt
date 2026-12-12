@@ -140,8 +140,12 @@ if(BUILD_TESTING)
     set_tests_properties(guest_freetype_ot_raccess PROPERTIES TIMEOUT 20)
     add_test(NAME guest_freetype_ot_raccess_watched COMMAND guest_freetype_ot_raccess_tests --watched)
     set_tests_properties(guest_freetype_ot_raccess_watched PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
+    foreach(case RANGE 0 3)
+        add_test(NAME guest_freetype_ot_raccess_output_${case} COMMAND guest_freetype_ot_raccess_tests --output ${case})
+        set_tests_properties(guest_freetype_ot_raccess_output_${case} PROPERTIES TIMEOUT 20)
+    endforeach()
     if(WIN32)
-        set_tests_properties(guest_freetype_ot_raccess guest_freetype_ot_raccess_watched PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_freetype_ot_raccess guest_freetype_ot_raccess_watched guest_freetype_ot_raccess_output_0 guest_freetype_ot_raccess_output_1 guest_freetype_ot_raccess_output_2 guest_freetype_ot_raccess_output_3 PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceFreeTypeOt>")
     endif()
 endif()

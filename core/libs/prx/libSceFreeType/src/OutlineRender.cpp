@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -13,7 +14,6 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -184,17 +184,22 @@ int APS5_VABI FT_Outline_Render_nid_postfix(GuestLibrary* library, GuestOutline*
         (header.n_contours != 0 && (!header.contours || !CheckReadable(header.contours, contourBytes)))) {
         return FT_Outline_Render(host, nullptr, nullptr);
     }
-    std::vector<GuestVector> guestPoints(header.n_points);
-    std::vector<unsigned char> tags(header.n_points);
-    std::vector<std::uint16_t> contours(header.n_contours);
-    if (!CopyIn(guestPoints.data(), header.points, pointBytes) || !CopyIn(tags.data(), header.tags, tagBytes) ||
-        !CopyIn(contours.data(), header.contours, contourBytes)) {
+    SmallBuffer<GuestVector, 128> guestPoints;
+    guestPoints.ResizeUninitialized(header.n_points);
+    SmallBuffer<unsigned char, 128> tags;
+    tags.ResizeUninitialized(header.n_points);
+    SmallBuffer<std::uint16_t, 32> contours;
+    contours.ResizeUninitialized(header.n_contours);
+    if (!CopyIn(guestPoints.Data(), header.points, pointBytes) || !CopyIn(tags.Data(), header.tags, tagBytes) ||
+        !CopyIn(contours.Data(), header.contours, contourBytes)) {
         return FT_Outline_Render(host, nullptr, nullptr);
     }
-    std::vector<FT_Vector> points;
-    points.reserve(guestPoints.size());
-    for (const GuestVector& point : guestPoints) points.push_back({HostCoordinate(point.x), HostCoordinate(point.y)});
-    FT_Outline native{header.n_contours, header.n_points, points.data(), tags.data(), contours.data(), header.flags};
+    SmallBuffer<FT_Vector, 128> points;
+    points.ResizeUninitialized(guestPoints.Size());
+    for (std::size_t index = 0; index < guestPoints.Size(); ++index) {
+        points[index] = {HostCoordinate(guestPoints[index].x), HostCoordinate(guestPoints[index].y)};
+    }
+    FT_Outline native{header.n_contours, header.n_points, points.Data(), tags.Data(), contours.Data(), header.flags};
     GuestRasterParams raster{};
     if (!params || !CopyIn(&raster, params, sizeof(raster))) return FT_Outline_Render(host, &native, nullptr);
     if (!Writable(params, sizeof(*params))) return FT_Err_Invalid_Argument;
