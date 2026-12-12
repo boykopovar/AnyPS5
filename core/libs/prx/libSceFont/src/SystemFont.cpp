@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr std::array<std::uint32_t, 120> SYSTEM_FONT_SET_TYPES = {
+constexpr std::array<std::uint32_t, 187> SYSTEM_FONT_SET_TYPES = {
     0x18070043u, 0x18070044u, 0x18070045u, 0x18070047u, 0x18070053u, 0x18070054u,
     0x18070055u, 0x18070057u, 0x180700C3u, 0x180700C4u, 0x180700C5u, 0x180700C7u,
     0x18070444u, 0x18070447u, 0x18070454u, 0x18070457u, 0x180704C4u, 0x180704C7u,
@@ -35,6 +35,18 @@ constexpr std::array<std::uint32_t, 120> SYSTEM_FONT_SET_TYPES = {
     0x1A0735D3u, 0x1A0735D7u, 0x1A080543u, 0x1A080547u, 0x1A080553u, 0x1A080557u,
     0x1A0805C3u, 0x1A0805C7u, 0x1A081553u, 0x1A081557u, 0x1A082543u, 0x1A082547u,
     0x1A0825C3u, 0x1A0825C7u, 0x1A083553u, 0x1A083557u, 0x1A0835D3u, 0x1A0835D7u,
+    0x0C430014u, 0x0C030014u, 0x1C430014u, 0x1C030014u, 0x4C030014u, 0x5C030014u,
+    0x1C830014u, 0x11002003u, 0x11002004u, 0x11002007u, 0x18080104u, 0x11080403u,
+    0x11080407u, 0x180A0083u, 0x180A0084u, 0x180A0085u, 0x180A0087u, 0x180A0093u,
+    0x180A0094u, 0x180A0095u, 0x180A0097u, 0x180A1003u, 0x180A1004u, 0x180A1005u,
+    0x180A1007u, 0x18080404u, 0x18080407u, 0x180C8004u, 0x18078444u, 0x18088444u,
+    0x180C8444u, 0x18180444u, 0x18180447u, 0x18380444u, 0x18380447u, 0x19070443u,
+    0x19070447u, 0x19070453u, 0x19070457u, 0x190704C3u, 0x190704C7u, 0x19071453u,
+    0x19071457u, 0x19072443u, 0x19072447u, 0x190724C4u, 0x190724C7u, 0x19073453u,
+    0x19073457u, 0x190734D3u, 0x190734D7u, 0x19080444u, 0x19080447u, 0x19080453u,
+    0x19080457u, 0x190804C4u, 0x190804C7u, 0x19081453u, 0x19081457u, 0x19082444u,
+    0x19082447u, 0x190824C4u, 0x190824C7u, 0x19083453u, 0x19083457u, 0x190834D3u,
+    0x190834D7u,
 };
 
 enum class Family { Latin, LatinItalic, Typewriter, Vietnamese, Thai, Japanese, ChineseGb, Hangul, Arabic };
@@ -74,9 +86,11 @@ Family FamilyOf(std::uint32_t fontSetType) {
         case 0x17: return Family::LatinItalic;
         case 0x37: return Family::Typewriter;
         case 0x08: return scripts == 0x04 && vietnamese ? Family::Vietnamese : Family::Japanese;
+        case 0x0A: return scripts == 0x10 ? Family::Thai : Family::Arabic;
         case 0x0C: return Family::ChineseGb;
         default:
             if (scripts == 0x10) return Family::Thai;
+            if (region == 0x00 && scripts == 0x20) return Family::Hangul;
             if (scripts == 0 && vietnamese) return Family::Vietnamese;
             return Family::Latin;
     }
