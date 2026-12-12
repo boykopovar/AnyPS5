@@ -892,6 +892,65 @@ struct Replay {
         return text.empty() ? " nothing" : text;
     }
 
+    static constexpr std::chrono::seconds SettleReportInterval{10};
+
+    static std::string describeUnsettled() {
+        AgcDriver::UnsettledState state;
+        AgcDriverUnsettledState_nid_postfix(&state);
+        std::string text;
+        char entry[192];
+        for (std::size_t index = 0; index < state.runningCount; ++index) {
+            const auto& queue = state.running[index];
+            if (queue.executing) {
+                std::snprintf(entry, sizeof(entry), " queue 0x%x running at dword 0x%llx (%s, opcode 0x%x), %llu pending;", queue.queue, static_cast<unsigned long long>(queue.dword), queue.packet[0] != '\0' ? queue.packet.data() : "packet",
+                              queue.opcode, static_cast<unsigned long long>(queue.pending));
+            } else {
+                std::snprintf(entry, sizeof(entry), " queue 0x%x running before its first packet, %llu pending;", queue.queue, static_cast<unsigned long long>(queue.pending));
+            }
+            text += entry;
+        }
+        for (std::size_t index = 0; index < state.buildCount; ++index) {
+            const auto& build = state.builds[index];
+            if (build.words == 0) {
+                std::snprintf(entry, sizeof(entry), " compute pipeline from the pipeline journal building;");
+            } else {
+                std::snprintf(entry, sizeof(entry), " compute pipeline of %llu SPIR-V words (program 0x%llx, %s) building for %.1f s;", static_cast<unsigned long long>(build.words), static_cast<unsigned long long>(build.program),
+                              build.ahead ? "ahead" : "at use", static_cast<double>(build.milliseconds) / 1000.0);
+            }
+            text += entry;
+        }
+        if (state.uncommittedQueue0 != 0) {
+            std::snprintf(entry, sizeof(entry), " %llu queue 0 submissions uncommitted;", static_cast<unsigned long long>(state.uncommittedQueue0));
+            text += entry;
+        }
+        if (state.drawPipelineBusy) text += " draw pipeline busy;";
+        if (state.drawFinisherBusy) text += " draw finisher busy;";
+        if (state.queuedLabelsPending) text += " queued labels pending;";
+        if (state.completionsPending) text += " completions pending;";
+        if (state.orderHolders != 0) {
+            std::snprintf(entry, sizeof(entry), " %u order holders;", state.orderHolders);
+            text += entry;
+        }
+        if (state.runningWorkers > state.runningCount) {
+            std::snprintf(entry, sizeof(entry), " %u running workers;", state.runningWorkers);
+            text += entry;
+        }
+        return text + " parked on" + describeBlocked();
+    }
+
+    bool holdSettled(const FrameCall& call, std::chrono::milliseconds total) {
+        const auto began = Clock::now();
+        while (true) {
+            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - began);
+            const auto slice = std::min<std::chrono::milliseconds>(total - std::min(waited, total), SettleReportInterval);
+            if (AgcDriverHoldSettled_nid_postfix(slice.count())) return true;
+            const auto elapsed = Clock::now() - began;
+            if (elapsed >= total) return false;
+            std::fprintf(stderr, "[frame-replay] memory delta at call %llu has waited %.0f s for the driver to settle:%s\n", static_cast<unsigned long long>(call.ordinal),
+                         std::chrono::duration<double>(elapsed).count(), describeUnsettled().c_str());
+        }
+    }
+
     static bool paced(FrameCallKind kind) {
         return kind == FrameCallKind::Submit || kind == FrameCallKind::Flip || kind == FrameCallKind::ReserveEopFlip || kind == FrameCallKind::Suspend;
     }
@@ -907,10 +966,17 @@ struct Replay {
         const auto deadline = began + options.paceTimeout;
         const auto limit = began + options.busyTimeout;
         const auto waited = [&] { paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count(); };
+        auto reportAt = began + SettleReportInterval;
         while (true) {
             const auto [accepted, completed] = progress();
             if (accepted - completed <= inFlight) return waited();
             const auto now = Clock::now();
+            if (now >= reportAt) {
+                reportAt = now + SettleReportInterval;
+                std::fprintf(stderr, "[frame-replay] call %llu (%s) has waited %.0f s for the captured in-flight depth %llu (serials %llu/%llu):%s\n", static_cast<unsigned long long>(call.ordinal),
+                             std::string(AgcDriver::FrameCallName(call.kind)).c_str(), std::chrono::duration<double>(now - began).count(), static_cast<unsigned long long>(inFlight),
+                             static_cast<unsigned long long>(completed), static_cast<unsigned long long>(accepted), describeUnsettled().c_str());
+            }
             if (now >= deadline && (now >= limit || (AgcDriverSettled_nid_postfix() && progress() == std::pair{accepted, completed}))) {
                 waited();
                 stalled.store(true);
@@ -994,7 +1060,7 @@ struct Replay {
             std::vector<StagedWord> staged;
             {
                 const auto began = Clock::now();
-                const bool settled = !pacing || AgcDriverHoldSettled_nid_postfix(stalled.load() && progress().second == stalledAt.load() ? 0 : options.busyTimeout.count());
+                const bool settled = !pacing || holdSettled(call, stalled.load() && progress().second == stalledAt.load() ? std::chrono::milliseconds(0) : options.busyTimeout);
                 const SettledHold hold{pacing};
                 paceWaitedNs += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - began).count();
                 if (!settled && options.strict) throw std::runtime_error("frame replay: the replay did not settle before memory delta " + std::to_string(call.ordinal));

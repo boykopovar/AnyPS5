@@ -1005,6 +1005,9 @@ struct VulkanDevice::State {
     struct PendingComputeBuild {
         std::shared_future<std::shared_ptr<ComputePipelineObjects>> result;
         bool background;
+        std::uint64_t program = 0;
+        std::uint64_t words = 0;
+        std::chrono::steady_clock::time_point started{};
     };
     std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
@@ -4253,6 +4256,17 @@ std::uint64_t VulkanDevice::SplitWaveDispatches() {
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
     return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed), computePipelinesBackgroundFallbacks.load(std::memory_order_relaxed), computePipelinesJoined.load(std::memory_order_relaxed)};
+}
+
+std::vector<VulkanDevice::ComputeBuildInFlight> VulkanDevice::ComputeBuildsInFlight() const {
+    std::vector<ComputeBuildInFlight> builds;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        builds.reserve(state->computePipelinesBuilding.size());
+        for (const auto& [key, build] : state->computePipelinesBuilding) builds.push_back({build.program, build.words, build.started, build.background});
+    }
+    std::ranges::sort(builds, {}, &ComputeBuildInFlight::started);
+    return builds;
 }
 
 void VulkanDevice::SetComputeCreateHookForTest(void (*hook)(bool)) {
@@ -7504,7 +7518,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
             if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
             const auto pending = state->computePipelinesBuilding.find(pipelineKey);
             if (pending == state->computePipelinesBuilding.end()) {
-                state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
+                state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead, programAddress, shader.spirv.size(), std::chrono::steady_clock::now()});
                 break;
             }
             other = pending->second;

@@ -50,6 +50,38 @@ struct DrawProfileTotals {
     std::array<double, MaxPhases> phaseMicroseconds{};
 };
 
+struct UnsettledQueue {
+    std::uint32_t queue = 0;
+    bool executing = false;
+    std::uint64_t dword = 0;
+    std::uint32_t opcode = 0;
+    std::array<char, 32> packet{};
+    std::uint64_t pending = 0;
+};
+
+struct PipelineBuildInFlight {
+    std::uint64_t program = 0;
+    std::uint64_t words = 0;
+    std::uint64_t milliseconds = 0;
+    bool ahead = false;
+};
+
+struct UnsettledState {
+    static constexpr std::size_t MaxQueues = 16;
+    static constexpr std::size_t MaxBuilds = 8;
+    std::array<UnsettledQueue, MaxQueues> running{};
+    std::size_t runningCount = 0;
+    std::array<PipelineBuildInFlight, MaxBuilds> builds{};
+    std::size_t buildCount = 0;
+    std::uint64_t uncommittedQueue0 = 0;
+    std::uint32_t runningWorkers = 0;
+    std::uint32_t orderHolders = 0;
+    bool drawPipelineBusy = false;
+    bool drawFinisherBusy = false;
+    bool queuedLabelsPending = false;
+    bool completionsPending = false;
+};
+
 }
 
 extern "C" void AgcDriverPrepareCommandWrite_nid_no_patch(std::uint64_t address, std::size_t bytes);
@@ -78,6 +110,7 @@ extern "C" bool AgcDriverHoldSettled_nid_postfix(std::int64_t milliseconds);
 extern "C" void AgcDriverReleaseSettled_nid_postfix();
 extern "C" bool AgcDriverSettledHeld_nid_postfix();
 extern "C" bool AgcDriverSettled_nid_postfix();
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state);
 extern "C" std::size_t AgcDriverAwaitedWaits_nid_postfix(AgcDriver::AwaitedWait* waits, std::size_t capacity);
 extern "C" void AgcDriverTrackRewindTails_nid_postfix();
 extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();

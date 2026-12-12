@@ -483,6 +483,8 @@ On Windows and Linux, set `APS5_FRAME_CAPTURE` to a directory to record a few fr
 
 `agc_frame_replay` refuses a capture whose `calls.bin` is calls format 1 before it restores any memory: that format does not record whether GPU writes had landed before each memory delta was read, so record such a capture again. A delta first flushes the driver's writes to the pages it restores.
 
+Run the replay with `ANYPS5_SHADER_CACHE_DIR` set to the title's shader cache directory, written by a build with the same shader cache key, so it loads the title's `vk-pipelines-*.bin`. Driver caches can still differ: NVIDIA keeps its own pipeline cache per executable, so a pipeline the title took from that cache can be compiled from scratch by the first replay, which takes minutes for shaders of millions of SPIR-V words (327 s for 1.8 million words on one capture). While a memory delta waits for the driver to settle, or a call waits for the captured in-flight depth, the replay prints every 10 s what the driver is busy with: the queues still running, the compute pipelines being built with their SPIR-V size, program address, origin and elapsed time (a pipeline rebuilt from the pipeline journal is named without them), the other conditions that keep it from settling, and the waits its queues are parked on.
+
 ```sh
 cmake --build build --target agc_frame_replay
 build/core/libs/prx/libSceAgcDriver/agc_frame_replay capture

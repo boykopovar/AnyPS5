@@ -102,6 +102,7 @@ public:
     void ReleaseSettled();
     bool SettledHeld();
     bool Settled();
+    AgcDriver::UnsettledState Unsettled();
     void RegisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     void UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     bool VideoOutputRegistered(std::uint32_t handle);

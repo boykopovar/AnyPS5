@@ -1825,8 +1825,14 @@ void testSettledBesideReleasedTail() {
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
     AgcDriverTrackRewindTails_nid_postfix();
+    AgcDriver::UnsettledState idle;
+    AgcDriverUnsettledState_nid_postfix(&idle);
+    check(idle.runningCount == 0 && idle.buildCount == 0 && idle.runningWorkers == 0 && !idle.drawPipelineBusy && !idle.drawFinisherBusy, "the idle driver reported running work or pipeline builds");
     auto* const control = submitRewound(layout.firstCommands, [](CommandBuffer&) {}, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     waitUntil([&] { return parkedOn(control); }, "the queue did not park at the unreleased REWIND");
+    AgcDriver::UnsettledState parked;
+    AgcDriverUnsettledState_nid_postfix(&parked);
+    check(parked.runningCount == 0 && parked.buildCount == 0, "a queue parked at an unreleased REWIND was reported as running");
     check(AgcDriverHoldSettled_nid_postfix(10000), "the driver did not settle with its queue parked at an unreleased REWIND");
     release(control);
     const bool settledUnread = AgcDriverSettled_nid_postfix();
