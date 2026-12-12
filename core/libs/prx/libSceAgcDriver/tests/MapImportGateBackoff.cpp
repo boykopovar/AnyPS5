@@ -90,6 +90,7 @@ int FlsExhausted() {
         while (!release.load(std::memory_order_acquire)) std::this_thread::yield();
     });
     while (!published.load(std::memory_order_acquire)) std::this_thread::yield();
+    const auto drained = Gate::CountersForTest();
     std::thread importer([&] {
         try {
             const Gate::ImportHold hold(Gate::StripesOf(Address, Address + Bytes));
@@ -98,22 +99,31 @@ int FlsExhausted() {
         }
         done.store(true, std::memory_order_release);
     });
+    const auto draining = Clock::now() + std::chrono::seconds(2);
+    while (Gate::DrainingImportsForTest() == 0 && !done.load(std::memory_order_acquire) && Clock::now() < draining) std::this_thread::yield();
+    const auto backedOff = Clock::now() + std::chrono::milliseconds(50);
+    while (!done.load(std::memory_order_acquire) && Clock::now() < backedOff) std::this_thread::yield();
+    const bool waited = !done.load(std::memory_order_acquire);
+    release.store(true, std::memory_order_release);
     const auto deadline = Clock::now() + std::chrono::seconds(2);
     while (!done.load(std::memory_order_acquire) && Clock::now() < deadline) std::this_thread::yield();
-    release.store(true, std::memory_order_release);
-    importer.join();
+    const bool completed = done.load(std::memory_order_acquire);
     publisher.join();
+    importer.join();
     for (const DWORD slot : slots) FlsFree(slot);
 
-    Require(threw, "the map-time import's backoff did not fail without a fiber-local slot");
-    Require(Gate::DrainingImportsForTest() == 0, "a failed map-time import still counts as draining");
+    Require(!threw, "the map-time import's backoff threw without a fiber-local slot");
+    Require(waited, "the map-time import did not wait for the open publication without a fiber-local slot");
+    Require(completed, "the map-time import did not complete within 2 s of the publication ending without a fiber-local slot");
+    Require(Gate::CountersForTest().drainWaits == drained.drainWaits + 1, "the map-time import did not drain the fast publication without a fiber-local slot");
+    Require(Gate::DrainingImportsForTest() == 0, "a map-time import without a fiber-local slot still counts as draining");
     const auto before = Gate::CountersForTest();
     {
         const Gate::PublishHold hold(Address, Bytes);
     }
     const auto after = Gate::CountersForTest();
-    Require(after.fastPublications == before.fastPublications + 1, "a failed map-time import keeps later publications off the fast path");
-    std::puts("a map-time import whose backoff throws releases its import and drain counts");
+    Require(after.fastPublications == before.fastPublications + 1, "a map-time import without a fiber-local slot keeps later publications off the fast path");
+    std::puts("a map-time import without a fiber-local slot waits for the publication, completes and releases its drain count");
     return 0;
 }
 #endif
