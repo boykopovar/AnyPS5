@@ -1,0 +1,13 @@
+add_library(libReactNative.Modules.Vsh.WebAppLauncher SHARED EXCLUDE_FROM_ALL Export.cpp)
+target_include_directories(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE ${LIBS_INCLUDE_DIR})
+configure_windows_unwind(libReactNative.Modules.Vsh.WebAppLauncher)
+target_link_libraries(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE libSceAudioOut libSceCommonDialog libSceErrorDialog libSceHttp libSceHttp2 libSceMsgDialog libSceNet libSceNetCtl libSceNgs2 libSceNpAuth libSceNpCommerce libSceNpManager libSceNpWebApi2 libSceShare libSceSsl libSceSysmodule libSceSystemService libSceTextToSpeech2 libSceUserService libkernel)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_react_native_wal_forwarders_tests ${LIBS_INCLUDE_DIR}/tests/GuestReactNativeWalForwarders.cpp)
+    target_include_directories(guest_react_native_wal_forwarders_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_react_native_wal_forwarders_tests PRIVATE libReactNative.Modules.Vsh.WebAppLauncher libc)
+    configure_windows_unwind(guest_react_native_wal_forwarders_tests)
+    add_test(NAME guest_react_native_wal_forwarders COMMAND guest_react_native_wal_forwarders_tests)
+    set_tests_properties(guest_react_native_wal_forwarders PROPERTIES TIMEOUT 30)
+endif()
