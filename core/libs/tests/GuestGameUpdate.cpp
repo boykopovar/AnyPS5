@@ -13,7 +13,7 @@
 #include <thread>
 #include <stdexcept>
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -139,7 +139,7 @@ static void TestRequestLifecycle(int notFound) {
     Require(sceGameUpdateCheck(ids[0], &param, reinterpret_cast<GameUpdateCheckResult*>(0x10)) == invalidArgument);
     Require(errno == 71);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const long page = sysconf(_SC_PAGESIZE);
     Require(page > 0);
     const auto pageSize = static_cast<std::size_t>(page);
