@@ -376,7 +376,6 @@ int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator7setTextEP5UTextR10UErrorCode_ni
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EEC1Ei10UErrorCode_nid_postfix();
 std::int32_t APS5_VABI uloc_getDisplayKeyword_nid_postfix(const char*, const char*, char16_t*, std::int32_t, std::int32_t*);
 int APS5_VABI _ZN6icu_686Locale10getGermanyEv_nid_postfix();
-int APS5_VABI ucnv_openCCSID_nid_postfix();
 int APS5_VABI _ZN6icu_6810Normalizer7currentEv_nid_postfix();
 int APS5_VABI _ZN6icu_6822SimpleLocaleKeyFactoryC2EPNS_7UObjectERKNS_13UnicodeStringEii_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_9Ng5mQNCtBY_nid_no_patch();
