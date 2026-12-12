@@ -741,6 +741,11 @@ noteworthy cases and up to 20 entries each for context differences, unknown fiel
   with both the `before` and `after` records.
   The comparison includes recognized architecture-dependent type-size and TRY_COMPILE records even when seed
   generation omits those records from the same cache.
+- `tools/check_configure_seed.py <cache> <seed>` checks an unfiltered configure seed against the cache that
+  produced it. It compares the generated UTF-8 bytes, so a BOM or CRLF line endings count as a stale seed.
+  Exit status 0 means the bytes match, 1 means the seed is stale or missing, and 2 means the inputs could
+  not be processed. The checker does not update the seed.
+
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.

@@ -5,6 +5,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAvPlayer/include/HttpStream.hpp"
 #include "prx/libSceAvPlayer/include/FileReplacementStream.hpp"
+#include "prx/libSceVideodec2/AvcMetadata.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/FilesystemError.hpp"
 
@@ -85,6 +86,17 @@ bool HasAspect(AVRational sampleAspect) {
 
 float SampleAspect(AVRational sampleAspect) {
     return HasAspect(sampleAspect) ? static_cast<float>(av_q2d(sampleAspect)) : 0.0f;
+}
+
+std::optional<float> AvcStreamSampleAspect(const AVCodecParameters& parameters, bool ps4Process) {
+    if (ps4Process || parameters.codec_id != AV_CODEC_ID_H264 || !parameters.extradata || parameters.extradata_size <= 0) return std::nullopt;
+    const std::span<const std::uint8_t> config(parameters.extradata, static_cast<std::size_t>(parameters.extradata_size));
+    const auto aspect = Videodec2Avc::ReadConfigurationAspect_nid_no_patch(config);
+    if (!aspect) return std::nullopt;
+    const auto [width, height] = *aspect;
+    if (height == 0) return 0.0f;
+    const auto millionths = std::uint64_t{width} * 1'000'000 / height;
+    return static_cast<float>(static_cast<double>(millionths) / 1'000'000.0);
 }
 
 class Clock {
@@ -171,6 +183,7 @@ struct Decoder {
     std::deque<std::uint8_t*> handedOut;
     std::size_t retained = 0;
     std::uint32_t bufferSize = 0;
+    float streamAspect = 0.0f;
     std::uint64_t epoch = 0;
     std::uint64_t skipBefore = 0;
     bool seamless = false;
@@ -234,7 +247,9 @@ public:
         for (unsigned index = 0; index < format->nb_streams; ++index) {
             const auto* stream = format->streams[index];
             if (!IsStreamSupported(*stream)) continue;
-            streams.push_back({static_cast<int>(index), createStreamInfo(*stream), createStreamInfoEx(*stream)});
+            const auto avcAspect = AvcStreamSampleAspect(*stream->codecpar, settings.ps4Process);
+            const auto basic = createStreamInfo(*stream, avcAspect);
+            streams.push_back({static_cast<int>(index), basic, createStreamInfoEx(*stream, basic), avcAspect.has_value()});
         }
         for (const auto& stream : streams) duration = std::max(duration, stream.info.duration);
         return true;
@@ -511,6 +526,7 @@ private:
         int stream;
         AvPlayerStreamInfo info;
         AvPlayerStreamInfoEx infoEx;
+        bool useAvcSpsAspect;
     };
 
     struct Reposition {
@@ -626,7 +642,7 @@ private:
         return true;
     }
 
-    AvPlayerStreamInfo createStreamInfo(const AVStream& stream) const {
+    AvPlayerStreamInfo createStreamInfo(const AVStream& stream, std::optional<float> avcAspect) const {
         AvPlayerStreamInfo info{};
         const auto* parameters = stream.codecpar;
         info.type = parameters->codec_type == AVMEDIA_TYPE_VIDEO ? StreamTypeVideo : StreamTypeAudio;
@@ -636,7 +652,7 @@ private:
         if (info.type == StreamTypeVideo) {
             info.details.video.width = AlignUp(static_cast<std::uint32_t>(parameters->width), VideoHeightAlignment);
             info.details.video.height = AlignUp(static_cast<std::uint32_t>(parameters->height), VideoHeightAlignment);
-            info.details.video.aspect_ratio = SampleAspect(parameters->sample_aspect_ratio);
+            info.details.video.aspect_ratio = avcAspect.value_or(SampleAspect(parameters->sample_aspect_ratio));
             std::memcpy(info.details.video.language_code, language, sizeof(language));
         } else {
             info.details.audio.channel_count = static_cast<std::uint16_t>(parameters->ch_layout.nb_channels);
@@ -647,8 +663,7 @@ private:
         return info;
     }
 
-    AvPlayerStreamInfoEx createStreamInfoEx(const AVStream& stream) const {
-        const auto basic = createStreamInfo(stream);
+    AvPlayerStreamInfoEx createStreamInfoEx(const AVStream& stream, const AvPlayerStreamInfo& basic) const {
         AvPlayerStreamInfoEx info{};
         info.type = basic.type;
         info.duration = basic.duration;
@@ -687,7 +702,12 @@ private:
         if (!decoder.context) return SCE_AVPLAYER_ERROR_NO_MEMORY;
         if (avcodec_parameters_to_context(decoder.context, stream->codecpar) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         decoder.context->pkt_timebase = stream->time_base;
-        if (decoder.video) decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+        if (decoder.video) {
+            decoder.context->thread_count = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));
+            const auto entry = std::ranges::find(streams, index, &StreamEntry::stream);
+            decoder.streamAspect = entry != streams.end() ? entry->info.details.video.aspect_ratio : 0.0f;
+            if (entry != streams.end() && entry->useAvcSpsAspect) decoder.context->sample_aspect_ratio = {0, 1};
+        }
         if (avcodec_open2(decoder.context, codec, nullptr) < 0) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
         return SCE_OK;
     }
@@ -1108,7 +1128,7 @@ private:
         info.timestamp = timestamp;
         info.details.video.width = alignedWidth;
         info.details.video.height = alignedHeight;
-        info.details.video.aspect_ratio = SampleAspect(HasAspect(frame.sample_aspect_ratio) ? frame.sample_aspect_ratio : format->streams[index]->codecpar->sample_aspect_ratio);
+        info.details.video.aspect_ratio = HasAspect(frame.sample_aspect_ratio) ? SampleAspect(frame.sample_aspect_ratio) : decoder.streamAspect;
         std::memcpy(info.details.video.language_code, streamLanguage(index), sizeof(info.details.video.language_code));
         info.details.video.crop_left_offset = static_cast<std::uint32_t>(frame.crop_left);
         info.details.video.crop_right_offset = static_cast<std::uint32_t>(frame.crop_right) + pitch - width;

@@ -558,6 +558,66 @@ void CheckDsaSignature() {
     Require(printed == expectedDsa256, "DSA-SHA256 DER signature r/s literal mismatch");
 }
 
+void CheckRsaPssSignature() {
+    CertificateFixture fixture;
+    std::memcpy(fixture.sigAlgOid, OidRsaSsaPss, sizeof(OidRsaSsaPss));
+    fixture.sigAlgObj.length = sizeof(OidRsaSsaPss);
+    CaptureBio bio;
+    const std::uint64_t sigOnly =
+        X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial | X509FlagNoSigName |
+        X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject | X509FlagNoPubkey |
+        X509FlagNoExtensions | X509FlagNoAux;
+    const std::uint64_t nameOnly = (sigOnly & ~X509FlagNoSigName) | X509FlagNoSigDump;
+    const std::string invalidLine = "    Signature Algorithm: rsassaPss (INVALID PSS PARAMETERS)\n";
+    const std::string dump =
+        "\n"
+        "         30:45:02:21:00:83:08:a4:a1:7a:2e:64:c3:69:09:5e:fa:fd:\n"
+        "         74:6f\n";
+
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + dump, "RSA-PSS null parameter dump mismatch");
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
+    Require(printed == invalidLine, "RSA-PSS null parameter name mismatch");
+
+    TestAsn1Type nullParam{5, 0, nullptr};
+    fixture.sigAlg.parameter = &nullParam;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + dump, "RSA-PSS NULL-type parameter mismatch");
+    TestAsn1Type oidParam{6, 0, &fixture.sigAlgObj};
+    fixture.sigAlg.parameter = &oidParam;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
+    Require(printed == invalidLine, "RSA-PSS OID-type parameter mismatch");
+
+    fixture.signature.length = 0;
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(printed == invalidLine + "\n", "RSA-PSS empty signature mismatch");
+    fixture.signature.length = sizeof(SignatureBytes);
+
+    fixture.sigAlg.parameter = nullptr;
+    std::string expectedFull = ExpectedRsaFull();
+    const std::string rsaName = "sha256WithRSAEncryption";
+    const std::size_t header = expectedFull.find(rsaName);
+    Require(header != std::string::npos);
+    expectedFull.replace(header, rsaName.size(), "rsassaPss (INVALID PSS PARAMETERS)");
+    const std::size_t trailing = expectedFull.find(rsaName);
+    Require(trailing != std::string::npos);
+    expectedFull.replace(trailing, rsaName.size(), "rsassaPss (INVALID PSS PARAMETERS)\n");
+    printed.clear();
+    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
+    Require(printed == expectedFull, "RSA-PSS full certificate mismatch");
+
+    Asn1String sequence{0, 16, nullptr, 0};
+    TestAsn1Type sequenceParam{16, 0, &sequence};
+    fixture.sigAlg.parameter = &sequenceParam;
+    RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly); }, "RSA-PSS SEQUENCE parameters");
+    Require(liveBlocks == 0);
+}
+
 void CheckFlagsAndNameFormats() {
     CertificateFixture fixture;
     CaptureBio bio;
@@ -838,12 +898,6 @@ void CheckErrorsAndGuardPages() {
         bad.info.key = nullptr;
         RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null pubkey");
     }
-    {
-        CertificateFixture bad;
-        std::memcpy(bad.sigAlgOid, OidRsaSsaPss, sizeof(OidRsaSsaPss));
-        bad.sigAlgObj.length = sizeof(OidRsaSsaPss);
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "RSA-PSS");
-    }
 
 #ifdef _WIN32
     void* guardPage = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
@@ -969,6 +1023,7 @@ int main() {
     CheckFullRsaAndAttachedPkey();
     CheckEcCertificate();
     CheckDsaSignature();
+    CheckRsaPssSignature();
     CheckFlagsAndNameFormats();
     CheckSerialVersionTimeAndUnloadableKey();
     CheckErrorsAndGuardPages();
