@@ -1535,6 +1535,7 @@ struct VulkanDevice::State {
             Graphics::ClearUploadCopies(device);
             Graphics::ClearImageMirrors(device);
             Graphics::ClearHostImports(device, true);
+            Graphics::ClearResidentRanges(device);
             patternBuffers.clear();
             repeatedFills.clear();
             workgroupMemory.reset();
