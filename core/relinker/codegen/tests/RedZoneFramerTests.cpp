@@ -841,6 +841,82 @@ void treatsATailCallPastTheFdeEndAsLeaving() {
     require(report.Framed == 1 && sites.size() == 2 && sites[0].Address == Base + 0x60, "the tail-called function was not framed from its own FDE start");
 }
 
+void rejectsAShortFdeWhoseTailJmpIsCut() {
+    std::vector<std::uint8_t> called = FramelessPrologue;
+    append(called, StoreBelowRsp);
+    append(called, {0x85, 0xff, 0x75, 0x06});
+    append(called, FramelessExit);
+    append(called, {0x41, 0x5f, 0x41, 0x5e, 0x5b, 0xe9});
+    const auto disp = static_cast<std::uint32_t>(0x60 - static_cast<std::int32_t>(0x40 + called.size() + 4));
+    for (int index = 0; index < 4; ++index) called.push_back(static_cast<std::uint8_t>(disp >> (index * 8)));
+    auto input = calledThenUncalled(called, framelessLeaf(FramelessPrologue, StoreBelowRsp, FramelessExit));
+    input.functions[0].End -= 3;
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    try {
+        static_cast<void>(Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements));
+    } catch (const std::exception& error) {
+        require(std::string(error.what()).find("Cannot decode instruction") != std::string::npos, std::string("an FDE ending inside its tail jmp failed with another error: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("an FDE ending inside its tail jmp decoded past its declared range");
+}
+
+void rejectsAnInstructionThatOverrunsTheNextFunction() {
+    auto input = image({std::vector<std::uint8_t>(0x20, 0x90), {0xc3}});
+    std::copy(FramelessPrologue.begin(), FramelessPrologue.end(), input.bytes.begin() + 0x40);
+    std::copy(StoreBelowRsp.begin(), StoreBelowRsp.end(), input.bytes.begin() + 0x45);
+    std::copy(FramelessExit.begin(), FramelessExit.end(), input.bytes.begin() + 0x4a);
+    std::fill(input.bytes.begin() + 0x60, input.bytes.begin() + 0x6e, std::uint8_t{0x90});
+    const std::vector<std::uint8_t> jump{0xe9, 0, 0, 0, 0};
+    std::copy(jump.begin(), jump.end(), input.bytes.begin() + 0x6e);
+    input.bytes[0x73] = 0xc3;
+    input.functions[0].End = Base + 0x70;
+    input.functions[1] = {Base + 0x70, Base + 0x74};
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    try {
+        static_cast<void>(Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements));
+    } catch (const std::exception& error) {
+        require(std::string(error.what()).find("Cannot decode instruction") != std::string::npos, std::string("an instruction overrunning the next function failed with another error: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("an instruction overrunning the next function decoded past its declared range");
+}
+
+void rejectsAFunctionWithANonTerminatorCrossing() {
+    auto input = image({std::vector<std::uint8_t>(0x10, 0x90), {0xc3}});
+    std::copy(FramelessPrologue.begin(), FramelessPrologue.end(), input.bytes.begin() + 0x40);
+    std::copy(StoreBelowRsp.begin(), StoreBelowRsp.end(), input.bytes.begin() + 0x45);
+    const std::vector<std::uint8_t> nopBody{0x31, 0xc0, 0x90};
+    std::copy(nopBody.begin(), nopBody.end(), input.bytes.begin() + 0x4a);
+    std::copy(LoadBelowRsp.begin(), LoadBelowRsp.end(), input.bytes.begin() + 0x4d);
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    try {
+        static_cast<void>(Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements));
+    } catch (const std::exception& error) {
+        require(std::string(error.what()).find("Cannot decode instruction") != std::string::npos, std::string("a crossing non-terminator failed with another error: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("a function with a crossing non-terminator decoded past its declared range");
+}
+
+void skipsATerminatorThatNeedsBytesPastTheSegmentEnd() {
+    const std::vector<std::uint8_t> function{0x48, 0x89, 0x7c, 0x24, 0xb0, 0xeb};
+    auto input = image({function});
+    input.bytes[0x3f] = 0xe8;
+    input.functions[0] = {Base + 0x40, Base + 0x46};
+    input.segments[0].FileSize = 0x46;
+    input.segments[0].MemorySize = 0x46;
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 0, "a function whose last instruction needs bytes past the segment was framed");
+    require(report.Skipped.size() == 1 && report.Skipped.at("instruction crosses the segment end") == 1, "the truncated terminator was not skipped as past the segment");
+    require(sites.empty(), "the truncated terminator produced frame sites");
+}
+
 void framesALeafAfterAJumpWithoutInt3FromItsOwnFde() {
     std::vector<std::uint8_t> first = FramelessPrologue;
     append(first, StoreBelowRsp);
@@ -1265,6 +1341,10 @@ int main() {
         framesOpcodeEncodedNonStackRegisters();
         framesEachFunctionFromItsOwnFde();
         treatsATailCallPastTheFdeEndAsLeaving();
+        rejectsAShortFdeWhoseTailJmpIsCut();
+        rejectsAnInstructionThatOverrunsTheNextFunction();
+        rejectsAFunctionWithANonTerminatorCrossing();
+        skipsATerminatorThatNeedsBytesPastTheSegmentEnd();
         framesALeafAfterAJumpWithoutInt3FromItsOwnFde();
         keepsColdBlocksAfterARetInsideTheFde();
         keepsLoopsAlignedAfterAJump();

@@ -314,6 +314,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     } else {
         for (auto& header : codeHeaders) {
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;
+            range(header.Offset, header.FileSize);
             trimToCode(header, header.MappedAddress + header.FileSize, false);
         }
     }
@@ -321,6 +322,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     std::set<std::uint64_t> rangeOnlyRoots;
     std::set<std::uint64_t> functionEntries;
     std::map<std::uint64_t, std::uint64_t> functions;
+    std::map<std::uint64_t, std::uint64_t> unwindRanges;
     std::set<std::uint64_t> unwindBegins;
     std::map<std::uint64_t, std::uint64_t> tables;
     const auto inTable = [&](std::uint64_t address) { const auto after = tables.upper_bound(address); return after != tables.begin() && address < std::prev(after)->second; };
@@ -615,6 +617,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     }
     for (const auto& function : UnusedNidFilter::ReadExceptionFunctions(bytes, headers, pointers.Values, importSlots)) {
         if (function.End <= function.Begin) throw Domain::RelinkerException("Code analysis: invalid unwind function range", function.Begin);
+        unwindRanges.emplace(function.Begin, function.End);
         addFunction(function.Begin, function.End - function.Begin, false);
         for (const auto target : function.ExtraTargets) addRoot(target);
     }
@@ -644,6 +647,18 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     for (const auto& [begin, end] : functions) functionBytes += end - begin;
     std::uint64_t decodedBytes = 0;
     report(1000);
+    const auto executableSpan = [&](std::uint64_t address) -> std::optional<std::pair<std::uint64_t, std::uint64_t>> {
+        for (const auto& header : headers) {
+            if (header.Type != 1 || (header.Flags & 1) == 0) continue;
+            if (address < header.MappedAddress || address - header.MappedAddress >= header.FileSize) continue;
+            range(header.Offset, header.FileSize);
+            const auto relative = address - header.MappedAddress;
+            if (relative > std::numeric_limits<std::uint64_t>::max() - header.Offset)
+                throw Domain::RelinkerException("Code analysis: file range exceeds image", header.Offset);
+            return std::pair{header.Offset + relative, header.MappedAddress + header.FileSize};
+        }
+        return std::nullopt;
+    };
     std::set<std::uint64_t> discardedFunctions;
     const auto insideEnclosingInstruction = [&](std::uint64_t begin, std::uint64_t end) {
         for (auto outer = functions.lower_bound(begin); outer != functions.begin();) {
@@ -672,16 +687,21 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             continue;
         }
         decodedEnd = std::max(decodedEnd, end);
-        const auto offset = fileOffset(begin, end - begin);
+        const auto nextUnwind = unwindRanges.upper_bound(begin);
         for (auto address = begin; address < end;) {
+            const auto span = executableSpan(address);
+            if (!span)
+                throw Domain::RelinkerException("Code analysis: function is not file-backed", address);
+            const auto [offset, availableEnd] = *span;
             Codegen::DecodedInstructionInfo info;
+            bool crossing = false;
             try {
-                info = decoder.DecodeInstruction(bytes.data() + offset + address - begin, end - address);
+                info = decoder.DecodeInstruction(bytes.data() + offset, availableEnd - address);
             } catch (const Codegen::CodegenException& error) {
                 const auto tailBytes = end - address;
                 bool tailHasFsPrefix = false;
-                for (auto probe = address; probe < end; ++probe) {
-                    const auto b = bytes[offset + probe - begin];
+                for (auto probe = address; probe < std::min(end, availableEnd); ++probe) {
+                    const auto b = bytes[offset + probe - address];
                     if (b == 0x64) {
                         tailHasFsPrefix = true;
                         break;
@@ -693,13 +713,55 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 }
                 if (tailBytes > 15 || tailHasFsPrefix)
                     throw Domain::RelinkerException(std::string("Code analysis: ") + error.what(), address);
+                if (message) {
+                    std::ostringstream text;
+                    text << "Code analysis: skipped an undecodable tail at 0x" << std::hex << address;
+                    message(text.str());
+                }
                 skipped.emplace_back(address, end);
                 break;
             }
-            if (info.Length == 0 || info.Length > end - address)
-                throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", address);
+            if (info.Length == 0 || address + info.Length > availableEnd)
+                throw Domain::RelinkerException("Code analysis: instruction crosses the executable segment", address);
+            crossing = address + info.Length > end;
+            const bool terminator = info.FlowKind == Codegen::ControlFlowKind::UnconditionalJump ||
+                                    info.FlowKind == Codegen::ControlFlowKind::IndirectJump ||
+                                    info.FlowKind == Codegen::ControlFlowKind::Return ||
+                                    info.FlowKind == Codegen::ControlFlowKind::Trap;
+            if (crossing) {
+                if (address == begin) {
+                    bool tailHasFsPrefix = false;
+                    for (auto probe = address; probe < end; ++probe) {
+                        const auto byte = bytes[offset + probe - address];
+                        if (byte == 0x64) { tailHasFsPrefix = true; break; }
+                        if (byte != 0x66 && byte != 0x67 && byte != 0xf0 && byte != 0xf2 && byte != 0xf3 &&
+                            byte != 0x2e && byte != 0x36 && byte != 0x3e && byte != 0x26 && (byte < 0x40 || byte > 0x4f)) break;
+                    }
+                    if (tailHasFsPrefix) {
+                        try {
+                            static_cast<void>(decoder.DecodeInstruction(bytes.data() + offset, end - address));
+                        } catch (const Codegen::CodegenException& error) {
+                            throw Domain::RelinkerException(std::string("Code analysis: ") + error.what(), address);
+                        }
+                        throw Domain::RelinkerException("Code analysis: Instruction truncated after prefixes", address);
+                    }
+                }
+                const bool tls = info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
+                const bool intoNext = nextUnwind != unwindRanges.end() && address + info.Length > nextUnwind->first;
+                if (!terminator || tls || intoNext) {
+                    if (tls)
+                        throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", address);
+                    if (message) {
+                        std::ostringstream text;
+                        text << "Code analysis: skipped a range that ends inside an instruction at 0x" << std::hex << address;
+                        message(text.str());
+                    }
+                    skipped.emplace_back(address, end);
+                    break;
+                }
+            }
             instructionStarts.Add(address);
-            addAddressTakenRoot(address, bytes.data() + offset + address - begin, info);
+            addAddressTakenRoot(address, bytes.data() + offset, info);
             if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
                 const auto target = address + info.Length + static_cast<std::uint64_t>(info.BranchDisp);
                 staticTargets.push_back(target);
@@ -707,7 +769,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             }
             address += info.Length;
             decodedBytes += info.Length;
-            if (progress && (decodedBytes & 65535) < info.Length) report(1000 + 2500 * decodedBytes / functionBytes);
+            if (crossing) break;
+            if (progress && (decodedBytes & 65535) < info.Length) report(1000 + 2500 * std::min(decodedBytes, functionBytes) / functionBytes);
         }
     }
     report(3500);
@@ -771,24 +834,35 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         scannedBytes += header.FileSize;
     }
     report(6000);
-    const auto decodesInSegment = [&](std::uint64_t address) {
+    const auto decodeInSegment = [&](std::uint64_t address) -> std::optional<Codegen::DecodedInstructionInfo> {
         for (const auto& header : headers) {
             if (header.Type != 1 || (header.Flags & 1) == 0 || address < header.MappedAddress || address - header.MappedAddress >= header.FileSize) continue;
             const auto offset = address - header.MappedAddress;
             try {
-                return decoder.DecodeInstruction(bytes.data() + header.Offset + offset, header.FileSize - offset).Length != 0;
+                const auto info = decoder.DecodeInstruction(bytes.data() + header.Offset + offset, header.FileSize - offset);
+                if (info.Length == 0 || info.Length > header.FileSize - offset) return std::nullopt;
+                return info;
             } catch (const Codegen::CodegenException&) {
-                return false;
+                return std::nullopt;
             }
         }
-        return false;
+        return std::nullopt;
+    };
+    const auto decodesInSegment = [&](std::uint64_t address) { return decodeInSegment(address).has_value(); };
+    const auto tlsAccessCrosses = [&](std::uint64_t address, std::uint64_t boundary) {
+        if (address >= boundary) return false;
+        const auto info = decodeInSegment(address);
+        return info && info->HasMemoryOperand && (info->SegmentPrefix == 0x64 || info->SegmentPrefix == 0x65) && address + info->Length > boundary;
     };
     std::sort(staticTargets.begin(), staticTargets.end());
     staticTargets.erase(std::unique(staticTargets.begin(), staticTargets.end()), staticTargets.end());
     for (const auto target : staticTargets) {
         for (const auto& [skipBegin, skipEnd] : skipped) {
-            if (skipBegin <= target && target < skipEnd && !decodesInSegment(target))
+            if (target < skipBegin || target >= skipEnd) continue;
+            if (!decodesInSegment(target))
                 throw Domain::RelinkerException("Code analysis: branch into skipped range tail", target);
+            if (tlsAccessCrosses(target, skipEnd))
+                throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", target);
         }
     }
     std::size_t previousRoots = 0;
@@ -841,8 +915,13 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             }
         }
     } while (roots.size() != previousRoots);
-    report(8500);
     auto instructionList = instructionStarts.Sorted();
+    for (const auto& [skipBegin, skipEnd] : skipped) {
+        for (auto at = std::lower_bound(instructionList.begin(), instructionList.end(), skipBegin); at != instructionList.end() && *at < skipEnd; ++at)
+            if (tlsAccessCrosses(*at, skipEnd))
+                throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", *at);
+    }
+    report(8500);
     const auto& instructions = instructionList;
     std::uint64_t checked = 0;
     std::uint64_t previousEnd = 0;
