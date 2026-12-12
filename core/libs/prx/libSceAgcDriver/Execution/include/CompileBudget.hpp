@@ -530,6 +530,7 @@ private:
 
 std::optional<std::uint64_t> HostCompileHeadroom();
 std::uint64_t InstalledHostMemory();
+std::uint64_t ConfiguredCompileReserve();
 CompileMemory& PipelineCompileMemory(CompileMemory* override = nullptr);
 
 }

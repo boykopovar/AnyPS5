@@ -145,11 +145,10 @@ namespace AgcDriver {
 
 CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
     static BackgroundCompileBudgets budgets = [] {
-        const auto installed = InstalledHostMemory();
         const auto builds = BackgroundCompileBuildsFor(std::getenv("APS5_BACKGROUND_COMPILE_BUILDS"));
-        auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), installed);
+        auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
         if (builds.has_value()) memory.builds = *builds;
-        memory.reserve = CompileReserveFor(installed, std::getenv("APS5_COMPILE_RESERVE_MB"));
+        memory.reserve = ConfiguredCompileReserve();
         memory.headroom = HostCompileHeadroom;
         return BackgroundCompileBudgets(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), std::move(memory), builds.value_or(std::numeric_limits<unsigned>::max()));
     }();
