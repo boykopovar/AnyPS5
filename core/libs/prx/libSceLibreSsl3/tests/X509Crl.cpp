@@ -1501,16 +1501,108 @@ void TestGet0ByCertCanonicalIssuer() {
     Require(LookupWithIssuer(crl, &bare) == 0);
     Require(LookupWithIssuer(emptyCrl, &bare) == 1);
     bare.canonEnclen = 3;
-    RequireInvalidArgument([&] { LookupWithIssuer(crl, &bare); });
+    Require(LookupWithIssuer(crl, &bare) == 0);
+    bare.canonEnclen = crl->crl->issuer->canonEnclen;
+    RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
+    NameBuffer hugeBuffer{std::size_t{0x80000000}, nullptr, 0};
+    bare.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(crl, &bare) == 0);
+    LibreSslX509Name hugeEmpty = *empty->crl->issuer;
+    hugeEmpty.bytes = &hugeBuffer;
+    Require(LookupWithIssuer(emptyCrl, &hugeEmpty) == 0);
+    bare.bytes = nullptr;
+    RequireFault([&] { LookupWithIssuer(crl, &bare); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSslX509Name negative = *crl->crl->issuer;
     negative.canonEnclen = -1;
+    Require(LookupWithIssuer(crl, &negative) == 0);
+    crl->crl->issuer->canonEnclen = -1;
     RequireInvalidArgument([&] { LookupWithIssuer(crl, &negative); });
-    LibreSslX509Name modified = *crl->crl->issuer;
-    modified.modified = 1;
-    RequireNotImplemented([&] { LookupWithIssuer(crl, &modified); });
-    crl->crl->issuer->modified = 1;
-    RequireNotImplemented([&] { LookupWithIssuer(crl, empty->crl->issuer); });
-    crl->crl->issuer->modified = 0;
+    crl->crl->issuer->canonEnclen = static_cast<int>(Hex("3110300e06035504030c0774657374206361").size());
+
+    LibreSsl3X509Crl* modified = Parse(CrlWithIssuer(IssuerName("Test CA")));
+    Require(modified != nullptr);
+    LibreSslX509Name* name = modified->crl->issuer;
+    auto* nameEntry = reinterpret_cast<LibreSslX509NameEntry*>(name->entries->data[0]);
+    auto* nameValue = static_cast<Asn1String*>(nameEntry->value);
+    auto* nameBuffer = static_cast<NameBuffer*>(name->bytes);
+    std::memcpy(nameValue->data, "TEST CA", 7);
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 1);
+    RequireNameEncodings(name, IssuerName("TEST CA"), Hex("3110300e06035504030c0774657374206361"));
+    std::memcpy(nameValue->data, "Best CA", 7);
+    Require(LookupWithIssuer(crl, name) == 1);
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 0);
+    RequireNameEncodings(name, IssuerName("Best CA"), Hex("3110300e06035504030c0762657374206361"));
+
+    const std::size_t capacity = nameBuffer->max;
+    nameValue->length = 4;
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 0);
+    const Bytes shorter = IssuerName("Best");
+    Require(nameBuffer->length == shorter.size() && nameBuffer->max == capacity);
+    Require(std::memcmp(nameBuffer->data, shorter.data(), shorter.size()) == 0);
+    for (std::size_t index = shorter.size(); index < shorter.size() + 3; ++index) Require(nameBuffer->data[index] == 0);
+    nameValue->length = 7;
+    std::memcpy(nameValue->data, "Test CA", 7);
+    nameBuffer->max = 0;
+    name->modified = 1;
+    Require(LookupWithIssuer(crl, name) == 1);
+    RequireNameEncodings(name, IssuerName("Test CA"), Hex("3110300e06035504030c0774657374206361"));
+
+    nameEntry->set = -1;
+    name->modified = 1;
+    const unsigned char* canonical = name->canonEnc;
+    Require(LookupWithIssuer(crl, name) == 0);
+    RequireQueue({65});
+    Require(name->modified == 1 && name->canonEnc == canonical);
+    nameEntry->set = 0;
+
+    nameValue->data[6] = 0xff;
+    RequireFault([&] { LookupWithIssuer(crl, name); }, "X509_CRL_get0_by_cert_nid_postfix");
+    Require(name->modified == 0 && name->canonEnc == nullptr);
+    Require(name->canonEnclen == static_cast<int>(Hex("3110300e06035504030c0774657374206361").size()));
+    Require(static_cast<unsigned char>(nameBuffer->data[19]) == 0xff);
+    DrainErrors();
+    nameValue->data[6] = 'A';
+    FreeCrlValue(modified);
+
+    const auto requireEncodings = [](const LibreSslX509Name* encodedName, const Bytes& der, const Bytes& canonical) {
+        const auto* encodedBuffer = static_cast<const NameBuffer*>(encodedName->bytes);
+        Require(encodedName->modified == 0 && encodedBuffer->length == der.size());
+        Require(std::memcmp(encodedBuffer->data, der.data(), der.size()) == 0);
+        Require(encodedName->canonEnclen == static_cast<int>(canonical.size()));
+        Require(std::memcmp(encodedName->canonEnc, canonical.data(), canonical.size()) == 0);
+    };
+    struct ValueCase {
+        const char* parsed;
+        const char* clean;
+    };
+    for (const ValueCase& valueCase : {ValueCase{"03020780", "03020780"}, ValueCase{"0a03000001", "0a0101"}, ValueCase{"0a0100", "0a0100"}}) {
+        LibreSsl3X509Crl* clean = Parse(BuildCrl(Join({Tlv(0x02, Bytes{0x01}), SignatureAlgorithm(), CommonName(Hex(valueCase.clean)),
+            UtcTime("240101000000Z"), revokedList})));
+        LibreSsl3X509Crl* changed = Parse(CrlWithIssuer(CommonName(Hex(valueCase.parsed))));
+        Require(clean != nullptr && changed != nullptr);
+        LibreSslX509Name* changedName = changed->crl->issuer;
+        auto* changedValue = static_cast<Asn1String*>(reinterpret_cast<LibreSslX509NameEntry*>(changedName->entries->data[0])->value);
+        if (changedValue->type == 3) changedValue->data[0] = 0xff;
+        changedName->modified = 1;
+        Require(LookupWithIssuer(clean, changedName) == 1);
+        requireEncodings(changedName, CommonName(Hex(valueCase.clean)), Join({Bytes{0x31, static_cast<unsigned char>(Hex(valueCase.clean).size() + 7),
+            0x30, static_cast<unsigned char>(Hex(valueCase.clean).size() + 5)}, Oid({0x55, 0x04, 0x03}), Hex(valueCase.clean)}));
+        if (changedValue->type == 3) {
+            changedValue->flags &= ~std::int64_t{0x0f};
+            changedValue->data[0] = 0x80;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 1);
+            changedValue->data[0] = 0x00;
+            changedName->modified = 1;
+            Require(LookupWithIssuer(clean, changedName) == 0);
+            requireEncodings(changedName, CommonName(Hex("030100")), Join({Bytes{0x31, 0x0a, 0x30, 0x08}, Oid({0x55, 0x04, 0x03}), Hex("030100")}));
+        }
+        FreeCrlValue(changed);
+        FreeCrlValue(clean);
+    }
     FreeCrlValue(empty);
     FreeCrlValue(emptyCrl);
     FreeCrlValue(crl);

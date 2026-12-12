@@ -34,6 +34,12 @@ the last 40 matches. Raise `--limit` to inspect earlier events, such as the mapp
 records, not confirmation that each attempted operation succeeded; no matching event does not prove the address was
 unmapped.
 
+Use the guest virtual address for `--address`. For example, `--address 0x100000010` finds the mapping
+`[memory] map direct 0x100000000+0x4000 phys=0x8000`. To find the physical offset of the queried byte,
+calculate `phys + (guest address - mapping start)`. Here that gives `0x8000 + (0x100000010 - 0x100000000) = 0x8010`.
+The query skips `allocate physical` and `release physical` records. Check the original log for records whose
+physical ranges contain the calculated offset, especially when only part of a mapping is released.
+
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
 from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
 `address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
@@ -123,6 +129,18 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 For an event trace, repeat `--thread <name>` with exact track names to focus the digest on selected threads.
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
 Use the interval digest without a thread filter for `aps5-summary.jsonl`.
+
+### Investigating missed frame budgets
+
+Run `python tools/trace_digest.py capture.json.gz --budget-ms 16.667 --top 10` for a roughly 60 Hz target.
+Use the target interval for the scene. Add `--json` for the same data under `diagnostics`.
+This requires event timestamps. Summary intervals alone cannot show which scopes overlapped.
+
+1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
+   Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
+   `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
+
+`--top` limits the list of runs. Counts cover all positive frame intervals.
 
 ## Shader registers
 

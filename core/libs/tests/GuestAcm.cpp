@@ -64,7 +64,7 @@ static void TestForwardTransformExecution() {
     Require(sceAcmContextDestroy(context) == 0);
 }
 
-static void TestInverseTransformExecution() {
+static void TestInverseTransformExecution(bool useBufferList = false, bool useMultiple = false) {
     std::uint32_t context = 0;
     Require(sceAcmContextCreate(&context) == 0);
     alignas(128) std::byte commands[512]{};
@@ -81,9 +81,19 @@ static void TestInverseTransformExecution() {
     void* inverseOutputs[] = {pcm};
     AcmBatchInfo info{commands, 0, sizeof(commands)};
     Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, forwardOutputs, 1) == 0);
-    Require(sceAcm_IFFT(&info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
+    alignas(128) std::byte inverseCommands[512]{};
+    AcmBatchInfo inverseInfo{inverseCommands, 0, sizeof(inverseCommands)};
+    Require(sceAcm_IFFT(useBufferList ? &inverseInfo : &info, 512, 1, 0, inverseInputs, 0, inverseOutputs, 0) == 0);
     std::uint32_t id = 0;
-    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    if (useBufferList) {
+        const AcmBatchInfo* const invalid[]{&info, nullptr};
+        Require(sceAcmBatchStartBuffers(context, 2, invalid, nullptr, &id) != 0 && id == 0 && spectrum[0] == 0.0f);
+        const AcmBatchInfo* const batch[]{&info, &inverseInfo};
+        const auto submit = useMultiple ? sceAcmBatchStartMultiple : sceAcmBatchStartBuffers;
+        Require(submit(context, 2, batch, nullptr, &id) == 0 && id == 1);
+    } else {
+        Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, &id) == 0 && id != 0);
+    }
     Require(sceAcmBatchWait(context, id, 0) == 0);
     for (std::size_t sample = 0; sample < 512; ++sample) {
         Require(std::abs(pcm[sample] - (sample < 256 ? input[sample] : 0.0f)) <= 1e-6f);
@@ -516,6 +526,8 @@ static void TestAudio3dChainEncoders() {
 int main() {
     TestForwardTransformExecution();
     TestInverseTransformExecution();
+    TestInverseTransformExecution(true);
+    TestInverseTransformExecution(true, true);
     TestIndependentContexts(false);
     TestIndependentContexts(true);
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));

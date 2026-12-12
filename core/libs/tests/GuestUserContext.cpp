@@ -716,6 +716,18 @@ bool Faults(Action action) {
     return false;
 }
 
+UserMcontext ReadMcontext(const UserUcontext* context) {
+    UserMcontext result{};
+    std::memcpy(&result, reinterpret_cast<const std::uint8_t*>(context) + offsetof(UserUcontext, mcontext), sizeof(result));
+    return result;
+}
+
+std::uint64_t ReadMcontextLength(const UserUcontext* context) {
+    std::uint64_t result = 1;
+    std::memcpy(&result, reinterpret_cast<const std::uint8_t*>(context) + offsetof(UserUcontext, mcontext) + offsetof(UserMcontext, len), sizeof(result));
+    return result;
+}
+
 void CheckMakecontextPointers() {
     const std::size_t page = PageBytes();
     UserUcontext captured{};
@@ -754,7 +766,8 @@ void CheckMakecontextPointers() {
     ProtectPages(invalidated, page, true);
     Require(!Faults([&] { makecontext_nid_postfix(lenOnly, &EntryThunk, 7); }),
         "makecontext stores only mc_len when it invalidates a context, so a read-only machine context before it still works");
-    Require(lenOnly->mcontext.len == 0 && lenOnly->mcontext.rip == captured.mcontext.rip && lenOnly->mcontext.rsp == captured.mcontext.rsp,
+    const UserMcontext lenOnlyContext = ReadMcontext(lenOnly);
+    Require(lenOnlyContext.len == 0 && lenOnlyContext.rip == captured.mcontext.rip && lenOnlyContext.rsp == captured.mcontext.rsp,
         "makecontext invalidates a context by clearing mc_len and nothing else");
 
     std::uint8_t* const registersOnly = AllocatePages(page * 2);
@@ -763,10 +776,11 @@ void CheckMakecontextPointers() {
     ProtectPages(registersOnly + page, page, true);
     Require(!Faults([&] { makecontext_nid_postfix(beforeFpstate, &EntryThunk, 0); }),
         "makecontext stores only the seven registers it changes, so a context whose fpstate is read-only still works");
-    Require(beforeFpstate->mcontext.rdi == reinterpret_cast<std::uint64_t>(beforeFpstate) && beforeFpstate->mcontext.rip != captured.mcontext.rip &&
-            beforeFpstate->mcontext.rsp == beforeFpstate->mcontext.rbx && beforeFpstate->mcontext.rbp == 0,
+    const UserMcontext beforeFpstateContext = ReadMcontext(beforeFpstate);
+    Require(beforeFpstateContext.rdi == reinterpret_cast<std::uint64_t>(beforeFpstate) && beforeFpstateContext.rip != captured.mcontext.rip &&
+            beforeFpstateContext.rsp == beforeFpstateContext.rbx && beforeFpstateContext.rbp == 0,
         "makecontext sets the registers of a context whose fpstate is read-only");
-    Require(std::memcmp(beforeFpstate->mcontext.fpstate, captured.mcontext.fpstate, sizeof(captured.mcontext.fpstate)) == 0,
+    Require(std::memcmp(beforeFpstateContext.fpstate, captured.mcontext.fpstate, sizeof(captured.mcontext.fpstate)) == 0,
         "makecontext leaves the fpstate of the context as it was");
 
     std::uint8_t* const readThrough = AllocatePages(page * 2);
@@ -776,8 +790,9 @@ void CheckMakecontextPointers() {
     ProtectPages(readThrough + page, page, false);
     Require(!Faults([&] { makecontext_nid_postfix(endsAtStackSize, &EntryThunk, 0); }),
         "makecontext reads only mc_len, the stack pointer and the stack size, so a context that is unreadable after them still works");
-    Require(endsAtStackSize->mcontext.rdi == reinterpret_cast<std::uint64_t>(endsAtStackSize) && endsAtStackSize->mcontext.rip != captured.mcontext.rip &&
-            endsAtStackSize->mcontext.rsp == endsAtStackSize->mcontext.rbx && endsAtStackSize->mcontext.rbp == 0,
+    const UserMcontext endsAtStackSizeContext = ReadMcontext(endsAtStackSize);
+    Require(endsAtStackSizeContext.rdi == reinterpret_cast<std::uint64_t>(endsAtStackSize) && endsAtStackSizeContext.rip != captured.mcontext.rip &&
+            endsAtStackSizeContext.rsp == endsAtStackSizeContext.rbx && endsAtStackSizeContext.rbp == 0,
         "makecontext sets the registers of a context that is unreadable after the stack size");
 
     std::uint8_t* const afterLength = AllocatePages(page * 2);
@@ -785,7 +800,7 @@ void CheckMakecontextPointers() {
     UserUcontext* const endsAtLength = reinterpret_cast<UserUcontext*>(afterLength + page - throughLength);
     std::memcpy(endsAtLength, &captured, throughLength);
     ProtectPages(afterLength + page, page, false);
-    Require(!Faults([&] { makecontext_nid_postfix(endsAtLength, &EntryThunk, 7); }) && endsAtLength->mcontext.len == 0,
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtLength, &EntryThunk, 7); }) && ReadMcontextLength(endsAtLength) == 0,
         "makecontext invalidates a context for too many arguments without reading its stack fields");
 
     std::uint8_t* const afterPointer = AllocatePages(page * 2);
@@ -795,7 +810,7 @@ void CheckMakecontextPointers() {
     UserUcontext* const endsAtPointer = reinterpret_cast<UserUcontext*>(afterPointer + page - throughPointer);
     std::memcpy(endsAtPointer, &withoutStack, throughPointer);
     ProtectPages(afterPointer + page, page, false);
-    Require(!Faults([&] { makecontext_nid_postfix(endsAtPointer, &EntryThunk, 0); }) && endsAtPointer->mcontext.len == 0,
+    Require(!Faults([&] { makecontext_nid_postfix(endsAtPointer, &EntryThunk, 0); }) && ReadMcontextLength(endsAtPointer) == 0,
         "makecontext invalidates a context without a stack pointer without reading the stack size");
 
     std::uint8_t* const frozenStack = AllocatePages(page);

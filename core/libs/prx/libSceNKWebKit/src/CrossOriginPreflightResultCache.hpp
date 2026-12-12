@@ -8,9 +8,9 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace NKWebKit::WebCoreAbi {
 
@@ -42,9 +42,9 @@ struct Item {
     double absoluteExpiryTime = 0;
     WebCoreAbi::StoredCredentialsPolicy storedCredentialsPolicy{};
     bool hasMethodsTable = false;
-    std::set<std::u16string> methods;
+    std::vector<std::u16string> methods;
     bool hasHeadersTable = false;
-    std::set<std::u16string> headers;
+    std::vector<std::u16string> headers;
 };
 
 struct Creation {

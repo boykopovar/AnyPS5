@@ -234,8 +234,11 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     Require(scePlayGoGetLocus(handle, onlyDeclared, 2, loci) == 0 && loci[0] == 3 && loci[1] == 3);
     std::uint32_t chunkCount = 0;
     errno = 71;
-    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1);
+    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1000);
     Require(errno == 71);
+    std::vector<std::uint16_t> installed(chunkCount, 0xFFFF);
+    Require(scePlayGoGetInstallChunkId(handle, installed.data(), chunkCount, &chunkCount) == 0 && chunkCount == installed.size());
+    for (std::size_t index = 0; index < installed.size(); ++index) Require(installed[index] == index);
     errno = 71;
     Require(scePlayGoGetChunkId(handle, nullptr, 0, reinterpret_cast<std::uint32_t*>(0x10)) == badPointer);
     Require(errno == 71);

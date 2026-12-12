@@ -113,6 +113,22 @@ bool IsFormLengthOption(CURLformoption option) {
     return option == CURLFORM_NAMELENGTH || option == CURLFORM_CONTENTSLENGTH || option == CURLFORM_BUFFERLENGTH;
 }
 
+bool IsParseTimeStringOption(CURLformoption option) {
+    return option == CURLFORM_FILECONTENT || option == CURLFORM_FILE || option == CURLFORM_CONTENTTYPE ||
+           option == CURLFORM_FILENAME || option == CURLFORM_BUFFER;
+}
+
+bool GuestStringReadable(const char* text) {
+    constexpr std::uintptr_t Page = 4096;
+    auto address = reinterpret_cast<std::uintptr_t>(text);
+    for (;;) {
+        const std::size_t span = Page - address % Page;
+        if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(address), span)) return false;
+        if (std::memchr(reinterpret_cast<const void*>(address), 0, span)) return true;
+        address += span;
+    }
+}
+
 bool IsFormPointerOption(CURLformoption option) {
     switch (option) {
     case CURLFORM_COPYNAME:
@@ -1204,9 +1220,6 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 }
 
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) {
-    if (!httppost || !last_post) NotImplemented_nid_no_patch(__func__);
-    guest_curl_httppost* last = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     std::vector<curl_forms> options;
     bool nullArray = false;
     bool unreadableArray = false;
@@ -1241,8 +1254,33 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
-    if (unreadableArray) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::size_t faultingOption = options.size();
+    for (std::size_t index = 0; index < options.size(); ++index) {
+        if (!IsParseTimeStringOption(options[index].option) || !options[index].value) continue;
+        if (GuestStringReadable(options[index].value)) continue;
+        faultingOption = index;
+        break;
+    }
     options.push_back({CURLFORM_END, nullptr});
+    if (unreadableArray || faultingOption + 1 < options.size()) {
+        static char placeholder[] = "x";
+        static curl_slist placeholderList{placeholder, nullptr};
+        std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(std::min(faultingOption + 1, options.size() - 1)));
+        checked.push_back({CURLFORM_END, nullptr});
+        for (curl_forms& entry : checked) {
+            if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
+                entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
+            else if (entry.value && IsFormPointerOption(entry.option))
+                entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
+        }
+        curl_httppost* head = nullptr;
+        curl_httppost* tail = nullptr;
+        const auto earlier = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
+        ::curl_formfree(head);
+        if (earlier == CURL_FORMADD_OPTION_TWICE || earlier == CURL_FORMADD_NULL || earlier == CURL_FORMADD_UNKNOWN_OPTION || earlier == CURL_FORMADD_ILLEGAL_ARRAY)
+            return earlier;
+        GuestFault_nid_no_patch(__func__);
+    }
 
     curl_httppost* hostHead = nullptr;
     curl_httppost* hostTail = nullptr;
@@ -1252,10 +1290,15 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return result == CURL_FORMADD_OK ? CURL_FORMADD_NULL : result;
     }
     if (!hostHead) return result;
+    guest_curl_httppost* last = nullptr;
+    if (!last_post || !GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) {
+        ::curl_formfree(hostHead);
+        GuestFault_nid_no_patch(__func__);
+    }
     guest_curl_httppost** const link = last ? &last->next : httppost;
     if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
         ::curl_formfree(hostHead);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     }
     auto* const guest = GuestFormFromHost(hostHead);
     if (!guest) {
@@ -1264,7 +1307,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
     }
     FreeHostFormNodes(hostHead);
     if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 

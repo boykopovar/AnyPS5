@@ -22,6 +22,15 @@ T ReadFieldAt(const void* base, std::size_t offset, const char* message) {
     return value;
 }
 
+template <typename T>
+void WriteValueAt(T* destination, const T& value, const char* message) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    if (!copied)
+        throw std::invalid_argument(message);
+}
+
 }
 
 extern "C" {
@@ -41,6 +50,16 @@ char* APS5_VABI SSL_CIPHER_get_version_nid_disambig1_nid_postfix(const void* cip
     case 2: return const_cast<char*>("SSLv2");
     default: return const_cast<char*>("unknown");
     }
+}
+
+int APS5_VABI SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher, std::int32_t* algorithmBits) {
+    if (!cipher)
+        return 0;
+    if (algorithmBits) {
+        const int bits = ReadFieldAt<int>(cipher, offsetof(LibreSsl3Cipher, algorithmBits), "SSL_CIPHER_get_bits requires a readable cipher");
+        WriteValueAt(algorithmBits, bits, "SSL_CIPHER_get_bits requires a writable algorithm bits output");
+    }
+    return ReadFieldAt<int>(cipher, offsetof(LibreSsl3Cipher, strengthBits), "SSL_CIPHER_get_bits requires a readable cipher");
 }
 
 const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher) {
