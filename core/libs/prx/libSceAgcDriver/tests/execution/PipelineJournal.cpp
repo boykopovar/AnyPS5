@@ -303,6 +303,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     if (retryStageInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
+        const auto seeded = ReadPipelineInputs(PipelineInputsPath());
+        Require(seeded.present && !seeded.headerValid && seeded.requests.empty() && seeded.graphics.empty(), "the first graphics input write replaced or appended to the incompatible input store");
         Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
         device.Draw(state, draw, shaders);
     }
