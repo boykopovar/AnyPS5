@@ -253,10 +253,14 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         return false;
     };
     std::map<std::uint64_t, std::uint64_t> tags;
-    std::optional<std::uint64_t> sceBase;
+    const Domain::ProgramHeader* sceSegment = nullptr;
     bool hasDynamic = false;
     for (const auto& header : headers) {
-        if (header.Type == 0x61000000) sceBase = header.Offset;
+        if (header.Type == 0x61000000) {
+            if (sceSegment != nullptr) throw Domain::RelinkerException("Code analysis: multiple PT_SCE_DYNLIBDATA segments", header.Offset);
+            range(header.Offset, header.FileSize);
+            sceSegment = &header;
+        }
         if (header.Type != 2) continue;
         if (hasDynamic) throw Domain::RelinkerException("Code analysis: invalid dynamic segment");
         hasDynamic = true;
@@ -282,8 +286,10 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         const auto address = value(standard, sce);
         if (!address) throw Domain::RelinkerException("Code analysis: missing table");
         if (tags.contains(standard)) return fileOffset(*address, size);
-        if (!sceBase || *address > std::numeric_limits<std::uint64_t>::max() - *sceBase) throw Domain::RelinkerException("Code analysis: invalid SCE table");
-        const auto offset = *sceBase + *address;
+        if (sceSegment == nullptr) throw Domain::RelinkerException("Code analysis: invalid SCE table", *address);
+        if (*address > sceSegment->FileSize || size > sceSegment->FileSize - *address)
+            throw Domain::RelinkerException("Code analysis: SCE table exceeds PT_SCE_DYNLIBDATA", *address);
+        const auto offset = sceSegment->Offset + *address;
         range(offset, size);
         return offset;
     };
@@ -301,7 +307,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         header.MappedAddress = begin;
         header.FileSize = end - begin;
     };
-    if (sceBase) {
+    if (sceSegment != nullptr) {
         const auto unwindFunctions = UnusedNidFilter::ReadExceptionFunctions(bytes, headers, {}, {});
         for (const auto& function : unwindFunctions) sceFunctions.push_back({function.Begin, function.End});
         sceFunctions = Codegen::MergeCodeRanges(std::move(sceFunctions));
@@ -539,15 +545,23 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 if (!functionSymbolRoots) addFunction(address, Io::ReadU64(bytes, offset + 16), true);
             }
         }
+    } else if (sceSegment != nullptr && tags.contains(0x61000039)) {
+        (void)table(6, 0x61000039, 0);
     }
     CodePointers pointers;
     std::set<std::uint64_t> importSlots;
     std::set<std::uint64_t> relativeSlots;
     const auto relocationRange = [&](std::uint64_t addressTag, std::uint64_t sceAddressTag, std::uint64_t sizeTag, std::uint64_t sceSizeTag) -> std::pair<std::uint64_t, std::uint64_t> {
         const auto size = value(sizeTag, sceSizeTag);
-        if (!size) return {0, 0};
+        if (!size) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         if (*size % 24 != 0) throw Domain::RelinkerException("Code analysis: invalid relocation table size");
-        if (*size == 0) return {0, 0};
+        if (*size == 0) {
+            if (sceSegment != nullptr && tags.contains(sceAddressTag)) (void)table(addressTag, sceAddressTag, 0);
+            return {0, 0};
+        }
         return {table(addressTag, sceAddressTag, *size), *size};
     };
     const auto [relaOffset, relaSize] = relocationRange(7, 0x6100002f, 8, 0x61000031);
@@ -618,7 +632,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         addFunction(function.Begin, function.End - function.Begin, false);
         for (const auto target : function.ExtraTargets) addRoot(target);
     }
-    if (sceBase || !functions.empty()) {
+    if (sceSegment != nullptr || !functions.empty()) {
         const std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(functions.begin(), functions.end());
         for (const auto& header : codeHeaders) {
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;
