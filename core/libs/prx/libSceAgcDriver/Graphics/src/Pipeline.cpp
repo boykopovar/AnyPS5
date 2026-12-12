@@ -1878,6 +1878,7 @@ struct PipelineStore {
     std::set<VkDevice> retired;
     std::size_t queuedBuilds = 0;
     std::unordered_map<VkDevice, std::size_t> runningRequests;
+    std::unordered_map<VkDevice, std::size_t> submittingRequests;
     std::condition_variable_any requestsSettled;
     HandoverPipelineCounters handover;
     static constexpr std::size_t BaseEntries = 1024;
@@ -2549,12 +2550,28 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
         claim->key.assign(key.begin(), key.end());
         claim->device = context.device;
         claim->queued = true;
-        store.building.emplace(hash, claim);
+        const auto submissions = store.submittingRequests.try_emplace(context.device).first;
+        try {
+            store.building.emplace(hash, claim);
+        } catch (...) {
+            if (submissions->second == 0) store.submittingRequests.erase(submissions);
+            throw;
+        }
+        ++submissions->second;
         job->claim = claim;
         ++store.queuedBuilds;
         job->reserved = true;
         ++store.handover.requested;
     }
+    struct Submitting {
+        PipelineStore& store;
+        const VkDevice device;
+        ~Submitting() {
+            std::lock_guard lock(store.mutex);
+            if (const auto found = store.submittingRequests.find(device); found != store.submittingRequests.end() && --found->second == 0) store.submittingRequests.erase(found);
+            store.requestsSettled.notify_all();
+        }
+    } submitting{store, context.device};
     try {
         if (submit([job] { buildRequested(*job); })) return true;
     } catch (...) {
@@ -2567,8 +2584,9 @@ bool RequestCachedPipeline(const Context& context, const State& state, const Ver
 
 void RetireHandoverRequests(VkDevice device) {
     auto& store = Pipelines();
-    std::lock_guard lock(store.mutex);
+    std::unique_lock lock(store.mutex);
     store.retired.insert(device);
+    store.requestsSettled.wait(lock, [&] { return !store.submittingRequests.contains(device); });
     for (auto it = store.building.begin(); it != store.building.end();) {
         if (it->second->device == device && it->second->queued) it = store.building.erase(it);
         else ++it;

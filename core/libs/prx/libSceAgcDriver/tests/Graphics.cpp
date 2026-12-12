@@ -15818,6 +15818,47 @@ void pipelineHandoverRequestTests() {
     ClearCachedPipelines(released.device);
     Require(mock.live == 0, "closing a device's hand-over requests leaked Vulkan objects");
 
+    auto submitted = context;
+    submitted.device = makeHandle<VkDevice>();
+    std::atomic<bool> offering{false};
+    std::atomic<bool> offerReleased{false};
+    std::atomic<bool> offerQueued{false};
+    const std::function<bool(std::function<void()>)> slowOffer = [&](std::function<void()> task) {
+        offering.store(true, std::memory_order_release);
+        const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!offerReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < releaseDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        pool.push_back(std::move(task));
+        offerQueued.store(true, std::memory_order_release);
+        return true;
+    };
+    const std::function<bool(std::function<void()>)> refuseOffer = [](std::function<void()>) { return false; };
+    const auto beforeSubmitted = HandoverPipelineTotals();
+    const auto createdBeforeSubmitted = mock.pipelineCreateCount;
+    std::atomic<bool> slowAdmitted{false};
+    std::thread requesting([&] { slowAdmitted.store(RequestCachedPipeline(submitted, State{}, input(47), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, slowOffer), std::memory_order_release); });
+    const auto offerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!offering.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < offerDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::atomic<bool> queuedAtClose{false};
+    std::thread closingRequests([&] {
+        RetireHandoverRequests(submitted.device);
+        queuedAtClose.store(offerQueued.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    const auto retireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (since(beforeSubmitted).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 0 && std::chrono::steady_clock::now() < retireDeadline) {
+        static_cast<void>(RequestCachedPipeline(submitted, State{}, input(48), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, refuseOffer));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    offerReleased.store(true, std::memory_order_release);
+    requesting.join();
+    closingRequests.join();
+    Require(slowAdmitted.load(std::memory_order_acquire) && pool.size() == 1, "a request whose submission was still running when its device's hand-over requests were closed was not queued");
+    Require(queuedAtClose.load(std::memory_order_acquire), "closing a device's hand-over requests returned while one of its requests was still being submitted, so a pool drain after the close could miss that task");
+    const auto beforeSubmittedRun = HandoverPipelineTotals();
+    runPool();
+    Require(since(beforeSubmittedRun).dropped == 1 && since(beforeSubmittedRun).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeSubmitted, "a request submitted while its device's hand-over requests were closed was built");
+    ClearCachedPipelines(submitted.device);
+    Require(mock.live == 0, "a request submitted while its device's hand-over requests were closed leaked Vulkan objects");
+
     auto takenOver = context;
     takenOver.device = makeHandle<VkDevice>();
     Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");
