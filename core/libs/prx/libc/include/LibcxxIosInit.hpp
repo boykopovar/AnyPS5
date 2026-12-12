@@ -17,5 +17,14 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_p
 void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv_nid_postfix(void* self);
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self);
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* self, const void* const* vtt);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEb_nid_postfix(void* self, bool value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEs_nid_postfix(void* self, short value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEt_nid_postfix(void* self, unsigned short value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEi_nid_postfix(void* self, int value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEj_nid_postfix(void* self, unsigned int value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEl_nid_postfix(void* self, std::int64_t value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEm_nid_postfix(void* self, std::uint64_t value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEf_nid_postfix(void* self, float value);
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEElsEd_nid_postfix(void* self, double value);
 
 }
