@@ -1797,7 +1797,7 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
 
 void APS5_VABI qsort_nid_postfix(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!base || !compare) return;
-    if (size == 0 && count >= 33) throw std::invalid_argument("qsort: zero element size");
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size) throw std::overflow_error("qsort: array size overflow");
     SortElements(static_cast<unsigned char*>(base), count, count, size, compare);
 }
@@ -1809,7 +1809,7 @@ int APS5_VABI qsort_s_nid_postfix(void* base, size_t count, size_t size, GuestCo
         return 22;
     }
     if (count == 0) return 0;
-    if (size == 0 && count >= 33) throw std::invalid_argument("qsort_s: zero element size");
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
     auto withContext = [compare, context](const void* left, const void* right) { return compare(left, right, context); };
     SortElements(static_cast<unsigned char*>(base), count, count, size, withContext);
     return 0;
