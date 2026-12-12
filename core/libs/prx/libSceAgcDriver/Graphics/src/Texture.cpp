@@ -3645,12 +3645,19 @@ std::uint64_t StorageTexture::GuestSnapshots() {
     return guestSnapshots.load(std::memory_order_relaxed);
 }
 
-bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress) const {
+bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress, bool alphaOnMsb) const {
+    if (dccAddress == 0 || (dccAddress == descriptor.dccAddress && alphaOnMsb == descriptor.dccAlphaOnMsb)) return true;
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     const auto readFollowed = [&] {
         DccKeyProof unlocked;
         return ProvedClearKeys(descriptor, guestBytes, locked ? keyProof : unlocked);
     };
+    if (dccAddress == descriptor.dccAddress) {
+        ClearLayout layout{};
+        if (!ClearLayoutFor(storageFormat, layout) || layout.channels != 1) return true;
+        const auto independent = [](DccKeys keys) { return keys != DccKeys::Clear0001 && keys != DccKeys::Clear1110; };
+        return independent(uploadedKeys) && independent(filledKeys) && independent(readFollowed());
+    }
     const auto readNamed = [&] {
         auto named = descriptor;
         named.dccAddress = dccAddress;

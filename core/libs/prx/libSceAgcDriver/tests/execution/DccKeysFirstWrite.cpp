@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PlaceholderImages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
@@ -16,6 +17,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "ImageTableAbi.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #ifdef _WIN32
@@ -268,6 +270,43 @@ bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImag
         }
     }
     return true;
+}
+
+void RunStorageAlias(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    using namespace AgcDriver::Graphics;
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    auto* keys = block + KeysOffset;
+    std::memset(block, 0x55, SurfaceBytes);
+    std::memset(keys, 0xff, KeyBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const auto color = TextureDescriptor(block, keys, Format16Unorm, false);
+    const auto alpha = TextureDescriptor(block, keys, Format16Unorm, true);
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageImage;
+    binding.role = ShaderRecompiler::DescriptorRole::GuestImages;
+    binding.binding = ShaderRecompiler::RuntimeAbi::FirstStorageImageBinding + PlaceholderDimensionsPerClass + 2u;
+    binding.count = 2;
+    binding.imageShape = ShaderRecompiler::DescriptorImageShape::Image2D;
+    binding.imageWritten = {true, false};
+    binding.imageSamplers = {0u, 0u};
+    binding.guestDescriptor.assign(color.begin(), color.end());
+    binding.guestDescriptor.insert(binding.guestDescriptor.end(), alpha.begin(), alpha.end());
+    ShaderRecompiler::RecompileResult program;
+    program.bindings.push_back(binding);
+    const CompiledShader shader{ShaderStage::Compute, &program, 0};
+    ShaderResources resources(context, shader);
+    const auto images = resources.StorageImages();
+    Require(images.size() == 2 && images[0].second && !images[1].second, "expected a writable and a read-only storage binding");
+    Require(images[0].first != VK_NULL_HANDLE && images[0].first == images[1].first, "uncompressed R16 storage aliases were split by alpha placement");
+    Require(resources.Revalidate(shader), "unchanged uncompressed storage aliases were not reusable");
+    std::memset(keys, 0x40, KeyBytes);
+    Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, 0x40) == 1, "the DCC fill did not clear one shared image");
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(!resources.Revalidate(shader), "a storage image DCC clear reused an incompatible alpha binding");
+    const auto rebound = CachedStorageSurface(context, DecodeTextureResource(alpha));
+    device.WaitIdle();
+    Require(rebound && CheckStorageClearPixels(context, rebound->Image(), {Format16Unorm, true, 0x40, 0xffffffffu}, "alias"), "a storage image DCC clear selected color after an alpha rebind");
 }
 
 void RunStorageClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -1471,6 +1510,11 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-uncompressed-alias") {
+            block.emplace(false);
+            RunStorageAlias(*device, block->Data());
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--storage-single-component-clear") {
             block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
             RunStorageClear(*device, block->Data());
