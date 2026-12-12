@@ -67,6 +67,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <initializer_list>
 #include <iostream>
@@ -15718,6 +15719,425 @@ void pipelineDeferredBuildTests() {
     Require(mock.live == 0, "deferred pipeline builds leaked Vulkan objects past ClearCachedPipelines");
 }
 
+void pipelineHandoverRequestTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 501;
+    fragment.variantId = 502;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{61}, fragmentKey{62};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto input = [](std::uint32_t configuration) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto request = [&](const Context& on, std::uint32_t configuration) { return RequestCachedPipeline(on, State{}, input(configuration), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    const auto build = [&](const Context& on, std::uint32_t configuration) { return CachedPipeline(on, State{}, input(configuration), resources, shaders); };
+    const auto runPool = [&] {
+        auto tasks = std::move(pool);
+        pool.clear();
+        for (auto& task : tasks) task();
+    };
+    const auto since = [](const HandoverPipelineCounters& before) {
+        auto now = HandoverPipelineTotals();
+        now.requested -= before.requested;
+        now.saturated -= before.saturated;
+        now.prebuilt -= before.prebuilt;
+        now.dropped -= before.dropped;
+        now.takenOver -= before.takenOver;
+        now.refused[static_cast<std::size_t>(HandoverRefusal::Retired)] -= before.refused[static_cast<std::size_t>(HandoverRefusal::Retired)];
+        return now;
+    };
+    const auto start = HandoverPipelineTotals();
+    for (std::uint32_t configuration = 0; configuration < 32; ++configuration) Require(request(context, configuration), "request " + std::to_string(configuration) + " of 32 was refused by an empty queue");
+    Require(!request(context, 32) && since(start).saturated == 1, "a 33rd request was admitted while 32 waited in the pool");
+    static_cast<void>(build(context, 0));
+    Require(since(start).takenOver == 1, "the committer did not take over the request still queued in the pool");
+    Require(!request(context, 32) && since(start).saturated == 2, "a request taken over by the committer gave up its queue slot while its task still waited in the pool");
+    runPool();
+    const auto ran = since(start);
+    Require(ran.requested == 32 && ran.prebuilt == 31 && ran.dropped == 1, "the pool did not build the 31 queued requests and drop the taken-over one: requested " + std::to_string(ran.requested) + ", prebuilt " + std::to_string(ran.prebuilt) + ", dropped " + std::to_string(ran.dropped));
+    Require(request(context, 32), "the queue slots were not released once the pool ran the requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+
+    auto replacement = context;
+    replacement.device = makeHandle<VkDevice>();
+    auto kept = build(replacement, 40);
+    const auto created = mock.pipelineCreateCount;
+    const auto retiring = HandoverPipelineTotals();
+    Require(!request(context, 41), "a request for a device whose pipelines were cleared was admitted");
+    Require(pool.empty() && since(retiring).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a refused request of a cleared device was queued or not counted as retired");
+    runPool();
+    Require(build(replacement, 40) == kept && mock.pipelineCreateCount == created, "a request of the cleared device swept the replacement device's pipeline");
+    kept.reset();
+    ClearCachedPipelines(replacement.device);
+
+    static_cast<void>(build(context, 42));
+    Require(request(context, 43) && pool.size() == 1, "a device whose handle was used for a draw again after its pipelines were cleared still refused requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "hand-over pipeline requests leaked Vulkan objects");
+
+    auto throwing = context;
+    throwing.device = makeHandle<VkDevice>();
+    const auto beforeThrow = HandoverPipelineTotals();
+    bool offerThrew = false;
+    try {
+        static_cast<void>(RequestCachedPipeline(throwing, State{}, input(44), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, [](std::function<void()>) -> bool { throw std::bad_alloc(); }));
+    } catch (const std::bad_alloc&) {
+        offerThrew = true;
+    }
+    Require(offerThrew && pool.empty() && since(beforeThrow).dropped == 1, "a request whose submission threw was not dropped");
+    Require(request(throwing, 44) && pool.size() == 1 && since(beforeThrow).requested == 2, "a request whose submission threw kept its claim, so the key was reported as covered");
+    runPool();
+    ClearCachedPipelines(throwing.device);
+
+    auto released = context;
+    released.device = makeHandle<VkDevice>();
+    Require(request(released, 45) && pool.size() == 1, "a request of a new device was not queued");
+    const auto beforeRelease = HandoverPipelineTotals();
+    const auto createdBeforeRelease = mock.pipelineCreateCount;
+    RetireHandoverRequests(released.device);
+    Require(!request(released, 46) && pool.size() == 1 && since(beforeRelease).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a request of a device whose hand-over requests were closed was admitted");
+    runPool();
+    Require(since(beforeRelease).dropped == 1 && since(beforeRelease).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeRelease, "a request queued before its device's hand-over requests were closed was built");
+    ClearCachedPipelines(released.device);
+    Require(mock.live == 0, "closing a device's hand-over requests leaked Vulkan objects");
+
+    auto submitted = context;
+    submitted.device = makeHandle<VkDevice>();
+    std::atomic<bool> offering{false};
+    std::atomic<bool> offerReleased{false};
+    std::atomic<bool> offerQueued{false};
+    const std::function<bool(std::function<void()>)> slowOffer = [&](std::function<void()> task) {
+        offering.store(true, std::memory_order_release);
+        const auto releaseDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!offerReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < releaseDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        pool.push_back(std::move(task));
+        offerQueued.store(true, std::memory_order_release);
+        return true;
+    };
+    const std::function<bool(std::function<void()>)> refuseOffer = [](std::function<void()>) { return false; };
+    const auto beforeSubmitted = HandoverPipelineTotals();
+    const auto createdBeforeSubmitted = mock.pipelineCreateCount;
+    std::atomic<bool> slowAdmitted{false};
+    std::thread requesting([&] { slowAdmitted.store(RequestCachedPipeline(submitted, State{}, input(47), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, slowOffer), std::memory_order_release); });
+    const auto offerDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!offering.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < offerDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::atomic<bool> queuedAtClose{false};
+    std::thread closingRequests([&] {
+        RetireHandoverRequests(submitted.device);
+        queuedAtClose.store(offerQueued.load(std::memory_order_acquire), std::memory_order_release);
+    });
+    const auto retireDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (since(beforeSubmitted).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 0 && std::chrono::steady_clock::now() < retireDeadline) {
+        static_cast<void>(RequestCachedPipeline(submitted, State{}, input(48), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, refuseOffer));
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    offerReleased.store(true, std::memory_order_release);
+    requesting.join();
+    closingRequests.join();
+    Require(slowAdmitted.load(std::memory_order_acquire) && pool.size() == 1, "a request whose submission was still running when its device's hand-over requests were closed was not queued");
+    Require(queuedAtClose.load(std::memory_order_acquire), "closing a device's hand-over requests returned while one of its requests was still being submitted, so a pool drain after the close could miss that task");
+    const auto beforeSubmittedRun = HandoverPipelineTotals();
+    runPool();
+    Require(since(beforeSubmittedRun).dropped == 1 && since(beforeSubmittedRun).prebuilt == 0 && mock.pipelineCreateCount == createdBeforeSubmitted, "a request submitted while its device's hand-over requests were closed was built");
+    ClearCachedPipelines(submitted.device);
+    Require(mock.live == 0, "a request submitted while its device's hand-over requests were closed leaked Vulkan objects");
+
+    auto takenOver = context;
+    takenOver.device = makeHandle<VkDevice>();
+    Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");
+    static_cast<void>(build(takenOver, 50));
+    ClearCachedPipelines(takenOver.device);
+    Require(mock.live == 0, "a queued request the committer took over kept its pipeline past ClearCachedPipelines");
+    runPool();
+    Require(mock.live == 0, "running a queued request after its device was cleared created Vulkan objects");
+
+    auto running = context;
+    running.device = makeHandle<VkDevice>();
+    Require(request(running, 51) && pool.size() == 1, "a request of a new device was not queued");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread worker(runPool);
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::atomic<bool> cleared{false};
+    std::atomic<std::int64_t> liveAtClear{-1};
+    std::thread clear([&] {
+        ClearCachedPipelines(running.device);
+        liveAtClear.store(mock.live, std::memory_order_release);
+        cleared.store(true, std::memory_order_release);
+    });
+    const auto clearDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (request(running, 51) && std::chrono::steady_clock::now() < clearDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool retiredRunning = !request(running, 51);
+    const bool waited = !cleared.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    clear.join();
+    worker.join();
+    Require(retiredRunning && pool.empty(), "ClearCachedPipelines did not retire the device of a running hand-over build");
+    Require(waited, "ClearCachedPipelines did not wait for a running hand-over build");
+    Require(liveAtClear.load(std::memory_order_acquire) == 0, "ClearCachedPipelines returned while a running hand-over build still held Vulkan objects");
+    Require(mock.live == 0, "a hand-over build that ran during ClearCachedPipelines leaked Vulkan objects");
+
+    auto alongside = context;
+    alongside.device = makeHandle<VkDevice>();
+    auto resident = build(alongside, 52);
+    auto clearing = context;
+    clearing.device = makeHandle<VkDevice>();
+    Require(request(clearing, 53) && pool.size() == 1, "a request of a new device was not queued");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread clearingWorker(runPool);
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::thread retire([&] { ClearCachedPipelines(clearing.device); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (request(clearing, 53) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool retired = !request(clearing, 53);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    retire.join();
+    clearingWorker.join();
+    Require(retired && pool.empty(), "ClearCachedPipelines did not retire a device whose hand-over build was running");
+    bool rebuilt = true;
+    Require(CachedPipeline(alongside, State{}, input(52), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &rebuilt) == resident && !rebuilt, "a hand-over build of a device cleared during the build swept another device's pipeline");
+    resident.reset();
+    ClearCachedPipelines(alongside.device);
+    Require(mock.live == 0, "a hand-over build of a device cleared during the build leaked Vulkan objects");
+}
+
+std::atomic<bool> handoverRunningEntered{false};
+std::atomic<std::uint64_t> handoverJoinedTarget{0};
+std::atomic<bool> handoverReleased{false};
+std::atomic<int> failingHandoverLinks{0};
+
+void holdHandoverUntilJoined() {
+    handoverRunningEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (AgcDriver::Graphics::HandoverPipelineTotals().joined < handoverJoinedTarget.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void holdHandoverUntilReleased() {
+    handoverRunningEntered.store(true, std::memory_order_release);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!handoverReleased.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
+void pipelineHandoverJoinTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    context.deviceProc = +[](VkDevice device, const char* name) -> PFN_vkVoidFunction {
+        if (std::strcmp(name, "vkCreateGraphicsPipelines") != 0) return mockProc(device, name);
+        return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice device, VkPipelineCache cache, std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines) -> VkResult {
+            if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0 && failingHandoverLinks.fetch_sub(1, std::memory_order_acq_rel) > 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            return mockCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
+        });
+    };
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 601;
+    fragment.variantId = 602;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{71}, fragmentKey{72};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    VertexInputLayout input;
+    input.bindings.push_back({0, 16, VK_VERTEX_INPUT_RATE_VERTEX});
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto fail = [](const char* message) {
+        std::cerr << message << '\n';
+        std::cerr.flush();
+        std::_Exit(1);
+    };
+    const auto waitUntil = [](const std::function<bool()>& done) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return true;
+    };
+    const auto before = HandoverPipelineTotals();
+    const auto since = [&] {
+        auto now = HandoverPipelineTotals();
+        now.prebuilt -= before.prebuilt;
+        now.joined -= before.joined;
+        now.takenOver -= before.takenOver;
+        now.createdAtUse -= before.createdAtUse;
+        now.dropped -= before.dropped;
+        now.constructed -= before.constructed;
+        return now;
+    };
+    Require(RequestCachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer) && pool.size() == 1, "a request of a new configuration was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverJoinedTarget.store(before.joined + 1, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilJoined);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    auto task = std::move(pool.front());
+    pool.clear();
+    std::atomic<bool> pooled{false};
+    std::thread worker([&] {
+        task();
+        pooled.store(true, std::memory_order_release);
+    });
+    std::shared_ptr<Pipeline> drawn;
+    std::atomic<bool> drew{false};
+    std::thread draw([&] {
+        while (!handoverRunningEntered.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        drawn = CachedPipeline(context, State{}, input, resources, shaders);
+        drew.store(true, std::memory_order_release);
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task never marked its hand-over claim running");
+    const bool building = waitUntil([] {
+        std::lock_guard lock(pipelineCreateMutex);
+        return libraryCreateEntered;
+    });
+    if (!building) fail("a draw that took the pipeline's key lock first and joined the running hand-over build kept the pool task from building it");
+    const auto inBuild = since();
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    if (!waitUntil([&] { return drew.load(std::memory_order_acquire) && pooled.load(std::memory_order_acquire); })) fail("the joined draw or the pool task did not finish once the hand-over build was released");
+    draw.join();
+    worker.join();
+    SetHandoverRunningHookForTest(nullptr);
+    Require(inBuild.joined == 1 && inBuild.takenOver == 0, "the draw did not join the running hand-over build");
+    Require(inBuild.prebuilt == 0, "a hand-over build was counted as prebuilt before its pipeline was constructed");
+    const auto after = since();
+    Require(after.prebuilt == 1 && after.joined == 1 && after.takenOver == 0 && after.createdAtUse == 0 && after.dropped == 0 && after.constructed == 1, "a draw that joined a running hand-over build did not get the pool's pipeline: prebuilt " + std::to_string(after.prebuilt) + ", joined " + std::to_string(after.joined) + ", taken over " + std::to_string(after.takenOver) + ", created at use " + std::to_string(after.createdAtUse) + ", constructed " + std::to_string(after.constructed));
+    bool created = true;
+    Require(drawn != nullptr && CachedPipeline(context, State{}, input, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created) == drawn && !created, "the joined draw's pipeline is not the stored one");
+    drawn.reset();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "a joined hand-over build leaked Vulkan objects");
+
+    context.device = makeHandle<VkDevice>();
+    auto failing = input;
+    failing.bindings.front().stride = 32;
+    const auto failBefore = HandoverPipelineTotals();
+    Require(RequestCachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer) && pool.size() == 1, "a request of a configuration whose build fails was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverJoinedTarget.store(failBefore.joined + 1, std::memory_order_release);
+    failingHandoverLinks.store(1, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilJoined);
+    auto failingTask = std::move(pool.front());
+    pool.clear();
+    std::thread failingWorker([&] { failingTask(); });
+    std::shared_ptr<Pipeline> recovered;
+    std::atomic<bool> recoveryThrew{false};
+    std::thread recovering([&] {
+        while (!handoverRunningEntered.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        try {
+            recovered = CachedPipeline(context, State{}, failing, resources, shaders);
+        } catch (const std::exception&) {
+            recoveryThrew.store(true, std::memory_order_release);
+        }
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task of a failing hand-over build never marked its claim running");
+    recovering.join();
+    failingWorker.join();
+    SetHandoverRunningHookForTest(nullptr);
+    const auto failAfter = HandoverPipelineTotals();
+    Require(!recoveryThrew.load(std::memory_order_acquire) && recovered != nullptr, "a draw that joined a hand-over build that failed got the build's error instead of building its pipeline itself");
+    Require(failAfter.failed == failBefore.failed + 1 && failAfter.joined == failBefore.joined + 1 && failAfter.joinFailed == failBefore.joinFailed + 1 && failAfter.createdAtUse == failBefore.createdAtUse + 1 && failAfter.prebuilt == failBefore.prebuilt, "a draw that joined a failed hand-over build was not counted as building its own pipeline: failed " + std::to_string(failAfter.failed - failBefore.failed) + ", joined " + std::to_string(failAfter.joined - failBefore.joined) + ", rebuilt after a failed join " + std::to_string(failAfter.joinFailed - failBefore.joinFailed) + ", created at use " + std::to_string(failAfter.createdAtUse - failBefore.createdAtUse));
+    Require(CachedPipeline(context, State{}, failing, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &created) == recovered && !created, "the pipeline a draw built after a failed hand-over build is not the stored one");
+    failingHandoverLinks.store(0, std::memory_order_release);
+    recovered.reset();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "a draw that built its pipeline after a failed hand-over build leaked Vulkan objects");
+
+    auto retiring = context;
+    retiring.device = makeHandle<VkDevice>();
+    auto raced = input;
+    raced.bindings.front().stride = 48;
+    const auto raceBefore = HandoverPipelineTotals();
+    const auto createdBefore = mock.pipelineCreateCount;
+    const auto requestRaced = [&] { return RequestCachedPipeline(retiring, State{}, raced, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    Require(requestRaced() && pool.size() == 1, "a request of a new device was not queued");
+    handoverRunningEntered.store(false, std::memory_order_release);
+    handoverReleased.store(false, std::memory_order_release);
+    SetHandoverRunningHookForTest(holdHandoverUntilReleased);
+    auto racingTask = std::move(pool.front());
+    pool.clear();
+    std::atomic<bool> raceRan{false};
+    std::thread racingWorker([&] {
+        racingTask();
+        raceRan.store(true, std::memory_order_release);
+    });
+    if (!waitUntil([] { return handoverRunningEntered.load(std::memory_order_acquire); })) fail("the pool task never passed its claim check");
+    std::atomic<bool> cleared{false};
+    std::thread clearing([&] {
+        ClearCachedPipelines(retiring.device);
+        cleared.store(true, std::memory_order_release);
+    });
+    const bool retired = waitUntil([&] { return !requestRaced(); });
+    const bool clearWaited = !cleared.load(std::memory_order_acquire);
+    handoverReleased.store(true, std::memory_order_release);
+    racingWorker.join();
+    clearing.join();
+    SetHandoverRunningHookForTest(nullptr);
+    Require(retired && pool.empty(), "ClearCachedPipelines did not retire the device of a hand-over task that had passed its claim check");
+    Require(clearWaited, "ClearCachedPipelines returned while a hand-over task that had passed its claim check had not finished");
+    const auto raceAfter = HandoverPipelineTotals();
+    Require(raceRan.load(std::memory_order_acquire) && raceAfter.dropped == raceBefore.dropped + 1 && raceAfter.prebuilt == raceBefore.prebuilt && raceAfter.constructedForRequests == raceBefore.constructedForRequests && mock.pipelineCreateCount == createdBefore, "a hand-over task that passed its claim check before its device was cleared built a pipeline for the cleared device");
+    Require(mock.live == 0, "a hand-over task cleared between its claim check and its build leaked Vulkan objects");
+}
+
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
 // entries keep coming back after their eviction, so the bound doubles and a later pass finds every
 // pipeline resident; a bound set with APS5_PIPELINE_STORE_ENTRIES never moves.
@@ -17243,6 +17663,16 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-cache-off") {
             pipelineDeferredBuildCacheOffTests();
             std::cout << "with the pipeline cache off no pipeline build is reported as deferred\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-requests") {
+            pipelineHandoverRequestTests();
+            std::cout << "hand-over pipeline requests keep their queue slots and refuse a cleared device\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-join") {
+            pipelineHandoverJoinTests();
+            std::cout << "a draw that joins a running hand-over build does not hold the pipeline's key lock while it waits\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-path-failure") {

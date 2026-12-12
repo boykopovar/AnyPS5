@@ -6015,6 +6015,36 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
     return prepared.inputs.result;
 }
 
+bool RequestDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders, const std::function<bool(std::function<void()>)>& submit) {
+    const auto refuse = [](HandoverRefusal reason) {
+        NoteHandoverRefusal(reason);
+        return false;
+    };
+    if (context.descriptorCache == nullptr || shaders.empty() || std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr; })) return refuse(HandoverRefusal::Unready);
+    if (state.stages.tessellationGeometry) return refuse(HandoverRefusal::TessellationGeometry);
+    if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers) return refuse(HandoverRefusal::MeshLayerWindows);
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return !shader.program->stencilReferences.empty(); })) return refuse(HandoverRefusal::StencilReplay);
+    if (state.pixelEarlyZ && PartialSampleMask(state) && DepthStencilTests(state) && SampleMaskAfterEarlyTests(context, state, shaders)) return refuse(HandoverRefusal::EarlyTestsSampleMask);
+    if (std::ranges::any_of(state.colors, [&](const ColorTarget& color) { return AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED; })) return refuse(HandoverRefusal::ProxiedFormat);
+    if (DefersPipelineBuild(shaders)) return refuse(HandoverRefusal::DeferredBuild);
+    try {
+        bool memoized = false;
+        bool hit = false;
+        const auto masked = maskedState(state, CachedFragmentOutputs(context, shaders, state, memoized, hit));
+        VertexInputLayout built;
+        std::shared_ptr<const VertexInputLayout> retained;
+        planVertexInput(context, shaders, built, retained);
+        const auto layouts = DescribeSetLayouts(context, shaders);
+        static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+        const auto resident = [&](const ColorTarget& color) { return color.samples > 1u || (context.detiler != nullptr && (!ColorTileModeIsLinear(color.tileMode) || context.hostImportAlignment != 0u)); };
+        const bool lean = RecordDraws() && context.recorder != nullptr && !drawTransitions && DumpTargetLimit() == 0 && std::ranges::all_of(state.colors, resident);
+        const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        return RequestCachedPipeline(context, masked.has_value() ? *masked : state, retained != nullptr ? *retained : built, layouts.View(), shaders, attachmentLayout, submit);
+    } catch (const std::exception&) {
+        return refuse(HandoverRefusal::Unpredictable);
+    }
+}
+
 std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
     if (context.descriptorCache == nullptr || shaders.empty() || state.stages.tessellationGeometry || DefersPipelineBuild(shaders)) return {};
     if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers) return {};
