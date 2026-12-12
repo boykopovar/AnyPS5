@@ -394,7 +394,7 @@ void CheckGuardPageBoundaries() {
     CheckFinishedSignedOut(req);
 
     auto* const straddleFriendsOpt = reinterpret_cast<FriendsOptParam*>(pageEnd - sizeof(FriendsOptParam) + 1);
-    std::memcpy(straddleFriendsOpt, validFriendsOpt, sizeof(FriendsOptParam) - 1);
+    std::memmove(straddleFriendsOpt, validFriendsOpt, sizeof(FriendsOptParam) - 1);
     errno = 71;
     Require(sceNpTusGetFriendsVariableAAsync(req, 0, 1, 1, outBuf.data(), VARIABLE_ENTRY_SIZE, 1, straddleFriendsOpt) == INVALID_ARGUMENT);
     Require(errno == 71);
@@ -411,7 +411,7 @@ void CheckGuardPageBoundaries() {
     CheckFinishedSignedOut(req);
 
     auto* const straddleTssOpt = reinterpret_cast<TssGetDataOptParam*>(pageEnd - sizeof(TssGetDataOptParam) + 1);
-    std::memcpy(straddleTssOpt, validTssOpt, sizeof(TssGetDataOptParam) - 1);
+    std::memmove(straddleTssOpt, validTssOpt, sizeof(TssGetDataOptParam) - 1);
     errno = 71;
     Require(sceNpTssGetDataAsync(req, 0, status24, sizeof(status24), dataBuf, sizeof(dataBuf), straddleTssOpt) == INVALID_ARGUMENT);
     Require(errno == 71);
