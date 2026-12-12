@@ -55,6 +55,8 @@
 
 #ifdef __linux__
 #include <sys/syscall.h>
+#elif defined(__APPLE__)
+static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
 #else
 static const auto initialThreadId = std::this_thread::get_id();
 #endif
@@ -712,6 +714,15 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
     }
     return {};
 }
+
+#ifdef __APPLE__
+extern "C" void MarkInitialPthread_nid_no_patch() {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    initialThreadId.store(std::this_thread::get_id(), std::memory_order_release);
+    for (const auto& [id, candidate] : registry.threads) candidate->initialThread.store(false, std::memory_order_release);
+}
+#endif
 
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
@@ -1782,9 +1793,12 @@ KernelCpumask APS5_VABI sceKernelGetAvailableCpumask(void) {
 
 int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     if (!thread || !mask) return SCE_KERNEL_ERROR_EINVAL;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
-    const KernelCpumask affinity = thread->affinity.load(std::memory_order_relaxed);
+    KernelCpumask affinity;
+    {
+        auto registered = LockRegisteredGuestThread(thread);
+        if (!registered) return SCE_KERNEL_ERROR_ESRCH;
+        affinity = thread->affinity.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(mask, &affinity, sizeof(affinity))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
@@ -1792,25 +1806,28 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
     if (!thread) return SCE_KERNEL_ERROR_ESRCH;
     if (!name) return SCE_KERNEL_ERROR_EFAULT;
-    auto registered = LockRegisteredGuestThread(thread);
-    if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     char copy[THREAD_NAME_CAPACITY];
     std::size_t length = 0;
     {
+        auto registered = LockRegisteredGuestThread(thread);
+        if (!registered) return SCE_KERNEL_ERROR_ESRCH;
         std::lock_guard lock(thread->nameLock);
         length = std::min<std::size_t>(thread->name.size(), THREAD_NAME_CAPACITY - 1);
         std::memcpy(copy, thread->name.data(), length);
+        copy[length] = '\0';
     }
-    copy[length] = '\0';
     if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
 
 int APS5_VABI scePthreadGetprio(Pthread thread, int* prio) {
     if (!prio) return SCE_KERNEL_ERROR_EINVAL;
-    const auto live = LockLiveGuestThread(thread);
-    if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    const int priority = thread->priority.load(std::memory_order_relaxed);
+    int priority;
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(prio, &priority, sizeof(priority))) return SCE_KERNEL_ERROR_EFAULT;
     return SCE_OK;
 }
@@ -1820,11 +1837,12 @@ int APS5_VABI scePthreadGetthreadid(void) {
 }
 
 int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
     if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
     std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
-        return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    if (name) {
+        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
+            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+    }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     std::lock_guard lock(thread->nameLock);

@@ -305,11 +305,6 @@ int APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void APS5_VABI _ZN6webrtc4rtcp3PliD1Ev_nid_postfix(void*) {}
 
 bool APS5_VABI _ZN6webrtc12AudioEncoder25EnableAudioNetworkAdaptorERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPNS_11RtcEventLogE_nid_postfix(WebRtcAudioEncoder*, const void*, void*) {

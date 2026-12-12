@@ -15,7 +15,8 @@ it ships (sce_module/, sce_modules/ and prx/, Unity's Media/Modules/ and Media/P
 eboot.bin) into a work directory, converts them with relinker --registry, and runs tools/import_audit.py on the
 registries with the unwrapped modules as --modules. A file found by its header rather than a module suffix that is
 not a shared module after unwrapping, such as a dumper's eboot.bin.esbak backup, is skipped with a message. So is
-one the relinker refuses for a ps5-payload-dev SDK syscall stub, such as a payload for the console's ELF loader: the
+one the relinker refuses for a ps5-payload-dev SDK syscall stub, or because it finds no code entry point in it (no
+entry, initializer, export or relocated code pointer), such as a payload for the console's ELF loader: the
 conversion then runs again without it. The dump
 is only read; the source/ and output/ directories of a reused --work directory are emptied first. Exit code: that of import_audit.py, or 2
 when unwrapping or conversion fails."""
@@ -27,7 +28,7 @@ ELF_MAGIC = b"\x7fELF"
 MODULE_MAGICS = (ELF_MAGIC, unwrap_self.SELF_MAGIC.to_bytes(4, "little"),
                  unwrap_self.SELF_MAGIC_KERNEL.to_bytes(4, "little"))
 SHARED_MODULE_TYPES = (3, 0xFE18)
-PAYLOAD_REFUSAL = "it is a ps5-payload-dev SDK syscall stub"
+PAYLOAD_REFUSALS = ("it is a ps5-payload-dev SDK syscall stub", "Code analysis: no code entry points")
 INPUT_PREFIX = "Input: "
 
 
@@ -134,7 +135,7 @@ def audit_directories(directories, source):
 def refused_payload(diagnostic, source):
     lines = diagnostic.splitlines()
     for index, line in enumerate(lines):
-        if index == 0 or not line.startswith(INPUT_PREFIX) or PAYLOAD_REFUSAL not in lines[index - 1]:
+        if index == 0 or not line.startswith(INPUT_PREFIX) or not any(refusal in lines[index - 1] for refusal in PAYLOAD_REFUSALS):
             continue
         refused = Path(line[len(INPUT_PREFIX):].strip())
         if refused.suffix.lower() in MODULE_SUFFIXES:
