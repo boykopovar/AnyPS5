@@ -65,6 +65,7 @@
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <thread>
 #include <climits>
 #include <cstdint>
 #include <cstring>
@@ -158,6 +159,9 @@ struct Socket : KernelSocketPoll::NativeOwner {
     int statusFlags = 0;
     bool receiveShut = false;
     bool sendShut = false;
+    std::atomic<bool> endClosed = false;
+    std::atomic<int> sequencedSends = 0;
+    std::atomic<bool> sendsEnded = false;
     bool localAddressCleared = false;
     bool connectStarted = false;
 #ifdef _WIN32
@@ -673,7 +677,7 @@ void GuestAddress(const sockaddr_storage& native, void* output, std::uint32_t* l
 }
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 namespace {
 void ReleaseSequencedEnd(std::shared_ptr<Socket> released);
 void DisposePassages(const std::shared_ptr<Socket>& released);
@@ -696,6 +700,8 @@ int GuestSockets::Close(int descriptor) {
     ReleaseMarkedNumber(descriptor);
 #ifdef _WIN32
     DisposePassages(released);
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
     ReleaseSequencedEnd(std::move(released));
 #endif
     return 0;
@@ -720,6 +726,8 @@ void GuestSockets::Forget(int descriptor) {
     EqueueDescriptorClosed(descriptor);
 #ifdef _WIN32
     DisposePassages(released);
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
     ReleaseSequencedEnd(std::move(released));
 #endif
 }
@@ -1090,6 +1098,9 @@ int GuestSockets::DuplicateTo(int descriptor, int target) {
 #ifdef _WIN32
     DisposePassages(replaced);
 #endif
+#if defined(_WIN32) || defined(__APPLE__)
+    ReleaseSequencedEnd(std::move(replaced));
+#endif
     return target;
 }
 
@@ -1164,21 +1175,37 @@ void WakeReadWatchers(int descriptor) {
     const auto [first, last] = readWatchers.equal_range(descriptor);
     for (auto entry = first; entry != last; ++entry) GuestSockets::Wake(entry->second);
 }
+#if defined(_WIN32) || defined(__APPLE__)
 #ifdef _WIN32
 constexpr int SequencedHostReceiveBuffer = 1 << 20;
-constexpr int GuestReceiveBuffer = 0x1002;
 constexpr std::uint64_t LongestLoopbackRecord = 65507;
+#else
+constexpr int SequencedHostBuffer = 8 << 20;
+constexpr int GuestSendBuffer = 0x1001;
+bool SequencedHostBuffers(int end) {
+    return ::setsockopt(end, SOL_SOCKET, SO_SNDBUF, &SequencedHostBuffer, sizeof(SequencedHostBuffer)) == 0 &&
+        ::setsockopt(end, SOL_SOCKET, SO_RCVBUF, &SequencedHostBuffer, sizeof(SequencedHostBuffer)) == 0;
+}
+#endif
+constexpr int GuestReceiveBuffer = 0x1002;
 bool DatagramQueued(const Socket& socket);
 bool SequencedPair(const Socket& socket) {
     return socket.family == GuestUnix && socket.type == 5 && !socket.externalPeer;
 }
 bool SequencedPeerGone(const Socket& socket) {
-    return SequencedPair(socket) && socket.peer.expired();
+    if (!SequencedPair(socket)) return false;
+    const auto peer = socket.peer.lock();
+    return !peer || peer->endClosed.load();
+}
+bool SequencedPeerDetached(const Socket& socket) {
+    if (!SequencedPair(socket)) return false;
+    const auto peer = socket.peer.lock();
+    return !peer || peer->sendsEnded.load();
 }
 bool SequencedPeerSendEnded(const Socket& socket) {
     if (!SequencedPair(socket)) return false;
     const auto peer = socket.peer.lock();
-    if (!peer) return true;
+    if (!peer || peer->sendsEnded.load()) return true;
     std::lock_guard lock(peer->modeMutex);
     return peer->sendShut;
 }
@@ -1188,12 +1215,26 @@ void WakeSequencedReaders(const std::shared_ptr<Socket>& socket) {
         WakeReadWatchers(alias);
     }
 }
+void EndSequencedSends(Socket& socket) {
+    if (socket.sendsEnded.exchange(true)) return;
+    if (const auto peer = socket.peer.lock()) WakeSequencedReaders(peer);
+}
+struct SequencedSend {
+    Socket* socket;
+    explicit SequencedSend(Socket& sending) : socket(SequencedPair(sending) ? &sending : nullptr) {
+        if (socket) socket->sequencedSends.fetch_add(1);
+    }
+    ~SequencedSend() {
+        if (socket && socket->sequencedSends.fetch_sub(1) == 1 && socket->endClosed.load()) EndSequencedSends(*socket);
+    }
+    SequencedSend(const SequencedSend&) = delete;
+    SequencedSend& operator=(const SequencedSend&) = delete;
+};
 void ReleaseSequencedEnd(std::shared_ptr<Socket> released) {
     if (!released || !SequencedPair(*released)) return;
-    const auto peer = released->peer.lock();
-    const std::weak_ptr<Socket> end = released;
-    released.reset();
-    if (peer && end.expired()) WakeSequencedReaders(peer);
+    if (!DescriptorsOf(released).empty()) return;
+    released->endClosed.store(true);
+    if (released->sequencedSends.load() == 0) EndSequencedSends(*released);
 }
 int SequencedRoom(Socket& socket, std::uint64_t length, int flags) {
     if (!SequencedPair(socket)) return 0;
@@ -1214,19 +1255,28 @@ int SequencedRoom(Socket& socket, std::uint64_t length, int flags) {
             if (socket.sendShut) return 32;
             capacity = static_cast<std::uint64_t>(GuestSockets::SendBufferSize(socket.options, socket.family, socket.type));
         }
-        if (!peer) return 32;
+        if (!peer || peer->endClosed.load()) return 32;
+#ifdef _WIN32
         if (length > LongestLoopbackRecord) throw std::runtime_error("send: a SOCK_SEQPACKET socketpair record over 65507 bytes is not supported on Windows");
         unsigned long queued = 0;
         if (ioctlsocket(peer->value, FIONREAD, &queued)) return NativeError();
-        if (queued < capacity) return 0;
+#else
+        int queued = 0;
+        if (::ioctl(peer->value, FIONREAD, &queued)) return NativeError();
+#endif
+        if (static_cast<std::uint64_t>(queued) < capacity) return 0;
         if (nonblocking || (timeout != 0 && std::chrono::steady_clock::now() >= deadline)) return 35;
+#ifdef _WIN32
         Sleep(1);
+#else
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
     }
 }
 #endif
 bool ReceiveEnded(Socket& socket) {
     if (ReceiveShut(socket)) return true;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     return SequencedPeerSendEnded(socket) && !DatagramQueued(socket);
 #else
     return false;
@@ -1336,6 +1386,8 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
     }
 #ifdef _WIN32
     const bool watched = receiver >= 0 && ReceiveWouldBlock(socket);
+#elif defined(__APPLE__)
+    const bool watched = receiver >= 0 && SequencedPair(socket);
 #else
     static_cast<void>(receiver);
     constexpr bool watched = false;
@@ -1366,8 +1418,19 @@ int WaitForTransfer(Socket& socket, bool send, int flags, int receiver = -1) {
         if (entries[1].revents != 0) DrainWaker(entries[1].fd);
 #else
         entries[0].events = static_cast<short>(send ? POLLOUT : POLLIN);
+#ifdef __APPLE__
+        if (watched) {
+            entries[1].fd = ThreadWaker().value;
+            entries[1].events = POLLIN;
+            if (milliseconds < 0 || milliseconds > SocketCloseCheckMilliseconds) milliseconds = SocketCloseCheckMilliseconds;
+        }
+        const int ready = ::poll(entries, watched ? 2 : 1, milliseconds);
+        if ((ready < 0 && errno != EINTR) || entries[0].revents != 0) return 0;
+        if (watched && entries[1].revents != 0) DrainWaker(entries[1].fd);
+#else
         const int ready = ::poll(entries, 1, milliseconds);
         if (ready > 0 || (ready < 0 && errno != EINTR)) return 0;
+#endif
 #endif
     }
 }
@@ -1644,11 +1707,20 @@ int NativePair(int type, NativeSocket (&pair)[2]) {
 #else
 int NativePair(int type, NativeSocket (&pair)[2]) {
 #ifdef __APPLE__
-    if (type == 5) throw std::runtime_error("socketpair: SOCK_SEQPACKET is not supported on macOS");
-#endif
+    const int nativeType = type == 1 ? SOCK_STREAM : SOCK_DGRAM;
+#else
     const int nativeType = type == 1 ? SOCK_STREAM : type == 2 ? SOCK_DGRAM : SOCK_SEQPACKET;
+#endif
     int native[2];
     if (::socketpair(AF_UNIX, nativeType, 0, native)) return NativeError();
+#ifdef __APPLE__
+    if (type == 5 && (!SequencedHostBuffers(native[0]) || !SequencedHostBuffers(native[1]))) {
+        const int error = NativeError();
+        ::close(native[0]);
+        ::close(native[1]);
+        return error;
+    }
+#endif
     pair[0] = native[0];
     pair[1] = native[1];
     return 0;
@@ -1677,6 +1749,11 @@ bool DatagramQueued(const Socket& socket) {
     FD_SET(socket.value, &readable);
     timeval none{};
     return ::select(0, &readable, nullptr, nullptr, &none) > 0;
+}
+#elif defined(__APPLE__)
+bool DatagramQueued(const Socket& socket) {
+    char byte;
+    return ::recv(socket.value, &byte, 1, MSG_PEEK | MSG_DONTWAIT) >= 0;
 }
 #endif
 int UnnamedAddress(void* address, std::uint32_t* length) {
@@ -2046,8 +2123,8 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         if (events & NativeWritable) revents = static_cast<short>(revents | KernelSocketPoll::Writable);
         if (events & (POLLERR | POLLNVAL)) revents = static_cast<short>(revents | KernelSocketPoll::Error);
         if (events & POLLHUP) revents = static_cast<short>(revents | KernelSocketPoll::HangUp);
-#ifdef _WIN32
-        if (SequencedPeerGone(*held[static_cast<std::size_t>(index)])) revents = static_cast<short>(revents | KernelSocketPoll::HangUp);
+#if defined(_WIN32) || defined(__APPLE__)
+        if (SequencedPeerDetached(*held[static_cast<std::size_t>(index)])) revents = static_cast<short>(revents | KernelSocketPoll::HangUp);
 #endif
         entries[index].revents = revents;
         if (revents != 0) ++ready;
@@ -2257,6 +2334,9 @@ int APS5_VABI setsockopt_nid_postfix(int descriptor, int level, int option,
 #ifdef _WIN32
     if (error == 0 && level == 0xffff && option == GuestReceiveBuffer && SequencedPair(*socket) &&
         setsockopt(socket->value, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&SequencedHostReceiveBuffer), sizeof(SequencedHostReceiveBuffer)))
+        return Fail(NativeError());
+#elif defined(__APPLE__)
+    if (error == 0 && level == 0xffff && (option == GuestReceiveBuffer || option == GuestSendBuffer) && SequencedPair(*socket) && !SequencedHostBuffers(socket->value))
         return Fail(NativeError());
 #endif
     return error == 0 ? 0 : Fail(error);
@@ -2630,6 +2710,9 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     sender = Lookup(descriptor);
     const auto socket = sender;
     if (!socket) return -1;
+#if defined(_WIN32) || defined(__APPLE__)
+    const SequencedSend sending(*socket);
+#endif
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
     if (SendBeforeConnect(*socket)) return Fail(57);
@@ -2637,6 +2720,8 @@ static std::int64_t SendWithoutSignal(int descriptor, const void* buffer, std::u
     if (!buffer && length) return Fail(14);
 #ifdef _WIN32
     if (socket->type == 1 && PairPeerGone(*socket)) return Fail(32);
+    if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
+#elif defined(__APPLE__)
     if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
 #endif
     if (const int waited = WaitForTransfer(*socket, true, flags)) return Fail(waited);
@@ -2768,10 +2853,12 @@ int APS5_VABI shutdown_nid_postfix(int descriptor, int how) {
             WakeReadWatchers(alias);
         }
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (how != 0 && SequencedPair(*socket)) {
         if (const auto peer = socket->peer.lock()) WakeSequencedReaders(peer);
     }
+#endif
+#ifdef _WIN32
     if (how != 1 && Ledgered(*socket)) DiscardPassages(*socket);
 #endif
     return unconnected ? Fail(57) : 0;
@@ -2918,6 +3005,9 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     sender = Lookup(descriptor);
     const auto socket = sender;
     if (!socket) return -1;
+#if defined(_WIN32) || defined(__APPLE__)
+    const SequencedSend sending(*socket);
+#endif
     if ((flags & ~GuestSendFlags) != 0) return Fail(45);
     if (length > INT_MAX) return Fail(40);
     if (!address && SendBeforeConnect(*socket)) return Fail(57);
@@ -2933,7 +3023,7 @@ static std::int64_t SendToWithoutSignal(int descriptor, const void* buffer, std:
     }
     const bool paired = address && socket->family == GuestUnix && (socket->type != 2 || sendShut || !socket->peer.expired());
     if (paired && socket->type == 2 && !sendShut) return Fail(56);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (const int refused = SequencedRoom(*socket, length, flags)) return Fail(refused);
 #endif
     if (const int waited = WaitForTransfer(*socket, true, flags)) return Fail(waited);
@@ -3122,6 +3212,9 @@ int PassedDescriptors(const GuestMsghdr& message, std::vector<int>& descriptors,
 static bool ReadGuest(void* destination, const void* source, std::size_t bytes);
 std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector<char>& data, int flags) {
     constexpr std::size_t MostControlBytes = 2048;
+#if defined(_WIN32) || defined(__APPLE__)
+    const SequencedSend sending(socket);
+#endif
     if (message.controlLength < 12 || message.controlLength > MostControlBytes) return Fail(22);
     std::vector<unsigned char> controlCopy(message.controlLength);
     if (!ReadGuest(controlCopy.data(), message.control, controlCopy.size())) return Fail(14);
@@ -3146,6 +3239,9 @@ std::int64_t SendPassing(Socket& socket, const GuestMsghdr& message, std::vector
     CloseHeld(held);
     return Fail(error);
 #else
+#ifdef __APPLE__
+    if (const int refused = SequencedRoom(socket, data.size(), flags)) return Fail(refused);
+#endif
     if (const int waited = WaitForTransfer(socket, true, flags)) return Fail(waited);
     iovec vector{data.data(), data.size()};
     msghdr host{};
@@ -3462,7 +3558,7 @@ std::int64_t APS5_VABI recvmsg_nid_postfix(int descriptor, GuestMsghdr* message,
             if (pending > 0) return Fail(14);
         }
 #ifndef _WIN32
-        if (passing) {
+        if (passing && !shut) {
             std::vector<char> control(CMSG_SPACE(MostPassedDescriptors * sizeof(int)));
             iovec vector{buffer.data(), buffer.size()};
             msghdr host{};
@@ -3891,10 +3987,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 receiveShut = socket->receiveShut;
                 sendShut = socket->sendShut;
             }
-#ifdef _WIN32
-            const bool peerGone = SequencedPeerGone(*socket);
-            receiveShut = receiveShut || peerGone || ReceiveEnded(*socket);
-            sendShut = sendShut || peerGone;
+#if defined(_WIN32) || defined(__APPLE__)
+            receiveShut = receiveShut || SequencedPeerDetached(*socket) || ReceiveEnded(*socket);
+            sendShut = sendShut || SequencedPeerGone(*socket);
 #endif
             refresh(index, receiveShut, sendShut);
         }
