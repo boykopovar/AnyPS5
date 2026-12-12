@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #endif
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -297,7 +299,6 @@ Outcome JoinRetiresResidentDirectImports() {
     Require(type(at(0)) == MEM_PRIVATE && type(at(1)) == MEM_MAPPED, "the resident join block does not hold a resident run beside a shared view");
     GuestAllocations::Mutation().Add(at(0), piece, true, true, true);
     GuestAllocations::Mutation().Add(at(1), piece, true, true, true);
-    GuestBlock scratch(BlockBytes);
     {
         auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "resident join test lost its Vulkan device");
@@ -320,10 +321,18 @@ Outcome JoinRetiresResidentDirectImports() {
                     Require(Graphics::HostImportFor(context, address(0), ProbeBytes, Graphics::ImportRequester::Build) == nullptr, what + ": a direct import was made again over the resident run the join waits for");
                 }
             }
-            for (unsigned int round = 0; retires && joined == nullptr && round < 3; ++round) {
-                Require(Fill(*device, scratch.Address()), what + ": the scratch fill failed");
-                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-                joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+            if (retires && joined == nullptr) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                unsigned int lookups = 0;
+                while (joined == nullptr && std::chrono::steady_clock::now() < deadline) {
+                    ++lookups;
+                    {
+                        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                        joined = Graphics::HostImportJoinedFor(context, address(0), 2 * piece);
+                    }
+                    if (joined == nullptr) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                Require(joined != nullptr, what + ": the join was not made within 5 s of lookups in later GPU holds, with nothing submitted since the retire (" + std::to_string(lookups) + " lookups)");
             }
             if (retires) {
                 Require(joined != nullptr && joined->base == address(0) && joined->bytes == 2 * piece && joined->alias != nullptr, what + ": the join was not made once the retired direct import was released");
