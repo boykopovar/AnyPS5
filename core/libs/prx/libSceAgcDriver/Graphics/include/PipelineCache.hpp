@@ -90,8 +90,8 @@ struct PipelineCacheTestAccess {
     static std::chrono::seconds SaveInterval(std::uint64_t lastSaveBytes) {
         return PipelineCache::SaveInterval(lastSaveBytes);
     }
-    static std::chrono::seconds NextSave(const PipelineCache& cache) {
-        return PipelineCache::SaveInterval(cache.copiedBytes.load(std::memory_order_relaxed));
+    static std::uint64_t LastSaveBytes(const PipelineCache& cache) {
+        return cache.copiedBytes.load(std::memory_order_relaxed);
     }
     static bool HasHeader(const PipelineCache& cache) {
         return cache.readHeader().has_value();
