@@ -5514,7 +5514,7 @@ struct HiZSymbol {
     bool operator==(const HiZSymbol&) const = default;
 };
 
-std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::size_t userWords, std::uint32_t groupWidth) {
+std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::size_t userWords, std::uint32_t groupWidth, bool wave64) {
     constexpr std::uint32_t Whole = 1u;
     constexpr std::uint32_t KeepLow12 = 2u;
     constexpr std::size_t MaxWords = 96u;
@@ -5562,6 +5562,10 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
         default: return false;
         }
     };
+    const auto writeMask = [&](const ShaderRecompiler::RdnaOperand& operand, HiZSymbol value) {
+        if (wave64 && operand.kind == ShaderRecompiler::RdnaOperandKind::ScalarRegister && (operand.reg & 1u) != 0u) return false;
+        return write(operand, value, wave64);
+    };
     const auto either = [](HiZSymbol a, HiZSymbol b, auto&& test) { return test(a, b) ? std::optional{std::pair{a, b}} : test(b, a) ? std::optional{std::pair{b, a}} : std::nullopt; };
     std::uint32_t word = 0;
     try {
@@ -5587,7 +5591,7 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
                 skipTarget = instruction.branchTarget;
                 break;
             case Op::VLshlAddU32: {
-                if (count != 3u || read(instruction.source0).kind != HiZValue::GroupId || read(instruction.source1) != HiZSymbol{HiZValue::Constant, static_cast<std::uint32_t>(std::countr_zero(groupWidth))} || read(instruction.source2).kind != HiZValue::ThreadId) return std::nullopt;
+                if (count != 3u || exec.kind != HiZValue::AllLanes || read(instruction.source0).kind != HiZValue::GroupId || read(instruction.source1) != HiZSymbol{HiZValue::Constant, static_cast<std::uint32_t>(std::countr_zero(groupWidth))} || read(instruction.source2).kind != HiZValue::ThreadId) return std::nullopt;
                 if (!write(instruction.destination, {HiZValue::Index}, false)) return std::nullopt;
                 break;
             }
@@ -5634,12 +5638,12 @@ std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::
             }
             case Op::VCmpEqU32: {
                 const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a == HiZSymbol{HiZValue::Constant, 0u} && b.kind == HiZValue::LowBits; });
-                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::Cleared, pair->second.value}, false)) return std::nullopt;
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !writeMask(instruction.destination, {HiZValue::Cleared, pair->second.value})) return std::nullopt;
                 break;
             }
             case Op::VCmpNeU32: {
                 const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a.kind == HiZValue::Patched && b == HiZSymbol{HiZValue::Loaded, a.value}; });
-                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::Changed, 1u << pair->first.value, pair->first.form}, false)) return std::nullopt;
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !writeMask(instruction.destination, {HiZValue::Changed, 1u << pair->first.value, pair->first.form})) return std::nullopt;
                 break;
             }
             case Op::VCndmaskB32: {
@@ -5700,7 +5704,7 @@ std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const st
     const std::uint64_t threads = (packet[4] & 0x20u) != 0u ? packet[1] : static_cast<std::uint64_t>(packet[1]) * 32u;
     const auto records = std::min<std::uint64_t>(threads, userData[2]);
     if (address == 0u || (address & 3u) != 0u || records == 0u || records > 0x400000u) return std::nullopt;
-    const auto keepLow12 = htileHiZPatchForm(code, userData.size(), compute.numThreads[0]);
+    const auto keepLow12 = htileHiZPatchForm(code, userData.size(), compute.numThreads[0], (packet[4] & 0x8000u) == 0u);
     if (!keepLow12) return std::nullopt;
     auto& counters = hiZPatchCounters();
     counters.matched.fetch_add(1u, std::memory_order_relaxed);

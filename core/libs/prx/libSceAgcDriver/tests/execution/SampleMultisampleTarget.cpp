@@ -1546,6 +1546,23 @@ void HtileHiZPatchWholeWord(AgcDriver::VulkanDevice& device) {
     narrowed[35] = 0x88fe6a7eu;
     narrowed.insert(narrowed.begin() + 27, 0xbe8e2404u);
     Require(!MatchHtileClearedHiZPatch(narrowed, userData, compute, packet, 0u), "a kernel that compares words after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
+    const std::array<std::uint32_t, 5> wave32Packet{packet[0], packet[1], packet[2], packet[3], packet[4] | 0x8000u};
+    const auto indexAround = [](std::initializer_list<std::uint32_t> narrowing) {
+        std::vector<std::uint32_t> code(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+        code[38] = 0x8000040cu;
+        code[35] = 0x88fe6a7eu;
+        code.insert(code.begin() + 35, narrowing);
+        code.insert(code.begin() + 1, 0x7e1a0300u);
+        return code;
+    };
+    Require(MatchHtileClearedHiZPatch(indexAround({0xd746000cu, 0x04350a05u, 0xbe8e2404u}), userData, compute, wave32Packet, 0u).has_value(), "a kernel that computes its store index on every lane and then narrows exec was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(indexAround({0xbe8e2404u, 0xd746000cu, 0x04350a05u}), userData, compute, wave32Packet, 0u), "a kernel that computes its store index after narrowing exec to the lanes where one word changed was recognized as the HTILE Hi-Z patch");
+    std::vector<std::uint32_t> halfMask(HtileHiZWholeWordCode.begin(), HtileHiZWholeWordCode.end());
+    halfMask[29] = 0x06068405u;
+    halfMask[33] = 0x886a6a05u;
+    halfMask.insert(halfMask.begin() + 27, 0x88050404u);
+    Require(MatchHtileClearedHiZPatch(halfMask, userData, compute, wave32Packet, 0u).has_value(), "a wave32 kernel that keeps one word's changed lanes in the next register before comparing another word was not recognized as the HTILE Hi-Z patch");
+    Require(!MatchHtileClearedHiZPatch(halfMask, userData, compute, packet, 0u), "a wave64 kernel that reads the high half of a compare mask as another word's changed lanes was recognized as the HTILE Hi-Z patch");
     std::puts("the whole-word HTILE Hi-Z patch kernel replaces cleared tiles only and is recognized by what it stores, not by its registers");
 }
 
