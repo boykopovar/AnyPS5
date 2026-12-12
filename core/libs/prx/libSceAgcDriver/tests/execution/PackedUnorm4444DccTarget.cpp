@@ -471,7 +471,8 @@ std::uint32_t PartialWriteTests(AgcDriver::VulkanDevice& device, Block& block, B
             const auto before = FillUnderKeys(block, keys, item, swap, ++seed);
             auto color = DecodeTarget(block, keys, swap);
             color.partialWriteMask = AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 0x5u);
-            const auto mask = color.partialWriteMask;
+            const std::uint32_t mask = swap < 2u ? 0x0f0fu : 0xf0f0u;
+            Require(color.partialWriteMask == mask, "red and blue of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not map to the nibbles of mask " + (swap < 2u ? "0x0f0f" : "0xf0f0"));
             Draw(device, color, Float32Export, distinctChannels);
             const std::string what = std::string("a partial write of red and blue into a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under " + item.code + " DCC keys";
             const auto stored = ReadBack(device, block);
@@ -540,6 +541,11 @@ int main(int argc, char** argv) {
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
         constexpr std::array<float, 4> blendedChannels{1.25f, 0.2f, 7.0f / 15.0f, 0.6f};
         const auto blendedProgram = Float32Program(blendedChannels);
+        for (const auto& [capability, feature] : {std::pair{spv::CapabilityFragmentShaderPixelInterlockEXT, "fragmentShaderPixelInterlock"}, std::pair{spv::CapabilityStorageImageReadWithoutFormat, "shaderStorageImageReadWithoutFormat"}}) {
+            if (TargetHasCapability(device->Target(), capability)) continue;
+            std::printf("DCC 4_4_4_4 unorm color target tests passed; the blends and partial writes, which merge through pixel interlock, were skipped: the device lacks %s (the pending key fill cases are the --pending-key-fill entry)\n", feature);
+            return 0;
+        }
         if (std::getenv("APS5_NO_RESIDENT_TARGETS") != nullptr) {
             NonResidentBlendRefusal(*device, alphaHigh, alphaHighKeys, blendedProgram);
             std::puts("DCC 4_4_4_4 unorm color target tests passed; a blend into a non-resident target was refused (the pending key fill cases are the --pending-key-fill entry)");
