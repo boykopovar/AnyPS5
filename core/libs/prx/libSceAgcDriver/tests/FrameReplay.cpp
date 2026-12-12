@@ -1013,7 +1013,7 @@ void testNativeDepthPasses(const std::filesystem::path& tool, std::size_t repeat
     check(sampled != 0u && changed != 0u, "native window did not observe captured depth and then mutate its sampled pixels");
     std::vector<std::byte> expected(Bytes);
     std::memcpy(expected.data(), before, Bytes);
-    const auto nativeSnapshots = AgcDriver::ReadNativeDepthCapture(capture / AgcDriver::NativeDepthCaptureName);
+    const auto nativeSnapshots = AgcDriver::ReadNativeDepthCapture(capture / AgcDriver::FrameCaptureWriter::DepthName);
     check(nativeSnapshots.size() == 1u && nativeSnapshots.front().target.address == native.address && nativeSnapshots.front().target.format == VK_FORMAT_D32_SFLOAT && nativeSnapshots.front().target.depthSwizzle == 0u && nativeSnapshots.front().target.samples == 1u && nativeSnapshots.front().depth.size() == CopyTexels * sizeof(float), "native recorder did not capture the single GPU-only depth plane");
     for (std::size_t offset = 0u; offset < nativeSnapshots.front().depth.size(); offset += sizeof(float)) {
         float value = 0.0f;

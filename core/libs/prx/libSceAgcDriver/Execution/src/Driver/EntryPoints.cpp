@@ -162,7 +162,7 @@ extern "C" void AgcDriverTracePresent_nid_postfix(std::uint32_t width, std::uint
 
 extern "C" std::size_t AgcDriverRestoreNativeDepthCapture_nid_no_patch(const char* directory) {
     if (directory == nullptr) throw std::invalid_argument("native depth capture: null capture directory");
-    const auto snapshots = AgcDriver::ReadNativeDepthCapture(std::filesystem::path(directory) / AgcDriver::NativeDepthCaptureName);
+    const auto snapshots = AgcDriver::ReadNativeDepthCapture(std::filesystem::path(directory) / AgcDriver::FrameCaptureWriter::DepthName);
     if (!snapshots.empty()) AgcDriver::DriverDetail::Driver::Get().RestoreNativeDepth(snapshots);
     return snapshots.size();
 }

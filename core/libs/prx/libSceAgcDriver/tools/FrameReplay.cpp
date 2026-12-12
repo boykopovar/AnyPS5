@@ -1873,7 +1873,7 @@ int run(const Options& options) {
     AgcDriverTrackRewindTails_nid_postfix();
     auto skipped = restoreMemory(reader);
     auto resetSince = options.repeat > 1 ? watchBaseline(reader, skipped) : 0;
-    const auto nativeDepthPath = options.directory / AgcDriver::NativeDepthCaptureName;
+    const auto nativeDepthPath = options.directory / AgcDriver::FrameCaptureWriter::DepthName;
     const bool hasNativeDepth = std::filesystem::exists(nativeDepthPath);
     const auto nativeDepth = AgcDriver::ReadNativeDepthCapture(nativeDepthPath);
     const auto nativeDepthSurfaces = nativeDepth.size();
