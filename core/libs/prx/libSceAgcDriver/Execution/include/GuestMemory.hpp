@@ -258,6 +258,7 @@ public:
     std::uint32_t Waiters() const { return waiters.load(std::memory_order_relaxed); }
 
 private:
+    friend void GpuMutexMonitorLoop();
     void enter();
     void block();
     bool tryEnter();
@@ -268,6 +269,13 @@ private:
     // reads the owner just to see that it is not itself.
     std::atomic<const void*> owner{nullptr};
     std::uint32_t depth = 0;
+    // Always-on contention diagnostic: the holder's identity at its outermost acquisition,
+    // read by waiters that have blocked for longer than the warning threshold.
+    std::atomic<std::int64_t> holdStartNs{0};
+    std::atomic<std::uint32_t> holderTag{0xffffffffu};
+    std::atomic<std::uint8_t> holdSiteTag{0};
+    std::atomic<std::uint64_t> holdEpisode{0};
+    std::atomic<std::uint64_t> warnedEpisode{0};
 };
 GpuMutexType& GpuMutex();
 std::function<bool()> YieldToGpuMutexWaiters(std::function<bool()> stop);
