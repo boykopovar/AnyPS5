@@ -754,7 +754,11 @@ std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
     return Queue0().drainRequests[std::min<std::uint32_t>(opcode, 0x100)].load(std::memory_order_relaxed);
 }
 
-bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
+void DrawPipeline::NoteHeldStore() {
+    heldReadHits.Add(1);
+}
+
+bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes, bool* running) {
     static const bool unordered = std::getenv("APS5_NO_QUEUED_DRAW_READ_ORDER") != nullptr;
     if (bytes == 0 || unordered) return false;
     const auto end = address + bytes;
@@ -765,7 +769,8 @@ bool DrawPipeline::HeldReads(std::uint64_t address, std::size_t bytes) {
     for (const auto& item : pipeline.items) {
         for (const auto& [begin, limit] : item.reads) {
             if (address >= limit || begin >= end) continue;
-            heldReadHits.Add(1);
+            if (running != nullptr) *running = runningOnCommitter;
+            else heldReadHits.Add(1);
             return true;
         }
         if (runningOnCommitter) break;

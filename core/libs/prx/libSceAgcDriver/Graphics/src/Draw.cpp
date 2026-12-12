@@ -1464,13 +1464,22 @@ ResourceCache::Key DrawResourceKey(const Context& context, std::span<const Compi
     return key;
 }
 
-// The alias checks the build makes for every guest buffer descriptor (ShaderResources::
-// addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
-// another draw's render target and index buffer. The same conditions and messages, so a draw that
-// would have failed its build fails its hit.
-void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
-    const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
-    const auto targetAddress = target.MemoryAddress();
+namespace {
+
+template<typename TTargets, typename TResident, typename TWork>
+decltype(auto) WithBoundTargets(const TTargets& targets, TResident resident, TWork&& work) {
+    InlineList<const StorageTexture*, 8> bound;
+    for (const auto& target : targets) {
+        if (const auto* texture = resident(target); texture != nullptr) bound.EmplaceBack(texture);
+    }
+    const StorageTexture::BoundTargetsScope scope(bound.Span());
+    return work();
+}
+
+}
+
+template<typename TVisit>
+void VisitGuestBuffers(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, TVisit&& visit) {
     for (const auto& shader : shaders) {
         for (const auto& binding : shader.program->bindings) {
             if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
@@ -1479,16 +1488,42 @@ void CheckBufferAliases(std::span<const CompiledShader> shaders, const ColorTarg
                 const ShaderRecompiler::ShaderBufferResource descriptor{{words[offset], words[offset + 1], words[offset + 2], words[offset + 3]}};
                 const auto address = descriptor.Base48();
                 const bool indexed = descriptor.Type() == 3u;
-                auto size = indexed ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
+                auto size = resources.GuestBufferBytes(std::span<const std::uint32_t>(words).subspan(offset, 4));
                 if (size == 0 || address == 0) continue;
                 const auto element = offset / 4;
                 const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
                 if (!written) size = ShaderResources::BytesUpToTarget(address, size, indexed ? 0u : descriptor.Stride(), &target);
-                Require(!overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the render target");
-                Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
+                visit(address, size, written, binding, static_cast<std::uint32_t>(element));
             }
         }
     }
+}
+
+// The alias checks the build makes for every guest buffer descriptor (ShaderResources::
+// addGuestBuffer), repeated for a cached build whose own checks compared the buffers against
+// another draw's render target and index buffer. The same conditions and messages, so a draw that
+// would have failed its build fails its hit.
+void CheckBufferAliases(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target, std::uint64_t indexAddress, std::uint64_t indexBytes) {
+    const auto overlap = [](std::uint64_t first, std::uint64_t firstSize, std::uint64_t second, std::uint64_t secondSize) { return first < second + secondSize && second < first + firstSize; };
+    const auto targetAddress = target.MemoryAddress();
+    static const bool allWritten = std::getenv("APS5_ALL_BUFFERS_WRITTEN") != nullptr;
+    VisitGuestBuffers(resources, shaders, target, [&](std::uint64_t address, std::uint64_t size, bool written, const ShaderRecompiler::DescriptorBinding&, std::uint32_t) {
+        Require(!(written || allWritten) || !overlap(address, size, targetAddress, target.bytes), "writable shader buffer aliases the render target");
+        Require(target.samples == 1 || !overlap(address, size, targetAddress, target.bytes), "shader buffer aliases the multisampled render target");
+        Require(!overlap(address, size, targetAddress, target.bytes) || !UnstoredResultsOverTarget(targetAddress, target.bytes), "shader buffer reads the render target while another image's results over it are not stored");
+        Require(!written || !overlap(address, size, indexAddress, indexBytes), "writable shader buffer aliases the index buffer");
+    });
+}
+
+void RequireTargetReadsStored(const ShaderResources& resources, std::span<const CompiledShader> shaders, const ColorTarget& target) {
+    const auto targetAddress = target.MemoryAddress();
+    const auto targetEnd = targetAddress + target.bytes;
+    if (!StorageTexture::FlushingResultsInside(targetAddress, static_cast<std::size_t>(target.bytes))) return;
+    VisitGuestBuffers(resources, shaders, target, [&](std::uint64_t address, std::uint64_t size, bool written, const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element) {
+        const auto first = std::max(address, targetAddress);
+        const auto last = std::min(address + ShaderResources::BoundReadBytes(binding, element, size, written), targetEnd);
+        Require(first >= last || !StorageTexture::FlushingResultsInside(first, static_cast<std::size_t>(last - first)), "shader buffer reads the render target while another thread's flush holds results there");
+    });
 }
 
 }
@@ -3032,7 +3067,7 @@ ResolvedResources resolveDrawResources(const Context& context, const State& stat
             std::optional<std::vector<ShaderResources::MovedBuffer>> moved;
             if (valid && recorder != nullptr) moved = cached->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
             if (moved.has_value()) {
-                if (trimKey) CheckBufferAliases(shaders, state.color, draw.indexAddress, indexBytes);
+                CheckBufferAliases(*cached, shaders, state.color, draw.indexAddress, indexBytes);
                 if (counted && verifyAddressDrawReuse()) verifyServedSpace(context, state, draw, shaders, snapshots, indexBytes, *cached);
                 static_cast<void>(heldSpace.release());
                 resolved.resources = std::move(cached);
@@ -3816,6 +3851,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     static_cast<void>(StorageTexture::StoreDrawnLinearTouching("draw access", [&](std::uint64_t begin, std::uint64_t end) { return std::any_of(passReads.begin(), passReads.end(), [&](const auto& read) { return read.first < end && begin < read.second; }) || resources.WritesOverlap(begin, static_cast<std::size_t>(end - begin)); }, unknownMemory));
     const auto drawUse = resources.BeginDrawUse(*recorder, false);
     const auto drawBindings = resources.PrepareDrawBindings(*recorder, record.moved, false, drawUse != nullptr ? drawUse->record.get() : nullptr);
+    RequireTargetReadsStored(resources, shaders, state.color);
     static const bool addressReadPasses = std::getenv("APS5_NO_ADDRESS_READ_PASSES") == nullptr;
     const bool readOnlyBda = addressReadPasses && resources.BdaReadOnly();
     outcome.addressDraw = addressBased;
@@ -5095,7 +5131,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     auto* recorder = prepared.recorder = Recorder::Active();
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
-    resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
+    resolved = WithBoundTargets(targets, [](const TargetBinding& binding) { return binding.resident.get(); }, [&] { return resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer); });
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
         const auto stop = stopAfterResolve.exchange(0, std::memory_order_relaxed);
         if (stop == 1) return false;
@@ -5299,7 +5335,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies() || rebasedTemplate)) {
         if (rebasedTemplate && contentKey != nullptr) SharedResourceCache().Remove(*contentKey, resolved.resources.get());
         if (resolved.resources->SpaceReuse()) static_cast<void>(resolved.resources->ReleaseSpace());
-        resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
+        resolved.resources = WithBoundTargets(targets, [](const TargetBinding& binding) { return binding.resident.get(); }, [&] { return std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots); });
         resolved.moved.clear();
     }
     if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
@@ -6153,7 +6189,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     }
     Require(resources->Reusable(), "draw recipe over a non-reusable template");
     const auto proofStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool proved = resources->ProveCurrent(shaders, &result.proof);
+    const auto resident = [](const std::shared_ptr<StorageTexture>& target) { return target.get(); };
+    const bool proved = WithBoundTargets(targets.Span(), resident, [&] { return resources->ProveCurrent(shaders, &result.proof); });
     if (profile) result.proofUs = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - proofStart).count();
     if (!proved) {
         SharedResourceCache().Remove(recipe.key, resources.get());
@@ -6172,7 +6209,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         }
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
-    CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes);
+    WithBoundTargets(targets.Span(), resident, [&] { CheckBufferAliases(*resources, shaders, state.color, draw.indexAddress, inputs.indexBytes); });
     if (recipe.hasDepth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);

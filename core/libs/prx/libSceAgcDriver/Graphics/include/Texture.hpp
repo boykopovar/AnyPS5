@@ -421,6 +421,7 @@ public:
     // any of the [begin, end) ranges: one acquisition of the registry's mutex.
     static bool AnyPendingOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyPendingInside(std::uint64_t address, std::size_t bytes, const StorageTexture* except);
+    static bool FlushingResultsInside(std::uint64_t address, std::size_t bytes);
     static void AppendPendingRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
     static bool AnyPendingUnitsOverlap(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
     static bool AnyLiveOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges);
@@ -612,6 +613,17 @@ public:
     private:
         const OverwriteClaim* previous;
     };
+    static std::span<const StorageTexture* const>& BoundTargets();
+    class BoundTargetsScope {
+    public:
+        explicit BoundTargetsScope(std::span<const StorageTexture* const> bound) : previous(std::exchange(BoundTargets(), bound)) {}
+        ~BoundTargetsScope() { BoundTargets() = previous; }
+        BoundTargetsScope(const BoundTargetsScope&) = delete;
+        BoundTargetsScope& operator=(const BoundTargetsScope&) = delete;
+
+    private:
+        std::span<const StorageTexture* const> previous;
+    };
     static std::size_t DiscardPendingCovered(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, const StorageTexture* self);
     // A fill of the whole surface (`layer` WholeImage) or of one array layer with the 16-byte
     // `pattern`, done as a GPU clear of the image instead of a store into guest memory: the
@@ -703,6 +715,7 @@ public:
     bool AnyLayerPending() const;
 
 private:
+    static bool flushSelected(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device, std::span<const StorageTexture* const> boundOnly);
     std::atomic<std::uint64_t> provedEpoch{0};
     std::atomic<std::uint64_t> provedProof{0};
     std::atomic<std::uint64_t> provedPending{0};
