@@ -1,5 +1,9 @@
 #include <relinker/output/CallRegistryWriter.hpp>
 #include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
 
 namespace Relinker {
 
@@ -149,6 +153,58 @@ std::string CallRegistryWriter::WriteModuleImports(const std::vector<CallRegistr
         out.push_back('\n');
     }
 
+    out += "]\n";
+    return out;
+}
+
+std::string CallRegistryWriter::WriteHookTable(const std::vector<CallRegistryEntry>& entries) {
+    struct Hook {
+        std::vector<FileByteOffset> targetOffsets;
+        std::set<FileByteOffset> callSites;
+        bool callSitesResolved = true;
+        bool weak = false;
+    };
+    std::map<std::pair<std::string, std::string>, Hook> hooks;
+    for (const auto& e : entries) {
+        Hook& hook = hooks[{e.Nid, e.Library}];
+        hook.targetOffsets.push_back(e.TargetOffset);
+        hook.callSites.insert(e.CallSites.begin(), e.CallSites.end());
+        hook.callSitesResolved = hook.callSitesResolved && e.CallSitesResolved;
+        hook.weak = hook.weak || e.Weak;
+    }
+
+    std::string out;
+    out += "[\n";
+    std::size_t index = 0;
+    for (const auto& [key, hook] : hooks) {
+        out += "  {\n";
+        out += "    \"hook\": ";
+        out += std::to_string(index);
+        out += ",\n    \"nid\": ";
+        _appendJsonString(out, key.first);
+        out += ",\n    \"library\": ";
+        _appendJsonString(out, key.second);
+        out += ",\n    \"targetOffsets\": [";
+        for (std::size_t j = 0; j < hook.targetOffsets.size(); ++j) {
+            if (j > 0) out += ", ";
+            _appendHexOffset(out, hook.targetOffsets[j]);
+        }
+        out += "],\n    \"callSites\": [";
+        bool first = true;
+        for (const FileByteOffset site : hook.callSites) {
+            if (!first) out += ", ";
+            _appendHexOffset(out, site);
+            first = false;
+        }
+        out += "],\n    \"callSitesResolved\": ";
+        out += hook.callSitesResolved ? "true" : "false";
+        out += ",\n    \"weak\": ";
+        out += hook.weak ? "true" : "false";
+        out += "\n  }";
+        ++index;
+        if (index < hooks.size()) out += ",";
+        out += "\n";
+    }
     out += "]\n";
     return out;
 }
