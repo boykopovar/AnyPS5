@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostStall.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -1201,6 +1202,9 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         PipelineLibraryKeys keys;
         narrowLibraryKeys = narrowLibraryKeysNow();
         const auto libraryPath = libraryKeys(keys, context, state, vertexInput, resources, shaders, narrowLibraryKeys);
+        for (const auto& stage : shaders) {
+            if (stage.program->spirv.Mapped()) static_cast<void>(ReleaseFileBackedPages(std::as_bytes(stage.program->spirv.Words())));
+        }
         libraries = libraryPath == PipelineLibraryPath::Library;
         std::vector<VkDynamicState> dynamicStates{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         if (state.stencilReplayReference && !staticDiscard) dynamicStates.push_back(VK_DYNAMIC_STATE_STENCIL_REFERENCE);

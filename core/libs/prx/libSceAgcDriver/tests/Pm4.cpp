@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/FileBackedPages.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libc/include/FailureReport.hpp"
@@ -33,7 +34,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -45,10 +48,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include <fcntl.h>
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -3345,6 +3350,117 @@ void testRefusedWorkerPriority() {
     expectFailure([] { LibcRunShutdown_nid_postfix(); }, "refused");
 }
 
+std::optional<std::uint64_t> residentViewBytes(const void* view, std::size_t bytes) {
+#ifdef _WIN32
+    constexpr std::size_t PageBytes = 4096;
+    const auto start = reinterpret_cast<std::uintptr_t>(view);
+    const std::size_t count = (bytes + PageBytes - 1) / PageBytes;
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(count);
+    for (std::size_t index = 0; index < count; ++index) pages[index].VirtualAddress = reinterpret_cast<void*>(start + index * PageBytes);
+    if (K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))) == 0) return std::nullopt;
+    std::uint64_t resident = 0;
+    for (const auto& page : pages) {
+        if (page.VirtualAttributes.Valid) resident += PageBytes;
+    }
+    return resident;
+#elif defined(__linux__)
+    std::FILE* smaps = std::fopen("/proc/self/smaps", "r");
+    if (smaps == nullptr) return std::nullopt;
+    const auto start = reinterpret_cast<std::uintptr_t>(view);
+    const auto stop = start + bytes;
+    bool inside = false;
+    bool found = false;
+    std::uint64_t resident = 0;
+    char line[4096];
+    while (std::fgets(line, sizeof(line), smaps) != nullptr) {
+        unsigned long long first = 0, last = 0, offset = 0, inode = 0, rss = 0;
+        char permissions[8]{};
+        char device[16]{};
+        if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu", &first, &last, permissions, &offset, device, &inode) == 6) {
+            inside = first < stop && last > start;
+        } else if (inside && std::sscanf(line, "Rss: %llu kB", &rss) == 1) {
+            resident += static_cast<std::uint64_t>(rss) * 1024u;
+            found = true;
+        }
+    }
+    std::fclose(smaps);
+    return found ? std::optional<std::uint64_t>(resident) : std::nullopt;
+#else
+    static_cast<void>(view);
+    static_cast<void>(bytes);
+    return std::nullopt;
+#endif
+}
+
+void testFileViewResidency() {
+    constexpr std::size_t MiB = std::size_t{1} << 20u;
+    const auto emptyBefore = AgcDriver::Graphics::FileBackedReleases();
+    check(AgcDriver::Graphics::ReleaseFileBackedPages({}) == 0, "an empty span reported released pages");
+    const auto emptyAfter = AgcDriver::Graphics::FileBackedReleases();
+    check(emptyAfter.releases == emptyBefore.releases && emptyAfter.bytes == emptyBefore.bytes && emptyAfter.refused == emptyBefore.refused, "an empty span changed release counters");
+
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-file-view-" + std::to_string(static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count())));
+    std::filesystem::create_directories(directory);
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } cleanup{directory};
+    constexpr std::size_t FileBytes = 4 * MiB;
+    const auto file = directory / "entry";
+    {
+        std::vector<std::uint32_t> pattern(FileBytes / sizeof(std::uint32_t));
+        for (std::size_t index = 0; index < pattern.size(); ++index) pattern[index] = static_cast<std::uint32_t>(index * 2654435761u);
+        std::ofstream out(file, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(pattern.data()), static_cast<std::streamsize>(FileBytes));
+    }
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(file.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    check(handle != INVALID_HANDLE_VALUE, "the test file could not be opened");
+    const HANDLE mapping = CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(handle);
+    check(mapping != nullptr, "the test file could not be mapped");
+    const void* view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(mapping);
+    check(view != nullptr, "the test file view could not be mapped");
+    struct Unmap {
+        const void* view;
+        ~Unmap() { UnmapViewOfFile(view); }
+    } unmap{view};
+#else
+    const int descriptor = open(file.c_str(), O_RDONLY | O_CLOEXEC);
+    check(descriptor >= 0, "the test file could not be opened");
+    void* view = mmap(nullptr, FileBytes, PROT_READ, MAP_PRIVATE, descriptor, 0);
+    close(descriptor);
+    check(view != MAP_FAILED, "the test file could not be mapped");
+    struct Unmap {
+        void* view;
+        ~Unmap() { munmap(view, FileBytes); }
+    } unmap{view};
+#endif
+    const std::span<const std::byte> bytes(static_cast<const std::byte*>(view), FileBytes);
+    std::uint64_t sum = 0;
+    for (std::size_t offset = 0; offset < FileBytes; offset += 4096) sum += std::to_integer<std::uint64_t>(bytes[offset]);
+    check(sum != ~std::uint64_t{0}, "the test file was not read");
+    const auto touched = residentViewBytes(view, FileBytes);
+    check(touched.has_value() && *touched >= FileBytes - 64 * 1024, ("the read file view was not resident in the working set: " + (touched ? std::to_string(*touched) : std::string("unknown")) + " bytes").c_str());
+    const auto before = AgcDriver::Graphics::FileBackedReleases();
+    check(AgcDriver::Graphics::ReleaseFileBackedPages(bytes.subspan(64, FileBytes - 128)) == FileBytes - 128, "a file view's pages were not released");
+    const auto after = AgcDriver::Graphics::FileBackedReleases();
+    check(after.releases == before.releases + 1 && after.bytes == before.bytes + FileBytes - 128, "a file view release was not counted");
+    const auto released = residentViewBytes(view, FileBytes);
+    check(released.has_value() && *released <= 64 * 1024, ("the released file view stayed in the working set: " + (released ? std::to_string(*released) : std::string("unknown")) + " bytes").c_str());
+    check(std::to_integer<std::uint32_t>(bytes[4]) == 0xb1u && std::to_integer<std::uint32_t>(bytes[FileBytes - 4]) == (static_cast<std::uint32_t>((FileBytes / 4 - 1) * 2654435761u) & 0xffu), "a released file view did not read its file again");
+
+    std::vector<std::uint32_t> heap(FileBytes / sizeof(std::uint32_t));
+    for (std::size_t index = 0; index < heap.size(); ++index) heap[index] = static_cast<std::uint32_t>(index * 40503u + 7u);
+    check(AgcDriver::Graphics::ReleaseFileBackedPages(std::as_bytes(std::span(heap))) == 0, "private memory was released as a file view");
+    check(AgcDriver::Graphics::FileBackedReleases().refused == after.refused + 1, "a refused release of private memory was not counted");
+    for (std::size_t index = 0; index < heap.size(); ++index) check(heap[index] == static_cast<std::uint32_t>(index * 40503u + 7u), "releasing private memory as a file view changed its contents");
+}
+
 }
 
 void testUnwrittenUserData() {
@@ -3587,6 +3703,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
             std::puts("PM4 CONTEXT_REG_RMW test passed");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "file-view-residency") {
+            testFileViewResidency();
+            std::puts("PM4 file view residency test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "rewind-call") {

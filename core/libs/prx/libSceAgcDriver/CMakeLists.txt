@@ -529,6 +529,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/CommandCheckpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeferredDestruction.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryAccounting.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/FileBackedPages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MemoryBudget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PlaceholderImages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Recorder.cpp
