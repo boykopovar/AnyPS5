@@ -217,6 +217,10 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     return true;
 }
 
+std::uint64_t DriverBindlessResolver::RetrySerial() {
+    return DepthSurfacesSerial();
+}
+
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {
     const auto texture = std::static_pointer_cast<Texture>(resolution.owner);
     if (texture == nullptr) return true;

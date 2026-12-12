@@ -160,6 +160,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
 TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
     Require(this->resolver != nullptr && this->memory != nullptr, "the texture service needs a resolver and a guest memory view");
     mappingSerial = this->memory->MappingSerial();
+    retrySerial = this->resolver->RetrySerial();
     budgetBytes = this->options.budgetBytes;
     if (options.worker) worker = std::thread([this] { workerLoop(); });
 }
@@ -985,6 +986,18 @@ void TextureService::retireNow(Recorder& recorder) {
     ++evictionEpoch;
 }
 
+void TextureService::checkRetry(Recorder& recorder) {
+    const auto serial = resolver->RetrySerial();
+    if (serial == retrySerial) return;
+    retrySerial = serial;
+    for (const auto& [key, entry] : entries) {
+        if (entry.value.fault == 0u) continue;
+        if (permanentRefusals.contains(key)) ++totals.keptRefusals;
+        else retiring.insert(key);
+    }
+    retireNow(recorder);
+}
+
 void TextureService::checkMapping(Recorder& recorder) {
     const auto serial = memory->MappingSerial();
     if (serial == mappingSerial) return;
@@ -1124,6 +1137,7 @@ void TextureService::Revalidate(Recorder& recorder) {
         prepared.clear();
     }
     checkMapping(recorder);
+    checkRetry(recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [key, entry] : entries) {
         if (entry.resolution.bytes != 0 && entry.resolution.owner != nullptr) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
