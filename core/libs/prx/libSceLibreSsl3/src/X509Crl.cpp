@@ -1644,21 +1644,21 @@ std::vector<unsigned char> NameValueEncoding(const Asn1String& value) {
 
 std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* name) {
     const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
-    if (!stack) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entries");
-    if (stack->num < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative name entry count");
+    if (!stack) throw std::invalid_argument("X509_NAME_cmp: null name entries");
+    if (stack->num < 0) throw std::invalid_argument("X509_NAME_cmp: negative name entry count");
     std::vector<std::vector<std::vector<unsigned char>>> groups;
     int set = -1;
     for (int index = 0; index < stack->num; ++index) {
-        if (!stack->data) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry array");
+        if (!stack->data) throw std::invalid_argument("X509_NAME_cmp: null name entry array");
         const auto* entry = static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(stack->data[index]));
-        if (!entry) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry");
+        if (!entry) throw std::invalid_argument("X509_NAME_cmp: null name entry");
         if (entry->set != set) {
             groups.emplace_back();
             set = entry->set;
         }
         if (groups.empty()) return std::nullopt;
         const auto* object = static_cast<const LibreSslAsn1Object*>(entry->object);
-        if (!object || !entry->value) throw std::invalid_argument("X509_CRL_get0_by_cert: incomplete name entry");
+        if (!object || !entry->value) throw std::invalid_argument("X509_NAME_cmp: incomplete name entry");
         std::vector<unsigned char> content;
         AppendElement(content, 0, ObjectType, std::span<const unsigned char>(object->data, static_cast<std::size_t>(object->length)));
         const std::vector<unsigned char> value = NameValueEncoding(*static_cast<const Asn1String*>(entry->value));
@@ -1768,6 +1768,10 @@ LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned 
     return DecodeName(input);
 }
 
+bool LibreSsl3ReencodeX509Name_nid_no_patch(LibreSslX509Name* name) {
+    return ReencodeName(name);
+}
+
 extern "C" {
 
 LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
@@ -1808,13 +1812,14 @@ void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
     if (!crl) return;
     int references = 0;
     int savedErrno = errno;
-    const bool readable = GuestCopyIn_nid_no_patch(&references, &crl->references, sizeof(references));
+    auto* const referencesAddress = reinterpret_cast<int*>(reinterpret_cast<std::uint8_t*>(crl) + offsetof(LibreSsl3X509Crl, references));
+    const bool readable = GuestCopyIn_nid_no_patch(&references, referencesAddress, sizeof(references));
     errno = savedErrno;
     if (!readable) GuestFault_nid_no_patch(__func__);
     if (references > 1) {
         const int remaining = references - 1;
         savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(&crl->references, &remaining, sizeof(remaining));
+        const bool written = GuestCopyOut_nid_no_patch(referencesAddress, &remaining, sizeof(remaining));
         errno = savedErrno;
         if (!written) GuestFault_nid_no_patch(__func__);
         return;

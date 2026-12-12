@@ -59,6 +59,10 @@
 #include <fcntl.h>
 #include <io.h>
 #endif
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -929,6 +933,76 @@ static void CheckSparseDirectMemoryBacking() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(first), page) == 0 && sceKernelMunmap(reinterpret_cast<std::uint64_t>(last), page) == 0);
     Require(sceKernelReleaseDirectMemory(physical, size) == 0);
 }
+
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+static void CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain() {
+    constexpr std::size_t size = 16u << 20;
+    constexpr int rounds = 8;
+    const auto hostPage = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    const auto faults = [] {
+        rusage usage{};
+        Require(getrusage(RUSAGE_THREAD, &usage) == 0);
+        return usage.ru_minflt;
+    };
+    std::int64_t physical = 0;
+    long allocationFaults = 0;
+    for (int round = 0; round < rounds; ++round) {
+        std::int64_t current = 0;
+        const auto before = faults();
+        Require(sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &current) == 0);
+        if (round > 1) allocationFaults += faults() - before;
+        if (round == 0) physical = current;
+        Require(current == physical);
+        void* mapped = nullptr;
+        Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, current, 0) == 0);
+        auto* bytes = static_cast<unsigned char*>(mapped);
+        Require(std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; }));
+        std::memset(bytes, 0xA5, size);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+        Require(sceKernelReleaseDirectMemory(current, size) == 0);
+    }
+    Require(allocationFaults < static_cast<long>(size / hostPage));
+}
+#endif
+
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+static std::size_t VirtualBytes() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line)) {
+        if (line.rfind("VmSize:", 0) == 0) return static_cast<std::size_t>(std::stoull(line.substr(7))) * 1024;
+    }
+    Require(false);
+    return 0;
+}
+
+static void CheckReusedDirectMemoryIsZeroedUnderAddressSpaceLimit() {
+    constexpr std::size_t size = 16u << 20;
+    std::int64_t physical = 0;
+    void* mapped = nullptr;
+    Require(sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &physical) == 0);
+    Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, physical, 0) == 0);
+    std::memset(mapped, 0xA5, size);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, size) == 0);
+    rlimit previous{};
+    Require(getrlimit(RLIMIT_AS, &previous) == 0);
+    const rlimit limited{static_cast<rlim_t>(VirtualBytes() + (512u << 20)), previous.rlim_max};
+    Require(setrlimit(RLIMIT_AS, &limited) == 0);
+    std::int64_t again = 0;
+    errno = 0;
+    const int allocated = sceKernelAllocateDirectMemory(0, DIRECT_MEMORY_SIZE, size, 0, 0, &again);
+    const int allocationErrno = errno;
+    Require(setrlimit(RLIMIT_AS, &previous) == 0);
+    Require(allocated == 0 && again == physical && allocationErrno == 0);
+    mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, size, 3, 0, again, 0) == 0);
+    auto* bytes = static_cast<unsigned char*>(mapped);
+    Require(std::all_of(bytes, bytes + size, [](unsigned char value) { return value == 0; }));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), size) == 0);
+    Require(sceKernelReleaseDirectMemory(again, size) == 0);
+}
+#endif
 
 static void CheckSavedDirectMemorySurvivesCachePressure() {
 #ifdef _WIN32
@@ -2376,6 +2450,24 @@ static void CheckGuestModuleImageProtection() {
 }
 #endif
 
+#ifdef __APPLE__
+static std::string MappingPermissions(const void* pointer) {
+    auto address = static_cast<mach_vm_address_t>(reinterpret_cast<std::uintptr_t>(pointer));
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) return {};
+    if (address > reinterpret_cast<std::uintptr_t>(pointer)) return {};
+    std::string permissions = "---p";
+    if ((info.protection & VM_PROT_READ) != 0) permissions[0] = 'r';
+    if ((info.protection & VM_PROT_WRITE) != 0) permissions[1] = 'w';
+    if ((info.protection & VM_PROT_EXECUTE) != 0) permissions[2] = 'x';
+    if (info.shared) permissions[3] = 's';
+    return permissions;
+}
+#endif
+
 static void CheckFixedRemapReprotectsHost() {
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
@@ -2390,7 +2482,7 @@ static void CheckFixedRemapReprotectsHost() {
     Require(static_cast<unsigned char*>(mapped)[0] == 0xAB);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto readonlyPerms = MappingPermissions(mapped);
     Require(readonlyPerms.size() == 4 && readonlyPerms[0] == 'r' && readonlyPerms[1] == '-');
 #endif
@@ -2399,7 +2491,7 @@ static void CheckFixedRemapReprotectsHost() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 3);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto writablePerms = MappingPermissions(mapped);
     Require(writablePerms.size() == 4 && writablePerms[1] == 'w');
 #endif
@@ -2422,7 +2514,7 @@ static void CheckFixedRemapReprotectsAfterMprotect() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 3);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) != 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto writablePerms = MappingPermissions(mapped);
     Require(writablePerms.size() == 4 && writablePerms[1] == 'w');
 #endif
@@ -2436,7 +2528,7 @@ static void CheckFixedRemapReprotectsAfterMprotect() {
     Require(sceKernelVirtualQuery(mapped, 0, &info, sizeof(info)) == 0 && info.protection == 1);
 #ifdef _WIN32
     Require((ImageProtection(mapped) & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY)) == 0);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const auto readonlyPerms = MappingPermissions(mapped);
     Require(readonlyPerms.size() == 4 && readonlyPerms[0] == 'r' && readonlyPerms[1] == '-');
 #endif
@@ -2469,15 +2561,20 @@ static void CheckUnhintedKernelMappingsLandInTheWindow() {
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 static void CheckUnmappedArenaRangeStaysReserved() {
     constexpr std::size_t page = 0x4000;
     void* address = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&address, page, 3, 0, "reserved-after-unmap") == 0);
     Require(address != nullptr);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(address), page) == 0);
+#ifdef __APPLE__
+    auto hostile = static_cast<mach_vm_address_t>(reinterpret_cast<std::uintptr_t>(address));
+    Require(mach_vm_allocate(mach_task_self(), &hostile, page, VM_FLAGS_FIXED) == KERN_NO_SPACE);
+#else
     void* hostile = mmap(address, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     Require(hostile == MAP_FAILED && errno == EEXIST);
+#endif
     void* again = nullptr;
     Require(sceKernelMapNamedFlexibleMemory(&again, page, 3, 0, "reserved-after-unmap-2") == 0);
     Require(again != nullptr);
@@ -5737,6 +5834,14 @@ int main(int argc, char** argv) {
         return 0;
     }
 #if defined(__linux__) || defined(_WIN32)
+    if (argc == 2 && std::strcmp(argv[1], "reused-direct-memory-address-limit") == 0) {
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+        CheckReusedDirectMemoryIsZeroedUnderAddressSpaceLimit();
+        return 0;
+#else
+        return 77;
+#endif
+    }
     if (argc == 2 && std::strcmp(argv[1], "executable-mappings") == 0) {
         return CheckExecutableSharedMappings() ? 0 : 77;
     }
@@ -5792,6 +5897,9 @@ int main(int argc, char** argv) {
 #endif
     CheckSparseDirectMemoryBacking();
     CheckSavedDirectMemorySurvivesCachePressure();
+#if defined(__linux__) && !defined(ANYPS5_ENABLE_ASAN) && !defined(ANYPS5_ENABLE_TSAN)
+    CheckReusedDirectMemoryIsZeroedWithoutFaultingAgain();
+#endif
     CheckReusedDirectMemorySections();
     CheckAllocateMainDirectMemory();
     CheckAllocateDirectMemoryRejectsInvalidArguments();
@@ -5840,7 +5948,7 @@ int main(int argc, char** argv) {
     CheckAliasLeavesResidentRunsUnderAHostWrite();
 #endif
     CheckUnhintedKernelMappingsLandInTheWindow();
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     CheckUnmappedArenaRangeStaysReserved();
 #endif
     CheckArenaPlacesUnhintedMappingsInsideTheWindow();
