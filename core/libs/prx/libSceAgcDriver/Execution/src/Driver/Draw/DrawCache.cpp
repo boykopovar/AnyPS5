@@ -81,6 +81,16 @@ std::uint64_t Driver::DrawCacheBytes() {
     return bytes;
 }
 
+bool Driver::DrawCacheSharedPages() {
+    static const bool shared = std::getenv("APS5_NO_DRAW_CACHE_SHARED_PAGES") == nullptr;
+    return shared;
+}
+
+CapturedChunkFootprint Driver::DrawCacheChunks() {
+    std::lock_guard lock(drawCacheMutex);
+    return drawCacheChunks.Footprint();
+}
+
 bool Driver::drawCacheIndirect() {
     static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
     return indirect;
@@ -153,7 +163,7 @@ void Driver::promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const
 }
 
 void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
-    auto bytes = variantBytes(variant);
+    auto bytes = variantBytes(variant) + drawCacheChunks.Account(variant, added);
     if (const auto* result = variant.compiled.get(); result != nullptr) {
         if (added) {
             if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
@@ -273,6 +283,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             if (committed) return;
             for (auto& item : driver.drawCache) item.second->chargedRecipeBytes.reset();
             driver.drawCacheResultReferences.clear();
+            driver.drawCacheChunks.Clear();
             driver.drawCache.clear();
             driver.drawShapes.clear();
             driver.drawOrder.clear();
@@ -309,8 +320,9 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     }
     for (std::size_t i = 0; i < fresh.size(); ++i) {
         if (fresh[i] == nullptr) continue;
+        if (!fresh[i]->chunks.empty()) static_cast<void>(drawCacheChunks.Intern(*fresh[i]));
         auto& variants = replacement->stages[i];
-        const auto present = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == fresh[i]->pushOffset && kept->meshIndexDescriptor == fresh[i]->meshIndexDescriptor && kept->runs == fresh[i]->runs && SameCapturedWords(kept->words, kept->shared, fresh[i]->words, fresh[i]->shared); });
+        const auto present = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == fresh[i]->pushOffset && kept->meshIndexDescriptor == fresh[i]->meshIndexDescriptor && kept->runs == fresh[i]->runs && SameVariantWords(*kept, *fresh[i]); });
         if (present != variants.end()) {
             ++counters.present;
             fresh[i] = *present;
