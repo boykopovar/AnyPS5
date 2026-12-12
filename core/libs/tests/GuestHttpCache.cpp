@@ -743,6 +743,20 @@ void TestMemoryPool() {
     Require(sceHttpCacheTerm(exchange.cache) == 0);
 }
 
+void TestTrailingEqualsDirective() {
+    Exchange exchange{sceHttpCacheInit(0)};
+    Cached(exchange, "http://trailing-eq/hit", {{"Cache-Control", "max-age=60="}, {"ETag", "\"t1\""}}, "ok");
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 1);
+    Require(ReadAll(exchange.request) == "ok");
+    exchange.Done();
+    Advance(120);
+    Require(exchange.Retrieve("http://trailing-eq/hit") == 0 && exchange.result == 2);
+    exchange.Done();
+    Cached(exchange, "http://trailing-eq/ignored", {{"Cache-Control", "max-age=60=1"}}, "ignored");
+    RequireMiss(exchange, "http://trailing-eq/ignored");
+    Require(sceHttpCacheTerm(exchange.cache) == 0);
+}
+
 }
 
 int main() {
@@ -759,6 +773,7 @@ int main() {
     TestPublicResponses();
     TestTags();
     TestMemoryPool();
+    TestTrailingEqualsDirective();
     {
         const int cache = sceHttpCacheInit(0);
         Require(cache > 0);
