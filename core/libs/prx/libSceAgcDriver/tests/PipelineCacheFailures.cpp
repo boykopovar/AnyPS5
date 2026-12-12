@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "interval-size" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -579,7 +579,8 @@ int main(int argc, char** argv) {
     if (mode == "read-retry") initialBytes = 32768;
     if (mode == "interval-on" || mode == "interval-off") {
         const bool intervalOn = mode == "interval-on";
-        Check(PipelineCacheTestAccess::SaveInterval() == (intervalOn ? 1s : 0s), "the saver did not select the configured interval");
+        for (const std::uint64_t lastSaveBytes : {std::uint64_t{0}, std::uint64_t{1} << 30u})
+            Check(PipelineCacheTestAccess::SaveInterval(lastSaveBytes) == (intervalOn ? 1s : 0s), "the saver did not select the configured interval");
         {
             PipelineCache cache(context, properties);
             if (intervalOn) {
@@ -593,6 +594,28 @@ int main(int argc, char** argv) {
         Check(caches.empty(), "the interval test leaked Vulkan objects");
         PipelineCache reloaded(context, properties);
         Check(PipelineCacheTestAccess::HasHeader(reloaded), "device teardown did not save the cache");
+        return 0;
+    }
+    if (mode == "interval-size") {
+        constexpr std::uint64_t mebibyte = std::uint64_t{1} << 20u;
+        Check(PipelineCacheTestAccess::SaveInterval(0) == 10s && PipelineCacheTestAccess::SaveInterval(160 * mebibyte) == 10s, "a small save lengthened the default interval");
+        Check(PipelineCacheTestAccess::SaveInterval(320 * mebibyte) == 20s && PipelineCacheTestAccess::SaveInterval(1600 * mebibyte) == 100s, "the default interval did not grow with the last save");
+        Check(PipelineCacheTestAccess::SaveInterval(std::uint64_t{1} << 40u) == 300s, "the default interval after a large save is not bounded");
+        {
+            PipelineCache cache(context, properties);
+            Check(PipelineCacheTestAccess::NextSave(cache) == 10s, "the first periodic save does not use the default interval");
+            Grow(cache.Handle(), 192 * mebibyte);
+            cache.SaveNow();
+            Check(PipelineCacheTestAccess::NextSave(cache) == 12s, "a large save did not delay the next periodic one");
+            cache.SaveNow();
+            Check(PipelineCacheTestAccess::NextSave(cache) == 10s, "a save with nothing to write kept the longer interval");
+            Grow(cache.Handle(), 192 * mebibyte + 32);
+            const auto filled = fills.load();
+            cache.SaveNow();
+            Check(fills == filled + 1, "an explicit save did not write the grown cache at once");
+        }
+        Check(caches.empty(), "the interval size test leaked Vulkan objects");
+        std::puts("interval-size: the default interval follows the size of the last save within its bounds");
         return 0;
     }
     if (mode == "unloadable-data") {
