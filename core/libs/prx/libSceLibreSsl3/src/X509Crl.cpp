@@ -5,6 +5,8 @@
 #include "prx/libc/include/General.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -63,8 +65,25 @@ constexpr int UniversalStringType = 28;
 constexpr int BmpStringType = 30;
 constexpr int NegativeType = 0x100;
 
+constexpr int TooLarge = 223;
+constexpr int TooSmall = 224;
+constexpr int WrongIntegerType = 225;
+
+constexpr int CrlNumberNid = 88;
+constexpr int AuthorityKeyIdNid = 90;
+constexpr int DeltaCrlNid = 140;
 constexpr int CrlReasonNid = 141;
+constexpr int IssuingDistributionPointNid = 770;
+constexpr int CertificateIssuerNid = 771;
+constexpr int BufferLibrary = 7;
+constexpr std::size_t LimitBeforeExpansion = 0x5ffffffc;
+constexpr int FreshestCrlNid = 857;
 constexpr int CrlReasonRemoveFromCrl = 8;
+constexpr int NoCrlReason = -1;
+constexpr int AllCrlReasons = 0x807f;
+constexpr int InvalidFlag = 0x80;
+constexpr int CriticalFlag = 0x200;
+constexpr int FreshestFlag = 0x1000;
 
 constexpr std::int64_t BitsLeftFlag = 0x08;
 constexpr std::int64_t BitsLeftMask = 0x07;
@@ -410,6 +429,9 @@ void FreeCrl(LibreSsl3X509Crl* crl) {
     }
     FreeAlgor(crl->sigAlg);
     FreeString(crl->signature);
+    AUTHORITY_KEYID_free_nid_postfix(crl->akid);
+    ASN1_INTEGER_free_nid_postfix(crl->crlNumber);
+    ASN1_INTEGER_free_nid_postfix(crl->baseCrlNumber);
     free_nid_postfix(crl);
 }
 
@@ -462,21 +484,94 @@ void* GetExtension(const LibreSsl3Stack* extensions, int nid, int* crit, int* id
     return X509V3_EXT_d2i_nid_postfix(const_cast<LibreSsl3X509Extension*>(extension));
 }
 
-int EnumeratedValue(const Asn1String* value) {
-    if (!value || value->type != EnumeratedType) return 0;
-    if (value->length <= 0 || value->length > 4 || !value->data) return 0;
-    std::uint32_t result = 0;
-    for (int index = 0; index < value->length; ++index) result = (result << 8) | value->data[index];
-    if (result > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) return 0;
-    return static_cast<int>(result);
+std::int64_t EnumeratedValue(const Asn1String& value) {
+    if (value.length < 0) return -1;
+    if (value.type != EnumeratedType && value.type != (EnumeratedType | NegativeType)) {
+        PutError(WrongIntegerType);
+        return -1;
+    }
+    if (value.length != 0 && !value.data) throw std::invalid_argument("d2i_X509_CRL: CRL reason without data");
+    std::uint64_t magnitude = 0;
+    for (int index = 0; index < value.length; ++index) {
+        if (magnitude > (std::numeric_limits<std::uint64_t>::max() >> 8)) {
+            PutError(TooLarge);
+            return -1;
+        }
+        magnitude = (magnitude << 8) | value.data[index];
+    }
+    if (value.type & NegativeType) {
+        if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1) {
+            PutError(TooSmall);
+            return -1;
+        }
+        return static_cast<std::int64_t>(0 - magnitude);
+    }
+    if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        PutError(TooLarge);
+        return -1;
+    }
+    return static_cast<std::int64_t>(magnitude);
 }
 
-int EntryReason(const LibreSsl3Stack* extensions) {
-    void* value = GetExtension(extensions, CrlReasonNid, nullptr, nullptr);
-    if (!value) return 0;
-    const int reason = EnumeratedValue(static_cast<const Asn1String*>(value));
-    FreeString(static_cast<Asn1String*>(value));
-    return reason;
+bool HasSingleExtension(const LibreSsl3Stack* extensions, int nid) {
+    const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(nid);
+    if (!object) throw std::logic_error("d2i_X509_CRL: no object for an extension NID");
+    const int first = FindExtension(extensions, object, -1);
+    return first >= 0 && FindExtension(extensions, object, first) < 0;
+}
+
+const LibreSsl3X509Extension& ExtensionAt(const LibreSsl3Stack& extensions, int index) {
+    if (!extensions.data) throw std::invalid_argument("d2i_X509_CRL: null extension array");
+    const auto* extension = static_cast<const LibreSsl3X509Extension*>(static_cast<const void*>(extensions.data[index]));
+    if (!extension) throw std::invalid_argument("d2i_X509_CRL: null extension");
+    return *extension;
+}
+
+bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
+    const LibreSsl3Stack* entries = crl->crl->revoked;
+    if (!entries) return true;
+    for (int index = 0; index < entries->num; ++index) {
+        if (!entries->data) throw std::invalid_argument("d2i_X509_CRL: null revoked array");
+        auto* entry = static_cast<LibreSsl3Revoked*>(static_cast<void*>(entries->data[index]));
+        if (!entry) throw std::invalid_argument("d2i_X509_CRL: null revoked entry");
+        int position = -1;
+        if (!HasSingleExtension(entry->extensions, CertificateIssuerNid)) {
+            GetExtension(entry->extensions, CertificateIssuerNid, &position, nullptr);
+            if (position != -1) return false;
+        }
+        auto* reason = static_cast<Asn1String*>(GetExtension(entry->extensions, CrlReasonNid, &position, nullptr));
+        if (!reason && position != -1) return false;
+        entry->reason = reason ? static_cast<int>(EnumeratedValue(*reason)) : NoCrlReason;
+        FreeString(reason);
+        const LibreSsl3Stack* extensions = entry->extensions;
+        for (int extension = 0; extensions && extension < extensions->num; ++extension) {
+            const LibreSsl3X509Extension& value = ExtensionAt(*extensions, extension);
+            if (value.critical <= 0 || OBJ_obj2nid_nid_postfix(value.object) == CertificateIssuerNid) continue;
+            crl->flags |= CriticalFlag;
+            break;
+        }
+    }
+    return true;
+}
+
+void CacheExtensions(LibreSsl3X509Crl* crl) {
+    const LibreSsl3Stack* extensions = crl->crl->extensions;
+    if (HasSingleExtension(extensions, IssuingDistributionPointNid))
+        NotImplemented_nid_no_patch("d2i_X509_CRL: an issuing distribution point extension");
+    crl->akid = GetExtension(extensions, AuthorityKeyIdNid, nullptr, nullptr);
+    crl->crlNumber = static_cast<Asn1String*>(GetExtension(extensions, CrlNumberNid, nullptr, nullptr));
+    crl->baseCrlNumber = static_cast<Asn1String*>(GetExtension(extensions, DeltaCrlNid, nullptr, nullptr));
+    if (crl->baseCrlNumber && !crl->crlNumber) crl->flags |= InvalidFlag;
+    for (int index = 0; extensions && index < extensions->num; ++index) {
+        const LibreSsl3X509Extension& extension = ExtensionAt(*extensions, index);
+        const int nid = OBJ_obj2nid_nid_postfix(extension.object);
+        if (nid == FreshestCrlNid) crl->flags |= FreshestFlag;
+        if (extension.critical <= 0) continue;
+        if (nid == IssuingDistributionPointNid || nid == AuthorityKeyIdNid || nid == DeltaCrlNid) continue;
+        crl->flags |= CriticalFlag;
+        break;
+    }
+    if (!SetEntryIssuers(crl)) crl->flags |= InvalidFlag;
 }
 
 bool IsStringTag(unsigned char tag) {
@@ -775,6 +870,31 @@ void AppendElement(std::vector<unsigned char>& output, unsigned char identifier,
     output.insert(output.end(), content.begin(), content.end());
 }
 
+std::vector<unsigned char> BitStringContent(std::int64_t flags, std::span<const unsigned char> data) {
+    std::size_t length = data.size();
+    int unused = 0;
+    if (flags & BitsLeftFlag) {
+        if (length > 0) unused = static_cast<int>(flags & BitsLeftMask);
+    } else {
+        while (length > 0 && data[length - 1] == 0) --length;
+        if (length > 0) unused = std::countr_zero(static_cast<unsigned>(data[length - 1]));
+    }
+    std::vector<unsigned char> content{static_cast<unsigned char>(unused)};
+    content.insert(content.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(length));
+    if (length > 0) content.back() &= static_cast<unsigned char>(0xff << unused);
+    return content;
+}
+
+std::vector<unsigned char> PositiveIntegerContent(std::span<const unsigned char> data) {
+    std::size_t first = 0;
+    while (first < data.size() && data[first] == 0) ++first;
+    if (first == data.size()) return {0};
+    std::vector<unsigned char> content;
+    if (data[first] & 0x80) content.push_back(0);
+    content.insert(content.end(), data.begin() + static_cast<std::ptrdiff_t>(first), data.end());
+    return content;
+}
+
 std::optional<std::vector<unsigned char>> CanonicalValue(const Asn1String& value) {
     if (value.length < 0) throw std::invalid_argument("X509_CRL: negative name value length");
     if (value.length > 0 && !value.data) throw std::invalid_argument("X509_CRL: null name value data");
@@ -787,14 +907,9 @@ std::optional<std::vector<unsigned char>> CanonicalValue(const Asn1String& value
     } else if (value.type == SequenceType) {
         output.assign(data.begin(), data.end());
     } else if (value.type == BitStringType) {
-        std::vector<unsigned char> content{static_cast<unsigned char>(data.empty() ? 0 : value.flags & BitsLeftMask)};
-        content.insert(content.end(), data.begin(), data.end());
-        AppendElement(output, 0, BitStringType, content);
+        AppendElement(output, 0, BitStringType, BitStringContent(value.flags, data));
     } else if (value.type == EnumeratedType) {
-        std::vector<unsigned char> content;
-        if (data.empty() || data.front() & 0x80) content.push_back(0);
-        content.insert(content.end(), data.begin(), data.end());
-        AppendElement(output, 0, EnumeratedType, content);
+        AppendElement(output, 0, EnumeratedType, PositiveIntegerContent(data));
     } else {
         if (value.type < 0) throw std::invalid_argument("X509_CRL: negative name value type");
         AppendElement(output, 0, static_cast<std::uint64_t>(value.type), data);
@@ -1314,7 +1429,6 @@ LibreSsl3Revoked* DecodeRevoked(std::span<const unsigned char>& input) {
         FreeRevoked(revoked);
         return nullptr;
     }
-    revoked->reason = EntryReason(revoked->extensions);
     return revoked;
 }
 
@@ -1379,6 +1493,80 @@ bool DecodeCrlInfo(std::span<const unsigned char> body, LibreSsl3CrlInfo* info) 
     return true;
 }
 
+void AppendHeader(std::vector<unsigned char>& output, unsigned char tag, std::size_t length) {
+    output.push_back(tag);
+    if (length < 0x80) {
+        output.push_back(static_cast<unsigned char>(length));
+        return;
+    }
+    unsigned char octets[sizeof(length)];
+    std::size_t count = 0;
+    for (std::size_t remaining = length; remaining != 0; remaining >>= 8)
+        octets[count++] = static_cast<unsigned char>(remaining);
+    output.push_back(static_cast<unsigned char>(0x80 | count));
+    while (count != 0) output.push_back(octets[--count]);
+}
+
+void ReparseTlv(std::span<const unsigned char>& input, Tlv& value) {
+    if (!ReadTlv(input, value)) throw std::logic_error("d2i_X509_CRL: a decoded signature algorithm does not parse again");
+}
+
+std::vector<unsigned char> AlgorithmEncoding(std::span<const unsigned char> encoded) {
+    Tlv sequence;
+    ReparseTlv(encoded, sequence);
+    std::span<const unsigned char> body = sequence.content;
+    Tlv object;
+    ReparseTlv(body, object);
+    std::vector<unsigned char> content;
+    AppendHeader(content, ObjectTag, object.content.size());
+    content.insert(content.end(), object.content.begin(), object.content.end());
+    if (!body.empty()) {
+        Tlv parameter;
+        ReparseTlv(body, parameter);
+        if (parameter.tag == BitStringTag) {
+            const unsigned char unusedBits = parameter.content.size() > 1 ? parameter.content.front() : 0;
+            AppendHeader(content, BitStringTag, parameter.content.size());
+            content.push_back(unusedBits);
+            content.insert(content.end(), parameter.content.begin() + 1, parameter.content.end());
+            if (parameter.content.size() > 1) content.back() &= static_cast<unsigned char>(0xff << unusedBits);
+        } else {
+            if (parameter.tag != NullTag && parameter.tag != IntegerTag && parameter.tag != OctetStringTag &&
+                parameter.tag != ObjectTag && !IsStringTag(parameter.tag))
+                NotImplemented_nid_no_patch("d2i_X509_CRL: hashing a signature algorithm with a BOOLEAN parameter");
+            AppendHeader(content, parameter.tag, parameter.content.size());
+            content.insert(content.end(), parameter.content.begin(), parameter.content.end());
+        }
+    }
+    std::vector<unsigned char> output;
+    AppendHeader(output, SequenceTag, content.size());
+    output.insert(output.end(), content.begin(), content.end());
+    return output;
+}
+
+std::vector<unsigned char> SignatureEncoding(const Asn1String& signature) {
+    const auto length = static_cast<std::size_t>(signature.length);
+    std::vector<unsigned char> output;
+    AppendHeader(output, BitStringTag, length + 1);
+    output.push_back(length == 0 ? 0 : static_cast<unsigned char>(signature.flags & BitsLeftMask));
+    if (length != 0) output.insert(output.end(), signature.data, signature.data + length);
+    return output;
+}
+
+void HashCrl(LibreSsl3X509Crl* crl, std::span<const unsigned char> infoEncoding, std::span<const unsigned char> algorithmEncoding) {
+    const std::vector<unsigned char> algorithm = AlgorithmEncoding(algorithmEncoding);
+    const std::vector<unsigned char> signature = SignatureEncoding(*crl->signature);
+    std::vector<unsigned char> header;
+    AppendHeader(header, SequenceTag, infoEncoding.size() + algorithm.size() + signature.size());
+    Sha512Context context;
+    if (!SHA512_Init_nid_postfix(&context)) throw std::runtime_error("d2i_X509_CRL: SHA-512 initialization failed");
+    for (const std::span<const unsigned char> part : {std::span<const unsigned char>(header), infoEncoding,
+             std::span<const unsigned char>(algorithm), std::span<const unsigned char>(signature)}) {
+        if (!SHA512_Update_nid_postfix(&context, part.data(), part.size()))
+            throw std::runtime_error("d2i_X509_CRL: SHA-512 update failed");
+    }
+    if (!SHA512_Final_nid_postfix(crl->hash, &context)) throw std::runtime_error("d2i_X509_CRL: SHA-512 finalization failed");
+}
+
 LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
     Tlv outer;
     if (!Next(input, SequenceTag, outer)) return nullptr;
@@ -1388,6 +1576,7 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
         return nullptr;
     }
     crl->references = 1;
+    crl->idpReasons = AllCrlReasons;
     crl->crl = static_cast<LibreSsl3CrlInfo*>(calloc_nid_postfix(1, sizeof(LibreSsl3CrlInfo)));
     if (!crl->crl) {
         FreeCrl(crl);
@@ -1403,11 +1592,13 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
         FreeCrl(crl);
         return nullptr;
     }
+    const std::span<const unsigned char> algorithmStart = body;
     crl->sigAlg = DecodeAlgor(body);
     if (!crl->sigAlg) {
         FreeCrl(crl);
         return nullptr;
     }
+    const std::span<const unsigned char> algorithmEncoding = algorithmStart.first(algorithmStart.size() - body.size());
     Tlv signature;
     if (!Next(body, BitStringTag, signature)) {
         FreeCrl(crl);
@@ -1423,29 +1614,139 @@ LibreSsl3X509Crl* DecodeCrl(std::span<const unsigned char>& input) {
         FreeCrl(crl);
         return nullptr;
     }
+    try {
+        HashCrl(crl, tbs.encoded, algorithmEncoding);
+        CacheExtensions(crl);
+    } catch (...) {
+        FreeCrl(crl);
+        throw;
+    }
     return crl;
 }
 
 bool SameString(const Asn1String* first, const Asn1String* second) {
-    if (!first || !second) return first == second;
+    if (!first || !second) return false;
     if (first->type != second->type || first->length != second->length) return false;
     if (first->length <= 0) return true;
     if (!first->data || !second->data) throw std::invalid_argument("X509_CRL_get0_by_cert: null string data");
     return std::memcmp(first->data, second->data, static_cast<std::size_t>(first->length)) == 0;
 }
 
-std::span<const unsigned char> CanonicalEncoding(const LibreSslX509Name* name) {
+std::vector<unsigned char> NameValueEncoding(const Asn1String& value) {
+    if (!IsCanonicalizedType(value.type)) return *CanonicalValue(value);
+    if (value.length < 0) throw std::invalid_argument("X509_CRL: negative name value length");
+    if (value.length > 0 && !value.data) throw std::invalid_argument("X509_CRL: null name value data");
+    std::vector<unsigned char> output;
+    AppendElement(output, 0, static_cast<std::uint64_t>(value.type),
+        std::span<const unsigned char>(value.data, static_cast<std::size_t>(value.length)));
+    return output;
+}
+
+std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* name) {
+    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
+    if (!stack) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entries");
+    if (stack->num < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative name entry count");
+    std::vector<std::vector<std::vector<unsigned char>>> groups;
+    int set = -1;
+    for (int index = 0; index < stack->num; ++index) {
+        if (!stack->data) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry array");
+        const auto* entry = static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(stack->data[index]));
+        if (!entry) throw std::invalid_argument("X509_CRL_get0_by_cert: null name entry");
+        if (entry->set != set) {
+            groups.emplace_back();
+            set = entry->set;
+        }
+        if (groups.empty()) return std::nullopt;
+        const auto* object = static_cast<const LibreSslAsn1Object*>(entry->object);
+        if (!object || !entry->value) throw std::invalid_argument("X509_CRL_get0_by_cert: incomplete name entry");
+        std::vector<unsigned char> content;
+        AppendElement(content, 0, ObjectType, std::span<const unsigned char>(object->data, static_cast<std::size_t>(object->length)));
+        const std::vector<unsigned char> value = NameValueEncoding(*static_cast<const Asn1String*>(entry->value));
+        content.insert(content.end(), value.begin(), value.end());
+        std::vector<unsigned char> encoded;
+        AppendElement(encoded, Constructed, SequenceType, content);
+        groups.back().push_back(std::move(encoded));
+    }
+    std::vector<unsigned char> sets;
+    for (auto& group : groups) {
+        std::sort(group.begin(), group.end());
+        std::vector<unsigned char> members;
+        for (const auto& entry : group) members.insert(members.end(), entry.begin(), entry.end());
+        AppendElement(sets, Constructed, SetType, members);
+    }
+    std::vector<unsigned char> encoding;
+    AppendElement(encoding, Constructed, SequenceType, sets);
+    return encoding;
+}
+
+bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
+    if (buffer->max >= length) {
+        if (buffer->length >= length) std::memset(buffer->data + length, 0, buffer->length - length);
+        buffer->length = length;
+        return true;
+    }
+    if (length > LimitBeforeExpansion) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, AnyFunction, MallocFailure);
+        return false;
+    }
+    const std::size_t capacity = (length + 3) / 3 * 4;
+    auto* data = static_cast<char*>(calloc_nid_postfix(capacity, 1));
+    if (!data) {
+        LibreSslPutError_nid_no_patch(BufferLibrary, AnyFunction, MallocFailure);
+        return false;
+    }
+    if (buffer->data) {
+        std::memcpy(data, buffer->data, buffer->max);
+        std::memset(buffer->data, 0, buffer->max);
+        free_nid_postfix(buffer->data);
+    }
+    buffer->data = data;
+    buffer->max = capacity;
+    buffer->length = length;
+    return true;
+}
+
+bool ReencodeName(LibreSslX509Name* name) {
+    const auto encoding = NameEncoding(name);
+    auto* buffer = static_cast<NameBuffer*>(name->bytes);
+    if (!encoding || !GrowNameBuffer(buffer, encoding->size())) {
+        PutError(MallocFailure);
+        return false;
+    }
+    std::memcpy(buffer->data, encoding->data(), encoding->size());
+    name->modified = 0;
+    free_nid_postfix(name->canonEnc);
+    name->canonEnc = nullptr;
+    const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
+    if (stack->num == 0) {
+        name->canonEnclen = 0;
+        return true;
+    }
+    const auto canonical = CanonicalName(name);
+    if (!canonical) return true;
+    auto* copy = static_cast<unsigned char*>(malloc_nid_postfix(canonical->size()));
+    if (!copy) return true;
+    std::memcpy(copy, canonical->data(), canonical->size());
+    name->canonEnc = copy;
+    name->canonEnclen = static_cast<int>(canonical->size());
+    return true;
+}
+
+bool RefreshCanonicalName(const LibreSslX509Name* name) {
     if (!name) throw std::invalid_argument("X509_CRL_get0_by_cert: null name");
-    if (name->modified) NotImplemented_nid_no_patch("X509_CRL_get0_by_cert: re-encoding a modified X509_NAME");
-    if (name->canonEnclen < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative canonical length");
-    if (!name->canonEnc && name->canonEnclen != 0) throw std::invalid_argument("X509_CRL_get0_by_cert: null canonical encoding");
-    return {name->canonEnc, static_cast<std::size_t>(name->canonEnclen)};
+    if (name->canonEnc && !name->modified) return true;
+    if (!name->bytes) GuestFault_nid_no_patch("X509_CRL_get0_by_cert_nid_postfix");
+    if (name->modified && !ReencodeName(const_cast<LibreSslX509Name*>(name))) return false;
+    return static_cast<int>(static_cast<const NameBuffer*>(name->bytes)->length) >= 0;
 }
 
 bool SameName(const LibreSslX509Name* first, const LibreSslX509Name* second) {
-    const std::span<const unsigned char> left = CanonicalEncoding(first);
-    const std::span<const unsigned char> right = CanonicalEncoding(second);
-    return std::equal(left.begin(), left.end(), right.begin(), right.end());
+    if (!RefreshCanonicalName(first) || !RefreshCanonicalName(second)) return false;
+    if (first->canonEnclen != second->canonEnclen) return false;
+    if (first->canonEnclen < 0) throw std::invalid_argument("X509_CRL_get0_by_cert: negative canonical length");
+    if (first->canonEnclen == 0) return true;
+    if (!first->canonEnc || !second->canonEnc) GuestFault_nid_no_patch("X509_CRL_get0_by_cert_nid_postfix");
+    return std::memcmp(first->canonEnc, second->canonEnc, static_cast<std::size_t>(first->canonEnclen)) == 0;
 }
 
 bool IssuerMatches(const LibreSslX509Name* crlIssuer, const LibreSslX509Name* certificateIssuer,
@@ -1455,6 +1756,16 @@ bool IssuerMatches(const LibreSslX509Name* crlIssuer, const LibreSslX509Name* ce
     return SameName(certificateIssuer, crlIssuer);
 }
 
+bool NamesCertificateIssuer(const LibreSsl3Revoked* revoked) {
+    const LibreSslAsn1Object* object = LibreSsl3::ObjectByNid(CertificateIssuerNid);
+    if (!object) throw std::logic_error("X509_CRL_get0_by_cert: no certificateIssuer object");
+    return FindExtension(revoked->extensions, object, -1) >= 0;
+}
+
+}
+
+LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned char>& input) {
+    return DecodeName(input);
 }
 
 extern "C" {
@@ -1479,14 +1790,33 @@ LibreSsl3X509Crl* APS5_VABI d2i_X509_CRL_nid_postfix(
 
 void* APS5_VABI X509_CRL_get_ext_d2i_nid_postfix(const LibreSsl3X509Crl* crl, int nid, int* crit, int* idx) {
     if (!crl) throw std::invalid_argument(std::string(__func__) + ": null CRL");
-    if (!crl->crl) throw std::invalid_argument(std::string(__func__) + ": null CRL info");
-    return GetExtension(crl->crl->extensions, nid, crit, idx);
+    LibreSsl3CrlInfo* info = nullptr;
+    int savedErrno = errno;
+    bool readable = GuestCopyIn_nid_no_patch(&info, &crl->crl, sizeof(info));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(__func__);
+    if (!info) throw std::invalid_argument(std::string(__func__) + ": null CRL info");
+    const LibreSsl3Stack* extensions = nullptr;
+    savedErrno = errno;
+    readable = GuestCopyIn_nid_no_patch(&extensions, &info->extensions, sizeof(extensions));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(__func__);
+    return GetExtension(extensions, nid, crit, idx);
 }
 
 void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
     if (!crl) return;
-    if (crl->references > 1) {
-        --crl->references;
+    int references = 0;
+    int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&references, &crl->references, sizeof(references));
+    errno = savedErrno;
+    if (!readable) GuestFault_nid_no_patch(__func__);
+    if (references > 1) {
+        const int remaining = references - 1;
+        savedErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(&crl->references, &remaining, sizeof(remaining));
+        errno = savedErrno;
+        if (!written) GuestFault_nid_no_patch(__func__);
         return;
     }
     FreeCrl(crl);
@@ -1494,19 +1824,21 @@ void APS5_VABI X509_CRL_free_nid_postfix(LibreSsl3X509Crl* crl) {
 
 int APS5_VABI X509_CRL_get0_by_cert_nid_postfix(LibreSsl3X509Crl* crl, LibreSsl3Revoked** revoked,
     const LibreSsl3Certificate* certificate) {
-    if (!crl || !crl->crl) return -1;
-    if (!certificate || !certificate->certInfo) return -1;
+    if (!certificate || !certificate->certInfo || !crl || !crl->crl) GuestFault_nid_no_patch(__func__);
     const auto* serial = static_cast<const Asn1String*>(certificate->certInfo->serialNumber);
-    if (!serial) return -1;
     const auto* issuer = static_cast<const LibreSslX509Name*>(certificate->certInfo->issuer);
     const LibreSsl3Stack* entries = crl->crl->revoked;
     if (!entries) return 0;
     if (entries->num < 0) throw std::invalid_argument(std::string(__func__) + ": negative revoked count");
+    if (!serial && entries->num > 0) GuestFault_nid_no_patch(__func__);
+    bool entryIssuers = false;
     for (int index = 0; index < entries->num; ++index) {
         if (!entries->data) throw std::invalid_argument(std::string(__func__) + ": null revoked array");
         auto* entry = static_cast<LibreSsl3Revoked*>(static_cast<void*>(entries->data[index]));
         if (!entry) throw std::invalid_argument(std::string(__func__) + ": null revoked entry");
+        if (NamesCertificateIssuer(entry)) entryIssuers = true;
         if (!SameString(entry->serialNumber, serial)) continue;
+        if (entryIssuers) NotImplemented_nid_no_patch("X509_CRL_get0_by_cert: certificateIssuer entry extension");
         if (!IssuerMatches(crl->crl->issuer, issuer, entry)) continue;
         if (revoked) *revoked = entry;
         return entry->reason == CrlReasonRemoveFromCrl ? 2 : 1;

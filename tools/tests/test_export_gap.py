@@ -101,14 +101,14 @@ class ExportGapTests(unittest.TestCase):
             inventory = Path(directory) / "expected.txt"
             inventory.write_text("\n".join(sorted([present, missing, unknown])), encoding="utf-8")
             args = ["--module", MODULE, "--db", str(db)]
-            expected = run_tool(root, prx, args + ["--nids", str(inventory)])
+            expected = run_tool_with_stderr(root, prx, args + ["--nids", str(inventory)])
             self.assertEqual(expected[0], 0)
-            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[1])
+            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[2])
             elf = Path(directory) / "module.prx"
             for build in (build_elf, build_sce_module):
                 with self.subTest(build=build.__name__):
                     elf.write_bytes(build(symbols))
-                    self.assertEqual(run_tool(root, prx, args + ["--elf", str(elf)]), expected)
+                    self.assertEqual(run_tool_with_stderr(root, prx, args + ["--elf", str(elf)]), expected)
 
     def test_elf_input_errors_preserve_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -675,6 +675,20 @@ class ExportGapTests(unittest.TestCase):
                 if line:
                     self.assertEqual(len(line), 11)
 
+    def test_standard_output_without_out_holds_only_missing_nids(self):
+        first = nid_names.compute_nid("sceExampleAlpha")
+        second = nid_names.compute_nid("sceExampleBeta")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int APS5_VABI sceExampleAlpha(void) { return 0; }\n"})
+            write_table(tables, MODULE, [first, second])
+            db = write_db(directory, [(first, "sceExampleAlpha"), (second, "sceExampleBeta")])
+            code, output, error = run_tool_with_stderr(root, prx, ["--module", MODULE, "--export-table", str(tables), "--db", str(db)])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines(), [second])
+            self.assertIn(f"{MODULE}: 1 missing", error)
+            self.assertIn(f"missing {second} sceExampleBeta", error)
+
     def test_self_call_in_header_is_reported(self):
         nid = nid_names.compute_nid("sceExampleHeaderCall")
         with tempfile.TemporaryDirectory() as directory:
@@ -800,6 +814,31 @@ class ExportGapTests(unittest.TestCase):
             code, _, error = run_tool_with_stderr(root, prx, ["--module", "libSceDoesNotExist", "--export-table", str(tables), "--db", str(db)])
             self.assertEqual(code, 2)
             self.assertIn("FAIL:", error)
+
+    def test_unwritable_output_and_unreadable_database_are_reported(self):
+        nid = nid_of("sceExampleAlpha")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int helper(void) { return 0; }\n"})
+            write_table(tables, MODULE, [nid])
+            db = write_db(directory, [(nid, "sceExampleAlpha")])
+            folder = Path(directory) / "folder"
+            folder.mkdir()
+            absent = Path(directory) / "absent"
+            base = ["--module", MODULE, "--export-table", str(tables)]
+            for extra, expected in (
+                (["--db", str(db), "--out", str(folder)], f"FAIL: {folder}: output is a directory\n"),
+                (["--db", str(db), "--out", str(absent / "out.txt")], f"FAIL: {absent / 'out.txt'}: cannot write output: "),
+                (["--db", str(folder)], f"FAIL: {folder}: cannot read NID database: "),
+            ):
+                with self.subTest(expected=expected):
+                    code, output, error = run_tool_with_stderr(root, prx, base + extra)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(output, "")
+                    self.assertTrue(error.startswith(expected), error)
+                    self.assertEqual(error.count("\n"), 1)
+            self.assertEqual(list(folder.iterdir()), [])
+            self.assertFalse(absent.exists())
 
     def test_out_refuses_to_overwrite_db(self):
         first = nid_names.compute_nid("sceExampleAlpha")
@@ -1086,6 +1125,29 @@ class MaskCodeTests(unittest.TestCase):
         self.assertTrue(masked.startswith("call("))
         self.assertTrue(masked.endswith(");\n"))
 
+    def test_fast_mask_matches_token_regex_on_cpp_edge_cases(self):
+        samples = [
+            'int a = 1\'000\'000; const char* s = u8R"tag(APS5_VABI fake() /*)tag"; int b = 0;\n',
+            'char c = L\'x\'; const char* r = R"(line1\nline2)"; int ok = 1;\n',
+            '#define M(x) int APS5_VABI x(void) { return 0; }\n#error don\'t break\nint z = 1;\n',
+            'int x = 1; /* unclosed block comment\nint y = 2;\n',
+            'const char* u = "unclosed\nint keep = 3;\n',
+            'int a = 0x1\'2 + \'a\' + 0;\n',
+        ]
+        for token in (nid_names.CPP_TOKEN, export_gap.DIRECTIVE_TOKEN, export_gap.NON_DEFINE_DIRECTIVE_TOKEN):
+            for sample in samples:
+                expected = token.sub(
+                    lambda m: m.group() if m.group("code") is not None else "\n".join(" " * len(line) for line in m.group().split("\n")),
+                    sample,
+                )
+                with self.subTest(token=token.pattern[:24], sample=sample[:24]):
+                    self.assertEqual(export_gap.mask_code(sample, token), expected)
+
+    def test_collect_source_exports_handles_directive_in_direct_init_data_def(self):
+        source = 'extern "C" {\nint sceExampleData_nid_postfix(\n#if 1\n1\n#endif\n);\n}\n'
+        provided = export_gap.collect_source_exports([(Path("Data.cpp"), source)])
+        self.assertIn(nid_names.compute_nid("sceExampleData"), provided)
+
 
 class MaskDirectivesTests(unittest.TestCase):
     def test_directive_lines_and_continuations_are_blanked(self):
@@ -1101,32 +1163,6 @@ class MaskDirectivesTests(unittest.TestCase):
     def test_text_without_directives_is_unchanged(self):
         source = "int a;\r\nint b = 1 \\\n  + 2;\r\n"
         self.assertEqual(export_gap.mask_directives(source), source)
-
-
-class RecordProvidedTests(unittest.TestCase):
-    def test_no_patch_cut_registers_the_base_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch_cut")
-        self.assertEqual(provided, {"sceFoo": "literally as sceFoo under sceFoo_nid_no_patch_cut"})
-
-    def test_no_patch_registers_the_full_name(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo_nid_no_patch", "libX")
-        self.assertEqual(provided, {"sceFoo_nid_no_patch": "libX literally as sceFoo_nid_no_patch"})
-
-    def test_plain_and_postfixed_names_register_the_computed_nid(self):
-        nid = nid_names.compute_nid("sceFoo")
-        plain, postfixed = {}, {}
-        export_gap.record_provided(plain, "sceFoo")
-        export_gap.record_provided(postfixed, "sceFoo_nid_postfix", "libX")
-        self.assertEqual(plain, {nid: "under its own name sceFoo"})
-        self.assertEqual(postfixed, {nid: "libX under sceFoo_nid_postfix for sceFoo"})
-
-    def test_first_origin_wins(self):
-        provided = {}
-        export_gap.record_provided(provided, "sceFoo", "first")
-        export_gap.record_provided(provided, "sceFoo", "second")
-        self.assertEqual(list(provided.values()), ["first under its own name sceFoo"])
 
 
 class LoadConsoleNidsTests(unittest.TestCase):
@@ -1147,6 +1183,36 @@ class LoadConsoleNidsTests(unittest.TestCase):
         parse.assert_called_once_with("nids.txt")
         self.assertEqual(console, {"libA": ["AAAAAAAAAAA", "BBBBBBBBBBB"], "libB": ["AAAAAAAAAAA", "BBBBBBBBBBB"]})
         self.assertIsNot(console["libA"], console["libB"])
+
+    def test_source_texts_and_self_calls_handle_dot_files_and_non_word_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Source.cpp").write_text(
+                "struct Number { int operator+(int x) { return x; } };\n"
+                "int f() { return Number{}.operator+(1) + Number{}.operator+ (2); }\n",
+                encoding="utf-8",
+            )
+            (root / ".tracked.cpp").write_text("int APS5_VABI sceTracked_nid_postfix(void) { return 0; }\n", encoding="utf-8")
+            (root / "..cpp").write_text("int APS5_VABI scePhantom_nid_postfix(void) { return 0; }\n", encoding="utf-8")
+            (root / ".cpp").write_text("int APS5_VABI sceDotOnly_nid_postfix(void) { return 0; }\n", encoding="utf-8")
+            fixture_names = ("Source.cpp", ".tracked.cpp", "..cpp", ".cpp")
+            expected_names = sorted(
+                name for name in fixture_names
+                if Path(name).suffix.lower() in export_gap._SOURCE_SUFFIXES
+            )
+            names = [path.name for path, _ in export_gap.source_texts(root)]
+            self.assertEqual(names, expected_names)
+            provided = export_gap.collect_provided(root)
+            self.assertIn(export_gap.nid_names.compute_nid("sceTracked"), provided)
+            self.assertNotIn(export_gap.nid_names.compute_nid("sceDotOnly"), provided)
+            phantom_nid = export_gap.nid_names.compute_nid("scePhantom")
+            if Path("..cpp").suffix.lower() in export_gap._SOURCE_SUFFIXES:
+                self.assertIn(phantom_nid, provided)
+            else:
+                self.assertNotIn(phantom_nid, provided)
+            calls = export_gap.find_self_calls(root, {"AAAAAAAAAAA": "operator+"})
+            self.assertEqual([c[0] for c in calls], ["operator+", "operator+", "operator+"])
+            self.assertEqual([c[3] for c in calls], [1, 2, 2])
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 #include <relinker/domain/Types.hpp>
 #include <map>
 #include <set>
+#include <span>
 
 namespace Relinker::UnusedNidFilter {
 
@@ -29,8 +30,8 @@ struct StrictReachabilityInput {
 };
 
 struct StrictReachabilityResult {
-    std::set<VirtualAddress> Instructions;
     std::set<VirtualAddress> ImportSlots;
+    std::size_t InstructionCount = 0;
     std::size_t IndirectTransfers = 0;
     std::size_t LiveRegions = 0;
     std::size_t TotalRegions = 0;
@@ -40,6 +41,8 @@ struct StrictReachabilityResult {
 StrictReachabilityResult AnalyzeStrictReachability(const StrictReachabilityInput& input);
 
 std::vector<VirtualAddress> ReadRelativeTableTargets(const std::vector<StrictDataRegion>& data, VirtualAddress base, VirtualAddress textVaddr, std::size_t textSize);
+
+std::vector<VirtualAddress> ReadRelativeTableTargets(std::span<const std::uint8_t> text, VirtualAddress base, VirtualAddress textVaddr);
 
 }
 

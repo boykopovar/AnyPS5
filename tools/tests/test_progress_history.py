@@ -667,7 +667,25 @@ class ProgressHistoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     progress_history.daily_commits("no-such-ref")
         self.assertIn("no-such-ref", str(raised.exception))
-        self.assertIn("unknown revision", str(raised.exception))
+        self.assertIn("git log", str(raised.exception))
+
+    def test_existing_path_is_not_a_history_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "-C", directory, "init", "-q"], check=True)
+            commit(root, "2026-01-01", "initial", "int APS5_VABI A() { return 0; }\n")
+            with patch.object(progress, "ROOT", root):
+                with self.assertRaisesRegex(ValueError, "core/libs/prx"):
+                    progress_history.daily_commits("core/libs/prx")
+
+    def test_path_separator_is_not_a_history_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "-C", directory, "init", "-q"], check=True)
+            (root / "--").write_text("tracked file\n", encoding="utf-8")
+            commit(root, "2026-01-01", "initial", "int APS5_VABI A() { return 0; }\n")
+            with patch.object(progress, "ROOT", root), self.assertRaisesRegex(ValueError, "not a Git revision"):
+                progress_history.daily_commits("--")
 
     def test_days_are_utc_whatever_the_committer_offset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -707,12 +725,43 @@ class ProgressHistoryTests(unittest.TestCase):
                     "shaders": {"done": 1, "total": 1, "percent": 100.0}}
         points = [point("2026-01-01", 100), point("2026-01-03", 150), point("2026-01-05", 170),
                   point("2026-01-09", 400), point("2026-01-11", 430)]
-        self.assertEqual(progress_history.gained(points, 7), 280)
-        self.assertEqual(progress_history.gained(points, 30), 330)
-        self.assertEqual(progress_history.gained(points[:1], 7), 0)
+        self.assertEqual(progress_history.gain_window(points, 7), (8, 280))
+        self.assertEqual(progress_history.gain_window(points, 30), (10, 330))
+        self.assertEqual(progress_history.gain_window(points[:1], 7), (0, 0))
         badge = progress_history.weekly_badge(points)
-        self.assertIn('aria-label="implemented in 7 days: +280 functions"', badge)
+        self.assertIn('aria-label="implemented in 8 days: +280 functions"', badge)
         ET.fromstring(badge)
+        self.assertIn("Last 8 days +280", progress_history.daily(points))
+
+    def test_short_history_labels_the_measured_span(self):
+        points = [
+            {"date": "2026-01-01", "libraries": {"done": 10, "total": 100, "percent": 10}},
+            {"date": "2026-01-02", "libraries": {"done": 15, "total": 100, "percent": 15}},
+            {"date": "2026-01-04", "libraries": {"done": 30, "total": 100, "percent": 30}},
+        ]
+        badge = ET.fromstring(progress_history.weekly_badge(points))
+        self.assertEqual(badge.attrib["aria-label"], "implemented in 3 days: +20 functions")
+        chart = progress_history.daily(points)
+        self.assertIn("Last 3 days +20", chart)
+        self.assertIn("Last 2-day interval +15", chart)
+        self.assertIn("2026-01-02 to 2026-01-04: +15 implemented", chart)
+        self.assertIn("between measurements", ET.fromstring(chart).attrib["aria-label"])
+
+    def test_cli_writes_actual_gap_measurements_to_html_and_the_badge(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            commit(root, "2026-01-01", "one", "int APS5_VABI A() { return 0; }\n")
+            commit(root, "2026-01-09", "two", "int APS5_VABI A() { return 0; }\nint APS5_VABI B() { return 0; }\n")
+            output = root / "reports"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                progress_history.main([str(output)])
+            html = (output / "history.html").read_text(encoding="utf-8")
+            self.assertIn("2026-01-01 to 2026-01-09: +1 implemented", html)
+            self.assertIn("between measurements", html)
+            badge = ET.parse(output / "badge-week.svg").getroot()
+            self.assertEqual(badge.attrib["aria-label"], "implemented in 8 days: +1 functions")
 
     def test_daily_bars_show_gains_and_drops(self):
         def point(day, done):
@@ -720,14 +769,24 @@ class ProgressHistoryTests(unittest.TestCase):
                     "shaders": {"done": 1, "total": 1, "percent": 100.0}}
         points = [point("2026-01-01", 100), point("2026-01-02", 1505), point("2026-01-03", 1490)]
         svg = progress_history.daily(points)
-        ET.fromstring(svg)
+        root = ET.fromstring(svg)
         self.assertIn("2026-01-02: +1,405 implemented", svg)
         self.assertIn("2026-01-03: -15 implemented", svg)
-        self.assertIn("Last 7 days +1,390", svg)
+        self.assertIn("Last 2 days +1,390", svg)
         self.assertIn("Last day -15", svg)
-        self.assertEqual(svg.count("<rect x="), 2)
+        bars = [rect for rect in root.findall("{*}rect") if rect.get("fill") == progress_history.LIBRARY_SERIES[2]]
+        self.assertEqual(len(bars), 2)
+        self.assertTrue(all(float(bar.get("height")) > 0 for bar in bars))
         self.assertEqual(progress_history.daily(points[:1]), "")
         self.assertIn("implemented per day", progress_history.page(points))
+
+    def test_daily_zero_has_a_tooltip_target(self):
+        libraries = {"done": 10, "total": 100, "percent": 10}
+        points = [{"date": day, "libraries": libraries} for day in ("2026-01-01", "2026-01-02")]
+        chart = ET.fromstring(progress_history.daily(points))
+        target = next(rect for rect in chart.findall("{*}rect") if rect.find("{*}title") is not None)
+        self.assertEqual(target.findtext("{*}title"), "2026-01-02: +0 implemented")
+        self.assertGreater(float(target.get("height")), 0)
 
     def test_axis_labels_fall_on_calendar_days_without_commits(self):
         start = date(2026, 8, 3).toordinal()
@@ -769,15 +828,16 @@ class ProgressHistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "site"
             with patch.object(progress_history, "collect", return_value=[point]):
-                progress_history.main([str(output)])
+                progress_history.main([str(output), "--ref", "feature/a&b"])
             svg = (output / "history.svg").read_text(encoding="utf-8")
             self.assertIn("\u25cf", svg)
             html = (output / "history.html").read_text(encoding="utf-8")
             self.assertIn("<!DOCTYPE html>", html)
+            self.assertIn("<code>feature/a&amp;b</code>", html)
             data = json.loads((output / "history.json").read_text(encoding="utf-8"))
             self.assertEqual(data, [point])
             badge = (output / "badge-week.svg").read_text(encoding="utf-8")
-            self.assertIn("+0 functions", badge)
+            self.assertIn('aria-label="implemented in 7 days: unavailable"', badge)
 
     def test_main_rejects_aliased_output_reports(self):
         point = {"date": "2026-01-01", "commit": "abc1234",
@@ -950,6 +1010,34 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertEqual(progress_history.shader_counts(point, "decoded"), 3)
         self.assertIsNone(progress_history.shader_counts(point, "other"))
         self.assertEqual(progress_history.shader_counts(point, "gfx1013"), 7)
+
+
+    def test_main_reconfigures_streams(self):
+        class Stream:
+            def __init__(self):
+                self.encoding = None
+                self.errors = None
+
+            def reconfigure(self, encoding=None, errors=None):
+                self.encoding = encoding
+                self.errors = errors
+
+            def write(self, text):
+                pass
+
+            def flush(self):
+                pass
+
+        out, err = Stream(), Stream()
+        with patch.object(progress_history.sys, "stdout", out), patch.object(progress_history.sys, "stderr", err):
+            try:
+                progress_history.main([])
+            except SystemExit:
+                pass
+        self.assertEqual(out.encoding, "utf-8")
+        self.assertEqual(out.errors, "backslashreplace")
+        self.assertEqual(err.encoding, "utf-8")
+        self.assertEqual(err.errors, "backslashreplace")
 
 
 if __name__ == "__main__":

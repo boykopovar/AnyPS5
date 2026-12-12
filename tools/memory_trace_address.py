@@ -1,5 +1,7 @@
 import argparse
 import codecs
+import errno
+import os
 import re
 import sys
 from collections import deque
@@ -21,8 +23,10 @@ OPERATIONS = (
     "protect",
     "unmap released view",
     "unmap",
+    "reserve within existing reservation",
     "reserve",
 )
+OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ") ")
 
 
 @dataclass(frozen=True)
@@ -40,21 +44,25 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
-        match = TRACE_PREFIX.match(line)
-        if match is None:
+        if "[memory]" not in line:
             continue
-        detail = line[match.end():].rstrip("\r\n")
-        operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
-        if operation is None:
-            continue
-        address = RANGE.match(detail, len(operation) + 1)
-        if address is None:
-            raise ValueError(f"line {number}: {operation} event has no address range")
-        start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
-        size = int(address["size"], 16)
-        if start >= ADDRESS_LIMIT or size >= ADDRESS_LIMIT or start + size > ADDRESS_LIMIT:
-            raise ValueError(f"line {number}: {operation} event range must fit in unsigned 64-bit addresses")
-        yield MappingEvent(number, operation, start, size, detail)
+        for text in line.rstrip("\r\n").split("\r"):
+            match = TRACE_PREFIX.match(text)
+            if match is None:
+                continue
+            detail = text[match.end():]
+            token = OPERATION.match(detail)
+            if token is None:
+                continue
+            operation = token[1]
+            address = RANGE.match(detail, token.end())
+            if address is None:
+                raise ValueError(f"line {number}: {operation} event has no address range")
+            start = 0 if address["address"] == "(nil)" else int(address["address"], 16)
+            size = int(address["size"], 16)
+            if start >= ADDRESS_LIMIT or size >= ADDRESS_LIMIT or start + size > ADDRESS_LIMIT:
+                raise ValueError(f"line {number}: {operation} event range must fit in unsigned 64-bit addresses")
+            yield MappingEvent(number, operation, start, size, detail)
 
 
 def parse_number(value):
@@ -104,9 +112,14 @@ def render_events(events, path, start, size, limit):
 
 
 def decode_trace(source):
-    bom = source.peek(2)[:2]
-    encoding = "utf-16" if bom in (codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE) else "utf-8-sig"
-    return TextIOWrapper(source, encoding=encoding, errors="replace")
+    bom = source.peek(4)[:4]
+    if bom in (codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE):
+        encoding = "utf-32"
+    elif bom[:2] in (codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE):
+        encoding = "utf-16"
+    else:
+        encoding = "utf-8-sig"
+    return TextIOWrapper(source, encoding=encoding, errors="replace", newline="\n")
 
 
 def main(argv=None):
@@ -125,10 +138,25 @@ def main(argv=None):
     try:
         start, size = parse_range(args.address, args.length)
         with args.trace.open("rb") as raw, decode_trace(raw) as source:
-            output = render_events(iter_events(source), args.trace, start, size, args.limit)
-        sys.stdout.write(output)
+            try:
+                output = render_events(iter_events(source), args.trace, start, size, args.limit)
+            except ValueError as error:
+                raise ValueError(f"{args.trace}: {error}") from error
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    try:
+        sys.stdout.write(output)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            parser.error(str(error))
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
     return 0
 
 

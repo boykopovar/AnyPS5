@@ -91,6 +91,8 @@ results = run(body, rows, wave64=True, ieee=0, dx10_clamp=1,
 Usual workflow: run the instruction on rows that separate the candidate models (edge values, NaN payloads, rounding
 ties), write a model that matches every row, implement it, and put measured rows in the execution test.
 
+`--validate-only` checks the input rows and reports the padded row count and the number of dispatches without assembling or running the kernel, so it runs without an AMD GPU; with `--json` the report is JSON. `--coarse` places the input and output in coarse-grained GPU memory instead of the default fine-grained memory.
+
 ## Curated probe catalog
 
 [`probe_catalog.py`](../../tools/hw-oracle/probe_catalog.py) provides a small checked-in set of explicit, reviewable
@@ -113,6 +115,12 @@ python3 tools/hw-oracle/probe_catalog.py generate --output-dir /tmp/anyps5-probe
 Each generated case directory contains `body.s`, `rows.txt` and `probe.json`. These files can also be passed to
 `hw_oracle.py` directly, with the required floating-point options from `probe.json`.
 
+A probe can store additional input words in the optional `extra_words` array. Each word is an unsigned 32-bit integer
+or a decimal or hexadecimal string, as in the input rows. The generated bundle packs a nonempty array into
+`extra.bin` in little-endian order. Pass that file as `--extra extra.bin` when running the bundle directly. Every dispatch receives
+the same payload at the [input buffer offset described above](#kernel). Use the lane ID in the body to select words
+for individual lanes.
+
 To run the catalog, provide a user-chosen label for the machine and GPU, then ask for the report summary:
 
 ```sh
@@ -121,10 +129,11 @@ python3 tools/hw-oracle/probe_catalog.py coverage --results-dir measurements --d
 ```
 
 `run` measures every default catalog entry; repeat `--probe ID` to select explicit entries. It does not overwrite an existing
-measurement file. Reports include the hardware-oracle runtime and assembly target, the exact catalog digest, all input
-and output words, and the user-supplied device label. The ordinary `run` command does not check the label against the
-physical GPU. The assembly target alone does not identify a GPU model or driver. `coverage` checks each probe
-definition digest, inputs and settings. Adding another probe leaves existing measurements valid; editing a probe marks only that
+measurement file. Reports include the hardware-oracle runtime and assembly target, the exact catalog digest, the
+input rows and output words, the payload size and SHA-256, and the user-supplied device label. The ordinary `run`
+command does not check the label against the physical GPU. The assembly target alone does not identify a GPU model or
+driver. `coverage` checks each probe definition digest, inputs and settings. Adding another probe leaves existing
+measurements valid; editing a probe marks only that
 probe's old report stale. It reports missing, stale or invalid files separately and exits 1 when the selected probe set
 is incomplete. Use `--json` for machine-readable coverage data.
 
@@ -175,7 +184,9 @@ HW_ORACLE_RUNTIME=vulkan HW_ORACLE_VULKAN_RUNNER="$RUNNER" \
 python3 tools/hw-oracle/compare_results.py hardware.json recompiler.json
 ```
 
-The report's `runtime` field says which side produced it.
+The report's `runtime` field says which side produced it. Pass `--max-differences N` to print at most N differing words,
+or zero for counts only. The comparison still checks every word. Exit status 1 means a difference was found,
+and 2 means the reports were invalid or incompatible.
 
 - Compute only.
 - Whole waves: Python pads the rows with zeros to the wave size, so cross-lane instructions see the padded lanes.
@@ -217,6 +228,31 @@ measured here; a result that depends on these differences needs a run on RDNA2.
   `s_wait_kmcnt`.
 - `probe_catalog.py` passes 0 or 1 for both modes, so its probes don't run on gfx12.
 - `ds_cmpst_b32` is not accepted, as on gfx11.
+
+## f64 reciprocal and root tables
+
+`tools/rdna2-datapath/` derives the 128 rows of `ReciprocalRows`, `RootReciprocalRows` and `RootRows` in
+`SpirvAluEmitterFloat64.cpp` from the hardware, on Linux with an RDNA 2 GPU:
+
+```sh
+python3 tools/rdna2-datapath/record.py /tmp/datapath
+python3 tools/rdna2-datapath/tables.py /tmp/datapath --check
+```
+
+`record.py` runs `v_rcp_f64` on every value of the top 23 fraction bits at exponent 0, and `v_rsq_f64` and `v_sqrt_f64`
+at exponents 0 and 1, with the low 29 input bits zero (5 x 2^23 results). It then runs 2^20 sample inputs per
+instruction with f64 denormals kept and flushed: zeros, infinities, NaNs, denormals, the exponent extremes, fractions
+with only the low 29 bits set and fractions with all bits set. All of it takes about 20 minutes on gfx1036.
+
+`tables.py` builds `solve.cpp`, which fits each segment (32 for `v_rcp_f64`, 32 per exponent parity for `v_rsq_f64`,
+16 per parity for `v_sqrt_f64`). A least-squares cubic gives the first guesses; the slope and base of the linear term
+are searched until the rounded linear value matches every point the cubic places unambiguously, and the cubic weight
+`curve + 2 * floor((cubic * t + phase) / 2^shift)` is searched until the segment's model reproduces all its results. A
+segment without an exact fit fails. With `--check`, the rows are compared with the arrays in
+`SpirvAluEmitterFloat64.cpp`, and the emitter's model (the rows, the constants of each `DatapathUnit`, the low input
+bits and the special cases) is replayed on the sample recordings; any difference fails. The emitter rounds
+`cubic * (t + 1)` to nearest even instead of using the phase, which the replay covers. Without `--check` the arrays are
+printed.
 
 ## Limits
 
