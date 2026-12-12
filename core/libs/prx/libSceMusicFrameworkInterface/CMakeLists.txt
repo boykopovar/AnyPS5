@@ -1,5 +1,6 @@
 add_library(libSceMusicFrameworkInterface SHARED EXCLUDE_FROM_ALL Export.cpp)
 target_include_directories(libSceMusicFrameworkInterface PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceMusicFrameworkInterface PRIVATE libSceMediaFrameworkInterface)
 configure_windows_unwind(libSceMusicFrameworkInterface)
 
 if(BUILD_TESTING)

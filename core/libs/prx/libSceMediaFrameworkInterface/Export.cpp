@@ -1,9 +1,46 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceMediaFrameworkInterface/include/InventoryExports.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+
+namespace {
+
+constexpr int ErrorInvalidArgument = static_cast<int>(0x81790001u);
+constexpr int ErrorNotInitialized = static_cast<int>(0x8179000Du);
+
+struct SourceState {
+    double volume = 1.0;
+    std::int32_t muted = 0;
+    std::int32_t loop = 0;
+    std::int32_t shuffle = 0;
+    double currentTime = 0.0;
+    bool playing = false;
+    bool paused = false;
+};
+
+std::mutex g_mutex;
+bool g_initialized = false;
+std::map<std::int32_t, SourceState> g_sources;
+std::int32_t g_nextHandle = 1;
+double g_allVolume = 1.0;
+
+bool IsInitialized() {
+    std::lock_guard lock(g_mutex);
+    return g_initialized;
+}
+
+void SetInitialized(bool value) {
+    std::lock_guard lock(g_mutex);
+    g_initialized = value;
+    if (!value) g_sources.clear();
+}
+
+} // namespace
 
 extern "C" {
 
@@ -13,7 +50,8 @@ APS5_DUMMY_FUN
 
 extern "C" {
 
-int APS5_VABI sceMediaFwAbortMessage() {
+int APS5_VABI sceMediaFwAbortMessage(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21,8 +59,21 @@ int APS5_VABI sceMediaFwAddEsvmDecoder() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwAddSrc() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwAddSrc(const void* a1, const void*, const void* a3) {
+    if (a1 == nullptr || a3 == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    while (g_sources.count(g_nextHandle) != 0) ++g_nextHandle;
+    const std::int32_t handle = g_nextHandle++;
+    g_sources.emplace(handle, SourceState{});
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(const_cast<void*>(a3), &handle, sizeof(handle));
+    errno = savedErrno;
+    if (!written) {
+        g_sources.erase(handle);
+        return ErrorInvalidArgument;
+    }
+    return 0;
 }
 
 int APS5_VABI sceMediaFwAddSrcWithoutParam() {
@@ -90,7 +141,10 @@ int APS5_VABI sceMediaFwDestroyEsvmCore() {
 }
 
 int APS5_VABI sceMediaFwFinalize() {
-    NotImplemented_nid_no_patch(__func__);
+    std::lock_guard lock(g_mutex);
+    g_initialized = false;
+    g_sources.clear();
+    return 0;
 }
 
 int APS5_VABI sceMediaFwFlushEsvmDecoder() {
@@ -121,8 +175,16 @@ int APS5_VABI sceMediaFwGetAllSrcList() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetAllVolume() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetAllVolume(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const double volume = g_allVolume;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &volume, sizeof(volume));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwGetAutoPlay() {
@@ -145,7 +207,9 @@ int APS5_VABI sceMediaFwGetCanvasInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCapability() {
+int APS5_VABI sceMediaFwGetCapability(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -153,35 +217,71 @@ int APS5_VABI sceMediaFwGetClosedCaption() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCurrentTime() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetCurrentTime(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const double currentTime = found->second.currentTime;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &currentTime, sizeof(currentTime));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwGetDisplaySize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetDuration() {
+int APS5_VABI sceMediaFwGetDuration(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetLoop() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetLoop(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t loop = found->second.loop;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &loop, sizeof(loop));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwGetMediaKeys() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMediaListEntryInfo() {
+int APS5_VABI sceMediaFwGetMediaListEntryInfo(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMuted() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetMuted(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t muted = found->second.muted;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &muted, sizeof(muted));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwGetNetworkState() {
+int APS5_VABI sceMediaFwGetNetworkState(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -209,8 +309,18 @@ int APS5_VABI sceMediaFwGetSeekableRanges() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetShuffle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetShuffle(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t shuffle = found->second.shuffle;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &shuffle, sizeof(shuffle));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwGetSrcId() {
@@ -233,28 +343,67 @@ int APS5_VABI sceMediaFwGetVideoOutStatus() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetVolume() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwGetVolume(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const double volume = found->second.volume;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &volume, sizeof(volume));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwInitialize() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwInitialize(const void* param) {
+    if (param == nullptr) return ErrorInvalidArgument;
+    SetInitialized(true);
+    return 0;
 }
 
 int APS5_VABI sceMediaFwIsLiveStreaming() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsPaused() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwIsPaused(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t paused = found->second.paused ? 1 : 0;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &paused, sizeof(paused));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwIsPlaying() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwIsPlaying(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t playing = found->second.playing ? 1 : 0;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &playing, sizeof(playing));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwLoad() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwLoad(std::int32_t handle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.playing = false;
+    found->second.paused = false;
+    found->second.currentTime = 0.0;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwMediaKeySessionClose() {
@@ -341,15 +490,29 @@ int APS5_VABI sceMediaFwMediaSourceSetDuration() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwPause() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwPause(std::int32_t handle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.playing = false;
+    found->second.paused = true;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwPlay() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwPlay(std::int32_t handle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.playing = true;
+    found->second.paused = false;
+    return 0;
 }
 
-int APS5_VABI sceMediaFwRegisterNotifyMessage() {
+int APS5_VABI sceMediaFwRegisterNotifyMessage(const void*, const void*, const void*, const void* a4, const void* a5) {
+    if (a4 == nullptr || a5 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -357,15 +520,20 @@ int APS5_VABI sceMediaFwRemoveEsvmDecoder() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwRemoveSrc() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwRemoveSrc(std::int32_t handle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    if (g_sources.erase(handle) == 0) NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceMediaFwRequestMediaKeySystemAccess() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSendMessageSynchronously() {
+int APS5_VABI sceMediaFwSendMessageSynchronously(std::int32_t, const void*, const void*, const void* a4, const void*, const void*, const void* a7, const void* a8) {
+    if (a4 == nullptr || a7 == nullptr || a8 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -381,8 +549,11 @@ int APS5_VABI sceMediaFwSetAllShuffle() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetAllVolume() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetAllVolume(std::int32_t, double volume) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    g_allVolume = volume;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSetAutoPlay() {
@@ -397,24 +568,39 @@ int APS5_VABI sceMediaFwSetClosedCaption() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetCurrentTime() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetCurrentTime(std::int32_t handle, double time) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.currentTime = time;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSetDisplaySize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetLoop() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetLoop(std::int32_t handle, std::int32_t loop) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.loop = loop;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSetMediaKeys() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetMuted() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetMuted(std::int32_t handle, std::int32_t muted) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.muted = muted;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSetPlaybackRange() {
@@ -425,8 +611,13 @@ int APS5_VABI sceMediaFwSetPlaybackRate() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetShuffle() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetShuffle(std::int32_t handle, std::int32_t shuffle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.shuffle = shuffle;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSetThumbnailInfo() {
@@ -437,8 +628,13 @@ int APS5_VABI sceMediaFwSetVideoMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetVolume() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwSetVolume(std::int32_t handle, double volume) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.volume = volume;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSourceBufferAbort() {
@@ -493,15 +689,23 @@ int APS5_VABI sceMediaFwSourceBufferSetMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwStop() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwStop(std::int32_t handle) {
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    found->second.playing = false;
+    found->second.paused = false;
+    found->second.currentTime = 0.0;
+    return 0;
 }
 
 int APS5_VABI sceMediaFwSuppressBgm() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwUnregisterNotifyMessage() {
+int APS5_VABI sceMediaFwUnregisterNotifyMessage(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -547,15 +751,33 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no
 }
 APS5_EXPORT("+STGw1QE-8Q", libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown__plus_teOflV0v_minus_M_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwIsStopped(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t stopped = (!found->second.playing && !found->second.paused) ? 1 : 0;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &stopped, sizeof(stopped));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
-APS5_EXPORT("+teOflV0v-M", libSceMediaFrameworkInterfaceUnknown__plus_teOflV0v_minus_M_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown__minus_Lf8KOdIynA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwIsSeeking(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t seeking = 0;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &seeking, sizeof(seeking));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
-APS5_EXPORT("-Lf8KOdIynA", libSceMediaFrameworkInterfaceUnknown__minus_Lf8KOdIynA_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_1mkt123TV1A_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -577,10 +799,10 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch() {
 }
 APS5_EXPORT("38g7siaqu94", libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_3AIbeP_minus_Tj6Q_nid_no_patch() {
+int APS5_VABI sceMediaFwSkipPrevious(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("3AIbeP-Tj6Q", libSceMediaFrameworkInterfaceUnknown_3AIbeP_minus_Tj6Q_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_4a1rh7CJPJ4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -637,10 +859,10 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch() {
 }
 APS5_EXPORT("Gv907DkshBU", libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_IBcQZfrqN4M_nid_no_patch() {
+int APS5_VABI sceMediaFwSkipNext(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("IBcQZfrqN4M", libSceMediaFrameworkInterfaceUnknown_IBcQZfrqN4M_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Lzn67DjK5Bw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -727,10 +949,11 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch
 }
 APS5_EXPORT("eqlL8X+0rds", libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_ihT8S4xb7mM_nid_no_patch() {
+int APS5_VABI sceMediaFwSendMessageAsynchronously(std::int32_t, const void*, const void*, const void* a4, const void*, const void*, const void*, const void* a8) {
+    if (a4 == nullptr || a8 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ihT8S4xb7mM", libSceMediaFrameworkInterfaceUnknown_ihT8S4xb7mM_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_kxB_plus_oSh4qZo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -762,10 +985,19 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch() {
 }
 APS5_EXPORT("vzcDDgUCCrc", libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_zbDNeWDHhTc_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwIsEnded(std::int32_t handle, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    if (!g_initialized) return ErrorNotInitialized;
+    const auto found = g_sources.find(handle);
+    if (found == g_sources.end()) NotImplemented_nid_no_patch(__func__);
+    const std::int32_t ended = 0;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &ended, sizeof(ended));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
-APS5_EXPORT("zbDNeWDHhTc", libSceMediaFrameworkInterfaceUnknown_zbDNeWDHhTc_nid_no_patch);
 
 }
 

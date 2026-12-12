@@ -778,6 +778,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_media_framework_interface_catalog_exports PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMediaFrameworkInterface>")
     endif()
+    add_test_executable(guest_media_framework_interface_tests tests/GuestMediaFrameworkInterface.cpp)
+    target_include_directories(guest_media_framework_interface_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_media_framework_interface_tests PRIVATE libSceMediaFrameworkInterface libkernel libc)
+    configure_windows_unwind(guest_media_framework_interface_tests)
+    add_test(NAME guest_media_framework_interface COMMAND guest_media_framework_interface_tests)
+    set_tests_properties(guest_media_framework_interface PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_media_framework_interface PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMediaFrameworkInterface>")
+    endif()
     if(MINGW)
         get_filename_component(kernelSysPwriteRuntimeDirectory "${CMAKE_CXX_COMPILER}" DIRECTORY)
         set_tests_properties(guest_kernel_sys_pwrite guest_kernel_sys_pwrite_patched PROPERTIES
