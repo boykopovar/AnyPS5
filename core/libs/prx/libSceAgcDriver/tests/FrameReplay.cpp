@@ -1451,6 +1451,137 @@ void testLabelFromLaterSubmission(const std::filesystem::path& tool) {
     check(replayed(tool, checkCapture(1), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the compute queue past the label the later submission wrote");
 }
 
+void testBusyStart(const std::filesystem::path& tool) {
+    constexpr std::uint32_t ComputeQueue = 0x20;
+    constexpr std::uint32_t Kept = 0x55;
+    constexpr std::size_t Flips = 4;
+    constexpr std::size_t StepWords = 128;
+    constexpr std::size_t DumpWords = 64;
+    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
+    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+    const std::filesystem::path capture(directory);
+    std::filesystem::remove_all(capture);
+    const auto layout = allocate();
+    auto output = std::make_shared<Output>();
+    AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
+    auto* const gates = layout.label;
+    auto* const results = gates + 16;
+    auto* const trailing = results + 16;
+    auto* const early = trailing + 16;
+    const auto passed = [](std::uint32_t* word) { return std::atomic_ref<std::uint32_t>(*word).load() == Done; };
+    std::array<std::atomic<std::uint32_t*>, Flips> controls{};
+    std::atomic<std::size_t> flips{0};
+    std::atomic<std::size_t> submitted{0};
+    std::atomic<bool> abandoned{false};
+    auto busy = std::async(std::launch::async, [&] {
+        for (std::size_t step = 0; step < Flips; ++step) {
+            while (flips.load() < step && !abandoned.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (abandoned.load()) return;
+            if (step + 1 < Flips) controls[step].store(submitRewound(layout.firstCommands + step * StepWords, [](CommandBuffer&) {}, [&](CommandBuffer& buffer) { writeDone(buffer, gates + step); }));
+            auto* const words = layout.secondCommands + step * StepWords;
+            auto gated = commands(words);
+            sceAgcAcbWriteData(&gated, ComputeMemory, 0, at(early + step), &Done, 1, 0, 1);
+            sceAgcAcbWaitRegMem(&gated, 0, 3, 0, gates + step, Done, 0xffffffffu, 0);
+            sceAgcAcbWriteData(&gated, ComputeMemory, 0, at(results + step), &Done, 1, 0, 1);
+            check(static_cast<std::size_t>(gated.cursor_up - words) <= StepWords / 2, "the gated compute submission does not fit its half step");
+            Packet first{words, static_cast<std::uint32_t>(gated.cursor_up - words), 0, {}};
+            check(sceAgcDriverSubmitAcb(ComputeQueue, &first) == 0, "compute submission failed");
+            auto* const behind = words + StepWords / 2;
+            auto queued = commands(behind);
+            sceAgcAcbWriteData(&queued, ComputeMemory, 0, at(trailing + step), &Done, 1, 0, 1);
+            Packet second{behind, static_cast<std::uint32_t>(queued.cursor_up - behind), 0, {}};
+            check(sceAgcDriverSubmitAcb(ComputeQueue, &second) == 0, "compute submission failed");
+            submitted.store(step + 1);
+        }
+    });
+    const struct Abandon {
+        std::atomic<bool>& flag;
+        ~Abandon() { flag.store(true); }
+    } abandon{abandoned};
+    std::chrono::steady_clock::duration slowest{};
+    for (std::size_t step = 0; step < Flips; ++step) {
+        waitUntil([&] { return submitted.load() > step; }, "the second thread did not submit behind the flip");
+        if (step != 0) {
+            release(controls[step - 1].load());
+            waitUntil([&] { return passed(trailing + step - 1); }, "the compute queue did not pass the gate the released REWIND tail wrote");
+        }
+        waitUntil([&] { return (step + 1 == Flips || parkedOn(controls[step].load())) && parkedOn(gates + step) && passed(early + step); }, "the queues did not park on the REWIND and the gate of the next frame");
+        if (step == 1) {
+            std::vector<AgcDriver::DriverDetail::ParkedSubmission> parked;
+            std::vector<std::uint64_t> finished;
+            std::string refusal;
+            check(!AgcDriver::DriverDetail::Driver::Get().ParkedSubmissions(parked, finished, refusal) && parked.empty(),
+                  "parked submissions were inspected without holding the workers for capture");
+            std::atomic_ref<std::uint32_t>(early[step]).store(Kept, std::memory_order_release);
+        }
+        const auto began = std::chrono::steady_clock::now();
+        flip();
+        slowest = std::max(slowest, std::chrono::steady_clock::now() - began);
+        flips.store(step + 1);
+    }
+    busy.get();
+    std::atomic_ref<std::uint32_t>(gates[Flips - 1]).store(Done, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(passed(trailing + Flips - 1), "the compute queue did not pass its last gate");
+    check(std::atomic_ref<std::uint32_t>(early[1]).load() == Kept, "the driver ran the WRITE_DATA before a wait twice");
+    check(slowest < std::chrono::seconds(10), "a flip waited " + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(slowest).count()) + " ms for the capture to start");
+
+    check(std::filesystem::exists(capture), "the capture never started: queues were parked on the next frame's REWIND and gate at every frame boundary");
+    const FrameCaptureReader reader(capture);
+    check(!reader.Truncated(), "the capture is truncated");
+    const auto& header = reader.Header();
+    check(header.find("stopped") == std::string::npos, "the capture stopped: " + header);
+    check(reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed, "a capture that resumes submissions before its frame start was written as calls format " + std::to_string(reader.Version()));
+    check(header.find("\"start_boundary\":2,") != std::string::npos && header.find("\"in_flight_at_start\":3,") != std::string::npos && header.find("\"frames\":2,") != std::string::npos,
+          "the capture did not start at the second frame boundary with three submissions in flight and record two frames: " + header);
+    const auto& calls = reader.Calls();
+    const auto frameStart = std::find_if(calls.begin(), calls.end(), [](const auto& call) { return call.kind == FrameCallKind::FrameStart; });
+    check(frameStart != calls.end() && frameStart->accepted - frameStart->completed == 3, "the capture does not start with three submissions in flight");
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> resumed;
+    std::string listed;
+    for (auto call = calls.begin(); call != frameStart; ++call) {
+        if (call->kind != FrameCallKind::Submit) continue;
+        resumed.emplace_back(call->queue, call->address);
+        listed += " queue " + std::to_string(call->queue) + " at " + std::to_string(call->address) + " (" + std::to_string(call->size) + " words)";
+    }
+    const auto* const parked = layout.secondCommands + StepWords;
+    const auto atWait = [&](std::uint64_t address) {
+        if (address <= at(parked) || address >= at(parked + StepWords / 2)) return false;
+        const auto opcode = (*reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(address)) >> 8u) & 0xffu;
+        return opcode == 0x3cu || opcode == 0x93u;
+    };
+    check(resumed.size() == 3 && resumed[0] == std::pair{0u, at(controls[1].load() - 1)} && resumed[1].first == ComputeQueue && atWait(resumed[1].second) && resumed[2] == std::pair{ComputeQueue, at(parked + StepWords / 2)},
+          "the capture does not resume the parked submission at its REWIND header, the parked compute submission at its WAIT_REG_MEM behind the WRITE_DATA it already ran, and the one queued behind it whole, in the order they were accepted:" + listed);
+
+    const auto expectDone = [&](const std::vector<std::byte>& bytes, const char* run) {
+        check(bytes.size() == DumpWords * sizeof(std::uint32_t), std::string(run) + " dumped " + std::to_string(bytes.size()) + " bytes");
+        const auto word = [&](std::size_t index) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, bytes.data() + index * sizeof(value), sizeof(value));
+            return value;
+        };
+        for (const std::size_t index : {std::size_t{1}, std::size_t{2}, std::size_t{17}, std::size_t{18}, std::size_t{33}, std::size_t{34}, std::size_t{50}}) {
+            check(word(index) == Done, std::string(run) + " did not run the work resumed and recorded past its waits: word " + std::to_string(index) + " is unset");
+        }
+        check(word(49) == Kept, std::string(run) + " ran the WRITE_DATA before the wait of the resumed submission again: the word the title stored over it reads " + std::to_string(word(49)));
+    };
+    expectDone(replayed(tool, capture, gates, DumpWords * sizeof(std::uint32_t)), "the replay");
+    const auto report = capture / "repeat.json";
+    const auto dump = capture / "repeat.bin";
+    auto command = "\"" + tool.string() + "\" \"" + capture.string() + "\" --strict --verify-reset --repeat 2 --dump " + std::to_string(at(gates)) + ":" + std::to_string(DumpWords * sizeof(std::uint32_t)) + ":\"" + dump.string() + "\" > \"" + report.string() + "\"";
+#ifdef _WIN32
+    command = "\"" + command + "\"";
+#endif
+    const auto code = std::system(command.c_str());
+    check(code == 0, "agc_frame_replay --repeat 2 --verify-reset exited with " + std::to_string(code));
+    const auto reported = readFile(report);
+    const std::string repeated(reinterpret_cast<const char*>(reported.data()), reported.size());
+    std::size_t passes = 0;
+    for (auto found = repeated.find("\"frames\":2,\"p50\""); found != std::string::npos; found = repeated.find("\"frames\":2,\"p50\"", found + 1)) ++passes;
+    check(passes == 2, "the repeated replay did not replay both frames in each of two passes: " + repeated);
+    expectDone(readFile(dump), "the repeated replay");
+}
+
 void testReleaseDuringDelta(const std::filesystem::path& tool) {
     constexpr std::size_t BulkBytes = 256u << 20;
     const auto layout = allocate();
@@ -1845,13 +1976,13 @@ void testSettledBesideReleasedTail() {
 int main(int argc, char** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
     const std::map<std::string, void (*)(const std::filesystem::path&)> rewound{
-        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
+        {"rewind_store", testStoreAfterGatedCopy}, {"rewind_copy", testCopyInFlightAtDelta}, {"rewind_compute", testComputeWaitBehindRewind}, {"rewind_release", testReleaseDuringDelta}, {"rewind_fill", testFilledRewindTail}, {"rewind_split", testRewindFilledAcrossChunks}, {"wait_label", testLabelFromLaterSubmission}, {"busy_start", testBusyStart}, {"fence_reuse", testFenceReused}, {"busy_queue", testQueueBusyPastPacing}, {"rewind_page", testRewindPageRestored}, {"allocation_ranges", testRegisteredRangeBoundaries}, {"gpu_only", testGpuOnlyRange}, {"rewind_after_last_call", testRewindReleasedAfterLastCall}, {"unfinished_exit", testUnfinishedReplayExits},
         {"capture_driver_failure", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, false); }},
         {"capture_terminated", [](const std::filesystem::path& tool) { testCaptureStoppedByFailure(tool, true); }}};
     const std::map<std::string, void (*)(const std::filesystem::path&)> restored{
         {"rewind_chained", testChainedRewindGates}, {"rewind_page_start", testRewindControlAtPageStart}, {"rewind_zero_control", testZeroRewindControlRewritten}, {"rewind_zero_control_parked", testZeroRewindControlRestoredAtPark}, {"rewind_in_order", testEarlyReleaseRestoredInOrder}, {"rewind_kept_words", testRewindControlsKeptAnywhere}, {"multisample_depth", testMultisampleDepthPasses}, {"multisample_depth_faults", testMultisampleDepthFaults}, {"single_sample_depth", testSingleSampleDepthPasses}};
     if (argc != 2 && !(argc == 3 && (mode == "concurrent" || mode == "subpage" || mode == "pipelines" || mode == "reservation_error" || mode == "rewind" || mode == "rewind_reuse" || mode == "rewind_shared_tail" || mode == "rewind_settled_tail" || rewound.contains(mode) || restored.contains(mode)))) {
-        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
+        std::fprintf(stderr, "usage: agc_driver_frame_replay_tests <agc_frame_replay> [concurrent|subpage|pipelines|reservation_error|rewind|rewind_store|rewind_copy|rewind_compute|rewind_release|rewind_fill|rewind_split|wait_label|busy_start|fence_reuse|busy_queue|rewind_reuse|rewind_shared_tail|rewind_settled_tail|rewind_page|rewind_chained|rewind_page_start|rewind_zero_control|rewind_zero_control_parked|rewind_in_order|rewind_kept_words|multisample_depth|multisample_depth_faults|single_sample_depth|allocation_ranges|gpu_only|rewind_after_last_call|unfinished_exit|capture_driver_failure|capture_terminated]\n");
         return 2;
     }
     int status = 0;
