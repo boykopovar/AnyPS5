@@ -129,7 +129,6 @@ constexpr int SmallModulusBits = 3072;
 constexpr int MaxPublicExponentBits = 64;
 constexpr int Sha1Bytes = 20;
 constexpr int DigestMd5Sha1 = 114;
-constexpr int ObjectTypeCount = 956;
 constexpr unsigned int Md5Sha1Bytes = 36;
 constexpr int BlindingDraws = 33;
 
@@ -276,11 +275,15 @@ void Advance(Cursor& cursor, const Element& element) {
     cursor.data = element.end;
 }
 
-bool ValidObject(const Element& element) {
-    if (element.length <= 0 || element.length > INT_MAX || (element.content[element.length - 1] & 0x80)) return false;
-    for (long index = 0; index < element.length; ++index)
-        if (element.content[index] == 0x80 && (!index || !(element.content[index - 1] & 0x80))) return false;
+bool ValidObject(const unsigned char* content, long length) {
+    if (length <= 0 || length > INT_MAX || (content[length - 1] & 0x80)) return false;
+    for (long index = 0; index < length; ++index)
+        if (content[index] == 0x80 && (!index || !(content[index - 1] & 0x80))) return false;
     return true;
+}
+
+bool ValidObject(const Element& element) {
+    return ValidObject(element.content, element.length);
 }
 
 constexpr int Asn1Library = 13;
@@ -289,6 +292,7 @@ constexpr int BadObjectHeader = 102;
 constexpr int BooleanIsWrongLength = 106;
 constexpr int FieldMissing = 121;
 constexpr int HeaderTooLong = 123;
+constexpr int MissingEoc = 137;
 constexpr int NullIsWrongLength = 144;
 constexpr int SequenceLengthMismatch = 148;
 constexpr int SequenceNotConstructed = 149;
@@ -297,9 +301,22 @@ constexpr int TooLong = 155;
 constexpr int TypeNotConstructed = 156;
 constexpr int UnexpectedEoc = 159;
 constexpr int WrongTag = 168;
+constexpr int NestedAsn1String = 197;
 constexpr int BmpStringIsWrongLength = 214;
 constexpr int UniversalStringIsWrongLength = 215;
 constexpr int InvalidObjectEncoding = 216;
+
+int ContentReason(int tag, const unsigned char* content, long length) {
+    switch (tag) {
+    case 1: return length == 1 ? 0 : BooleanIsWrongLength;
+    case 3: return length >= 1 ? 0 : StringTooShort;
+    case 5: return length == 0 ? 0 : NullIsWrongLength;
+    case 6: return ValidObject(content, length) ? 0 : InvalidObjectEncoding;
+    case 28: return length % 4 == 0 ? 0 : UniversalStringIsWrongLength;
+    case 30: return length % 2 == 0 ? 0 : BmpStringIsWrongLength;
+    default: return 0;
+    }
+}
 
 int AnyReason(const Element& element, const char* function) {
     if (element.tagClass != 0) {
@@ -312,15 +329,7 @@ int AnyReason(const Element& element, const char* function) {
         return 0;
     }
     if (element.constructed) UnsupportedEncoding(function, "constructed parameter");
-    switch (element.tag) {
-    case 1: return element.length == 1 ? 0 : BooleanIsWrongLength;
-    case 3: return element.length >= 1 ? 0 : StringTooShort;
-    case 5: return element.length == 0 ? 0 : NullIsWrongLength;
-    case 6: return ValidObject(element) ? 0 : InvalidObjectEncoding;
-    case 28: return element.length % 4 == 0 ? 0 : UniversalStringIsWrongLength;
-    case 30: return element.length % 2 == 0 ? 0 : BmpStringIsWrongLength;
-    default: return 0;
-    }
+    return ContentReason(element.tag, element.content, element.length);
 }
 
 bool ValidAny(const Element& element, const char* function) {
@@ -384,59 +393,170 @@ bool AtEndOfContents(const Cursor& cursor) {
     return cursor.length >= 2 && !cursor.data[0] && !cursor.data[1];
 }
 
-bool NextField(const Cursor& fields) {
-    if (!fields.length) return Asn1Fail({FieldMissing});
-    if (AtEndOfContents(fields)) return Asn1Fail({UnexpectedEoc});
+bool SkipEndOfContents(Cursor& cursor) {
+    if (!AtEndOfContents(cursor)) return false;
+    cursor.data += 2;
+    cursor.length -= 2;
     return true;
 }
 
-bool DecodeSequenceHeader(Cursor& cursor, Element& sequence, const char* function) {
+void MoveTo(Cursor& cursor, const unsigned char* position) {
+    cursor.length -= position - cursor.data;
+    cursor.data = position;
+}
+
+Cursor Contents(const Cursor& cursor, const Element& element) {
+    if (!element.indefinite) return {element.content, element.length};
+    return {element.content, cursor.length - (element.content - cursor.data)};
+}
+
+constexpr int MaxStringNesting = 5;
+constexpr int OtherType = -3;
+
+bool CollectString(Cursor& cursor, bool indefinite, int depth, std::vector<unsigned char>& output) {
+    while (cursor.length > 0) {
+        if (SkipEndOfContents(cursor)) {
+            if (!indefinite) return Asn1Fail({UnexpectedEoc});
+            return true;
+        }
+        Element element;
+        if (!CheckHeader(cursor, -1, element)) return Asn1Fail({NestedAsn1Error});
+        Cursor contents = Contents(cursor, element);
+        if (element.constructed) {
+            if (depth >= MaxStringNesting) return Asn1Fail({NestedAsn1String});
+            if (!CollectString(contents, element.indefinite, depth + 1, output)) return false;
+        } else {
+            output.insert(output.end(), element.content, element.end);
+            MoveTo(contents, element.end);
+        }
+        MoveTo(cursor, contents.data);
+    }
+    if (indefinite) return Asn1Fail({MissingEoc});
+    return true;
+}
+
+bool FindEnd(Cursor& cursor) {
+    int expected = 1;
+    while (cursor.length > 0) {
+        if (SkipEndOfContents(cursor)) {
+            if (!--expected) return true;
+            continue;
+        }
+        Element element;
+        if (!CheckHeader(cursor, -1, element)) return Asn1Fail({NestedAsn1Error});
+        if (element.indefinite) ++expected;
+        MoveTo(cursor, element.indefinite ? element.content : element.end);
+    }
+    return Asn1Fail({MissingEoc});
+}
+
+Field NextField(Cursor& fields, bool& endOfContents) {
+    if (!fields.length) return Field::Absent;
+    if (!AtEndOfContents(fields)) return Field::Present;
+    if (!endOfContents) {
+        Asn1Fail({UnexpectedEoc});
+        return Field::Failed;
+    }
+    SkipEndOfContents(fields);
+    endOfContents = false;
+    return Field::Absent;
+}
+
+bool OpenSequence(Cursor& cursor, Cursor& fields, bool& indefinite) {
+    Element sequence;
     if (!CheckHeader(cursor, 16, sequence)) return Asn1Fail({NestedAsn1Error});
     if (!sequence.constructed) return Asn1Fail({SequenceNotConstructed});
-    if (sequence.indefinite) UnsupportedEncoding(function, "indefinite-length SEQUENCE");
-    Advance(cursor, sequence);
+    fields = Contents(cursor, sequence);
+    indefinite = sequence.indefinite;
     return true;
 }
 
-bool DecodePrimitive(Cursor& cursor, int tag, Element& element, const char* function) {
-    if (!CheckHeader(cursor, tag, element)) return Asn1Fail({NestedAsn1Error});
-    if (element.constructed) UnsupportedEncoding(function, "constructed string");
-    Advance(cursor, element);
+bool CloseSequence(Cursor& cursor, Cursor& fields, bool indefinite, bool endOfContents, bool missing) {
+    if (endOfContents && !SkipEndOfContents(fields)) return Asn1Fail({MissingEoc});
+    if (!indefinite && fields.length) return Asn1Fail({SequenceLengthMismatch});
+    if (missing) return Asn1Fail({FieldMissing});
+    MoveTo(cursor, fields.data);
     return true;
 }
 
-bool DecodeAlgorithm(Cursor& cursor, Algorithm& algorithm, const char* function) {
-    Element sequence;
-    if (!DecodeSequenceHeader(cursor, sequence, function)) return false;
-    Cursor fields {sequence.content, sequence.length};
-    Element object;
-    if (!NextField(fields)) return false;
-    if (!DecodePrimitive(fields, 6, object, function)) return Asn1Fail({NestedAsn1Error});
-    if (!ValidObject(object)) return Asn1Fail({InvalidObjectEncoding, NestedAsn1Error});
-    algorithm = {object.content, object.length, false, false};
-    if (!fields.length) return true;
-    if (AtEndOfContents(fields)) return Asn1Fail({UnexpectedEoc});
-    Element parameter;
-    if (!CheckHeader(fields, -1, parameter)) return Asn1Fail({NestedAsn1Error, NestedAsn1Error});
-    if (const int reason = AnyReason(parameter, function)) return Asn1Fail({reason, NestedAsn1Error});
-    Advance(fields, parameter);
-    algorithm.parameter = true;
-    algorithm.nullParameter = parameter.tagClass == 0 && parameter.tag == 5;
-    if (fields.length) return Asn1Fail({SequenceLengthMismatch});
+bool DecodeContents(Cursor& fields, int tag, std::vector<unsigned char>& output) {
+    Element element;
+    if (!CheckHeader(fields, tag, element)) return Asn1Fail({NestedAsn1Error});
+    Cursor contents = Contents(fields, element);
+    if (element.constructed) {
+        if (!CollectString(contents, element.indefinite, 0, output)) return false;
+    } else {
+        output.assign(element.content, element.end);
+        MoveTo(contents, element.end);
+    }
+    MoveTo(fields, contents.data);
     return true;
 }
 
-bool DecodeDigestInfo(const unsigned char* data, long length, Algorithm& algorithm, Element& hash, const unsigned char*& end, const char* function) {
+struct DigestInfo {
+    std::vector<unsigned char> object;
+    bool parameter = false;
+    bool nullParameter = false;
+    std::vector<unsigned char> digest;
+};
+
+bool DecodeParameter(Cursor& fields, DigestInfo& info) {
+    Element element;
+    if (!CheckHeader(fields, -1, element)) return Asn1Fail({NestedAsn1Error});
+    const int type = element.tagClass ? OtherType : element.tag;
+    Cursor contents = Contents(fields, element);
+    if (type == 16 || type == 17 || type == OtherType) {
+        if (type != OtherType && !element.constructed) return Asn1Fail({TypeNotConstructed});
+        if (!element.indefinite) MoveTo(contents, element.end);
+        else if (!FindEnd(contents)) return false;
+    } else {
+        std::vector<unsigned char> value;
+        if (!element.constructed) {
+            value.assign(element.content, element.end);
+            MoveTo(contents, element.end);
+        } else if (!CollectString(contents, element.indefinite, 0, value)) {
+            return false;
+        }
+        if (const int reason = ContentReason(type, value.data(), static_cast<long>(value.size()))) return Asn1Fail({reason});
+    }
+    MoveTo(fields, contents.data);
+    info.parameter = true;
+    info.nullParameter = type == 5;
+    return true;
+}
+
+bool DecodeAlgorithm(Cursor& cursor, DigestInfo& info) {
+    Cursor fields;
+    bool indefinite = false;
+    if (!OpenSequence(cursor, fields, indefinite)) return false;
+    bool endOfContents = indefinite;
+    Field field = NextField(fields, endOfContents);
+    const bool missing = field == Field::Absent;
+    if (field == Field::Present) {
+        if (!DecodeContents(fields, 6, info.object)) return Asn1Fail({NestedAsn1Error});
+        if (!ValidObject(info.object.data(), static_cast<long>(info.object.size()))) return Asn1Fail({InvalidObjectEncoding, NestedAsn1Error});
+        field = NextField(fields, endOfContents);
+        if (field == Field::Present && !DecodeParameter(fields, info)) return Asn1Fail({NestedAsn1Error});
+    }
+    if (field == Field::Failed) return false;
+    return CloseSequence(cursor, fields, indefinite, endOfContents, missing);
+}
+
+bool DecodeDigestInfo(const unsigned char* data, long length, DigestInfo& info, const unsigned char*& end) {
     Cursor cursor {data, length};
-    Element sequence;
-    if (!DecodeSequenceHeader(cursor, sequence, function)) return false;
+    Cursor fields;
+    bool indefinite = false;
+    if (!OpenSequence(cursor, fields, indefinite)) return false;
+    bool endOfContents = indefinite;
+    Field field = NextField(fields, endOfContents);
+    if (field == Field::Present) {
+        if (!DecodeAlgorithm(fields, info)) return Asn1Fail({NestedAsn1Error});
+        field = NextField(fields, endOfContents);
+        if (field == Field::Present && !DecodeContents(fields, 4, info.digest)) return Asn1Fail({NestedAsn1Error});
+    }
+    if (field == Field::Failed) return false;
+    if (!CloseSequence(cursor, fields, indefinite, endOfContents, field == Field::Absent)) return false;
     end = cursor.data;
-    Cursor fields {sequence.content, sequence.length};
-    if (!NextField(fields)) return false;
-    if (!DecodeAlgorithm(fields, algorithm, function)) return Asn1Fail({NestedAsn1Error});
-    if (!NextField(fields)) return false;
-    if (!DecodePrimitive(fields, 4, hash, function)) return Asn1Fail({NestedAsn1Error});
-    if (fields.length) return Asn1Fail({SequenceLengthMismatch});
     return true;
 }
 
@@ -832,47 +952,6 @@ int APS5_VABI DefaultPublicDecrypt(int length, const unsigned char* from, unsign
     return -1;
 }
 
-struct DigestObject {
-    int type;
-    long length;
-    unsigned char object[9];
-};
-
-constexpr DigestObject DigestObjects[] {
-    {3, 8, {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x02}},
-    {4, 8, {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x05}},
-    {41, 5, {0x2B, 0x0E, 0x03, 0x02, 0x12}},
-    {64, 5, {0x2B, 0x0E, 0x03, 0x02, 0x1A}},
-    {95, 4, {0x55, 0x08, 0x03, 0x65}},
-    {117, 5, {0x2B, 0x24, 0x03, 0x02, 0x01}},
-    {257, 8, {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x04}},
-    {672, 9, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01}},
-    {673, 9, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02}},
-    {674, 9, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03}},
-    {675, 9, {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04}},
-    {804, 6, {0x28, 0xCF, 0x06, 0x03, 0x00, 0x37}},
-    {809, 6, {0x2A, 0x85, 0x03, 0x02, 0x02, 0x09}},
-    {941, 8, {0x2A, 0x85, 0x03, 0x07, 0x01, 0x01, 0x02, 0x02}},
-    {942, 8, {0x2A, 0x85, 0x03, 0x07, 0x01, 0x01, 0x02, 0x03}},
-};
-
-bool SameDigestType(const Algorithm& algorithm, int type, const char* function) {
-    RejectAddedObject(algorithm, function);
-    if (type < 0 || type >= ObjectTypeCount) return false;
-    for (const auto& digest : DigestObjects) {
-        const bool same = algorithm.objectLength == digest.length && !std::memcmp(algorithm.object, digest.object, static_cast<std::size_t>(digest.length));
-        if (digest.type == type) return same;
-        if (same) return false;
-    }
-    NotImplemented_nid_no_patch((std::string(function) + ": digest type " + std::to_string(type) + " with an object outside the digest table").c_str());
-}
-
-const DigestObject& DigestObjectFor(int type, const char* function) {
-    for (const auto& digest : DigestObjects)
-        if (digest.type == type) return digest;
-    NotImplemented_nid_no_patch((std::string(function) + ": digest type " + std::to_string(type) + " outside the digest table").c_str());
-}
-
 std::uint64_t DerLengthBytes(std::uint64_t length) {
     std::uint64_t bytes = 1;
     if (length > 127)
@@ -891,29 +970,42 @@ void AppendDerHeader(std::vector<unsigned char>& output, unsigned char tag, std:
     for (auto index = count; index-- > 0;) output.push_back(static_cast<unsigned char>(length >> (8 * index)));
 }
 
+int Asn1ObjectSize(bool indefinite, int length) {
+    unsigned int size = static_cast<unsigned int>(length) + 1;
+    if (indefinite) return static_cast<int>(size + 3);
+    ++size;
+    if (length > 127)
+        for (int rest = length; rest > 0; rest >>= 8) ++size;
+    return static_cast<int>(size);
+}
+
+int Asn1Sum(int first, int second) {
+    return static_cast<int>(static_cast<unsigned int>(first) + static_cast<unsigned int>(second));
+}
+
 int VerifyDigestInfo(int type, const unsigned char* digest, unsigned int digestLength, const unsigned char* data, long length, const char* function) {
-    Algorithm algorithm;
-    Element hash;
+    DigestInfo info;
     const unsigned char* end = nullptr;
-    if (!DecodeDigestInfo(data, length, algorithm, hash, end, function)) return 0;
+    if (!DecodeDigestInfo(data, length, info, end)) return 0;
     if (end != data + length) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 104, __FILE__, __LINE__);
         return 0;
     }
-    if (algorithm.parameter && !algorithm.nullParameter) {
+    if (info.parameter && !info.nullParameter) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 104, __FILE__, __LINE__);
         return 0;
     }
-    if (!SameDigestType(algorithm, type, function)) {
+    const LibreSslAsn1Object object {nullptr, nullptr, 0, static_cast<int>(info.object.size()), info.object.data(), 0};
+    if (LibreSslObjectNid_nid_no_patch(&object) != type) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 100, __FILE__, __LINE__);
         return 0;
     }
-    if (static_cast<unsigned long>(hash.length) != digestLength) {
+    if (info.digest.size() != digestLength) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 104, __FILE__, __LINE__);
         return 0;
     }
     RequireBuffer(digest, digestLength, function, "digest");
-    if (!digestLength || !std::memcmp(digest, hash.content, digestLength)) return 1;
+    if (!digestLength || !std::memcmp(digest, info.digest.data(), digestLength)) return 1;
     LibreSslPutError_nid_no_patch(4, 0xfff, 104, __FILE__, __LINE__);
     return 0;
 }
@@ -1603,47 +1695,53 @@ int LibreSslRsaSign_nid_no_patch(int type, const unsigned char* digest, unsigned
         if (const auto sign = CopyGuestMethod(rsa, "RSA_sign_nid_postfix").sign)
             return reinterpret_cast<RsaSign>(sign)(type, digest, digestLength, signature, signatureLength, rsa);
     }
-    const DigestObject* object = nullptr;
-    std::uint64_t algorithmLength = 0;
-    std::uint64_t contentLength = 0;
-    std::uint64_t length = Md5Sha1Bytes;
+    const LibreSslAsn1Object* object = nullptr;
+    const int digestBytes = static_cast<int>(digestLength);
+    int length = Md5Sha1Bytes;
     if (type == DigestMd5Sha1) {
         if (digestLength != Md5Sha1Bytes) {
             LibreSslPutError_nid_no_patch(4, 0xfff, 131);
             return 0;
         }
     } else {
-        if (type <= 0) {
-            if (type < 0) LibreSslAddedObjectName_nid_no_patch(type, false);
-            LibreSslPutError_nid_no_patch(4, 0xfff, type < 0 ? 117 : 116);
+        object = LibreSslObjectByNid_nid_no_patch(type);
+        if (!object || !object->length) {
+            LibreSslPutError_nid_no_patch(4, 0xfff, object ? 116 : 117);
             return 0;
         }
-        object = &DigestObjectFor(type, "RSA_sign_nid_postfix");
-        if (digestLength > INT_MAX) NotImplemented_nid_no_patch("RSA_sign_nid_postfix: a digest length over INT_MAX");
-        algorithmLength = 2 + static_cast<std::uint64_t>(object->length) + 2;
-        contentLength = 1 + DerLengthBytes(algorithmLength) + algorithmLength + 1 + DerLengthBytes(digestLength) + digestLength;
-        length = 1 + DerLengthBytes(contentLength) + contentLength;
-        if (length > INT_MAX) NotImplemented_nid_no_patch("RSA_sign_nid_postfix: a DigestInfo over INT_MAX bytes");
+        int digestSize = 0;
+        if (digestBytes == -2) digestSize = Asn1ObjectSize(true, 0);
+        else if (digestBytes != -1) digestSize = Asn1ObjectSize(false, digestBytes);
+        const int algorithmSize = Asn1ObjectSize(false, Asn1Sum(Asn1ObjectSize(false, object->length), 2));
+        length = Asn1ObjectSize(false, Asn1Sum(algorithmSize, digestSize));
     }
-    if (static_cast<std::int64_t>(length) > std::int64_t(RSA_size_nid_postfix(rsa)) - 11) {
+    if (length > RSA_size_nid_postfix(rsa) - 11) {
         LibreSslPutError_nid_no_patch(4, 0xfff, 112);
         return 0;
     }
     std::vector<unsigned char> encoded;
     const unsigned char* data = digest;
     if (object) {
-        AppendDerHeader(encoded, 0x30, contentLength);
-        AppendDerHeader(encoded, 0x30, algorithmLength);
-        AppendDerHeader(encoded, 0x06, static_cast<std::uint64_t>(object->length));
-        encoded.insert(encoded.end(), object->object, object->object + object->length);
-        encoded.push_back(0x05);
-        encoded.push_back(0x00);
-        AppendDerHeader(encoded, 0x04, digestLength);
-        RequireBuffer(digest, digestLength, "RSA_sign_nid_postfix", "digest");
-        AppendGuestBytes(encoded, digest, digestLength, "RSA_sign_nid_postfix", "digest");
+        std::vector<unsigned char> algorithm;
+        AppendDerHeader(algorithm, 0x06, static_cast<std::uint64_t>(object->length));
+        algorithm.insert(algorithm.end(), object->data, object->data + object->length);
+        algorithm.push_back(0x05);
+        algorithm.push_back(0x00);
+        std::vector<unsigned char> content;
+        AppendDerHeader(content, 0x30, algorithm.size());
+        content.insert(content.end(), algorithm.begin(), algorithm.end());
+        if (digestBytes != -1) {
+            const std::uint64_t contentLength = content.size() + 1 + DerLengthBytes(digestLength) + digestLength;
+            if (digestBytes < 0 || 1 + DerLengthBytes(contentLength) + contentLength > INT_MAX) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
+            AppendDerHeader(content, 0x04, digestLength);
+            RequireBuffer(digest, digestLength, "RSA_sign_nid_postfix", "digest");
+            AppendGuestBytes(content, digest, digestLength, "RSA_sign_nid_postfix", "digest");
+        }
+        AppendDerHeader(encoded, 0x30, content.size());
+        encoded.insert(encoded.end(), content.begin(), content.end());
         data = encoded.data();
     }
-    const int result = RSA_private_encrypt_nid_postfix(static_cast<int>(length), data, signature, rsa, PaddingPkcs1);
+    const int result = RSA_private_encrypt_nid_postfix(length, data, signature, rsa, PaddingPkcs1);
     if (result <= 0) return 0;
     if (!signatureLength) GuestFault_nid_no_patch("RSA_sign_nid_postfix");
     const auto written = static_cast<unsigned int>(result);

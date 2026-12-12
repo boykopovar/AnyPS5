@@ -373,6 +373,22 @@ public:
         return true;
     }
 
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ResidentRunsOfSection(HANDLE section, std::uint64_t offset, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> runs;
+        const auto key = reinterpret_cast<std::uintptr_t>(section);
+        for (std::size_t done = 0; done < bytes;) {
+            const auto run = residentRun(key, offset + done);
+            if (run == residentRuns.end()) {
+                done += pageBytes;
+                continue;
+            }
+            runs.emplace_back(run->first, run->second.end);
+            done += run->second.end - run->first - (offset + done - run->second.offset);
+        }
+        return runs;
+    }
+
     bool ForgetSection(HANDLE section) {
         std::lock_guard lock(mutex);
         const auto key = reinterpret_cast<std::uintptr_t>(section);

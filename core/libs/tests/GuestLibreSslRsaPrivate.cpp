@@ -268,26 +268,15 @@ static void TestSignAddedObject() {
     const auto digest = Pattern(32, 30);
     Bytes signature;
     unsigned length = 0;
-    bool accepted = false;
-    try {
-        const int result = Sign(key, nid, digest, signature, length);
-        if (result == 1) {
-            Require(length == KeyBytes);
-            auto expected = Hex("302b300706032a030405000420");
-            expected.insert(expected.end(), digest.begin(), digest.end());
-            Bytes recovered(KeyBytes + 8, 0xEE);
-            Require(RSA_public_decrypt_nid_postfix(static_cast<int>(length), signature.data(), recovered.data(), key.rsa, PaddingPkcs1) == static_cast<int>(expected.size()));
-            accepted = Written(recovered, expected);
-        } else {
-            std::fprintf(stderr, "added digest RSA_sign: expected valid signature or not implemented, got %d\n", result);
-        }
-    } catch (const std::runtime_error& error) {
-        Require(std::strstr(error.what(), "RSA_sign") && std::strstr(error.what(), "not implemented"));
-        accepted = true;
-    }
+    Require(Sign(key, nid, digest, signature, length) == 1 && length == KeyBytes);
+    auto expected = Hex("302b300706032a030405000420");
+    expected.insert(expected.end(), digest.begin(), digest.end());
+    Bytes recovered(KeyBytes + 8, 0xEE);
+    Require(RSA_public_decrypt_nid_postfix(static_cast<int>(length), signature.data(), recovered.data(), key.rsa, PaddingPkcs1) == static_cast<int>(expected.size()));
+    Require(Written(recovered, expected));
+    Require(RSA_verify_nid_postfix(nid, digest.data(), static_cast<unsigned>(digest.size()), signature.data(), length, key.rsa) == 1);
     OBJ_cleanup_nid_postfix();
-    ERR_clear_error_nid_postfix();
-    Require(accepted);
+    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 struct Crypts {

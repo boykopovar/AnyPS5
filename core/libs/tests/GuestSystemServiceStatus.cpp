@@ -40,6 +40,16 @@ void TestSuspend() {
             sceLncUtilBlockAppSuspend("saving") == SYSTEM_SERVICE_OK && sceLncUtilUnblockAppSuspend("saving") == SYSTEM_SERVICE_OK &&
             sceLncUtilUnblockAppSuspend("saving") == SCE_KERNEL_ERROR_EBUSY;
     });
+    Case("sceLncUtilUnblockAppSuspend null reason while a block is held", [] {
+        if (sceLncUtilBlockAppSuspend("saving") != SYSTEM_SERVICE_OK) return false;
+        bool faulted = false;
+        try {
+            sceLncUtilUnblockAppSuspend(nullptr);
+        } catch (const std::runtime_error& error) {
+            faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return faulted && sceLncUtilUnblockAppSuspend("saving") == SCE_KERNEL_ERROR_EBUSY;
+    });
     Case("sceLncUtilEnableSuspendNotification", [] {
         return sceLncUtilEnableSuspendNotification() == SYSTEM_SERVICE_OK && sceLncUtilEnableSuspendNotification() == SYSTEM_SERVICE_OK;
     });
