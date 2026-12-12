@@ -355,6 +355,7 @@ struct ImportSettle {
     VkDeviceMemory settleMemory = VK_NULL_HANDLE;
     VkCommandBuffer settleCommands = VK_NULL_HANDLE;
     VkFence settleFence = VK_NULL_HANDLE;
+    VkResult failedDrain = VK_SUCCESS;
     PFN_vkDestroyFence destroyFence = nullptr;
     PFN_vkDestroyBuffer settleDestroyBuffer = nullptr;
     PFN_vkFreeMemory settleFreeMemory = nullptr;
@@ -363,6 +364,9 @@ struct ImportSettle {
     VkBuffer batchTarget = VK_NULL_HANDLE;
     VkDeviceMemory batchMemory = VK_NULL_HANDLE;
     std::array<SettleBatch, settleBatchCount> batches{};
+#else
+    std::optional<HostImport> pendingSource;
+    PFN_vkGetFenceStatus pendingFenceStatus = nullptr;
 #endif
 };
 
@@ -629,6 +633,22 @@ void destroyImport(const Context& context, const HostImport& entry) {
 }
 
 #ifndef _WIN32
+void releasePendingSettleSource(VkDevice device, ImportSettle& settle) {
+    if (!settle.pendingSource) return;
+    settle.settleDestroyBuffer(device, settle.pendingSource->buffer, nullptr);
+    MemoryAccounting::Free(settle.settleFreeMemory, device, settle.pendingSource->memory);
+    settle.pendingSource.reset();
+}
+
+bool reapPendingSettle(VkDevice device, ImportSettle& settle) {
+    if (!settle.pendingSource) return false;
+    const auto status = settle.pendingFenceStatus(device, settle.settleFence);
+    if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST) return false;
+    releasePendingSettleSource(device, settle);
+    settle.failedDrain = status;
+    return true;
+}
+
 void discardFailedImport(const Context& context, HostImport& entry) {
     if (entry.buffer != VK_NULL_HANDLE || entry.memory != VK_NULL_HANDLE) destroyImport(context, entry);
     entry.buffer = VK_NULL_HANDLE;
@@ -854,6 +874,17 @@ bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t
         }
     }
     return !released.empty();
+}
+#else
+bool releaseSettleRetired(HostImports& state, std::uint64_t begin, std::uint64_t end) {
+    std::lock_guard lock(state.mutex);
+    bool released = false;
+    for (auto& [device, settle] : state.settles) {
+        if (settle.pendingSource && holdsRangeOver(*settle.pendingSource, begin, end)) {
+            if (reapPendingSettle(device, settle)) released = true;
+        }
+    }
+    return released;
 }
 #endif
 
@@ -1326,6 +1357,10 @@ bool resolveBackingRuns(const HostImport& entry, int& file, std::array<GuestAren
     return resolveBackingRuns(entry.base, entry.bytes, file, runs, count);
 }
 
+bool sharedBackingAllowsHostFallback(const Context& context, std::uint64_t base, std::uint64_t bytes) {
+    return context.dmaBufImport && GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+}
+
 bool sharedBacked(const Context& context, std::uint64_t base, std::uint64_t bytes) {
     if (!context.dmaBufImport) return false;
     int file = -1;
@@ -1402,9 +1437,17 @@ ImportSettle& settleFor(const Context& context, HostImports& state) {
 
 std::atomic<std::uint64_t> settledImports{0};
 
-const char* settleImport(const Context& context, HostImports& state, const HostImport& entry, VkResult& result) {
+const char* settleImport(const Context& context, HostImports& state, HostImport& entry, VkResult& result, VkResult* drainFailure = nullptr) {
     std::unique_lock queueLock(*context.settleQueueMutex);
     auto& settle = settleFor(context, state);
+#ifndef _WIN32
+    reapPendingSettle(context.device, settle);
+#endif
+    if (drainFailure != nullptr && settle.failedDrain != VK_SUCCESS) {
+        result = settle.failedDrain;
+        *drainFailure = result;
+        return "vkQueueWaitIdle (previous settle)";
+    }
     if (settle.settleTarget == VK_NULL_HANDLE) {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = 256;
@@ -1425,6 +1468,8 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
             settle.settleMemory = VK_NULL_HANDLE;
             return "the settle target";
         }
+    }
+    if (settle.settleCommands == VK_NULL_HANDLE) {
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocate.commandPool = context.settlePool;
         allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1433,15 +1478,17 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
             settle.settleCommands = VK_NULL_HANDLE;
             return "vkAllocateCommandBuffers (settle)";
         }
+    }
+    if (settle.settleFence == VK_NULL_HANDLE) {
         const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if ((result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &settle.settleFence)) != VK_SUCCESS) {
             settle.settleFence = VK_NULL_HANDLE;
             return "vkCreateFence (settle)";
         }
     }
-    if (settle.settleCommands == VK_NULL_HANDLE || settle.settleFence == VK_NULL_HANDLE) return "the settle commands";
     VkBuffer source = entry.buffer;
     VkBuffer alias = VK_NULL_HANDLE;
+    bool submitted = false;
     const auto run = [&]() -> const char* {
 #ifdef _WIN32
         if (context.settleFamily != context.queueFamily) {
@@ -1467,6 +1514,7 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &settle.settleCommands;
         if ((result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.settleQueue, 1, &submit, settle.settleFence)) != VK_SUCCESS) return "vkQueueSubmit (settle)";
+        submitted = true;
 #ifdef _WIN32
         ++state.settlesWaited;
 #endif
@@ -1474,7 +1522,21 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         return nullptr;
     };
     const char* step = run();
-    if (step != nullptr) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+    if (step != nullptr && submitted) {
+        const auto drained = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+        if (drained != VK_SUCCESS && drainFailure != nullptr) {
+            settle.failedDrain = drained;
+            *drainFailure = drained;
+            result = drained;
+#ifndef _WIN32
+            if (drained != VK_ERROR_DEVICE_LOST) {
+                settle.pendingFenceStatus = context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus");
+                settle.pendingSource.emplace(std::exchange(entry, HostImport{}));
+            }
+#endif
+            return "vkQueueWaitIdle (settle)";
+        }
+    }
     if (alias != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
     if (step == nullptr) settledImports.fetch_add(1, std::memory_order_relaxed);
     return step;
@@ -1904,7 +1966,8 @@ bool importStaysWatched(const Context& context, HostImports& state, const Import
     return importWatching(context, state, !pages.writable, pages.writable, run.bytes).hostPointer;
 #else
     const auto watching = importWatching(context, state, false, true, run.bytes);
-    return sharedBacked(context, run.base, run.bytes) ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
+    const bool hasBacking = sharedBackingAllowsHostFallback(context, run.base, run.bytes) || sharedBacked(context, run.base, run.bytes);
+    return hasBacking ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
 #endif
 }
 
@@ -2835,7 +2898,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
 #ifndef _WIN32
-    const bool dmaBufOnly = state.dmaBufSelected && sharedBacked(context, base, bytes);
+    const bool hostFallback = state.dmaBufSelected && sharedBackingAllowsHostFallback(context, base, bytes);
+    const bool dmaBufOnly = hostFallback || (state.dmaBufSelected && sharedBacked(context, base, bytes));
 #else
     constexpr bool dmaBufOnly = false;
 #endif
@@ -2854,8 +2918,25 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }, watchedHostPointer);
     if (step == readTrapped) return nullptr;
 #ifndef _WIN32
+    const bool fallbackWouldUnwatchColor = requester == ImportRequester::ColorTarget && !watchedHostPointer;
+    const auto retryHostPointer = [&](const char* reason) {
+        discardFailedImport(context, entry);
+        if (fallbackWouldUnwatchColor) return false;
+        std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), reason, step);
+        step = readTrapped;
+        GuestMemory::ImportWatched(base, bytes, [&] {
+            step = createHostPointerImport(context, entry, result);
+            return step == nullptr;
+        }, watchedHostPointer);
+        return step != readTrapped;
+    };
+    const auto failDmaBuf = [&] {
+        char message[160];
+        std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
+        throw DmaBufImportFailure(message);
+    };
     if (dmaBufOnly) {
-        const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+        step = readTrapped;
         GuestMemory::ImportWatched(base, bytes, [&] {
             try {
                 step = createSharedBackingImport(context, entry, result);
@@ -2866,19 +2947,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             }
             return step == nullptr;
         }, watchedDmaBuf);
+        if (step == readTrapped) return nullptr;
         const bool refused = step != nullptr && (std::strcmp(step, "UDMABUF_CREATE") == 0 || std::strcmp(step, "UDMABUF_CREATE_LIST") == 0);
-        if (step != nullptr && (refused || hostFallback)) {
-            if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return failedImport();
-            std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), refused ? "refused by udmabuf" : "of flexible memory failed", step);
-            discardFailedImport(context, entry);
-            GuestMemory::ImportWatched(base, bytes, [&] {
-                step = createHostPointerImport(context, entry, result);
-                return step == nullptr;
-            }, watchedHostPointer);
-        } else if (step != nullptr) {
-            char message[160];
-            std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
-            throw DmaBufImportFailure(message);
+        if (step != nullptr) {
+            if (!refused && !hostFallback) failDmaBuf();
+            if (!retryHostPointer(refused ? "refused by udmabuf" : "failed")) return fallbackWouldUnwatchColor ? nullptr : failedImport();
         }
     } else if (step != nullptr && watchedDmaBuf != watchedHostPointer && state.dmaBufImportsCoherent) {
         int runsFile = -1;
@@ -2895,15 +2968,13 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (step == nullptr && entry.dmaBuf && bytes >= settleFloorBytes && context.settleQueue != VK_NULL_HANDLE && context.settleQueueMutex != nullptr) {
         static const bool traceSettle = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
         const auto start = std::chrono::steady_clock::now();
-        if ((step = settleImport(context, state, entry, result)) != nullptr) {
-            destroyImport(context, entry);
-            entry.buffer = VK_NULL_HANDLE;
-            entry.memory = VK_NULL_HANDLE;
-            entry.chunk.reset();
-            if (dmaBufOnly) {
-                char message[160];
-                std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
-                throw DmaBufImportFailure(message);
+        VkResult drainFailure = VK_SUCCESS;
+        if ((step = settleImport(context, state, entry, result, &drainFailure)) != nullptr) {
+            if (hostFallback && drainFailure == VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                if (!retryHostPointer("failed")) return fallbackWouldUnwatchColor ? nullptr : failedImport();
+            } else {
+                discardFailedImport(context, entry);
+                if (dmaBufOnly || drainFailure != VK_SUCCESS) failDmaBuf();
             }
         } else if (traceSettle) {
             std::fprintf(stderr, "[gpu] settled the dma-buf import of 0x%llx+0x%llx on the settle queue in %.2f ms\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -4783,9 +4854,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
         auto& imports = Imports();
         if (releaseParkedImports(imports, address, end)) retiredImport = true;
         if (retireImportsOver(imports, address, end)) retiredImport = true;
-#ifdef _WIN32
         if (releaseSettleRetired(imports, address, end)) retiredImport = true;
-#endif
         if (retiredImport && recorder != nullptr && !recorder->Idle()) {
             Recorder::CountSync(4);
             recorder->Sync();
@@ -4843,9 +4912,7 @@ bool WaitForLeasesAndImports(std::uintptr_t address, std::size_t bytes) {
                 drained = true;
             }
         }
-#ifdef _WIN32
         if (releaseSettleRetired(imports, address, end)) retiredImport = true;
-#endif
     }
     auto& state = Leases();
     std::lock_guard lock(state.mutex);
@@ -5060,7 +5127,10 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
         releaseSettleBatches(device, found->second);
         std::erase_if(state.pendingSettles, [device](const auto& settle) { return settle.second.phase == SettlePhase::Submitted && settle.second.device == device; });
 #endif
-        const auto& settle = found->second;
+        auto& settle = found->second;
+#ifndef _WIN32
+        releasePendingSettleSource(device, settle);
+#endif
         if (settle.settleFence != VK_NULL_HANDLE) settle.destroyFence(device, settle.settleFence, nullptr);
         if (settle.settleTarget != VK_NULL_HANDLE) settle.settleDestroyBuffer(device, settle.settleTarget, nullptr);
         if (settle.settleMemory != VK_NULL_HANDLE) MemoryAccounting::Free(settle.settleFreeMemory, device, settle.settleMemory);
@@ -5670,13 +5740,21 @@ const HostImport* HostImportFor(const Context& context, std::uint64_t address, s
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
+    const auto forRequester = [requester](const HostImport* entry) -> const HostImport* {
+#ifndef _WIN32
+        if (entry != nullptr && requester == ImportRequester::ColorTarget && entry->unwatched) return nullptr;
+#else
+        static_cast<void>(requester);
+#endif
+        return entry;
+    };
     // A hit is only valid while the registry has not changed since the imports were reconciled.
     if (!importsStale(context, state) || refreshedFromLoggedChanges(context, state)) {
-        if (const auto* entry = findImport(state, address, address + bytes)) return entry;
+        if (const auto* entry = findImport(state, address, address + bytes)) return forRequester(entry);
     }
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
-    return importAccess(context, state, address, address + bytes, lease, requester);
+    return forRequester(importAccess(context, state, address, address + bytes, lease, requester));
 }
 
 void RequireGpuLockBeforeImports(const char* where) {
