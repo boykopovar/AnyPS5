@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -109,6 +110,22 @@ std::string Hex(const std::vector<unsigned char>& bytes) {
         text += digits[byte & 0x0f];
     }
     return text;
+}
+
+void PutLimbs(std::vector<std::uint64_t>& limbs, std::size_t offset, const std::vector<unsigned char>& bigEndian) {
+    for (std::size_t index = 0; index < bigEndian.size(); ++index) {
+        const std::size_t bit = (bigEndian.size() - 1 - index) * 8;
+        limbs[offset + bit / 64] |= static_cast<std::uint64_t>(bigEndian[index]) << (bit % 64);
+    }
+}
+
+bool SetterFaults(EcGroup* group, EcPoint* point, const LibreSsl3Bignum* x, const LibreSsl3Bignum* y) {
+    try {
+        EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, x, y, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
 }
 
 std::vector<unsigned char> Bytes(const Bignum* value) {
@@ -224,6 +241,41 @@ void Run() {
     Require(Bytes(y) == generatorYBytes);
 
     Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, AsNative(generatorX), AsNative(generatorY), nullptr) == 1);
+
+    constexpr std::size_t WideLimbs = 20000;
+    std::vector<std::uint64_t> wideLimbs(WideLimbs, 0);
+    PutLimbs(wideLimbs, WideLimbs - 4, prime);
+    PutLimbs(wideLimbs, 0, generatorXBytes);
+    LibreSsl3Bignum wideX{wideLimbs.data(), static_cast<std::int32_t>(WideLimbs), static_cast<std::int32_t>(WideLimbs), 0, 0};
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, &wideX, AsNative(generatorY), nullptr) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+
+    std::vector<std::uint64_t> negativeWideLimbs(WideLimbs, 0);
+    PutLimbs(negativeWideLimbs, WideLimbs - 4, prime);
+    PutLimbs(negativeWideLimbs, 0, negatedX);
+    LibreSsl3Bignum negativeWideX{negativeWideLimbs.data(), static_cast<std::int32_t>(WideLimbs), static_cast<std::int32_t>(WideLimbs), 1, 0};
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, AsNative(generatorX), AsNative(generatorX), nullptr) == 0);
+    ClearErrors();
+    Require(EC_POINT_set_affine_coordinates_GFp_nid_postfix(group, point, &negativeWideX, AsNative(generatorY), nullptr) == 1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+
+    const auto* const unmapped = reinterpret_cast<const LibreSsl3Bignum*>(std::uintptr_t{0x10});
+    LibreSsl3Bignum unmappedLimbs{reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), 1, 1, 0, 0};
+    Require(SetterFaults(group, point, unmapped, AsNative(generatorY)));
+    Require(SetterFaults(group, point, AsNative(generatorX), unmapped));
+    Require(SetterFaults(group, point, &unmappedLimbs, AsNative(generatorY)));
+    Require(SetterFaults(group, point, AsNative(generatorX), &unmappedLimbs));
+    Require(EC_POINT_get_affine_coordinates_GFp_nid_postfix(group, point, AsNative(x), AsNative(y), nullptr) == 1);
+    Require(Bytes(x) == generatorXBytes);
+    Require(Bytes(y) == generatorYBytes);
+    ClearErrors();
 
     const unsigned char one = 1;
     Bignum* scalar = BN_bin2bn_nid_postfix(&one, 1, nullptr);

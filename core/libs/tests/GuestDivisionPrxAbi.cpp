@@ -2,6 +2,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <nid/NidCompute.hpp>
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -59,7 +60,37 @@ public:
         std::memcpy(&function, &symbol, sizeof(function));
         return function;
     }
+#ifdef _WIN32
+    bool Owns(const void* address) const {
+        HMODULE owner = nullptr;
+        return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(address), &owner) && owner == handle;
+    }
+#endif
 };
+
+#ifdef _WIN32
+static constexpr DWORD ProbeCode = 0xe0d1f001;
+
+static void HostAbort(int) {}
+static void HostInvalidParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {}
+static LONG WINAPI HandleProbe(EXCEPTION_POINTERS* info) {
+    return info->ExceptionRecord->ExceptionCode == ProbeCode ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void RequireModuleHandlers(const Module& module) {
+    const auto abort = std::signal(SIGABRT, SIG_DFL);
+    std::signal(SIGABRT, abort);
+    Require(module.Owns(reinterpret_cast<const void*>(abort)));
+    Require(module.Owns(reinterpret_cast<const void*>(_get_invalid_parameter_handler())));
+}
+
+static void RequireHostHandlers() {
+    Require(_get_invalid_parameter_handler() == HostInvalidParameter);
+    const auto abort = std::signal(SIGABRT, HostAbort);
+    Require(abort == HostAbort);
+    RaiseException(ProbeCode, 0, 0, nullptr);
+}
+#endif
 
 struct Answer { long long numerator, denominator, quotient, remainder; };
 static constexpr Answer small[] = {
@@ -183,12 +214,25 @@ static void Check(TFunction function, const Answer (&answers)[TSize]) {
 
 int main(int argc, char** argv) {
     Require(argc == 3);
+#ifdef _WIN32
+    std::signal(SIGABRT, HostAbort);
+    _set_invalid_parameter_handler(HostInvalidParameter);
+    Require(AddVectoredExceptionHandler(0, HandleProbe) != nullptr);
+#endif
     for (int index = 1; index <= 2; ++index) {
-        Module module(std::filesystem::absolute(ArgumentPath(argv, index)));
-        const auto name = [&](const char* symbol) { return index == 1 ? std::string(symbol) + "_nid_postfix" : Nid::ComputeNid(symbol, "libc"); };
-        Check(module.Resolve<decltype(&div_nid_postfix)>(name("div")), small);
-        Check(module.Resolve<decltype(&ldiv_nid_postfix)>(name("ldiv")), wide);
-        Check(module.Resolve<decltype(&lldiv_nid_postfix)>(name("lldiv")), wide);
-        Check(module.Resolve<decltype(&imaxdiv_nid_postfix)>(name("imaxdiv")), wide);
+        {
+            Module module(std::filesystem::absolute(ArgumentPath(argv, index)));
+            const auto name = [&](const char* symbol) { return index == 1 ? std::string(symbol) + "_nid_postfix" : Nid::ComputeNid(symbol, "libc"); };
+            Check(module.Resolve<decltype(&div_nid_postfix)>(name("div")), small);
+            Check(module.Resolve<decltype(&ldiv_nid_postfix)>(name("ldiv")), wide);
+            Check(module.Resolve<decltype(&lldiv_nid_postfix)>(name("lldiv")), wide);
+            Check(module.Resolve<decltype(&imaxdiv_nid_postfix)>(name("imaxdiv")), wide);
+#ifdef _WIN32
+            RequireModuleHandlers(module);
+#endif
+        }
+#ifdef _WIN32
+        RequireHostHandlers();
+#endif
     }
 }
