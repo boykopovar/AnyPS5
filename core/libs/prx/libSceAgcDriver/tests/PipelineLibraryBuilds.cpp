@@ -51,7 +51,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreatePipelines(VkDevice, VkPipelineCache, std::u
         changed.notify_all();
         changed.wait(lock, [] { return released; });
         if (throwFirst) throw std::runtime_error("injected pipeline build exception");
-        if (failFirst) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (failFirst) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     *result = MakeHandle<VkPipeline>();
     return VK_SUCCESS;
@@ -83,7 +83,7 @@ void Build(const Context& context, bool different) {
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     PipelineLibraryKeys keys;
     keys.vertexInput = {different ? std::byte{2} : std::byte{1}};
-    LinkPipelineFromLibraries(context, info, rendering, layout, keys, nullptr, true);
+    LinkPipelineFromLibraries(context, info, rendering, layout, keys, {}, nullptr, true);
 }
 
 }
