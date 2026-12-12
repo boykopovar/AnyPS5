@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <array>
 #include <algorithm>
+#include <shared_mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 #include <prx/libc/include/General.hpp>
 
@@ -65,6 +67,35 @@ std::uint32_t ApplyInterpolantDefaultValue0100(std::uint32_t value, std::uint32_
     return value;
 }
 
+struct InterpolantCacheEntry {
+    std::array<ShaderRegister, 32> values;
+    std::uint32_t count;
+};
+
+std::shared_mutex interpolantCacheMutex;
+std::unordered_map<std::uint64_t, InterpolantCacheEntry> interpolantCache;
+
+std::uint64_t HashInterpolantInputs(const Shader* gs, const Shader* ps, CreateInterpolantValueFn createValue, bool fillIdentityTail) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    auto feed = [&](std::uint64_t v) {
+        for (unsigned i = 0; i < 8; ++i) {
+            h ^= static_cast<std::uint8_t>(v >> (i * 8));
+            h *= 0x100000001b3ULL;
+        }
+    };
+    feed(reinterpret_cast<std::uintptr_t>(createValue));
+    feed(fillIdentityTail ? 1u : 0u);
+    feed(ps->num_input_semantics);
+    for (std::uint32_t i = 0; i < ps->num_input_semantics; ++i)
+        feed(ShaderSemanticWord(ps->input_semantics[i]));
+    feed(gs->num_output_semantics);
+    if (gs->output_semantics != nullptr) {
+        for (std::uint16_t i = 0; i < gs->num_output_semantics; ++i)
+            feed(ShaderSemanticWord(gs->output_semantics[i]));
+    }
+    return h;
+}
+
 int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader* gs, const Shader* ps, CreateInterpolantValueFn createValue, bool fillIdentityTail) {
     if (regs == nullptr) {
         throw std::runtime_error(std::string(fn) + ": regs is null");
@@ -74,6 +105,19 @@ int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader*
     }
     if (ps != nullptr && ps->num_input_semantics > 32) {
         throw std::runtime_error(std::string(fn) + ": input semantic count exceeds 32");
+    }
+
+    std::uint64_t cacheKey = 0;
+    bool cacheable = ps != nullptr && ps->num_input_semantics != 0 && ps->input_semantics != nullptr &&
+                     gs != nullptr && (gs->num_output_semantics == 0 || gs->output_semantics != nullptr);
+    if (cacheable) {
+        cacheKey = HashInterpolantInputs(gs, ps, createValue, fillIdentityTail);
+        std::shared_lock lock(interpolantCacheMutex);
+        auto it = interpolantCache.find(cacheKey);
+        if (it != interpolantCache.end()) {
+            std::copy_n(it->second.values.begin(), it->second.count, regs);
+            return 0;
+        }
     }
 
     AgcDriver::ShaderPreparationScope transaction({ps != nullptr ? gs : nullptr, ps});
@@ -119,6 +163,10 @@ int CreateInterpolantMapping(const char* fn, ShaderRegister* regs, const Shader*
     AgcDriverResolveShaderAbi_nid_postfix(ps, {regs, count}, {});
     AgcDriverResolveGraphicsAbi_nid_postfix(gs, ps, 0);
     transaction.Commit();
+    if (cacheable) {
+        std::unique_lock lock(interpolantCacheMutex);
+        interpolantCache.try_emplace(cacheKey, InterpolantCacheEntry{values, count});
+    }
     std::copy_n(values.begin(), count, output);
     return 0;
 }

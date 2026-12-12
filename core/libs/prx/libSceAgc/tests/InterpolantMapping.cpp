@@ -304,6 +304,38 @@ void testUnversionedMapping() {
     check(std::memcmp(update.data() + inputs.size(), untouched.data(), sizeof(update) - written) == 0, "unversioned update wrote past its inputs");
 }
 
+void testCacheHit() {
+    std::array<ShaderSemantic, 5> inputs{
+        semantic(1, 0, 2), semantic(2, 0, 2), semantic(5, 0, 2), semantic(3, 0, 0), semantic(4, 0, 3)};
+    inputs[0].is_flat_shaded = 1;
+    inputs[0].default_value = 1;
+    inputs[0].default_value_hi = 3;
+    inputs[1].default_value_hi = 1;
+    inputs[2].is_flat_shaded = 1;
+    inputs[2].default_value_hi = 2;
+    inputs[3].is_flat_shaded = 1;
+    inputs[3].default_value = 2;
+    std::array<ShaderSemantic, 4> outputs{semantic(1, 7, 3), semantic(2, 4, 1), semantic(3, 9, 0), semantic(4, 2, 1)};
+    Shader gs{};
+    gs.output_semantics = outputs.data();
+    gs.num_output_semantics = static_cast<std::uint16_t>(outputs.size());
+    Shader ps{};
+    ps.input_semantics = inputs.data();
+    ps.num_input_semantics = static_cast<std::uint32_t>(inputs.size());
+
+    const auto mappingsBefore = mappings;
+    const auto linksBefore = links;
+    auto regs = filled();
+    check(sceAgcCreateInterpolantMapping_10000(regs.data(), &gs, &ps) == 0, "cached mapping failed");
+    check(regs[0].value == 0x02680707u, "cached mapping value [0] differs");
+    check(regs[1].value == 0x02280124u, "cached mapping value [1] differs");
+    check(regs[2].value == 0x02480220u, "cached mapping value [2] differs");
+    check(regs[3].value == 0x00000609u, "cached mapping value [3] differs");
+    check(regs[4].value == 0x03180002u, "cached mapping value [4] differs");
+    checkIdentity(regs, 5, "cached mapping identity tail differs");
+    check(mappings == mappingsBefore && links == linksBefore, "cached mapping triggered driver resolve calls");
+}
+
 void testRejections() {
     std::array<ShaderSemantic, 33> inputs{};
     Shader gs{};
@@ -359,6 +391,7 @@ int main() {
         testUpdate0100Boundary();
         testUpdate0100UnmappedPointers();
         testUnversionedMapping();
+        testCacheHit();
         testRejections();
         check(mappings == 10u && links == 8u, "mapping preparation call count changed");
         LibcRunShutdown_nid_postfix();
