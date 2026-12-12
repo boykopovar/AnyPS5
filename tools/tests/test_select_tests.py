@@ -144,6 +144,57 @@ class SelectTests(SelectFixture):
                 self.assertIsNone(selected)
                 self.assertIn(changed, output)
 
+@unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja") and (shutil.which("gcc") or shutil.which("cc")),
+                     "needs CMake, Ninja and a C compiler")
+class NestedBuildTests(unittest.TestCase):
+    def assert_header_selected(self, directory, source, build):
+        graph = directory / "graph.json"
+        for name, content in PROJECT.items():
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        compiler = (shutil.which("gcc") or shutil.which("cc")).replace("\\", "/")
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
+        subprocess.run(["cmake", "--build", str(build)], check=True, capture_output=True)
+        SelectFixture.tool("dump", build, graph)
+        (source / "alpha/alpha.h").write_text("#define ALPHA 7\n", encoding="utf-8")
+        changed = directory / "changed.txt"
+        changed.write_text("alpha/alpha.h\n", encoding="utf-8")
+
+        SelectFixture.tool("select", build, graph, changed)
+
+        tests = json.loads((build / "select.tests").read_text(encoding="utf-8"))
+        self.assertEqual(set(tests.values()), {"alpha", "alpha_data", "script"})
+
+    def test_selects_changed_header_when_build_contains_source(self):
+        for in_source in (True, False):
+            with self.subTest(in_source=in_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                build = root / "build"
+                source = build if in_source else build / "source"
+                self.assert_header_selected(root, source, build)
+
+    def test_selects_changed_header_with_aliased_cmake_roots(self):
+        cases = (("real", "alias"), ("alias", "real"), ("real/source", "alias"), ("real", "alias/build"))
+        for source_name, build_name in cases:
+            with self.subTest(source=source_name, build=build_name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                real, alias = root / "real", root / "alias"
+                real.mkdir()
+                try:
+                    alias.symlink_to(real, target_is_directory=True)
+                except OSError as error:
+                    if getattr(error, "winerror", None) != 1314:
+                        raise
+                    import _winapi
+                    _winapi.CreateJunction(str(real), str(alias))
+                self.assert_header_selected(root, root / source_name, root / build_name)
+                if build_name == "alias/build":
+                    build = select_tests.Build(root / build_name)
+                    self.assertIsNone(build.repo(real / "build" / "CMakeFiles" / "generated.h"))
+
+
 class DuplicateGraphKeyTests(unittest.TestCase):
     def test_rejects_duplicate_graph_object_keys(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -437,6 +488,8 @@ class SelectArgumentTests(SelectFixture):
             graph = self.build / "relative-env-graph.json"
             self.tool("dump", self.build, graph)
             subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            targets = self.tool("targets", self.build, "^alpha_data$").splitlines()
+            self.assertEqual([Path(target).stem for target in targets], ["alpha_tests"])
             self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
             subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
                            check=True, capture_output=True)
@@ -564,6 +617,21 @@ class FixtureBuildTests(unittest.TestCase):
         self.assertIn("beta_cleanup", output)
         self.assertNotIn("alpha", output)
         self.assertFalse(any(path.is_file() for path in (self.build / "alpha").glob("alpha_tests*")))
+
+    def test_targets_builds_cleanup_for_an_exact_regex(self):
+        marker = self.build / "cleanup/cleanup.ran"
+        marker.unlink(missing_ok=True)
+        subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+
+        regex = "^beta$"
+        targets = SelectTests.tool("targets", self.build, regex).splitlines()
+        self.assertCountEqual([Path(target).stem for target in targets],
+                              ["beta_tests", "fixture_prepare_tests", "cleanup_tests"])
+        subprocess.run(["ninja", "-C", str(self.build), *targets], check=True, capture_output=True)
+        result = subprocess.run(["ctest", "--test-dir", str(self.build), "-R", regex, "--output-on-failure"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(marker.is_file(), "CTest did not execute the fixture cleanup")
 
     def test_changed_setup_builds_and_runs_its_consumer(self):
         output = self.run_selected("beta/setup.c", self.graph)
@@ -857,6 +925,30 @@ class BuildErrorTests(unittest.TestCase):
             data = json.loads(result.stdout)
             self.assertEqual(data["tests"], ["unit"])
 
+    def test_explain_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "graph.json"
+            changed = Path(directory) / "changed.txt"
+            graph.write_text(json.dumps({"tests": {"unit": {"target": "tests/unit", "arguments": [], "registered": [],
+                                                            "sets": [], "requires": [], "depends": []}},
+                                         "closures": {"tests/unit": ["src/main.c"]}}), encoding="utf-8")
+            changed.write_text("src/main.c\n", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), "explain", str(graph), str(changed)],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
+
 
 class ChangedPathParsingTests(unittest.TestCase):
     def test_preserves_non_newline_separators_in_paths(self):
@@ -1068,6 +1160,153 @@ class CTestIndexFileTests(unittest.TestCase):
                 result = subprocess.run([sys.executable, str(TOOL), "ctest", directory],
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(unselected "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(previously_passed "{runner}" --version)\n'
+                'set_tests_properties(previously_passed PROPERTIES FIXTURES_SETUP prior_fixture)\n'
+                'set_tests_properties(unselected PROPERTIES FIXTURES_REQUIRED prior_fixture)\n',
+                encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("2 tests failed out of 3", history.stdout)
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed",
+                       "-R", "^previously_passed$"]
+            saved = root / "select.tests"
+            saved.write_text('{"1": "retry", "3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: retry")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+unselected")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+previously_passed")
+
+            saved.write_text('{"3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_keeps_preset_environment_and_ignores_preset_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            retry = "import os; print(os.environ.get('RERUN_PRESET_ENV')); raise SystemExit(1)"
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "{retry}")\n'
+                f'add_test(passed "{runner}" --version)\n'
+                'set_tests_properties(retry PROPERTIES LABELS failing)\n'
+                'set_tests_properties(passed PROPERTIES LABELS passing)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [
+                    {"name": "filtered", "configurePreset": "config",
+                     "environment": {"RERUN_PRESET_ENV": "preset reached retry"},
+                     "output": {"outputOnFailure": True}, "filter": {"include": {"name": "^passed$"}}},
+                    {"name": "union", "inherits": "filtered",
+                     "filter": {"include": {"useUnion": True, "label": "passing"},
+                                "exclude": {"name": "^retry$", "label": "failing"}}},
+                ],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+            for preset in (["--preset", "filtered"], ["--preset=union"]):
+                with self.subTest(preset=preset):
+                    history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+                    self.assertIn("1 tests failed out of 2", history.stdout)
+                    command = [sys.executable, str(TOOL), "ctest", directory, *preset, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+                    self.assertRegex(result.stdout, r"Start\s+1: retry")
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+: passed")
+                    self.assertIn("preset reached retry", result.stdout)
+
+    def test_rerun_failed_rejects_changed_registration_under_preset_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                'if(CTEST_CONFIGURATION_TYPE STREQUAL "Release")\n'
+                f'  add_test(release_only "{runner}" --version)\n'
+                'endif()\n'
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(passed "{runner}" --version)\n',
+                encoding="utf-8")
+            presets = {
+                "version": 2,
+                "configurePresets": [{"name": "config", "generator": "Ninja", "binaryDir": "${sourceDir}"}],
+                "testPresets": [{"name": "release", "configurePreset": "config", "configuration": "Release"}],
+            }
+            (root / "CMakePresets.json").write_text(json.dumps(presets), encoding="utf-8")
+            (root / "select.tests").write_text('{"1": "retry"}\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory, "-C", "Release"],
+                                     capture_output=True, text=True)
+            self.assertRegex(history.stdout, r"Start\s+2: retry")
+            self.assertEqual(history.returncode, 8, history.stdout + history.stderr)
+            for configuration in (["--preset", "release"], ["-C", "Release"]):
+                with self.subTest(configuration=configuration):
+                    command = [sys.executable, str(TOOL), "ctest", directory, *configuration, "--rerun-failed"]
+                    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("CTest preset or configuration changes the saved test registration", result.stderr)
+                    self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text("subdirs(passes fails)\n", encoding="utf-8")
+            for name, status in (("passes", 0), ("fails", 1)):
+                subdir = root / name
+                subdir.mkdir()
+                (subdir / "CTestTestfile.cmake").write_text(
+                    f'add_test(same "{runner}" -c "raise SystemExit({status})")\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+            (root / "select.tests").write_text('{"1": "same"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_runs_setup_and_cleanup_for_the_selected_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            python = Path(sys.executable).as_posix()
+            scripts = {
+                "setup": "from pathlib import Path; Path('ready').touch()",
+                "retry": "from pathlib import Path; assert Path('ready').is_file(); "
+                         "Path('retried').touch(); raise SystemExit(1)",
+                "unselected": "from pathlib import Path; Path('unselected-ran').touch(); raise SystemExit(1)",
+                "cleanup": "from pathlib import Path; Path('ready').unlink()",
+            }
+            tests = "".join(f'add_test({name} "{python}" -c {json.dumps(script)})\n'
+                            for name, script in scripts.items())
+            (root / "CTestTestfile.cmake").write_text(
+                tests + 'set_tests_properties(setup PROPERTIES FIXTURES_SETUP probe)\n'
+                'set_tests_properties(retry PROPERTIES FIXTURES_REQUIRED probe)\n'
+                'set_tests_properties(cleanup PROPERTIES FIXTURES_CLEANUP probe)\n',
+                encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True, timeout=15)
+            self.assertIn("2 tests failed out of 4", history.stdout)
+            (root / "retried").unlink()
+            (root / "unselected-ran").unlink()
+            self.assertFalse((root / "ready").exists())
+            (root / "select.tests").write_text('{"1": "setup", "2": "retry", "4": "cleanup"}\n', encoding="utf-8")
+
+            result = subprocess.run([sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"],
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 8, result.stdout + result.stderr)
+            self.assertIn("1 tests failed out of 3", result.stdout)
+            self.assertTrue((root / "retried").is_file(), result.stdout + result.stderr)
+            self.assertFalse((root / "ready").exists())
+            self.assertFalse((root / "unselected-ran").exists())
 
     def test_legacy_nonempty_selection_must_be_regenerated(self):
         with tempfile.TemporaryDirectory() as directory:

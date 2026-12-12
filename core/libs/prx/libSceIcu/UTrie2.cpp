@@ -2,12 +2,15 @@
 #include "prx/libc/include/General.hpp"
 #include "cmemory.h"
 #include "utrie2_impl.h"
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -102,6 +105,26 @@ bool ValidateIndex2Block(std::int32_t valueBits, const std::uint16_t* index, std
         }
     }
     return true;
+}
+
+void CopySerializedIn(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch("utrie2_openFromSerialized");
+}
+
+std::vector<unsigned char> CopySerializedTrie(const void* data, std::size_t length) {
+    constexpr std::size_t Page = 4096;
+    std::vector<unsigned char> bytes;
+    const auto address = reinterpret_cast<std::uintptr_t>(data);
+    for (std::size_t offset = 0; offset < length;) {
+        const std::size_t count = std::min(Page - (address + offset) % Page, length - offset);
+        bytes.resize(offset + count);
+        CopySerializedIn(bytes.data() + offset, static_cast<const unsigned char*>(data) + offset, count);
+        offset += count;
+    }
+    return bytes;
 }
 
 bool MeetsOpenPreconditions(std::int32_t valueBits, const void* data, std::int32_t length) {
@@ -213,19 +236,20 @@ UTrie2* APS5_VABI utrie2_openFromSerialized_nid_postfix(std::int32_t valueBits, 
     }
 
     UTrie2Header header;
-    std::memcpy(&header, data, sizeof(header));
+    CopySerializedIn(&header, data, sizeof(header));
     const std::size_t serializedLength = SerializedLength(valueBits, header);
     if (serializedLength > static_cast<std::size_t>(length)) {
         *status = U_INVALID_FORMAT_ERROR;
         return nullptr;
     }
 
+    const std::vector<unsigned char> bytes = CopySerializedTrie(data, serializedLength);
     std::unique_ptr<void, UprvFree> copy(uprv_malloc(serializedLength));
     if (!copy) {
         *status = U_MEMORY_ALLOCATION_ERROR;
         return nullptr;
     }
-    std::memcpy(copy.get(), data, serializedLength);
+    std::memcpy(copy.get(), bytes.data(), serializedLength);
     if (!ValidateSerializedTrie(valueBits, copy.get(), serializedLength)) {
         *status = U_INVALID_FORMAT_ERROR;
         return nullptr;
@@ -237,7 +261,15 @@ UTrie2* APS5_VABI utrie2_openFromSerialized_nid_postfix(std::int32_t valueBits, 
     if (!trie) return nullptr;
     trie->isMemoryOwned = true;
     copy.release();
-    if (actualLength) *actualLength = openedLength;
+    if (actualLength) {
+        const int savedErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(actualLength, &openedLength, sizeof(openedLength));
+        errno = savedErrno;
+        if (!written) {
+            utrie2_close(trie);
+            GuestFault_nid_no_patch("utrie2_openFromSerialized");
+        }
+    }
     return RegisterTrie(trie);
 }
 

@@ -551,7 +551,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -588,6 +590,8 @@ constexpr int ReasonInvalidMaskDigest = 156;
 constexpr int ReasonInvalidDigest = 157;
 constexpr int ReasonSaltLengthTooSmall = 164;
 constexpr int ReasonInvalidDigestLength = 143;
+constexpr int ReasonAlgorithmMismatch = 100;
+constexpr int ReasonInvalidX931Digest = 142;
 constexpr int ReasonInputNotInitialized = 111;
 constexpr int ReasonNoDefaultDigest = 158;
 constexpr int ReasonInvalidDigestType = 138;
@@ -610,6 +614,8 @@ constexpr int Md5Type = 4;
 constexpr int Md5Sha1Type = 114;
 constexpr int Ripemd160Type = 117;
 constexpr int Sha1Type = 64;
+constexpr int Asn1OctetStringType = 4;
+constexpr int ReasonMessageDigestIsNull = 159;
 constexpr int Sha224Type = 675;
 constexpr int Sha256Type = 672;
 constexpr int Sha384Type = 673;
@@ -758,8 +764,11 @@ bool CheckPaddingDigest(const DigestMethod* digest, int padding) {
         QueueRsaError(ReasonInvalidPaddingMode);
         return false;
     }
-    if (padding == LibreSsl3RsaPaddingX931)
-        NotImplemented_nid_no_patch("check_padding_md for X9.31 padding");
+    if (padding == LibreSsl3RsaPaddingX931) {
+        if (LibreSsl3::RsaX931HashId_nid_no_patch(digest->type) != -1) return true;
+        QueueRsaError(ReasonInvalidX931Digest);
+        return false;
+    }
     switch (digest->type) {
     case Md4Type:
     case Md5Type:
@@ -783,17 +792,32 @@ bool CheckPaddingDigest(const DigestMethod* digest, int padding) {
     }
 }
 
+std::mutex temporaryBufferMutex;
+std::unordered_map<const LibreSsl3RsaKeyContext*, std::size_t> temporaryBufferSizes;
+
 bool SetupTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext, const LibreSsl3Rsa* rsa) {
-    if (keyContext->temporaryBuffer) return true;
     const int size = LibreSsl3::RsaByteCount_nid_no_patch(rsa);
     if (size <= 0) return false;
-    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, static_cast<std::size_t>(size)));
+    const auto needed = static_cast<std::size_t>(size);
+    std::lock_guard lock(temporaryBufferMutex);
+    const auto found = temporaryBufferSizes.find(keyContext);
+    if (keyContext->temporaryBuffer && found != temporaryBufferSizes.end() && found->second >= needed) return true;
+    auto* buffer = static_cast<unsigned char*>(calloc_nid_postfix(1, needed));
     if (!buffer) {
         QueueRsaError(AllocationFailure);
         return false;
     }
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
     keyContext->temporaryBuffer = buffer;
+    temporaryBufferSizes[keyContext] = needed;
     return true;
+}
+
+void ReleaseTemporaryBuffer(LibreSsl3RsaKeyContext* keyContext) {
+    std::lock_guard lock(temporaryBufferMutex);
+    temporaryBufferSizes.erase(keyContext);
+    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    keyContext->temporaryBuffer = nullptr;
 }
 
 std::optional<int> CheckAutomaticLength(LibreSsl3PkeyContext* context, const LibreSsl3PkeyMethod* method,
@@ -857,7 +881,31 @@ int APS5_VABI RsaSign(LibreSsl3PkeyContext* context, unsigned char* signature, s
             *signatureLength = ret;
             return 1;
         } else if (keyContext->padding == LibreSsl3RsaPaddingX931) {
-            NotImplemented_nid_no_patch("RSA X9.31 signing");
+            const int keySize = EVP_PKEY_size_nid_postfix(static_cast<LibreSsl3EvpPkey*>(context->key));
+            if (static_cast<std::size_t>(keySize) < contentLength + 1) {
+                QueueRsaError(ReasonKeySizeTooSmall);
+                return -1;
+            }
+            if (!SetupTemporaryBuffer(keyContext, rsa)) {
+                QueueRsaError(AllocationFailure);
+                return -1;
+            }
+            std::vector<unsigned char> contentCopy;
+            CopyGuestBytes(content, contentLength, contentCopy, "EVP_PKEY_sign unreadable digest");
+            CheckedWrite signatureWrite;
+            signatureWrite.OpenOrReject(signature, static_cast<std::size_t>(keySize),
+                "EVP_PKEY_sign with an unwritable signature buffer");
+            if (contentLength) std::memcpy(keyContext->temporaryBuffer, contentCopy.data(), contentLength);
+            keyContext->temporaryBuffer[contentLength] =
+                static_cast<unsigned char>(LibreSsl3::RsaX931HashId_nid_no_patch(keyContext->digest->type));
+            std::vector<unsigned char> signatureBytes(static_cast<std::size_t>(LibreSsl3::RsaByteCount_nid_no_patch(rsa)));
+            const int ret = LibreSsl3::RsaPrivateEncrypt_nid_no_patch(static_cast<int>(contentLength + 1),
+                keyContext->temporaryBuffer, signatureBytes.data(), rsa, LibreSsl3RsaPaddingX931);
+            if (ret < 0) return ret;
+            signatureWrite.WriteAtOrReject(0, signatureBytes.data(), static_cast<std::size_t>(ret),
+                "EVP_PKEY_sign with an unwritable signature buffer");
+            *signatureLength = ret;
+            return 1;
         } else {
             return -1;
         }
@@ -925,7 +973,29 @@ int APS5_VABI PkeyRsaVerify(LibreSsl3PkeyContext* context, const unsigned char* 
             if (verified <= 0) return 0;
             return 1;
         } else if (keyContext->padding == LibreSsl3RsaPaddingX931) {
-            NotImplemented_nid_no_patch("RSA X9.31 verification");
+            if (!SetupTemporaryBuffer(keyContext, rsa)) return 0;
+            const int signatureBytes = static_cast<int>(static_cast<std::uint32_t>(signatureLength));
+            std::vector<unsigned char> signatureCopy;
+            const unsigned char* decryptSig = signature;
+            if (modulusSize > 0 && signatureBytes > 0 && signatureBytes <= modulusSize) {
+                CopyGuestBytes(signature, static_cast<std::size_t>(signatureBytes), signatureCopy,
+                    "EVP_PKEY_verify unreadable signature");
+                decryptSig = signatureCopy.data();
+            }
+            int ret = LibreSsl3::RsaPublicDecrypt_nid_no_patch(signatureBytes, decryptSig,
+                keyContext->temporaryBuffer, rsa, LibreSsl3RsaPaddingX931);
+            if (ret < 1) return 0;
+            --ret;
+            if (keyContext->temporaryBuffer[ret] !=
+                static_cast<unsigned char>(LibreSsl3::RsaX931HashId_nid_no_patch(keyContext->digest->type))) {
+                QueueRsaError(ReasonAlgorithmMismatch);
+                return 0;
+            }
+            if (ret != keyContext->digest->digestSize) {
+                QueueRsaError(ReasonInvalidDigestLength);
+                return 0;
+            }
+            rslen = static_cast<std::size_t>(ret);
         } else {
             return -1;
         }
@@ -1000,7 +1070,7 @@ void APS5_VABI RsaContextClear(LibreSsl3PkeyContext* context) {
     auto* keyContext = static_cast<LibreSsl3RsaKeyContext*>(context->data);
     if (!keyContext) return;
     if (keyContext->publicExponent) BN_clear_free_nid_postfix(keyContext->publicExponent);
-    if (keyContext->temporaryBuffer) free_nid_postfix(keyContext->temporaryBuffer);
+    ReleaseTemporaryBuffer(keyContext);
     if (keyContext->oaepLabel) free_nid_postfix(keyContext->oaepLabel);
     free_nid_postfix(keyContext);
     context->data = nullptr;
@@ -1613,6 +1683,12 @@ void APS5_VABI HmacFree_nid_no_patch(LibreSsl3EvpPkey* key) {
     ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(key->key));
 }
 
+int APS5_VABI HmacKeyControl_nid_no_patch(LibreSsl3EvpPkey*, int operation, long, void* second) {
+    if (operation != LibreSsl3Asn1PkeyControlDefaultDigestNid) return -2;
+    *static_cast<int*>(second) = Sha1Type;
+    return 1;
+}
+
 const LibreSsl3PkeyAsn1Method HmacAsn1Method {
     &HmacAsn1Method,
     LibreSsl3PkeyHmac,
@@ -1638,7 +1714,7 @@ const LibreSsl3PkeyAsn1Method HmacAsn1Method {
     nullptr,
     nullptr,
     &HmacFree_nid_no_patch,
-    nullptr,
+    &HmacKeyControl_nid_no_patch,
     nullptr,
     nullptr,
     nullptr,
@@ -1761,10 +1837,13 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     if (verify) {
         if (method->digestVerification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
+        if (createdGuard.created && !method->verification)
+            NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
         if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
+    } else if (method->signatureContextInitialize) {
+        if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
+        SetOperation(keyContext, LibreSsl3PkeyOperationSignContext, function);
     } else {
-        if (method->signatureContextInitialize)
-            NotImplemented_nid_no_patch("EVP_DigestSignInit with a signctx_init method");
         if (method->digestSignature)
             NotImplemented_nid_no_patch("EVP_DigestSignInit with a digestsign method");
         if (EVP_PKEY_sign_init_nid_postfix(keyContext) <= 0) return 0;
@@ -1892,6 +1971,201 @@ int FinalizeDigestCopy(LibreSsl3::DigestContext* ctx, unsigned char* digest, uns
     return finalized;
 }
 
+struct HmacKeyContext {
+    const DigestMethod* digest;
+    Asn1String key;
+    HmacContext hmac;
+};
+
+HmacKeyContext* HmacStateOf(const LibreSsl3PkeyContext* context) {
+    return static_cast<HmacKeyContext*>(context->data);
+}
+
+void SetHmacFlags(HmacContext& hmac, std::uint64_t flags) {
+    const auto widened = static_cast<std::uint64_t>(static_cast<std::int64_t>(static_cast<std::int32_t>(flags)));
+    hmac.innerContext.flags |= widened;
+    hmac.outerContext.flags |= widened;
+    hmac.mdContext.flags |= widened;
+}
+
+bool CopyHmacDigest(EvpMdContext& destination, const EvpMdContext& source) {
+    destination = EvpMdContext{};
+    return DigestCopy(reinterpret_cast<LibreSsl3::DigestContext*>(&destination),
+        reinterpret_cast<const LibreSsl3::DigestContext*>(&source)) > 0;
+}
+
+void WriteSignatureLength(std::size_t* signatureLength, std::size_t value) {
+    if (!signatureLength || !CopyGuestOutPreservingErrno(signatureLength, value))
+        GuestFault_nid_no_patch("EVP_DigestSignFinal");
+}
+
+int APS5_VABI HmacInitialize(LibreSsl3PkeyContext* context) {
+    auto* state = static_cast<HmacKeyContext*>(calloc_nid_postfix(1, sizeof(HmacKeyContext)));
+    if (!state) return 0;
+    state->key.type = Asn1OctetStringType;
+    HMAC_CTX_init_nid_postfix(&state->hmac);
+    context->data = state;
+    context->generationInformationCount = 0;
+    return 1;
+}
+
+int APS5_VABI HmacCopy(LibreSsl3PkeyContext* destination, LibreSsl3PkeyContext* source) {
+    if (!HmacInitialize(destination)) return 0;
+    const auto* from = HmacStateOf(source);
+    auto* to = HmacStateOf(destination);
+    to->digest = from->digest;
+    HMAC_CTX_init_nid_postfix(&to->hmac);
+    if (!CopyHmacDigest(to->hmac.innerContext, from->hmac.innerContext) ||
+        !CopyHmacDigest(to->hmac.outerContext, from->hmac.outerContext) ||
+        !CopyHmacDigest(to->hmac.mdContext, from->hmac.mdContext))
+        return 0;
+    std::memcpy(to->hmac.key, from->hmac.key, sizeof(to->hmac.key));
+    to->hmac.keyLength = from->hmac.keyLength;
+    to->hmac.md = from->hmac.md;
+    if (from->key.data && !ASN1_STRING_set_nid_postfix(&to->key, from->key.data, from->key.length)) return 0;
+    return 1;
+}
+
+void APS5_VABI HmacClear(LibreSsl3PkeyContext* context) {
+    auto* state = HmacStateOf(context);
+    if (!state) return;
+    HMAC_CTX_cleanup_nid_postfix(&state->hmac);
+    if (state->key.data) {
+        for (std::int32_t index = 0; index < state->key.length; ++index)
+            static_cast<volatile unsigned char*>(state->key.data)[index] = 0;
+        free_nid_postfix(state->key.data);
+    }
+    free_nid_postfix(state);
+    context->data = nullptr;
+}
+
+int APS5_VABI HmacUpdate(LibreSsl3::DigestContext* digestContext, const void* data, std::size_t count) {
+    const auto local = CopyIn(digestContext, "EVP_DigestUpdate");
+    if (!local.keyContext) GuestFault_nid_no_patch("EVP_DigestUpdate");
+    const auto keyContext = CopyIn(static_cast<const LibreSsl3PkeyContext*>(local.keyContext), "EVP_DigestUpdate");
+    auto* state = static_cast<HmacKeyContext*>(keyContext.data);
+    if (!state) GuestFault_nid_no_patch("EVP_DigestUpdate");
+    return HMAC_Update_nid_postfix(&state->hmac, static_cast<const unsigned char*>(data), count) ? 1 : 0;
+}
+
+int APS5_VABI HmacSignatureContextInitialize(LibreSsl3PkeyContext* context, LibreSsl3::DigestContext* digestContext) {
+    auto* state = HmacStateOf(context);
+    const auto local = CopyIn(digestContext, "EVP_DigestSignInit");
+    SetHmacFlags(state->hmac, local.flags & ~DigestNoInitFlag);
+    const std::uint64_t flags = local.flags | DigestNoInitFlag;
+    int (APS5_VABI* const update)(LibreSsl3::DigestContext*, const void*, std::size_t) = &HmacUpdate;
+    if (!CopyGuestOutPreservingErrno(&digestContext->flags, flags) ||
+        !CopyGuestOutPreservingErrno(&digestContext->update, update))
+        NotImplementedAt_nid_no_patch("EVP_DigestSignInit", __FILE__, __LINE__);
+    return 1;
+}
+
+int APS5_VABI HmacSignatureContext(LibreSsl3PkeyContext* context, unsigned char* signature, std::size_t* signatureLength,
+    LibreSsl3::DigestContext* digestContext) {
+    auto* state = HmacStateOf(context);
+    const auto local = CopyIn(digestContext, "EVP_DigestSignFinal");
+    if (!local.digest) {
+        QueueEvpError(ReasonMessageDigestIsNull);
+        return 0;
+    }
+    const int size = CopyIn(local.digest, "EVP_DigestSignFinal").digestSize;
+    if (size < 0) return 0;
+    WriteSignatureLength(signatureLength, static_cast<std::size_t>(size));
+    if (!signature) return 1;
+    std::uint32_t length = 0;
+    if (!HMAC_Final_nid_postfix(&state->hmac, signature, &length)) return 0;
+    WriteSignatureLength(signatureLength, length);
+    return 1;
+}
+
+int APS5_VABI HmacControl(LibreSsl3PkeyContext* context, int type, int first, void* second) {
+    auto* state = HmacStateOf(context);
+    switch (type) {
+    case LibreSsl3PkeyControlSetMacKey:
+        if ((!second && first > 0) || first < -1) return 0;
+        return ASN1_STRING_set_nid_postfix(&state->key, second, first) ? 1 : 0;
+    case LibreSsl3PkeyControlMessageDigest:
+        state->digest = static_cast<const DigestMethod*>(second);
+        return 1;
+    case LibreSsl3PkeyControlDigestInit: {
+        if (!context->key) GuestFault_nid_no_patch("EVP_DigestInit_ex");
+        const auto key = CopyIn(static_cast<const LibreSsl3EvpPkey*>(context->key), "EVP_DigestInit_ex");
+        if (!key.key) GuestFault_nid_no_patch("EVP_DigestInit_ex");
+        const auto octets = CopyIn(static_cast<const Asn1String*>(key.key), "EVP_DigestInit_ex");
+        return HMAC_Init_ex_nid_postfix(&state->hmac, octets.data, octets.length,
+            reinterpret_cast<const EvpMd*>(state->digest), nullptr) ? 1 : 0;
+    }
+    default:
+        return -2;
+    }
+}
+
+const LibreSsl3PkeyMethod HmacMethod {
+    LibreSsl3PkeyHmac,
+    0,
+    &HmacInitialize,
+    &HmacCopy,
+    &HmacClear,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    &HmacSignatureContextInitialize,
+    &HmacSignatureContext,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    &HmacControl,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
+LibreSsl3PkeyContext* DuplicatePkeyContext(const LibreSsl3PkeyContext* source) {
+    const auto* method = MethodOf(source);
+    if (!method || !method->copy) return nullptr;
+    auto* duplicate = static_cast<LibreSsl3PkeyContext*>(calloc_nid_postfix(1, sizeof(LibreSsl3PkeyContext)));
+    if (!duplicate) {
+        QueueEvpError(AllocationFailure);
+        return nullptr;
+    }
+    duplicate->method = method;
+    if ((duplicate->key = source->key) != nullptr)
+        EVP_PKEY_up_ref_nid_postfix(static_cast<LibreSsl3EvpPkey*>(duplicate->key));
+    if ((duplicate->peerKey = source->peerKey) != nullptr)
+        EVP_PKEY_up_ref_nid_postfix(static_cast<LibreSsl3EvpPkey*>(duplicate->peerKey));
+    duplicate->operation = source->operation;
+    if (method->copy(duplicate, const_cast<LibreSsl3PkeyContext*>(source)) <= 0) {
+        EVP_PKEY_CTX_free_nid_postfix(duplicate);
+        return nullptr;
+    }
+    return duplicate;
+}
+
+int SignContextFinal(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext* pctx, unsigned char* sigret,
+    std::size_t* siglen) {
+    struct CopyGuard {
+        LibreSsl3::DigestContext context {};
+        ~CopyGuard() {
+            if (context.data) free_nid_postfix(context.data);
+        }
+    } copy;
+    if (!DigestCopy(&copy.context, ctx)) return 0;
+    struct DuplicateGuard {
+        LibreSsl3PkeyContext* context;
+        ~DuplicateGuard() {
+            EVP_PKEY_CTX_free_nid_postfix(context);
+        }
+    } duplicate {DuplicatePkeyContext(pctx)};
+    if (!duplicate.context) return 0;
+    copy.context.keyContext = duplicate.context;
+    return MethodOf(duplicate.context)->signatureContext(duplicate.context, sigret, siglen, &copy.context) > 0 ? 1 : 0;
+}
+
 } // namespace
 
 const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyType) {
@@ -1899,6 +2173,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
     if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
+    if (keyType == LibreSsl3PkeyHmac) return &HmacMethod;
     return nullptr;
 }
 
@@ -1923,7 +2198,7 @@ constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, LibreSsl3PkeyHmac, PkeyTls1Prf,
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyTls1Prf,
              PkeyX25519}) {
         if (keyType == supported) return true;
     }
@@ -2235,7 +2510,7 @@ int APS5_VABI RSA_pkey_ctx_ctrl_nid_postfix(LibreSsl3PkeyContext* context, int o
 int APS5_VABI EVP_DigestSignInit_nid_postfix(LibreSsl3::DigestContext* ctx,
     LibreSsl3PkeyContext** pctx, const LibreSsl3::DigestMethod* type, void* engine,
     LibreSsl3EvpPkey* pkey) {
-    if (engine) NotImplemented_nid_no_patch("EVP_DigestSignInit with engine");
+    (void) engine;
     return DoSigVerInitialize(ctx, pctx, type, pkey, false);
 }
 
@@ -2243,12 +2518,17 @@ int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     unsigned char* sigret, std::size_t* siglen) {
     const auto guest = CopyIn(ctx, __func__);
     auto* pctx = static_cast<LibreSsl3PkeyContext*>(guest.keyContext);
-    if (!pctx) NotImplemented_nid_no_patch("EVP_DigestSignFinal without an EVP_PKEY_CTX");
+    if (!pctx) GuestFault_nid_no_patch(__func__);
     const auto keyContext = CopyIn(pctx, __func__);
     const auto* method = MethodOf(&keyContext);
     if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
         NotImplemented_nid_no_patch("EVP_DigestSignFinal with a custom signature context");
-    if (method->signatureContext) NotImplemented_nid_no_patch("EVP_DigestSignFinal with a signctx method");
+    if (method->signatureContext) {
+        if (FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
+            NotImplemented_nid_no_patch("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
+        if (!sigret) return method->signatureContext(pctx, nullptr, siglen, ctx) > 0 ? 1 : 0;
+        return SignContextFinal(ctx, pctx, sigret, siglen);
+    }
     if (!guest.digest) {
         QueueEvpError(ReasonInputNotInitialized);
         return 0;
@@ -2271,7 +2551,7 @@ int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
 int APS5_VABI EVP_DigestVerifyInit_nid_disambig1_nid_postfix(LibreSsl3::DigestContext* ctx,
     LibreSsl3PkeyContext** pctx, const LibreSsl3::DigestMethod* type, void* engine,
     LibreSsl3EvpPkey* pkey) {
-    if (engine) NotImplemented_nid_no_patch("EVP_DigestVerifyInit with engine");
+    (void) engine;
     return DoSigVerInitialize(ctx, pctx, type, pkey, true);
 }
 

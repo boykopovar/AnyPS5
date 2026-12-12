@@ -5,7 +5,8 @@
  * Altered: all 1659 tests of both files are derived; valid tests must give the listed shared secret
  * and invalid tests must fail with an error queued. The 460 acceptable tests (public keys with a
  * non-DER ASN.1 encoding, a compressed point or explicit curve parameters) may be rejected with an
- * error queued, but if the derivation succeeds it must give the listed shared secret.
+ * error queued, but if the derivation succeeds it must give the listed shared secret. The 16 invalid tests
+ * whose public key is on a named curve that libSceLibreSsl cannot build must throw as not implemented.
  *
  * Copyright 2016-2026 The Wycheproof Authors
  *
@@ -43,12 +44,14 @@
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace {
 
 std::unordered_map<void*, std::size_t> allocations;
+int unbuildablePeers = 0;
 
 void Require(bool condition, std::source_location location = std::source_location::current(), int tcId = 0) {
     if (condition) return;
@@ -123,7 +126,17 @@ void RunVector(const LibreSsl3WycheproofEcdh::Vector& v) {
     std::vector<unsigned char> expectedShared = HexToBytes(v.sharedHex);
 
     const unsigned char* spkiCursor = peerSpki.data();
-    LibreSsl3EvpPkey* peerKey = d2i_PUBKEY_nid_postfix(nullptr, &spkiCursor, static_cast<std::int64_t>(peerSpki.size()));
+    LibreSsl3EvpPkey* peerKey = nullptr;
+    try {
+        peerKey = d2i_PUBKEY_nid_postfix(nullptr, &spkiCursor, static_cast<std::int64_t>(peerSpki.size()));
+    } catch (const std::exception& error) {
+        Require(std::string_view(error.what()).find("not implemented") != std::string_view::npos,
+            std::source_location::current(), v.tcId);
+        Require(v.expectedValid == 0 && v.isAcceptable == 0, std::source_location::current(), v.tcId);
+        ERR_clear_error_nid_postfix();
+        ++unbuildablePeers;
+        return;
+    }
 
     EcKey* localEc = EC_KEY_new_by_curve_name_nid_postfix(v.curveNid);
     Require(localEc != nullptr && localEc->group != nullptr, std::source_location::current(), v.tcId);
@@ -227,6 +240,7 @@ int main() {
         RunVector(v);
     }
 
+    Require(unbuildablePeers == 16);
     Require(allocations.empty());
     std::puts("LibreSSL3 Wycheproof ECDH P-256/P-384 tests passed");
     return 0;

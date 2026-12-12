@@ -518,6 +518,7 @@ inline constexpr DecoderLengthCase kDecoderLengthCases[] = {
     {"8c846511223344", 7},
     {"8d846511223344", 7},
     {"8e846511223344", 7},
+    {"8fe978f7c0", 5},
     {"90", 1},
     {"91", 1},
     {"92", 1},

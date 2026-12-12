@@ -158,8 +158,8 @@ void BoundsAndErrors() {
 #endif
     bool rejected=false;
     *__error_nid_postfix()=123;
-    try { updateEnvironment(nullptr); } catch(const std::invalid_argument&) { rejected=true; }
-    Require(rejected && Same(Read(),original) && *__error_nid_postfix()==123,"null rejected without state or errno change");
+    try { updateEnvironment(nullptr); } catch(const std::runtime_error& error) { rejected=std::strstr(error.what(),"called with an input the console module faults on")!=nullptr; }
+    Require(rejected && Same(Read(),original) && *__error_nid_postfix()==123,"null reported as a guest fault without state or errno change");
     alignas(16) std::array<std::uint32_t,128> extended;
     asm volatile("fxsave %0" : "=m"(extended));
     const auto supported=extended[7] ? extended[7] : 0xffbfu;
@@ -295,7 +295,7 @@ int main(int argc,char** argv) {
 #endif
     Require(updateEnvironment!=nullptr,"export is missing");
 #ifdef __APPLE__
-    { const std::invalid_argument first("feupdateenv"); }
+    { const std::invalid_argument first("feupdateenv"); const std::runtime_error fault("feupdateenv"); }
 #endif
 #ifdef _WIN32
     const auto fallback=reinterpret_cast<const Environment*>(GetProcAddress(library,"__fe_dfl_env_nid_postfix"));

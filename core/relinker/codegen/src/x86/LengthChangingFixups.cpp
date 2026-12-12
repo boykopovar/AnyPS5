@@ -71,6 +71,7 @@ struct UnwindPointer {
 };
 
 struct CieEncoding {
+    std::uint64_t CodeAlignmentFactor = 1;
     std::uint8_t PointerEncoding = kFormatAbsPtr;
     std::uint8_t LsdaEncoding = kEncodingOmit;
     bool Augmented = false;
@@ -299,13 +300,13 @@ CieEncoding ReadCieEncoding(std::span<std::uint8_t> bytes, const std::size_t cie
     }
     if (version == 4 && (ReadUnwindByte(cursor) != 8 || ReadUnwindByte(cursor) != 0))
         throw CodegenException("Unsupported .eh_frame CIE address size", cieStart);
-    (void)ReadUnwindLeb(cursor, false);
+    CieEncoding encoding;
+    encoding.CodeAlignmentFactor = ReadUnwindLeb(cursor, false);
     (void)ReadUnwindLeb(cursor, true);
     if (version == 1)
         (void)ReadUnwindByte(cursor);
     else
         (void)ReadUnwindLeb(cursor, false);
-    CieEncoding encoding;
     if (augmentation.empty())
         return encoding;
     if (augmentation.front() != 'z')
@@ -472,11 +473,16 @@ void RequireCfiLocationsStable(
             }
         }
         if (advances) {
+            if (delta != 0 && cie.CodeAlignmentFactor > std::numeric_limits<std::uint64_t>::max() / delta)
+                throw CodegenException(".eh_frame CFI location lies outside its FDE", cursor.Position);
+            const auto scaledDelta = delta * cie.CodeAlignmentFactor;
+            if (scaledDelta > range - location)
+                throw CodegenException(".eh_frame CFI location lies outside its FDE", cursor.Position);
             const auto rowStart = beginOffset + static_cast<std::int64_t>(location);
-            const auto rowEnd = rowStart + static_cast<std::int64_t>(delta);
-            if (map.MapAddress(rowEnd) - map.MapAddress(rowStart) != static_cast<std::int64_t>(delta))
+            const auto rowEnd = rowStart + static_cast<std::int64_t>(scaledDelta);
+            if (map.MapAddress(rowEnd) - map.MapAddress(rowStart) != static_cast<std::int64_t>(scaledDelta))
                 throw CodegenException(".eh_frame CFI location crosses a rewritten instruction", cursor.Position);
-            location += delta;
+            location += scaledDelta;
         }
     }
 }
