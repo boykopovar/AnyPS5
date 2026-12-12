@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -209,6 +210,178 @@ static void CheckDinkumwareHelpers() {
     Require(_Wcrtomb_nid_postfix(nullptr, 'A', nullptr) == 1, "_Wcrtomb accepts a null destination");
 }
 
+static std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO information{};
+    GetSystemInfo(&information);
+    return static_cast<std::size_t>(information.dwPageSize);
+#else
+    const auto size = sysconf(_SC_PAGESIZE);
+    Require(size > 0, "query page size");
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+static void* MapInaccessible() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    Require(page != nullptr, "allocate inaccessible page");
+#else
+    void* page = mmap(nullptr, PageSize(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "allocate inaccessible page");
+#endif
+    return page;
+}
+
+static void* MapReadOnly(const void* contents, std::size_t size) {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr, "allocate read-only page");
+    if (contents) std::memcpy(page, contents, size);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, PageSize(), PAGE_READONLY, &previous) != 0, "protect read-only page");
+#else
+    void* page = mmap(nullptr, PageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "allocate read-only page");
+    if (contents) std::memcpy(page, contents, size);
+    Require(mprotect(page, PageSize(), PROT_READ) == 0, "protect read-only page");
+#endif
+    return page;
+}
+
+static const char** MapWritableStraddlingSlot(const char* contents) {
+#ifdef _WIN32
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr, "allocate the writable straddling page pair");
+#else
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, PageSize() * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED, "allocate the writable straddling page pair");
+#endif
+    auto* slot = reinterpret_cast<const char**>(pages + PageSize() - sizeof(const char*) / 2);
+    std::memcpy(slot, &contents, sizeof(contents));
+    return slot;
+}
+
+static const char** MapStraddlingSlot(const char* contents) {
+    auto* slot = MapWritableStraddlingSlot(contents);
+    auto* pages = reinterpret_cast<unsigned char*>(slot) - (PageSize() - sizeof(const char*) / 2);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + PageSize(), PageSize(), PAGE_READONLY, &previous) != 0, "protect the second page read-only");
+#else
+    Require(mprotect(pages + PageSize(), PageSize(), PROT_READ) == 0, "protect the second page read-only");
+#endif
+    return slot;
+}
+
+static void ReleaseStraddlingSlot(const char** slot) {
+    auto* pages = reinterpret_cast<unsigned char*>(slot) - (PageSize() - sizeof(const char*) / 2);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "release the straddling page pair");
+#else
+    Require(munmap(pages, PageSize() * 2) == 0, "release the straddling page pair");
+#endif
+}
+
+static void ReleasePage(void* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "release page");
+#else
+    Require(munmap(page, PageSize()) == 0, "release page");
+#endif
+}
+
+static void CheckCheckedRanges() {
+    std::uint16_t wide[4];
+    const char* text = "ab";
+    unsigned char state[16]{};
+
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return false;
+    };
+
+    void* inaccessible = MapInaccessible();
+    const char* unreadable = static_cast<const char*>(inaccessible);
+    Require(faults([&] { mbstowcs_nid_postfix(wide, unreadable, 4); }),
+        "mbstowcs faults on an unreadable source");
+
+    auto* unreadableSlot = reinterpret_cast<const char**>(inaccessible);
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, unreadableSlot, 4, state); }),
+        "mbsrtowcs faults on an unreadable source slot");
+
+    auto* readOnlyWide = static_cast<std::uint16_t*>(MapReadOnly(nullptr, 0));
+    Require(faults([&] { mbstowcs_nid_postfix(readOnlyWide, text, 4); }),
+        "mbstowcs faults on a read-only destination");
+    Require(faults([&] { mbsrtowcs_nid_postfix(readOnlyWide, &text, 4, state); }),
+        "mbsrtowcs faults on a read-only destination");
+
+    void* slotPage = MapReadOnly(&text, sizeof(text));
+    auto* readOnlySlot = static_cast<const char**>(slotPage);
+    std::memset(wide, 0xcc, sizeof(wide));
+    std::memset(state, 0, sizeof(state));
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, readOnlySlot, 4, state); }),
+        "mbsrtowcs faults on a read-only source slot");
+    Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs converted before the slot write failed");
+
+    const char* finished = "ab";
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(wide, &finished, 4, state) == 2 && finished == nullptr,
+        "mbsrtowcs publishes a null source slot at the terminator");
+    Require(mbsrtowcs_nid_postfix(wide, &finished, 4, state) == 0 && finished == nullptr && mbsinit_nid_postfix(state),
+        "mbsrtowcs treats a finished source slot as terminal");
+
+    const char* lengthCursor = text;
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(nullptr, &lengthCursor, 8, state) == 2 && lengthCursor == text,
+        "mbsrtowcs leaves the source slot alone on a length query");
+
+    void* lengthSlotPage = MapReadOnly(&text, sizeof(text));
+    auto* readOnlyLengthSlot = static_cast<const char**>(lengthSlotPage);
+    Require(mbsrtowcs_nid_postfix(nullptr, readOnlyLengthSlot, 8, state) == 2 && *readOnlyLengthSlot == text,
+        "mbsrtowcs completes a length query through a read-only source slot");
+
+    auto* straddlingSlot = MapStraddlingSlot(text);
+    const char* entrySlot = nullptr;
+    std::memcpy(&entrySlot, straddlingSlot, sizeof(entrySlot));
+    std::memset(wide, 0xcc, sizeof(wide));
+    std::memset(state, 0, sizeof(state));
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, straddlingSlot, 4, state); }),
+        "mbsrtowcs faults on a source slot that straddles a read-only page");
+    Require(std::memcmp(straddlingSlot, &entrySlot, sizeof(entrySlot)) == 0,
+        "mbsrtowcs leaves a straddling source slot unchanged");
+    Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs keeps the converted output when the slot write fails");
+
+    auto* writableStraddlingSlot = MapWritableStraddlingSlot(text);
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(wide, writableStraddlingSlot, 4, state) == 2,
+        "mbsrtowcs writes a source slot that straddles two writable pages");
+    const char* straddlingValue = nullptr;
+    std::memcpy(&straddlingValue, writableStraddlingSlot, sizeof(straddlingValue));
+    Require(straddlingValue == nullptr, "mbsrtowcs publishes the slot across the page boundary");
+
+    std::uint32_t supplementary = 0;
+    std::memset(state, 0, sizeof(state));
+    Require(mbrtoc32_nid_postfix(&supplementary, "\xf0\x90", 2, state) == Incomplete,
+        "mbrtoc32 keeps a split supplementary form pending");
+    const char* splitRemainder = "\x80\x80" "a";
+    const char* splitCursor = splitRemainder;
+    std::memset(wide, 0xcc, sizeof(wide));
+    Require(mbsrtowcs_nid_postfix(wide, &splitCursor, 4, state) == 2 && splitCursor == nullptr && wide[1] == 'a',
+        "mbsrtowcs continues past a split supplementary value");
+
+    ReleasePage(inaccessible);
+    ReleasePage(readOnlyWide);
+    ReleasePage(slotPage);
+    ReleasePage(lengthSlotPage);
+    ReleaseStraddlingSlot(straddlingSlot);
+    ReleaseStraddlingSlot(writableStraddlingSlot);
+}
+
 int main() {
     CheckDecoding();
     CheckState();
@@ -216,6 +389,7 @@ int main() {
     CheckEncoding();
     CheckStrings();
     CheckZeroCapacity();
+    CheckCheckedRanges();
     CheckDinkumwareHelpers();
     return 0;
 }

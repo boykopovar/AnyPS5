@@ -87,26 +87,53 @@ std::size_t LocaleToWide(std::uint16_t* destination, const char* source, std::si
     return Incomplete;
 }
 
-std::size_t LocaleStringToWide(std::uint16_t* destination, const char** source, std::size_t capacity, unsigned char* state) {
-    const char* cursor = *source;
+std::size_t LocaleStringToWide(
+    std::uint16_t* destination, const char* cursor, std::size_t capacity, unsigned char* state,
+    const char*& position, int& error
+) {
     std::size_t converted = 0;
     while (!destination || converted < capacity) {
-        std::uint16_t value = 0;
-        const std::size_t length = LocaleToWide(&value, cursor, LocaleMaxLength, state);
-        if (length == Invalid || length == Incomplete) {
-            if (destination) *source = cursor;
-            errno = 86;
+        std::uint64_t accumulator = 0;
+        std::memcpy(&accumulator, state, sizeof(accumulator));
+        auto pending = static_cast<std::int8_t>(state[PendingOffset]);
+        std::size_t consumed = 0;
+        while (pending != 0 || consumed == 0) {
+            if (consumed == LocaleMaxLength) {
+                std::memcpy(state, &accumulator, sizeof(accumulator));
+                StorePending(state, pending);
+                position = cursor;
+                error = 86;
+                return Invalid;
+            }
+            char raw = 0;
+            if (!GuestCopyIn_nid_no_patch(&raw, cursor + consumed, 1)) {
+                position = cursor;
+                error = 14;
+                return Invalid;
+            }
+            const auto byte = static_cast<unsigned char>(raw);
+            if ((pending == 0 && byte >= 0xf0) || !DecodeUtf8Byte(byte, accumulator, pending)) {
+                position = cursor;
+                error = 86;
+                return Invalid;
+            }
+            ++consumed;
+        }
+        const auto value = static_cast<std::uint16_t>(accumulator);
+        if (destination && !GuestCopyOut_nid_no_patch(destination + converted, &value, sizeof(value))) {
+            position = cursor;
+            error = 14;
             return Invalid;
         }
-        if (destination) destination[converted] = value;
-        if (length == 0) {
-            if (destination) *source = nullptr;
+        StorePending(state, 0);
+        if (accumulator == 0) {
+            position = nullptr;
             return converted;
         }
-        cursor += length;
+        cursor += consumed;
         ++converted;
     }
-    *source = cursor;
+    position = cursor;
     return converted;
 }
 
@@ -427,14 +454,50 @@ int APS5_VABI wcstombs_s_nid_postfix(
 
 std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const char** source, std::size_t capacity, void* state) {
     thread_local unsigned char internal[StateSize]{};
-    if (destination) *destination = 0;
-    return LocaleStringToWide(destination, source, capacity, state ? static_cast<unsigned char*>(state) : internal);
+    auto* const conversionState = state ? static_cast<unsigned char*>(state) : internal;
+    unsigned char entryState[StateSize];
+    std::memcpy(entryState, conversionState, StateSize);
+    const char* cursor = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&cursor, source, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+    if (destination) {
+        const std::uint16_t zero = 0;
+        if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
+    }
+    if (!cursor) {
+        std::memset(conversionState, 0, StateSize);
+        return 0;
+    }
+    const char* position = cursor;
+    int error = 0;
+    std::size_t converted = 0;
+    try {
+        converted = LocaleStringToWide(destination, cursor, capacity, conversionState, position, error);
+        if (destination) {
+            if (!GuestCopyOut_nid_no_patch(source, &cursor, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
+            if (!GuestCopyOut_nid_no_patch(source, &position, sizeof(position))) GuestFault_nid_no_patch(__func__);
+        }
+    } catch (...) {
+        std::memcpy(conversionState, entryState, StateSize);
+        throw;
+    }
+    if (converted == Invalid) {
+        if (error == 14) GuestFault_nid_no_patch(__func__);
+        errno = error;
+    }
+    return converted;
 }
 
 std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src, std::size_t size) {
     if (!src) return 0;
     unsigned char state[StateSize]{};
-    return LocaleStringToWide(dest, &src, size, state);
+    const char* position = src;
+    int error = 0;
+    const auto converted = LocaleStringToWide(dest, src, size, state, position, error);
+    if (converted == Invalid) {
+        if (error == 14) GuestFault_nid_no_patch(__func__);
+        errno = error;
+    }
+    return converted;
 }
 
 }
