@@ -176,6 +176,34 @@ void KeyCountTests() {
     Expect(AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 1920, 1080}) == 49152 && AgcDriver::DisplayBufferKeyBytes({65536, 0x8000000000000000ull, 259, 137}) == 4096, "display buffers do not read the console's DCC extent");
 }
 
+void MipKeyTests() {
+    struct Slice {
+        std::uint32_t elementBytes;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::size_t keys;
+    };
+    for (const auto& slice : {Slice{1, 1280, 720, 8192}, Slice{2, 1920, 1080, 24576}, Slice{4, 1920, 1080, 49152}, Slice{8, 3200, 1800, 229376}, Slice{16, 1920, 1080, 163840}}) {
+        const auto keys = AgcDriver::Graphics::DccMipKeySlice(slice.width, slice.height, slice.elementBytes);
+        const auto name = std::to_string(slice.width) + "x" + std::to_string(slice.height) + " " + std::to_string(slice.elementBytes) + "-byte";
+        Expect(keys == slice.keys, name + " mip covers " + std::to_string(keys) + " DCC keys, expected " + std::to_string(slice.keys));
+    }
+    struct Offset {
+        std::uint32_t elementBytes;
+        std::uint32_t width;
+        std::uint32_t height;
+        std::uint32_t mipCount;
+        std::uint32_t firstTailLevel;
+        std::uint32_t level;
+        std::size_t key;
+    };
+    for (const auto& mip : {Offset{1, 2048, 2048, 12, 4, 0, 16384}, Offset{1, 2048, 2048, 12, 4, 1, 12288}, Offset{16, 1920, 1080, 11, 6, 0, 81920}, Offset{16, 1920, 1080, 11, 6, 2, 16384}}) {
+        const auto key = AgcDriver::Graphics::DccMipKeyOffset(mip.width, mip.height, mip.elementBytes, mip.mipCount, mip.firstTailLevel, mip.level);
+        const auto name = "mip " + std::to_string(mip.level) + " of the " + std::to_string(mip.width) + "x" + std::to_string(mip.height) + " " + std::to_string(mip.elementBytes) + "-byte chain";
+        Expect(key == std::optional<std::size_t>{mip.key}, name + " starts at DCC key " + (key ? std::to_string(*key) : std::string("none")) + ", expected " + std::to_string(mip.key));
+    }
+}
+
 void RetileTests() {
     constexpr std::uint32_t width = 1920;
     constexpr std::uint32_t height = 1080;
@@ -290,6 +318,7 @@ int main() {
     buffer.tilingMode = 0;
     Expect(AgcDriver::DisplayBufferSize(buffer) == 2 * 65536, "DCC metadata changed the display footprint");
     KeyCountTests();
+    MipKeyTests();
     RetileTests();
     ExtentTests();
     if (failures != 0) return 1;

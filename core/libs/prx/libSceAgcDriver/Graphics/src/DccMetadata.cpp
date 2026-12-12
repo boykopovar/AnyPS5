@@ -12,6 +12,7 @@
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -475,10 +476,7 @@ std::size_t DccKeyBytes(std::uint64_t surfaceBytes) {
 std::size_t DccKeyCount(TextureTileMode tileMode, std::uint32_t elementBytes, std::uint32_t width, std::uint32_t height, std::uint64_t surfaceBytes) {
     const auto keys = DccKeyBytes(surfaceBytes);
     if (tileMode != TextureTileMode::kR64KBX || elementBytes != 4) return keys;
-    constexpr std::uint64_t MetaBlockEdge = 512;
-    constexpr std::uint64_t MetaBlockBytes = 4096;
-    const auto console = (width + MetaBlockEdge - 1) / MetaBlockEdge * ((height + MetaBlockEdge - 1) / MetaBlockEdge) * MetaBlockBytes;
-    return std::max(keys, static_cast<std::size_t>(console));
+    return std::max(keys, DccMipKeySlice(width, height, elementBytes));
 }
 
 std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfaceBytes) {
@@ -488,11 +486,13 @@ std::size_t DccKeyCount(const GuestTextureResource& surface, std::uint64_t surfa
 }
 
 std::size_t DccMipKeySlice(std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes) {
-    constexpr std::uint32_t MetaBlockEdge = 512;
+    constexpr std::uint32_t Log2MetaBlockTexelBytes = 20;
     constexpr std::size_t MetaBlockKeys = 4096;
-    const auto MetaBlockHeight = 1048576u / MetaBlockEdge / elementBytes;
-    const auto pitch = (width + MetaBlockEdge - 1u) / MetaBlockEdge;
-    const auto rows = (height + MetaBlockHeight - 1u) / MetaBlockHeight;
+    const auto log2Texels = Log2MetaBlockTexelBytes - static_cast<std::uint32_t>(std::countr_zero(elementBytes));
+    const auto metaBlockWidth = 1u << ((log2Texels + 1u) / 2u);
+    const auto metaBlockHeight = 1u << (log2Texels / 2u);
+    const auto pitch = (width + metaBlockWidth - 1u) / metaBlockWidth;
+    const auto rows = (height + metaBlockHeight - 1u) / metaBlockHeight;
     return static_cast<std::size_t>(pitch) * rows * MetaBlockKeys;
 }
 
