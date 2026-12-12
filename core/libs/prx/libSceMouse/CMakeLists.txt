@@ -41,4 +41,13 @@ if(BUILD_TESTING)
         set_tests_properties(mouse_input PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIme>")
     endif()
+    add_test_executable(guest_mouse_bounds_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/MouseBounds.cpp)
+    target_include_directories(guest_mouse_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_mouse_bounds_tests PRIVATE libSceMouse libkernel libc)
+    configure_windows_unwind(guest_mouse_bounds_tests)
+    add_test(NAME guest_mouse_bounds COMMAND guest_mouse_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_mouse_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMouse>")
+    endif()
 endif()
