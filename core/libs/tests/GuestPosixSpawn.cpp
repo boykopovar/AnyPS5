@@ -697,6 +697,10 @@ int main() {
         if (std::strcmp(role, "child-kill-bus") == 0) std::raise(SIGBUS);
         if (std::strcmp(role, "child-kill-sys") == 0) std::raise(SIGSYS);
         if (std::strcmp(role, "child-kill-usr1") == 0) std::raise(SIGUSR1);
+#ifdef __linux__
+        if (std::strcmp(role, "child-kill-stkflt") == 0) std::raise(SIGSTKFLT);
+        if (std::strcmp(role, "child-kill-pwr") == 0) std::raise(SIGPWR);
+#endif
 #endif
         if (std::strcmp(role, "child-sleep") == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -733,6 +737,10 @@ int main() {
     CheckKilledChild("child-kill-bus", 10);
     CheckKilledChild("child-kill-sys", 12);
     CheckKilledChild("child-kill-usr1", 30);
+#ifdef __linux__
+    CheckKilledChild("child-kill-stkflt", 10);
+    CheckKilledChild("child-kill-pwr", 65);
+#endif
 #else
     CheckTerminatedChild("child-laze", 0xC0000005u, 11);
     CheckTerminatedChild("child-laze", 0xC0000096u, 4);
