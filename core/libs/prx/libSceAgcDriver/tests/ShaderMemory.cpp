@@ -7393,7 +7393,9 @@ void verifyImageTableAtomicNonUniform() {
     {
         heap[2] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
         const auto code = WithImageOperation(TableWholeCode, 0xf0440108u, false);
-        const auto compiled = CompileTable(TableRequest(code, userData));
+        auto request = TableRequest(code, userData);
+        request.context.compute->numThreads = {128u, 1u, 1u};
+        const auto compiled = CompileTable(request);
         const auto [texelPointers, nonUniform] = scanTexelPointerNonUniform(compiled.result->spirv);
         require(!texelPointers.empty(), "image table atomic NonUniform: a 32-bit image_atomic_add through a table produced no OpImageTexelPointer");
         for (const auto pointer : texelPointers) require(nonUniform.contains(pointer), "image table atomic NonUniform: a 32-bit image_atomic_add through a table has an OpImageTexelPointer result without NonUniform decoration");
@@ -7402,6 +7404,7 @@ void verifyImageTableAtomicNonUniform() {
         heap[2] = TableT(textures[1].bytes.data(), TableFormat32_32UInt, TableType2D);
         const auto code = WithImageOperation(TableWholeCode, 0xf0440308u, false);
         auto request = TableRequest(code, userData);
+        request.context.compute->numThreads = {128u, 1u, 1u};
         const std::array<std::uint32_t, 5> capabilities64{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, static_cast<std::uint32_t>(spv::CapabilityInt64ImageEXT)};
         request.target.supportedCapabilities = capabilities64;
         const auto compiled = CompileTable(request);
