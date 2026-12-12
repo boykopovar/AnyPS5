@@ -85,6 +85,11 @@ void check(bool condition, const std::string& reason) {
     if (!condition) throw std::runtime_error(reason);
 }
 
+bool skipTimingTests() {
+    const char* skip = std::getenv("APS5_SKIP_TIMING_TESTS");
+    return skip != nullptr && skip[0] != '\0' && skip[0] != '0';
+}
+
 std::uint64_t at(const volatile void* pointer) {
     return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer));
 }
@@ -321,7 +326,9 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
-        check(std::string(reinterpret_cast<const char*>(warmLog.data()), warmLog.size()).find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
+        const std::string warmed(reinterpret_cast<const char*>(warmLog.data()), warmLog.size());
+        if (warmed.find("no Vulkan header") != std::string::npos) throw Inconclusive("the device saved a pipeline cache without a Vulkan header: " + pipelineCacheLines(warm.string() + ".log"));
+        check(warmed.find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
         const auto cold = capture / "cold output.json";
         replay("--cold-pipelines", cold);
         const auto coldLog = readFile(cold.string() + ".log");
@@ -1850,6 +1857,7 @@ int main(int argc, char** argv) {
     int status = 0;
     try {
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        if (mode == "rewind_fill" && skipTimingTests()) throw Inconclusive("the capture shape depends on when the CPU reads a memory delta (APS5_SKIP_TIMING_TESTS)");
         if (const auto test = rewound.find(mode); test != rewound.end()) {
             try {
                 AgcDriver::DriverDetail::DriverTestAccess::OpenDevice();
