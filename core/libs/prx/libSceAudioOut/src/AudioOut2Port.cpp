@@ -167,6 +167,7 @@ std::uint32_t AudioOut2MixPorts(const AudioOut2Context& context, const AudioOut2
             if (!ReadPortGrain(pcm, port, captured.data, frames)) continue;
             data = pcm.data();
         }
+        AudioOut2TracePcm("mix", index + 1, port, data, frames);
         const auto route = AudioOut2RouteForPort(port.type, port.channels);
         const float* volume = captured.pcm.empty() ? port.volume : captured.volume.data();
         if (route == AudioOut2Route::Main) AccumulatePort(port, data, out, frames, volume, 1.0f);
@@ -338,6 +339,7 @@ int APS5_VABI sceAudioOut2PortSetAttributes(AudioOut2PortHandle port, const Audi
             if (nextData != nullptr && !ReadPortGrain(queued.pcm, *entry, nextData, entry->context->grain)) {
                 return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
             }
+            if (nextData != nullptr) AudioOut2TracePcm("set", port, *entry, queued.pcm.data(), entry->context->grain);
             entry->data = nextData;
             MarkBufferReused(*entry);
             entry->repeatedData = entry->data != nullptr && entry->lastBuffer == nullptr ? entry->data : nullptr;
