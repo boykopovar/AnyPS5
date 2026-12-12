@@ -129,9 +129,10 @@ int APS5_VABI sceGameLiveStreamingScreenOpenSeparateMode(void) {
     return 0;
 }
 
-int APS5_VABI sceGameLiveStreamingScreenSetMode(void) {
+int APS5_VABI sceGameLiveStreamingScreenSetMode(int mode) {
     std::lock_guard lock(g_mutex);
     if (!g_initialized) return ErrorNotInitialized;
+    if (mode < 1 || mode > 2) return ErrorInvalidArgument;
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
