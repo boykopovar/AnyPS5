@@ -387,8 +387,8 @@ bool DecodeAttributeInto(View value, std::size_t firstAmp, std::string& storage,
 class Parser {
 public:
     Parser(View source, const ParseOptions& options) : src(source), n(source.size()), options(options) {
-        writer.Reserve(n / 4 + 64);
-        text.data.reserve(n / 2 + 64);
+        writer.Reserve(std::min<std::size_t>(n / 4 + 64, 65536));
+        text.data.reserve(std::min<std::size_t>(n / 2 + 64, 262144));
         const std::size_t nameReserve = std::min<std::size_t>(n / 8 + 64, 4096);
         names.data.reserve(nameReserve);
         attributeNames.data.reserve(nameReserve);
