@@ -3232,6 +3232,7 @@ struct BindlessColumn {
     const TableColumn* column = nullptr;
     const IrValue* offset = nullptr;
     std::vector<const IrValue*> heap;
+    std::array<const IrValue*, 2> pointer{};
 };
 
 BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t source, std::size_t argument, std::uint32_t width) {
@@ -3244,8 +3245,12 @@ BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst,
     const auto words = kept.find(handle);
     const auto heapWords = column.dynamic ? (column.address ? 2u : 4u) : sources[column.heapSource].dwordCount;
     if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
-    BindlessColumn found{&column, handle->Argument(0), {}};
+    BindlessColumn found{&column, handle->Argument(0), {}, {}};
     for (const auto* reference : words->second) found.heap.push_back(reference->Argument(0));
+    if (column.pointerKeyed && column.indirect && !sources[column.heapSource].tableColumn.has_value()) {
+        if (handle->ArgumentCount() < 3u) ctx.Fail(inst, "has a pointer-keyed bindless table handle without its pointer");
+        found.pointer = {handle->Argument(1), handle->Argument(2)};
+    }
     return found;
 }
 
@@ -3291,6 +3296,8 @@ struct BindlessAddress {
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
+    std::uint32_t overflow = 0;
+    std::uint32_t overflowAt = 0;
 };
 
 std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word);
@@ -3332,13 +3339,32 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         return {Binary(state, spv::OpIAdd, u64, base, aligned), BindlessLow(state, clamped), invalid, base};
     }
     const auto [aligned, count] = inRange(info.offset);
-    const auto readable = Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
+    const auto readable = column.pointer[0] != nullptr ? ConstantBool(state, true) : Binary(state, spv::OpLogicalAnd, boolean, Unary(state, spv::OpLogicalNot, boolean, invalid), Binary(state, spv::OpUGreaterThanEqual, boolean, count, BdaConstant(state, 2u)));
     const auto uvec2 = TypeU32Vector(state, 2u);
     const auto zeroPair = state.module.Constant(spv::OpConstantComposite, uvec2, ConstantU32(state, 0u), ConstantU32(state, 0u));
     auto read = readable;
+    std::uint32_t overflow = 0u;
+    std::uint32_t overflowAt = 0u;
+    const auto advance = [&](std::uint32_t from, std::uint32_t offset, std::uint32_t immediate) {
+        const auto first = Binary(state, spv::OpIAdd, u64, from, BdaConstant(state, offset & ~3u));
+        const auto delta = static_cast<std::int32_t>(immediate & ~3u);
+        const auto to = BindlessAddSigned(state, first, immediate);
+        auto carried = (offset & ~3u) != 0u ? Binary(state, spv::OpULessThan, boolean, first, from) : ConstantBool(state, false);
+        if (delta < 0) carried = Binary(state, spv::OpLogicalOr, boolean, carried, Binary(state, spv::OpULessThan, boolean, first, to));
+        if (delta > 0) carried = Binary(state, spv::OpLogicalOr, boolean, carried, Binary(state, spv::OpULessThan, boolean, to, first));
+        if (overflow == 0u) {
+            overflow = carried;
+            overflowAt = from;
+        } else {
+            overflowAt = Select(state, u64, overflow, overflowAt, from);
+            overflow = Binary(state, spv::OpLogicalOr, boolean, overflow, carried);
+        }
+        read = Binary(state, spv::OpLogicalAnd, boolean, read, Unary(state, spv::OpLogicalNot, boolean, carried));
+        return to;
+    };
     const auto readPointer = [&](std::uint32_t at) {
         if (recording) {
-            return EmitValueOrDefaultIfCondition(state, readable, uvec2, zeroPair, [&] {
+            return EmitValueOrDefaultIfCondition(state, read, uvec2, zeroPair, [&] {
                 const auto words = EmitBdaDwordReads(ctx, inst, at, 0u, 2u, true);
                 const auto value = state.module.AllocateId();
                 state.module.AddFunction(spv::OpCompositeConstruct, uvec2, value, words[0], words[1]);
@@ -3362,7 +3388,13 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
             return value;
         });
     };
-    auto pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
+    std::uint32_t pair = 0;
+    if (column.pointer[0] != nullptr) {
+        pair = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, uvec2, pair, ctx.Def(column.pointer[0]), ctx.Def(column.pointer[1]));
+    } else {
+        pair = readPointer(Binary(state, spv::OpIAdd, u64, base, aligned));
+    }
     const auto part = [&](std::uint32_t index) {
         const auto value = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, u32, value, pair, index);
@@ -3370,12 +3402,12 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     };
     auto address = BindlessPair(state, part(0u), part(1u));
     for (const auto& hop : info.pointerHops) {
-        pair = readPointer(BindlessAddSigned(state, Binary(state, spv::OpIAdd, u64, address, BdaConstant(state, hop.offset & ~3u)), hop.immediate));
+        pair = readPointer(advance(address, hop.offset, hop.immediate));
         address = BindlessPair(state, part(0u), part(1u));
     }
-    address = BindlessAddSigned(state, Binary(state, spv::OpIAdd, u64, address, BdaConstant(state, info.indirectOffset & ~3u)), info.indirectImmediate);
-    const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, readable, Unary(state, spv::OpLogicalNot, boolean, read));
-    return {address, Select(state, u32, read, ConstantU32(state, info.dwordCount), ConstantU32(state, 0u)), invalid, base, unreadable};
+    address = advance(address, info.indirectOffset, info.indirectImmediate);
+    const auto unreadable = recording ? 0u : Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpLogicalAnd, boolean, readable, Unary(state, spv::OpLogicalNot, boolean, read)), Unary(state, spv::OpLogicalNot, boolean, overflow));
+    return {address, Select(state, u32, read, ConstantU32(state, info.dwordCount), ConstantU32(state, 0u)), invalid, base, unreadable, overflow, overflowAt};
 }
 
 std::uint32_t BindlessSamplerClass(const SpirvEmitterState& state, const MemoryInfo& memory, const IrValue& inst) {
@@ -3401,6 +3433,9 @@ BindlessInputs BindlessInputsOf(SpirvValueEmitContext& ctx, const IrValue& inst,
         inputs.scalars.push_back(source);
         inputs.values.push_back(found.offset);
         inputs.values.insert(inputs.values.end(), found.heap.begin(), found.heap.end());
+        for (const auto* word : found.pointer) {
+            if (word != nullptr) inputs.values.push_back(word);
+        }
     };
     inputs.scalars.push_back(memory.resource);
     column(info.images.at(memory.resource).source, 0u, 8u);
@@ -3477,6 +3512,8 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     std::uint32_t samplerInvalid = 0u;
     std::uint32_t samplerBase = 0u;
     std::uint32_t samplerUnreadable = 0u;
+    std::uint32_t samplerOverflow = 0u;
+    std::uint32_t samplerOverflowAt = 0u;
     std::uint32_t addressed = 0u;
     if (samplerClass == BindlessImageAbi::TableSamplerClass) {
         const auto sampler = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u), recording);
@@ -3485,6 +3522,8 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         samplerInvalid = sampler.invalid;
         samplerBase = sampler.base;
         samplerUnreadable = sampler.unreadable;
+        samplerOverflow = sampler.overflow;
+        samplerOverflowAt = sampler.overflowAt;
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
@@ -3509,6 +3548,12 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     }
     probe.unreadable = image.unreadable;
     if (samplerUnreadable != 0u) probe.unreadable = image.unreadable != 0u ? Binary(state, spv::OpLogicalOr, boolean, image.unreadable, samplerUnreadable) : samplerUnreadable;
+    probe.overflow = image.overflow;
+    probe.overflowAt = image.overflowAt;
+    if (samplerOverflow != 0u) {
+        probe.overflowAt = image.overflow != 0u ? Select(state, TypeScalarU64(state), image.overflow, image.overflowAt, samplerOverflowAt) : samplerOverflowAt;
+        probe.overflow = image.overflow != 0u ? Binary(state, spv::OpLogicalOr, boolean, image.overflow, samplerOverflow) : samplerOverflow;
+    }
     return {probe, counts, samplerClass, addressed};
 }
 
@@ -3602,6 +3647,11 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (probe.invalid != 0u) {
         EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.invalid), [&] {
             RecordBdaFaultWords(state, BindlessLow(state, probe.base), BindlessHigh(state, probe.base), ConstantU32(state, 0u), pc, BdaAbi::FaultReason::InvalidDescriptor);
+        });
+    }
+    if (probe.overflow != 0u) {
+        EmitIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.overflow), [&] {
+            RecordBdaFaultWords(state, BindlessLow(state, probe.overflowAt), BindlessHigh(state, probe.overflowAt), ConstantU32(state, 0u), pc, BdaAbi::FaultReason::Overflow);
         });
     }
     const auto first = BindlessExtract(state, result, 0u);

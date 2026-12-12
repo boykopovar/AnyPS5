@@ -65,6 +65,9 @@ struct BindlessResolution {
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
+    mutable std::uint64_t depthSurfaces = 0;
+    bool depthBacked = false;
+    mutable std::uint64_t pendingStores = 0;
     bool perUse = false;
     bool dcc = false;
 };
@@ -79,6 +82,7 @@ public:
         static_cast<void>(prepared);
         return false;
     }
+    virtual std::uint64_t RetrySerial() { return 0u; }
 };
 
 class BindlessMemory {
@@ -258,6 +262,7 @@ private:
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
+    void checkRetry(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
@@ -288,6 +293,7 @@ private:
     std::uint64_t evictionEpoch = 0;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
+    std::uint64_t retrySerial = 0;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;

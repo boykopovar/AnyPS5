@@ -4,6 +4,7 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
@@ -30,7 +31,7 @@ std::array<std::uint32_t, 4> Buffer(const void* pointer, std::uint32_t stride, s
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (stride << 16u), records, stride == 0u ? 0x31016facu : 0x01016facu};
 }
 
-void Run(AgcDriver::VulkanDevice& device, bool heap) {
+void Run(AgcDriver::VulkanDevice& device, bool heap, bool lazyFirstPass = false) {
     textures[0].fill(0x40000000u);
     textures[1].fill(0x40400000u);
     const auto threads = std::min(32u, device.Target().subgroupSize);
@@ -82,6 +83,7 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
     device.WaitIdle();
     for (std::uint32_t iteration = 0u; iteration < guest.size(); ++iteration) {
         const auto expected = iteration % 6u == 0u ? 0xdeadbeefu : iteration % 4u < 2u ? textures[iteration % 2u][0] : 0u;
+        if (lazyFirstPass && expected != 0xdeadbeefu && guest[iteration].output[0] == 0u) continue;
         Require(guest[iteration].output[0] == expected, "bindless resource selection or lifetime failed at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]) + " expected=" + std::to_string(expected));
     }
 }
@@ -102,6 +104,8 @@ int main(int argc, char** argv) {
             std::cout << "bindless images: skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)\n";
             return VulkanTestSkipped;
         }
+        const char* lazy = std::getenv("APS5_BINDLESS_LAZY");
+        if (device->BindlessImagesEnabled() && lazy != nullptr && std::string_view(lazy) == "1") Run(*device, heap, true);
         Run(*device, heap);
         std::cout << "bindless image materialization tests passed\n";
         return 0;

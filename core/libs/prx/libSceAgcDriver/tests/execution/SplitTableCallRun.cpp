@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <iterator>
@@ -177,11 +178,18 @@ ShaderRecompiler::RecompileResult Compile(std::span<const std::uint32_t> code, s
     return ShaderRecompiler::Recompile(request);
 }
 
+bool LazyFirstSample = false;
+
+bool LazyHeap() {
+    const char* value = std::getenv("APS5_BINDLESS_LAZY");
+    return value != nullptr && std::string(value) == "1";
+}
+
 void Check(const char* name, std::uint32_t (*expectedOf)(std::uint32_t) = Expected) {
     for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
         const auto actual = Output[index];
         const auto expected = expectedOf(index);
-        if (actual != expected) {
+        if (actual != expected && !(LazyFirstSample && actual == Expected(index))) {
             char text[160];
             std::snprintf(text, sizeof(text), "%s: invocation %u holds 0x%08x, expected 0x%08x", name, index, actual, expected);
             throw std::runtime_error(text);
@@ -336,6 +344,11 @@ int RunBindless(AgcDriver::VulkanDevice& device) {
         const auto split = ShaderRecompiler::SplitTableCall(program, calls[0], Callees(), Lanes, refusal);
         Require(split.has_value(), "the heap caller cannot split: " + refusal);
         const auto programs = ShaderRecompiler::BuildSplitTableCallPrograms(program, calls[0], Callees(), *split, Vectors);
+        if (LazyHeap()) {
+            LazyFirstSample = true;
+            RunSplit(device, target, programs, false, false, 0, false, true);
+            LazyFirstSample = false;
+        }
         RunSplit(device, target, programs, false, false, 0, false, true);
         RunSplit(device, target, programs, true, false, 0, false, true);
         std::printf("bindless wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);

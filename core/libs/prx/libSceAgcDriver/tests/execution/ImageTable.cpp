@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "tests/TemporaryFile.hpp"
 #include "Recompiler.hpp"
+#include "BdaAbi.hpp"
 #include "ImageTableAbi.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "VulkanTestDevice.hpp"
@@ -29,6 +30,8 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -776,6 +779,8 @@ struct Outcome {
     std::vector<bool> tableUintStorage;
     std::uint32_t storageTableBinding = 0;
     std::uint32_t storageTableKind = 0;
+    bool lazyRepeated = false;
+    std::string lazyFirstLog;
 };
 
 std::vector<std::array<std::uint32_t, 4>> SamplerWords(const std::vector<std::uint32_t>& words) {
@@ -784,7 +789,22 @@ std::vector<std::array<std::uint32_t, 4>> SamplerWords(const std::vector<std::ui
     return result;
 }
 
-Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> span, const void* root, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize) {
+bool OutputIntoTable = false;
+
+bool LazyHeap() {
+    const char* value = std::getenv("APS5_BINDLESS_LAZY");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
+bool HeapFaultReported(const std::string& log) {
+    return log.find("BDA access failed") != std::string::npos;
+}
+
+bool NullSampleWord(std::uint32_t word) {
+    return word == 0u || word == 1u || word == std::bit_cast<std::uint32_t>(1.0f);
+}
+
+Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> span, const void* root, std::span<const ShaderRecompiler::MemoryRegion> memory, std::uint32_t groups, std::uint32_t threads, std::uint32_t waveSize, const std::function<void()>& beforeDispatch = {}) {
     const auto rootAddress = reinterpret_cast<std::uintptr_t>(root);
     const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(rootAddress), static_cast<std::uint32_t>(rootAddress >> 32u)};
     std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
@@ -796,6 +816,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         {0, 0, 0, 128}
     };
     const auto result = ShaderRecompiler::Recompile(request);
+    if (beforeDispatch) beforeDispatch();
     Outcome outcome;
     outcome.variantId = result.PipelineVariantId();
     outcome.artifactId = result.variantId;
@@ -838,6 +859,22 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
         if (binding.role == ShaderRecompiler::DescriptorRole::GuestSamplers) outcome.samplers = SamplerWords(binding.guestDescriptor);
         if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) outcome.samplerTable = SamplerWords(binding.guestDescriptor);
     }
+    std::vector<std::uint32_t> lazyFirst;
+    if (result.bindlessHeap && LazyHeap() && !OutputIntoTable) {
+        StderrCapture first;
+        try {
+            device.Dispatch(result, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(span.data()));
+            device.WaitIdle();
+        } catch (...) {
+            static_cast<void>(first.Finish());
+            throw;
+        }
+        outcome.lazyFirstLog = first.Finish();
+        outcome.lazyRepeated = true;
+        lazyFirst.assign(Output.begin(), Output.begin() + groups * threads * 4u);
+        Require(std::all_of(Output.begin() + groups * threads * 4u, Output.end(), [](auto word) { return word == 0xdeadbeefu; }), "bindless heap, lazy: the first dispatch wrote past its output");
+        std::fill(Output.begin(), Output.end(), 0xdeadbeefu);
+    }
     StderrCapture capture;
     try {
         device.Dispatch(result, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(span.data()));
@@ -848,6 +885,10 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     }
     outcome.log = capture.Finish();
     outcome.words.assign(Output.begin(), Output.begin() + groups * threads * 4u);
+    const bool refusedLater = outcome.log.find("image table:") != std::string::npos || HeapFaultReported(outcome.log);
+    for (std::size_t word = 0; word < lazyFirst.size(); ++word) {
+        Require(lazyFirst[word] == outcome.words[word] || ((outcome.words[word] != 0xdeadbeefu || refusedLater) && NullSampleWord(lazyFirst[word])), "bindless heap, lazy: the first dispatch's word " + std::to_string(word) + " is 0x" + Hex(lazyFirst[word]) + ", neither the null sample nor the resolved 0x" + Hex(outcome.words[word]));
+    }
     return outcome;
 }
 
@@ -866,7 +907,10 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
         {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
         {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
     }};
-    return Execute(device, span, Srt.data(), memory, groups, threads, waveSize);
+    OutputIntoTable = outputIntoTable;
+    auto outcome = Execute(device, span, Srt.data(), memory, groups, threads, waveSize);
+    OutputIntoTable = false;
+    return outcome;
 }
 
 template <std::size_t CodeWords>
@@ -948,6 +992,11 @@ void RequireSnapshotFault(const Outcome& outcome, const char* reason, const std:
     }
     if (unmapped) {
         Require(!Faulted(outcome) && outcome.log.find("BDA access failed") != std::string::npos && outcome.log.find("reason=1") != std::string::npos, what + " (bindless heap: the descriptor read did not fault as unmapped):\n" + outcome.log);
+        return;
+    }
+    if (outcome.lazyRepeated) {
+        Require(outcome.lazyFirstLog.find("image table:") == std::string::npos && outcome.lazyFirstLog.find("BDA access failed") == std::string::npos, what + " (bindless heap, lazy: the first live descriptor read faulted):\n" + outcome.lazyFirstLog);
+        Require(!Faulted(outcome) || outcome.log.find("rejected by the driver") != std::string::npos, what + " (bindless heap, lazy: the resolved live descriptor faulted other than by its refusal):\n" + outcome.log);
         return;
     }
     Require(!Faulted(outcome) && outcome.log.find("BDA access failed") == std::string::npos, what + " (bindless heap: the live descriptor read faulted):\n" + outcome.log);
@@ -2660,7 +2709,8 @@ void RunPointerSamplerTests(AgcDriver::VulkanDevice& device) {
     }
     Keys[0] = 0u;
     const auto imageFault = run(imagePhi);
-    Require(Faulted(imageFault) && imageFault.log.find("outside the snapshot") != std::string::npos && untouched(imageFault), "pointer image table: an uncaptured pointer did not fault:\n" + imageFault.log);
+    if (BindlessHeap()) Require(untouched(imageFault) && (LazyHeap() || HeapFaultReported(imageFault.lazyFirstLog + imageFault.log)), "pointer image table: the heap published output for the T# it refused at an uncaptured pointer, or did not report it:\n" + imageFault.log);
+    else Require(Faulted(imageFault) && imageFault.log.find("outside the snapshot") != std::string::npos && untouched(imageFault), "pointer image table: an uncaptured pointer did not fault:\n" + imageFault.log);
     std::puts("pointer sampler table: S# and T# through a record pointer whose low word passes a Phi checked on wave64 and wave32");
 }
 
@@ -2720,8 +2770,9 @@ void RunPointerArmTests(AgcDriver::VulkanDevice& device, bool copies) {
         Keys[2] = arm;
         const auto faulted = run();
         Keys[2] = 0u;
-        Require(Faulted(faulted) && faulted.log.find("outside the snapshot") != std::string::npos, name + ": " + what + " did not fault as outside the snapshot:\n" + faulted.log);
-        Require(untouched(faulted), name + ": " + what + " published copied output");
+        if (!BindlessHeap()) Require(Faulted(faulted) && faulted.log.find("outside the snapshot") != std::string::npos, name + ": " + what + " did not fault as outside the snapshot:\n" + faulted.log);
+        Require(untouched(faulted), name + ": " + what + (BindlessHeap() ? " published output for the T# the heap refused at the shader's pointer" : " published copied output"));
+        if (BindlessHeap() && !LazyHeap()) Require(HeapFaultReported(faulted.lazyFirstLog + faulted.log), name + ": " + what + ": the heap refused the T# at the shader's pointer without reporting it:\n" + faulted.log);
         Require(faulted.artifactId == taken.artifactId, name + ": " + what + " recompiled the shader");
     };
     outside(1u, "a constant pointer word");
@@ -2746,9 +2797,56 @@ void RunPointerArmTests(AgcDriver::VulkanDevice& device, bool copies) {
 
 enum class PointerMask { LaneAnd, High, HighSecond, HighSecondLane, LaneNot };
 
-void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
+using PointerRecords = std::array<std::array<std::uint32_t, 64>, 2>;
+
+class FarPointerRecords {
+public:
+    explicit FarPointerRecords(std::uint64_t above) {
+        for (std::uint64_t hint = 0x7a0000000000ull; hint >= 0x100000000000ull && block == nullptr; hint -= 0x80000000000ull) {
+#ifdef _WIN32
+            block = VirtualAlloc(reinterpret_cast<void*>(hint), Bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+            block = mmap(reinterpret_cast<void*>(hint), Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (block == MAP_FAILED) block = nullptr;
+#endif
+            if (block != nullptr && (reinterpret_cast<std::uintptr_t>(block) >> 32u) <= above) release();
+        }
+        Require(block != nullptr, "pointer table with far records: cannot map the records at an address whose high word exceeds the table");
+        records = new (block) PointerRecords{};
+    }
+
+    ~FarPointerRecords() { release(); }
+
+    FarPointerRecords(const FarPointerRecords&) = delete;
+    FarPointerRecords& operator=(const FarPointerRecords&) = delete;
+
+    PointerRecords& Records() { return *records; }
+
+private:
+    static constexpr std::size_t Bytes = 65536;
+
+    void release() {
+        if (block == nullptr) return;
+#ifdef _WIN32
+        VirtualFree(block, 0, MEM_RELEASE);
+#else
+        munmap(block, Bytes);
+#endif
+        block = nullptr;
+    }
+
+    void* block = nullptr;
+    PointerRecords* records = nullptr;
+};
+
+void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape, bool farRecords = false) {
     Fill();
-    alignas(256) std::array<std::array<std::uint32_t, 64>, 2> records{};
+    constexpr std::uint32_t TableBytes = 64u;
+    constexpr std::uint32_t FarTableBytes = 48u;
+    alignas(256) PointerRecords localRecords{};
+    std::optional<FarPointerRecords> farBlock;
+    if (farRecords) farBlock.emplace(FarTableBytes);
+    PointerRecords& records = farRecords ? farBlock->Records() : localRecords;
     alignas(256) std::array<std::uint32_t, 16> second{};
     Table = {};
     Keys = {};
@@ -2763,9 +2861,9 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
     const auto secondBuffer = Buffer(second.data() + 8u, 32u);
     std::copy(secondBuffer.begin(), secondBuffer.end(), second.begin());
     std::span<const std::uint32_t> code = shape == PointerMask::LaneAnd ? std::span<const std::uint32_t>(PointerLaneAndCode) : shape == PointerMask::High ? std::span<const std::uint32_t>(PointerHighCode) : shape == PointerMask::LaneNot ? std::span<const std::uint32_t>(PointerLaneNotCode) : shape == PointerMask::HighSecondLane ? std::span<const std::uint32_t>(PointerHighSecondLaneCode) : std::span<const std::uint32_t>(PointerHighSecondCode);
-    const std::string name = shape == PointerMask::LaneAnd ? "pointer table with lane-mask ANDs" : shape == PointerMask::High ? "pointer table with a high-word Phi" : shape == PointerMask::LaneNot ? "pointer table with a lane bit cleared from a lane mask" : shape == PointerMask::HighSecondLane ? "pointer table with a second-buffer high word under a lane-mask low word" : "pointer table with a high word from a second buffer";
-    const auto run = [&] {
-        const auto table = Buffer(Table.data(), 64u);
+    const std::string name = farRecords ? "pointer table with a high-word Phi over far records" : shape == PointerMask::LaneAnd ? "pointer table with lane-mask ANDs" : shape == PointerMask::High ? "pointer table with a high-word Phi" : shape == PointerMask::LaneNot ? "pointer table with a lane bit cleared from a lane mask" : shape == PointerMask::HighSecondLane ? "pointer table with a second-buffer high word under a lane-mask low word" : "pointer table with a high word from a second buffer";
+    const auto run = [&](const std::function<void()>& beforeDispatch = {}) {
+        const auto table = Buffer(Table.data(), farRecords ? FarTableBytes : TableBytes);
         const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
         const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
         const auto secondAddress = reinterpret_cast<std::uintptr_t>(second.data());
@@ -2784,9 +2882,13 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
             {reinterpret_cast<std::uintptr_t>(records.data()), std::as_bytes(std::span(records))},
             {secondAddress, std::as_bytes(std::span(second))},
         };
-        const auto inputTable = Table;
+        auto inputTable = Table;
         const auto inputRecords = records;
-        auto result = Execute(device, code, Srt.data(), memory, 4u, Lanes, 64u);
+        auto result = Execute(device, code, Srt.data(), memory, 4u, Lanes, 64u, [&] {
+            if (!beforeDispatch) return;
+            beforeDispatch();
+            inputTable = Table;
+        });
         Require(Table == inputTable && records == inputRecords, name + ": dispatch modified its input memory");
         Require(std::all_of(Output.begin() + 4u * Lanes * 4u, Output.end(), [](auto word) { return word == 0xdeadbeefu; }), name + ": dispatch wrote past its output");
         return result;
@@ -2806,6 +2908,28 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
     const auto taken = run();
     Require(!Faulted(taken), name + ": the record's pointer faulted:\n" + taken.log);
     for (std::uint32_t group = 0; group < 4u; ++group) RequireRed(taken, group, Lanes, sampled(group), name + ": the T# read through the record's pointer in a waterfall loop");
+    if (farRecords) {
+        Keys[3] = 2u;
+        const auto again = run();
+        Keys[3] = 0u;
+        Require(!Faulted(again) && again.words == taken.words, name + ": a second read of the same record's high word changed the result:\n" + again.log);
+        if (!BindlessHeap()) {
+            std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked").c_str());
+            return;
+        }
+        const auto kept = Table;
+        const auto wrapped = run([&] {
+            for (std::uint32_t record = 0; record < 3u; ++record) {
+                Table[record * 4u + pointerWord] = 0xfffffff0u;
+                Table[record * 4u + pointerWord + 1u] = 0xffffffffu;
+            }
+        });
+        Table = kept;
+        Require(HeapFaultReported(wrapped.lazyFirstLog + wrapped.log) && untouched(wrapped), name + ": a record pointer whose descriptor address wraps past the top of the address space published output or reported no fault:\n" + wrapped.log);
+        Require(wrapped.log.find("reason=" + std::to_string(static_cast<std::uint32_t>(ShaderRecompiler::BdaAbi::FaultReason::Overflow))) != std::string::npos, name + ": the heap did not report the wrapped descriptor address as an overflow:\n" + wrapped.log);
+        std::puts((name + ": a T# through a record pointer whose high word is larger than the table checked, and a pointer whose descriptor address wraps faults").c_str());
+        return;
+    }
     const bool recordsBelow4GiB = (reinterpret_cast<std::uintptr_t>(records.data()) >> 32u) == 0u;
     const auto outside = [&](std::uint32_t selector, std::uint32_t arm, std::uint32_t variant, const std::string& what) {
         Keys[selector] = arm;
@@ -2814,8 +2938,23 @@ void RunPointerMaskTests(AgcDriver::VulkanDevice& device, PointerMask shape) {
         Keys[selector] = 0u;
         Keys[5] = 0u;
         const bool nullPointer = recordsBelow4GiB && faulted.log.find("selected the descriptor at 0x0: unmapped") != std::string::npos;
-        Require(Faulted(faulted) && (faulted.log.find("outside the snapshot") != std::string::npos || nullPointer), name + ": " + what + " did not fault as outside the snapshot, or as unmapped at a null pointer:\n" + faulted.log);
-        Require(untouched(faulted), name + ": " + what + " published copied output");
+        if (!BindlessHeap()) Require(Faulted(faulted) && (faulted.log.find("outside the snapshot") != std::string::npos || nullPointer), name + ": " + what + " did not fault as outside the snapshot, or as unmapped at a null pointer:\n" + faulted.log);
+        if (BindlessHeap()) {
+            const std::size_t groupWords = faulted.words.size() / 4u;
+            bool selectedRefusedOrNull = true;
+            bool selectedRefused = true;
+            bool othersKept = true;
+            for (std::size_t word = 0; word < faulted.words.size(); ++word) {
+                if (word < groupWords) selectedRefusedOrNull = selectedRefusedOrNull && (faulted.words[word] == 0xdeadbeefu || NullSampleWord(faulted.words[word]));
+                if (word < groupWords) selectedRefused = selectedRefused && faulted.words[word] == 0xdeadbeefu;
+                else othersKept = othersKept && faulted.words[word] == taken.words[word];
+            }
+            Require(selectedRefusedOrNull, name + ": " + what + ": the heap neither refused the T# at the shader's pointer nor read it as a null descriptor");
+            Require(!selectedRefused || LazyHeap() || HeapFaultReported(faulted.lazyFirstLog + faulted.log), name + ": " + what + ": the heap refused the T# at the shader's pointer without reporting it:\n" + faulted.log);
+            Require(othersKept || untouched(faulted), name + ": " + what + ": the heap changed the groups whose keys did not select it");
+        } else {
+            Require(untouched(faulted), name + ": " + what + " published copied output");
+        }
         Require(faulted.artifactId == taken.artifactId, name + ": " + what + " recompiled the shader");
     };
     outside(2u, 1u, 0u, "a constant low word");
@@ -4569,6 +4708,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high") == 0) {
             RunPointerMaskTests(*device, PointerMask::High);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-far") == 0) {
+            RunPointerMaskTests(*device, PointerMask::High, true);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--pointer-phi-high-second-lane") == 0) {
