@@ -751,9 +751,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
     std::size_t deferred = 0;
     std::list<std::vector<BindlessPrepared>> retried;
     const auto keepRetried = [&] {
-        if (retried.empty() || retried.front().empty()) return;
-        missBatches.splice(missBatches.end(), retried);
-        for (const auto& item : missBatches.back()) missPendingKeys.insert(item.key);
+        if (!retried.empty() && !retried.front().empty()) missBatches.splice(missBatches.end(), retried);
     };
     try {
         for (; index < prepared.size(); ++index) {
@@ -798,7 +796,13 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 if (deferFull) keep();
                 else if (!missPendingKeys.contains(item.key)) {
                     if (retried.empty()) retried.emplace_back();
-                    retried.back().push_back(std::move(item));
+                    const auto indexed = missPendingKeys.insert(item.key).first;
+                    try {
+                        retried.back().push_back(std::move(item));
+                    } catch (...) {
+                        missPendingKeys.erase(indexed);
+                        throw;
+                    }
                 }
                 continue;
             }
