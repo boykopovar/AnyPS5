@@ -194,6 +194,20 @@ void APS5_VABI _ZNSt3__18ios_base5clearEj_nid_postfix(void* self, std::uint32_t 
     Clear(static_cast<LibcxxIosBase*>(self), state);
 }
 
+void APS5_VABI _ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(void* self, const char* path, std::uint32_t mode) {
+    constexpr std::uint32_t Out = 0x10;
+    constexpr std::uint32_t FailBit = 0x4;
+    constexpr std::ptrdiff_t FilebufOffset = 0x08;
+    auto* const ios = IosOf(self);
+    (void)Read(&ios->base.buffer);
+    (void)Read(&ios->base.exceptions);
+    Write(&ios->base.state, Read(&ios->base.state));
+    auto* const filebuf = static_cast<std::byte*>(self) + FilebufOffset;
+    const bool opened = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(filebuf, path, mode | Out) != nullptr;
+    if (opened) Clear(&ios->base, 0);
+    else SetState(ios, FailBit);
+}
+
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC1ERS3__nid_postfix(void* self, void* stream) {
     auto* const sentry = static_cast<Sentry*>(self);
     Write(sentry, Sentry{false, stream});
