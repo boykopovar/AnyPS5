@@ -1116,7 +1116,10 @@ void MappingEndOfFile(const char* directory) {
         const auto child = fork();
         Check(child >= 0);
         if (child == 0) {
-            const rlimit coreLimit{0, 0};
+            rlimit coreLimit{};
+            if (getrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
+            coreLimit.rlim_cur = coreLimit.rlim_max >= 1 ? 1 : 0;
+            coreLimit.rlim_max = coreLimit.rlim_cur;
             if (setrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
             std::signal(SIGBUS, SIG_DFL);
             _exit(bytes[4096]);

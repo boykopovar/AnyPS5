@@ -2542,6 +2542,9 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
     if (socket->type != 1) return Fail(45);
+#ifdef __APPLE__
+    if (backlog > 0) backlog = 3 * std::min(backlog, 128) / 2 + 1;
+#endif
     if (::listen(socket->value, backlog) == 0) return 0;
     int error = NativeError();
 #ifdef _WIN32
