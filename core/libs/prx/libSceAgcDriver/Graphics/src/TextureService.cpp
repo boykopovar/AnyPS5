@@ -589,7 +589,11 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     const auto stamp = [&] { return std::array<std::uint64_t, 4>{victimEpoch, surfaceEpoch, evictionEpoch, recorder.OpenSerial()}; };
     if (noVictim != stamp()) {
         const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
-        while (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u, false, serving)) {
+        const auto idleBefore = [&] {
+            const auto open = recorder.OpenSerial();
+            return serveSerial != 0u ? std::min(serveSerial, open) : open;
+        };
+        while (evictIdle(recorder, wanted, idleBefore(), 0u, false, serving)) {
             if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
         }
         while (!serving.empty() && evictUnserved(recorder, wanted)) {
@@ -801,9 +805,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
     std::size_t deferred = 0;
     std::list<std::vector<BindlessPrepared>> retried;
     const auto keepRetried = [&] {
-        if (retried.empty() || retried.front().empty()) return;
-        missBatches.splice(missBatches.end(), retried);
-        for (const auto& item : missBatches.back()) missPendingKeys.insert(item.key);
+        if (!retried.empty() && !retried.front().empty()) missBatches.splice(missBatches.end(), retried);
     };
     try {
         for (; index < prepared.size(); ++index) {
@@ -848,7 +850,13 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 if (deferFull) keep();
                 else if (!missPendingKeys.contains(item.key)) {
                     if (retried.empty()) retried.emplace_back();
-                    retried.back().push_back(std::move(item));
+                    const auto indexed = missPendingKeys.insert(item.key).first;
+                    try {
+                        retried.back().push_back(std::move(item));
+                    } catch (...) {
+                        missPendingKeys.erase(indexed);
+                        throw;
+                    }
                 }
                 continue;
             }
@@ -1401,6 +1409,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         const auto serial = recorder.OpenSerial();
         seenSerial = std::max(seenSerial, serial);
         serving.assign(served.begin(), served.end());
+        serveSerial = serial;
         ++victimEpoch;
         try {
             for (const auto id : served) {
@@ -1431,10 +1440,12 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         } catch (...) {
             if (!lock.owns_lock()) lock.lock();
             serving.clear();
+            serveSerial = 0;
             ++victimEpoch;
             throw;
         }
         serving.clear();
+        serveSerial = 0;
         ++victimEpoch;
         ++totals.serves;
     }
