@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import time
+import zlib
 
 import performance_capture as capture
 import performance_compare as performance
@@ -464,7 +465,7 @@ def analyze_capture(path, options):
                     trace_data(item, data, options, summaries.get(file.name))
                 del data
             items.append(item)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, EOFError,
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, EOFError, zlib.error,
                 RecursionError) as error:
             errors.append({"artifact": file.name, "message": str(error)})
     if not items:
@@ -481,7 +482,8 @@ def comparison_metrics(item):
             continue
         for thread in values.get("threads", []) if isinstance(values.get("threads"), list) else []:
             for field in ("busy_ms_per_frame", "wait_ms_per_frame"):
-                metrics[f"{area}.{thread['thread']}.{field}"] = thread[field]
+                key = f"{area}.{thread['thread']}.{field}"
+                metrics[key] = metrics.get(key, 0) + thread[field]
         for key, value in values.items():
             if type(value) in (int, float):
                 metrics[f"{area}.{key}"] = value

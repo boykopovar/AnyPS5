@@ -89,6 +89,19 @@ class DiagnosticsTests(unittest.TestCase):
                 self.assertEqual(any("--budget-ms" in args for args in workflow["steps"]), available)
                 self.assertEqual("budget" in workflow["unavailable"], not available)
 
+    def test_partial_corrupt_capture(self):
+        broken = self.folder / "bad.json.gz"
+        broken.write_bytes(gzip.compress(b"[]")[:10] + b"\x07" * 12)
+        report = self.cli("analyze", self.folder, code=7)
+        self.assertEqual(report["artifacts"][0]["artifact"], self.trace.name)
+        self.assertEqual(report["errors"][0]["artifact"], broken.name)
+
+    def test_worker_totals(self):
+        threads = [{"thread": "worker", "busy_ms_per_frame": i, "wait_ms_per_frame": i + 1} for i in (1, 3)]
+        for area in ("cpu", "gpu"):
+            self.assertEqual(engine.comparison_metrics({area: {"threads": threads}}),
+                             {area + ".worker.busy_ms_per_frame": 4, area + ".worker.wait_ms_per_frame": 6})
+
     def test_trace(self):
         first = self.cli("analyze", self.trace, "--thread", "presenter", "--compact")
         self.assertEqual(first, self.cli("analyze", self.trace, "--thread", "presenter"))
@@ -272,6 +285,19 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         self.assertTrue(window.tools)
         self.assertEqual(window.report["artifacts"][0]["performance"]["frames"], 2)
         root.clipboard_append.assert_called_once()
+        window.tabs.select(3)
+        key = window.extra.get_children()[0]
+        window.extra.selection_set(key)
+        expected = window.extra.data[key]
+        window.show_selection()
+        window.copy_row()
+        self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected]))
+        window.copy_row(True)
+        self.assertEqual(json.loads(root.clipboard_append.call_args.args[0]), engine.sanitize([expected["name"]]))
+        window.report["omitted"] = {"/findings": 5}
+        with mock.patch.object(window, "start") as start:
+            window.summary()
+            start.assert_called_once_with("summary", str(self.trace))
 
 
 if __name__ == "__main__":
