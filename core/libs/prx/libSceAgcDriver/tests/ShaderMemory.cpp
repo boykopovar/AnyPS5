@@ -2479,6 +2479,37 @@ void verifyTypeZeroImageMaterialization() {
         AgcDriver::ShaderMemory badVMemory({}, multiPending, nullptr, hookWaits);
         expectFailure([&] { static_cast<void>(badVMemory.Capture(request)); }, "buffer descriptor uses an unsupported type",
                       "genuinely invalid V# did not throw after force-sync retry");
+
+        auto goodV = outputV;
+        goodV[3] = (outputV[3] & 0x00000fffu) | 0xf007f000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(goodV.begin(), goodV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory indexedVMemory({}, multiPending, nullptr, hookWaits);
+        const auto indexedVCapture = indexedVMemory.Capture(request);
+        require(!indexedVCapture->snapshot.buffers.empty() && std::equal(goodV.begin(), goodV.end(), indexedVCapture->snapshot.buffers[0].dwords.begin()),
+                "indexed V# (type 3) capture did not publish the descriptor");
+
+        auto swizzledV = goodV;
+        swizzledV[1] |= 0x80000000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(swizzledV.begin(), swizzledV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory swizzledVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(swizzledVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "swizzled indexed V# did not throw");
+
+        auto strideOobV = goodV;
+        strideOobV[3] &= ~(1u << 29u);
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(strideOobV.begin(), strideOobV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory strideOobVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(strideOobVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "indexed V# with stride-style OOB_SELECT did not throw");
     }
 
     {
@@ -3107,7 +3138,8 @@ void verifyUnsetFormatImageMaterialization() {
     expectInvalidType(15u, "an unimplemented TYPE 15 T# with an unset format was accepted as a null image");
 }
 
-void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, bool faultBuffer = true, const char* refusal = nullptr) {
+template <class TAction>
+void WithDescriptorWebRequest(const std::vector<std::uint32_t>& code, std::uint32_t address, TAction action) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Format8888UNorm = 56;
     constexpr std::uint32_t Type2D = 9;
@@ -3145,17 +3177,33 @@ void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t 
     request.target.bdaAbiVersion = BdaAbi::Version;
     request.target.fragmentShaderBarycentricEnabled = false;
     request.layout.pushConstantSizeBytes = 128;
-    if (refusal != nullptr) {
-        expectFailure([&] { static_cast<void>(GetResourcePlan(request)); }, refusal, message);
-        return;
-    }
-    const auto plan = GetResourcePlan(request);
-    require(plan->info.usesFaultBuffer == faultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
-    AgcDriver::ShaderMemory memory({});
-    const auto capture = memory.Capture(request);
-    const auto memoryRegions = memory.Regions();
-    request.context.memory = memoryRegions;
-    static_cast<void>(Recompile(request, *capture));
+    action(request);
+}
+
+void RefuseDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* expected, const char* message) {
+    expectFailure([&] {
+        WithDescriptorWebRequest(code, address, [](ShaderRecompiler::RecompileRequest& request) {
+            static_cast<void>(ShaderRecompiler::GetResourcePlan(request));
+            AgcDriver::ShaderMemory memory({});
+            const auto capture = memory.Capture(request);
+            const auto memoryRegions = memory.Regions();
+            request.context.memory = memoryRegions;
+            static_cast<void>(ShaderRecompiler::Recompile(request, *capture));
+        });
+    }, expected, message);
+}
+
+void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, bool faultBuffer = true) {
+    using namespace ShaderRecompiler;
+    WithDescriptorWebRequest(code, address, [&](RecompileRequest& request) {
+        const auto plan = GetResourcePlan(request);
+        require(plan->info.usesFaultBuffer == faultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(request);
+        const auto memoryRegions = memory.Regions();
+        request.context.memory = memoryRegions;
+        static_cast<void>(Recompile(request, *capture));
+    });
 }
 
 
@@ -3186,6 +3234,26 @@ void verifyDescriptorWebDeepDwordChain() {
     CompileDescriptorWeb(code, 0x27000u, "descriptor web deep dword chain: a uniform dword chain longer than the phi search bound was folded into a faulting arm instead of rebuilt", 0, false);
 }
 
+void verifyDescriptorWebLaneInvariantDword() {
+    const std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u,
+        0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf85000au,
+        0x7d880088u, 0x7e1c0220u, 0x020c1c0cu, 0x7e1e0221u, 0x020e1e0du, 0x7e200222u, 0x0210200eu, 0x7e220223u,
+        0x0212220fu, 0xbf820004u, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu, 0x7e100502u, 0x7e180506u,
+        0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u,
+        0xbf810000u};
+    CompileDescriptorWeb(code, 0x28000u, "descriptor web lane-invariant dword: an SRT dword beside a per-lane selection was not replicated into both arms");
+}
+
+void verifyDescriptorWebLaneVariantRefusal() {
+    const std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u,
+        0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u, 0x7e14021cu, 0x02041408u, 0x7e100502u, 0xbf068010u,
+        0xbf850003u, 0xd7650003u, 0x000100c1u, 0x7e120503u, 0xbf820002u, 0xd7650004u, 0x000100c1u, 0x7e120504u,
+        0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    RefuseDescriptorWeb(code, 0x29000u, "GetImageResource dword 0 is not a valid runtime value", "descriptor web lane variant: a descriptor with a per-lane dword that is not the selection was folded instead of refused");
+}
+
 void verifyDescriptorWebSelectOrder() {
     const std::vector<std::uint32_t> code{
         0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
@@ -3214,7 +3282,7 @@ void verifyDescriptorWebStateCap() {
         code.push_back(0x7e000000u | ((8u + dword) << 17u) | (2u << 9u) | (0x102u + dword));
     }
     code.insert(code.end(), {0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
-    CompileDescriptorWeb(code, 0x27000u, "descriptor web state cap: a web of more than 512 per-lane descriptor states over 32 descriptors was not refused", 2, true, "; descriptor web: more than 512 descriptor states");
+    RefuseDescriptorWeb(code, 0x27000u, "; descriptor web: more than 512 descriptor states", "descriptor web state cap: a web of more than 512 per-lane descriptor states over 32 descriptors was not refused");
 }
 
 void verifyOutOfRangeConstantReads() {
@@ -5477,11 +5545,13 @@ void verifySharedImageTableResolutionInputs() {
     other.images[0].overwrite.fullGroups = 3u;
     other.images[1].overwrite.axes[0].tile = 8u;
     for (auto& modes : other.runtimeImageModes) {
-        for (auto& mode : modes) {
+        auto list = modes.Modes();
+        for (auto& mode : list) {
             mode.source += 5u;
             mode.firstUsePc += 0x100u;
             mode.overwrite.ranges[0].bits = 4u;
         }
+        modes = std::move(list);
     }
     const auto shared = resolve(other, snapshot, resolutions);
     require(resolutions == 0u && shared == held, "shared image table inputs: another program with the same table inputs resolved the tables again");
@@ -5520,9 +5590,10 @@ void verifySharedImageTableResolutionInputs() {
     reducing.samplers[0].dwords[0] |= 1u << 29u;
     changed("reducing sampler", base, reducing);
     auto modes = base;
-    auto& rotated = modes.runtimeImageModes[0];
+    auto rotated = modes.runtimeImageModes[0].Modes();
     require(rotated.size() > 1u, "shared image table inputs: the image has a single runtime mode");
     std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+    modes.runtimeImageModes[0] = std::move(rotated);
     changed("runtime image mode", modes, snapshot);
     auto operation = base;
     operation.images[0].tableOperation = TableOperation::Unsupported;
@@ -7040,6 +7111,14 @@ void verifyPointerImageTable() {
     require(std::equal(snapshot.codes.begin(), snapshot.codes.end(), wideSnapshot.codes.begin()) && (wideSnapshot.codes[mapped - 1u] & Abi::PoisonFlag) == 0u, "pointer image table: an unbounded key changed the mapped records");
     require(wideSnapshot.codes[mapped] == Abi::PoisonCode(static_cast<std::uint32_t>(Abi::PoisonReason::Unmapped)) && wideSnapshot.codes.back() == wideSnapshot.codes[mapped], "pointer image table: records past the mapping are not Unmapped poison");
     require(!TableTouched(wideTable.regions, root + Committed / 4u, Reserved - Committed), "pointer image table: an unmapped record was read");
+    require(!wideTable.capture->snapshot.tables.layoutOnly, "pointer image table: a capture without bindless lowering kept only the table layout");
+    if (std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr) {
+        auto wideBindless = wide;
+        wideBindless.target.bindlessImages = true;
+        const auto layoutCapture = CaptureTable(wideBindless);
+        require(layoutCapture->snapshot.tables.layoutOnly, "pointer image table: an unbounded bindless pointer table kept its words");
+        expectFailure([&] { static_cast<void>(Recompile(wide, *layoutCapture)); }, "keeps only the layout of a bindless image table", "pointer image table: a layout-only capture was replayed by a request without bindless lowering");
+    }
 
     auto narrowCode = maskedCode;
     narrowCode.erase(narrowCode.begin() + 10, narrowCode.begin() + 12);
@@ -9476,9 +9555,12 @@ void verifyMeshConfiguration() {
     require(fan.InputPrimitiveSize() == 3u && fan.InputPrimitiveStep() == 1u && fan.InputVertexCount(30u) == 32u && fan.InputPrimitiveCount(32u) == 30u && fan.InputPrimitiveCount(2u) == 0u, "triangle fan subgroup sizes changed");
     ShaderMeshInputInfo lines;
     lines.inputPrimitive = 2u;
+    ShaderMeshInputInfo lineStrip;
+    lineStrip.inputPrimitive = 3u;
     ShaderMeshInputInfo points;
     points.inputPrimitive = 1u;
     require(lines.InputPrimitiveSize() == 2u && lines.InputPrimitiveStep() == 2u && points.InputPrimitiveSize() == 1u && points.InputVertexCount(5u) == 5u, "line or point subgroup sizes changed");
+    require(lineStrip.InputPrimitiveSize() == 2u && lineStrip.InputPrimitiveStep() == 1u && lineStrip.InputVertexCount(63u) == 64u && lineStrip.InputPrimitiveCount(64u) == 63u && lineStrip.InputPrimitiveCount(1u) == 0u, "line-strip subgroup sizes changed");
     for (const std::uint32_t primitive : {7u, 17u}) {
         ShaderMeshInputInfo rect;
         rect.inputPrimitive = primitive;
@@ -9625,6 +9707,10 @@ void verifyMeshConfiguration() {
         request.graphics->mesh->threadsPerGroup = threads;
         expectFailure([&] { static_cast<void>(PrepareResourceProgram(request)); }, "mesh shader translation configuration is not supported", "mesh translation accepted a partial wave or overflowing wave count");
     }
+    request.context.waveSize = 64u;
+    request.target.subgroupSize = 32u;
+    request.graphics->mesh = MeshConfiguration{3u, 63u, 64u, 256u, 192u, 192u, 256u, 0u, 4u};
+    require(PrepareResourceProgram(request).WaveSize() == 64u, "a wave64 line-strip mesh program with 63 primitives per group was rejected");
 }
 
 ShaderRecompiler::ShaderPixelStageInfo twoParameterPixel() {
@@ -13466,6 +13552,49 @@ public:
     ~GcnGuestShaderScope() { ShaderRecompiler::SetGcnGuestShaders(false); }
 };
 
+void verifySharedRuntimeImageModes() {
+    using namespace ShaderRecompiler;
+    ImageResource sampled;
+    sampled.resourceClass = ImageResourceClass::Sampled;
+    sampled.dimension = RdnaImageDimension::Dim2D;
+    sampled.read = true;
+    sampled.table = 0u;
+    auto storage = sampled;
+    storage.source = 1u;
+    storage.resourceClass = ImageResourceClass::Storage;
+    storage.written = true;
+    const auto sampledModes = ResourceMaterializer::RuntimeImageModes(sampled);
+    const auto storageModes = ResourceMaterializer::RuntimeImageModes(storage);
+    require(sampledModes.size() > 1u && !storageModes.empty() && sampledModes != storageModes, "shared image modes: the probe images lack distinct runtime modes");
+    constexpr std::size_t Infos = 64u;
+    std::vector<ShaderInfo> infos(Infos);
+    std::set<const ImageResource*> storages;
+    for (auto& info : infos) {
+        info.images = {sampled, storage, sampled};
+        ResourceMaterializer::PrepareImageModes(info);
+        require(info.runtimeImageModes.size() == 3u && std::ranges::equal(info.runtimeImageModes[0], sampledModes) && std::ranges::equal(info.runtimeImageModes[1], storageModes) && std::ranges::equal(info.runtimeImageModes[2], sampledModes), "shared image modes: prepared modes differ from the image's runtime modes");
+        for (const auto& modes : info.runtimeImageModes) storages.insert(modes.data());
+    }
+    require(storages.size() == 2u, "shared image modes: ShaderInfos with identical images hold their own copies of the runtime modes");
+    const auto heldSampled = infos.front().runtimeImageModes[0];
+    {
+        const auto copy = infos.front();
+        require(copy == infos.back() && copy.runtimeImageModes[0].data() == heldSampled.data(), "shared image modes: a copied ShaderInfo duplicated its runtime modes");
+    }
+    infos.clear();
+    ShaderInfo again;
+    again.images = {storage};
+    ResourceMaterializer::PrepareImageModes(again);
+    require(std::ranges::equal(again.runtimeImageModes[0], storageModes), "shared image modes: modes prepared after the first holders went away are wrong");
+    {
+        GcnGuestShaderScope gcn;
+        ShaderInfo guest;
+        guest.images = {sampled};
+        ResourceMaterializer::PrepareImageModes(guest);
+        require(std::ranges::equal(guest.runtimeImageModes[0], ResourceMaterializer::RuntimeImageModes(sampled)) && guest.runtimeImageModes[0].data() != heldSampled.data(), "shared image modes: GCN guest modes reused the RDNA modes");
+    }
+}
+
 constexpr std::array<std::uint32_t, 8> GcnVolumeDescriptor{0x00001000u, 0x00a00000u, 0x0003c00fu, 0xa0800facu, 0x0001e00fu, 0u, 0u, 0u};
 constexpr std::uint32_t GcnType1D = 8u;
 constexpr std::uint32_t GcnType2D = 9u;
@@ -14529,16 +14658,50 @@ void verifyShortCubeMode() {
     const auto modes = ResourceMaterializer::RuntimeImageModes(image);
     require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a sampled cube with five slices did not select a cube runtime mode");
     image.sampledOnly = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices was accepted");
+    require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with five slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
+    image.shortCubeCompatible = false;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a cube with five slices loaded at a mip was accepted");
+    image.shortCubeCompatible = true;
     for (const auto range : {0u, 5u, 5u | (5u << 16u), 6u}) {
         descriptor.dwords[4] = range;
         require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with six faces or more was rejected");
     }
     image.sampledOnly = true;
+    descriptor.dwords[4] = 4u;
+    image.table = 0u;
+    const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
+    image.sampledOnly = false;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    image.sampledOnly = true;
+    image.table = NoTable;
+    const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(directModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, directModes)].cube, "a direct sampled cube with five slices did not select a cube runtime mode");
     image.resourceClass = ImageResourceClass::Storage;
     image.written = true;
     descriptor.dwords[4] = 3u | (1u << 16u);
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
+}
+
+void verifyShortCubeQueryMode() {
+    using namespace ShaderRecompiler;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.sampledOnly = false;
+    image.dimensionQueryOnly = true;
+    image.cubeFaceCompatible = false;
+    DescriptorValue descriptor{{0x02143930u, 71u << 20u, 0u, 0xb1b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto selected = modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)];
+    require(selected.cube && selected.dimension == RdnaImageDimension::Dim2DArray, "a query-only 2D image of a cube with five slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
+    descriptor.dwords[4] = 5u;
+    require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a query-only 2D image of a cube with six faces did not select a cube runtime mode");
+    const DescriptorValue plane{{0x02143930u, 71u << 20u, 0u, 0x91b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto plain = modes[ResourceMaterializer::RuntimeImageMode(image, plane, modes)];
+    require(!plain.cube && plain.dimension == RdnaImageDimension::Dim2D, "a query-only 2D image of a 2D descriptor did not select the 2D runtime mode");
 }
 
 void verifyVolumeArrayLoadMode() {
@@ -15185,6 +15348,11 @@ int main(int argc, char** argv) {
             std::cout << "Empty image table resolutions preserve errors and survive their resolving threads\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-runtime-image-modes") {
+            verifySharedRuntimeImageModes();
+            std::cout << "ShaderInfos with identical images share one copy of each image's runtime modes\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--quad-mask-no-demote") {
             verifyQuadMaskNeighbourReads();
             std::cout << "Quad masks preserve neighbour-lane helpers or refuse without demote\n";
@@ -15388,6 +15556,8 @@ int main(int argc, char** argv) {
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebStateCap();
+        verifyDescriptorWebLaneInvariantDword();
+        verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
         verifyMayEvaluate();
         verifyMayDecideSharedConditions();
@@ -15468,6 +15638,7 @@ int main(int argc, char** argv) {
         verifyFmaskImageMode();
         verifyCubeDepthCompareMode();
         verifyShortCubeMode();
+        verifyShortCubeQueryMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();
         verifyPlaneVolumeStoreMode();

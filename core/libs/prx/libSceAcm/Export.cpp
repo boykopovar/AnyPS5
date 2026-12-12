@@ -457,20 +457,45 @@ bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
     return true;
 }
 
+int SubmitParsedBatch(const ParsedBatch& batch, bool supported, std::uint64_t& completed, AcmBatchId* result) {
+    std::vector<std::byte> scratch;
+    if (!GuestAccessible(Address(result), sizeof(*result), true, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (supported) {
+        for (const auto& job : batch.transforms) {
+            if (!JobAccessible(job, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+        }
+        for (const auto& job : batch.transforms) {
+            if (ExecuteTransformJob(job) != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
+        }
+    }
+    return PublishBatchId(completed, result);
+}
+
 int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
     ParsedBatch batch;
     const auto status = ParseCommands(info, batch);
     if (status == BatchResult::BadPointer) return SCE_ACM_ERROR_BAD_POINTER;
-    std::vector<std::byte> scratch;
-    if (!GuestAccessible(Address(result), sizeof(*result), true, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
-    if (status == BatchResult::Unsupported) return PublishBatchId(completed, result);
-    for (const auto& job : batch.transforms) {
-        if (!JobAccessible(job, scratch)) return SCE_ACM_ERROR_BAD_POINTER;
+    return SubmitParsedBatch(batch, status == BatchResult::Done, completed, result);
+}
+
+int SubmitBatchList(const AcmBatchInfo* const infos[], std::uint32_t count, std::uint64_t& completed, AcmBatchId* result) {
+    const auto arrayBytes = static_cast<std::size_t>(count) * sizeof(*infos);
+    if (!GuestReadable_nid_no_patch(infos, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
+    ParsedBatch batch;
+    bool supported = true;
+    for (std::uint32_t index = 0; index < count; ++index) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, infos + index) || !loadGuest(descriptor, address)) return SCE_ACM_ERROR_BAD_POINTER;
+        if (!supported) {
+            if (!ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
+            continue;
+        }
+        const auto status = ParseCommands(descriptor, batch);
+        if (status == BatchResult::BadPointer) return SCE_ACM_ERROR_BAD_POINTER;
+        supported = status == BatchResult::Done;
     }
-    for (const auto& job : batch.transforms) {
-        if (ExecuteTransformJob(job) != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
-    }
-    return PublishBatchId(completed, result);
+    return SubmitParsedBatch(batch, supported, completed, result);
 }
 
 template <std::size_t N>
@@ -916,6 +941,49 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput_2() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI sceAcmBatchInitialize(void* buffer, size_t buffer_size, AcmBatchInfo* info) {
+    if (!buffer || !info) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo local{};
+    local.buffer = buffer;
+    local.offset = 0;
+    local.buffer_size = buffer_size;
+    if (!storeGuest(info, local)) return SCE_ACM_ERROR_BAD_POINTER;
+    return 0;
+}
+
+int APS5_VABI sceAcmBatchInitializeLite(void* buffer, size_t buffer_size, AcmBatchInfo* info) {
+    if (!buffer || !info) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo local{};
+    local.buffer = buffer;
+    local.offset = 0;
+    local.buffer_size = buffer_size;
+    if (!storeGuest(info, local)) return SCE_ACM_ERROR_BAD_POINTER;
+    return 0;
+}
+
+int APS5_VABI sceAcmBatchProcess(AcmContextId context, const AcmBatchInfo* info, AcmBatchError* batch_error) {
+    if (!info || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo local{};
+    if (!loadGuest(local, info)) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    AcmBatchId unused{};
+    return SubmitBatch(local, state->completed, &unused);
+}
+
+int APS5_VABI sceAcmBatchStart(AcmContextId context, const AcmBatchInfo* info, AcmBatchError* batch_error, AcmBatchId* batch) {
+    if (!info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo local{};
+    if (!loadGuest(local, info)) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    return SubmitBatch(local, state->completed, batch);
+}
+
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_commands, size_t batch_size, AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
     const auto state = FindContext(context);
@@ -937,14 +1005,17 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
         if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
         return SubmitBatch(descriptor, state->completed, batch);
     }
-    const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
-    if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
-    for (std::uint32_t index = 0; index < mode; ++index) {
-        const AcmBatchInfo* address = nullptr;
-        AcmBatchInfo descriptor{};
-        if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) || !ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
-    }
-    return PublishBatchId(state->completed, batch);
+    return SubmitBatchList(batch_info, mode, state->completed, batch);
+}
+
+int APS5_VABI sceAcmBatchStartMultiple(AcmContextId context, uint32_t count, const AcmBatchInfo* const infos[], AcmBatchError* batch_error, AcmBatchId* batch) {
+    if (!infos || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto state = FindContext(context);
+    if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
+    std::lock_guard lock(state->mutex);
+    if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (count == 0) return PublishBatchId(state->completed, batch);
+    return SubmitBatchList(infos, count, state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {

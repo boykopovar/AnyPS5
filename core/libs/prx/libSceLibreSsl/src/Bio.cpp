@@ -654,9 +654,13 @@ int APS5_VABI writeMemory(Bio* bio, const char* source, int size) {
     auto state = ReadMemoryBuffer(bio, guestBio, __func__);
     if (!source) return queueError(BioLibrary, NullParameter, -1);
     if (guestBio.flags & ReadOnly) return queueError(BioLibrary, ReadOnlyWrite, -1);
-    if (size < 0) throw std::invalid_argument("BIO: negative memory write size");
     guestBio.flags &= ~RetryFlags;
     WriteGuestField(bio, offsetof(Bio, flags), guestBio.flags, __func__);
+    if (size < 0) {
+        const std::int64_t total = static_cast<std::int64_t>(static_cast<int>(state.value.length)) + size;
+        if (total < std::numeric_limits<int>::min() || total >= 0) GuestFault_nid_no_patch(__func__);
+        return queueError(BufferLibrary, AllocationFailure, -1);
+    }
     const auto count = static_cast<std::size_t>(size);
     if (state.value.length > std::numeric_limits<std::size_t>::max() - count) NotImplemented_nid_no_patch(__func__);
     const std::size_t length = state.value.length + count;

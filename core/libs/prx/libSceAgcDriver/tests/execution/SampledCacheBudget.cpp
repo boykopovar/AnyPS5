@@ -38,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -861,7 +862,7 @@ void digestTests(const Context& context) {
     const auto form = [](bool digests, const char* when) {
         const auto use = TextureCacheUsage();
         const std::string held = std::to_string(use.snapshotEntries) + " entries with " + std::to_string(use.snapshotBytes) + " copied bytes and " + std::to_string(use.digestEntries) + " entries with " + std::to_string(use.digestBytes) + " digest bytes";
-        if (digests) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == DigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0, std::string(when) + ": the snapshot outside the write watch does not keep page digests alone, the cache holds " + held);
+        if (digests) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == DigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0, std::string(when) + ": the snapshot does not keep page digests alone, the cache holds " + held);
         else Require(use.sampledEntries == 1 && use.digestEntries == 0 && use.digestBytes == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, std::string(when) + ": the snapshot does not keep its guest bytes alone, the cache holds " + held);
         Require(use.spareEntries == 0 && use.spareBytes == 0, std::string(when) + ": a 256 KiB snapshot left a buffer in the spare pool");
     };
@@ -893,9 +894,8 @@ void digestTests(const Context& context) {
     {
         const WatchedSurface watched(context);
         const auto tracked = Sampled(context, watched.Address());
-        const auto use = TextureCacheUsage();
-        if (tracked->ViewsStorageImage() || AgcDriver::GuestMemory::CollectWrites(watched.Address(), SurfaceBytes) == 0) std::puts("the write-watched surface is viewed through a storage image or its collect is refused: a write-watched snapshot keeping its bytes not tested");
-        else Require(use.digestEntries == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, "a write-watched 256 KiB snapshot kept " + std::to_string(use.digestEntries) + " digest entries and " + std::to_string(use.snapshotBytes) + " copied bytes, not its bytes alone");
+        if (tracked->ViewsStorageImage() || AgcDriver::GuestMemory::CollectWrites(watched.Address(), SurfaceBytes) == 0) std::puts("the write-watched surface is viewed through a storage image or its collect is refused: watched snapshot digests not tested");
+        else form(true, "write-watched snapshot");
     }
     RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
     ClearCachedTextures(context.device);
@@ -1137,6 +1137,54 @@ void releasedTests(Context context) {
     std::puts("resource cache released texture tests passed");
 }
 
+void resourceCacheReclaimTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    ClearCachedTextures(context.device);
+    auto& cache = SharedResourceCache();
+    cache.Clear();
+    try {
+        Block block(context);
+        auto pinned = ImageResources(context, block, 0, 1, true);
+        Require(pinned->SampledTextures().size() == 1 && !pinned->SampledTextures().front()->ViewsStorageImage(), "the resource-cache reclaim fixture does not hold a sampled snapshot");
+        const auto pinnedBytes = pinned->SampledTextures().front()->AllocationBytes();
+        const std::weak_ptr<Texture> pinnedTexture = pinned->SampledTextures().front();
+        const std::weak_ptr<ShaderResources> pinnedSet = pinned;
+        cache.Insert({1}, pinned);
+        Require(cache.Find({1}) == pinned, "the resource cache rejected the sampled descriptor set before reclaim");
+        pinned.reset();
+        auto callerHeld = Sampled(context, block.Surface(1));
+        const auto reclaimed = ReleaseTextureCaches(pinnedBytes, true);
+        Require(reclaimed == pinnedBytes && pinnedSet.expired() && pinnedTexture.expired(), "ReleaseTextureCaches did not reclaim a sampled texture pinned only by the resource cache");
+        Require(Sampled(context, block.Surface(1)) == callerHeld, "ReleaseTextureCaches removed a direct caller-held texture while reclaiming resource-cache entries");
+        callerHeld.reset();
+
+        ClearCachedTextures(context.device);
+        cache.Clear();
+        auto releasedPinned = ImageResources(context, block, 0, 1, true);
+        const auto releasedBytes = releasedPinned->SampledTextures().front()->AllocationBytes();
+        const std::weak_ptr<Texture> releasedTexture = releasedPinned->SampledTextures().front();
+        const std::weak_ptr<ShaderResources> releasedSet = releasedPinned;
+        cache.Insert({2}, releasedPinned);
+        releasedPinned.reset();
+        ClearCachedTextures(context.device);
+        auto extra = Sampled(context, block.Surface(1));
+        extra.reset();
+        Require(!releasedTexture.expired() && releasedTexture.lock()->Released(), "the resource cache did not keep the released texture pinned before ReleaseTextureCaches");
+        const auto droppedBytes = ReleaseTextureCaches(releasedBytes, true);
+        Require(droppedBytes == releasedBytes && releasedSet.expired() && releasedTexture.expired(), "ReleaseTextureCaches did not stop after dropping released resource-cache entries");
+    } catch (...) {
+        cache.Clear();
+        ClearCachedTextures(context.device);
+        throw;
+    }
+    cache.Clear();
+    ClearCachedTextures(context.device);
+    std::puts("resource cache reclaim tests passed");
+}
+
 void rescanTests(const Context& context) {
     constexpr std::uint32_t SmallSide = 128;
     constexpr std::size_t SmallBytes = std::size_t{SmallSide} * SmallSide * 4u;
@@ -1307,6 +1355,27 @@ void secondUseTests(const Context& context) {
     const auto admitted = AgcDriver::GuestMemory::SubscriptionGeneration(*subscription);
     ClearCachedTextures(context.device);
     Require(second->Released() && AgcDriver::GuestMemory::SubscriptionGeneration(*subscription) > admitted, "evicting the admitted texture did not notify its surface subscriber");
+}
+
+void staleFrameTests(const Context& context) {
+    Block block(context);
+    ClearCachedTextures(context.device);
+    Recorder::CountPresent();
+    const auto bytes = Sampled(context, block.Surface(0))->AllocationBytes();
+    const auto capacity = static_cast<std::size_t>(Budget / bytes);
+    Require(capacity >= 2u && capacity + 2u <= Surfaces && TextureCacheUsage().sampledEntries == 1u, "a snapshot of the 256 KiB surface holds " + std::to_string(bytes) + " bytes, which the test's 1 MiB budget does not fit as planned");
+    std::vector<std::weak_ptr<Texture>> made(capacity);
+    for (std::size_t surface = 0; surface < capacity; ++surface) made[surface] = Sampled(context, block.Surface(surface));
+    Require(TextureCacheUsage().sampledEntries == capacity, "a frame of " + std::to_string(capacity) + " textures did not fill the cache");
+    const std::weak_ptr<Texture> early = Sampled(context, block.Surface(capacity));
+    Require(early.expired() && !made[0].expired(), "a texture first used in a frame whose least recently used entry was used just before was cached in place of it");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    Require(Sampled(context, block.Surface(capacity - 1u)) == made[capacity - 1u].lock(), "the last texture of the frame was not found cached 400 ms later");
+    const std::weak_ptr<Texture> late = Sampled(context, block.Surface(capacity + 1u));
+    Require(!late.expired(), "a texture first used in the same frame 400 ms later, when the least recently used entry had not been used for longer than APS5_TEXTURE_RECENT_USE_MS (200), was not cached");
+    Require(made[0].expired(), "the entry unused for 400 ms was kept in place of the texture the frame used later");
+    Require(!made[capacity - 1u].expired(), "the entry used again just before the new texture was evicted in its place");
+    Require(TextureCacheUsage().sampledEntries == capacity && TextureCacheUsage().sampledBytes <= Budget, "the texture cached in place of the unused entry left the cache over its budget");
 }
 
 void earlyMissTests(const Context& context) {
@@ -1498,6 +1567,94 @@ void storageMemoryTests(Context context) {
     std::printf("reported heap budget %llu MiB with %llu MiB in use: storage image cache budget %llu MiB\n", static_cast<unsigned long long>(ReportedBudget >> 20u), static_cast<unsigned long long>(PressedUsage >> 20u), static_cast<unsigned long long>(pressed >> 20u));
 }
 
+std::uint64_t usageBesideSampled = 0;
+
+void VKAPI_PTR ReportSampledUse(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    for (std::uint32_t heap = 0; heap < VK_MAX_MEMORY_HEAPS; ++heap) {
+        reported->heapBudget[heap] = ReportedBudget;
+        reported->heapUsage[heap] = usageBesideSampled + SampledTextureMemory();
+    }
+}
+
+void storageReclaimTests(Context context) {
+    constexpr std::size_t Count = 8;
+    constexpr std::uint64_t Left = (512ull << 20u) + (1ull << 20u);
+    constexpr std::uint64_t MiB = 1ull << 20u;
+    const auto release = [](std::uint64_t available, std::uint64_t sampled, std::uint64_t needed, bool demand) {
+        StorageTextureBudgetSnapshot snapshot;
+        snapshot.sampledBytes = sampled;
+        snapshot.available = available;
+        snapshot.ceiling = 4096 * MiB;
+        snapshot.selectedBudget = std::min(snapshot.ceiling, std::max(512 * MiB, available));
+        const auto amounts = SampledReleaseForStorage(snapshot, needed, demand);
+        return std::pair{amounts.unmoved / MiB, amounts.whole / MiB};
+    };
+    Require(release(900 * MiB, 1024 * MiB, 1000 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 100}, "a 100 MiB shortfall of a budget above its floor does not need 100 MiB of sampled textures released");
+    Require(release(195 * MiB, 1994 * MiB, 620 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{317, 425}, "a budget on its 512 MiB floor with 195 MiB available does not need 317 MiB released before it moves and 425 MiB to reach 620 MiB");
+    Require(release(1000 * MiB, 3072 * MiB, 1384 * MiB, true) == std::pair<std::uint64_t, std::uint64_t>{1024, 1408}, "with the demand budget, 1 GiB of sampled textures above the sampled floor does not count as released without effect");
+    Require(release(1000 * MiB, 3072 * MiB, 1384 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 384}, "without the demand budget the sampled floor changed the release");
+    Require(release(900 * MiB, 0, 800 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 0}, "a request inside the budget asked for a release");
+    Require(release(4000 * MiB, 0, 8192 * MiB, false) == std::pair<std::uint64_t, std::uint64_t>{0, 96}, "a request past the ceiling was not cut at the ceiling");
+    {
+        auto memory = context.memory;
+        const auto local = LargestDeviceLocalHeap(memory);
+        Require(local.has_value(), "the device has no device-local heap");
+        memory.memoryHeaps[*local].size = 8192 * MiB;
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        for (std::uint32_t index = 0; index < VK_MAX_MEMORY_HEAPS; ++index) {
+            reported.heapBudget[index] = 4096 * MiB;
+            reported.heapUsage[index] = 3712 * MiB;
+        }
+        const auto over = CalculateStorageTextureBudget(memory, &reported, 1024 * MiB, 0);
+        const auto amounts = SampledReleaseForStorage(over, 600 * MiB, false);
+        Require(over.available == 0 && over.deficit == 128 * MiB && amounts.unmoved == 640 * MiB && amounts.whole == 728 * MiB, "a reservation 128 MiB over the heap budget does not need 640 MiB released before the 512 MiB floor moves and 728 MiB to reach 600 MiB, but " + std::to_string(amounts.unmoved / MiB) + " and " + std::to_string(amounts.whole / MiB) + " MiB");
+    }
+    ClearCachedTextures(context.device);
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the device has no device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, ReportedBudget);
+    Block block(context);
+    Recorder::CountPresent();
+    std::vector<std::weak_ptr<Texture>> made;
+    for (std::size_t surface = 0; surface < Count; ++surface) made.push_back(Sampled(context, block.Surface(surface)));
+    const auto use = TextureCacheUsage();
+    Require(use.sampledEntries == Count && use.sampledBytes != 0 && use.sampledBytes % Count == 0, "the eight test textures are not eight snapshots of one size in the sampled cache");
+    const auto each = use.sampledBytes / Count;
+    const auto alive = [&] {
+        std::string text;
+        for (const auto& texture : made) text += texture.expired() ? '-' : 'x';
+        return text;
+    };
+    usageBesideSampled = ReportedBudget - ReportedBudget / (demandBudgetForTest() ? 16u : 8u) - SampledTextureMemory() - Left;
+    context.memoryProperties2 = &ReportSampledUse;
+    const auto before = ReadStorageBudget(context);
+    Require(before == Left + use.storageBytes, "the storage image cache budget is " + std::to_string(before >> 10u) + " KiB, not the " + std::to_string((Left + use.storageBytes) >> 10u) + " KiB the reported use leaves it");
+    Require(StorageTextureCacheBudget(context, before + 2u * each) == before && alive() == "xxxxxxxx", "a storage image that evicts no image of the last two presents released sampled textures (" + alive() + ")");
+    Require(StorageTextureCacheBudget(context, before + 2u * each, true) == before && alive() == "xxxxxxxx", "sampled textures used in this present were released for a storage image (" + alive() + ")");
+    Recorder::CountPresent();
+    Recorder::CountPresent();
+    const auto heldOldest = made[0].lock();
+    Sampled(context, block.Surface(Count - 1u));
+    const auto below = (1ull << 20u) + 6u * each;
+    usageBesideSampled += below;
+    const auto floored = ReadStorageBudget(context);
+    Require(floored == std::max<std::uint64_t>(512ull << 20u, before - below), "the storage image cache budget is " + std::to_string(floored >> 10u) + " KiB with six textures less than its floor left");
+    Require(StorageTextureCacheBudget(context, floored + each, true) == floored && alive() == "xxxxxxxx", "idle sampled textures were released although all six of them only bring the storage image cache budget back to its floor (" + alive() + ")");
+    usageBesideSampled -= below;
+    Require(ReadStorageBudget(context) == before, "the storage image cache budget did not return to its value above the floor");
+    Require(context.bufferPool != nullptr, "the test context has no buffer pool");
+    context.bufferPool->ReleaseRetainedImages(std::numeric_limits<VkDeviceSize>::max());
+    const auto grown = StorageTextureCacheBudget(context, before + 2u * each, true);
+    Require(context.bufferPool->RetainedImages() == 0, "the image pool kept " + std::to_string(context.bufferPool->RetainedImages()) + " allocations of the sampled textures released for a storage image");
+    Require(alive() == "x--xxxxx","a storage image two textures short did not release exactly the two least recently used idle textures nobody else holds (" + alive() + ")");
+    Require(grown == before + 2u * each, "the storage image cache budget is " + std::to_string(grown >> 10u) + " KiB after the release, not the " + std::to_string((before + 2u * each) >> 10u) + " KiB it was short of");
+    const auto last = StorageTextureCacheBudget(context, grown + 100u * each, true);
+    Require(alive() == "x------x", "a shortfall larger than the idle textures released a held texture or one used in this present, or kept an idle one (" + alive() + ")");
+    Require(last == grown + 4u * each && TextureCacheUsage().sampledEntries == 2, "the storage image cache budget did not grow by the four idle textures released");
+    std::printf("storage image cache budget %llu KiB: +%llu KiB for a 2-texture shortfall, +%llu KiB when every idle texture is released; held and current textures stayed\n", static_cast<unsigned long long>(before >> 10u), static_cast<unsigned long long>((grown - before) >> 10u), static_cast<unsigned long long>((last - grown) >> 10u));
+}
+
 struct RecoveryProbe {
     PFN_vkGetDeviceProcAddr deviceProc = nullptr;
     std::uint64_t released = 0;
@@ -1566,6 +1723,57 @@ void recoveryTests(Context context, const std::string& mode) {
         Require(made != nullptr && released.expired(), "sampled allocation recovery did not release its own oldest unused texture");
         Require(Sampled(context, block.Surface(1)) == held, "sampled allocation recovery removed a texture still held by its caller");
         Require(recovery.released == allocated, "sampled allocation recovery counted memory still held by its caller");
+        Require(recovery.requests == 1 && recovery.failures >= 1 && recovery.failures <= 2, "image allocation recovery was skipped or retried without a bound");
+        held.reset();
+        made.reset();
+        ClearCachedTextures(context.device);
+        SharedResourceCache().Clear();
+        PlaceholderImages placeholders(context);
+        context.placeholderImages = &placeholders;
+        TextureCache textures(context);
+        context.textureCache = &textures;
+        try {
+            auto pinned = ImageResources(context, block, 0, 1, true);
+            Require(pinned->SampledTextures().size() == 1 && !pinned->SampledTextures().front()->ViewsStorageImage(), "the resource-cache recovery fixture does not hold a sampled snapshot");
+            const auto pinnedBytes = pinned->SampledTextures().front()->AllocationBytes();
+            const std::weak_ptr<Texture> pinnedTexture = pinned->SampledTextures().front();
+            const std::weak_ptr<ShaderResources> pinnedSet = pinned;
+            SharedResourceCache().Insert({1}, pinned);
+            Require(SharedResourceCache().Find({1}) == pinned, "the resource cache rejected the sampled descriptor set before recovery");
+            pinned.reset();
+            auto callerHeld = Sampled(context, block.Surface(1));
+            recovery.released = 0;
+            recovery.requests = 0;
+            recovery.failures = 0;
+            recovery.pressure = true;
+            auto recovered = Sampled(context, block.Surface(2));
+            recovery.pressure = false;
+            Require(recovered != nullptr && pinnedSet.expired() && pinnedTexture.expired(), "sampled allocation recovery did not reclaim a texture pinned only by the resource cache");
+            Require(Sampled(context, block.Surface(1)) == callerHeld, "sampled allocation recovery removed a direct caller-held texture while reclaiming resource-cache entries");
+            Require(recovery.released == pinnedBytes, "sampled allocation recovery did not count the reclaimed resource-cache texture memory");
+            Require(recovery.requests == 1 && recovery.failures >= 1 && recovery.failures <= 2, "image allocation recovery was skipped or retried without a bound");
+            callerHeld.reset();
+            recovered.reset();
+            ClearCachedTextures(context.device);
+            SharedResourceCache().Clear();
+            auto releasedPinned = ImageResources(context, block, 0, 1, true);
+            const auto releasedBytes = releasedPinned->SampledTextures().front()->AllocationBytes();
+            const std::weak_ptr<Texture> releasedTexture = releasedPinned->SampledTextures().front();
+            const std::weak_ptr<ShaderResources> releasedSet = releasedPinned;
+            SharedResourceCache().Insert({2}, releasedPinned);
+            releasedPinned.reset();
+            ClearCachedTextures(context.device);
+            Require(!releasedTexture.expired() && releasedTexture.lock()->Released(), "the resource cache did not keep the released texture pinned before recovery");
+            const auto droppedBytes = ReleaseTextureCaches(releasedBytes, true);
+            Require(releasedSet.expired() && releasedTexture.expired(), "ReleaseTextureCaches did not drop a released texture pinned by the resource cache");
+            Require(droppedBytes == releasedBytes, "ReleaseTextureCaches did not count memory freed by dropping released resource-cache entries");
+        } catch (...) {
+            SharedResourceCache().Clear();
+            ClearCachedTextures(context.device);
+            throw;
+        }
+        SharedResourceCache().Clear();
+        ClearCachedTextures(context.device);
     } else {
         const bool srgb = mode == "recover-srgb";
         if (srgb) {
@@ -2119,10 +2327,17 @@ int main(int argc, char** argv) {
             std::puts("sampled surface import tests passed");
             return 0;
         }
+        if (mode == "stale-frame") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            staleFrameTests(context);
+            std::puts("sampled texture stale frame tests passed");
+            return 0;
+        }
         if (memory) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             memoryTests(context);
             storageMemoryTests(context);
+            storageReclaimTests(context);
             ClearCachedTextures(context.device);
             std::puts("sampled texture memory budget tests passed");
             return 0;
@@ -2142,6 +2357,7 @@ int main(int argc, char** argv) {
             digestFootprintTests(context);
             heldTests(context);
             releasedTests(context);
+            resourceCacheReclaimTests(context);
             rescanTests(context);
             viewEvictionTests(context);
             viewTests(context);

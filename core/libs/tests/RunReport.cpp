@@ -15,6 +15,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -162,7 +163,7 @@ void SerializeTests() {
     for (const char* part : {"{\n  \"format\": \"anyps5-report\",\n  \"version\": 1,\n  \"generated\": \"2026-10-29T12:00:00Z\",\n  \"anyps5\": {\n    \"commit\": \"40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01\",\n    \"release\": \"v0.1.3\",\n    \"modified\": false\n  },\n",
                              "  \"game\": {\n    \"titleId\": \"PPSA12345\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
                              "  \"system\": {\n    \"os\": \"linux\",\n    \"osVersion\": null,\n    \"cpu\": null,\n    \"ramGiB\": null,\n    \"gpu\": null\n  },\n",
-                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
+                             "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"longestFrameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
                              "  \"coverage\": {\n    \"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false,\n    \"unsupported\": false,\n    \"imageFormats\": false,\n    \"descriptors\": false\n  },\n",
                              "  \"truncated\": {\n    \"functions\": 0,\n    \"unsupported\": 0,\n    \"imageFormats\": 0,\n    \"descriptors\": 0\n  },\n  \"missing\": {\n    \"functions\": []\n  },\n",
                              "  \"shaders\": {\n    \"compiled\": 0,\n    \"failed\": 0,\n    \"unsupported\": [],\n    \"imageFormats\": [],\n    \"descriptors\": []\n  },\n",
@@ -1267,6 +1268,37 @@ void FrameTimesReportTest() {
     Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"p99\": 3.000"), "covered frame percentiles must be written");
 }
 
+void LongestFrameTest() {
+    Directory executable, user;
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NoteFramePresented();
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(collector.ReportPath()), "\"longestFrameMs\": null"), "one frame gives no longest frame");
+    Directory second, other;
+    RunReport::Collector stalled(Covered(second.path, other.path, IdB));
+    Require(stalled.Start(), "the collector did not start");
+    stalled.NoteFramePresented();
+    stalled.NoteFramePresented();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    stalled.NoteFramePresented();
+    stalled.NoteFramePresented();
+    stalled.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto text = Read(stalled.ReportPath());
+    const auto at = text.find("\"longestFrameMs\": ");
+    Require(at != std::string::npos, "the longest frame is missing: " + text);
+    Require(std::stod(text.substr(at + 18u)) >= 55.0, "the longest frame is not the stall: " + text);
+    RunReport::Report report;
+    report.observed.framesPresented = 3;
+    report.observed.longestFrameMs = 2.0e9;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": null"), "a longest frame out of range must not be written");
+    report.observed.longestFrameMs = 12.5;
+    report.observed.coverage.milestones = false;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": null"), "a run without milestone coverage must not show its longest frame");
+    report.observed.coverage.milestones = true;
+    Require(Contains(RunReport::Serialize(report, RunReport::HostIdentifiers{}), "\"longestFrameMs\": 12.500"), "a covered longest frame must be written");
+}
+
 void CompileTimeTest() {
     Directory executable, user;
     RunReport::Collector collector(Covered(executable.path, user.path, IdA));
@@ -1386,8 +1418,76 @@ void RecipeSerializeTest() {
     Require(Contains(text, "\"ANYPS5_GPU\": \"AMD Radeon\"") && Contains(text, "\"ANYPS5_INPUT_CONFIG\": \"[redacted]\""), "environment values are redacted per value: " + text);
     Require(Contains(text, "\"configFiles\": [\n    \"pad.json\"\n  ]") && Contains(text, "\"commit\": \"" + std::string(40u, 'b') + "\""), "config names or the build commit are missing: " + text);
     Require(!Contains(text, "alice"), "a user name reached the recipe: " + text);
+    Require(Contains(text, "\"input\": {\n    \"recording\": null,\n    \"recordingTruncated\": false,\n    \"script\": null,\n    \"scriptLoopMs\": null,\n    \"replay\": null,\n    \"record\": null,\n    \"live\": false,\n    \"keyboardIgnored\": false\n  }"),
+            "a run without input settings must say so: " + text);
+    recipe.input.script = "alice-route.txt";
+    recipe.input.scriptLoopMs = 500;
+    recipe.input.live = true;
+    recipe.recording = "anyps5-pad.txt";
+    recipe.recordingTruncated = true;
+    const auto input = RunReport::SerializeRecipe(recipe, host);
+    Require(Contains(input, "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": true") && Contains(input, "\"scriptLoopMs\": 500") && Contains(input, "\"live\": true"),
+            "the input settings are missing: " + input);
+    Require(Contains(input, "\"script\": \"[redacted]\"") && !Contains(input, "alice"), "an input file name is filtered like any value: " + input);
     recipe.environment = {{"ANYPS5_API_TOKEN", "hidden"}};
     Require(!Contains(RunReport::SerializeRecipe(recipe, host), "hidden"), "a secret variable value reached the recipe");
+}
+
+void InputSetupTest() {
+    std::map<std::string, std::string> set;
+    const auto read = [&](const char* name) -> std::optional<std::string> {
+        const auto found = set.find(name);
+        if (found == set.end()) return std::nullopt;
+        return found->second;
+    };
+    auto input = RunReport::InputSetupFrom(read);
+    Require(!input.script && !input.replay && !input.record && !input.scriptLoopMs && !input.live && !input.keyboardIgnored, "no input variable gives an empty setup");
+    set = {{"APS5_PAD_SCRIPT", "/home/someone/routes/menu.txt"},
+           {"APS5_PAD_SCRIPT_LOOP_MS", "250"},
+           {"APS5_PAD_REPLAY", "C:\\Users\\someone\\play.txt"},
+           {"APS5_PAD_RECORD", "out.txt"},
+           {"APS5_PAD_INPUT_FILE", "/tmp/anyps5-pad"},
+           {"APS5_NO_PAD_INPUT", ""}};
+    input = RunReport::InputSetupFrom(read);
+    Require(input.script == "menu.txt" && input.replay == "play.txt" && input.record == "out.txt", "only the file names of the input files are kept");
+    Require(input.scriptLoopMs == 250 && input.live && input.keyboardIgnored, "the loop, the live input and the ignored keyboard were not read");
+    set = {{"APS5_PAD_SCRIPT_LOOP_MS", "250"}, {"APS5_PAD_SCRIPT_LIVE", "/tmp/live"}, {"APS5_PAD_INPUT_FILE", ""}};
+    input = RunReport::InputSetupFrom(read);
+    Require(!input.scriptLoopMs && input.live, "a loop without a script means nothing, and the live script is live input");
+    set = {{"APS5_PAD_SCRIPT", "a.txt"}, {"APS5_PAD_SCRIPT_LOOP_MS", "ten"}};
+    Require(!RunReport::InputSetupFrom(read).scriptLoopMs, "a loop that is not a number is left out");
+}
+
+void PadInputFileTest() {
+    Directory executable, user;
+    const std::string recording = "APS5_PAD_RECORDING 1\n0 0 128 128 128 128 0 0\n250 4000 128 128 128 128 0 0\n";
+    RunReport::Collector collector(Covered(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    collector.NotePadInput(recording.substr(0, 21));
+    collector.NotePadInput(recording.substr(21));
+    collector.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto folder = collector.ReportPath().parent_path();
+    Require(Read(folder / "anyps5-pad.txt") == recording, "the controller input was not written beside the report as it came");
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recording\": \"anyps5-pad.txt\",\n    \"recordingTruncated\": false"), "the recipe does not name the recording");
+
+    RunReport::Collector next(Covered(executable.path, user.path, IdB));
+    Require(next.Start(), "the second collector did not start");
+    next.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(!fs::exists(folder / "anyps5-pad.txt"), "an earlier run's controller input was left beside a report without any");
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recording\": null"), "a run without input named a recording");
+
+    RunReport::Collector full(Covered(executable.path, user.path, IdA));
+    Require(full.Start(), "the third collector did not start");
+    const std::string line = "1000 4000 128 128 128 128 0 0\n";
+    full.NotePadInput("APS5_PAD_RECORDING 1\n");
+    for (std::size_t written = 21; written + line.size() <= RunReport::PadInputLimit; written += line.size()) full.NotePadInput(line);
+    full.NotePadInput(line);
+    full.NotePadInput("1\n");
+    bool truncated = false;
+    const auto kept = full.PadInput(&truncated);
+    Require(truncated && kept.size() <= RunReport::PadInputLimit && kept.ends_with(line), "the input past the limit must be dropped whole lines at a time");
+    full.Finish(RunReport::Exit::Clean, {}, 0);
+    Require(Contains(Read(folder / "anyps5-recipe.json"), "\"recordingTruncated\": true"), "the recipe does not say the recording was cut short");
 }
 
 void RecipeFileTest() {
@@ -1772,6 +1872,7 @@ int main(int argc, char** argv) {
         Run("frame-percentile", FramePercentileTest);
         Run("frame-ring-wiring", FrameRingWiringTest);
         Run("frame-times-report", FrameTimesReportTest);
+        Run("longest-frame", LongestFrameTest);
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
@@ -1779,6 +1880,8 @@ int main(int argc, char** argv) {
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);
         Run("recipe-file", RecipeFileTest);
+        Run("input-setup", InputSetupTest);
+        Run("pad-input-file", PadInputFileTest);
 #ifndef _WIN32
         Run("child-exit", ChildExitTest);
         Run("child-flag", ChildFlagTest);
