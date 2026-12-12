@@ -41,7 +41,7 @@ int APS5_VABI libSceVideoOutUnknown_IkyDS23qu4g_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_gQwfLPPIZQ8_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_rJmjlPlreu4_nid_no_patch();
 
-int APS5_VABI sceVideoOutGetFlipStatusNative();
+int APS5_VABI sceVideoOutGetFlipStatusNative(int handle, void* status);
 int APS5_VABI sceVideoOutSysLatencyMeasureGetLatestLatency();
 
 }

@@ -52,6 +52,22 @@ class AccessTests(unittest.TestCase):
             ("sceExampleNested", "table", ["dereference"]),
         ])
 
+    def test_a_dereference_after_else_or_a_relational_or_arithmetic_operator_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleElse(int* out, bool ready) { if (ready) return 0; else *out = 1; return 0; }\n"
+            "bool APS5_VABI sceExampleLess(const int* p, int n) { return n < *p; }\n"
+            "int APS5_VABI sceExampleElement(const int* p, const int* t) { return t[*p]; }\n"
+            "long APS5_VABI sceExampleScaled(const int* p, long n) { return static_cast<long>(n) * *p; }\n"
+            "bool APS5_VABI sceExampleDeclared(void* p) { int** q = nullptr; return (int*)p == *q; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleElse", "out", ["dereference"]),
+            ("sceExampleLess", "p", ["dereference"]),
+            ("sceExampleElement", "p", ["dereference"]),
+            ("sceExampleElement", "t", ["index"]),
+            ("sceExampleScaled", "p", ["dereference"]),
+        ])
+
     def test_an_asterisk_before_a_member_or_element_is_not_a_dereference_of_the_parameter(self):
         source = (
             "long APS5_VABI sceExampleProduct(const Info* info, long count) { return (count) * info->size; }\n"
@@ -134,11 +150,49 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleIn(const Info* info) { Info copy{};\n"
             "  if (!GuestCopyIn_nid_no_patch(&copy, info, sizeof(copy))) return 14; return copy.size; }\n"
             "int APS5_VABI sceExamplePath(const char* path) { std::string s; return CopyGuestPath_nid_no_patch(path, s); }\n"
+            "int APS5_VABI sceExampleMember(Info* info) { const int v = 1; return WriteGuest(&info->size, v); }\n"
+            "int APS5_VABI sceExampleMembers(Info* info) { int values[2]{}; return WriteGuestBytes(info->values, values, sizeof(values)); }\n"
+            "int APS5_VABI sceExampleRead(const Info* info) { Info copy{}; return ReadGuest(info, copy); }\n"
+            "int APS5_VABI sceExampleReadBytes(const Info* info) { Info copy{}; return ReadGuestBytes(&copy, info, sizeof(copy)); }\n"
+            "int APS5_VABI sceExampleElement(int** table) { const int v = 1; return WriteGuest(&table[0], v); }\n"
             "int APS5_VABI sceExampleCallback(void (*callback)(int), int value) { callback(value); return value * 2; }\n"
             "int APS5_VABI sceExampleReference(Info& info) { info.size = 1; return 0; }\n"
             "int APS5_VABI sceExampleNull(void* out) { return out == nullptr ? 22 : 0; }\n"
         )
         self.assertEqual(findings(source), [])
+
+    def test_addressed_members_in_conditional_branches_are_not_reported(self):
+        source = (
+            "int APS5_VABI sceExampleBranches(Info* out, bool flag) { const int v = 1;\n"
+            "  return GuestCopyOut_nid_no_patch(flag ? &out->a : &out->b, &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [])
+
+    def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
+            "int APS5_VABI sceExampleRead(int** table) { int v = 0; return ReadGuest(v, *table); }\n"
+            "int APS5_VABI sceExampleWriteElement(int** table) { const int v = 1; return WriteGuest(table[0], v); }\n"
+            "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
+            "int APS5_VABI sceExampleNestedElement(int** table) { const int v = 1; return WriteGuest(&table[table[0][0]], v); }\n"
+            "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
+            "int APS5_VABI sceExampleDirectMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size); }\n"
+            "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
+            "int APS5_VABI sceExampleConditionalMember(Info* info) { const int v = 1; return GuestCopyOut_nid_no_patch(info->flag ? &info->a : &info->b, &v, sizeof(v)); }\n"
+            "int APS5_VABI sceExampleConditionalIndex(int** table, bool flag) { const int v = 1; return GuestCopyOut_nid_no_patch(flag ? &table[table[0][0]] : &table[1], &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleWrite", "table", ["dereference"]),
+            ("sceExampleRead", "table", ["dereference"]),
+            ("sceExampleWriteElement", "table", ["index"]),
+            ("sceExampleReadElement", "table", ["index"]),
+            ("sceExampleNestedElement", "table", ["index"]),
+            ("sceExampleMemberValue", "info", ["member"]),
+            ("sceExampleDirectMemberValue", "info", ["member"]),
+            ("sceExampleStringLength", "path", ["library call"]),
+            ("sceExampleConditionalMember", "info", ["member"]),
+            ("sceExampleConditionalIndex", "table", ["index"]),
+        ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):
         source = (
@@ -221,6 +275,41 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(findings(source), [("sceExampleSn", "p", ["library call"]), ("sceExampleS", "p", ["library call"])])
 
+    def test_string_search_concatenation_and_conversion_operands_are_checked(self):
+        source = (
+            "int APS5_VABI sceExampleFind(const void* p, std::size_t n) { return std::memchr(p, 0, n) != nullptr; }\n"
+            "int APS5_VABI sceExampleAppend(char* out, const char* in) { std::strcat(out, in); return 0; }\n"
+            "int APS5_VABI sceExampleAppendN(char* out, const char* in) { std::strncat(out, in, 4); return 0; }\n"
+            "int APS5_VABI sceExampleFirst(const char* p) { return std::strchr(p, '=') != nullptr; }\n"
+            "int APS5_VABI sceExampleLast(const char* p) { return std::strrchr(p, '_') != nullptr; }\n"
+            "int APS5_VABI sceExampleSearch(const char* p, const char* q) { return std::strstr(p, q) != nullptr; }\n"
+            "int APS5_VABI sceExampleAny(const char* p, const char* q) { return std::strpbrk(p, q) != nullptr; }\n"
+            "int APS5_VABI sceExampleSpan(const char* p, const char* q) { return static_cast<int>(std::strspn(p, q)); }\n"
+            "int APS5_VABI sceExampleBreak(const char* p, const char* q) { return static_cast<int>(std::strcspn(p, q)); }\n"
+            "long long APS5_VABI sceExampleParse(const char* p, char** end) { return std::strtoll(p, end, 10); }\n"
+            "long long APS5_VABI sceExampleParseLocal(const char* p) { char* end = nullptr; return std::strtoll(p, &end, 10); }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleFind", "p", ["library call"]),
+            ("sceExampleAppend", "out", ["library call"]),
+            ("sceExampleAppend", "in", ["library call"]),
+            ("sceExampleAppendN", "out", ["library call"]),
+            ("sceExampleAppendN", "in", ["library call"]),
+            ("sceExampleFirst", "p", ["library call"]),
+            ("sceExampleLast", "p", ["library call"]),
+            ("sceExampleSearch", "p", ["library call"]),
+            ("sceExampleSearch", "q", ["library call"]),
+            ("sceExampleAny", "p", ["library call"]),
+            ("sceExampleAny", "q", ["library call"]),
+            ("sceExampleSpan", "p", ["library call"]),
+            ("sceExampleSpan", "q", ["library call"]),
+            ("sceExampleBreak", "p", ["library call"]),
+            ("sceExampleBreak", "q", ["library call"]),
+            ("sceExampleParse", "p", ["library call"]),
+            ("sceExampleParse", "end", ["library call"]),
+            ("sceExampleParseLocal", "p", ["library call"]),
+        ])
+
     def test_line_is_the_earliest_access_of_any_kind(self):
         entry, = guest_pointer_audit.audit_text(guest_pointer_audit.source_code("int APS5_VABI sceExampleEarly(Info* p)\n{\n  p[0] = {};\n  p->field = 1;\n  return 0;\n}\n"))
         self.assertEqual((entry["line"], entry["kinds"]), (3, ["index", "member"]))
@@ -277,13 +366,14 @@ class LinkageTests(unittest.TestCase):
 
 
 class CommandLineTests(unittest.TestCase):
-    def run_main(self, argv, files):
+    def run_main(self, argv, files, newline=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for name, text in files.items():
                 path = root / "core" / "libs" / "prx" / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
+                with path.open("w", encoding="utf-8", newline=newline) as stream:
+                    stream.write(text)
             output = io.StringIO()
             with mock.patch.object(guest_pointer_audit, "ROOT", root), mock.patch.object(guest_pointer_audit, "PRX", root / "core" / "libs" / "prx"), contextlib.redirect_stdout(output):
                 code = guest_pointer_audit.main(argv)
@@ -305,6 +395,27 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("core/libs/prx/libSceExample/Export.cpp:1: sceExampleGet: parameter out (index)", output)
         self.assertIn("1 direct guest pointer accesses in 1 exported functions", output)
 
+    def test_require_zero_fails_on_findings(self):
+        code, _ = self.run_main(["--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})
+        self.assertEqual(code, 1)
+
+    def test_require_zero_passes_on_clean_library(self):
+        code, _ = self.run_main(["--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { GuestCopyOut_nid_no_patch(out, &value, sizeof(value)); return 0; }\n"})
+        self.assertEqual(code, 0)
+
+    def test_require_zero_applies_to_json(self):
+        code, output = self.run_main(["--json", "--require-zero", "libSceExample"], {"libSceExample/Export.cpp": "int APS5_VABI sceExampleGet(int* out) { *out = 1; return 0; }\n"})
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)[0]["function"], "sceExampleGet")
+
+    def test_crlf_line_spliced_definition_is_audited(self):
+        files = {"libSceExample/Export.cpp":
+                 "int APS5_\\\r\nVABI sceExampleCrlf(int* out) {\r\n  *out = 1;\r\n  return 0;\r\n}\r\n"}
+        code, output = self.run_main(["--json", "libSceExample"], files, newline="")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output), [{"library": "libSceExample", "file": "core/libs/prx/libSceExample/Export.cpp",
+                                              "function": "sceExampleCrlf", "parameter": "out", "line": 3, "kinds": ["dereference"]}])
+
     def test_unknown_library_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
             self.run_main(["libSceMissing"], {"libSceExample/Export.cpp": ""})
@@ -322,6 +433,36 @@ class CommandLineTests(unittest.TestCase):
                     self.run_main(["--json", name], files)
                 self.assertEqual(raised.exception.code, 2)
                 self.assertIn("not a library under core/libs/prx:", errors.getvalue())
+
+    def test_broken_pipe_exits_cleanly_without_traceback(self):
+        self.assert_closed_output(["libc"], 0)
+
+    def test_broken_pipe_preserves_require_zero_verdict(self):
+        self.assert_closed_output(["--require-zero", "libc"], 1)
+
+    def assert_closed_output(self, arguments, status):
+        import os
+        import subprocess
+        script = Path(guest_pointer_audit.__file__).resolve()
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(script), *arguments],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr_bytes = process.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr_bytes = process.communicate()
+            raise
+        stderr = stderr_bytes.decode("utf-8", errors="replace")
+        self.assertEqual(process.returncode, status)
+        self.assertEqual(stderr, "")
 
 
     def test_split_top_level_ignores_commas_inside_brackets(self):
@@ -355,6 +496,11 @@ class PointerParameterTests(unittest.TestCase):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int count, const char* text, uint32_t* out, int& ref"),
                          ["text", "out"])
 
+    def test_pointer_parameters_accept_qualifiers_after_the_asterisk(self):
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* __restrict p, char* __restrict__ q"), ["p", "q"])
+        self.assertEqual(guest_pointer_audit.pointer_parameters("int* restrict a, int* volatile b, int* const __restrict c"),
+                         ["a", "b", "c"])
+
     def test_pointer_parameters_ignores_defaults_and_function_pointers(self):
         self.assertEqual(guest_pointer_audit.pointer_parameters("int* fallback = nullptr, void (*callback)(int), int value"),
                          ["fallback"])
@@ -368,6 +514,9 @@ class SpliceTests(unittest.TestCase):
     def test_splice_lines_normalises_crlf(self):
         self.assertEqual(guest_pointer_audit.splice_lines("one\r\ntwo"), "one\ntwo")
 
+    def test_splice_lines_keeps_a_trailing_backslash_line(self):
+        self.assertEqual(guest_pointer_audit.splice_lines("a \\"), "a \n")
+
 
 
 class SourceCodeTests(unittest.TestCase):
@@ -379,6 +528,19 @@ class SourceCodeTests(unittest.TestCase):
 
     def test_source_code_replaces_string_literals(self):
         self.assertEqual(guest_pointer_audit.source_code('x = "ab";\n'), "x = LITERAL;\n")
+
+    def test_source_code_blanks_a_single_line_block_comment(self):
+        text = "a /* c */ b"
+        blanked = guest_pointer_audit.source_code(text)
+        self.assertEqual(blanked, "a" + " " * (len(text) - 2) + "b")
+        self.assertNotIn("c", blanked)
+
+    def test_source_code_blanks_a_line_comment_that_ends_the_file(self):
+        text = "a = 1; // hi"
+        blanked = guest_pointer_audit.source_code(text)
+        self.assertTrue(blanked.startswith("a = 1;"))
+        self.assertNotIn("hi", blanked)
+        self.assertEqual(len(blanked), len(text))
 
 
 
@@ -402,6 +564,9 @@ class QuietTests(unittest.TestCase):
         self.assertNotIn("p->x", blanked)
         self.assertIn("n", blanked)
         self.assertEqual(guest_pointer_audit.quiet("GuestCopyIn_nid_no_patch(a, b)", safe=False), "GuestCopyIn_nid_no_patch(a, b)")
+
+    def test_quiet_leaves_a_body_without_operands_untouched(self):
+        self.assertEqual(guest_pointer_audit.quiet("p->x; q[0];"), "p->x; q[0];")
 
 
 class CheckedDereferenceTests(unittest.TestCase):

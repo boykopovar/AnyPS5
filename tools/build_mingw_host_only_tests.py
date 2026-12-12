@@ -58,6 +58,10 @@ def read_reply(build_dir):
     reply = object_document(document.get("reply", {}), index, "CMake File API reply")
     codemodel = reply.get("codemodel-v2")
     if codemodel is None:
+        objects = object_entries(document.get("objects", []), index, "CMake File API objects")
+        codemodel = next((entry for entry in objects if entry.get("kind") == "codemodel"
+                          and object_document(entry.get("version"), index, "CMake codemodel version").get("major") == 2), None)
+    if codemodel is None:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     codemodel = object_document(codemodel, index, "CMake codemodel reference")
     if not codemodel:
@@ -179,7 +183,7 @@ def source_relative_path(source_root, source):
         return None
 
 
-def target_reached_sources(target, targets, source_root):
+def target_reached_sources(target, targets, source_root, include_product_libraries=False):
     reached = set()
     visited = set()
     queue = [target]
@@ -205,7 +209,8 @@ def target_reached_sources(target, targets, source_root):
             kind = dependency.get("type")
             if kind not in {"OBJECT_LIBRARY", "STATIC_LIBRARY", "INTERFACE_LIBRARY", "SHARED_LIBRARY", "MODULE_LIBRARY"}:
                 continue
-            if kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"} and is_product_library(dependency, source_root):
+            if (not include_product_libraries and kind in {"SHARED_LIBRARY", "MODULE_LIBRARY"}
+                    and is_product_library(dependency, source_root)):
                 continue
             if dep_id not in visited:
                 visited.add(dep_id)
@@ -215,6 +220,7 @@ def target_reached_sources(target, targets, source_root):
 
 def host_only_test_targets(source_root, targets, changed_paths=None):
     qualifying_targets = []
+    product_by_link_command = {}
     for target in targets.values():
         if target.get("type") != "EXECUTABLE":
             continue
@@ -226,7 +232,12 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
         sources = [source_root / source["path"] for source in target.get("sources", []) if not source.get("isGenerated")]
         if not any(is_core_libs_test_source(source, source_root / "core" / "libs") for source in sources):
             continue
-        if links_guest_libc(target) or links_product_library(target, targets, source_root):
+        if links_guest_libc(target):
+            continue
+        command = link_command(target)
+        if command not in product_by_link_command:
+            product_by_link_command[command] = links_product_library(target, targets, source_root)
+        if product_by_link_command[command]:
             continue
         qualifying_targets.append(target)
     selected = sorted({target["name"] for target in qualifying_targets}, key=str.casefold)

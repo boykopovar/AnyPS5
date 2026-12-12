@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "mbedtls/bignum.h"
 #include <cerrno>
@@ -66,6 +67,15 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 static void TestFlags() {
     TestRsaMethod method {};
     TestRsa rsa {};
@@ -77,7 +87,7 @@ static void TestFlags() {
     method.flags = -1;
     Require(RSA_flags_nid_postfix(Rsa(&rsa)) == -1);
     rsa.meth = nullptr;
-    RequireThrows([&] { RSA_flags_nid_postfix(Rsa(&rsa)); });
+    RequireFault([&] { RSA_flags_nid_postfix(Rsa(&rsa)); }, "RSA_flags_nid_postfix");
 }
 
 static int Size(TestBignum* modulus) {
@@ -120,9 +130,9 @@ static void TestSize() {
     RequireThrows([&] { Size(&modulus); });
     modulus.top = 1;
     modulus.d = nullptr;
-    RequireThrows([&] { Size(&modulus); });
-    RequireThrows([] { Size(nullptr); });
-    RequireThrows([] { RSA_size_nid_postfix(nullptr); });
+    RequireFault([&] { Size(&modulus); }, "RSA_size_nid_postfix");
+    RequireFault([] { Size(nullptr); }, "RSA_size_nid_postfix");
+    RequireFault([] { RSA_size_nid_postfix(nullptr); }, "RSA_size_nid_postfix");
 }
 
 constexpr int BignumStaticData = 0x02;
@@ -209,7 +219,7 @@ static void TestFree() {
 
     rsa = RSA_new_nid_postfix();
     rsa->meth = nullptr;
-    RequireThrows([&] { RSA_free_nid_postfix(rsa); });
+    RequireFault([&] { RSA_free_nid_postfix(rsa); }, "RSA_free_nid_postfix");
 }
 
 using Bytes = std::vector<unsigned char>;
@@ -745,14 +755,17 @@ static void TestPublicKeyChecks() {
         Require(RSA_public_decrypt_nid_postfix(6, message.data(), out.data(), key.rsa, 8) == 77 && crypts.calls == 2 && crypts.length == 6);
         method = *defaultMethod;
         method.operations[0] = nullptr;
-        RequireThrows([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
+        RequireFault([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_encrypt_nid_postfix");
+        method.operations[1] = nullptr;
+        RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
         key.rsa->meth = nullptr;
-        RequireThrows([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
+        RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
         key.rsa->meth = defaultMethod;
         key.rsa->e = nullptr;
         RequireThrows([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), key.rsa, PaddingPkcs1); });
     }
-    RequireThrows([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); });
+    RequireFault([&] { RSA_public_encrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_public_encrypt_nid_postfix");
+    RequireFault([&] { RSA_public_decrypt_nid_postfix(32, message.data(), out.data(), nullptr, PaddingPkcs1); }, "RSA_public_decrypt_nid_postfix");
 }
 
 constexpr int DigestSha1 = 64;
@@ -880,10 +893,10 @@ static void TestVerify() {
     method.verify = nullptr;
     Require(Verify(DigestSha256, digest, signature, rsa) == 1 && verifies.calls == 1);
     rsa->meth = nullptr;
-    RequireThrows([&] { Verify(DigestSha256, digest, signature, rsa); });
+    RequireFault([&] { Verify(DigestSha256, digest, signature, rsa); }, "RSA_verify_nid_postfix");
     rsa->flags &= ~RsaFlagSignVerify;
     rsa->meth = defaultMethod;
-    RequireThrows([&] { Verify(DigestSha256, digest, signature, nullptr); });
+    RequireFault([&] { Verify(DigestSha256, digest, signature, nullptr); }, "RSA_verify_nid_postfix");
     RequireThrows([&] { RSA_verify_nid_postfix(DigestSha256, nullptr, 32, signature.data(), 256, rsa); });
     Require(RSA_verify_nid_postfix(DigestSha256, nullptr, 32, tampered.data(), 256, rsa) == 0);
     Require(RSA_verify_nid_postfix(DigestSha256, nullptr, 0, signature.data(), 256, rsa) == 0);
@@ -1158,6 +1171,80 @@ static void TestGenerateKeyGuestPointers() {
     BN_free_nid_postfix(exponent);
 }
 
+static int APS5_VABI ThrowFinish(LibreSslRsa*) {
+    throw std::invalid_argument("finish failed");
+}
+
+static void TestPublicKeyInfoGuestPointers() {
+    const auto der = PublicKeyInfo(Concat({Encode(0x06, Hex("2a864886f70d010101")), Null}), Concat({{0x00}, StandardKey()}));
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, reinterpret_cast<const unsigned char**>(std::uintptr_t{0x10}), static_cast<std::int64_t>(der.size())); }));
+
+    const unsigned char* unmappedData = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, &unmappedData, static_cast<std::int64_t>(der.size())); }));
+
+    const unsigned char* cursor = der.data();
+    unsigned char* readOnlyInputPage = MapReadOnlyPage(&cursor, sizeof(cursor));
+    auto** readOnlyInput = reinterpret_cast<const unsigned char**>(readOnlyInputPage);
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, readOnlyInput, static_cast<std::int64_t>(der.size())); }));
+    Require(*readOnlyInput == der.data());
+    UnmapPage(readOnlyInputPage);
+
+    auto* existing = RSA_new_nid_postfix();
+    unsigned char* readOnlyOutPage = MapReadOnlyPage(&existing, sizeof(existing));
+    auto** readOnlyOut = reinterpret_cast<LibreSslRsa**>(readOnlyOutPage);
+    cursor = der.data();
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(readOnlyOut, &cursor, static_cast<std::int64_t>(der.size())); }));
+    Require(*readOnlyOut == existing && cursor == der.data());
+    UnmapPage(readOnlyOutPage);
+    RSA_free_nid_postfix(existing);
+
+    const unsigned char wrongTag[] = {0x04, 0x82, 0x01, 0x00};
+    cursor = wrongTag;
+    Require(d2i_RSA_PUBKEY_nid_postfix(nullptr, &cursor, 4096) == nullptr && cursor == wrongTag);
+
+    LibreSslRsaMethod throwingMethod{};
+    throwingMethod.operations[7] = reinterpret_cast<void*>(ThrowFinish);
+    LibreSslRsa badPrevious{};
+    badPrevious.references = 1;
+    badPrevious.meth = &throwingMethod;
+    LibreSslRsa* badOut = &badPrevious;
+    cursor = der.data();
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(&badOut, &cursor, static_cast<std::int64_t>(der.size())); }));
+    Require(badOut == &badPrevious && cursor == der.data());
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+#ifdef _WIN32
+        void* watchedPage = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(watchedPage != nullptr);
+#else
+        void* watchedPage = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        Require(watchedPage != MAP_FAILED);
+#endif
+        const auto base = reinterpret_cast<std::uintptr_t>(watchedPage);
+        auto** watchedInput = reinterpret_cast<const unsigned char**>(watchedPage);
+        auto** watchedOut = reinterpret_cast<LibreSslRsa**>(static_cast<unsigned char*>(watchedPage) + 64);
+        *watchedInput = der.data();
+        *watchedOut = nullptr;
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, 4096);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(base, 4096)) {
+            const auto markDirty = [](void* context, std::uintptr_t, std::uintptr_t) {
+                *static_cast<bool*>(context) = true;
+            };
+            bool dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, 4096, markDirty, &dirty));
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, 4096, markDirty, &dirty) && !dirty);
+            LibreSslRsa* decoded = d2i_RSA_PUBKEY_nid_postfix(watchedOut, watchedInput, static_cast<std::int64_t>(der.size()));
+            Require(decoded != nullptr && *watchedOut == decoded && *watchedInput == der.data() + der.size());
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, 4096, markDirty, &dirty) && dirty);
+            RSA_free_nid_postfix(decoded);
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, 4096));
+        }
+        UnmapPage(static_cast<unsigned char*>(watchedPage));
+    }
+}
+
 int main() {
     InitializeHeap();
     TestFlags();
@@ -1176,5 +1263,6 @@ int main() {
     TestAddedDigestObjects();
     TestGenerateKey();
     TestGenerateKeyGuestPointers();
+    TestPublicKeyInfoGuestPointers();
     std::puts("libSceLibreSsl RSA tests passed");
 }

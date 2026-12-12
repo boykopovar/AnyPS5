@@ -1,6 +1,7 @@
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -333,7 +334,7 @@ int Queue(GuestAiocb* user, int opcode) {
     if (_fstat_nid_postfix(request.fildes, &status) != 0) return fail(GuestEbadf);
     const auto type = static_cast<std::uint16_t>(status.st_mode & TypeMask);
     const bool ksem = IsKsemDescriptor_nid_no_patch(request.fildes);
-    const bool vnode = !ksem && type != 0 && type != TypeFifo && type != TypeSocket;
+    const bool vnode = !ksem && type != 0 && type != TypeFifo && type != TypeSocket && !File::IsSharedMemoryDescriptor_nid_no_patch(request.fildes);
     if (opcode == LioSync && !vnode) return fail(GuestEinval);
     if (opcode != LioSync && request.offset < 0) return fail(GuestEinval);
     const auto token = static_cast<std::uint64_t>(aio.nextId);

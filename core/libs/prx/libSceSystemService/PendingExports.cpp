@@ -1,6 +1,8 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -138,41 +140,6 @@ static_assert(offsetof(AppMessagingMessage, payloadSize) == 8200);
 static_assert(offsetof(AppMessagingMessage, timestamp) == 8208);
 
 extern "C" {
-
-int APS5_VABI sceAppMessagingClearEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingReceiveMsg(AppMessagingMessage* message) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsg(std::uint32_t appId, std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellCore(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSendMsgToShellUI(std::uint32_t messageId, const void* data, std::size_t size, std::uint32_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingSetEventFlag(std::int32_t appId, std::uint64_t flags) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceAppMessagingTryGetEventFlag(std::uint64_t mask, std::uint64_t* flags, std::uint8_t clear) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceLncUtilAcquireCpuBudgetOfExtraAudioDevices() {
     NotImplemented_nid_no_patch(__func__);
@@ -1057,13 +1024,11 @@ int APS5_VABI sceShellCoreUtilIncrementVersionNumberOfCameraCalibrationData() {
 }
 
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return false;
 }
 
 bool APS5_VABI sceShellCoreUtilIsBgmCpuBudgetAvailable() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return false;
 }
 
 int APS5_VABI sceShellCoreUtilIsIDUState() {
@@ -1096,14 +1061,12 @@ bool APS5_VABI sceShellCoreUtilIsPowerSaveAlertRequested() {
     return 0;
 }
 
-bool APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
-bool APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
 int APS5_VABI sceShellCoreUtilIsShowCrashReport() {
@@ -1784,8 +1747,17 @@ int APS5_VABI sceSystemServiceGetPlatformPrivacyDefinitionVersion(const char* ke
 }
 
 int APS5_VABI sceSystemServiceGetPlatformPrivacySetting(std::uint32_t* setting) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    constexpr std::uint32_t EventFlagWaitOr = 0x02;
+    if (sceKernelIsPs4Process() != 1) return SYSTEM_SERVICE_OK;
+    std::uint32_t value = 0;
+    KernelEventFlag flag{};
+    if (sceKernelOpenEventFlag(&flag, "SceUserServiceCommonEventFlag") == 0) {
+        const int polled = sceKernelPollEventFlag(flag, 1, EventFlagWaitOr, nullptr);
+        sceKernelCloseEventFlag(flag);
+        value = polled == 0 ? 1 : 0;
+    }
+    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceSystemServiceGetRecentLotusPushedButton(std::uint32_t timeout, std::int32_t* deviceId, std::uint32_t* buttons) {
@@ -2075,9 +2047,8 @@ int APS5_VABI sceSystemServiceUsbStorageRequestMap(std::uint32_t device, const c
     return sceUsbStorageRequestMap(device, directory, flags, volumeSize, mountPoint, mountId);
 }
 
-int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::uint64_t volumeSize, char* mountPoint, std::uint64_t* mountId) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSystemServiceUsbStorageRequestMapWSB(std::uint32_t device, const char* directory, std::int32_t flags, std::int32_t unknown, char* mountPoint, std::int32_t* status) {
+    return sceUsbStorageRequestMapWSB(device, directory, flags, unknown, mountPoint, status);
 }
 
 int APS5_VABI sceSystemServiceUsbStorageRequestUnmap(std::uint32_t device, const char* directory) {
