@@ -7364,6 +7364,53 @@ void verifySelectedRecordDirectOperations() {
     require(sampled->info.images.size() == 1u && sampled->info.images[0].table == 0u && sampled->descriptorSources.at(sampled->info.images[0].source).tableColumn->selected, "selected record direct operations: a T# that is only sampled no longer selects its record");
 }
 
+void verifyImageTableAtomicNonUniform() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    guest.srt[16] = 2u;
+    const auto userData = TableUserData(guest);
+    const auto scanTexelPointerNonUniform = [](std::span<const std::uint32_t> words) {
+        std::set<std::uint32_t> texelPointers;
+        std::set<std::uint32_t> nonUniform;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "image table atomic NonUniform: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            if (op == spv::OpImageTexelPointer) texelPointers.insert(words[cursor + 2]);
+            if (op == spv::OpDecorate && count >= 3u && words[cursor + 2] == spv::DecorationNonUniform) nonUniform.insert(words[cursor + 1]);
+            cursor += count;
+        }
+        return std::pair{texelPointers, nonUniform};
+    };
+    {
+        heap[2] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+        const auto code = WithImageOperation(TableWholeCode, 0xf0440108u, false);
+        const auto compiled = CompileTable(TableRequest(code, userData));
+        const auto [texelPointers, nonUniform] = scanTexelPointerNonUniform(compiled.result->spirv);
+        require(!texelPointers.empty(), "image table atomic NonUniform: a 32-bit image_atomic_add through a table produced no OpImageTexelPointer");
+        for (const auto pointer : texelPointers) require(nonUniform.contains(pointer), "image table atomic NonUniform: a 32-bit image_atomic_add through a table has an OpImageTexelPointer result without NonUniform decoration");
+    }
+    {
+        heap[2] = TableT(textures[1].bytes.data(), TableFormat32_32UInt, TableType2D);
+        const auto code = WithImageOperation(TableWholeCode, 0xf0440308u, false);
+        auto request = TableRequest(code, userData);
+        const std::array<std::uint32_t, 5> capabilities64{29u, spv::CapabilityInt64, spv::CapabilityPhysicalStorageBufferAddresses, spv::CapabilityStorageBuffer8BitAccess, static_cast<std::uint32_t>(spv::CapabilityInt64ImageEXT)};
+        request.target.supportedCapabilities = capabilities64;
+        const auto compiled = CompileTable(request);
+        const auto [texelPointers, nonUniform] = scanTexelPointerNonUniform(compiled.result->spirv);
+        require(!texelPointers.empty(), "image table atomic NonUniform: a 64-bit image_atomic_add through a table produced no OpImageTexelPointer");
+        for (const auto pointer : texelPointers) require(nonUniform.contains(pointer), "image table atomic NonUniform: a 64-bit image_atomic_add through a table has an OpImageTexelPointer result without NonUniform decoration");
+    }
+}
+
 void verifyImageTableUintStorage() {
     using namespace ShaderRecompiler;
     static TableTexture textures[5];
@@ -15423,6 +15470,7 @@ int main(int argc, char** argv) {
             verifyImageTableUnkeyedAccess();
             verifyImageTableRegistration();
             verifyImageTableUintStorage();
+            verifyImageTableAtomicNonUniform();
             verifyScalarAddressRule();
             verifyPointerImageTable();
             verifyPointerTableUnwrittenReuse();
@@ -15558,6 +15606,7 @@ int main(int argc, char** argv) {
         verifyLayerSpecializationRelease();
         verifyImageTableRegistration();
         verifyImageTableUintStorage();
+        verifyImageTableAtomicNonUniform();
         verifyScalarAddressRule();
         verifyPointerImageTable();
         verifyPointerTableUnwrittenReuse();
