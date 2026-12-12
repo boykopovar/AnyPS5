@@ -839,10 +839,13 @@ extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
 
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native) {
     const int number = ReserveNumber(static_cast<NativeSocket>(native));
-    return number < 0 ? -*__error_nid_postfix() : number;
+    if (number < 0) return -*__error_nid_postfix();
+    File::RememberDescriptor(number, 0);
+    return number;
 }
 
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number) {
+    File::ForgetDescriptor(number);
     ReleaseNumber(number);
 }
 
@@ -2539,6 +2542,9 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
     if (socket->type != 1) return Fail(45);
+#ifdef __APPLE__
+    if (backlog > 0) backlog = 3 * std::min(backlog, 128) / 2 + 1;
+#endif
     if (::listen(socket->value, backlog) == 0) return 0;
     int error = NativeError();
 #ifdef _WIN32
@@ -3062,6 +3068,7 @@ static std::int64_t MessageLength(const GuestMsghdr* message) {
 constexpr int GuestControlCloseOnExec = 0x40000;
 constexpr int GuestSocketLevel = 0xffff;
 constexpr int GuestRights = 1;
+constexpr int GuestMonotonicTime = 6;
 constexpr int GuestControlTruncated = 0x20;
 constexpr std::size_t GuestControlHeader = 16;
 constexpr std::size_t MostPassedDescriptors = 253;
@@ -3091,6 +3098,7 @@ int PassedDescriptors(const GuestMsghdr& message, std::vector<int>& descriptors,
         std::memcpy(&level, control + at + 4, sizeof(level));
         std::memcpy(&type, control + at + 8, sizeof(type));
         if (level != GuestSocketLevel || length > left || length < GuestControlHeader) return 22;
+        if (type < GuestRights || type > GuestMonotonicTime) return 22;
         if (type != GuestRights) throw std::runtime_error("sendmsg: control message type " + std::to_string(type) + " is not implemented");
         const std::size_t count = (length - GuestControlHeader) / sizeof(int);
         for (std::size_t index = 0; index < count; ++index) {
