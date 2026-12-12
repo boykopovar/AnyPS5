@@ -16,6 +16,7 @@
 #include <string>
 #include <system_error>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define Require(value) do { if (!(value)) throw std::runtime_error("Directory name boundary check failed at line " + std::to_string(__LINE__)); } while (false)
 
