@@ -2892,7 +2892,6 @@ struct ReusedTableElement {
     bool live = false;
     bool substitute = false;
     std::uint32_t representative = NoRepresentative;
-    GuestTextureResource representativeResource{};
     bool partner = false;
 };
 
@@ -7582,7 +7581,19 @@ void ShaderResources::resolveImageTables() {
             samplerKey.insert(samplerKey.end(), source.words.begin(), source.words.end());
             samplerKey.push_back((source.compareEnable ? 1u : 0u) | (source.unnormalized ? 2u : 0u) | (source.integerBorder ? 4u : 0u) | (BorderMappingKey(source.borderMapping) << 4u));
         }
+        std::vector<bool> representativeNeeded;
+        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
+        const auto markRepresentatives = [&] {
+            representativeNeeded.assign(table.representatives.size(), false);
+            for (const auto representative : table.representatives) {
+                if (representative != NoRepresentative) representativeNeeded[representative] = true;
+            }
+        };
+        const auto needsSource = [&](std::uint32_t element) {
+            return element < representativeNeeded.size() && representativeNeeded[element];
+        };
         const auto place = [&](std::uint32_t element, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
+            if (needsSource(element)) representativeSources.emplace(element, resource);
             textures.push_back(std::move(texture));
             textureFirstLayer.push_back(firstLayer);
             describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
@@ -7619,6 +7630,21 @@ void ShaderResources::resolveImageTables() {
             }
             place(element, std::move(texture), resource, guestBytes, firstLayer);
             return {};
+        };
+        const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
+            const auto index = table.elementTextures[representative];
+            const auto source = representativeSources.find(representative);
+            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
+            if (!message.empty()) {
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                table.map[faults + element] = rejectTableElement(table, words, message);
+                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            table.elementTextures[element] = index;
+            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
         };
         struct DecodedEntry {
             GuestTextureResource resource{};
@@ -7756,6 +7782,7 @@ void ShaderResources::resolveImageTables() {
         if (reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
             logTableLookups(*reused, cached);
             table.representatives = reused->representatives;
+            markRepresentatives();
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
             flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
@@ -7784,6 +7811,7 @@ void ShaderResources::resolveImageTables() {
                     } else {
                         reused->bound[element] = resolveLive(element, words);
                     }
+                    unresolvedLiveTableEntry |= !reused->bound[element].empty();
                 } else if (entry.live) {
                     auto message = resolveLive(element, words);
                     unresolvedLiveTableEntry |= !message.empty();
@@ -7802,18 +7830,7 @@ void ShaderResources::resolveImageTables() {
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto& entry = reused->elements[element];
                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
-                const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
-                const auto index = table.elementTextures[entry.representative];
-                const auto message = index == std::numeric_limits<std::size_t>::max() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], entry.representativeResource);
-                if (!message.empty()) {
-                    table.map[faults + element] = rejectTableElement(table, words, message);
-                    counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                table.elementTextures[element] = index;
-                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-                counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+                bindSubstitute(element, entry.representative);
             }
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
@@ -7831,12 +7848,8 @@ void ShaderResources::resolveImageTables() {
         std::vector<std::uint32_t> partners;
         resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
         const auto& representatives = table.representatives;
-        std::vector<bool> representativeNeeded(representatives.size(), false);
-        for (const auto representative : representatives) {
-            if (representative != NoRepresentative) representativeNeeded[representative] = true;
-        }
+        markRepresentatives();
         flushTableKeys([&](std::uint32_t element) { return representatives.empty() || representatives[element] == NoRepresentative; });
-        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
         if (!partners.empty()) {
@@ -7858,6 +7871,13 @@ void ShaderResources::resolveImageTables() {
             candidate.partner = true;
             candidate.representative = partners[element];
             return candidate;
+        };
+        const auto recordRejected = [&](std::uint32_t element, const std::string& message) {
+            unresolvedLiveTableEntry |= isCandidate(element) || needsSource(element);
+            if (!reusable) return;
+            if (isCandidate(element)) record(element) = candidateEntry(element);
+            else if (needsSource(element)) record(element).live = true;
+            else record(element) = ReusedTableElement{{}, {}, {}, 0, false, true, message};
         };
         for (std::uint32_t position = 0; position < binding.count; ++position) {
             const auto element = order.empty() ? position : order[position];
@@ -7891,6 +7911,7 @@ void ShaderResources::resolveImageTables() {
                         record(element) = std::move(shared);
                     }
                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
+                    unresolvedLiveTableEntry |= !fresh.bound[element].empty();
                     if (fresh.bound[element].empty()) {
                         arrayViewTextures.insert(textures.size() - 1u);
                         counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
@@ -7906,7 +7927,7 @@ void ShaderResources::resolveImageTables() {
             }
             if (!decoded.rejected.empty()) {
                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, decoded.rejected};
+                recordRejected(element, decoded.rejected);
                 continue;
             }
             const auto& resource = decoded.resource;
@@ -7963,7 +7984,7 @@ void ShaderResources::resolveImageTables() {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
+                recordRejected(element, error.what());
                 continue;
             }
             if (reusable && isCandidate(element)) {
@@ -7980,27 +8001,11 @@ void ShaderResources::resolveImageTables() {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
                 }
             }
-            if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
+            unresolvedLiveTableEntry |= !fresh.bound[element].empty() && (isCandidate(element) || needsSource(element));
         }
         for (const auto element : substitutes) {
-            const auto representative = representatives[element];
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
-            const auto index = table.elementTextures[representative];
-            const auto source = representativeSources.find(representative);
-            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, words, textures[index], source->second);
-            if (reusable) {
-                if (fresh.elements[representative].rejected || source == representativeSources.end()) reusable = false;
-                else fresh.elements[element].representativeResource = source->second;
-            }
-            if (!message.empty()) {
-                table.map[faults + element] = rejectTableElement(table, words, message);
-                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            table.elementTextures[element] = index;
-            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+            bindSubstitute(element, representatives[element]);
         }
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live && !element.partner; });
