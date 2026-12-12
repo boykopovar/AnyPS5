@@ -3285,6 +3285,20 @@ void verifyDescriptorWebStateCap() {
     RefuseDescriptorWeb(code, 0x27000u, "; descriptor web: more than 512 descriptor states", "descriptor web state cap: a web of more than 512 per-lane descriptor states over 32 descriptors was not refused");
 }
 
+void verifyDescriptorWebNestedSelectCap() {
+    std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u, 0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u,
+        0x7e14021cu, 0x02041408u, 0x7e16021du, 0x02061609u, 0x7e18021eu, 0x0208180au, 0x7e1a021fu, 0x020a1a0bu, 0xbf068010u, 0xbf85000au, 0x7d880088u, 0x7e1c0220u,
+        0x020c1c0cu, 0x7e1e0221u, 0x020e1e0du, 0x7e200222u, 0x0210200eu, 0x7e220223u, 0x0212220fu, 0xbf820004u, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu};
+    for (std::uint32_t select = 0; select < 300u; select++) {
+        code.push_back(0x7d880000u | (16u + select % 12u));
+        code.push_back(0x7e000000u | (10u << 17u) | (1u << 9u) | (28u + select % 5u));
+        code.push_back(0x02000000u | (2u << 17u) | (10u << 9u) | 0x102u);
+    }
+    code.insert(code.end(), {0x7e100502u, 0x7e120503u, 0x7e140504u, 0x7e160505u, 0x7e180506u, 0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u});
+    RefuseDescriptorWeb(code, 0x28000u, "; descriptor web: more than 512 descriptor states", "descriptor web nested select cap: a chain of 300 nested per-lane selects in one block, about 600 descriptor states, was not refused");
+}
+
 void verifyOutOfRangeConstantReads() {
     std::vector<std::uint32_t> code{0xf40c0200u, 0xfa000000u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf4000400u, 0xfa000050u, 0xf4080a00u, 0xfa000080u, 0xbf8cc07fu, 0xf42c0814u, 0xfa000000u, 0xbf8cc07fu, 0xbf068010u, 0xbf850008u};
     for (std::uint32_t dword = 0; dword < 8u; dword++) {
@@ -15556,6 +15570,7 @@ int main(int argc, char** argv) {
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
         verifyDescriptorWebStateCap();
+        verifyDescriptorWebNestedSelectCap();
         verifyDescriptorWebLaneInvariantDword();
         verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
