@@ -151,6 +151,7 @@ public:
                 if (extensions(physical, nullptr, &extCount, candidateExtensions.data()) != VK_SUCCESS) continue;
                 const auto candidateHas = [&](const char* name) { return std::any_of(candidateExtensions.begin(), candidateExtensions.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
                 if (!candidateHas(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME)) continue;
+                if (!candidateHas(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) continue;
                 VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
@@ -211,7 +212,7 @@ public:
             queue.queueCount = 1;
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
-            if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+            extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
             if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
@@ -615,6 +616,7 @@ public:
             --failCommits;
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
+        if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
         if (std::exchange(remapDuringCommit, false)) {
             memory.Remap();
             throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
@@ -648,6 +650,7 @@ public:
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
     bool remapDuringCommit = false;
+    std::function<void()> onCommit;
 #ifdef APS5_AGC_ALLOCATION_COUNT
     int failAllocation = -1;
 #endif
@@ -1271,6 +1274,42 @@ void retryTests(const Device& device) {
     Require(evicted > 16u, "the window was opened without retiring one of its own keys: " + std::to_string(evicted) + " entries evicted");
     recorder.Sync();
     std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
+}
+
+void serveSubmitTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 10u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(100u, 10u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const auto grown = service.Register(fixture.Registration(200u, 16u));
+    std::uint64_t submitted = 0;
+    fixture.resolver->onCommit = [&] {
+        static_cast<void>(recorder.Commands());
+        recorder.Submit();
+        submitted = recorder.OpenSerial();
+    };
+    const auto before = recorder.OpenSerial();
+    const std::array<std::uint64_t, 2> both{older[0], grown};
+    service.Serve(both, recorder);
+    const auto counts = service.Totals();
+    Require(submitted == before + 1u, "the resolver did not submit inside the serve");
+    Require(counts.fullEvictions != 0u && counts.evicted != 0u, "the served tables did not overflow the key table");
+    for (std::uint32_t record = 0; record < 10u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a submit inside a serve let eviction take a table served earlier in the same call");
+    for (std::uint32_t record = 200u; record < 216u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "the table being served lost an entry to eviction");
+    std::uint32_t evictedIdle = 0;
+    for (std::uint32_t record = 100u; record < 110u; ++record) evictedIdle += service.Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    Require(evictedIdle == counts.evicted, "eviction inside the serve took entries other than the idle table's");
+    recorder.Sync();
+    std::cout << "submit inside a serve: " << counts.evicted << " idle entries evicted, both tables of the serve kept\n";
 }
 
 void perUseTests(const Device& device) {
@@ -2275,6 +2314,7 @@ int main(int argc, char** argv) {
         pendingMissTests(*device);
         fittingMissTests(*device);
         retryTests(*device);
+        serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);
