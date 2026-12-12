@@ -87,6 +87,9 @@ int main() {
     std::memcpy(before, pages, PageSize);
     Require(sceAppMessagingTryGetEventFlag(0xf, reinterpret_cast<std::uint64_t*>(pages + PageSize), 1) == static_cast<int>(0x80C50004));
     Require(sceAppMessagingTryGetEventFlag(0xf, reinterpret_cast<std::uint64_t*>(pages + PageSize - 4), 1) == static_cast<int>(0x80C50004));
+    Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize)) == static_cast<int>(0x80C50004));
+    Require(sceAppMessagingTryReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize - 4)) == static_cast<int>(0x80C50004));
+    Require(sceAppMessagingReceiveMsg(reinterpret_cast<AppMessagingMessage*>(pages + PageSize)) == static_cast<int>(0x80C50004));
     Require(std::memcmp(before, pages, PageSize) == 0);
     Require(sceAppMessagingTryGetEventFlag(0xf, &flags, 0) == 0 && flags == 0x4);
     FreePages(pages);
