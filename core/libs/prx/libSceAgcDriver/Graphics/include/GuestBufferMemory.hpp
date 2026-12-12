@@ -336,6 +336,8 @@ struct AddressSpaceStats {
     std::uint64_t heapRetryImports = 0;
     std::uint64_t heapRetryOwed = 0;
     std::uint64_t heapRetryRetakes = 0;
+    std::uint64_t releasesWithoutRoom = 0;
+    std::uint64_t rebuiltGrowthRelease = 0;
 };
 AddressSpaceStats AddressSpaceCounters();
 

@@ -251,6 +251,8 @@ struct AddressSpaceCache {
     std::atomic<std::uint64_t> waiterDrops{0};
     std::atomic<std::uint64_t> patchedEpoch{0};
     std::atomic<std::uint64_t> rebuiltGrowth{0};
+    std::atomic<std::uint64_t> releasesWithoutRoom{0};
+    std::atomic<std::uint64_t> rebuiltGrowthRelease{0};
     std::atomic<std::uint64_t> heapRetries{0};
     std::atomic<std::uint64_t> heapRetryImports{0};
     std::atomic<std::uint64_t> heapRetryOwed{0};
@@ -2364,6 +2366,23 @@ std::optional<std::pair<std::uint64_t, std::uint64_t>> importWindowBounds(const 
     return std::pair{windowBegin, windowEnd};
 }
 
+bool importsInPieces(const Context& context, const GuestAllocations::Range& range) {
+    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+    const auto alignment = context.hostImportAlignment;
+    return range.releasable && GuestMemory::Watched(range.address, range.bytes) && window != 0 && alignment != 0 && window % alignment == 0 && range.address % alignment == 0 && range.bytes > window;
+}
+
+std::optional<std::uint64_t> pieceEnd(const GuestAllocations::Range& range, std::uint64_t cursor, std::uint64_t room, std::uint64_t alignment) {
+    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
+    if (room < window) return std::nullopt;
+    auto wanted = cursor + std::min(range.address + range.bytes - cursor, window);
+    if (const auto bounds = importWindowBounds(range, cursor, wanted, alignment); bounds && bounds->second - bounds->first > room) {
+        wanted = range.address + (range.bytes / window - 1) * window;
+        if (wanted <= cursor) return std::nullopt;
+    }
+    return wanted;
+}
+
 ImportRun windowRun(const HostImports& state, ImportRun run, std::uint64_t begin, std::uint64_t end, std::uint64_t alignment, std::uint64_t window = rangeImportWindow.load(std::memory_order_relaxed)) {
     if (run.ranges.size() != 1) return run;
     const auto& range = *run.ranges.front();
@@ -2443,6 +2462,68 @@ void resetGrowthFloor(HostImports& state) {
     for (const auto& [begin, run] : state.growth) {
         if (run.blocked == GrowthBlock::Budget) state.growthFloor = std::min(state.growthFloor, run.budget);
     }
+}
+
+std::uint64_t replacedWithin(const HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin() && std::prev(it)->second.base + std::prev(it)->second.bytes > base) --it;
+    std::uint64_t replaced = 0;
+    for (; it != state.imports.end() && it->first < base + bytes; ++it) {
+        if (!it->second.label) replaced += it->second.pinnedBytes;
+    }
+    return replaced;
+}
+
+bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
+    if (state.growthFloor == std::numeric_limits<std::uint64_t>::max() || !retiredPinnedReleased.exchange(false, std::memory_order_acq_rel)) return false;
+    const auto budget = effectiveBudget(context, state);
+    if (state.growthDue) return true;
+    const auto pinned = pinnedTotal(state);
+    const bool freed = retireFreesAtOnce(true);
+    const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
+    const auto retired = pinned - budgetedLive(state);
+    const auto fits = [&](std::uint64_t base, std::uint64_t bytes) {
+        const auto replaced = replacedWithin(state, base, bytes);
+        const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
+        return pinned - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
+    };
+    const auto alignment = context.hostImportAlignment;
+    const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+    const auto importable = [&](const ImportRun& run) {
+        if (alignment == 0 || run.base % alignment != 0 || run.bytes % alignment != 0 || (limit != 0 && run.bytes > limit)) return false;
+        const auto failed = state.failed.find(run.base);
+        return (failed == state.failed.end() || !sameRun(failed->second, run)) && fits(run.base, run.bytes);
+    };
+    const auto whole = [&](std::size_t index) {
+        const auto& range = *lease[index];
+        return range.HostReadable() && range.gpu && peekImport(state, range.address, range.address + range.bytes) == nullptr && importable(leasedRun(lease, index, index));
+    };
+    const auto pieceRoom = std::min(budget - std::min(budget, pinned), limit != 0 ? limit : std::numeric_limits<std::uint64_t>::max());
+    const auto piece = [&](std::size_t index) {
+        const auto& range = *lease[index];
+        if (!range.HostReadable() || !range.gpu || !mirrorsEnabled() || !importsInPieces(context, range)) return false;
+        const auto end = range.address + range.bytes;
+        auto cursor = range.address;
+        while (cursor < end) {
+            const auto* previous = peekImport(state, cursor, cursor + 1);
+            if (previous == nullptr || previous->base < range.address || previous->base + previous->bytes > end) break;
+            cursor = previous->base + previous->bytes;
+        }
+        if (cursor >= end) return false;
+        const auto wanted = pieceEnd(range, cursor, pieceRoom, alignment);
+        if (!wanted || !importWindowBounds(range, cursor, *wanted, alignment)) return false;
+        const auto run = windowRun(state, leasedRun(lease, index, index), cursor, *wanted, alignment);
+        return run.base <= cursor && importable(run);
+    };
+    for (const auto& [begin, run] : state.growth) {
+        if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned >= run.pinnedBytes)) continue;
+        if (fits(begin, run.end - begin)) return true;
+        for (auto index = leasedIndexContaining(lease, begin); index < lease.size() && lease[index]->address < run.end; ++index) {
+            if (whole(index) || piece(index)) return true;
+        }
+    }
+    Spaces().releasesWithoutRoom.fetch_add(1, std::memory_order_relaxed);
+    return false;
 }
 
 void coverGrowth(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
@@ -2563,9 +2644,8 @@ std::vector<ImportPiece> importPieces(const Context& context, HostImports& state
 }
 
 std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImports& state, const GuestAllocations::Range& range, const GuestAllocations::Lease& lease) {
-    const auto window = rangeImportWindow.load(std::memory_order_relaxed);
     const auto alignment = context.hostImportAlignment;
-    if (!range.releasable || !GuestMemory::Watched(range.address, range.bytes) || window == 0 || alignment == 0 || window % alignment != 0 || range.address % alignment != 0 || range.bytes <= window) return {};
+    if (!importsInPieces(context, range)) return {};
     const auto end = range.address + range.bytes;
     std::vector<ImportPiece> pieces;
     for (auto cursor = range.address; cursor < end;) {
@@ -2577,13 +2657,9 @@ std::vector<ImportPiece> budgetedImportPieces(const Context& context, HostImport
             const auto budget = effectiveBudget(context, state);
             auto room = budget - std::min(budget, pinnedTotal(state));
             if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0) room = std::min(room, limit);
-            if (room < window) break;
-            auto wanted = cursor + std::min(end - cursor, window);
-            if (const auto bounds = importWindowBounds(range, cursor, wanted, alignment); bounds && bounds->second - bounds->first > room) {
-                wanted = range.address + (range.bytes / window - 1) * window;
-                if (wanted <= cursor) break;
-            }
-            entry = importAllocation(context, state, cursor, lease, ImportRequester::Build, wanted, false);
+            const auto wanted = pieceEnd(range, cursor, room, alignment);
+            if (!wanted) break;
+            entry = importAllocation(context, state, cursor, lease, ImportRequester::Build, *wanted, false);
         }
         if (entry == nullptr || entry->base > cursor) break;
         const auto to = std::min(end, entry->base + entry->bytes);
@@ -4950,7 +5026,7 @@ LeaseStats LeaseCounters() {
 AddressSpaceStats AddressSpaceCounters() {
     const auto& cache = Spaces();
     const auto load = [](const std::atomic<std::uint64_t>& counter) { return counter.load(std::memory_order_relaxed); };
-    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes)};
+    return {addressSpaceCacheEnabled(), load(cache.hits), load(cache.rebuiltFirst), load(cache.rebuiltGeneration), load(cache.rebuiltEpoch), load(cache.rebuiltDevice), load(cache.rebuiltWaiterDrop), load(cache.unpublished), load(cache.dissolvedOverlap), load(cache.dissolvedImports), load(cache.waiterDrops), load(cache.patchedEpoch), load(cache.rebuiltGrowth), load(cache.heapRetries), load(cache.heapRetryImports), load(cache.heapRetryOwed), load(cache.heapRetryRetakes), load(cache.releasesWithoutRoom), load(cache.rebuiltGrowthRelease)};
 }
 
 std::string AddressCopyOverflow(std::vector<AddressCopy> copies, std::uint64_t limit) {
@@ -6054,7 +6130,7 @@ void GuestBufferMemory::CountAddressBuild(double snapshotsUs) {
     const auto delta = [](std::uint64_t now, std::uint64_t before) { return static_cast<unsigned long long>(now - before); };
     const auto space = AddressSpaceCounters();
     const auto& spaceSeen = totals.spaceSeen;
-    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu, device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
+    AgcDriver::ProfilePrint_nid_no_patch("[address] %llu address-based builds (10 s), us per build: lease %.0f, imports pass %.0f, mirror prepare %.0f, compare %.0f (%.0f blocks, %.1f copied), snapshots %.0f; space hits %llu (patched after an import change %llu) / rebuilds: generation %llu, epoch %llu, growth %llu (after a release that made room for a refused run %llu, releases that left none %llu), device %llu, waiter drop %llu, first %llu; unpublished %llu, dissolved: overlap %llu, imports %llu%s; heap mirror retries %llu (imported %llu, owed %llu, %llu reuses sent to a build); [bda-table] hits %llu / misses %llu (space tables %llu), first entry: expired %llu, hash differs low %llu / heap %llu, same hash %llu, none held %llu\n", static_cast<unsigned long long>(totals.builds), per(totals.sums.leaseUs), per(totals.sums.importsUs), per(totals.sums.mirrorsUs), per(totals.sums.compareUs), per(static_cast<double>(totals.sums.blocksCompared)), per(static_cast<double>(totals.sums.blocksCopied)), per(totals.snapshotsUs), delta(space.hits, spaceSeen.hits), delta(space.patchedEpoch, spaceSeen.patchedEpoch), delta(space.rebuiltGeneration, spaceSeen.rebuiltGeneration), delta(space.rebuiltEpoch, spaceSeen.rebuiltEpoch), delta(space.rebuiltGrowth, spaceSeen.rebuiltGrowth), delta(space.rebuiltGrowthRelease, spaceSeen.rebuiltGrowthRelease), delta(space.releasesWithoutRoom, spaceSeen.releasesWithoutRoom), delta(space.rebuiltDevice, spaceSeen.rebuiltDevice), delta(space.rebuiltWaiterDrop, spaceSeen.rebuiltWaiterDrop), delta(space.rebuiltFirst, spaceSeen.rebuiltFirst), delta(space.unpublished, spaceSeen.unpublished), delta(space.dissolvedOverlap, spaceSeen.dissolvedOverlap), delta(space.dissolvedImports, spaceSeen.dissolvedImports), space.enabled ? "" : " (cache off)", delta(space.heapRetries, spaceSeen.heapRetries), delta(space.heapRetryImports, spaceSeen.heapRetryImports), delta(space.heapRetryOwed, spaceSeen.heapRetryOwed), delta(space.heapRetryRetakes, spaceSeen.heapRetryRetakes), delta(table.hits, seen.hits), delta(table.misses, seen.misses), delta(table.spaceTables, seen.spaceTables), delta(table.firstExpired, seen.firstExpired), delta(table.firstDiffersLow, seen.firstDiffersLow), delta(table.firstDiffersHeap, seen.firstDiffersHeap), delta(table.firstSameHash, seen.firstSameHash), delta(table.firstEmpty, seen.firstEmpty));
     static StorageTexture::MirrorPublishCounts publishSeen{};
     const auto publish = StorageTexture::MirrorPublishTotals();
     std::string fallbackReasons;
@@ -6218,7 +6294,10 @@ void GuestBufferMemory::AcquireRegistered() {
             else if (current->device != context.device) spaces.rebuiltDevice.fetch_add(1, std::memory_order_relaxed);
             else if (current->generation != generation) spaces.rebuiltGeneration.fetch_add(1, std::memory_order_relaxed);
             else if (current->importsEpoch != state.epoch && (current = patchedSpace(state, std::move(current))) == nullptr) spaces.rebuiltEpoch.fetch_add(1, std::memory_order_relaxed);
-            else if (state.growthDue || (state.growthFloor != std::numeric_limits<std::uint64_t>::max() && retiredPinnedReleased.load(std::memory_order_acquire))) spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
+            else if (state.growthDue || releaseMadeRoom(context, state, current->lease)) {
+                spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
+                if (!state.growthDue) spaces.rebuiltGrowthRelease.fetch_add(1, std::memory_order_relaxed);
+            }
             else if (state.heapOwedBytes != 0 && !state.heapOwedFired && pinnedTotal(state) + state.heapOwedBytes <= effectiveBudget(context, state)) {
                 state.heapOwedFired = true;
                 spaces.rebuiltGrowth.fetch_add(1, std::memory_order_relaxed);
