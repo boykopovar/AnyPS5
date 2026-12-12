@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--over-limit") {
             if (limitX == 0xffffffffu) {
-                std::puts("skipped, the device takes every X group count");
+                std::puts("skipped, the device does not cap the X group count, so none is over the limit");
                 AgcDriverShutdown_nid_postfix();
                 return VulkanTestSkipped;
             }
