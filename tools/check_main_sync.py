@@ -10,10 +10,32 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
+PATHSPEC_CHUNK = 200
+PATHSPEC_CHARS = 24000
+
+
+def command_units(command):
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+
+
+def pathspec_chunks(paths, fixed=()):
+    base = command_units(fixed) + 1
+    chunk, size = [], base
+    for path in paths:
+        units = command_units([path]) + 1
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + units > PATHSPEC_CHARS):
+            yield chunk
+            chunk, size = [], base
+        chunk.append(path)
+        size += units
+    if chunk:
+        yield chunk
 
 
 def git(repo, *args, check=True):
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    result.stdout = result.stdout.decode("utf-8", errors="replace")
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
     if check and result.returncode:
         raise RuntimeError(f"git {' '.join(args[:2])} failed: {result.stderr.strip()}")
     return result
@@ -56,15 +78,19 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    for line in lines(repo, "--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--", *paths):
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    touched = set()
+    for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
+        touched.update(lines(repo, *log, *chunk))
+    for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
-        if match:
+        if match and line in touched:
             found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
     return found
 
 
 def report(repo, base, head):
-    repo = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
+    repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
     found = git(repo, "merge-base", base, head, check=False)
     if found.returncode == 1:
         raise RuntimeError(f"{head} and {base} have no common ancestor")
@@ -117,10 +143,12 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         def fetch(ref):
+            ref = ref.removeprefix("refs/remotes/")
             remote, _, branch = ref.partition("/")
             if not branch:
                 parser.error("--fetch needs a remote-tracking base such as upstream/main")
-            git(args.repo, "fetch", "--quiet", "--refmap=", "--", remote, f"+refs/heads/{branch}:refs/remotes/{ref}")
+            git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
+                f"+refs/heads/{branch}:refs/remotes/{ref}")
 
         if args.fetch:
             if args.base:
@@ -128,7 +156,9 @@ def main(argv=None):
             else:
                 remotes = set(lines(args.repo, "remote"))
                 for candidate in BASES:
-                    remote, _, branch = candidate.partition("/")
+                    if not candidate.startswith("refs/remotes/"):
+                        continue
+                    remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
                     if branch and remote in remotes:
                         fetch(candidate)
                         break

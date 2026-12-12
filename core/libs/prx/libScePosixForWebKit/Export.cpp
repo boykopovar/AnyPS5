@@ -20,8 +20,8 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
-#include <limits>
 #include <new>
 #include <vector>
 #ifdef _WIN32
@@ -63,32 +63,75 @@ std::array<ModuleEnvEntry, EnvTableCapacity>& ModuleEnvTable() {
     return table;
 }
 
-bool ReadGuestCString(const char* source, std::string& out) {
-    out.clear();
+bool CopyGuestBytesPreservingErrno(void* destination, const void* source, std::size_t bytes);
+std::size_t HostPageSize();
+
+template<std::size_t StackCap>
+bool ReadGuestStringBuffered(const char* source, std::size_t maxLen, bool includeOverflowNulCheck,
+    std::array<char, StackCap>& stackBuf, std::size_t& outLen, std::string& heapOut, bool& usedHeap) {
+    outLen = 0;
+    usedHeap = false;
+    heapOut.clear();
     if (source == nullptr) return false;
     const auto base = reinterpret_cast<std::uintptr_t>(source);
-    const int savedErrno = errno;
-    for (std::size_t index = 0; index < MaxEnvStringLength; ++index) {
-        if (base > std::numeric_limits<std::uintptr_t>::max() - index) {
-            errno = savedErrno;
+    const std::size_t pageSize = HostPageSize();
+    std::array<char, 256> chunk;
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset >= maxLen && !includeOverflowNulCheck) return false;
+        if (base > std::numeric_limits<std::uintptr_t>::max() - offset) return false;
+        const std::uintptr_t current = base + offset;
+        const std::size_t remaining = includeOverflowNulCheck
+            ? (offset < maxLen ? maxLen - offset : std::size_t{0})
+            : (maxLen - offset);
+        if (remaining == 0) return false;
+        const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
+        const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
+        const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
+            ? static_cast<std::size_t>(distToMax) + 1 : std::numeric_limits<std::size_t>::max();
+        const std::size_t toRead = std::min({chunk.size(), toPageEnd, remaining, avail});
+        if (!CopyGuestBytesPreservingErrno(chunk.data(), reinterpret_cast<const void*>(current), toRead)) {
             return false;
         }
-        char ch = 0;
-        if (!GuestCopyIn_nid_no_patch(&ch, reinterpret_cast<const void*>(base + index), sizeof(ch))) {
-            errno = savedErrno;
-            return false;
+        const auto* nul = static_cast<const char*>(std::memchr(chunk.data(), '\0', toRead));
+        const std::size_t piece = nul != nullptr ? static_cast<std::size_t>(nul - chunk.data()) : toRead;
+        if (!usedHeap) {
+            if (outLen + piece < StackCap) {
+                if (piece != 0) std::memcpy(stackBuf.data() + outLen, chunk.data(), piece);
+                outLen += piece;
+            } else {
+                heapOut.reserve(outLen + piece + 1);
+                heapOut.assign(stackBuf.data(), outLen);
+                heapOut.append(chunk.data(), piece);
+                usedHeap = true;
+                outLen += piece;
+            }
+        } else {
+            heapOut.append(chunk.data(), piece);
+            outLen += piece;
         }
-        if (ch == '\0') {
-            errno = savedErrno;
+        if (nul != nullptr) {
+            if (!usedHeap) stackBuf[outLen] = '\0';
             return true;
         }
-        out.push_back(ch);
+        if (offset > std::numeric_limits<std::size_t>::max() - toRead) return false;
+        offset += toRead;
     }
-    errno = savedErrno;
-    return false;
 }
 
-bool LookupModuleEnv(const std::string& name, std::string& value) {
+bool ReadGuestCString(const char* source, std::string& out) {
+    std::array<char, 256> stackBuf;
+    std::size_t len = 0;
+    bool usedHeap = false;
+    if (!ReadGuestStringBuffered(source, MaxEnvStringLength, false, stackBuf, len, out, usedHeap)) {
+        out.clear();
+        return false;
+    }
+    if (!usedHeap) out.assign(stackBuf.data(), len);
+    return true;
+}
+
+bool LookupModuleEnv(std::string_view name, std::string& value) {
     std::lock_guard lock(ModuleEnvMutex());
     for (const auto& entry : ModuleEnvTable()) {
         if (entry.used && entry.name == name) {
@@ -279,28 +322,13 @@ bool CopyGuestBytesPreservingErrno(void* destination, const void* source, std::s
     return ok;
 }
 
-bool CopyGuestStringUnbounded(const char* source, std::vector<char>& scratch, std::string& out) {
-    out.clear();
-    if (source == nullptr) return false;
-    const auto base = reinterpret_cast<std::uintptr_t>(source);
-    const std::size_t pageSize = scratch.size();
-    std::size_t offset = 0;
-    for (;;) {
-        if (base > std::numeric_limits<std::uintptr_t>::max() - offset) return false;
-        const std::uintptr_t current = base + offset;
-        const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
-        if (toPageEnd > std::numeric_limits<std::uintptr_t>::max() - current) return false;
-        if (!CopyGuestBytesPreservingErrno(scratch.data(), reinterpret_cast<const void*>(current), toPageEnd)) {
-            return false;
-        }
-        const auto* nul = static_cast<const char*>(std::memchr(scratch.data(), '\0', toPageEnd));
-        const std::size_t pieceLength = nul != nullptr ? static_cast<std::size_t>(nul - scratch.data()) : toPageEnd;
-        out.append(scratch.data(), pieceLength);
-        if (nul != nullptr) return true;
-        if (offset > std::numeric_limits<std::size_t>::max() - toPageEnd) return false;
-        offset += toPageEnd;
+constexpr std::array<unsigned char, 256> kFoldLowerTable = [] {
+    std::array<unsigned char, 256> table{};
+    for (std::size_t i = 0; i < table.size(); ++i) {
+        table[i] = (i >= 'A' && i <= 'Z') ? static_cast<unsigned char>(i - 'A' + 'a') : static_cast<unsigned char>(i);
     }
-}
+    return table;
+}();
 
 }
 
@@ -308,46 +336,122 @@ extern "C" {
 
 int APS5_VABI fnmatch_nid_postfix(const char* pattern, const char* string, int flags) {
     if (pattern == nullptr || string == nullptr) throw std::invalid_argument("fnmatch: null pattern or string");
-    return MatchPattern(pattern, string, flags);
+    std::array<char, 256> patStack;
+    std::array<char, 256> strStack;
+    std::string patHeap;
+    std::string strHeap;
+    std::size_t patLen = 0;
+    std::size_t strLen = 0;
+    bool patOnHeap = false;
+    bool strOnHeap = false;
+    constexpr std::size_t kMaxUnbounded = std::numeric_limits<std::size_t>::max();
+    if (!ReadGuestStringBuffered(pattern, kMaxUnbounded, false, patStack, patLen, patHeap, patOnHeap) ||
+        !ReadGuestStringBuffered(string, kMaxUnbounded, false, strStack, strLen, strHeap, strOnHeap)) {
+        throw std::invalid_argument("fnmatch: unreadable pattern or string");
+    }
+    const char* patPtr = patOnHeap ? patHeap.c_str() : patStack.data();
+    const char* strPtr = strOnHeap ? strHeap.c_str() : strStack.data();
+    return MatchPattern(patPtr, strPtr, flags);
 }
 
 char* APS5_VABI strcasestr_nid_postfix(const char* text, const char* needle) {
     if (text == nullptr || needle == nullptr) return nullptr;
     try {
-        const std::size_t pageSize = HostPageSize();
-        std::vector<char> scratch(pageSize);
-        std::string foldedNeedle;
-        if (!CopyGuestStringUnbounded(needle, scratch, foldedNeedle)) return nullptr;
-        if (foldedNeedle.empty()) {
+        std::array<char, 256> needleStack;
+        std::string needleHeap;
+        std::size_t needleSize = 0;
+        bool needleOnHeap = false;
+        if (!ReadGuestStringBuffered(needle, std::numeric_limits<std::size_t>::max(), false,
+                needleStack, needleSize, needleHeap, needleOnHeap)) {
+            return nullptr;
+        }
+        if (needleSize == 0) {
             char first = 0;
             return CopyGuestBytesPreservingErrno(&first, text, 1) ? const_cast<char*>(text) : nullptr;
         }
-        for (char& ch : foldedNeedle) {
-            ch = static_cast<char>(FoldCase(static_cast<unsigned char>(ch), FnmCasefold));
+        char* needlePtr = needleOnHeap ? needleHeap.data() : needleStack.data();
+        for (std::size_t i = 0; i < needleSize; ++i) {
+            needlePtr[i] = static_cast<char>(kFoldLowerTable[static_cast<unsigned char>(needlePtr[i])]);
         }
-        const std::size_t needleSize = foldedNeedle.size();
+        const std::size_t pageSize = HostPageSize();
+        std::array<char, 256> chunk;
+        const auto textBase = reinterpret_cast<std::uintptr_t>(text);
+        std::size_t readOffset = 0;
+        if (!needleOnHeap && needleSize <= 128) {
+            std::array<char, 512> window;
+            std::size_t windowSize = 0;
+            std::size_t baseOffset = 0;
+            std::size_t searchOffset = 0;
+            const std::size_t overlap = needleSize - 1;
+            const char firstLower = needlePtr[0];
+            for (;;) {
+                if (textBase > std::numeric_limits<std::uintptr_t>::max() - readOffset) return nullptr;
+                const std::uintptr_t current = textBase + readOffset;
+                const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
+                const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
+                const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
+                    ? static_cast<std::size_t>(distToMax) + 1 : std::numeric_limits<std::size_t>::max();
+                const std::size_t toRead = std::min({chunk.size(), toPageEnd, avail});
+                if (!CopyGuestBytesPreservingErrno(chunk.data(), reinterpret_cast<const void*>(current), toRead)) {
+                    return nullptr;
+                }
+                const auto* nul = static_cast<const char*>(std::memchr(chunk.data(), '\0', toRead));
+                const std::size_t pieceLength = nul != nullptr ? static_cast<std::size_t>(nul - chunk.data()) : toRead;
+                if (windowSize + pieceLength > window.size()) {
+                    const std::size_t keep = std::min(windowSize, overlap);
+                    if (keep != 0 && windowSize > keep) {
+                        std::memmove(window.data(), window.data() + (windowSize - keep), keep);
+                    }
+                    baseOffset += windowSize - keep;
+                    windowSize = keep;
+                    searchOffset = 0;
+                }
+                for (std::size_t index = 0; index < pieceLength; ++index) {
+                    window[windowSize + index] = static_cast<char>(kFoldLowerTable[static_cast<unsigned char>(chunk[index])]);
+                }
+                windowSize += pieceLength;
+                if (windowSize >= needleSize) {
+                    const std::size_t limit = windowSize - overlap;
+                    std::size_t pos = searchOffset;
+                    while (pos < limit) {
+                        const void* hit = std::memchr(window.data() + pos, static_cast<unsigned char>(firstLower), limit - pos);
+                        if (hit == nullptr) break;
+                        pos = static_cast<const char*>(hit) - window.data();
+                        if (needleSize == 1 || std::memcmp(window.data() + pos + 1, needlePtr + 1, needleSize - 1) == 0) {
+                            return const_cast<char*>(text) + baseOffset + pos;
+                        }
+                        ++pos;
+                    }
+                    searchOffset = limit;
+                }
+                if (nul != nullptr) return nullptr;
+                if (readOffset > std::numeric_limits<std::size_t>::max() - toRead) return nullptr;
+                readOffset += toRead;
+            }
+        }
+        const std::string_view foldedNeedle(needlePtr, needleSize);
         const std::size_t overlap = needleSize - 1;
         const std::size_t compactThreshold = std::max(pageSize, overlap);
         std::string window;
         std::size_t baseOffset = 0;
         std::size_t searchOffset = 0;
-        std::size_t readOffset = 0;
-        const auto textBase = reinterpret_cast<std::uintptr_t>(text);
         for (;;) {
             if (textBase > std::numeric_limits<std::uintptr_t>::max() - readOffset) return nullptr;
             const std::uintptr_t current = textBase + readOffset;
             const std::size_t toPageEnd = pageSize - static_cast<std::size_t>(current % pageSize);
-            if (toPageEnd > std::numeric_limits<std::uintptr_t>::max() - current) return nullptr;
-            if (!CopyGuestBytesPreservingErrno(scratch.data(), reinterpret_cast<const void*>(current), toPageEnd)) {
+            const std::uintptr_t distToMax = std::numeric_limits<std::uintptr_t>::max() - current;
+            const std::size_t avail = distToMax < std::numeric_limits<std::size_t>::max()
+                ? static_cast<std::size_t>(distToMax) + 1 : std::numeric_limits<std::size_t>::max();
+            const std::size_t toRead = std::min({chunk.size(), toPageEnd, avail});
+            if (!CopyGuestBytesPreservingErrno(chunk.data(), reinterpret_cast<const void*>(current), toRead)) {
                 return nullptr;
             }
-            const auto* nul = static_cast<const char*>(std::memchr(scratch.data(), '\0', toPageEnd));
-            const std::size_t pieceLength = nul != nullptr ? static_cast<std::size_t>(nul - scratch.data()) : toPageEnd;
+            const auto* nul = static_cast<const char*>(std::memchr(chunk.data(), '\0', toRead));
+            const std::size_t pieceLength = nul != nullptr ? static_cast<std::size_t>(nul - chunk.data()) : toRead;
             const std::size_t previousSize = window.size();
             window.resize(previousSize + pieceLength);
             for (std::size_t index = 0; index < pieceLength; ++index) {
-                window[previousSize + index] =
-                    static_cast<char>(FoldCase(static_cast<unsigned char>(scratch[index]), FnmCasefold));
+                window[previousSize + index] = static_cast<char>(kFoldLowerTable[static_cast<unsigned char>(chunk[index])]);
             }
             if (window.size() >= needleSize) {
                 const std::size_t found = window.find(foldedNeedle, searchOffset);
@@ -362,8 +466,8 @@ char* APS5_VABI strcasestr_nid_postfix(const char* text, const char* needle) {
                 }
             }
             if (nul != nullptr) return nullptr;
-            if (readOffset > std::numeric_limits<std::size_t>::max() - toPageEnd) return nullptr;
-            readOffset += toPageEnd;
+            if (readOffset > std::numeric_limits<std::size_t>::max() - toRead) return nullptr;
+            readOffset += toRead;
         }
     } catch (const std::bad_alloc&) {
         return nullptr;
@@ -437,14 +541,20 @@ int APS5_VABI clock_gettime_np(int clockId, KernelTimespec* tp) {
     return clock_gettime_nid_postfix(clockId, tp);
 }
 
-int APS5_VABI getenv_np(const char* name, char* buffer, std::size_t size) {
+int GetenvNp_nid_no_patch(const char* name, char* buffer, std::size_t size) {
     if (!name || !buffer)
         throw std::invalid_argument("getenv_np requires a name and a buffer");
-    std::string nameCopy;
-    if (!ReadGuestCString(name, nameCopy))
+    std::array<char, 256> nameStack;
+    std::string nameHeap;
+    std::size_t nameLen = 0;
+    bool nameOnHeap = false;
+    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, false, nameStack, nameLen, nameHeap, nameOnHeap))
         throw std::invalid_argument("getenv_np requires a readable name");
+    const char* namePtr = nameOnHeap ? nameHeap.c_str() : nameStack.data();
     std::string moduleValue;
-    const char* value = LookupModuleEnv(nameCopy, moduleValue) ? moduleValue.c_str() : getenv_nid_postfix(nameCopy.c_str());
+    const char* value = LookupModuleEnv(std::string_view(namePtr, nameLen), moduleValue)
+        ? moduleValue.c_str()
+        : getenv_nid_postfix(namePtr);
     if (!value)
         return -1;
     const std::size_t length = std::strlen(value);
@@ -455,6 +565,10 @@ int APS5_VABI getenv_np(const char* name, char* buffer, std::size_t size) {
     errno = savedErrno;
     if (!copied) throw std::invalid_argument("getenv_np requires a writable buffer");
     return 0;
+}
+
+int APS5_VABI getenv_np(const char* name, char* buffer, std::size_t size) {
+    return GetenvNp_nid_no_patch(name, buffer, size);
 }
 
 APS5_EXPORT("dt8ermYp-Wc", scePosixForWebKit_gethostbyname_r);
@@ -493,7 +607,8 @@ void* APS5_VABI mmap_np(void* address, std::size_t length, int protection, int f
                                     length, protection, flags, descriptor, offset);
     if (mapped == reinterpret_cast<void*>(-1)) {
         if (*__error_nid_postfix() == PosixEnomem) {
-            NotImplemented_nid_no_patch(__func__);
+            sceKernelDebugRaiseException(static_cast<int>(0xa0020405u), 0);
+            *__error_nid_postfix() = PosixEnomem;
         }
         return mapped;
     }
@@ -512,10 +627,10 @@ int APS5_VABI msetname(void* address, std::size_t length, const char* name) {
 }
 
 int APS5_VABI pthread_setschedparam_np(Pthread thread, int policy, const KernelSchedParam* param) {
-    if (policy == 2) {
-        NotImplemented_nid_no_patch(__func__);
-    }
-    return pthread_setschedparam_nid_postfix(thread, policy, param);
+    if (policy != 2) return pthread_setschedparam_nid_postfix(thread, policy, param);
+    KernelSchedParam requested{};
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return PosixEfault;
+    return pthread_setprio_nid_postfix(thread, requested.sched_priority);
 }
 
 int APS5_VABI setenv_np(const char* name, const char* value, int overwrite) {
@@ -523,23 +638,29 @@ int APS5_VABI setenv_np(const char* name, const char* value, int overwrite) {
         *__error_nid_postfix() = PosixEinval;
         return -1;
     }
-    std::string nameCopy;
+    std::array<char, 256> nameStack;
+    std::string nameHeap;
+    std::size_t nameLen = 0;
+    bool nameOnHeap = false;
     std::string valueCopy;
-    if (!ReadGuestCString(name, nameCopy) || !ReadGuestCString(value, valueCopy)) {
+    if (!ReadGuestStringBuffered(name, MaxEnvStringLength, false, nameStack, nameLen, nameHeap, nameOnHeap) ||
+        !ReadGuestCString(value, valueCopy)) {
         throw std::invalid_argument("setenv_np: unreadable name or value");
     }
+    const std::string_view nameView(nameOnHeap ? nameHeap.c_str() : nameStack.data(), nameLen);
     std::lock_guard lock(ModuleEnvMutex());
     for (auto& entry : ModuleEnvTable()) {
-        if (entry.used && entry.name == nameCopy) {
+        if (entry.used && entry.name == nameView) {
             if (overwrite != 0) entry.value = std::move(valueCopy);
             return 0;
         }
     }
     for (auto& entry : ModuleEnvTable()) {
         if (!entry.used) {
-            entry.used = true;
-            entry.name = std::move(nameCopy);
+            if (nameOnHeap) entry.name = std::move(nameHeap);
+            else entry.name.assign(nameView.data(), nameView.size());
             entry.value = std::move(valueCopy);
+            entry.used = true;
             return 0;
         }
     }

@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/System/include/ThermalSensors.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include <algorithm>
@@ -59,6 +60,8 @@ std::atomic<std::uint32_t> currentPage{0};
 std::atomic<std::uint64_t> gpuTotal{0};
 std::atomic<std::uint64_t> driverTotal{0};
 std::atomic<std::uint64_t> pipelineTotal{0};
+std::atomic<std::uint64_t> drawPacketTotal{0};
+std::atomic<std::uint64_t> dispatchPacketTotal{0};
 std::atomic<OverlayDriverCounters (*)()> driverCounters{nullptr};
 
 struct PacketCounterRegistry {
@@ -176,6 +179,18 @@ void PerformanceCounters::AddDriverNanoseconds(std::uint64_t nanoseconds) {
 
 void PerformanceCounters::CountPipeline() {
     pipelineTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceCounters::AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds) {
+    (draw ? drawPacketTotal : dispatchPacketTotal).fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DrawPacketNanoseconds() {
+    return drawPacketTotal.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DispatchPacketNanoseconds() {
+    return dispatchPacketTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PerformanceCounters::GpuNanoseconds() {
@@ -455,6 +470,7 @@ OverlayContent ComposeOverlay(const OverlayStatistics& statistics, bool gpu, boo
     const auto latest = statistics.Latest();
     if (latest.draws != 0 || latest.dispatches != 0) content.below.push_back("DRAWS: " + FormatOverlayCount(statistics.DrawsPerFrame()) + "  DISPATCH: " + FormatOverlayCount(statistics.DispatchesPerFrame()));
     if (latest.pipelines != 0) content.below.push_back("SHADERS: " + FormatOverlayCount(static_cast<double>(statistics.PipelinesInWindow())) + "  TOTAL: " + FormatOverlayCount(static_cast<double>(latest.pipelines)));
+    if (details.cpuCelsius) content.below.push_back("CPU: " + std::to_string(*details.cpuCelsius) + " C");
     if (details.vram) content.below.push_back("VRAM: " + FormatOverlayGigabytes(details.vram->used) + "/" + FormatOverlayGigabytes(details.vram->budget) + " GB");
     if (details.ram) content.below.push_back("RAM: " + FormatOverlayGigabytes(*details.ram) + " GB");
     if (details.display.width != 0 && details.display.height != 0 && details.window.width != 0 && details.window.height != 0) {
@@ -610,13 +626,18 @@ bool OverlaySampleDue(std::optional<OverlayStatistics::Clock::time_point> sample
     return !sampledAt || now - *sampledAt >= std::chrono::seconds(1);
 }
 
+std::optional<int> ReadOverlayCpuCelsius() {
+    int celsius[3] = {-1, -1, -1};
+    ReadThermalSensors_nid_no_patch("/sys/class", celsius);
+    if (celsius[0] < 0) return std::nullopt;
+    return celsius[0];
+}
+
 std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
     const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
     if (!heap) return std::nullopt;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-    context.memoryProperties2(context.physical, &properties);
+    const auto reported = context.ReportedBudget();
     if (reported.heapBudget[*heap] == 0) return std::nullopt;
     return OverlayMemory{reported.heapUsage[*heap], reported.heapBudget[*heap]};
 }
@@ -923,6 +944,7 @@ void PerformanceOverlay::NotePresent(OverlayStatistics::Clock::time_point at, Vk
     if (OverlaySampleDue(sampledAt, at)) {
         details.vram = ReadVramBudget(context);
         details.ram = ReadProcessPrivateBytes();
+        details.cpuCelsius = ReadOverlayCpuCelsius();
         sampledAt = at;
     }
     details.display = display;

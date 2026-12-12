@@ -2,19 +2,24 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/Submission.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GcnPackets.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionCapture.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadPriority.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
 #include "ThreadOwned.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,9 +35,40 @@ namespace AgcDriver::DriverDetail {
 
 namespace {
 
-void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words) {
-    if (submission.commands.size() - start != words || !std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), target)) return;
-    submission.indirectSegments.push_back({start, target, words});
+bool pendingWriteOver(const std::uint32_t* target, std::size_t words) {
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    const auto bytes = words * sizeof(std::uint32_t);
+    return Graphics::Recorder::SnapshotWriteOverlaps(address, bytes) || (DrawPipeline::Active() && DrawPipeline::Queue0().Busy() && DrawPipeline::Queue0().Overlaps(address, bytes));
+}
+
+struct SegmentCopyStart {
+    std::uint64_t generation;
+    bool underWrite;
+    std::size_t lowered;
+    std::size_t segments;
+    std::shared_ptr<const std::vector<std::uint32_t>> source;
+};
+
+SegmentCopyStart startSegmentCopy(const Submission& submission, const std::uint32_t* target, std::size_t words) {
+    SegmentCopyStart copied{GuestMemory::TrackerGeneration(), pendingWriteOver(target, words), submission.loweredPackets, submission.indirectSegments.size(), nullptr};
+    if (ShaderRecompiler::GcnGuestShaders()) copied.source = std::make_shared<const std::vector<std::uint32_t>>(target, target + words);
+    return copied;
+}
+
+bool lowerGcnPacket(Submission& submission, std::span<const std::uint32_t> packet) {
+    if (!ShaderRecompiler::GcnGuestShaders() || Pm4::Predicated(packet[0])) return false;
+    if (((packet[0] >> 8u) & 0xffu) == GcnPackets::OpReleaseMem && (packet.size() != 7 || Pm4::GcnReleaseRunsAsWritten(packet))) return false;
+    if (!GcnPackets::Lower(submission.commands, packet)) return false;
+    ++submission.loweredPackets;
+    return true;
+}
+
+void noteIndirectSegment(Submission& submission, std::size_t start, const std::uint32_t* target, std::size_t words, const SegmentCopyStart& copied) {
+    const auto* copiedFrom = copied.source != nullptr ? copied.source->data() : target;
+    const bool same = submission.commands.size() - start == words && std::equal(submission.commands.begin() + static_cast<std::ptrdiff_t>(start), submission.commands.end(), copiedFrom);
+    const bool lowered = !same && copied.source != nullptr && submission.loweredPackets != copied.lowered;
+    if (!same && !lowered) return;
+    submission.indirectSegments.insert(submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(copied.segments), Submission::IndirectSegment{start, target, words, nullptr, copied.generation, copied.underWrite || pendingWriteOver(target, words), submission.commands.size() - start, lowered ? copied.source : nullptr});
 }
 
 void collectLabelDwords(std::span<const std::uint32_t> packet, std::set<std::uint64_t>& dwords) {
@@ -139,6 +175,23 @@ bool EopRelease(std::span<const std::uint32_t> words) {
     return words.size() >= 8 && (words[0] >> 30u) == 3u && Pm4::PacketWords(words[0]) == 8u && ((words[0] >> 8u) & 0xffu) == 0x49u && ((words[2] >> 24u) & 7u) == 2u;
 }
 
+bool ScannedPacket(std::uint32_t header, std::uint32_t opcode) {
+    return header == FlipPacketHeader || header == RenderingWaitPacketHeader || opcode == 0x49u || opcode == 0x37u || opcode == 0x3cu || opcode == 0x93u;
+}
+
+template<typename TAction>
+void ScanPackets(const Submission& submission, TAction&& action) {
+    if (!submission.scanAll) {
+        for (const auto cursor : submission.scanCursors) {
+            if (!action(cursor)) return;
+        }
+        return;
+    }
+    for (std::size_t cursor = 0; cursor < submission.commands.size(); cursor += Pm4::PacketWords(submission.commands[cursor])) {
+        if (!action(cursor)) return;
+    }
+}
+
 }
 
 std::uint64_t Driver::FlipSubmissions() const {
@@ -154,6 +207,21 @@ std::deque<const std::uint32_t*>& Driver::releasedTails() {
     return HostThreadLocal<std::deque<const std::uint32_t*>, ReleasedTailsStorage>();
 }
 
+void Driver::copyRewindTail(Submission& tail, const std::uint32_t* guest, std::size_t words, std::span<const Submission::RewindReturn> returns) {
+    tail.rewindTail = nullptr;
+    tail.rewindWords = 0;
+    tail.rewindReturns.clear();
+    copyCommands(tail, guest, words);
+    std::size_t next = 0;
+    std::size_t budget = std::size_t{1} << 26u;
+    while (tail.rewindTail == nullptr && next < returns.size()) {
+        const auto& resume = returns[next++];
+        copySegment(tail, resume.words->data(), resume.words->size(), budget, 0, resume.origin);
+    }
+    tail.rewindReturns.insert(tail.rewindReturns.end(), returns.begin() + static_cast<std::ptrdiff_t>(next), returns.end());
+    std::ranges::stable_sort(tail.indirectSegments, {}, &Submission::IndirectSegment::start);
+}
+
 void Driver::noteReleasedTails(const Submission& submission) {
     auto& released = releasedTails();
     released.clear();
@@ -161,46 +229,70 @@ void Driver::noteReleasedTails(const Submission& submission) {
     auto& scratch = ShaderRecompiler::ThreadOwned(scratchSlot);
     const std::uint32_t* tail = submission.rewindTail;
     std::size_t words = submission.rewindWords;
+    auto returns = submission.rewindReturns;
     for (std::size_t chunk = 0; chunk < 256 && tail != nullptr; ++chunk) {
         if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(tail - 1)).load(std::memory_order_acquire) & 0x80000000u) == 0) break;
         released.push_back(tail - 1);
         scratch.rewindTail = nullptr;
         scratch.rewindWords = 0;
         try {
-            copyCommands(scratch, tail, words);
+            copyRewindTail(scratch, tail, words, returns);
         } catch (const std::exception&) {
             break;
         }
         tail = scratch.rewindTail;
         words = scratch.rewindWords;
+        returns = std::move(scratch.rewindReturns);
     }
 }
 
 void Driver::copyCommands(Submission& submission, const std::uint32_t* guest, std::size_t words) {
     submission.commands.clear();
     submission.conditionalEnds.clear();
+    submission.scanCursors.clear();
+    submission.scanAll = false;
     submission.indirectSegments.clear();
     std::size_t budget = std::size_t{1} << 26u;
+    if (words <= budget) submission.commands.reserve(std::min<std::size_t>(words, std::size_t{1} << 14u));
     copySegment(submission, guest, words, budget, 0);
-    std::ranges::sort(submission.indirectSegments, {}, &Submission::IndirectSegment::start);
+    std::ranges::stable_sort(submission.indirectSegments, {}, &Submission::IndirectSegment::start);
 }
 
-bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth) {
+bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t* origin) {
     require(depth < MaximumSegmentDepth, "command buffer jumps nest too deeply (a jump loop?)");
+    const std::uint32_t* markGuest = guest;
+    std::size_t markWords = words;
+    std::size_t sinceMark = 0;
+    std::size_t markSpan = 1;
     for (;;) {
         const std::uint32_t* chained = nullptr;
         std::size_t chainedWords = 0;
-        if (copyLink(submission, guest, words, budget, depth, chained, chainedWords)) return true;
+        if (copyLink(submission, guest, words, budget, depth, chained, chainedWords, origin)) return true;
         if (chained == nullptr) return false;
         guest = chained;
         words = chainedWords;
+        origin = nullptr;
+        require(guest != markGuest || words != markWords, "a chained indirect buffer leads back to a buffer of its own chain (a jump loop)");
+        if (++sinceMark == markSpan) {
+            markGuest = guest;
+            markWords = words;
+            sinceMark = 0;
+            markSpan *= 2;
+        }
     }
 }
 
-bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords) {
+bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin) {
     require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
     budget -= words;
     std::vector<std::pair<std::size_t, std::size_t>> guarded;
+    const auto noteScanned = [&](std::size_t index, std::uint32_t header, std::uint32_t opcode) {
+        if (!ScannedPacket(header, opcode)) return;
+        if (submission.scanCursors.empty()) submission.scanCursors.reserve(8);
+        submission.scanCursors.push_back(index);
+    };
+    const bool gcnGuest = ShaderRecompiler::GcnGuestShaders();
+    const auto gcnLowered = [gcnGuest](std::uint32_t opcode) { return gcnGuest && GcnPackets::Lowers(opcode); };
     const auto reach = [&](std::size_t cursor, std::size_t next) {
         std::erase_if(guarded, [&](const auto& range) {
             if (range.first != cursor) return false;
@@ -208,6 +300,10 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             return true;
         });
         for (const auto& range : guarded) require(range.first >= next, "conditional execution range ends inside a packet");
+    };
+    const std::uint32_t* source = origin != nullptr ? origin : guest;
+    const auto resumeAfter = [&](std::size_t next) {
+        if (next < words) submission.rewindReturns.push_back({std::make_shared<const std::vector<std::uint32_t>>(guest + next, guest + words), source + next});
     };
     for (std::size_t cursor = 0; cursor < words;) {
         const auto header = guest[cursor];
@@ -219,6 +315,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
         }
         const auto count = (header & 0xc0000000u) == 0xc0000000u ? Pm4::PacketWords(header) : words - cursor;
         if ((header & 0xc0000000u) != 0xc0000000u || count > words - cursor) {
+            submission.scanAll = true;
             submission.commands.insert(submission.commands.end(), guest + cursor, guest + words);
             return false;
         }
@@ -234,11 +331,12 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             if (targetWords != 0) {
                 GuestMemory::CheckRange(target, targetWords * sizeof(std::uint32_t), alignof(std::uint32_t));
                 const auto start = submission.commands.size();
-                if (copySegment(submission, target, targetWords, budget, depth + 1)) {
+                const auto copied = startSegmentCopy(submission, target, targetWords);
+                if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
                     require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
                     return true;
                 }
-                noteIndirectSegment(submission, start, target, targetWords);
+                noteIndirectSegment(submission, start, target, targetWords, copied);
                 if (guarded.empty()) return false;
             }
             cursor += count;
@@ -270,12 +368,35 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
                 return false;
             }
             const auto start = submission.commands.size();
-            if (copySegment(submission, target, targetWords, budget, depth + 1)) {
+            const auto copied = startSegmentCopy(submission, target, targetWords);
+            if (copySegment(submission, copied.source != nullptr ? copied.source->data() : target, targetWords, budget, depth + 1, target)) {
                 require(guarded.empty(), "a REWIND inside a conditional execution range is not implemented");
+                resumeAfter(cursor + count);
                 return true;
             }
-            noteIndirectSegment(submission, start, target, targetWords);
+            noteIndirectSegment(submission, start, target, targetWords, copied);
             cursor += count;
+            continue;
+        }
+        if (opcode != 0x22u && opcode != 0x59u && guarded.empty() && !gcnLowered(opcode)) {
+            const auto first = submission.commands.size();
+            auto end = cursor + count;
+            noteScanned(first, header, opcode);
+            while (end < words) {
+                const auto next = guest[end];
+                if (Pm4::FillerPacket(next)) {
+                    ++end;
+                    continue;
+                }
+                if ((next & 0xc0000000u) != 0xc0000000u) break;
+                const auto nextCount = Pm4::PacketWords(next);
+                const auto nextOpcode = (next >> 8u) & 0xffu;
+                if (nextCount > words - end || nextOpcode == 0x3fu || nextOpcode == 0x22u || nextOpcode == 0x59u || gcnLowered(nextOpcode)) break;
+                noteScanned(first + (end - cursor), next, nextOpcode);
+                end += nextCount;
+            }
+            submission.commands.insert(submission.commands.end(), guest + cursor, guest + end);
+            cursor = end;
             continue;
         }
         if (opcode == 0x59u) {
@@ -284,12 +405,17 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
             submission.commands.push_back(header);
             submission.commands.push_back(std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(guest + cursor + 1)).load(std::memory_order_acquire));
             cursor += count;
-            submission.rewindTail = guest + cursor;
+            submission.rewindTail = source + cursor;
             submission.rewindWords = words - cursor;
             return true;
         }
         if (opcode == 0x22u && count == 5) guarded.emplace_back(cursor + count + Pm4::ConditionalWords(std::span(guest + cursor, count)), submission.commands.size());
-        submission.commands.insert(submission.commands.end(), guest + cursor, guest + cursor + count);
+        if (const auto at = submission.commands.size(); lowerGcnPacket(submission, std::span(guest + cursor, count))) {
+            for (auto next = at; next < submission.commands.size(); next += Pm4::PacketWords(submission.commands[next])) noteScanned(next, submission.commands[next], (submission.commands[next] >> 8u) & 0xffu);
+        } else {
+            noteScanned(at, header, opcode);
+            submission.commands.insert(submission.commands.end(), guest + cursor, guest + cursor + count);
+        }
         cursor += count;
     }
     reach(words, words);
@@ -308,13 +434,14 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         const auto* recorder = Graphics::Recorder::Active();
         return recorder != nullptr && recorder->PendingWriterSerial(address, bytes) != 0;
     }();
-    if (!pipelineWrites && !finisherWrites && !recordedWrites) return false;
-    if (pipelineWrites) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f);
+    if (!pipelineWrites && !finisherWrites && !recordedWrites && !segment.copiedUnderWrite && !GuestMemory::DriverStoredOver(address, bytes, segment.copiedAt)) return false;
+    if (pipelineWrites) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_written");
     if (finisherWrites) DrawFinisher::Get().Drain();
     std::vector<std::uint32_t> words(segment.words);
     GuestMemory::Read(address, std::as_writable_bytes(std::span(words)), alignof(std::uint32_t));
-    const auto end = segment.start + segment.words;
-    if (std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
+    const auto copiedWords = segment.copiedWords;
+    const auto end = segment.start + copiedWords;
+    if (segment.source != nullptr ? std::ranges::equal(words, *segment.source) : std::equal(words.begin(), words.end(), submission.commands.begin() + static_cast<std::ptrdiff_t>(segment.start))) return false;
     Submission expanded{};
     expanded.queue = submission.queue;
     std::size_t budget = std::size_t{1} << 26u;
@@ -345,18 +472,18 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
             expanded.renderingWaits.emplace(cursor, prepared->second);
         }
     }
-    if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f);
+    if (DrawPipeline::Active() && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x3f, "indirect_buffer_changed");
     if (DrawFinisher::Busy()) DrawFinisher::Get().Drain();
-    const auto delta = static_cast<std::ptrdiff_t>(expanded.commands.size()) - static_cast<std::ptrdiff_t>(segment.words);
+    const auto delta = static_cast<std::ptrdiff_t>(expanded.commands.size()) - static_cast<std::ptrdiff_t>(copiedWords);
     const auto moved = [&](std::size_t cursor) { return cursor >= end ? static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cursor) + delta) : cursor; };
     auto& commands = submission.commands;
     commands.erase(commands.begin() + static_cast<std::ptrdiff_t>(segment.start), commands.begin() + static_cast<std::ptrdiff_t>(end));
     commands.insert(commands.begin() + static_cast<std::ptrdiff_t>(segment.start), expanded.commands.begin(), expanded.commands.end());
+    submission.scanAll = true;
     shiftKeys(submission.flips, segment.start, end, delta);
     shiftKeys(submission.renderingWaits, segment.start, end, delta);
     for (auto& [cursor, wait] : expanded.renderingWaits) submission.renderingWaits.emplace(segment.start + cursor, std::move(wait));
-    shiftKeys(submission.registerLists, segment.start, end, delta);
-    for (auto& [cursor, list] : expanded.registerLists) submission.registerLists.emplace(segment.start + cursor, std::move(list));
+    submission.registerLists.replace(segment.start, end, delta, std::move(expanded.registerLists));
     std::map<std::size_t, std::size_t> ends;
     for (const auto& [begin, rangeEnd] : submission.conditionalEnds) {
         if (!inside(begin)) ends.emplace(moved(begin), moved(rangeEnd));
@@ -369,9 +496,12 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
     }
     submission.heldAtSubmit = std::move(held);
     std::vector<Submission::IndirectSegment> segments(submission.indirectSegments.begin(), submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index));
-    for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, segment.waits});
-    for (auto later = submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index) + 1; later != submission.indirectSegments.end(); ++later) segments.push_back({moved(later->start), later->target, later->words, later->waits});
-    std::ranges::sort(segments, {}, &Submission::IndirectSegment::start);
+    for (auto& outer : segments) outer.copiedWords = moved(outer.start + outer.copiedWords) - outer.start;
+    for (const auto& nested : expanded.indirectSegments) segments.push_back({segment.start + nested.start, nested.target, nested.words, segment.waits, 0, false, nested.copiedWords, nested.source});
+    for (auto later = submission.indirectSegments.begin() + static_cast<std::ptrdiff_t>(index) + 1; later != submission.indirectSegments.end(); ++later) {
+        if (!inside(later->start)) segments.push_back({moved(later->start), later->target, later->words, later->waits, 0, false, later->copiedWords, later->source});
+    }
+    std::ranges::stable_sort(segments, {}, &Submission::IndirectSegment::start);
     submission.indirectSegments = std::move(segments);
     std::set<std::uint64_t> written;
     for (std::size_t cursor = 0; cursor < expanded.commands.size(); cursor += Pm4::FillerPacket(expanded.commands[cursor]) ? 1u : Pm4::PacketWords(expanded.commands[cursor])) {
@@ -389,11 +519,16 @@ bool Driver::refreshIndirectSegment(Submission& submission, std::size_t index) {
         std::erase_if(submission.heldAtSubmit, [&](std::size_t cursor) { return cursor >= after && awaitsAny(submission.commands, cursor, written); });
         for (auto& later : worker.pending) std::erase_if(later.heldAtSubmit, [&](std::size_t cursor) { return awaitsAny(later.commands, cursor, written); });
     }
+    if (QueueCensusEnabled()) {
+        noteCensusCommands(submission);
+        std::lock_guard lock(mutex);
+        workers.at(submission.queue).census = censusSegment(submission);
+    }
     clearResolvedAhead();
     return true;
 }
 
-ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands, const std::map<std::size_t, std::vector<std::uint32_t>>& registerLists) {
+ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands, const RegisterLists& registerLists) {
     constexpr std::array<std::uint32_t, 7> programRegisters{0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u, 0x20cu};
     std::array<std::uint32_t, programRegisters.size() * 2> values{};
     std::array<bool, programRegisters.size() * 2> written{};
@@ -430,13 +565,13 @@ ReferencedProgramScan ReferencedPrograms(std::span<const std::uint32_t> commands
             const auto offset = packet[1] & ~0x70000000u;
             for (std::size_t i = 2; i < words; ++i) write(offset + static_cast<std::uint32_t>(i - 2), packet[i], conditional);
         } else if (opcode == 0x63u) {
-            const auto list = registerLists.find(cursor);
-            if (list == registerLists.end()) continue;
-            if (!Pm4::IndirectRegistersValid(list->second)) {
+            const auto* list = registerLists.find(cursor);
+            if (list == nullptr) continue;
+            if (!Pm4::IndirectRegistersValid(*list)) {
                 scan.complete = false;
                 continue;
             }
-            for (std::size_t i = 0; i + 1 < list->second.size(); i += 2) write(list->second[i] & ~0x70000000u, list->second[i + 1], conditional);
+            for (std::size_t i = 0; i + 1 < list->size(); i += 2) write((*list)[i] & ~0x70000000u, (*list)[i + 1], conditional);
         }
     }
     for (std::size_t slot = 0; slot < written.size(); slot += 2) {
@@ -453,7 +588,7 @@ void Driver::readRegisterLists(Submission& submission) {
         const auto header = submission.commands[cursor];
         if ((header >> 30u) != 3u || !Pm4::IndirectRegisterOpcode((header >> 8u) & 0xffu)) continue;
         try {
-            submission.registerLists.emplace(cursor, Pm4::ReadIndirectRegisters(std::span<const std::uint32_t>(submission.commands).subspan(cursor, Pm4::PacketWords(header))));
+            submission.registerLists.append(cursor, Pm4::ReadIndirectRegisters(std::span<const std::uint32_t>(submission.commands).subspan(cursor, Pm4::PacketWords(header))));
         } catch (const std::exception& error) {
             throw std::runtime_error("AGC driver: " + Pm4::Name(header) + " at DWORD " + std::to_string(cursor) + ": " + error.what());
         }
@@ -461,8 +596,8 @@ void Driver::readRegisterLists(Submission& submission) {
 }
 
 void Driver::waitForFlipRoom(const Submission& submission) {
-    for (std::size_t cursor = 0; cursor < submission.commands.size(); cursor += Pm4::PacketWords(submission.commands[cursor])) {
-        if (submission.commands[cursor] != FlipPacketHeader) continue;
+    ScanPackets(submission, [&](std::size_t cursor) {
+        if (submission.commands[cursor] != FlipPacketHeader) return true;
         std::shared_ptr<IVideoOutput> output;
         {
             std::lock_guard lock(mutex);
@@ -471,30 +606,87 @@ void Driver::waitForFlipRoom(const Submission& submission) {
             output = found->second;
         }
         output->WaitForFlipRoom();
-    }
+        return true;
+    });
 }
 
 bool Driver::awaitsTitle(std::uint64_t awaited) const {
     return runningWorkers.load(std::memory_order_acquire) == 0 && orderHolders.load(std::memory_order_acquire) == 0 && !completionsPending() && !Graphics::Recorder::SnapshotWriteOverlaps(awaited, 4);
 }
 
-bool Driver::stillAwaited(const AwaitedSlot& slot, std::uint64_t awaited) {
-    const auto shape = slot.shape.load(std::memory_order_relaxed);
-    if (shape == 0) return (*reinterpret_cast<const volatile std::uint32_t*>(awaited) & Pm4::RewindValid) == 0;
-    const std::uint64_t value = shape >> 32u == 8 ? *reinterpret_cast<const volatile std::uint64_t*>(awaited) : *reinterpret_cast<const volatile std::uint32_t*>(awaited);
-    return !Pm4::WaitCompares(static_cast<std::uint32_t>(shape), slot.reference.load(std::memory_order_relaxed), slot.mask.load(std::memory_order_relaxed), value);
+std::optional<Driver::AwaitedFields> Driver::readAwaited(const AwaitedSlot& slot, std::uint64_t awaited) {
+    const auto generation = slot.generation.load(std::memory_order_acquire);
+    const auto address = slot.address.load(std::memory_order_acquire);
+    if (address == 0 || (awaited != 0 && address != awaited)) return std::nullopt;
+    const auto shape = slot.shape.load(std::memory_order_acquire);
+    const auto reference = slot.reference.load(std::memory_order_acquire);
+    const auto mask = slot.mask.load(std::memory_order_acquire);
+    return AwaitedFields{address, reference, mask, shape, generation};
 }
 
-bool Driver::parkedOnTitle() const {
+bool Driver::awaitedUnchanged(const AwaitedSlot& slot, const AwaitedFields& fields) {
+    return slot.generation.load(std::memory_order_acquire) == fields.generation && slot.address.load(std::memory_order_acquire) == fields.address;
+}
+
+bool Driver::awaitedSatisfied(const AwaitedFields& fields) {
+    const auto bytes = static_cast<std::uint32_t>(fields.shape >> 32u);
+    if (bytes == 0) return (Pm4::LoadLabel(fields.address, 4) & Pm4::RewindValid) != 0;
+    return Pm4::WaitCompares(static_cast<std::uint32_t>(fields.shape), fields.reference, fields.mask, Pm4::LoadLabel(fields.address, bytes == 8 ? 8 : 4));
+}
+
+std::optional<Driver::AwaitedFields> Driver::blockedOn(const AwaitedSlot& slot, std::uint64_t awaited) {
+    const auto fields = readAwaited(slot, awaited);
+    if (!fields) return std::nullopt;
+    const bool satisfied = awaitedSatisfied(*fields);
+    if (!awaitedUnchanged(slot, *fields) || satisfied) return std::nullopt;
+    return fields;
+}
+
+bool Driver::stillAwaited(const AwaitedSlot& slot, std::uint64_t awaited) {
+    return blockedOn(slot, awaited).has_value();
+}
+
+bool Driver::slotsHeldStill(std::span<const HeldSlot> held) const {
+    if (runningWorkers.load(std::memory_order_seq_cst) != 0) return false;
+    return std::all_of(held.begin(), held.end(), [](const HeldSlot& slot) { return awaitedUnchanged(*slot.first, slot.second); });
+}
+
+bool Driver::parkedOnTitle(std::optional<std::uint32_t> releasing) const {
     if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
-    bool parked = false;
+    std::array<HeldSlot, std::tuple_size_v<decltype(awaitedSlots)>> held{};
+    std::size_t count = 0;
     for (const auto& [queue, worker] : workers) {
         const auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
         const auto awaited = slot.address.load(std::memory_order_acquire);
-        if (awaited == 0 ? !worker.pending.empty() : !awaitsTitle(awaited) || !stillAwaited(slot, awaited)) return false;
-        parked = parked || awaited != 0;
+        if (awaited == 0) {
+            if (!worker.pending.empty()) return false;
+            continue;
+        }
+        if (!awaitsTitle(awaited)) return false;
+        const auto fields = releasing == queue ? readAwaited(slot, awaited) : blockedOn(slot, awaited);
+        if (!fields) return false;
+        held[count++] = {&slot, *fields};
     }
-    return parked;
+    return count != 0 && slotsHeldStill(std::span<const HeldSlot>(held.data(), count));
+}
+
+bool Driver::submissionPaced() const {
+    if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
+    const auto q0 = workers.find(0);
+    if (q0 != workers.end()) {
+        if (!q0->second.pending.empty() || queue0Executing != 0) return false;
+    }
+    for (const auto& [queue, worker] : workers) {
+        if (queue == 0) continue;
+        const auto& slot = awaitedSlots[queue - 0x20 + 1];
+        const auto awaited = slot.address.load(std::memory_order_acquire);
+        if (awaited == 0) {
+            if (!worker.pending.empty() || worker.executingWaitFree != 0 || worker.executingWaits) return false;
+        } else {
+            if (!awaitsTitle(awaited) || !stillAwaited(slot, awaited)) return false;
+        }
+    }
+    return true;
 }
 
 void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
@@ -507,17 +699,19 @@ void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
 bool Driver::holdFlipBehindWorker(const Submission& submission, bool cpuFlip) {
     if (submission.queue != 0 || onWorkerThread()) return false;
     bool candidate = false;
-    for (std::size_t cursor = 0; cursor < submission.commands.size() && !candidate; cursor += Pm4::PacketWords(submission.commands[cursor])) {
+    ScanPackets(submission, [&](std::size_t cursor) {
         const auto words = std::span(submission.commands).subspan(cursor);
         candidate = words[0] == FlipPacketHeader || EopRelease(words);
-    }
+        return !candidate;
+    });
     if (!candidate) return false;
     std::unique_lock lock(mutex);
     bool flips = false;
-    for (std::size_t cursor = 0; cursor < submission.commands.size() && !flips; cursor += Pm4::PacketWords(submission.commands[cursor])) {
+    ScanPackets(submission, [&](std::size_t cursor) {
         const auto words = std::span(submission.commands).subspan(cursor);
         flips = words[0] == FlipPacketHeader || (EopRelease(words) && eopFlips.contains(words[7]));
-    }
+        return !flips;
+    });
     if (!flips) return false;
     flipHolders.fetch_add(1, std::memory_order_acq_rel);
     changed.wait(lock, [&] { return failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || flipsAhead.load(std::memory_order_acquire) == 0 || queue0AwaitsTitle.load(std::memory_order_acquire); });
@@ -614,7 +808,7 @@ void Driver::reserveOutputs(Submission& submission) {
         segment.waits = std::move(waits);
     };
     std::size_t nextSegment = 0;
-    for (std::size_t cursor = 0; cursor < submission.commands.size();) {
+    ScanPackets(submission, [&](std::size_t cursor) {
         while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start <= cursor) prepare(submission.indirectSegments[nextSegment++]);
         const auto* words = submission.commands.data() + cursor;
         if (words[0] == RenderingWaitPacketHeader) {
@@ -645,8 +839,9 @@ void Driver::reserveOutputs(Submission& submission) {
             submission.flips.emplace(cursor, std::move(request));
             submission.flipHandles.emplace(cursor, words[1]);
         }
-        cursor += Pm4::PacketWords(words[0]);
-    }
+        return true;
+    });
+    while (nextSegment < submission.indirectSegments.size() && submission.indirectSegments[nextSegment].start < submission.commands.size()) prepare(submission.indirectSegments[nextSegment++]);
     for (const auto token : eopTokens) eopFlips.erase(token);
 }
 
@@ -683,8 +878,8 @@ std::vector<std::uint64_t> BoundGraphicsPrograms(const Submission& submission) {
         if (!Pm4::FillerPacket(header) && opcode == 0x76 && count > 2 && !Pm4::IsTagMarker(packet)) {
             for (std::size_t index = 2; index < count; ++index) note((packet[1] & ~0x70000000u) + static_cast<std::uint32_t>(index - 2), packet[index]);
         } else if (!Pm4::FillerPacket(header) && opcode == 0x63) {
-            if (const auto found = submission.registerLists.find(cursor); found != submission.registerLists.end()) {
-                for (std::size_t index = 0; index + 1 < found->second.size(); index += 2) note(found->second[index] & ~0x70000000u, found->second[index + 1]);
+            if (const auto* found = submission.registerLists.find(cursor); found != nullptr) {
+                for (std::size_t index = 0; index + 1 < found->size(); index += 2) note((*found)[index] & ~0x70000000u, (*found)[index + 1]);
             }
         }
         flush();
@@ -703,6 +898,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (ring) PrepareSubmissionRing(stalled.queue);
     std::atomic_ref<std::uint32_t> control(*const_cast<std::uint32_t*>(stalled.rewindTail - 1));
     if ((control.load(std::memory_order_acquire) & Pm4::RewindValid) == 0) {
+        noteRewindWaitFields(stalled.queue);
         noteWaitBlocked(stalled.queue, reinterpret_cast<std::uint64_t>(stalled.rewindTail - 1), true);
         struct BlockedWait {
             Driver& driver;
@@ -718,6 +914,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
             if (stalled.queue == 0 && completionsPending()) reapCompletionLabels();
             PollSleep();
         }
+        if (auto* const recorder = FrameRecorder::Active()) recorder->RewindReleased(stalled.queue);
     }
     Submission tail{};
     tail.queue = stalled.queue;
@@ -730,11 +927,21 @@ void Driver::executeRewindTail(const Submission& stalled) {
         released.clear();
         tail.enqueuedAt = std::chrono::steady_clock::now();
     }
-    copyCommands(tail, stalled.rewindTail, stalled.rewindWords);
+    copyRewindTail(tail, stalled.rewindTail, stalled.rewindWords, stalled.rewindReturns);
     noteTailRead(stalled.rewindTail, tail.queue, tail.rewindTail);
     if (APS5_ENABLE_TIMING_LOG) tail.copiedAt = std::chrono::steady_clock::now();
     validate(tail, stalled.rewindTail);
     readRegisterLists(tail);
+    noteCensusCommands(tail);
+    const auto ledgerHits = LabelLedgerEnabled() ? LedgerScan(tail.commands) : std::vector<LabelLedgerHit>{};
+    std::vector<std::size_t> ledgerFlips;
+    const auto scan = ReferencedPrograms(tail.commands, tail.registerLists);
+    std::shared_ptr<const ShaderRegistry> registry;
+    {
+        std::lock_guard lock(mutex);
+        registry = shaders;
+    }
+    if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(tail));
     if (APS5_ENABLE_TIMING_LOG) tail.validatedAt = std::chrono::steady_clock::now();
     waitForFlipRoom(tail);
@@ -751,6 +958,14 @@ void Driver::executeRewindTail(const Submission& stalled) {
         tail.shaders = shaders;
         tail.serial = stalled.serial;
         tail.received = ++eventSerial;
+        if (QueueCensusEnabled()) {
+            auto& worker = workers.at(tail.queue);
+            worker.executingPacket.store(0, std::memory_order_relaxed);
+            worker.census = censusSegment(tail);
+        }
+        if (LabelLedgerEnabled()) {
+            for (const auto& [offset, flip] : tail.flips) ledgerFlips.push_back(offset);
+        }
         const auto& waiting = workers[tail.queue].pending;
         retiredTakes = waiting.empty() ? tail.received : std::min(tail.received, waiting.front().received);
         if (capture != nullptr) capture->Take(captured, tail.serial, captureTime(), tail.heldAtSubmit);
@@ -759,6 +974,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
     if (APS5_ENABLE_TIMING_LOG) tail.enqueuedAt = tail.dequeuedAt = tail.orderedAt = std::chrono::steady_clock::now();
     timing.Finish();
+    if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
     execute(tail);
 }
@@ -767,6 +983,7 @@ void Driver::SubmitFlip(const FlipInfo& info) {
     const auto argument = static_cast<std::uint64_t>(info.argument);
     std::array<std::uint32_t, FlipPacketWords> words{FlipPacketHeader, info.handle, static_cast<std::uint32_t>(info.index), info.mode, static_cast<std::uint32_t>(argument), static_cast<std::uint32_t>(argument >> 32u)};
     const Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    if (LabelLedgerEnabled()) LedgerFlip("cpu flip submitted handle %u index %d mode %u argument 0x%llx", info.handle, info.index, info.mode, static_cast<unsigned long long>(argument));
     Submit(&packet, 0, true);
 }
 
@@ -776,12 +993,14 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     require(queue == 0 || (queue >= 0x20 && queue < SubmissionQueueEnd), "unsupported compute queue");
     static const bool ring = ReadSubmissionRingSettings();
     if (ring) PrepareSubmissionRing(queue);
+    if (QueueCensusEnabled() || LabelLedgerEnabled()) startQueueCensus();
     static const bool flipsInOrder = std::getenv("APS5_CPU_FLIP_IN_ORDER") != nullptr || std::getenv("APS5_SYNC_FLIP") != nullptr;
-    const bool unorderedFlip = cpuFlip && !flipsInOrder && !APS5_ENABLE_TIMING_LOG && !submitsQueue0();
+    const bool unorderedFlip = cpuFlip && !flipsInOrder && !APS5_ENABLE_TIMING_LOG && !Graphics::AbConfigured() && !submitsQueue0();
     if (queue == 0 && !cpuFlip) submitsQueue0() = true;
     GuestMemory::CheckRange(packet, sizeof(Packet), alignof(Packet));
     const auto descriptor = *packet;
     require(descriptor.flags == 0, "nonzero submission flags are not implemented");
+    SubmitCall call(queue, static_cast<std::size_t>(descriptor.dw_num));
     Submission submission{};
     submission.queue = queue;
     submission.receivedAt = receivedAt;
@@ -797,12 +1016,19 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     if (APS5_ENABLE_TIMING_LOG) submission.copiedAt = std::chrono::steady_clock::now();
     validate(submission, descriptor.addr);
     readRegisterLists(submission);
+    noteCensusCommands(submission);
+    const auto ledgerHits = LabelLedgerEnabled() ? LedgerScan(submission.commands) : std::vector<LabelLedgerHit>{};
+    std::vector<std::size_t> ledgerFlips;
+    std::uint64_t ledgerSerial = 0;
     if (APS5_ENABLE_TIMING_LOG) submission.validatedAt = std::chrono::steady_clock::now();
+    call.Enter(SubmitStage::FlipRoom);
     waitForFlipRoom(submission);
+    call.Enter(SubmitStage::FlipHold);
     const bool holdsWork = holdFlipBehindWorker(submission, cpuFlip);
     std::shared_ptr<FlipWork> earlierFlipWork;
+    call.Enter(SubmitStage::ShaderPreparation);
     const auto scan = ReferencedPrograms(submission.commands, submission.registerLists);
-    if (!scan.complete || submission.rewindTail != nullptr) {
+    if (!scan.complete) {
         AwaitRegistrationPreparation();
     } else {
         std::shared_ptr<const ShaderRegistry> registry;
@@ -812,6 +1038,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         }
         if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
     }
+    call.Enter(SubmitStage::Accepting);
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(submission));
     if (APS5_ENABLE_TIMING_LOG) submission.roomReadyAt = std::chrono::steady_clock::now();
     static const bool trace = std::getenv("APS5_TRACE_GPU") != nullptr;
@@ -839,6 +1066,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
             submission.flips.begin()->second->GpuReady(frame);
             lock.unlock();
             Graphics::NoteHostImportFrame();
+            if (LabelLedgerEnabled()) LedgerFlip("cpu flip accepted out of order: GPU-ready at once");
             return;
         }
         submission.shaders = shaders;
@@ -851,6 +1079,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         submission.enqueuedAt = now;
         if (capture != nullptr) capture->Take(captured, submission.serial, captureTime(), submission.heldAtSubmit);
         if (ring) RecordSubmission(queue, submission.serial, submission.commands, descriptor.addr, false);
+        call.Accepted();
         if (profile) {
             ++costs.submissions;
             costs.validateNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(validated - copied).count());
@@ -867,10 +1096,15 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         }
         if (!submission.flips.empty()) ++flipSubmissionsOfThread();
         if (submission.rewindTail != nullptr) noteTailRead(nullptr, queue, submission.rewindTail);
+        if (LabelLedgerEnabled()) {
+            ledgerSerial = submission.serial;
+            for (const auto& [offset, flip] : submission.flips) ledgerFlips.push_back(offset);
+        }
         enqueue(std::move(submission));
         ++accepted;
     }
     changed.notify_all();
+    if (LabelLedgerEnabled()) LedgerQueued(queue, ledgerSerial, ledgerHits, ledgerFlips, false);
     if (capture != nullptr) writeCaptured(*this, *capture, captured);
     if (progress) {
         PerformanceTimer timing("Driver.SubmitProgress");
@@ -986,26 +1220,26 @@ bool Driver::RewindTailsUnread() {
         const auto [queue, words] = tail;
         if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(words - 1)).load(std::memory_order_acquire) & Pm4::RewindValid) == 0) return false;
         const auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
-        const auto awaited = slot.address.load(std::memory_order_acquire);
-        if (awaited == 0 || awaited == reinterpret_cast<std::uint64_t>(words - 1) || !awaitsTitle(awaited)) return true;
-        const auto shape = slot.shape.load(std::memory_order_relaxed);
-        const auto reference = slot.reference.load(std::memory_order_relaxed);
-        const auto mask = slot.mask.load(std::memory_order_relaxed);
-        if (slot.address.load(std::memory_order_acquire) != awaited) return true;
-        const auto bytes = static_cast<std::uint32_t>(shape >> 32u);
-        if (bytes == 0) return (std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(awaited)).load(std::memory_order_acquire) & Pm4::RewindValid) != 0;
-        std::uint64_t value = 0;
-        std::memcpy(&value, reinterpret_cast<const void*>(awaited), bytes == 8 ? 8 : 4);
-        return Pm4::WaitCompares(static_cast<std::uint32_t>(shape), reference, mask, value);
+        const auto fields = readAwaited(slot, 0);
+        if (!fields || fields->address == reinterpret_cast<std::uint64_t>(words - 1) || !awaitsTitle(fields->address)) return true;
+        const bool satisfied = awaitedSatisfied(*fields);
+        return !awaitedUnchanged(slot, *fields) || satisfied;
     });
 }
 
 void Driver::noteWaitFields(std::uint32_t queue, std::span<const std::uint32_t> packet) {
     const auto fields = Pm4::DecodeWait(packet);
     auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
-    slot.reference.store(fields.reference, std::memory_order_relaxed);
-    slot.mask.store(fields.mask, std::memory_order_relaxed);
-    slot.shape.store(static_cast<std::uint64_t>(fields.function) | static_cast<std::uint64_t>(fields.bytes) << 32u, std::memory_order_relaxed);
+    slot.reference.store(fields.reference, std::memory_order_release);
+    slot.mask.store(fields.mask, std::memory_order_release);
+    slot.shape.store(static_cast<std::uint64_t>(fields.function) | static_cast<std::uint64_t>(fields.bytes) << 32u, std::memory_order_release);
+}
+
+void Driver::noteRewindWaitFields(std::uint32_t queue) {
+    auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
+    slot.reference.store(0, std::memory_order_release);
+    slot.mask.store(0, std::memory_order_release);
+    slot.shape.store(0, std::memory_order_release);
 }
 
 void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool blocked) {
@@ -1013,12 +1247,15 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
     if (!blocked) {
         runningWorkers.fetch_add(1, std::memory_order_seq_cst);
         while (captureHold.load(std::memory_order_seq_cst)) PollSleep();
-        slot.shape.store(0, std::memory_order_relaxed);
+        slot.generation.fetch_add(1, std::memory_order_release);
     }
     slot.address.store(blocked ? awaited : 0, std::memory_order_release);
     if (blocked) {
         if (runningWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            idleEpoch.fetch_add(1, std::memory_order_release);
+            {
+                std::lock_guard lock(mutex);
+                idleEpoch.fetch_add(1, std::memory_order_release);
+            }
             changed.notify_all();
         }
     }
@@ -1067,16 +1304,14 @@ void Driver::noteHeldAtSubmit(Submission& submission, std::size_t cursor) {
     const auto wait = Pm4::DecodeWait(packet);
     const auto address = wait.address;
     const std::size_t bytes = wait.bytes;
-    if (address % 4 != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
+    if (address % bytes != 0 || !GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return;
     const auto worker = workers.find(submission.queue);
     for (std::size_t offset = 0; offset < bytes; offset += 4) {
         const auto dword = address + offset;
         if (std::find(submission.labelWrites.begin(), submission.labelWrites.end(), dword) != submission.labelWrites.end()) return;
         if (worker != workers.end() && worker->second.unfinishedWrites.contains(dword)) return;
     }
-    std::uint64_t value = *reinterpret_cast<const volatile std::uint32_t*>(address);
-    if (bytes == 8) value |= static_cast<std::uint64_t>(*reinterpret_cast<const volatile std::uint32_t*>(address + 4)) << 32u;
-    if (Pm4::WaitComparesValue(packet, value)) submission.heldAtSubmit.insert(cursor);
+    if (Pm4::WaitComparesValue(packet, Pm4::LoadLabel(address, bytes))) submission.heldAtSubmit.insert(cursor);
 }
 
 void Driver::forgetUnfinishedWrites(QueueWorker& worker, const Submission& submission) {

@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "unicode/putil.h"
 #include <cstddef>
 #include <array>
 #include <cstdint>
@@ -13,6 +14,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -158,9 +168,18 @@ void TimeZoneDirectory() {
     Require(std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "/warn");
 
     u_setTimeZoneFilesDirectory_nid_postfix(nullptr, &status);
-    Require(status == 1);
+    Require(status == 0 && std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "");
+    u_setTimeZoneFilesDirectory_nid_postfix("/warn", &status);
+    status = -124;
+    u_setTimeZoneFilesDirectory_nid_postfix(nullptr, &status);
+    Require(status == -124 && std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "");
     status = 0;
-    Require(std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "");
+
+    UErrorCode bundled = U_ZERO_ERROR;
+    u_setTimeZoneFilesDirectory("bundled", &bundled);
+    Require(bundled == U_ZERO_ERROR && std::string(u_getTimeZoneFilesDirectory(&bundled)) == "bundled");
+    u_setTimeZoneFilesDirectory(nullptr, &bundled);
+    Require(bundled == U_ZERO_ERROR && std::string(u_getTimeZoneFilesDirectory(&bundled)) == "");
 
     u_setTimeZoneFilesDirectory_nid_postfix("/first", &status);
     u_setTimeZoneFilesDirectory_nid_postfix("", &status);
@@ -194,6 +213,75 @@ void TimeZoneDirectory() {
 
     RequireThrows([&] { u_getTimeZoneFilesDirectory_nid_postfix(nullptr); });
     RequireThrows([&] { u_setTimeZoneFilesDirectory_nid_postfix("/x", nullptr); });
+}
+
+char* GuardPages(std::size_t& pageSize) {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    pageSize = info.dwPageSize;
+    auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 3 * pageSize, MEM_RESERVE, PAGE_NOACCESS));
+    Require(pages != nullptr && VirtualAlloc(pages, 2 * pageSize, MEM_COMMIT, PAGE_READWRITE) != nullptr);
+#else
+    pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapping = mmap(nullptr, 3 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* pages = static_cast<char*>(mapping);
+    Require(mprotect(pages + 2 * pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    return pages;
+}
+
+void MakeReadOnly(char* page, std::size_t pageSize) {
+#ifdef _WIN32
+    DWORD old = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &old) != 0);
+#else
+    Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+}
+
+void GuestPointers() {
+    std::size_t pageSize = 0;
+    char* pages = GuardPages(pageSize);
+    char* readOnly = pages + pageSize;
+    char* unmapped = pages + 2 * pageSize;
+    std::memcpy(readOnly - 6, "/edge", 6);
+    const char* edge = readOnly - 6;
+    std::memcpy(unmapped - 4, "/str", 4);
+    const char* straddling = unmapped - 4;
+    auto* readOnlyStatus = reinterpret_cast<std::int32_t*>(readOnly);
+    *readOnlyStatus = 0;
+    MakeReadOnly(readOnly, pageSize);
+    auto* unmappedStatus = reinterpret_cast<std::int32_t*>(unmapped);
+    int marker = 0;
+
+    RequireThrows([&] { u_setMutexFunctions_nid_postfix(&marker, nullptr, nullptr, nullptr, nullptr, unmappedStatus); });
+    RequireThrows([&] { u_setAtomicIncDecFunctions_nid_postfix(&marker, nullptr, nullptr, unmappedStatus); });
+    RequireThrows([&] { u_setMutexFunctions_nid_postfix(&marker, nullptr, nullptr, nullptr, nullptr, readOnlyStatus); });
+    RequireThrows([&] { u_setAtomicIncDecFunctions_nid_postfix(&marker, nullptr, nullptr, readOnlyStatus); });
+    Require(*readOnlyStatus == 0);
+
+    std::int32_t status = 0;
+    u_setTimeZoneFilesDirectory_nid_postfix("/keep", &status);
+    Require(status == 0);
+    RequireThrows([&] { u_getTimeZoneFilesDirectory_nid_postfix(unmappedStatus); });
+    RequireThrows([&] { u_setTimeZoneFilesDirectory_nid_postfix("/other", unmappedStatus); });
+    RequireThrows([&] { u_setTimeZoneFilesDirectory_nid_postfix(unmapped, &status); });
+    RequireThrows([&] { u_setTimeZoneFilesDirectory_nid_postfix(straddling, &status); });
+    Require(status == 0 && std::string(u_getTimeZoneFilesDirectory_nid_postfix(readOnlyStatus)) == "/keep");
+    u_setTimeZoneFilesDirectory_nid_postfix(edge, readOnlyStatus);
+    Require(*readOnlyStatus == 0 && std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "/edge");
+    u_setTimeZoneFilesDirectory_nid_postfix(nullptr, readOnlyStatus);
+    Require(*readOnlyStatus == 0 && std::string(u_getTimeZoneFilesDirectory_nid_postfix(&status)) == "");
+
+    u_setDataDirectory_nid_postfix("/data");
+    RequireThrows([&] { u_setDataDirectory_nid_postfix(unmapped); });
+    RequireThrows([&] { u_setDataDirectory_nid_postfix(straddling); });
+    Require(std::string(u_getDataDirectory_nid_postfix()) == "/data");
+    u_setDataDirectory_nid_postfix(edge);
+    Require(std::string(u_getDataDirectory_nid_postfix()) == "/edge");
+    u_setDataDirectory_nid_postfix(nullptr);
 }
 
 void Cleanup() {
@@ -332,6 +420,15 @@ void UprvMemoryWithUserFunctions() {
 
     Require(uprv_calloc_nid_postfix(0, 8) == zero && uprv_calloc_nid_postfix(8, 0) == zero && g_log.allocations == before + 1);
     Require(uprv_calloc_nid_postfix(2, (SIZE_MAX / 2) + 1) == zero && g_log.allocations == before + 1);
+
+    const int releases = g_log.releases;
+    g_log.context = nullptr;
+    uprv_free_nid_postfix(zero);
+    Require(g_log.releases == releases && g_log.context == nullptr);
+    uprv_free_nid_postfix(g_arena);
+    Require(g_log.releases == releases + 1 && g_log.lastRelease == g_arena && g_log.context == &marker);
+    uprv_free_nid_postfix(nullptr);
+    Require(g_log.releases == releases + 2 && g_log.lastRelease == nullptr);
     u_cleanup_nid_postfix();
 
     status = 0;
@@ -356,7 +453,10 @@ void UprvMemoryWithDefaultHeap() {
 
     char* copy = uprv_strdup_nid_postfix("default heap");
     Require(copy != nullptr && std::string(copy) == "default heap");
-    free_nid_postfix(copy);
+    uprv_free_nid_postfix(copy);
+    uprv_free_nid_postfix(uprv_realloc_nid_postfix(uprv_malloc_nid_postfix(8), 64));
+    uprv_free_nid_postfix(zero);
+    uprv_free_nid_postfix(nullptr);
     char* prefix = uprv_strndup_nid_postfix("default heap", 7);
     Require(prefix != nullptr && std::string(prefix) == "default");
     free_nid_postfix(prefix);
@@ -377,6 +477,7 @@ int main() {
     UprvMemoryWithDefaultHeap();
     DataDirectory();
     TimeZoneDirectory();
+    GuestPointers();
     Cleanup();
     std::puts("ICU configuration tests passed");
 }

@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #ifdef _WIN32
 #include <windows.h>
@@ -44,6 +45,15 @@ void Check(bool condition, const std::string& what) {
 bool MountedCountThrows(std::int32_t reserved, std::uint32_t* count) {
     try {
         static_cast<void>(sceSaveDataGetMountedSaveDataCount(reserved, count));
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+bool Umount2Throws(std::uint32_t mode, const SaveDataMountPoint* point) {
+    try {
+        static_cast<void>(sceSaveDataUmount2(mode, point));
     } catch (const std::runtime_error&) {
         return true;
     }
@@ -118,15 +128,8 @@ void CheckUnmountedCalls() {
     SaveDataBackup validBackup{};
     validBackup.user_id = 0x10000000;
     validBackup.dir_name = &validDir;
-    Check(sceSaveDataBackup(&validBackup) == 0, "backup valid dir_name succeeds");
-    Check(sceSaveDataGetEventResult(nullptr, reinterpret_cast<SaveDataEvent*>(0x10)) == SaveDataErrorParameter, "getEventResult unwritable event is PARAMETER");
-    SaveDataEvent backupEvent{};
-    Check(sceSaveDataGetEventResult(nullptr, &backupEvent) == 0, "getEventResult retrieves backup event");
-    Check(backupEvent.type == 2, "backup event type is 2");
-    Check(backupEvent.error_code == 0, "backup event error code is 0");
-    Check(backupEvent.user_id == 0x10000000, "backup event user_id matches");
-    Check(std::strcmp(backupEvent.dir_name.data, "valid_backup") == 0, "backup event dir_name matches");
-    Check(sceSaveDataGetEventResult(nullptr, &emptyEvent) == SaveDataErrorNotFound, "event queue is empty after retrieving backup event");
+    Check(sceSaveDataBackup(&validBackup) == SaveDataErrorNotInitialized, "backup before initialize is NOT_INITIALIZED");
+    Check(sceSaveDataGetEventResult(nullptr, &emptyEvent) == SaveDataErrorNotFound, "a backup before initialize posts no event");
     SceSaveDataDirName dirName{};
     std::memcpy(dirName.data, "fresh", sizeof("fresh"));
     SaveDataCheckBackupData check{};
@@ -413,6 +416,60 @@ int RemountWithBackup(SceSaveDataDirName* dirName) {
     return UmountWithBackup(name, &mounted.mount_point);
 }
 
+void CheckExplicitBackup() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "explicit", sizeof("explicit"));
+    SaveDataBackup backup{};
+    backup.user_id = 7;
+    backup.dir_name = &name;
+    SaveDataEvent event{};
+    Check(sceSaveDataBackup(&backup) == 0, "a missing save backup request is accepted");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 2 && event.error_code == SaveDataErrorInternal, "a missing save fails in the backup completion");
+
+    SaveDataMountResult mounted{};
+    if (!MountSave(&name, MountReadWrite | MountCreate, &mounted)) {
+        Check(false, "the explicit backup save mounts");
+        return;
+    }
+    const auto live = std::filesystem::path("_sd") / name.data;
+    const auto data = live / "data.bin";
+    WriteText(data, "original");
+    const char title[] = "Original title";
+    Check(sceSaveDataSetParam(&mounted.mount_point, 1, title, sizeof(title)) == 0, "the explicit backup save takes a title");
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorBusy, "backup of a mounted save is BUSY");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "a rejected backup posts no event");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the explicit backup save unmounts normally");
+    const auto original = Snapshot(live);
+
+    SceSaveDataTitleId otherTitle{};
+    std::memcpy(otherTitle.data, "PPSA99999", sizeof("PPSA99999"));
+    backup.title_id = &otherTitle;
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorNotFound, "backup for another title is NOT_FOUND");
+    backup.title_id = reinterpret_cast<const SceSaveDataTitleId*>(0x10);
+    Check(sceSaveDataBackup(&backup) == SaveDataErrorParameter, "backup with an unmapped title pointer is PARAMETER");
+    backup.title_id = nullptr;
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "rejected title IDs post no event");
+
+    Check(sceSaveDataBackup(&backup) == 0, "backup of an unmounted save is accepted");
+    Check(sceSaveDataGetEventResult(nullptr, reinterpret_cast<SaveDataEvent*>(0x10)) == SaveDataErrorParameter, "getEventResult unwritable event is PARAMETER");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 2 && event.error_code == 0, "the backup posts a successful completion");
+    Check(event.user_id == 7 && std::strcmp(event.dir_name.data, name.data) == 0, "the backup event names the user and save");
+    Check(std::strcmp(event.title_id.data, "PPSA00000") == 0, "backup without a title ID reports the running title");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "the backup completion is polled once");
+
+    SaveDataParam param{};
+    SaveDataCheckBackupData check{};
+    check.dir_name = &name;
+    check.param = &param;
+    Check(sceSaveDataCheckBackupData(&check) == 0 && std::strcmp(param.title, title) == 0, "the explicit backup stores the save metadata");
+    WriteText(data, "modified");
+    WriteText(live / "added.bin", "added after backup");
+    SaveDataRestoreBackupData restore{};
+    restore.dir_name = &name;
+    Check(sceSaveDataRestoreBackupData(&restore) == 0, "the explicit backup can be restored");
+    Check(Snapshot(live) == original, "restoring the explicit backup restores the original files and metadata");
+}
+
 void CheckBackups() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
@@ -433,6 +490,27 @@ void CheckBackups() {
     restore.dir_name = &fresh;
     Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData without a backup is NOT_FOUND");
     Check(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotFound, "restoreBackupData without a backup is NOT_FOUND");
+
+    const char* const invalidNames[] = {
+        ".",
+        "..",
+        "../traversal",
+        "..\\traversal",
+        "/absolute",
+        "\\absolute",
+        "dir/slash",
+        "dir\\backslash",
+        "c:colon",
+        ":colon"
+    };
+    for (const auto* invalidName : invalidNames) {
+        SceSaveDataDirName invalidDir{};
+        std::strncpy(invalidDir.data, invalidName, sizeof(invalidDir.data) - 1);
+        check.dir_name = &invalidDir;
+        restore.dir_name = &invalidDir;
+        Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorParameter, "checkBackupData invalid dir_name is PARAMETER");
+        Check(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorParameter, "restoreBackupData invalid dir_name is PARAMETER");
+    }
 
     SaveDataMountResult mounted{};
     Check(MountSave(&kept, MountReadWrite | MountCreate2, &mounted), "the backed-up save mounts");
@@ -468,6 +546,11 @@ void CheckBackups() {
     std::memcpy(running.data, "PPSA00000", sizeof("PPSA00000"));
     check.title_id = &running;
     Check(sceSaveDataCheckBackupData(&check) == 0, "checkBackupData with the running title's id finds the backup");
+    SceSaveDataTitleId badTitleId{};
+    std::strncpy(badTitleId.data, "CUSA99999", sizeof(badTitleId.data) - 1);
+    check.title_id = &badTitleId;
+    Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData bad title_id is NOT_FOUND");
+    check.title_id = nullptr;
 
     WriteText(data, "second");
     WriteText(std::filesystem::path("_sd") / "kept" / "added.bin", "added");
@@ -475,6 +558,9 @@ void CheckBackups() {
     const char changedTitle[] = "Changed";
     Check(sceSaveDataSetParam(&mounted.mount_point, 1, changedTitle, sizeof(changedTitle)) == 0, "the title changes after the backup");
     Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the changed save unmounts");
+    restore.title_id = &badTitleId;
+    Check(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotFound, "restoreBackupData bad title_id is NOT_FOUND");
+    restore.title_id = nullptr;
     Check(sceSaveDataRestoreBackupData(&restore) == 0, "restoreBackupData succeeds");
     Check(ReadText(data) == "first", "restoreBackupData puts back a file changed after the backup");
     Check(!std::filesystem::exists(std::filesystem::path("_sd") / "kept" / "added.bin"), "restoreBackupData removes a file added after the backup");
@@ -819,6 +905,226 @@ void CheckBackupGuestErrors() {
     }
 }
 
+void CheckUmount2BackupModes() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "umount2_backup", sizeof("umount2_backup"));
+    SaveDataMountPoint missing{};
+    std::memcpy(missing.data, "/absent0", sizeof("/absent0"));
+    for (const std::uint32_t mode : {0x10000u, 0x10001u}) {
+        const std::string tag = "umount2(" + std::to_string(mode) + ")";
+        Check(sceSaveDataUmount2(mode, nullptr) == SaveDataErrorParameter, tag + " null point is PARAMETER");
+        Check(sceSaveDataUmount2(mode, reinterpret_cast<const SaveDataMountPoint*>(0x10)) == SaveDataErrorParameter, tag + " unmapped point is PARAMETER");
+        Check(sceSaveDataUmount2(mode, &missing) == SaveDataErrorNotMounted, tag + " unmounted point is NOT_MOUNTED");
+
+        SaveDataMountResult mounted{};
+        Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted), tag + " save mounts");
+        const auto data = std::filesystem::path("_sd") / "umount2_backup" / "data.bin";
+        const std::string body = "payload-" + std::to_string(mode);
+        WriteText(data, body);
+        const std::string title = "Title " + std::to_string(mode);
+        Check(sceSaveDataSetParam(&mounted.mount_point, 1, title.c_str(), title.size() + 1) == 0, tag + " sets param");
+        Check(sceSaveDataUmount2(mode, &mounted.mount_point) == 0, tag + " succeeds");
+        SaveDataMountInfo info{};
+        Check(sceSaveDataGetMountInfo(&mounted.mount_point, &info) == SaveDataErrorNotMounted, tag + " unmounts the save");
+
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == 0, tag + " posts an event");
+        Check(event.type == 1, tag + " event type is UMOUNT_BACKUP");
+        Check(event.error_code == 0, tag + " event error_code is 0");
+        Check(event.user_id == 7, tag + " event user_id matches");
+        Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0, tag + " event title_id matches");
+        Check(std::strncmp(event.dir_name.data, "umount2_backup", sizeof(event.dir_name.data)) == 0, tag + " event dir_name matches");
+        Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, tag + " leaves no duplicate events");
+
+        SaveDataParam param{};
+        SaveDataCheckBackupData check{};
+        check.dir_name = &name;
+        check.param = &param;
+        Check(sceSaveDataCheckBackupData(&check) == 0, tag + " creates checkable backup");
+        Check(std::strcmp(param.title, title.c_str()) == 0, tag + " backup stores title");
+        Check(ReadText(std::filesystem::path("_sd_backup") / "umount2_backup" / "save" / "data.bin") == body, tag + " backup stores payload");
+    }
+
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountReadWrite, &mounted), "remount for mode 0 check");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "umount2(0) succeeds");
+    SaveDataEvent empty{};
+    Check(sceSaveDataGetEventResult(nullptr, &empty) == SaveDataErrorNotFound, "umount2(0) does not post a backup event");
+
+    Check(MountSave(&name, MountReadWrite, &mounted), "remount for umount2 backup copy failure");
+    FailStep("backup.copy", 1);
+    Check(sceSaveDataUmount2(0x10000u, &mounted.mount_point) == 0, "umount2(0x10000) returns 0 when backup copy fails");
+    ClearFailingStep();
+    SaveDataEvent failedEvent{};
+    Check(sceSaveDataGetEventResult(nullptr, &failedEvent) == 0 && failedEvent.type == 1 && failedEvent.error_code == SaveDataErrorInternal, "umount2(0x10000) reports INTERNAL when backup copy fails");
+    SaveDataMountInfo info{};
+    Check(sceSaveDataGetMountInfo(&mounted.mount_point, &info) == SaveDataErrorNotMounted, "umount2(0x10000) unmounts the save when backup copy fails");
+
+    Check(sceSaveDataUmount2(2u, &missing) == SaveDataErrorNotMounted, "invalidate checks the mounted point");
+    for (const std::uint32_t unknownMode : {4u, 0x20000u, 0x10002u}) {
+        Check(Umount2Throws(unknownMode, &missing), "umount2 throws on unknown mode " + std::to_string(unknownMode));
+    }
+
+    SaveDataDelete del{};
+    del.dir_name = &name;
+    Check(sceSaveDataDelete(&del) == 0, "umount2 backup save deletes cleanly");
+
+    SceSaveDataDirName forceName{};
+    std::memcpy(forceName.data, "umount2_force", sizeof("umount2_force"));
+    Check(sceSaveDataUmount2(1u, &missing) == SaveDataErrorNotMounted, "umount2(1) unmounted point is NOT_MOUNTED");
+    SaveDataMountResult created{};
+    Check(MountSave(&forceName, MountReadWrite | MountCreate2, &created), "umount2(1) save mounts with CREATE2");
+    WriteText(std::filesystem::path("_sd") / "umount2_force" / "data.bin", "payload-force");
+    Check(sceSaveDataUmount2(1u, &created.mount_point) == 0, "umount2(1) succeeds");
+    Check(sceSaveDataGetMountInfo(&created.mount_point, &info) == SaveDataErrorNotMounted, "umount2(1) unmounts the save");
+    SaveDataEvent forceEvent{};
+    Check(sceSaveDataGetEventResult(nullptr, &forceEvent) == SaveDataErrorNotFound, "umount2(1) does not post a backup event");
+    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / "umount2_force"), "umount2(1) does not back up the save");
+    Check(ReadText(std::filesystem::path("_sd") / "umount2_force" / "data.bin") == "payload-force", "umount2(1) keeps the written data");
+    SaveDataDelete forceDel{};
+    forceDel.dir_name = &forceName;
+    Check(sceSaveDataDelete(&forceDel) == 0, "umount2(1) save deletes cleanly");
+}
+
+void CheckTransactionInvalidation() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "transaction", sizeof("transaction"));
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    Check(prepare.resource > 0, "a transaction resource is created");
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountCreate2, &mounted), "the new empty save mounts");
+    const auto live = std::filesystem::path("_sd") / name.data;
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the new save");
+    auto active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(active / "probe", "scratch");
+    Check(sceSaveDataUmount2(2, &mounted.mount_point) == 0, "unmount invalidates the prepared write");
+    Check(MountSave(&name, 1, &mounted), "the previously empty save can be reopened read-only");
+    Check(!std::filesystem::exists(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / "probe"), "the uncommitted file is absent after remount");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the read-only save unmounts");
+
+    Check(MountSave(&name, MountReadWrite, &mounted), "the same save can be prepared again");
+    Check(sceSaveDataPrepare(&mounted.mount_point, &prepare) == 0, "prepare the existing save");
+    active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    WriteText(active / "keep", "committed");
+    SaveDataParam metadata{};
+    std::memcpy(metadata.title, "saved", sizeof("saved"));
+    Check(sceSaveDataSetParam(&mounted.mount_point, 0, &metadata, sizeof(metadata)) == 0, "metadata can be prepared");
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    FailStep("transaction.place", 2);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "failure while publishing metadata is reported");
+    ClearFailingStep();
+    Check(!std::filesystem::exists(live / "keep") && !std::filesystem::exists(live.string() + ".param"), "a failed commit retains the previous file and metadata state");
+    FailStep("transaction.complete", 1);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal && stepCalls == 1, "failed record retirement reports a failed commit");
+    ClearFailingStep();
+    Check(!std::filesystem::exists(live / "keep") && !std::filesystem::exists(live.string() + ".param"), "failed retirement rolls back both replacements");
+    FailStep("transaction.retire.flush", 1);
+    Check(sceSaveDataCommit(&commit) == 0 && stepCalls == 1, "a flush failure after record retirement preserves the successful commit result");
+    ClearFailingStep();
+    Check(ReadText(live / "keep") == "committed", "the committed contents reach the save");
+    std::filesystem::remove(active / "keep");
+    WriteText(active / "probe", "another change");
+    std::memcpy(metadata.title, "dirty", sizeof("dirty"));
+    Check(sceSaveDataSetParam(&mounted.mount_point, 0, &metadata, sizeof(metadata)) == 0, "metadata can change after commit");
+    Check(sceSaveDataUmount2(2, &mounted.mount_point) == 0, "invalidate the changes made after commit");
+    Check(MountSave(&name, 1, &mounted), "reopen the last committed version");
+    active = ResolveDiskPath_nid_no_patch(mounted.mount_point.data);
+    Check(ReadText(active / "keep") == "committed" && !std::filesystem::exists(active / "probe"), "commit survives invalidate and the later changes disappear");
+    SaveDataParam reopened{};
+    Check(sceSaveDataGetParam(&mounted.mount_point, 0, &reopened, sizeof(reopened), nullptr) == 0 && std::strcmp(reopened.title, "saved") == 0, "committed metadata also survives invalidation");
+    Check(sceSaveDataUmount2(0, &mounted.mount_point) == 0, "the final read-only mount releases normally");
+    SaveDataEvent event{};
+    Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "invalidation produces no backup event");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the transaction resource releases");
+}
+
+bool BlockPublicationAndRollback(const char* step, const char* path) {
+    if (std::strcmp(step, "transaction.rollback") == 0) return false;
+    return std::strcmp(step, "transaction.place") != 0 || !std::string_view(path).ends_with("/recovery-b.param");
+}
+
+void CheckFailedPublicationRecovery() {
+    SceSaveDataDirName names[2]{};
+    std::strcpy(names[0].data, "recovery-a");
+    std::strcpy(names[1].data, "recovery-b");
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    SaveDataMountResult mounted[2]{};
+    std::filesystem::path staged[2];
+    std::filesystem::path live[2];
+    for (std::size_t i = 0; i < 2; ++i) {
+        Check(MountSave(&names[i], MountCreate2, &mounted[i]), "the recovery fixture mounts");
+        live[i] = std::filesystem::path("_sd") / names[i].data;
+        WriteText(live[i] / "payload", "committed");
+        SaveDataParam metadata{};
+        std::strcpy(metadata.title, "previous");
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, "save the original metadata");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, &prepare) == 0, "prepare both recovery fixture saves");
+        staged[i] = ResolveDiskPath_nid_no_patch(mounted[i].mount_point.data);
+        WriteText(staged[i] / "payload", "pending");
+        std::strcpy(metadata.title, "candidate");
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, "change the prepared metadata");
+    }
+    SaveDataCommitParam commit{};
+    commit.resource = prepare.resource;
+    SaveDataSetFileStepHook_nid_no_patch(BlockPublicationAndRollback);
+    Check(sceSaveDataCommit(&commit) == SaveDataErrorInternal, "the failed publication and its failed rollback are reported");
+    Check(ReadText(live[0] / "payload") == "pending" && !std::filesystem::exists(live[1].string() + ".param"),
+          "the interrupted publication left both saves in need of recovery");
+    Check(sceSaveDataUmount2(2, &mounted[0].mount_point) == SaveDataErrorInternal, "invalidate refuses to drop the mount before recovery succeeds");
+    Check(ReadText(staged[0] / "payload") == "pending" && ReadText(staged[1] / "payload") == "pending", "failed recovery keeps both prepared copies");
+    ClearFailingStep();
+    for (std::size_t i = 0; i < 2; ++i) {
+        Check(sceSaveDataUmount2(2, &mounted[i].mount_point) == 0, "invalidate succeeds after recovery");
+        Check(MountSave(&names[i], 1, &mounted[i]), "the recovered save remounts");
+        SaveDataParam metadata{};
+        Check(sceSaveDataGetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata), nullptr) == 0 && std::strcmp(metadata.title, "previous") == 0,
+              "recovery restores the original metadata");
+        Check(ReadText(live[i] / "payload") == "committed", "recovery restores the original payload");
+        Check(sceSaveDataUmount2(0, &mounted[i].mount_point) == 0, "the recovered mount releases");
+    }
+    Check(!std::filesystem::exists("_sd_transaction/publication"), "successful recovery retires the publication record");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the recovery fixture resource releases");
+}
+
+void CheckStartupPublicationRecovery() {
+    const auto pending = std::filesystem::path("_sd_transaction/publication");
+    const auto first = pending / "startup-a";
+    const auto second = pending / "startup-b";
+    std::filesystem::create_directories(first / "previous");
+    std::filesystem::create_directories(second / "previous");
+    std::filesystem::create_directories(second / "next");
+    std::filesystem::create_directories("_sd/startup-a");
+    WriteText(first / "previous/payload", "previous A");
+    WriteText(first / "previous.param", "previous metadata");
+    WriteText(first / "state", std::string(1, char{0x3b}));
+    WriteText("_sd/startup-a/payload", "published A");
+    WriteText("_sd/startup-a.param", "published metadata");
+    WriteText("_sd/startup-a.blocks", "new sidecar");
+    WriteText(second / "previous/payload", "previous B");
+    WriteText(second / "next/payload", "prepared B");
+    WriteText(second / "state", std::string(1, char{0x09}));
+    FailStep("transaction.rollback", 1);
+    Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal, "startup reports an interrupted recovery that cannot finish");
+    Check(std::filesystem::exists(pending), "startup preserves the incomplete publication after a failed recovery");
+    ClearFailingStep();
+    FailStep("transaction.recovery.flush", 1);
+    Check(sceSaveDataInitialize3(nullptr) == SaveDataErrorInternal && stepCalls == 1, "a save-root flush failure leaves recovery incomplete");
+    ClearFailingStep();
+    Check(ReadText("_sd/startup-a/payload") == "previous A" && ReadText("_sd/startup-b/payload") == "previous B" &&
+          std::filesystem::exists(pending), "recovery keeps the record after the old files are visible");
+    FailStep("transaction.recovery.flush", 2);
+    Check(sceSaveDataInitialize3(nullptr) == 0 && stepCalls == 1, "startup retries the save-root flush after the files have been restored");
+    ClearFailingStep();
+    Check(ReadText("_sd/startup-a/payload") == "previous A" && ReadText("_sd/startup-b/payload") == "previous B", "startup restores both original saves");
+    Check(ReadText("_sd/startup-a.param") == "previous metadata", "startup restores original metadata");
+    Check(!std::filesystem::exists("_sd/startup-a.blocks"), "startup discards a sidecar that did not previously exist");
+    Check(!std::filesystem::exists(pending), "startup retires the resolved publication");
+    Check(sceSaveDataTerminate() == 0, "the recovered SaveData context terminates");
+}
+
 void CheckMountCapacityAndLifecycle() {
     Check(sceSaveDataAbort() == 0, "abort after init succeeds");
     Check(sceSaveDataClearProgress() == 0, "clearProgress after init succeeds");
@@ -867,10 +1173,59 @@ void CheckMountCapacityAndLifecycle() {
     std::memcpy(names.back().data, "capacity-overflow", sizeof("capacity-overflow"));
     SaveDataMount3 overflow{};
     overflow.dir_name = &names.back();
+    for (const auto mode : {MountReadWrite | MountCreate2, MountReadWrite | MountCreate}) {
+        overflow.mount_mode = mode;
+        SaveDataMountResult rejected;
+        std::memset(&rejected, 0xCE, sizeof(rejected));
+        const auto rejectedBefore = rejected;
+        Check(sceSaveDataMount3(&overflow, &rejected) == SaveDataErrorMountFull, "mount beyond capacity is rejected with mode " + std::to_string(mode));
+        Check(std::memcmp(&rejected, &rejectedBefore, sizeof(rejected)) == 0, "mount beyond capacity preserves result with mode " + std::to_string(mode));
+    }
+    Check(sceSaveDataUmount2(0, &mounted[8].mount_point) == 0, "unmount single capacity slot succeeds");
+    SceSaveDataDirName reclaimedName{};
+    std::memcpy(reclaimedName.data, "capacity-reclaimed", sizeof("capacity-reclaimed"));
+    SaveDataMount3 reclaimedMount{};
+    reclaimedMount.dir_name = &reclaimedName;
+    reclaimedMount.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult reclaimedResult{};
+    Check(sceSaveDataMount3(&reclaimedMount, &reclaimedResult) == 0, "mount after freeing capacity slot succeeds");
     overflow.mount_mode = MountReadWrite | MountCreate2;
-    SaveDataMountResult rejected{};
-    Check(sceSaveDataMount3(&overflow, &rejected) == SaveDataErrorMountFull, "mount beyond capacity is rejected");
-    for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "capacity unmount succeeds");
+    Check(sceSaveDataMount3(&overflow, nullptr) == SaveDataErrorParameter, "mount beyond capacity with null result is parameter error");
+    SaveDataMountResult secondRejected{};
+    Check(sceSaveDataMount3(&overflow, &secondRejected) == SaveDataErrorMountFull, "mount beyond capacity after re-fill is rejected");
+    Check(sceSaveDataUmount2(0, &reclaimedResult.mount_point) == 0, "reclaimed unmount succeeds");
+    for (std::size_t index = 0; index < mounted.size(); ++index) {
+        if (index == 8) continue;
+        Check(sceSaveDataUmount2(0, &mounted[index].mount_point) == 0, "capacity unmount succeeds");
+    }
+}
+
+
+void CheckNewSaveDoesNotInheritOrphanedBlocks() {
+    std::filesystem::create_directories("_sd");
+    WriteText(std::filesystem::path("_sd") / "fresh-quota.blocks", "96\n");
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "fresh-quota", sizeof("fresh-quota"));
+    SaveDataMount3 request{};
+    request.dir_name = &directory;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult result{};
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "CREATE2 with an orphaned block count succeeds");
+        return;
+    }
+    SaveDataMountInfo info{};
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "a new save created with zero blocks gets the default quota despite orphaned size metadata");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the new save");
+    request.mount_mode = MountReadWrite;
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "reopen the new save");
+        return;
+    }
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "reopening the new save retains its default quota");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
 }
 
 void CheckHostMountFailures() {
@@ -927,6 +1282,31 @@ void CheckHostMountFailures() {
     Check(std::filesystem::is_regular_file("_sd/metadata.blocks/keep"), "failed size persistence preserves the blocking directory");
     std::filesystem::remove_all("_sd/metadata.blocks");
     MountAndCheck("metadata", MountReadWrite | MountCreate2, 1u, "mount after repairing host storage");
+
+    const auto refuseResult = [&](const char* name, std::uint32_t mode) {
+        SceSaveDataDirName directory{};
+        std::snprintf(directory.data, sizeof(directory.data), "%s", name);
+        SaveDataMount3 request{};
+        request.dir_name = &directory;
+        request.mount_mode = mode;
+        request.blocks = 128;
+        Check(sceSaveDataMount3(&request, reinterpret_cast<SaveDataMountResult*>(0x10)) == SaveDataErrorParameter,
+              "mount with an unwritable result returns PARAMETER");
+    };
+    refuseResult("fresh-refused", MountReadWrite | MountCreate2);
+    Check(!std::filesystem::exists("_sd/fresh-refused") && !std::filesystem::exists("_sd/fresh-refused.blocks"),
+          "refused CREATE2 does not create a save or its size metadata");
+    std::filesystem::create_directory("_sd/existing-refused");
+    refuseResult("existing-refused", MountReadWrite);
+    Check(std::filesystem::is_directory("_sd/existing-refused") && !std::filesystem::exists("_sd/existing-refused.blocks"),
+          "refused mount does not add size metadata to an existing save");
+    writeFixture("_sd/old-size.blocks", "96\n");
+    refuseResult("old-size", MountReadWrite | MountCreate2);
+    std::ifstream oldSize("_sd/old-size.blocks");
+    unsigned blocks = 0;
+    Check((oldSize >> blocks) && blocks == 96 && !std::filesystem::exists("_sd/old-size"),
+          "refused CREATE2 preserves pre-existing size metadata");
+    oldSize.close();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }
@@ -941,19 +1321,38 @@ int main() {
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort pre-init is NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress pre-init is NOT_INITIALIZED");
     Check(sceSaveDataTerminate() == SaveDataErrorNotInitialized, "terminate pre-init is NOT_INITIALIZED");
-    Check(sceSaveDataIsMounted() == SaveDataErrorNotInitialized, "isMounted pre-init is NOT_INITIALIZED");
+    {
+        std::uint32_t preInitVal = 0xdead;
+        Check(sceSaveDataIsMounted(0, &preInitVal) == SaveDataErrorNotInitialized, "isMounted pre-init is NOT_INITIALIZED");
+    }
     Check(sceSaveDataGetMountedSaveDataCount(0, nullptr) == SaveDataErrorNotInitialized, "mounted count pre-init is NOT_INITIALIZED");
     CheckUnmountedCalls();
     Check(sceSaveDataSyncSaveDataMemory(nullptr) == static_cast<int>(0x809F0000), "null param rejected in memory sync");
     Check(sceSaveDataInitialize3(nullptr) == 0, "SaveData initializes");
     std::uint32_t mounted = 0;
+    Check(sceSaveDataIsMounted(0, &mounted) == 0 && mounted == 0, "isMounted is 0 before any mount");
     Check(sceSaveDataGetMountedSaveDataCount(0, nullptr) == SaveDataErrorParameter, "mounted count null count is PARAMETER");
     Check(sceSaveDataGetMountedSaveDataCount(0, &mounted) == 0 && mounted == 0, "mounted count is zero before a mount");
     mounted = 0x5a5a5a5a;
     Check(MountedCountThrows(0x7fffffff, &mounted), "mounted count throws for a nonzero first argument");
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
+    CheckNewSaveDoesNotInheritOrphanedBlocks();
     CheckMountCapacityAndLifecycle();
+    {
+        SceSaveDataDirName dirName{};
+        std::memcpy(dirName.data, "ismounted", sizeof("ismounted"));
+        SaveDataMount3 mount{};
+        mount.dir_name = &dirName;
+        mount.mount_mode = MountReadWrite | MountCreate2;
+        SaveDataMountResult result{};
+        Check(sceSaveDataMount3(&mount, &result) == 0, "isMounted: mounts");
+        std::uint32_t isMountedVal = 0;
+        Check(sceSaveDataIsMounted(0, &isMountedVal) == 0 && isMountedVal == 1, "isMounted writes 1 while a save is mounted");
+        Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "isMounted: unmounts");
+        isMountedVal = 0xdead;
+        Check(sceSaveDataIsMounted(0, &isMountedVal) == 0 && isMountedVal == 0, "isMounted writes 0 after unmount");
+    }
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 1u, "CREATE2 of a missing save");
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 0u, "CREATE2 of an existing save");
     MountAndCheck("made", MountReadWrite | MountCreate, 1u, "CREATE of a missing save");
@@ -962,12 +1361,17 @@ int main() {
     CheckEquivalentMounts();
     CheckInvalidNamesAreRejected();
     CheckBackups();
+    CheckExplicitBackup();
     CheckCorruptBackups();
     CheckStagedRestore();
     CheckBackupSwap();
     CheckLinkedPaths();
     CheckBackupGuestErrors();
+    CheckUmount2BackupModes();
+    CheckTransactionInvalidation();
+    CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
+    CheckStartupPublicationRecovery();
     Check(sceSaveDataAbort() == SaveDataErrorNotInitialized, "abort post-terminate returns NOT_INITIALIZED");
     Check(sceSaveDataClearProgress() == SaveDataErrorNotInitialized, "clearProgress post-terminate returns NOT_INITIALIZED");
     std::filesystem::current_path(previous);
