@@ -1,9 +1,3 @@
-# shader
-
-## change [Packed color target merges (4_4_4_4 partial writes, 11_11_10 float blending), refused draws]
-
-- [Packed color target merges (4_4_4_4 partial writes, 11_11_10 float blending), refused draws](../../../core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvModuleSetup.cpp) (shader recompiler) - a merge into a one-sample target throws when its shader exports depth, stencil or a sample mask, uses alpha-to-coverage or a quad sample mask, kills pixels under late tests in a draw that writes depth or stencil (a depth write, or a stencil test with a nonzero write mask and a non-keep operation), or writes guest memory (stores, atomics, GDS) under late tests in a draw with a depth, stencil or depth-bounds test, as the forced early tests would drop the writes of rejected pixels. On an RTX 4070 SUPER (driver 610.88) a fragment killed after early tests still wrote depth, and `FragDepth` was ignored with `EarlyFragmentTests`, so the depth write cannot move after the shader there.
-
 # libSceAgcDriver
 
 ## add Functional
