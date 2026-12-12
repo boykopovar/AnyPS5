@@ -427,10 +427,12 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     std::vector<Recipe> carried;
     for (const auto& recipe : recipes) {
         const auto& build = builds.at(recipe.key).result;
-        if (build.outcome == BuildOutcome::Cancelled || build.outcome == BuildOutcome::Refused || !published.contains(recipe.key)) {
+        if (build.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
+        if (build.outcome == BuildOutcome::Cancelled || build.outcome == BuildOutcome::MemoryRefused ||
+            build.outcome == BuildOutcome::Refused || !published.contains(recipe.key)) {
             ++report.uncovered;
             const auto* reason = build.outcome == BuildOutcome::Cancelled ? "build cancelled" :
-                build.outcome == BuildOutcome::Refused ? build.reason.c_str() : "the target journal did not retain the compute recipe";
+                !build.reason.empty() ? build.reason.c_str() : "the target journal did not retain the compute recipe";
             std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", reason);
             continue;
         }

@@ -1706,16 +1706,16 @@ int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_
 void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t count,
     size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (count == 0) return nullptr;
-    if (!base || !compare)
+    if (!compare)
         throw std::invalid_argument("bsearch: invalid arguments");
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size)
         throw std::overflow_error("bsearch: array size overflow");
-    const auto* bytes = static_cast<const unsigned char*>(base);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
     size_t first = 0;
     while (count != 0) {
         const size_t half = count / 2;
         const size_t middle = first + half;
-        const auto* element = bytes + middle * size;
+        const auto* element = reinterpret_cast<const unsigned char*>(address + middle * size);
         const int result = compare(key, element);
         if (result == 0) return const_cast<unsigned char*>(element);
         if (result < 0) count = half;
@@ -1733,13 +1733,13 @@ void* APS5_VABI lfind_nid_postfix(const void* key, const void* base, size_t* cou
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("lfind: unreadable element count");
     if (elements == 0 || size == 0) return nullptr;
-    if (!base || !compare)
+    if (!compare)
         throw std::invalid_argument("lfind: invalid arguments");
     if (elements > std::numeric_limits<size_t>::max() / size)
         throw std::overflow_error("lfind: array size overflow");
-    const auto* bytes = static_cast<const unsigned char*>(base);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
     for (size_t index = 0; index < elements; ++index) {
-        const auto* element = bytes + index * size;
+        const auto* element = reinterpret_cast<const unsigned char*>(address + index * size);
         if (compare(key, element) == 0) return const_cast<unsigned char*>(element);
     }
     return nullptr;

@@ -386,7 +386,7 @@ int Run(const Options& options) {
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (samplingFailed) return Failed;
-        if (stopped) return Memory;
+        if (stopped || retranslated.memoryRefused) return Memory;
         if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
         return retranslated.deferred == 0 && retranslated.graphicsDeferred == 0 && retranslated.graphicsSubstituted == 0 ? Done : Deferred;
     }
@@ -427,6 +427,7 @@ int main(int argc, char** argv) {
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "--cpu-percent caps the CPU rate of the job object the tool runs in on Windows; --no-job runs it without one, and other hosts refuse --cpu-percent.\n"
+                         "On Windows that job object also enforces the memory cap, so --no-job runs without a cap and refuses --memory-cap-mib.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;
         }
