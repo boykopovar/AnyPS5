@@ -2206,13 +2206,11 @@ static bool datagram_queue_empty(const Sock& socket) {
     state.fd = socket.native->value;
     state.events = POLLRDNORM;
     return WSAPoll(&state, 1, 0) == 0;
-#elif defined(__linux__)
+#else
     pollfd state{};
     state.fd = socket.native->value;
     state.events = POLLIN;
     return ::poll(&state, 1, 0) == 0;
-#else
-    return false;
 #endif
 }
 
