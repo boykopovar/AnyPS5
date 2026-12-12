@@ -890,7 +890,11 @@ int APS5_VABI sceNpUtilJsonUnescape(char* dst, std::size_t dstSize, const char* 
     auto flushOut = [&](std::size_t bytesToCopy) -> bool {
         if (dst == nullptr || bytesToCopy == 0) return true;
         const char* outPtr = !heapOut.empty() ? heapOut.data() : stackOut.data();
-        return GuestCopyOut_nid_no_patch(dst, outPtr, bytesToCopy);
+        if (GuestCopyOut_nid_no_patch(dst, outPtr, bytesToCopy)) return true;
+        for (std::size_t index = 0; index < bytesToCopy; ++index) {
+            if (!GuestCopyOut_nid_no_patch(dst + index, outPtr + index, 1)) break;
+        }
+        return false;
     };
     auto emit = [&](const char* bytes, std::size_t length, std::size_t consumed) {
         appendOut(bytes, length);
@@ -965,18 +969,16 @@ int APS5_VABI sceNpUtilJsonUnescape(char* dst, std::size_t dstSize, const char* 
         }
         emit(encoded, length, JSON_SURROGATE_PAIR_LENGTH);
     }
+    if (dst != nullptr && !flushOut(count)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
     const std::size_t totalWithTerminator = count + 1;
-    if (dst != nullptr && totalWithTerminator > dstSize) {
-        if (!flushOut(count)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-        return NP_UTIL_ERROR_BUFFER_TOO_SMALL;
-    }
-    if (dst != nullptr) {
-        const char terminator = '\0';
-        appendOut(&terminator, 1);
-        if (!flushOut(totalWithTerminator)) return NP_UTIL_ERROR_INVALID_ARGUMENT;
-    }
+    if (dst != nullptr && totalWithTerminator > dstSize) return NP_UTIL_ERROR_BUFFER_TOO_SMALL;
     if (dstLength != nullptr && !GuestCopyOut_nid_no_patch(dstLength, &totalWithTerminator, sizeof(totalWithTerminator)))
         return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    if (dst != nullptr) {
+        const char terminator = '\0';
+        if (!GuestCopyOut_nid_no_patch(dst + count, &terminator, sizeof(terminator)))
+            return NP_UTIL_ERROR_INVALID_ARGUMENT;
+    }
     return status;
 }
 
