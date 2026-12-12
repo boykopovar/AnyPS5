@@ -3423,6 +3423,13 @@ bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& s
     return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key));
 }
 
+bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    return !key.identity.Empty() && state->computePipelines.contains(key);
+}
+
 bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const {
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
@@ -4219,6 +4226,19 @@ std::atomic<std::uint64_t> computePipelinesCreatedAhead{0};
 std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
 std::atomic<std::uint64_t> computePipelinesJoined{0};
 std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
+
+struct ColdIndirectStats {
+    std::atomic<std::uint64_t> checked{0};
+    std::atomic<std::uint64_t> emptySkipped{0};
+    std::atomic<std::uint64_t> nonEmpty{0};
+    std::atomic<std::uint64_t> unreadable{0};
+    std::atomic<std::uint64_t> checkNanoseconds{0};
+};
+
+ColdIndirectStats& ColdIndirect() {
+    static ColdIndirectStats stats;
+    return stats;
+}
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 std::atomic<std::uint64_t> splitWaveDispatches{0};
 }
@@ -4247,6 +4267,69 @@ std::atomic<std::uint64_t> graphicsLibrariesTakenOver{0};
 
 VulkanDevice::GraphicsLibraryVisits VulkanDevice::GraphicsLibraryVisitCounts() {
     return {graphicsLibrariesQueued.load(std::memory_order_relaxed), graphicsLibrariesBuiltAhead.load(std::memory_order_relaxed), graphicsLibrariesTakenOver.load(std::memory_order_relaxed)};
+}
+
+VulkanDevice::ColdIndirectCheck VulkanDevice::ColdIndirectCounts() {
+    const auto& stats = ColdIndirect();
+    return {
+        stats.checked.load(std::memory_order_relaxed),
+        stats.emptySkipped.load(std::memory_order_relaxed),
+        stats.nonEmpty.load(std::memory_order_relaxed),
+        stats.unreadable.load(std::memory_order_relaxed),
+        static_cast<double>(stats.checkNanoseconds.load(std::memory_order_relaxed)) / 1e6,
+    };
+}
+
+VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts) {
+    auto& stats = ColdIndirect();
+    stats.checked.fetch_add(1, std::memory_order_relaxed);
+    const auto started = std::chrono::steady_clock::now();
+    const auto finish = [&](ColdIndirectResult result) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        if (ns > 0) stats.checkNanoseconds.fetch_add(static_cast<std::uint64_t>(ns), std::memory_order_relaxed);
+        if (result == ColdIndirectResult::Empty) stats.emptySkipped.fetch_add(1, std::memory_order_relaxed);
+        else if (result == ColdIndirectResult::NonEmpty) stats.nonEmpty.fetch_add(1, std::memory_order_relaxed);
+        else stats.unreadable.fetch_add(1, std::memory_order_relaxed);
+        return result;
+    };
+    constexpr std::size_t bytes = sizeof(std::uint32_t) * 3u;
+    if (arguments == 0 || arguments % 4u != 0 || arguments > std::numeric_limits<std::uint64_t>::max() - bytes) return finish(ColdIndirectResult::Unreadable);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(arguments), bytes)) return finish(ColdIndirectResult::Unreadable);
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
+    static_cast<void>(Graphics::FlushDepthPlanes(arguments, bytes));
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        Graphics::FinishLeaseWork();
+        state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
+        state->recorder->FlushStoresOverlapping(arguments, bytes);
+    }
+    GuestMemory::FlushGpuWrites(arguments, bytes);
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
+        const bool shadowed = Graphics::AnyShadowedOverlaps(arguments, bytes) && Graphics::PublishShadow(arguments, bytes, Graphics::PublishScope::Whole, Graphics::PublishReason::Hook) != 0;
+        bool published = false;
+        const bool stored = Graphics::StorageTexture::FlushPending(arguments, bytes, nullptr, "cold indirect dispatch arguments", Graphics::PublishScope::Whole, &published);
+        state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
+        state->recorder->FlushStoresOverlapping(arguments, bytes);
+        if (shadowed || stored || published || state->recorder->GuestWritesPendingIn(arguments, bytes) || state->CopiedWriterOverlaps(arguments, bytes)) {
+            Graphics::Recorder::CountSync(2);
+            state->recorder->SyncThrough(arguments, bytes, true);
+            if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        }
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{arguments, arguments + bytes}}};
+        if (Graphics::LeaseWorkPending() || Graphics::AnyShadowedOverlaps(arguments, bytes) || Graphics::DepthSurfacePendingResultsOverlap(arguments, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || state->CopiedWriterOverlaps(arguments, bytes) || state->recorder->GuestWritesPendingIn(arguments, bytes)) {
+            return finish(ColdIndirectResult::Unreadable);
+        }
+        if (GuestMemory::CopyMapped(arguments, std::as_writable_bytes(std::span(counts))) != GuestMemory::Compare::Equal) {
+            return finish(ColdIndirectResult::Unreadable);
+        }
+    }
+    return finish((counts[0] == 0 || counts[1] == 0 || counts[2] == 0) ? ColdIndirectResult::Empty : ColdIndirectResult::NonEmpty);
 }
 
 VulkanDevice::CopyAliasing VulkanDevice::CopyAliasCounts() {

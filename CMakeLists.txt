@@ -624,9 +624,16 @@ if(BUILD_TESTING)
         add_test(NAME performance_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_csv.py)
         set_tests_properties(performance_csv PROPERTIES TIMEOUT 20)
-        add_test(NAME performance_bisect COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_bisect.py)
-        set_tests_properties(performance_bisect PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(performance_bisect_test_name performance_bisect)
+            else()
+                set(performance_bisect_test_name performance_bisect_shard_${shard})
+            endif()
+            add_test(NAME ${performance_bisect_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_bisect.py --shard ${shard}/4)
+            set_tests_properties(${performance_bisect_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME emsdk_pin COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_emsdk_pin.py)
         set_tests_properties(emsdk_pin PROPERTIES TIMEOUT 20)

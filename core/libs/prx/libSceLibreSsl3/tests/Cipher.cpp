@@ -102,6 +102,26 @@ void TestSslCipherId() {
     Require(SSL_CIPHER_get_id_nid_postfix(&cipher) == 0x0300c02fULL);
 }
 
+void TestSslCipherName() {
+    Require(std::strcmp(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0);
+    LibreSsl3Cipher cipher;
+    std::memset(&cipher, 0xA5, sizeof(cipher));
+    const char known[] = "ECDHE-RSA-AES256-GCM-SHA384";
+    const char empty[] = "";
+    cipher.name = known;
+    LibreSsl3Cipher before;
+    std::memcpy(&before, &cipher, sizeof(cipher));
+    errno = 71;
+    Require(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(&cipher) == known);
+    Require(errno == 71);
+    Require(std::memcmp(&before, &cipher, sizeof(cipher)) == 0);
+    cipher.name = empty;
+    Require(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(&cipher) == empty);
+    Require(std::strcmp(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(&cipher), "") == 0);
+    cipher.name = nullptr;
+    Require(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(&cipher) == nullptr);
+}
+
 template<typename TAction>
 void RequireRejected(TAction action, std::source_location location = std::source_location::current()) {
     errno = 71;
@@ -124,8 +144,10 @@ void TestGuestPointers() {
     RequireRejected([&] { EVP_CIPHER_iv_length_nid_postfix(badEvpCipher); });
     RequireRejected([&] { EVP_CIPHER_block_size_nid_disambig1_nid_postfix(badEvpCipher); });
     RequireRejected([&] { SSL_CIPHER_get_id_nid_postfix(badSslCipher); });
+    RequireRejected([&] { SSL_CIPHER_get_name_nid_disambig1_nid_postfix(badSslCipher); });
     errno = 71;
     Require(SSL_CIPHER_get_id_nid_postfix(nullptr) == 0 && errno == 71);
+    Require(std::strcmp(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0 && errno == 71);
 }
 
 }
@@ -135,6 +157,7 @@ int main() {
     TestIvLength();
     TestBlockSize();
     TestSslCipherId();
+    TestSslCipherName();
     TestGuestPointers();
     std::puts("LibreSSL3 EVP_CIPHER tests passed");
 }
