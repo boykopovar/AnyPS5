@@ -2306,7 +2306,7 @@ private:
         if (block == nullptr) {
             return GiveUp(web, "a descriptor Phi has no block");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         const auto& predecessors = block->Predecessors();
@@ -2363,7 +2363,7 @@ private:
         if (block == nullptr || first.ArgumentCount() != (select ? 3u : 2u)) {
             return GiveUp(web, "a per-lane descriptor selection has an unexpected form");
         }
-        if (web.selectors.size() == DescriptorWeb::maxStates) {
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
             return GiveUp(web, "more than 512 descriptor states");
         }
         IrValue* shared = first.Argument(select ? 0u : 1u);
@@ -2400,11 +2400,17 @@ private:
             return nullptr;
         }
         IrValue& node = m_program.CreateValue(op, IrType::U32, first.Flags<std::uint64_t>());
+        IrValue* rightSelector = nullptr;
         if (select) {
-            IrValue* rightSelector = WebSelector(std::move(right), web, position);
+            rightSelector = WebSelector(std::move(right), web, position);
             if (rightSelector == nullptr) {
                 return nullptr;
             }
+        }
+        if (web.selectors.size() >= DescriptorWeb::maxStates) {
+            return GiveUp(web, "more than 512 descriptor states");
+        }
+        if (select) {
             node.AddArgument(shared);
             node.AddArgument(leftSelector);
             node.AddArgument(rightSelector);
