@@ -185,6 +185,9 @@ class BranchScanTests(BranchScanFixture):
                     patch.object(pr_overlap, "gh", side_effect=[json.dumps(metadata), "[]", json.dumps(changed)]), \
                     self.assertRaisesRegex(ValueError, "changed during"):
                 pr_overlap.pull_file_data(pr)
+        with patch.object(pr_overlap, "BASE_REF", "main-tip"), patch.object(pr_overlap, "REPO", "a/b", create=True), \
+                patch.object(pr_overlap, "gh", side_effect=[json.dumps(metadata), "[]", json.dumps(metadata)]):
+            pr_overlap.pull_file_data(pr)
 
     def test_shared_cache_writers_and_failed_replace(self):
         path = Path(".git/pr_overlap-bases.json")

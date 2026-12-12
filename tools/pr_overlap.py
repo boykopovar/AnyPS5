@@ -765,9 +765,11 @@ def pull_file_data(pr):
         raise RuntimeError("pull request number is required when histories have no merge base")
     metadata = json.loads(gh("api", f"repos/{REPO}/pulls/{number}"))
 
+    base_sha = metadata.get("base", {}).get("sha")
+
     def verify_snapshot(data):
         if "sha" in pr and (data.get("head", {}).get("sha") != pr["sha"]
-                            or data.get("base", {}).get("sha") != BASE_REF):
+                            or data.get("base", {}).get("sha") != base_sha):
             raise ValueError(f"pull request {number} changed during the scan, run again")
 
     verify_snapshot(metadata)
