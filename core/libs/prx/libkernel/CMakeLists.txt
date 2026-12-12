@@ -3180,7 +3180,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     configure_windows_unwind(guest_file_vector_tests)
     add_test(NAME guest_file_vector COMMAND guest_file_vector_tests)
     set(guest_file_vector_parts guest_file_vector)
-    foreach(part reads writes limits wide)
+    foreach(part reads writev write pwrite limits append wide)
         add_test(NAME guest_file_vector_large_${part} COMMAND guest_file_vector_tests --large ${part})
         list(APPEND guest_file_vector_parts guest_file_vector_large_${part})
     endforeach()
