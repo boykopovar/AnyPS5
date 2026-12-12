@@ -189,6 +189,14 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
         const char* rejected = nullptr;
     };
     static Index& index = *new Index;
+    const auto writtenStamp = [&](const std::filesystem::path& written) {
+        try {
+            return std::filesystem::last_write_time(written);
+        } catch (...) {
+            index = Index{};
+            throw;
+        }
+    };
     static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
         std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
     const auto path = PipelineInputsPath();
@@ -228,8 +236,9 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
     if (!addRequest && !addCompute && !addGraphics) {
         if (index.size != index.validBytes) {
             std::filesystem::resize_file(path, index.validBytes);
+            const auto written = writtenStamp(path);
             index.size = index.validBytes;
-            index.stamp = std::filesystem::last_write_time(path);
+            index.stamp = written;
         }
         return observeInputStore(path, {index.stamp, index.size}, false);
     }
@@ -257,9 +266,10 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
     }
     out.close();
     if (!out) throw std::runtime_error("could not append to the pipeline input store");
+    const auto written = writtenStamp(path);
     index.validBytes += bytesToWrite;
     index.size = index.validBytes;
-    index.stamp = std::filesystem::last_write_time(path);
+    index.stamp = written;
     if (addRequest) index.requests.insert(requestKey);
     if (addCompute) index.compute.insert(computeKey);
     if (addGraphics) index.graphics.insert(graphics->id);
