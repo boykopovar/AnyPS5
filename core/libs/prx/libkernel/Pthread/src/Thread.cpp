@@ -1068,11 +1068,11 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         throw std::runtime_error("Guest thread is already finishing");
     CurrentGuestState().finishing = true;
     CurrentGuestState().exiting = true;
-    UnregisterStack(self);
     if (const auto callback = threadDtors.load())
         callback();
     ThreadLifecycle::RunKeyDtors();
     ThreadLifecycle::ReleaseRobustUmutexes();
+    UnregisterStack(self);
     {
         auto& registry = CpuClocks();
         std::lock_guard lock(registry.lock);
