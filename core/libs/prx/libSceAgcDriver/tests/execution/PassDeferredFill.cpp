@@ -181,6 +181,22 @@ std::size_t Lit(const std::vector<std::byte>& pixels) {
     return lit;
 }
 
+using Breaks = std::array<std::uint64_t, AgcDriver::Graphics::PassBreakCount>;
+
+void ExpectClosedBy(const Breaks& before, bool byDraw, const std::string& what) {
+    const auto after = AgcDriver::Graphics::DrawPassBreaks();
+    std::uint64_t total = 0;
+    std::uint64_t fill = 0;
+    std::uint64_t hazard = 0;
+    for (std::size_t reason = 0; reason < after.size(); ++reason) {
+        const auto count = after[reason] - before[reason];
+        total += count;
+        if (reason == static_cast<std::size_t>(AgcDriver::Graphics::PassBreak::Fill)) fill += count;
+        if (reason >= static_cast<std::size_t>(AgcDriver::Graphics::PassBreak::ReadAfterWrite)) hazard += count;
+    }
+    Expect(total == 1u && (byDraw ? hazard : fill) == 1u, what + (byDraw ? ": the pass was not still open for the draw to end it" : ": the fill did not end the open pass"));
+}
+
 DrawPassCounts Passes() {
     return AgcDriver::Graphics::DrawPassTotals()[0];
 }
@@ -239,13 +255,11 @@ int main() {
         std::fill(Pixels().begin(), Pixels().end(), std::byte{0});
         Draw(*device, empty);
         before = Passes();
-        const auto fillBreak = static_cast<std::size_t>(AgcDriver::Graphics::PassBreak::Fill);
-        const auto fillBreaksBefore = AgcDriver::Graphics::DrawPassBreaks()[fillBreak];
+        auto breaks = AgcDriver::Graphics::DrawPassBreaks();
         Fill(*device, Later().data(), sizeof(Later()), Zero, "a fill of the vertices a later draw reads");
         Draw(*device, later);
         ExpectPasses(before, 1u, 0u, "a draw reading the memory a fill wrote after the pass began");
-        const auto fillBreaks = AgcDriver::Graphics::DrawPassBreaks()[fillBreak] - fillBreaksBefore;
-        Expect(fillBreaks == (deferring ? 0u : 1u), std::string(deferring ? "a deferred fill ended the open pass itself" : "a fill recorded at once did not end the open pass") + " before the draw reading its memory");
+        ExpectClosedBy(breaks, deferring, deferring ? "a deferred fill of the vertices a later draw reads" : "a fill recorded at once of the vertices a later draw reads");
         Settle(*device);
         Expect(Lit(Read()) == 0u, "a draw read its vertices from before the fill recorded ahead of it");
 
@@ -256,9 +270,11 @@ int main() {
         std::fill(Pixels().begin(), Pixels().end(), std::byte{0});
         Draw(*device, empty);
         before = Passes();
+        breaks = AgcDriver::Graphics::DrawPassBreaks();
         Fill(*device, direct.First().data(), sizeof(Vertices), Zero, "a fill through one direct view of the vertices a later draw reads through another");
         Draw(*device, aliased);
         ExpectPasses(before, 1u, 0u, "a draw reading through another view the direct memory a fill wrote after the pass began");
+        ExpectClosedBy(breaks, false, "a fill through one direct view of the vertices a later draw reads through another");
         Settle(*device);
 
         Draw(*device, cover);
