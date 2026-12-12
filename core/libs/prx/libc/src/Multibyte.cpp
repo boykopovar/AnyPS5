@@ -91,7 +91,53 @@ std::size_t LocaleStringToWide(
     std::uint16_t* destination, const char* cursor, std::size_t capacity, unsigned char* state,
     const char*& position, int& error
 ) {
+    constexpr std::size_t SourceBlockBytes = 4096;
+    constexpr std::size_t OutputBlockUnits = 512;
+    char sourceBlock[SourceBlockBytes];
+    const char* blockStart = nullptr;
+    std::size_t blockBytes = 0;
+    std::uint16_t outputBlock[OutputBlockUnits];
+    const char* outputStarts[OutputBlockUnits];
+    std::size_t outputBase = 0;
+    std::size_t outputCount = 0;
     std::size_t converted = 0;
+
+    const auto readByte = [&](const char* address, char& byte) {
+        const auto at = reinterpret_cast<std::uintptr_t>(address);
+        if (blockBytes != 0) {
+            const auto start = reinterpret_cast<std::uintptr_t>(blockStart);
+            if (at >= start && at < start + blockBytes) {
+                byte = sourceBlock[at - start];
+                return true;
+            }
+        }
+        for (const std::size_t attempt : {SourceBlockBytes, SourceBlockBytes / 4, SourceBlockBytes / 16}) {
+            if (GuestCopyIn_nid_no_patch(sourceBlock, address, attempt)) {
+                blockStart = address;
+                blockBytes = attempt;
+                byte = sourceBlock[0];
+                return true;
+            }
+        }
+        blockBytes = 0;
+        return GuestCopyIn_nid_no_patch(&byte, address, 1);
+    };
+    const auto flush = [&]() {
+        if (outputCount == 0) return true;
+        if (!GuestCopyOut_nid_no_patch(destination + outputBase, outputBlock, outputCount * sizeof(std::uint16_t))) {
+            for (std::size_t index = 0; index < outputCount; ++index) {
+                if (!GuestCopyOut_nid_no_patch(destination + outputBase + index, outputBlock + index, sizeof(std::uint16_t))) {
+                    position = outputStarts[index];
+                    error = 14;
+                    return false;
+                }
+            }
+        }
+        outputBase += outputCount;
+        outputCount = 0;
+        return true;
+    };
+
     while (!destination || converted < capacity) {
         std::uint64_t accumulator = 0;
         std::memcpy(&accumulator, state, sizeof(accumulator));
@@ -101,18 +147,21 @@ std::size_t LocaleStringToWide(
             if (consumed == LocaleMaxLength) {
                 std::memcpy(state, &accumulator, sizeof(accumulator));
                 StorePending(state, pending);
+                if (destination && !flush()) return Invalid;
                 position = cursor;
                 error = 86;
                 return Invalid;
             }
             char raw = 0;
-            if (!GuestCopyIn_nid_no_patch(&raw, cursor + consumed, 1)) {
+            if (!readByte(cursor + consumed, raw)) {
+                if (destination && !flush()) return Invalid;
                 position = cursor;
                 error = 14;
                 return Invalid;
             }
             const auto byte = static_cast<unsigned char>(raw);
             if ((pending == 0 && byte >= 0xf0) || !DecodeUtf8Byte(byte, accumulator, pending)) {
+                if (destination && !flush()) return Invalid;
                 position = cursor;
                 error = 86;
                 return Invalid;
@@ -120,19 +169,22 @@ std::size_t LocaleStringToWide(
             ++consumed;
         }
         const auto value = static_cast<std::uint16_t>(accumulator);
-        if (destination && !GuestCopyOut_nid_no_patch(destination + converted, &value, sizeof(value))) {
-            position = cursor;
-            error = 14;
-            return Invalid;
+        if (destination) {
+            if (outputCount == OutputBlockUnits && !flush()) return Invalid;
+            outputBlock[outputCount] = value;
+            outputStarts[outputCount] = cursor;
+            ++outputCount;
         }
         StorePending(state, 0);
         if (accumulator == 0) {
+            if (destination && !flush()) return Invalid;
             position = nullptr;
             return converted;
         }
         cursor += consumed;
         ++converted;
     }
+    if (destination && !flush()) return Invalid;
     position = cursor;
     return converted;
 }
