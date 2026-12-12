@@ -2859,10 +2859,18 @@ int APS5_VABI sceSaveDataIsDeletingUsbDb(void) {
     return 0;
 }
 
-int APS5_VABI sceSaveDataIsMounted() {
+int APS5_VABI sceSaveDataIsMounted(std::int32_t /*unknown*/, std::uint32_t* result) {
     if (g_initializations == 0) return SAVE_DATA_ERROR_NOT_INITIALIZED;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (result == nullptr) NotImplemented_nid_no_patch(__func__);
+    std::uint32_t value;
+    {
+        std::lock_guard lock(g_slots_mutex);
+        value = any_slot_used() ? 1u : 0u;
+    }
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(result, &value, sizeof(value));
+    errno = savedErrno;
+    return written ? SAVE_DATA_OK : SAVE_DATA_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceSaveDataManualDelete(void) {
