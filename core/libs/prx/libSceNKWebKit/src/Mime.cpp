@@ -419,6 +419,10 @@ bool IsSupportedJSONMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     return false;
 }
 
+bool IsSupportedMediaMIMEType(const NKWebKit::WtfAbi::StringImpl*) {
+    return false;
+}
+
 bool IsXMLMIMEType(const NKWebKit::WtfAbi::StringImpl* impl) {
     if (!impl) return false;
     if (EqualLettersIgnoringASCIICase(impl, "text/xml") || EqualLettersIgnoringASCIICase(impl, "application/xml")) {
@@ -931,11 +935,12 @@ NKWebKit::WtfAbi::String APS5_VABI _ZN7WebCore16MIMETypeRegistry25mediaMIMETypeF
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry15canShowMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (IsSupportedImageMIMEType(mimeType.impl)) return true;
     if (IsSupportedNonImageMIMEType(mimeType.impl)) return true;
+    if (IsSupportedMediaMIMEType(mimeType.impl)) return true;
     if (!mimeType.impl || mimeType.impl->length == 0) return false;
     if (IsSupportedJavaScriptMIMEType(mimeType.impl)) return true;
     if (IsSupportedJSONMIMEType(mimeType.impl)) return true;
     if (StartsWithLettersIgnoringASCIICase(mimeType.impl, "text/")) return !IsUnsupportedTextMIMEType(mimeType.impl);
-    NotImplemented_nid_no_patch(__func__);
+    return false;
 }
 
 NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETypeRegistry21extensionsForMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String&) {
@@ -961,7 +966,7 @@ NKWebKit::WtfAbi::Vector<NKWebKit::WtfAbi::String> APS5_VABI _ZN7WebCore16MIMETy
 
 bool APS5_VABI _ZN7WebCore16MIMETypeRegistry24isSupportedMediaMIMETypeERKN3WTF6StringE(const NKWebKit::WtfAbi::String& mimeType) {
     if (!mimeType.impl || mimeType.impl->length == 0) return false;
-    NotImplemented_nid_no_patch(__func__);
+    return IsSupportedMediaMIMEType(mimeType.impl);
 }
 
 }
