@@ -81,7 +81,9 @@ constexpr std::uint32_t Uint16AbgrExport = 7;
 constexpr std::uint32_t Format16161616Float = 71;
 constexpr std::uint32_t Unorm8x4SwappedInfo = 0x8828u;
 constexpr std::uint32_t Uint8x4Info = 0x8428u;
+constexpr std::uint32_t Srgb8x4Info = 0x8628u;
 constexpr std::uint32_t Format8888Unorm = 56;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t Format8888Uint = 60;
 constexpr std::uint32_t Format8888Sint = 61;
 constexpr std::uint32_t Format8Uint = 5;
@@ -313,6 +315,20 @@ AgcDriver::Graphics::ColorTarget DecodeSwappedTarget(const Block& block) {
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_B8G8R8A8_UNORM && color.samples == Samples && color.extent.width == Side && color.extent.height == Side, "the swapped 8_8_8_8 target did not decode as a 16x16 BGRA8 surface of 4 samples");
+    return color;
+}
+
+AgcDriver::Graphics::ColorTarget DecodeSrgbTarget(const Block& block) {
+    AgcDriver::Registers cx;
+    cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
+    cx[0x31b] = 0;
+    cx[0x31c] = Srgb8x4Info;
+    cx[0x31d] = MultisampledAttrib;
+    cx[0x3b0] = ((Side - 1u) << 14u) | (Side - 1u);
+    cx[0x3b8] = TiledAttrib3;
+    cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
+    const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
+    Require(color.format == VK_FORMAT_R8G8B8A8_SRGB && color.samples == Samples && color.extent.width == Side && color.extent.height == Side, "the sRGB 8_8_8_8 target did not decode as a 16x16 RGBA8 sRGB surface of 4 samples");
     return color;
 }
 
@@ -1034,6 +1050,22 @@ void RequireRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint3
         refusal = error.what();
     }
     Require(refusal.find(expected) != std::string::npos, what + " was not refused: " + refusal);
+}
+
+void RequireSkipDegammaFirstSampleRefused(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& texture) {
+    auto sampler = PointMipSampler;
+    sampler[0] |= 1u << 31u;
+    std::string refusal;
+    try {
+        std::vector<std::uint32_t> userData;
+        const auto program = CompileProgram(device, PlaneCode, texture, userData, sampler);
+        Buffer.fill(0u);
+        device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(PlaneCode.data()));
+        device.WaitIdle();
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    Require(refusal.find("reading sample 0 of a multisampled sRGB texture through a sampler that skips degamma is not implemented") != std::string::npos, "sample 0 of a 4x target read as sRGB through a SKIP_DEGAMMA sampler was not refused: " + refusal);
 }
 
 std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t fragments, std::uint32_t pipeBankXor, bool uniform) {
@@ -3007,6 +3039,10 @@ int main(int argc, char** argv) {
         const auto swappedSamples = LoadSamples(*device, swapped, Format8888Unorm);
         CheckSwappedSamples(swappedSamples);
         CheckFirstSampleReads(*device, TargetDescriptor(swapped, SampleShift, Format8888Unorm), swappedSamples, true, "from a 4x BGRA8 target read through an RGBA8 descriptor");
+        Block srgbTarget(4u * BlockBytes);
+        Draw(*device, TargetState(DecodeSrgbTarget(srgbTarget)), 0, 2u, Unorm8PixelCode);
+        RequireSkipDegammaFirstSampleRefused(*device, TargetDescriptor(srgbTarget, SampleShift, Format8888Srgb));
+        std::puts("sample 0 of a 4x sRGB color target read through a SKIP_DEGAMMA sampler is refused before descriptor creation");
         std::puts("a 4x BGRA8 color target loaded through an RGBA8 texture descriptor reads its drawn color with red and blue swapped");
         Block packedFloat(4u * BlockBytes);
         Draw(*device, TargetState(DecodePackedFloatTarget(packedFloat)));

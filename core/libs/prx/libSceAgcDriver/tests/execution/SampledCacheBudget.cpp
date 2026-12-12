@@ -57,6 +57,7 @@ using TestSupport::FetchTexels;
 
 constexpr std::uint32_t Side = 256;
 constexpr std::uint32_t Format32UInt = 20;
+constexpr std::uint32_t Format8888Srgb = 130;
 constexpr std::uint32_t FormatBc5UNorm = 177;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
@@ -2190,6 +2191,19 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
         const auto added = std::make_unique<WatchedSurface>(context);
         Require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() != allocations, "adding a guest allocation did not move the allocation generation");
         dropped(surfaces[3]->Address(), "a guest allocation was added");
+    }
+    if (mode == "lookup-memo-proofs-unorm-view") {
+        ClearCachedTextures(context.device);
+        Recorder::CountPresent();
+        const auto words = Descriptor(surfaces[0]->Address(), Side, Format8888Srgb);
+        const auto srgb = CachedSampledTexture(context, words);
+        Require(srgb != nullptr && CachedSampledTexture(context, words) == srgb, "the second sRGB lookup of an unchanged descriptor returned another texture");
+        const auto before = FullSampledLookups();
+        const auto unorm = CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true);
+        Require(unorm != nullptr && unorm != srgb, "a UNORM view lookup of an sRGB descriptor returned the sRGB texture");
+        Require(FullSampledLookups() != before, "a UNORM view lookup of an sRGB descriptor was served from the memo of the sRGB lookup");
+        Require(CachedSampledTexture(context, words) == srgb, "the sRGB lookup after a UNORM view lookup returned another texture");
+        Require(CachedSampledTexture(context, words, VK_IMAGE_VIEW_TYPE_2D, true) == unorm, "the second UNORM view lookup returned another texture");
     }
     if (mode == "lookup-memo-proofs-import") {
         if (context.hostImportAlignment != 0) {
