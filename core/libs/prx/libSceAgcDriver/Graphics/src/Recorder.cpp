@@ -1743,6 +1743,44 @@ void CommandState::Invalidate() noexcept {
     dynamicSlots = 0;
     pipeline = VK_NULL_HANDLE;
     pipelineKnown = false;
+    boundLayouts = {};
+    boundSets = {};
+    boundIndexBuffer = VK_NULL_HANDLE;
+    boundIndexOffset = 0;
+    boundIndexType = VK_INDEX_TYPE_UINT32;
+    indexBound = false;
+    boundVertexCount = 0;
+}
+
+void CommandState::BindDescriptorSet(const Context& context, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, std::uint32_t firstSet, VkDescriptorSet set) {
+    if (bindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS && firstSet < boundSets.size()) {
+        if (boundLayouts[firstSet] == layout && boundSets[firstSet] == set) return;
+        boundLayouts[firstSet] = layout;
+        boundSets[firstSet] = set;
+    }
+    context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, bindPoint, layout, firstSet, 1, &set, 0, nullptr);
+}
+
+void CommandState::BindIndexBuffer(const Context& context, VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+    if (indexBound && boundIndexBuffer == buffer && boundIndexOffset == offset && boundIndexType == type) return;
+    indexBound = true;
+    boundIndexBuffer = buffer;
+    boundIndexOffset = offset;
+    boundIndexType = type;
+    context.Resolved(&DeviceFunctions::cmdBindIndexBuffer, "vkCmdBindIndexBuffer")(commands, buffer, offset, type);
+}
+
+void CommandState::BindVertexBuffers(const Context& context, std::uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets) {
+    if (count == 0) return;
+    if (count <= boundVertexBuffers.size()) {
+        if (boundVertexCount == count && std::equal(buffers, buffers + count, boundVertexBuffers.begin()) && std::equal(offsets, offsets + count, boundVertexOffsets.begin())) return;
+        boundVertexCount = count;
+        std::copy_n(buffers, count, boundVertexBuffers.begin());
+        std::copy_n(offsets, count, boundVertexOffsets.begin());
+    } else {
+        boundVertexCount = 0;
+    }
+    context.Resolved(&DeviceFunctions::cmdBindVertexBuffers, "vkCmdBindVertexBuffers")(commands, 0, count, buffers, offsets);
 }
 
 template<typename TValue, typename TEqual, typename TEmit>
@@ -2303,6 +2341,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         open->passHazards.Clear();
         setWriteOnlyHazards(false);
         open->passHazards.BeginPass();
+        open->graphicsState.InvalidateDescriptors();
         return {commands, false, true, reason};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
@@ -2320,6 +2359,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         setWriteOnlyHazards(false);
     }
     open->passHazards.BeginPass();
+    open->graphicsState.InvalidateDescriptors();
     return {commands, false, !elide, reason};
 }
 
