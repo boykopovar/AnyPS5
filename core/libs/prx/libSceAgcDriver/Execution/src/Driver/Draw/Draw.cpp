@@ -923,6 +923,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 outer = std::exchange(pendingDrawPhases(), PendingDrawPhases{});
             }
             DrawPipeline::FollowEpoch(job.epoch);
+            DrawPipeline::Active() = job.pipelined;
             GuestMemory::SetCurrentPacket(job.packetOpcode, job.submissionQueue);
             PerformanceTimer finishTiming("Driver.DrawFinish");
             bool finished = false;
