@@ -240,7 +240,7 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
     def test_recognized_states_keep_skips_and_nonexecution_distinct(self):
         cases = [{"name": "passed"}, failure(),
                  {"name": "error", "status": "error", "details": [{"kind": "error", "text": "fixture error"}]},
-                 {"name": "skip", "status": "notrun", "details": [{"kind": "skipped", "message": "fixture skip"}]},
+                 {"name": "skip", "status": "notrun", "details": [{"kind": "skipped", "message": "SKIP_RETURN_CODE=77"}]},
                  {"name": "disabled", "status": "disabled", "details": [{"kind": "skipped"}]},
                  {"name": "notrun", "status": "notrun"}, failure("timeout", message="Timeout")]
         parsed = subject.parse_bundle_junit(junit(cases))
@@ -253,11 +253,27 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         cases = [{"name": "unsupported", "status": "future-status"},
                  {"name": "conflicting", "details": [{"kind": "failure"}, {"kind": "skipped"}]},
                  {"name": "contradiction", "status": "passed", "details": [{"kind": "failure"}]},
-                 failure("unrecognized_exit", message="Exit code 0xc0000374")]
+                 failure("unrecognized_exit", message="Exit code 0x00000003")]
         parsed = subject.parse_bundle_junit(junit(cases))
         for case in parsed["cases"].values():
             self.assertEqual(case["state"], "unknown")
             self.assertTrue(case["reason"])
+
+    def test_ctest_process_errors_are_recognized(self):
+        process_errors = ("Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                          "Subprocess aborted", "BAD_COMMAND", "Exit code 0xc0000409", "Exit code 0xc0000374")
+        cases = [failure(message, message=message) for message in process_errors]
+        mixed = failure("mixed", message="SEGFAULT")
+        mixed["details"].append({"kind": "failure", "message": "Failed"})
+        cases.extend((failure("ordinary"), mixed,
+                      failure("unrecognized", message="Exit code 0x00000003"),
+                      failure("partial exception", message="Exit code 0xc000040"),
+                      failure("extra text", message="Exit code 0xc0000409 extra")))
+        parsed = subject.parse_bundle_junit(junit(cases))
+        self.assertEqual({name: case["state"] for name, case in parsed["cases"].items()},
+                         {**dict.fromkeys(process_errors, "error"),
+                          "ordinary": "failed", "mixed": "unknown", "unrecognized": "unknown",
+                          "partial exception": "unknown", "extra text": "unknown"})
 
     def test_duplicate_and_missing_case_names_are_invalid(self):
         for raw in (junit([{"name": "same"}, {"name": "same"}]),
@@ -286,6 +302,41 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         report = self.compare(*self.paired_bundles(raw=raw))
         self.assertFalse(report["summary"]["paired_observations_complete"])
         self.assertFalse(report["summary"]["execution_coverage_complete"])
+
+    def test_cases_nested_in_metadata_remain_unknown_observations(self):
+        case = b'<testcase name="embedded"><system-out>retained output</system-out></testcase>'
+        for wrapped in (
+            b'<properties><property name="example">' + case + b'</property></properties>',
+            b'<system-out>' + case + b'</system-out>',
+            b'<system-err>' + case + b'</system-err>',
+            b'<properties><testsuite>' + case + b'</testsuite></properties>',
+            b'<testsuites><testsuite>' + case + b'</testsuite></testsuites>',
+        ):
+            raw = b'<testsuite tests="1">' + wrapped + b'</testsuite>'
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertTrue(parsed["counts_consistent"])
+                self.assertEqual(parsed["cases"]["embedded"]["state"], "unknown")
+                self.assertEqual(parsed["cases"]["embedded"]["system_out"], ["retained output"])
+                self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "embedded"
+                                    for gap in parsed["gaps"]))
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertFalse(report["summary"]["paired_observations_complete"])
+                self.assertFalse(report["summary"]["observed_execution_complete"])
+
+    def test_supported_nested_suites_keep_complete_observations(self):
+        case = b'<testcase name="observed" status="run"/>'
+        for raw in (
+            b'<testsuite><testsuite>' + case + b'</testsuite></testsuite>',
+            b'<testsuites><testsuites><testsuite>' + case + b'</testsuite></testsuites></testsuites>',
+        ):
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertEqual(parsed["cases"]["observed"]["state"], "passed")
+                self.assertEqual(parsed["gaps"], [])
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertTrue(report["summary"]["paired_observations_complete"])
+                self.assertTrue(report["summary"]["observed_execution_complete"])
 
     def test_empty_valid_suite_is_a_coverage_gap(self):
         parsed = subject.parse_bundle_junit(b'<testsuite tests="20"/>')
@@ -339,13 +390,19 @@ class ObservationTests(BundleFixture, unittest.TestCase):
                 self.assertFalse(report["summary"]["paired_observations_complete"])
                 self.assertFalse(report["summary"]["execution_coverage_complete"])
 
-    def test_failed_to_passed_and_failed_to_skip_remain_distinct(self):
-        baseline = self.bundle([failure("improved"), failure("not_executed")])
-        candidate = self.bundle([{"name": "improved"}, {"name": "not_executed", "status": "notrun",
-                                                       "details": [{"kind": "skipped"}]}])
+    def test_transitions_distinguish_passes_skips_and_tests_that_never_started(self):
+        baseline = self.bundle([failure("improved"), failure("skipped"), failure("not_executed")])
+        candidate = self.bundle([
+            {"name": "improved"},
+            {"name": "skipped", "status": "notrun",
+             "details": [{"kind": "skipped", "message": "SKIP_RETURN_CODE=77"}]},
+            {"name": "not_executed", "status": "notrun",
+             "details": [{"kind": "skipped", "message": "Fixture dependency failed"}]},
+        ])
         report = self.compare(baseline, candidate)
         self.assertEqual(report["cases"]["improved"]["transition"], "failed -> passed")
-        self.assertEqual(report["cases"]["not_executed"]["transition"], "failed -> skipped")
+        self.assertEqual(report["cases"]["skipped"]["transition"], "failed -> skipped")
+        self.assertEqual(report["cases"]["not_executed"]["transition"], "failed -> notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
 
     def test_context_changes_and_nulls_are_reported(self):
@@ -529,7 +586,8 @@ class CliTests(BundleFixture, unittest.TestCase):
             value["ci"] = {key: None for key in value["ci"]}
             value["runner"] = {key: None for key in value["runner"]}
             value["test"].update(selection=None, repeat=None, step_outcome="success")
-        case = {"name": "not_executed", "status": "notrun", "details": [{"kind": "skipped"}]}
+        case = {"name": "not_executed", "status": "notrun",
+                "details": [{"kind": "skipped", "message": "SKIP_REGULAR_EXPRESSION_MATCHED"}]}
         baseline, candidate = self.paired_bundles([case], changes=local)
         code, out, err = self.cli(baseline, candidate, "--json")
         self.assertEqual(code, 0, err)
@@ -607,8 +665,8 @@ class CTestIntegrationTests(BundleFixture, unittest.TestCase):
         self.assertEqual(report["cases"]["failed"]["baseline"]["state"], "failed")
         self.assertEqual(report["cases"]["skip"]["baseline"]["state"], "skipped")
         self.assertEqual(report["cases"]["disabled"]["baseline"]["state"], "disabled")
-        self.assertNotEqual(report["cases"]["consumer"]["baseline"]["state"], "passed")
-        self.assertNotEqual(report["cases"]["missing"]["baseline"]["state"], "passed")
+        self.assertEqual(report["cases"]["consumer"]["baseline"]["state"], "notrun")
+        self.assertEqual(report["cases"]["missing"]["baseline"]["state"], "notrun")
         self.assertFalse(report["summary"]["execution_coverage_complete"])
         self.assertEqual((baseline.read_bytes(), candidate.read_bytes()), original)
 

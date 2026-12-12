@@ -163,7 +163,7 @@ int APS5_VABI SocketPuts_nid_no_patch(Bio*, const char*) {
     NotImplemented_nid_no_patch("BIO_s_socket puts callback");
 }
 
-std::int64_t APS5_VABI SocketControl_nid_no_patch(Bio* bio, int command, std::int64_t argument, void*) {
+std::int64_t APS5_VABI SocketControl_nid_no_patch(Bio* bio, int command, std::int64_t argument, void* pointer) {
     constexpr int CtrlGetClose = 8;
     constexpr int CtrlSetClose = 9;
     constexpr int CtrlFlush = 11;
@@ -180,9 +180,25 @@ std::int64_t APS5_VABI SocketControl_nid_no_patch(Bio* bio, int command, std::in
     case CtrlFlush:
     case CtrlDup:
         return 1;
-    case CtrlSetFd:
+    case CtrlSetFd: {
+        int descriptor = 0;
+        if (!pointer || !GuestCopyIn_nid_no_patch(&descriptor, pointer, sizeof(descriptor)))
+            GuestFault_nid_no_patch(__func__);
+        if (guestBio.shutdown) {
+            if (guestBio.initialized) NotImplemented_nid_no_patch("BIO_s_socket control: closing the descriptor");
+            WriteSocketBioField(bio, offsetof(Bio, initialized), 0, __func__);
+            WriteSocketBioField(bio, offsetof(Bio, flags), 0, __func__);
+        }
+        WriteSocketBioField(bio, offsetof(Bio, number), descriptor, __func__);
+        WriteSocketBioField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
+        WriteSocketBioField(bio, offsetof(Bio, initialized), 1, __func__);
+        return 1;
+    }
     case CtrlGetFd:
-        NotImplemented_nid_no_patch("BIO_s_socket control: descriptor commands");
+        if (!guestBio.initialized) return -1;
+        if (pointer && !GuestCopyOut_nid_no_patch(pointer, &guestBio.number, sizeof(guestBio.number)))
+            GuestFault_nid_no_patch(__func__);
+        return guestBio.number;
     default:
         return 0;
     }
