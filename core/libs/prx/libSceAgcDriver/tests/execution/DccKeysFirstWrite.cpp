@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -169,17 +170,17 @@ private:
     std::uint8_t* twin = nullptr;
 };
 
-std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const std::uint8_t* keys) {
+std::array<std::uint32_t, 8> TextureDescriptor(const std::uint8_t* texels, const std::uint8_t* keys, std::uint32_t format = Format8888Unorm, bool alphaOnMsb = false) {
     const auto address = AddressOf(texels);
     const auto meta = AddressOf(keys) >> 8u;
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format8888Unorm << 20u) | (((Side - 1u) & 3u) << 30u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((Side - 1u) & 3u) << 30u),
         ((Side - 1u) >> 2u) | ((Side - 1u) << 14u),
         0xfacu | (TileRenderTarget64KB << 20u) | (Type2D << 28u),
         0u,
         0u,
-        (1u << 20u) | (1u << 21u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
+        (1u << 20u) | (1u << 21u) | (std::uint32_t{alphaOnMsb} << 22u) | (static_cast<std::uint32_t>(meta & 0xffu) << 24u),
         static_cast<std::uint32_t>(meta >> 8u),
     };
 }
@@ -213,6 +214,87 @@ void RequireKeys(const std::uint8_t* keys, std::uint8_t expected, const std::str
     char message[256];
     std::snprintf(message, sizeof(message), "%s: %zu of %zu key bytes are 0x%02x (key 0 is 0x%02x)", what.c_str(), found, KeyBytes, expected, keys[0]);
     Require(found == KeyBytes, message);
+}
+
+constexpr std::uint32_t Format16Unorm = 7;
+struct StorageClearCase {
+    std::uint32_t format;
+    bool alphaOnMsb;
+    std::uint8_t key;
+    std::uint32_t expectedWord;
+};
+
+constexpr StorageClearCase storageClearCases[]{
+    {Format16Unorm, false, 0x40, 0x00000000u}, {Format16Unorm, true, 0x40, 0xffffffffu},
+    {Format16Unorm, false, 0x80, 0xffffffffu}, {Format16Unorm, true, 0x80, 0x00000000u},
+    {Format8888Unorm, true, 0x40, 0xff000000u}, {Format8888Unorm, true, 0x80, 0x00ffffffu},
+};
+
+bool CheckStorageClearPixels(const AgcDriver::Graphics::Context& context, VkImage image, const StorageClearCase& test, const char* stage) {
+    using namespace AgcDriver::Graphics;
+    const auto bytes = Side * Side * (test.format == Format16Unorm ? 2u : 4u);
+    Buffer readback(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    CommandBatch batch(context);
+    const auto commands = batch.Handle();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {Side, Side, 1};
+    context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, image, VK_IMAGE_LAYOUT_GENERAL, readback.Handle(), 1, &region);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    batch.SubmitAndWait();
+    readback.Invalidate();
+    const auto pixels = readback.Bytes();
+    const auto expected = test.expectedWord;
+    for (std::size_t offset = 0; offset < bytes; offset += sizeof(expected)) {
+        std::uint32_t actual;
+        std::memcpy(&actual, pixels.data() + offset, sizeof(actual));
+        if (actual != expected) {
+            std::fprintf(stderr, "%s format %u alphaOnMsb %d key 0x%02x byte %zu: expected %08x, read %08x\n",
+                         stage, test.format, test.alphaOnMsb, test.key, offset, expected, actual);
+            return false;
+        }
+    }
+    return true;
+}
+
+void RunStorageClear(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    unsigned failures = 0;
+    for (auto test : storageClearCases) {
+        auto* keys = block + KeysOffset;
+        std::memset(block, 0x55, SurfaceBytes);
+        std::memset(keys, test.key, KeyBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
+        auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        const auto initialKey = test.key == 0x40 ? DccKeys::Clear0001 : DccKeys::Clear1110;
+        Require(image && image->UploadedKeys() == initialKey, "storage upload did not use the DCC clear");
+        device.WaitIdle();
+        if (!CheckStorageClearPixels(context, image->Image(), test, "upload")) ++failures;
+        if (test.format == Format16Unorm) {
+            test.alphaOnMsb = !test.alphaOnMsb;
+            test.expectedWord = ~test.expectedWord;
+            const auto rebound = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block, keys, test.format, test.alphaOnMsb));
+            if (AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image)) {
+                std::fprintf(stderr, "repeat reused the old alpha placement for key 0x%02x, requested alphaOnMsb %d\n", test.key, test.alphaOnMsb);
+                ++failures;
+            }
+            image = AgcDriver::Graphics::CachedStorageSurface(context, rebound);
+            device.WaitIdle();
+            if (!CheckStorageClearPixels(context, image->Image(), test, "rebind")) ++failures;
+            Require(AgcDriver::Graphics::RepeatStorageSurface(context, rebound, image) == image, "unchanged DCC placement did not reuse the resident image");
+        }
+        test.key ^= 0xc0;
+        test.expectedWord = ~test.expectedWord;
+        std::memset(keys, test.key, KeyBytes);
+        Require(StorageTexture::ClearByKeysFill(AddressOf(keys), KeyBytes, test.key) == 1, "the key fill did not clear the resident image");
+        device.WaitIdle();
+        if (!CheckStorageClearPixels(context, image->Image(), test, "refill")) ++failures;
+        block += BlockBytes;
+    }
+    Require(failures == 0, "a storage image DCC clear selected the wrong component");
 }
 
 void Run(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -1325,6 +1407,11 @@ int main(int argc, char** argv) {
         std::optional<GuestBlock> hinted;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-single-component-clear") {
+            block.emplace(false, false, std::size(storageClearCases) * BlockBytes);
+            RunStorageClear(*device, block->Data());
+            return 0;
+        }
         if (argc == 2) {
             const auto mode = std::find_if(KeyWriteModes.begin(), KeyWriteModes.end(), [&](const KeyWriteMode& entry) { return entry.name == argv[1]; });
             Require(mode != KeyWriteModes.end(), std::string("DCC keys first write: unknown mode ") + argv[1]);
