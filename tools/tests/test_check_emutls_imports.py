@@ -1,3 +1,4 @@
+import os
 import sys
 import tempfile
 import unittest
@@ -104,6 +105,19 @@ class PeModulesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(RuntimeError):
                 check_emutls_imports.pe_modules(Path(directory))
+
+    def test_find_objdump_preserves_relative_explicit_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "local-objdump"
+            tool.write_text("", encoding="utf-8")
+            previous = Path.cwd()
+            os.chdir(directory)
+            try:
+                resolved = check_emutls_imports.find_objdump("./local-objdump")
+            finally:
+                os.chdir(previous)
+            self.assertTrue(Path(resolved).is_absolute())
+            self.assertEqual(resolved, str(tool.resolve()))
 
 
 if __name__ == "__main__":

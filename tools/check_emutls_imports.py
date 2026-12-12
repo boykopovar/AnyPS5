@@ -122,7 +122,7 @@ def pe_modules(directory):
 def find_objdump(value):
     candidate = Path(value)
     if candidate.is_file():
-        return str(candidate)
+        return str(candidate.resolve())
     found = shutil.which(value)
     if found is None:
         raise RuntimeError(f"objdump not found: {value}")
