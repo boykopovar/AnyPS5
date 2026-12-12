@@ -597,6 +597,15 @@ void TestExtensions() {
     Require(allocations.empty());
 }
 
+bool GetExtensionFaults(const LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_get_ext_d2i_nid_postfix(crl, 88, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestExtensionArgumentErrors() {
     const Bytes der = BuildCrl(Join({
         TbsHead(),
@@ -607,6 +616,10 @@ void TestExtensionArgumentErrors() {
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(nullptr, 88, nullptr, nullptr); });
     LibreSsl3X509Crl withoutInfo{};
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(&withoutInfo, 88, nullptr, nullptr); });
+    Require(GetExtensionFaults(reinterpret_cast<const LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+    LibreSsl3X509Crl badInfo{};
+    badInfo.crl = reinterpret_cast<LibreSsl3CrlInfo*>(static_cast<std::uintptr_t>(0x10));
+    Require(GetExtensionFaults(&badInfo));
     FreeCrlValue(crl);
     Require(allocations.empty());
 }
