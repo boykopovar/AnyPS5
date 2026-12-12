@@ -376,6 +376,16 @@ alignas(256) constexpr std::array<std::uint32_t, 37> RuntimePointerCode{
     0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+constexpr std::uint32_t RuntimeCaptureStorageTableOffset = PaletteOffset + 128u * 32u;
+alignas(256) constexpr auto RuntimePointerWithStorageTableCode = [] {
+    std::array<std::uint32_t, RuntimePointerCode.size() + StoreLaneTableCode.size() - 1u> code{};
+    const auto storage = std::copy_n(RuntimePointerCode.begin(), RuntimePointerCode.size() - 1u, code.begin());
+    std::copy(StoreLaneTableCode.begin(), StoreLaneTableCode.end(), storage);
+    storage[1] = 0xfa000000u | RuntimeCaptureStorageTableOffset;
+    storage[3] = 0xfa000000u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 30> SplitRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0xf4280a02u, 0x24000020u, 0x360200bfu, 0x7e020d01u,
@@ -4210,6 +4220,43 @@ Outcome RunRuntimePointer(AgcDriver::VulkanDevice& device, std::uint32_t groups,
     return RunPointer(device, RuntimePointerCode, groups);
 }
 
+void RunRuntimeCaptureStorageTableTest(AgcDriver::VulkanDevice& device) {
+    alignas(256) static std::array<std::array<std::uint32_t, Width * Height>, 2> storage{};
+    Fill();
+    std::fill(Root.begin(), Root.end(), 0u);
+    Keys.fill(0u);
+    Table.fill(0u);
+    SetEntry(0, Image(FloatTexels.data(), Format32Float));
+    SetRecord(0, PointClamp, Image(storage[0].data(), Format32UInt));
+    SetRecord(1, PointClamp, Image(storage[1].data(), Format32UInt));
+    const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
+    const auto output = Buffer(Output.data(), static_cast<std::uint32_t>(sizeof(Output)));
+    const auto storageTable = Buffer(Table.data(), static_cast<std::uint32_t>(sizeof(Table)));
+    std::copy(keys.begin(), keys.end(), Root.begin());
+    std::copy(output.begin(), output.end(), Root.begin() + 4);
+    std::copy(PointClamp.begin(), PointClamp.end(), Root.begin() + 8);
+    std::copy(storageTable.begin(), storageTable.end(), Root.begin() + RuntimeCaptureStorageTableOffset / 4u);
+    const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Root.data())) + PaletteOffset;
+    for (std::size_t index = 60; index < 64; index += 2) {
+        Keys[index] = static_cast<std::uint32_t>(palette);
+        Keys[index + 1u] = static_cast<std::uint32_t>(palette >> 32u);
+    }
+    const std::span<const std::uint32_t> code(RuntimePointerWithStorageTableCode);
+    const std::array<ShaderRecompiler::MemoryRegion, 4> memory{{
+        {reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)},
+        {reinterpret_cast<std::uintptr_t>(Root.data()), std::as_bytes(std::span(Root.data(), PaletteBytes / 4u))},
+        {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
+        {reinterpret_cast<std::uintptr_t>(Table.data()), std::as_bytes(std::span(Table))},
+    }};
+    PixelRegistration registeredRoot(Root.data(), Root.size() * sizeof(Root[0])), registeredKeys(Keys.data(), sizeof(Keys));
+    PixelRegistration registeredFirst(storage[0].data(), sizeof(storage[0])), registeredSecond(storage[1].data(), sizeof(storage[1]));
+    expectBindlessTables = false;
+    const auto result = Execute(device, code, Root.data(), memory, 1, Lanes, 64);
+    Require(result.bindlessHeap && result.storageTableBound && !Faulted(result), "runtime capture: dispatch did not use both the heap and the legacy storage table:\n" + result.log);
+    AgcDriver::Graphics::StorageTexture::FlushAllPending("runtime capture storage table test");
+    for (std::uint32_t lane = 0; lane < Width; ++lane) Require(storage[0][lane] == lane, "runtime capture: the legacy storage table did not write the expected texel");
+}
+
 void RunRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     Fill();
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
@@ -4627,6 +4674,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--runtime-capture") == 0) {
+            RunRuntimeAddressTests(*device);
+            RunRuntimeCaptureStorageTableTest(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
