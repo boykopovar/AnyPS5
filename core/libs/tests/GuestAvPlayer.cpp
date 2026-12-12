@@ -1047,18 +1047,22 @@ void TestPlayback() {
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "resume event missing");
 
     Check(sceAvPlayerJumpToTime(player, 700) == 0, "jump failed");
+    bool audioAfterJump = false;
+    const auto readJumpAudio = [&] {
+        if (!sceAvPlayerGetAudioData(player, &sound)) return false;
+        Check(sound.timestamp >= 700, "audio before the jump target: " + std::to_string(sound.timestamp));
+        CheckEnglishAudio(sound);
+        audioAfterJump = true;
+        return true;
+    };
     Check(WaitFor([&] {
-        if (sceAvPlayerGetAudioData(player, &sound)) {
-            Check(sound.timestamp + 1024u * 1000u / SampleRate > 700, "pre-seek audio after a jump request");
-        }
+        readJumpAudio();
         return sceAvPlayerGetVideoDataEx(player, &frame) != 0;
     }), "no frame after the jump");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
     CheckVideoFrame(frame);
     Check(frame.timestamp >= 700 && frame.timestamp <= 767, "jump landed at " + std::to_string(frame.timestamp));
-    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no audio after the jump");
-    Check(sound.timestamp >= 700, "audio before the jump target: " + std::to_string(sound.timestamp));
-    CheckEnglishAudio(sound);
+    Check(audioAfterJump || WaitFor(readJumpAudio), "no audio after the jump");
 
     events.Clear();
     const auto forward = sceAvPlayerCurrentTime(player);
