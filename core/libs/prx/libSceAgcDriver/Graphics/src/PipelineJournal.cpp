@@ -752,7 +752,7 @@ public:
 
     // Parses the file a record at a time and keeps it open for the replay, fills the dedupe index,
     // and remembers how many bytes parsed so a torn tail is cut before the next append.
-    LoadedJournal Load(const std::atomic<bool>& cancelled) {
+    LoadedJournal Load(const std::atomic<bool>& cancelled, std::atomic<bool>* waitedForLock = nullptr) {
         LoadedJournal loaded;
         if (cancelled.load(std::memory_order_relaxed) || !Enabled() || !bound.load(std::memory_order_acquire)) return loaded;
         const auto started = std::chrono::steady_clock::now();
@@ -760,6 +760,7 @@ public:
         {
             std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
             while (fileLock->Busy() && !cancelled.load(std::memory_order_relaxed)) {
+                if (waitedForLock != nullptr) waitedForLock->store(true, std::memory_order_release);
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 fileLock.emplace(lockPath, false);
             }
@@ -863,23 +864,25 @@ public:
         if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
         const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
-        const bool unresolvedGeneration = failedInputWithoutGeneration || pendingInputJobs > static_cast<std::size_t>(activeInputGeneration.has_value());
+        lock.unlock();
+        if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
+        if (inputJobs == 0) return;
         try {
-            std::set<std::uint64_t> generations;
-            if (inputJobs != 0) {
-                generations = failedInputGenerations;
-                if (activeInputGeneration) generations.insert(*activeInputGeneration);
-            }
-            lock.unlock();
-            if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
-            if (inputJobs == 0) return;
-            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration,
-                                                targets = std::vector(generations.begin(), generations.end())] {
-                std::filesystem::create_directories(inputs.parent_path());
-                auto markerLockPath = inputs;
-                markerLockPath += ".incomplete.lock";
-                CacheFileLock markerLock(markerLockPath);
-                return markerLock.Held() && MarkPipelineInputsIncomplete(inputs, inputJobs, targets, unresolvedGeneration);
+            std::packaged_task<std::size_t()> publish([this, inputs = PipelineInputsPath()]() -> std::size_t {
+                std::size_t jobs = 0;
+                bool unresolvedGeneration = false;
+                std::set<std::uint64_t> generations;
+                {
+                    std::lock_guard current(mutex);
+                    jobs = pendingInputJobs + failedInputJobs;
+                    if (jobs == 0) return 0;
+                    unresolvedGeneration = failedInputWithoutGeneration || pendingInputJobs > static_cast<std::size_t>(activeInputGeneration.has_value());
+                    generations = failedInputGenerations;
+                    if (activeInputGeneration) generations.insert(*activeInputGeneration);
+                }
+                const std::vector targets(generations.begin(), generations.end());
+                if (!MarkPipelineInputsIncomplete(inputs, jobs, targets, unresolvedGeneration)) throw std::runtime_error("the marker or its lock could not be written");
+                return jobs;
             });
             auto result = publish.get_future();
             Libc::StartHostThread(std::move(publish)).detach();
@@ -887,10 +890,10 @@ public:
                 std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; shutdown marker publication timed out\n", inputJobs);
                 return;
             }
-            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; %s shutdown marker\n",
-                         inputJobs, result.get() ? "saved" : "could not save");
+            const auto jobs = result.get();
+            if (jobs == 0) std::fprintf(stderr, "[pipeline-inputs] the %zu outstanding input writes finished before the shutdown marker; none saved\n", inputJobs);
+            else std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; saved shutdown marker\n", jobs);
         } catch (const std::exception& error) {
-            if (lock.owns_lock()) lock.unlock();
             std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot save shutdown marker: %s\n",
                          inputJobs, error.what());
         }
@@ -1485,6 +1488,8 @@ public:
 
     [[nodiscard]] bool Done() const override { return finished.load(std::memory_order_acquire); }
 
+    [[nodiscard]] bool WaitedForJournalLock() const override { return waitedForLock.load(std::memory_order_acquire); }
+
 private:
     void run() {
 #ifdef _WIN32
@@ -1494,7 +1499,7 @@ private:
 #endif
         std::call_once(loadOnce, [&] {
             try {
-                auto journal = Journal::Instance().Load(cancelled);
+                auto journal = Journal::Instance().Load(cancelled, &waitedForLock);
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
                 const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));
@@ -1640,6 +1645,7 @@ private:
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> waitedForLock{false};
     std::chrono::steady_clock::time_point started;
 };
 

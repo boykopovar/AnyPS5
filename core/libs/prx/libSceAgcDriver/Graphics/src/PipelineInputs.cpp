@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
@@ -646,6 +647,11 @@ std::uint64_t NewPipelineInputStoreGeneration() {
 
 bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
                                   std::span<const std::uint64_t> lostGenerations, bool unresolvedGeneration) {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
+    auto lockPath = path;
+    lockPath += ".incomplete.lock";
+    const CacheFileLock lock(lockPath);
+    if (!lock.Held()) return false;
     const auto previous = readIncompleteMark(path);
     const bool unknownPreviousGeneration = previous.present && (!previous.readable || previous.generations.empty());
     std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());

@@ -1177,8 +1177,10 @@ void ComputeInputIdentityTests() {
     const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
     auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
+    bool waitedForLock = false;
     if (replay) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!(waitedForLock = replay->WaitedForJournalLock()) && !replay->Done() && std::chrono::steady_clock::now() < lockDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         replay->Cancel();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1188,6 +1190,7 @@ void ComputeInputIdentityTests() {
     release.set_value();
     if (replay) replay->Wait();
     Inputs::FlushPipelineJournal();
+    Require(waitedForLock, "journal replay finished or timed out before it waited for the stalled writer's journal lock");
     Require(cancelled, "journal replay cancellation waited for a stalled writer");
     Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
     Require(std::filesystem::remove(marker), "the shutdown marker was not retained");

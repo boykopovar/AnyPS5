@@ -119,6 +119,7 @@ public:
     virtual void Cancel() = 0;
     virtual void Wait() = 0;
     [[nodiscard]] virtual bool Done() const = 0;
+    [[nodiscard]] virtual bool WaitedForJournalLock() const = 0;
 };
 
 struct PipelineJournalHooks {
