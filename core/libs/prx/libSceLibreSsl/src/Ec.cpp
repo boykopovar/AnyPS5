@@ -299,6 +299,7 @@ EcPrivateKey::~EcPrivateKey() {
 }
 
 EcKey::~EcKey() {
+    if (extraData) BN_free_nid_postfix(static_cast<Bignum*>(extraData));
     delete group;
     delete publicKey;
     delete privateKey;
@@ -781,6 +782,50 @@ const EcGroup* APS5_VABI EC_KEY_get0_group_nid_postfix(const EcKey* key) {
     return key->group;
 }
 
+Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    auto* mutableKey = const_cast<EcKey*>(key);
+    if (!mutableKey->privateKey) return nullptr;
+    if (mutableKey->extraData) return static_cast<Bignum*>(mutableKey->extraData);
+    const std::size_t size = mbedtls_mpi_size(&mutableKey->privateKey->value);
+    std::vector<unsigned char> bytes(size);
+    if (size != 0 && mbedtls_mpi_write_binary(&mutableKey->privateKey->value, bytes.data(), size) != 0) return nullptr;
+    Bignum* number = BN_bin2bn_nid_postfix(bytes.data(), static_cast<int>(bytes.size()), nullptr);
+    mutableKey->extraData = number;
+    return number;
+}
+
+int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
+    if (key == nullptr) APS5_INVALID_ARG_EX;
+    if (!privateKey) {
+        if (key->extraData) {
+            BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+            key->extraData = nullptr;
+        }
+        delete key->privateKey;
+        key->privateKey = nullptr;
+        return 1;
+    }
+    if (!key->group) NotImplemented_nid_no_patch("EC_KEY_set_private_key: a key without a group");
+    const int bits = BN_num_bits_nid_postfix(privateKey);
+    if (bits < 0) return 0;
+    const int length = (bits + 7) / 8;
+    std::vector<unsigned char> bytes(static_cast<std::size_t>(length));
+    if (length != 0 && BN_bn2bin_nid_postfix(privateKey, bytes.data()) != length) return 0;
+    auto* replacement = new EcPrivateKey(key->group->curve);
+    if (mbedtls_mpi_read_binary(&replacement->value, bytes.data(), bytes.size()) != 0) {
+        delete replacement;
+        return 0;
+    }
+    if (key->extraData) {
+        BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+        key->extraData = nullptr;
+    }
+    delete key->privateKey;
+    key->privateKey = replacement;
+    return 1;
+}
+
 int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
     if (group) {
@@ -823,6 +868,10 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     EcGroup& group = *key->group;
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
+    if (key->extraData) {
+        BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+        key->extraData = nullptr;
+    }
     Check(mbedtls_ecp_gen_keypair(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
     return 1;
 }
