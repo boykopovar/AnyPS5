@@ -306,7 +306,6 @@ int main() {
     Require(sceFontWritingLineRefersRenderStep(rtl) == nullptr);
     Require(sceFontWritingLineGetRenderMetrics(rtl, &metrics) == SCE_FONT_OK && Same(metrics, {18.0f, 0.0f, {-8.0f, 2.0f, 2.0f, 17.0f}}));
 
-
     const std::uint64_t nested[] = {0, 1, 2, 3, 1, 1, 0};
     const std::size_t nestedOrder[] = {0, 5, 4, 2, 3, 1, 6};
     Require(OrderIs(ltr, nested, nestedOrder, 7));
@@ -361,7 +360,6 @@ int main() {
     Require(sceFontWritingLineGetOrderingSpace(rtl, nullptr, nullptr, reinterpret_cast<float*>(0x10), nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontWritingLineGetOrderingSpace(rtl, reinterpret_cast<float*>(0x10), nullptr, nullptr, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER && errno == 71);
     Require(sceFontWritingLineClear(nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
-
 
     Require(sceFontWritingLineClear(rtl) == SCE_FONT_OK);
     Require(sceFontWritingLineWritesOrder(rtl, Attribute(1), &runA, &a) == SCE_FONT_OK);

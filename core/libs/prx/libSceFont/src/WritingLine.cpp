@@ -1,4 +1,3 @@
-
 #include "prx/libSceFont/include/Api.hpp"
 #include <array>
 #include <cstddef>
@@ -383,7 +382,6 @@ const FontWritingLineStep* APS5_VABI sceFontWritingLineRefersRenderStep(void* wr
     line->step.Adjusting = {};
     line->step.spacingProgress = 0.0f;
     if (!(line->steppedSpace == 0.0f) && !(line->orderingSpace == 0.0f)) line->step.spacingProgress = line->steppedSpace / line->orderingSpace;
-
     return &line->step;
 }
 

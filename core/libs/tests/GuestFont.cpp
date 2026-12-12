@@ -383,6 +383,26 @@ static void CheckWritingAfterStringDestroyed(FontHandle font) {
     Require(steps(&writing) == text.size() - 1 && sceFontWritingRefersRenderStepCharacter(&writing, &letter) == fresh + text.size() - 1);
     Require(steps(&copy) == text.size());
     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
+    const std::uint32_t rtlCodes[]{0x62F, 0x62E, 0x648, 0x644};
+    ParsedCodes rtl{rtlCodes, 4, 0, font};
+    FontTextSource rtlSource{};
+    Require(sceFontTextSourceInit(&rtlSource, rtlCodes, 4, ParseCodes, &rtl) == SCE_FONT_OK);
+    heldBlockLimit = heldBlocks.size() + 2;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_ERROR_ALLOCATION_FAILED && !string);
+    heldBlockLimit = SIZE_MAX;
+    rtl.at = 0;
+    Require(sceFontCreateString(&memory, &rtlSource, nullptr, &string) == SCE_FONT_OK);
+    std::uint32_t visualCount = 0;
+    auto* logical = sceFontStringRefersTextCharacters(string, &visualCount);
+    auto* full = sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount);
+    Require(full && visualCount == 4 && HeldBlockOf(full) && HeldBlockOf(full + 3) == HeldBlockOf(full));
+    heldBlockLimit = heldBlocks.size();
+    Require(!sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount) && !visualCount);
+    heldBlockLimit = SIZE_MAX;
+    auto* part = sceFontStringRefersRenderCharacters(string, logical + 1, logical + 2, &visualCount);
+    Require(part && visualCount == 2 && HeldBlockOf(part) && HeldBlockOf(part + 1) == HeldBlockOf(part));
+    Require(sceFontStringRefersRenderCharacters(string, nullptr, nullptr, &visualCount) == full);
+    Require(sceFontDestroyString(&string) == SCE_FONT_OK);
     for (const HeldBlock& block : heldBlocks) {
         Require(block.released);
         std::free(block.pointer);
@@ -525,8 +545,6 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         Require(sceFontDestroyString(&codeString) == SCE_FONT_OK);
     }
 
-#ifdef _WIN32
-
     const auto checkArabic = [&](const std::uint32_t* input, const std::uint32_t* expected,
                                  const unsigned* logical, std::uint32_t length, int form) {
         ParsedCodes codesIn{input, length, 0, font};
@@ -632,7 +650,6 @@ static void CheckTextCodes(const FontMemory* memory, FontHandle font) {
         }
         Require(sceFontDestroyString(&str) == SCE_FONT_OK);
     }
-#endif
 
     FontTextCodes codes;
     std::memset(&codes, 0xa5, sizeof(codes));
