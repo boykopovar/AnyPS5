@@ -2015,6 +2015,36 @@ void materializeBlendingReductions(const IrResourcePlan& plan, ResourceSnapshot&
     }
 }
 
+bool singleTexelPlane(const DescriptorValue& descriptor) {
+    if (descriptor.dwordCount != 8u) return false;
+    const auto& words = descriptor.dwords;
+    const auto type = words[3] >> 28u;
+    const bool oneTexel = ((words[1] >> 30u) & 3u) == 0u && (words[2] & 0x0fffffffu) == 0u;
+    const bool oneSlice = type == 9u || (type == 10u && (words[4] & 0x1fffu) == 0u);
+    return oneTexel && oneSlice && (words[3] & 0xff000u) == 0u && (words[5] & 0xf0u) == 0u;
+}
+
+void materializeSingleTexelSamplers(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
+    constexpr std::uint32_t PointClampToLastTexel = 0x92u;
+    constexpr std::uint32_t KeptDegammaBits = 0x80100000u;
+    for (std::uint32_t index = 0; index < plan.info.samplers.size() && index < snapshot.samplers.size(); ++index) {
+        auto& sampler = snapshot.samplers[index];
+        if (plan.info.samplers[index].table != NoTable || plan.info.samplers[index].foldTexelOffsetsOnly || sampler.dwordCount != 4u) continue;
+        if ((sampler.dwords[0] & 7u) > 3u || ((sampler.dwords[0] >> 3u) & 7u) > 3u) continue;
+        bool paired = false;
+        bool singleTexel = true;
+        for (const auto& pair : plan.info.sampledPairs) {
+            if (pair.sampler != index) continue;
+            paired = true;
+            const auto& image = plan.info.images.at(pair.image);
+            singleTexel = singleTexel && image.table == NoTable && image.resourceClass == ImageResourceClass::Sampled && image.dimension == RdnaImageDimension::Dim2D && !image.depthCompare && !image.gathered && !image.lodQueried && pair.image < snapshot.images.size() && singleTexelPlane(snapshot.images[pair.image]);
+        }
+        if (!paired || !singleTexel) continue;
+        sampler.dwords[0] = PointClampToLastTexel | (sampler.dwords[0] & KeptDegammaBits);
+        std::fill(sampler.dwords.begin() + 1, sampler.dwords.begin() + 4, 0u);
+    }
+}
+
 void materializeForcedDegamma(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
     for (std::uint32_t index = 0; index < plan.info.images.size(); ++index) {
         auto& descriptor = snapshot.images.at(index);
@@ -2920,7 +2950,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
-    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
+    mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u) | (image.lodQueried ? 256u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.shortCubeCompatible ? 1u : 0u);
@@ -4030,6 +4060,7 @@ void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtR
                 nextSnapshot.imageAllocationGeneration = nextSnapshot.registeredImages.empty() ? 0u : afterImageGeneration;
                 const auto started = MaterializeProfiled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 materializeBlendingReductions(plan, nextSnapshot);
+                materializeSingleTexelSamplers(plan, nextSnapshot);
                 materializeForcedDegamma(plan, nextSnapshot);
                 materializeTables(plan, nextSnapshot);
                 materializeSrtGuards(plan, nextSnapshot);
