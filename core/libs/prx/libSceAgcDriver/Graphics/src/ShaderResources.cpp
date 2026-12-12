@@ -8807,8 +8807,17 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
     return use;
 }
 
-void ShaderResources::CompleteDrawUse(const DrawUse& use) const {
-    if (bda != nullptr) bda->CheckUse(use.record.get());
+void ShaderResources::CompleteDrawUse(DrawUse& use) const {
+    const auto release = [&] {
+        if (const auto own = std::exchange(use.ownRecord, nullptr); own != nullptr) own->store(false, std::memory_order_release);
+    };
+    try {
+        if (bda != nullptr) bda->CheckUse(use.record.get());
+    } catch (...) {
+        release();
+        throw;
+    }
+    release();
 }
 
 void ShaderResources::BindDrawUse(VkCommandBuffer commands, VkPipelineLayout layout, const DrawUse* use) const {
