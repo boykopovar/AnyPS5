@@ -943,6 +943,54 @@ void CheckRange(const std::uint8_t* data, std::uint64_t offset, std::size_t byte
     }
 }
 
+void TestAliasedDirectBatch(const Fixture& fixture) {
+    constexpr std::size_t AliasBytes = 0x10000;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, AliasBytes, 0x4000, 0, &physical) == 0,
+            "cannot allocate direct memory for alias test");
+    void* aliasA = nullptr;
+    void* aliasB = nullptr;
+    const auto cleanup = [&] {
+        if (aliasB) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB), AliasBytes);
+        if (aliasA) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasA), AliasBytes);
+        sceKernelReleaseDirectMemory(physical, AliasBytes);
+    };
+    try {
+        Require(sceKernelMapDirectMemory(&aliasA, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map first direct memory alias");
+        Require(sceKernelMapDirectMemory(&aliasB, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map second direct memory alias");
+        Require(aliasA != aliasB, "aliased direct memory mappings did not produce distinct virtual addresses");
+        auto* viewA = static_cast<std::uint8_t*>(aliasA);
+        auto* viewB = static_cast<std::uint8_t*>(aliasB);
+        for (std::size_t round = 0; round < 24; ++round) {
+            const std::uint64_t offsetA = ((round * 131071ull) % (FileBytes - AliasBytes));
+            const std::uint64_t offsetB = ((offsetA + 262147ull) % (FileBytes - AliasBytes));
+            std::memset(viewA, 0xCC, AliasBytes);
+            std::vector<std::uint8_t> commands;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewA), AliasBytes, offsetA});
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewB), AliasBytes, offsetB});
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "aliased direct memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "aliased direct memory batch wait failed");
+            for (std::size_t i = 0; i < AliasBytes; ++i) {
+                const auto expected = FileByte(offsetB + i);
+                Require(viewA[i] == expected && viewB[i] == expected,
+                        "aliased direct memory batch reads raced instead of executing in submission order");
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
 void TestConcurrentBatch(const Fixture& fixture) {
     constexpr int Enoent = static_cast<int>(0x80020002);
     constexpr int Eio = static_cast<int>(0x80020005);
@@ -1235,15 +1283,24 @@ void TestConcurrentBatch(const Fixture& fixture) {
         Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
                 "/app0 evicted entry re-read mismatch");
         RemovePathAlias_nid_no_patch("/app0");
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 post-unbind read content mismatch");
+        const std::filesystem::path appDirRenamed = std::filesystem::current_path() / "apr_app0_lru_renamed";
+        std::filesystem::remove_all(appDirRenamed, cleanupErr);
+        std::filesystem::rename(appDir, appDirRenamed);
+        std::filesystem::remove_all(appDirRenamed);
         Fixture::ReadFile(fixture.Id(), one.data(), 16, 0);
     } catch (...) {
         RemovePathAlias_nid_no_patch("/app0");
         std::uint8_t dummy[16]{};
         Fixture::ReadStatus(fixture.Id(), dummy, sizeof(dummy), 0);
         std::filesystem::remove_all(appDir, cleanupErr);
+        std::filesystem::remove_all(std::filesystem::current_path() / "apr_app0_lru_renamed", cleanupErr);
         throw;
     }
-    std::filesystem::remove_all(appDir);
+    TestAliasedDirectBatch(fixture);
 }
 
 std::uint64_t NextRng(std::uint64_t& state) {
@@ -1377,6 +1434,7 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+            TestAliasedDirectBatch(fixture);
         } else if (mode == "completion_store") {
             TestCompletionStore();
         } else if (mode == "concurrent") {
