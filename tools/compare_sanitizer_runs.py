@@ -70,7 +70,7 @@ def compare(baseline, current):
     previous_title, before = baseline
     current_title, after = current
     groups = {key: [] for key, _ in GROUPS}
-    for name in sorted(set(before) | set(after)):
+    for name in before.keys() | after.keys():
         old, new = before.get(name), after.get(name)
         group = None
         if new and new["unexpected"]:
@@ -84,6 +84,8 @@ def compare(baseline, current):
             groups[group].append({"name": name, "before": old["outcome"] if old else None,
                                   "after": new["outcome"] if new else None,
                                   "known_reason": context["known_reason"], "report": context["report"]})
+    for rows in groups.values():
+        rows.sort(key=lambda row: row["name"])
     return {"format": 1, "baseline": previous_title, "current": current_title,
             "new_unexpected_failure": bool(groups["new_unexpected"]), **groups}
 
