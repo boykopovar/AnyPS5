@@ -558,7 +558,7 @@ static int missingPortError(int handle) {
     return handle > 0 && handle <= PORTS_MAX && g_closedMainHandles[handle - 1] ? -2144993279 : -2144993277;
 }
 
-static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
+static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format, std::uint64_t* generation = nullptr) {
     std::lock_guard<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
         if (!Ports().ports[i].used) {
@@ -590,6 +590,7 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
                 if (!openDevice(port)) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
             }
             if (traceEnabled()) std::fprintf(stderr, "[audioout] port %d: type %d, %u samples at %u Hz, format %d, device %u\n", i + 1, type, len, freq, static_cast<int>(format), static_cast<unsigned>(port.device));
+            if (generation != nullptr) *generation = port.generation;
             return i + 1;
         }
     }
@@ -626,10 +627,7 @@ int APS5_VABI sceAudioOutInit() {
     return 0;
 }
 
-int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len,
-    std::uint32_t freq, std::uint32_t param) {
-    (void)userId;
-    (void)index;
+int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation) {
     if (!portTypeValid(type)) {
         return -2144993270;
     }
@@ -655,17 +653,19 @@ int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len
     }
 
     if (type == PORT_TYPE_VIBRATION && channelsForFormat(format) > 2) throw std::runtime_error("sceAudioOutOpen: vibration layouts above stereo are not implemented");
-    return allocatePort(type, len, freq, format);
+    return allocatePort(type, len, freq, format, generation);
 }
 
-int APS5_VABI sceAudioOutClose(int handle) {
+int APS5_VABI sceAudioOutOpen(int, int type, int, std::uint32_t len, std::uint32_t freq, std::uint32_t param) {
+    return AudioOutOpen_nid_no_patch(type, len, freq, param, nullptr);
+}
+
+int AudioOutClose_nid_no_patch(int handle, std::uint64_t generation) {
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
     std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
-    if (port == nullptr) {
-        return -2144993277;
-    }
+    if (port == nullptr || (generation != 0 && port->generation != generation)) return -2144993277;
     const bool wasMain = port->type == PORT_TYPE_MAIN;
     closeDevice(*port);
     if (port->type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
@@ -674,14 +674,20 @@ int APS5_VABI sceAudioOutClose(int handle) {
     return 0;
 }
 
-int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) try {
+int APS5_VABI sceAudioOutClose(int handle) {
+    return AudioOutClose_nid_no_patch(handle, 0);
+}
+
+int AudioOutOutput_nid_no_patch(int handle, std::uint64_t generation, const void* ptr, std::size_t bytes) try {
     const AudioOutCall call;
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
     std::unique_lock<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
-    if (port == nullptr) {
-        return -2144993277;
+    if (port == nullptr || (generation != 0 && port->generation != generation)) return -2144993277;
+    if (generation != 0 && ptr != nullptr &&
+        bytes != checkedBufferSize(port->samplesNum, static_cast<std::uint32_t>(port->channels), bytesPerSample(port->format))) {
+        return -2144993276;
     }
 
     std::chrono::steady_clock::time_point reopenDeadline{};
@@ -695,6 +701,10 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) try {
     return static_cast<int>(port->samplesNum);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
+}
+
+int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) {
+    return AudioOutOutput_nid_no_patch(handle, 0, ptr, 0);
 }
 
 int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) try {
