@@ -3166,19 +3166,73 @@ std::uint64_t Driver::SettledPipelineLibraryWork() {
     return work;
 }
 
+namespace {
+
+struct ResolvedAbiCacheEntry {
+    const Shader* shader;
+    std::uint64_t inputHash;
+    std::uint64_t deviceSerial;
+    std::weak_ptr<const ShaderSnapshot> snapshot;
+};
+
+constexpr std::size_t ResolvedAbiCacheSlots = 16;
+
+struct ResolvedAbiCache {
+    std::array<ResolvedAbiCacheEntry, ResolvedAbiCacheSlots> entries{};
+    std::size_t next = 0;
+
+    bool Hit(const Shader* shader, std::uint64_t inputHash, std::uint64_t deviceSerial) const {
+        for (const auto& e : entries) {
+            if (e.shader == shader && e.inputHash == inputHash && e.deviceSerial == deviceSerial && !e.snapshot.expired())
+                return true;
+        }
+        return false;
+    }
+
+    void Insert(const Shader* shader, std::uint64_t inputHash, std::uint64_t deviceSerial, const std::shared_ptr<const ShaderSnapshot>& snap) {
+        entries[next] = {shader, inputHash, deviceSerial, snap};
+        next = (next + 1) % ResolvedAbiCacheSlots;
+    }
+};
+
+struct ResolvedAbiCacheTag {};
+
+std::uint64_t HashRegisterSpans(std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive) {
+    std::uint64_t h = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t v) { h ^= v; h *= 1099511628211ull; };
+    mix(context.size());
+    for (const auto& r : context) { mix(r.offset); mix(r.value); }
+    mix(primitive.size());
+    for (const auto& r : primitive) { mix(r.offset); mix(r.value); }
+    return h;
+}
+
+}
+
 void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegister> context, std::span<const ShaderRegister> primitive) {
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.ResolveAbi");
-    ShaderPreparationTransaction transaction;
     CheckFailure();
     const auto fields = GuestShaderFields(shader);
     if (fields.type != 0 && fields.type != 1) {
+        ShaderPreparationTransaction transaction;
         const std::array<const Shader*, 1> stages{shader};
         ResolveGraphicsStagesAbi(stages, context, primitive);
         transaction.Commit();
         return;
     }
+    const auto inputHash = HashRegisterSpans(context, primitive);
+    {
+        const auto localDevice = device.Load();
+        const auto deviceSerial = localDevice != nullptr ? localDevice->Serial() : 0;
+        auto& cache = HostThreadLocal<ResolvedAbiCache, ResolvedAbiCacheTag>();
+        if (cache.Hit(shader, inputHash, deviceSerial)) {
+            timing.Mark("cache_hit");
+            return;
+        }
+    }
+    ShaderPreparationTransaction transaction;
     std::shared_ptr<const ShaderRegistry> registry;
     {
         std::lock_guard lock(mutex);
@@ -3197,6 +3251,10 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     for (const auto reg : primitive) state.userConfig[reg.offset] = reg.value;
     const auto localDevice = device.Load();
     require(localDevice != nullptr, "shader registration device is missing");
+    const auto cacheResolvedAbi = [&] {
+        auto& cache = HostThreadLocal<ResolvedAbiCache, ResolvedAbiCacheTag>();
+        cache.Insert(shader, inputHash, localDevice->Serial(), snapshot);
+    };
     if (DeferFailedRegistration(*snapshot)) {
         transaction.Commit();
         return;
@@ -3207,11 +3265,13 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     if (LazyShaderPreparation() || AsyncRegistrationPrepare()) {
         if (CommittedAbi(*snapshot, key) && !transaction.Tracks(*snapshot)) {
             transaction.Commit();
+            cacheResolvedAbi();
             return;
         }
         const auto& resolved = transaction.Read(*snapshot).registeredAbis;
         if (std::ranges::find(resolved, key) != resolved.end()) {
             transaction.Commit();
+            cacheResolvedAbi();
             return;
         }
         std::optional<std::string> invalid;
@@ -3226,6 +3286,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
         prepared.registeredAbis.push_back(key);
         if (LazyShaderPreparation()) prepared.deferred = true;
         transaction.Commit();
+        cacheResolvedAbi();
         if (invalid) return;
         if (!LazyShaderPreparation()) {
             if (plan == nullptr) return;
@@ -3255,12 +3316,14 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     const bool committedAbi = CommittedAbi(*snapshot, key);
     if (committedAbi && !transaction.Tracks(*snapshot)) {
         transaction.Commit();
+        cacheResolvedAbi();
         return;
     }
     auto entries = committedAbi ? std::vector<PreparedShaders::Entry>{} : prepare();
     const auto& registeredAbis = transaction.Read(*snapshot).registeredAbis;
     if (std::ranges::find(registeredAbis, key) != registeredAbis.end()) {
         transaction.Commit();
+        cacheResolvedAbi();
         return;
     }
     if (committedAbi) entries = prepare();
@@ -3272,6 +3335,7 @@ void Driver::ResolveShaderAbi(const Shader* shader, std::span<const ShaderRegist
     if (deferral) DeferPipelineStage(prepared, *snapshot, deferral->c_str());
     prepared.registeredAbis.push_back(key);
     transaction.Commit();
+    cacheResolvedAbi();
 }
 
 alignas(256) static const std::uint32_t NullPixelCode[64] = {0xbf810000u};
@@ -3343,12 +3407,55 @@ bool DriverOwnedProgram(std::uint64_t codeAddress) {
     return codeAddress == NullPixelProgramAddress() || codeAddress == DepthCopyPixelProgramAddress(false) || codeAddress == DepthCopyPixelProgramAddress(true) || codeAddress == StencilCopyPixelProgramAddress(false) || codeAddress == StencilCopyPixelProgramAddress(true);
 }
 
+namespace {
+
+struct ResolvedGraphicsAbiCacheEntry {
+    const Shader* vertex;
+    const Shader* pixel;
+    std::uint32_t primitiveType;
+    std::uint64_t deviceSerial;
+    std::weak_ptr<const ShaderSnapshot> frontSnapshot;
+    std::weak_ptr<const ShaderSnapshot> fragmentSnapshot;
+};
+
+struct ResolvedGraphicsAbiCache {
+    std::array<ResolvedGraphicsAbiCacheEntry, ResolvedAbiCacheSlots> entries{};
+    std::size_t next = 0;
+
+    bool Hit(const Shader* v, const Shader* p, std::uint32_t prim, std::uint64_t ds) const {
+        for (const auto& e : entries) {
+            if (e.vertex == v && e.pixel == p && e.primitiveType == prim && e.deviceSerial == ds && !e.frontSnapshot.expired() && !e.fragmentSnapshot.expired())
+                return true;
+        }
+        return false;
+    }
+
+    void Insert(const Shader* v, const Shader* p, std::uint32_t prim, std::uint64_t ds,
+                const std::shared_ptr<const ShaderSnapshot>& front, const std::shared_ptr<const ShaderSnapshot>& frag) {
+        entries[next] = {v, p, prim, ds, front, frag};
+        next = (next + 1) % ResolvedAbiCacheSlots;
+    }
+};
+
+struct ResolvedGraphicsAbiCacheTag {};
+
+}
+
 void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::uint32_t primitiveType) {
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.ResolveGraphicsAbi");
     CheckFailure();
     if ((primitiveType != 0 && primitiveType != 7 && primitiveType != 17) || pixel == nullptr) return;
+    {
+        const auto localDevice = device.Load();
+        const auto deviceSerial = localDevice != nullptr ? localDevice->Serial() : 0;
+        auto& cache = HostThreadLocal<ResolvedGraphicsAbiCache, ResolvedGraphicsAbiCacheTag>();
+        if (cache.Hit(vertex, pixel, primitiveType, deviceSerial)) {
+            timing.Mark("cache_hit");
+            return;
+        }
+    }
     ShaderPreparationTransaction transaction;
     require(vertex != nullptr && pixel != nullptr, "rectangle ABI requires vertex and fragment shaders");
     std::shared_ptr<const ShaderRegistry> registry;
@@ -3370,6 +3477,8 @@ void Driver::ResolveGraphicsAbi(const Shader* vertex, const Shader* pixel, std::
     require(localDevice != nullptr, "shader registration device is missing");
     ResolvePreparedGraphics(*front, fragment, primitiveType, localDevice->Target(), true);
     transaction.Commit();
+    auto& cache = HostThreadLocal<ResolvedGraphicsAbiCache, ResolvedGraphicsAbiCacheTag>();
+    cache.Insert(vertex, pixel, primitiveType, localDevice->Serial(), front, fragment);
 }
 
 void Driver::SettleShaderPreparations(std::span<const Shader* const> stages) {
