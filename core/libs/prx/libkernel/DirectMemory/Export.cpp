@@ -311,12 +311,28 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
     _releaseFlexible(address, len);
 }
 
-size_t DirectMemorySize() {
+static size_t DirectMemoryLimit() {
     static const size_t size = [] {
         if (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") == nullptr) return DIRECT_MEMORY_SIZE;
         const size_t flexible = _configuredFlexibleSize();
         if (flexible >= GAME_MEMORY_SIZE) throw std::runtime_error("param.json kernel.flexibleMemorySize leaves no direct memory");
         return GAME_MEMORY_SIZE - flexible;
+    }();
+    return size;
+}
+
+static bool DirectMemoryOverflowEnabled() {
+    static const bool enabled = std::getenv("APS5_DIRECT_MEMORY_OVERFLOW") != nullptr;
+    return enabled;
+}
+
+static std::atomic<bool> directMemoryOverflowArmed{false};
+
+size_t DirectMemorySize() {
+    static const size_t size = [] {
+        if (!DirectMemoryOverflowEnabled()) return DirectMemoryLimit();
+        if (DirectMemoryLimit() <= DIRECT_MEMORY_OVERFLOW_SIZE) throw std::runtime_error("APS5_DIRECT_MEMORY_OVERFLOW leaves no direct memory");
+        return DirectMemoryLimit() - DIRECT_MEMORY_OVERFLOW_SIZE;
     }();
     return size;
 }
@@ -336,7 +352,10 @@ int APS5_VABI sceKernelAllocateDirectMemory(int64_t search_start, int64_t search
  if (!DirectMemoryAllocationValid(search_start, search_end, len, alignment, phys_addr_out)) return SCE_KERNEL_ERROR_EINVAL;
  search_end = DirectMemorySearchEnd(search_start, search_end);
  int64_t physical = 0;
- const int result = DirectMemoryAlloc(search_start, std::min<int64_t>(search_end, static_cast<int64_t>(DirectMemorySize())), len, alignment, memory_type, &physical);
+ int result = DirectMemoryAlloc(search_start, std::min<int64_t>(search_end, static_cast<int64_t>(DirectMemorySize())), len, alignment, memory_type, &physical);
+ if (result != 0 && directMemoryOverflowArmed.load() && len <= (256ULL << 20) && search_end >= static_cast<int64_t>(DirectMemorySize())) {
+  result = DirectMemoryAlloc(search_start, static_cast<int64_t>(DirectMemoryLimit()), len, alignment, memory_type, &physical);
+ }
  if (result != 0) return result;
  if (GuestCopyOut_nid_no_patch(phys_addr_out, &physical, sizeof(physical))) return 0;
  DirectMemoryFree(physical, len);
@@ -527,6 +546,7 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
  if ((static_cast<std::uint64_t>(start) & (PS5_PAGE_SIZE - 1)) != 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 ||
      len > DIRECT_MEMORY_SIZE || static_cast<std::uint64_t>(start) > DIRECT_MEMORY_SIZE - len)
      return SCE_KERNEL_ERROR_EINVAL;
+ if (DirectMemoryOverflowEnabled()) directMemoryOverflowArmed = true;
  if (!AmmClaimRelease_nid_no_patch(start, len, false)) return 0;
  ReleaseClaimedDirectMemory(start, len);
  return 0;
