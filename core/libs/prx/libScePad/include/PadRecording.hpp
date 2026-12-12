@@ -73,6 +73,28 @@ inline std::optional<std::vector<RecordedSample>> ParseRecording(std::string_vie
     return samples;
 }
 
+class RecordingClock {
+public:
+    std::optional<RecordedSample> Next(std::uint64_t nowUs, const RecordedState& state) {
+        if (!started) {
+            started = true;
+            startUs = nowUs;
+        } else if (state == last) {
+            return std::nullopt;
+        }
+        const std::uint64_t elapsedMs = nowUs > startUs ? (nowUs - startUs) / 1000u : 0;
+        lastMs = std::max(lastMs, elapsedMs);
+        last = state;
+        return RecordedSample{lastMs, state};
+    }
+
+private:
+    bool started = false;
+    std::uint64_t startUs = 0;
+    std::uint64_t lastMs = 0;
+    RecordedState last;
+};
+
 class RecordingWriter {
 public:
     explicit RecordingWriter(const std::filesystem::path& path) : filePath(path) {
@@ -86,27 +108,16 @@ public:
 
     void Record(std::uint64_t nowUs, const RecordedState& state) {
         if (!Active()) return;
-        if (!started) {
-            started = true;
-            startUs = nowUs;
-        } else if (state == last) {
-            return;
-        }
-        const std::uint64_t elapsedMs = nowUs > startUs ? (nowUs - startUs) / 1000u : 0;
-        const std::uint64_t sampleMs = std::max(lastMs, elapsedMs);
-        lastMs = sampleMs;
-        last = state;
-        file << FormatRecordedSample({sampleMs, state}) << std::flush;
+        const auto sample = clock.Next(nowUs, state);
+        if (!sample) return;
+        file << FormatRecordedSample(*sample) << std::flush;
         if (!file) throw std::runtime_error("APS5_PAD_RECORD: cannot write '" + filePath.string() + "'");
     }
 
 private:
     std::filesystem::path filePath;
     std::ofstream file;
-    bool started = false;
-    std::uint64_t startUs = 0;
-    std::uint64_t lastMs = 0;
-    RecordedState last;
+    RecordingClock clock;
 };
 
 class RecordingPlayer {
