@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -528,6 +529,8 @@ struct TableReuseTotals {
     std::atomic<std::uint64_t> resolutionsShared{0};
     std::atomic<std::uint64_t> resolutionCalls{0};
     std::atomic<std::uint64_t> layoutShared{0};
+    std::atomic<std::uint64_t> decodes{0};
+    std::atomic<std::uint64_t> decodesShared{0};
 };
 
 TableReuseTotals& tableReuseTotals() {
@@ -2233,63 +2236,157 @@ void materializeSrtGuards(const IrResourcePlan& plan, ResourceSnapshot& snapshot
     }
 }
 
-struct DecodeMemoKey {
-    std::uint64_t artifact = 0;
-    std::uint32_t resource = 0;
-    std::array<std::uint32_t, 8> words{};
-    bool gcn = false;
-
-    bool operator==(const DecodeMemoKey& other) const = default;
-};
-
-struct DecodeMemoHash {
-    std::size_t operator()(const DecodeMemoKey& key) const {
-        std::uint64_t hash = 0xcbf29ce484222325ull;
-        const auto mix = [&](std::uint64_t value) {
-            hash ^= value;
-            hash *= 0x100000001b3ull;
-        };
-        mix(key.artifact);
-        mix(key.resource);
-        mix(key.gcn ? 1u : 0u);
-        for (const auto word : key.words) mix(word);
-        return static_cast<std::size_t>(hash);
-    }
-};
-
-struct DecodeMemo {
-    std::mutex mutex;
-    std::unordered_map<DecodeMemoKey, std::uint32_t, DecodeMemoHash> entries;
-};
-
-constexpr std::size_t DecodeMemoShards = 64u;
-
-DecodeMemo& decodeMemo(const DecodeMemoKey& key) {
-    static std::array<DecodeMemo, DecodeMemoShards> memos;
-    return memos[DecodeMemoHash{}(key) % DecodeMemoShards];
+ImageResource decodeInterfaceImage(ImageResource image) {
+    image.source = 0u;
+    image.firstUsePc = 0u;
+    image.table = image.table == NoTable ? NoTable : 0u;
+    image.overwrite = {};
+    return image;
 }
 
-constexpr std::uint32_t DecodeMemoEntries = (1u << 20u) / DecodeMemoShards;
+template <typename Mix>
+void mixImageFields(Mix& mix, const ImageResource& image) {
+    mix(static_cast<std::uint64_t>(image.resourceClass) | static_cast<std::uint64_t>(image.numericClass) << 8u | static_cast<std::uint64_t>(image.dimension) << 16u | static_cast<std::uint64_t>(image.mipMode) << 24u | static_cast<std::uint64_t>(image.conversionFormat) << 32u | static_cast<std::uint64_t>(image.packedFormat) << 48u);
+    mix(static_cast<std::uint64_t>(image.mipCount) | static_cast<std::uint64_t>(image.shaderSwizzle) << 32u);
+    mix(static_cast<std::uint64_t>(image.srgbDecodeFormats) | static_cast<std::uint64_t>(image.maxArrayLayers) << 32u);
+    mix(static_cast<std::uint64_t>(image.byElements) | static_cast<std::uint64_t>(image.byComponents) << 32u);
+    mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
+    std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
+    std::uint32_t bit = 8u;
+    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge, image.narrowAtomicCompatible, image.nestedTable}) flags |= static_cast<std::uint64_t>(value) << bit++;
+    mix(flags);
+}
+
+void hashDecodeImage(std::uint64_t& hash, const ImageResource& image) {
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 0x100000001b3ull;
+    };
+    mixImageFields(mix, image);
+}
+
+struct DecodeInterface {
+    ImageResource image;
+    std::vector<ImageResource> modes;
+    bool gcn = false;
+    std::uint64_t id = 0;
+    std::uint64_t hash = 0;
+};
+
+std::uint64_t decodeInterface(const ImageResource& source, std::span<const ImageResource> modes, bool gcn) try {
+    constexpr std::size_t MaxEntries = 4096u;
+    constexpr std::size_t MaxBytes = 4u << 20u;
+    static std::mutex mutex;
+    static std::list<DecodeInterface> interfaces;
+    static std::uint64_t nextId = 1u;
+    static std::size_t bytes = 0u;
+    const auto image = decodeInterfaceImage(source);
+    std::uint64_t hash = 0xcbf29ce484222325ull;
+    hash ^= static_cast<std::uint64_t>(gcn);
+    hash *= 0x100000001b3ull;
+    hashDecodeImage(hash, image);
+    hash ^= modes.size();
+    hash *= 0x100000001b3ull;
+    for (const auto& mode : modes) hashDecodeImage(hash, decodeInterfaceImage(mode));
+    std::lock_guard lock(mutex);
+    for (auto entry = interfaces.begin(); entry != interfaces.end(); ++entry) {
+        const auto& known = *entry;
+        if (known.hash == hash && known.gcn == gcn && known.image == image && std::ranges::equal(known.modes, modes, [](const ImageResource& left, const ImageResource& right) { return left == decodeInterfaceImage(right); })) {
+            const auto id = known.id;
+            interfaces.splice(interfaces.begin(), interfaces, entry);
+            return id;
+        }
+    }
+    if (modes.size() > (MaxBytes - sizeof(DecodeInterface)) / sizeof(ImageResource)) return 0u;
+    if (nextId == std::numeric_limits<std::uint64_t>::max()) return 0u;
+    std::list<DecodeInterface> pending;
+    auto& added = pending.emplace_front(DecodeInterface{image, {}, gcn, nextId, hash});
+    added.modes.reserve(modes.size());
+    for (const auto& mode : modes) added.modes.push_back(decodeInterfaceImage(mode));
+    const auto footprint = sizeof(DecodeInterface) + added.modes.capacity() * sizeof(ImageResource);
+    if (footprint > MaxBytes) return 0u;
+    while (!interfaces.empty() && (interfaces.size() >= MaxEntries || bytes > MaxBytes - footprint)) {
+        bytes -= sizeof(DecodeInterface) + interfaces.back().modes.capacity() * sizeof(ImageResource);
+        interfaces.pop_back();
+    }
+    interfaces.splice(interfaces.begin(), pending);
+    ++nextId;
+    bytes += footprint;
+    return added.id;
+} catch (const std::bad_alloc&) {
+    return 0u;
+}
+
+struct SharedDecodeSlot {
+    std::array<std::uint32_t, 8> words{};
+    std::uint64_t interfaceId = 0;
+    std::uint32_t value = 0;
+};
+
+constexpr std::size_t SharedDecodeSlots = std::size_t{1} << 20u;
+constexpr std::size_t SharedDecodeLocks = 256u;
+
+constexpr std::size_t SharedDecodePageSize = 64u;
+using SharedDecodePage = std::array<SharedDecodeSlot, SharedDecodePageSize>;
+using SharedDecodeStripe = std::array<std::unique_ptr<SharedDecodePage>, SharedDecodeSlots / SharedDecodeLocks / SharedDecodePageSize>;
+
+struct SharedDecodes {
+    std::array<SharedDecodeStripe, SharedDecodeLocks> pages;
+    std::array<std::mutex, SharedDecodeLocks> locks;
+};
+
+SharedDecodes& sharedDecodes() {
+    static SharedDecodes decodes;
+    return decodes;
+}
+
+std::size_t sharedDecodeSlot(const std::array<std::uint32_t, 8>& words, std::uint64_t interfaceId) {
+    std::uint64_t hash = interfaceId;
+    for (std::size_t index = 0; index < words.size(); index += 2u) {
+        hash = (hash ^ (static_cast<std::uint64_t>(words[index + 1u]) << 32u | words[index])) * 0x9e3779b97f4a7c15ull;
+        hash ^= hash >> 32u;
+    }
+    return static_cast<std::size_t>(hash) & (SharedDecodeSlots - 1u);
+}
+
 constexpr std::uint32_t DecodeFailed = 0x80000000u;
 
 RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
 
-std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t memoKey, std::uint32_t resource, bool gcn) {
-    DecodeMemoKey key{memoKey, resource, words.dwords, gcn};
-    if (memoKey != 0u) {
-        auto& memo = decodeMemo(key);
-        std::lock_guard lock(memo.mutex);
-        if (const auto found = memo.entries.find(key); found != memo.entries.end()) return found->second;
+std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const ImageResource> modes, const DescriptorValue& words, std::uint64_t interfaceId, bool gcn, std::uint64_t& decodes, std::uint64_t& decodesShared) {
+    if (interfaceId != 0u && words.dwordCount == 8u) {
+        auto& cache = sharedDecodes();
+        const auto index = sharedDecodeSlot(words.dwords, interfaceId);
+        const auto stripe = index & (SharedDecodeLocks - 1u);
+        const auto stripeIndex = index / SharedDecodeLocks;
+        auto& page = cache.pages[stripe][stripeIndex / SharedDecodePageSize];
+        const auto offset = stripeIndex % SharedDecodePageSize;
+        auto& mutex = cache.locks[stripe];
+        {
+            std::lock_guard lock(mutex);
+            if (page) {
+                const auto& slot = (*page)[offset];
+                if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
+                    ++decodesShared;
+                    return slot.value;
+                }
+            }
+        }
+        ++decodes;
+        const auto match = tryRuntimeImageMode(image, words, modes, gcn);
+        const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
+        std::lock_guard lock(mutex);
+        try {
+            if (!page) page = std::make_unique<SharedDecodePage>();
+        } catch (const std::bad_alloc&) {
+            return value;
+        }
+        (*page)[offset] = {words.dwords, interfaceId, value};
+        return value;
     }
+    ++decodes;
     const auto match = tryRuntimeImageMode(image, words, modes, gcn);
-    const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
-    if (memoKey != 0u) {
-        auto& memo = decodeMemo(key);
-        std::lock_guard lock(memo.mutex);
-        if (memo.entries.size() >= DecodeMemoEntries) memo.entries.clear();
-        memo.entries.emplace(key, value);
-    }
-    return value;
+    return match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
 }
 
 ElementFlags reducingSamplers(const ShaderInfo& info, const ResourceSnapshot& snapshot) {
@@ -2377,19 +2474,6 @@ void checkImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, 
     }
 }
 
-template <typename Mix>
-void mixResolutionView(Mix& mix, const ImageResource& image) {
-    mix(static_cast<std::uint64_t>(image.resourceClass) | static_cast<std::uint64_t>(image.numericClass) << 8u | static_cast<std::uint64_t>(image.dimension) << 16u | static_cast<std::uint64_t>(image.mipMode) << 24u | static_cast<std::uint64_t>(image.conversionFormat) << 32u | static_cast<std::uint64_t>(image.packedFormat) << 48u);
-    mix(static_cast<std::uint64_t>(image.mipCount) | static_cast<std::uint64_t>(image.shaderSwizzle) << 32u);
-    mix(static_cast<std::uint64_t>(image.srgbDecodeFormats) | static_cast<std::uint64_t>(image.maxArrayLayers) << 32u);
-    mix(static_cast<std::uint64_t>(image.byElements) | static_cast<std::uint64_t>(image.byComponents) << 32u);
-    mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
-    std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
-    std::uint32_t bit = 8u;
-    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
-    mix(flags);
-}
-
 std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& reducing, bool gcn) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
@@ -2403,10 +2487,10 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         mix(resource);
         mix(reducing[resource] ? 1u : 0u);
         mix(directSamplerMask(info, resource));
-        mixResolutionView(mix, image);
+        mixImageFields(mix, image);
         const auto& modes = info.runtimeImageModes[resource];
         mix(modes.size());
-        for (const auto& mode : modes) mixResolutionView(mix, mode);
+        for (const auto& mode : modes) mixImageFields(mix, mode);
     }
     for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
         if (info.samplers[resource].table == NoTable) continue;
@@ -2576,6 +2660,14 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
         if (info.samplers.at(pair.sampler).table == NoTable) directSamplers.at(pair.image) |= std::uint64_t{1} << pair.sampler;
     }
     const auto reducingSampler = reducingSamplers(info, snapshot);
+    std::uint64_t decodes = 0;
+    std::uint64_t decodesShared = 0;
+    std::vector<std::uint64_t> interfaces(memoKey != 0u ? info.images.size() : 0u, 0u);
+    const auto interfaceOf = [&](std::uint32_t resource) {
+        if (resource >= interfaces.size()) return std::uint64_t{0};
+        if (interfaces[resource] == 0u) interfaces[resource] = decodeInterface(info.images[resource], info.runtimeImageModes[resource], gcn);
+        return interfaces[resource];
+    };
     const auto imageRecord = [&](std::uint32_t resource, const DescriptorValue& words) {
         const auto& image = info.images[resource];
         const auto& modes = info.runtimeImageModes[resource];
@@ -2587,7 +2679,7 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
             out.map.insert(out.map.end(), record.begin(), record.end());
             return offset;
         }
-        const auto decoded = decodeTableEntry(image, modes, words, memoKey, resource, gcn);
+        const auto decoded = decodeTableEntry(image, modes, words, interfaceOf(resource), gcn, decodes, decodesShared);
         if ((decoded & DecodeFailed) != 0u) {
             record[Abi::ImageRecordFlags] = poison(resource, static_cast<PoisonReason>(decoded & ~DecodeFailed), &words);
         } else {
@@ -2801,6 +2893,11 @@ ResolvedImageTables resolveImageTables(const ShaderInfo& info, const ResourceSna
     growMap(out.samplers.size());
     out.map.resize(out.map.size() + out.samplers.size(), 0u);
     out.faults = static_cast<std::uint32_t>(expectedCount + static_cast<std::size_t>(std::count(outside.begin(), outside.end(), true)));
+    if (decodes != 0u || decodesShared != 0u) {
+        auto& totals = tableReuseTotals();
+        if (decodes != 0u) totals.decodes.fetch_add(decodes, std::memory_order_relaxed);
+        if (decodesShared != 0u) totals.decodesShared.fetch_add(decodesShared, std::memory_order_relaxed);
+    }
     return out;
 }
 
@@ -4067,7 +4164,7 @@ std::uint64_t ResourceMaterializer::SpecializationNanoseconds() {
 
 ImageTableReuseCounts ResourceMaterializer::TableReuse() {
     auto& totals = tableReuseTotals();
-    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed)};
+    return {totals.unwritten.load(std::memory_order_relaxed), totals.compared.load(std::memory_order_relaxed), totals.wordsRead.load(std::memory_order_relaxed), totals.shared.load(std::memory_order_relaxed), totals.columns.load(std::memory_order_relaxed), totals.resolutions.load(std::memory_order_relaxed), totals.resolutionsShared.load(std::memory_order_relaxed), totals.resolutionCalls.load(std::memory_order_relaxed), totals.layoutShared.load(std::memory_order_relaxed), totals.decodes.load(std::memory_order_relaxed), totals.decodesShared.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t ResourceMaterializer::EvaluateNanoseconds() {
