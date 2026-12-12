@@ -527,7 +527,9 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
     const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
-    if (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u, false) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    const auto open = recorder.OpenSerial();
+    const auto idleBefore = serveSerial != 0u ? std::min(serveSerial, open) : open;
+    if (evictIdle(recorder, wanted, idleBefore, 0u, false) && table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     const auto counts = table.Totals();
     throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and every entry is used by the batch being recorded");
 }
@@ -1204,22 +1206,32 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         for (const auto id : served) {
             auto found = tables.find(id);
             Require(found != tables.end(), "the texture service was asked to serve a table it does not hold (unregistered or unmapped)");
-            auto& tracked = found->second;
-            tracked.lastUsed = serial;
-            if (tracked.state == TableState::Done && tracked.unmapped && !options.lazy && memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span))) {
-                tracked.unmapped = false;
-                tracked.state = TableState::Queued;
-            }
-            if (tracked.state != TableState::Done) completeTable(tracked, recorder, lock);
-            if (tracked.state == TableState::Done) {
-                redecode(tracked, recorder, lock);
-                if (tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
-            }
-            revalidateServed(tracked, recorder, lock);
+            found->second.lastUsed = serial;
         }
-        resolveMisses(recorder, lock);
-        refreshPerUse(served, recorder, lock);
-        retireNow(recorder);
+        serveSerial = serial;
+        try {
+            for (const auto id : served) {
+                auto& tracked = tables.at(id);
+                if (tracked.state == TableState::Done && tracked.unmapped && !options.lazy && memory->Mapped(tracked.registration.base, static_cast<std::size_t>(tracked.span))) {
+                    tracked.unmapped = false;
+                    tracked.state = TableState::Queued;
+                }
+                if (tracked.state != TableState::Done) completeTable(tracked, recorder, lock);
+                if (tracked.state == TableState::Done) {
+                    redecode(tracked, recorder, lock);
+                    if (tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
+                }
+                revalidateServed(tracked, recorder, lock);
+            }
+            resolveMisses(recorder, lock);
+            refreshPerUse(served, recorder, lock);
+            retireNow(recorder);
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            serveSerial = 0;
+            throw;
+        }
+        serveSerial = 0;
         ++totals.serves;
     }
     table.Publish(recorder);

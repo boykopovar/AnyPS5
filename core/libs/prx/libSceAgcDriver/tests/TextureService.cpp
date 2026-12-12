@@ -614,6 +614,7 @@ public:
             --failCommits;
             Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         }
+        if (auto hook = std::exchange(onCommit, nullptr); hook != nullptr) hook();
         if (std::exchange(remapDuringCommit, false)) {
             memory.Remap();
             throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
@@ -644,6 +645,7 @@ public:
     std::uint32_t failCommits = 0;
     std::uint32_t failImage = 0;
     bool remapDuringCommit = false;
+    std::function<void()> onCommit;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1063,6 +1065,42 @@ void fullTests(const Device& device) {
     Require(refused, "a table larger than the key table was not refused when every entry is in use");
     recorder.Sync();
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
+}
+
+void serveSubmitTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> older{service.Register(fixture.Registration(0u, 10u))};
+    service.Serve(older, recorder);
+    Advance(recorder);
+    const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(100u, 10u))};
+    service.Serve(idle, recorder);
+    Advance(recorder);
+    const auto grown = service.Register(fixture.Registration(200u, 16u));
+    std::uint64_t submitted = 0;
+    fixture.resolver->onCommit = [&] {
+        static_cast<void>(recorder.Commands());
+        recorder.Submit();
+        submitted = recorder.OpenSerial();
+    };
+    const auto before = recorder.OpenSerial();
+    const std::array<std::uint64_t, 2> both{older[0], grown};
+    service.Serve(both, recorder);
+    const auto counts = service.Totals();
+    Require(submitted == before + 1u, "the resolver did not submit inside the serve");
+    Require(counts.fullEvictions != 0u && counts.evicted != 0u, "the served tables did not overflow the key table");
+    for (std::uint32_t record = 0; record < 10u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a submit inside a serve let eviction take a table served earlier in the same call");
+    for (std::uint32_t record = 200u; record < 216u; ++record) Require(service.Find(fixture.Key(record)).has_value(), "the table being served lost an entry to eviction");
+    std::uint32_t evictedIdle = 0;
+    for (std::uint32_t record = 100u; record < 110u; ++record) evictedIdle += service.Find(fixture.Key(record)).has_value() ? 0u : 1u;
+    Require(evictedIdle == counts.evicted, "eviction inside the serve took entries other than the idle table's");
+    recorder.Sync();
+    std::cout << "submit inside a serve: " << counts.evicted << " idle entries evicted, both tables of the serve kept\n";
 }
 
 void perUseTests(const Device& device) {
@@ -2024,6 +2062,7 @@ int main(int argc, char** argv) {
         lazyTests(*device);
         stormTests(*device);
         fullTests(*device);
+        serveSubmitTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);
         budgetTests(*device);

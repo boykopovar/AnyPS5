@@ -317,6 +317,7 @@ private:
     std::uint64_t lastSeenClears = 0;
     std::uint64_t frame = 0;
     std::uint64_t seenSerial = 0;
+    std::uint64_t serveSerial = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;
