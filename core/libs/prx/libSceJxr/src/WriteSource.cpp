@@ -3,6 +3,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -42,17 +43,29 @@ void CopyFromGuest(T& value, const void* address, const char* function) {
         throw std::invalid_argument(std::string(function) + ": unreadable guest data");
 }
 
-std::vector<std::byte> ReadRecord(const void* address, std::size_t size, const char* function) {
-    if (address == nullptr) throw std::invalid_argument(std::string(function) + ": null guest record");
-    std::vector<std::byte> record(size);
-    if (!GuestCopyIn_nid_no_patch(record.data(), address, record.size()))
-        throw std::invalid_argument(std::string(function) + ": unreadable guest record");
-    return record;
-}
+struct GuestRecord {
+    std::array<std::byte, 1024> inlineBytes;
+    std::vector<std::byte> heapBytes;
+    const void* pointer = inlineBytes.data();
+
+    GuestRecord(const void* address, std::size_t size, const char* function) {
+        if (address == nullptr) throw std::invalid_argument(std::string(function) + ": null guest record");
+        std::byte* dest = inlineBytes.data();
+        if (size > inlineBytes.size()) {
+            heapBytes.resize(size);
+            dest = heapBytes.data();
+            pointer = dest;
+        }
+        if (!GuestCopyIn_nid_no_patch(dest, address, size))
+            throw std::invalid_argument(std::string(function) + ": unreadable guest record");
+    }
+
+    const std::byte* data() const { return static_cast<const std::byte*>(pointer); }
+};
 
 std::uintptr_t ConverterCallback(const void* converter, std::size_t size, std::uintptr_t (*get)(const void*),
                                  const char* function) {
-    const auto record = ReadRecord(converter, size, function);
+    const GuestRecord record(converter, size, function);
     return get(record.data());
 }
 
@@ -126,7 +139,7 @@ extern "C" std::int64_t PKImageEncode_WriteSource_impl_nid_no_patch(void* encode
     result = reinterpret_cast<GetPixelFormat>(targetAddress)(converter, &toFormat);
     if (result < 0) return result;
 
-    const auto encoderFormatRecord = ReadRecord(encoder, JxrWriteSourceEncoderFormatSize_nid_no_patch(), __func__);
+    const GuestRecord encoderFormatRecord(encoder, JxrWriteSourceEncoderFormatSize_nid_no_patch(), __func__);
     JxrGuestGuid encoderFormat{};
     JxrWriteSourceEncoderFormat_nid_no_patch(encoderFormatRecord.data(), &encoderFormat);
     if (std::memcmp(&encoderFormat, &toFormat, sizeof(toFormat)) != 0) return UnsupportedFormat;
@@ -135,7 +148,7 @@ extern "C" std::int64_t PKImageEncode_WriteSource_impl_nid_no_patch(void* encode
     const auto toInfo = LookupPixelInfo(toFormat, __func__);
     const auto width = static_cast<std::uint32_t>(ReadRectWidth(rectangle, __func__));
     const auto strideFrom = Stride(fromInfo, fromFormat, width);
-    const auto encoderWidthRecord = ReadRecord(encoder, JxrWriteSourceEncoderWidthSize_nid_no_patch(), __func__);
+    const GuestRecord encoderWidthRecord(encoder, JxrWriteSourceEncoderWidthSize_nid_no_patch(), __func__);
     const auto widthTo = JxrWriteSourceEncoderWidth_nid_no_patch(encoderWidthRecord.data());
     const auto strideTo = Stride(toInfo, toFormat, widthTo);
     const auto stride = std::max(strideFrom, strideTo);
@@ -155,7 +168,7 @@ extern "C" std::int64_t PKImageEncode_WriteSource_impl_nid_no_patch(void* encode
     if (result < 0) return result;
 
     const auto writeHeight = static_cast<std::uint32_t>(ReadRectHeight(rectangle, __func__));
-    const auto encoderCallbackRecord = ReadRecord(encoder, JxrWriteSourceEncoderCallbackSize_nid_no_patch(), __func__);
+    const GuestRecord encoderCallbackRecord(encoder, JxrWriteSourceEncoderCallbackSize_nid_no_patch(), __func__);
     const auto writeAddress = JxrWriteSourceEncoderCallback_nid_no_patch(encoderCallbackRecord.data());
     ValidateCallback(writeAddress, __func__);
     return reinterpret_cast<WritePixels>(writeAddress)(encoder, writeHeight,
