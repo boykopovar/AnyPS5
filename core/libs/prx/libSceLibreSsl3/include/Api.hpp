@@ -380,6 +380,7 @@ void APS5_VABI BIO_clear_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 void APS5_VABI BIO_set_flags_nid_postfix(LibreSsl::Bio* bio, int flags);
 Bignum* APS5_VABI BN_dup_nid_postfix(const Bignum* source);
 const char* APS5_VABI ERR_func_error_string_nid_postfix(std::uint64_t error);
+int APS5_VABI EVP_CIPHER_block_size_nid_disambig1_nid_postfix(const LibreSsl3EvpCipher* cipher);
 int APS5_VABI EVP_CIPHER_iv_length_nid_postfix(const LibreSsl3EvpCipher* cipher);
 int APS5_VABI EVP_CIPHER_key_length_nid_postfix(const LibreSsl3EvpCipher* cipher);
 const void* APS5_VABI EVP_MD_CTX_md_nid_postfix(const void* context);
@@ -403,6 +404,7 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** key,
     LibreSslPemPasswordCallback passwordCallback, void* userData);
 std::uint64_t APS5_VABI SSL_CIPHER_get_id_nid_postfix(const LibreSsl3Cipher* cipher);
+const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher);
 int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate);
 int APS5_VABI SSL_CTX_set0_chain_nid_postfix();
 std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context, std::int64_t timeout);
@@ -467,7 +469,7 @@ int APS5_VABI SSL_CTX_set_default_verify_paths_nid_postfix(LibreSslCtx* context)
 const char* APS5_VABI ERR_lib_error_string_nid_postfix(std::uint64_t error);
 int APS5_VABI BIO_meth_set_ctrl_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::control) ctrl);
 void APS5_VABI DES_set_key_unchecked_nid_postfix(const unsigned char* key, unsigned char* schedule);
-int APS5_VABI RSAPublicKey_dup_nid_postfix();
+LibreSsl3Rsa* APS5_VABI RSAPublicKey_dup_nid_postfix(const LibreSsl3Rsa* rsa);
 int APS5_VABI AES_unwrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, unsigned int length);
 int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const Asn1String* second);
 int APS5_VABI X509_print_nid_postfix(LibreSsl::Bio* bio, const LibreSsl3Certificate* certificate);

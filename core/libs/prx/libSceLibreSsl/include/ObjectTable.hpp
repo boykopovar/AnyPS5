@@ -14,6 +14,7 @@ extern const unsigned short LibreSslObjectOrder_nid_no_patch[LibreSslObjectOrder
 extern const unsigned short LibreSslObjectShortNameOrder_nid_no_patch[LibreSslObjectShortNameOrderCount];
 
 int LibreSslObjectNid_nid_no_patch(const LibreSslAsn1Object* object);
+const LibreSslAsn1Object* LibreSslObjectByNid_nid_no_patch(int nid);
 const char* LibreSslObjectShortName_nid_no_patch(int nid);
 const char* LibreSslObjectLongName_nid_no_patch(int nid);
 int LibreSslAddedObjectNid_nid_no_patch(const LibreSslAsn1Object* object);

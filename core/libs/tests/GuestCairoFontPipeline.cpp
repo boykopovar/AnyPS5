@@ -1,4 +1,5 @@
 #include "prx/libcairo/libcairo.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "CairoFontPipelineReference.hpp"
 
@@ -144,8 +145,19 @@ void Creation() {
     Font faceBeforeNull(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), nullptr, nullptr,
         options), cairo_scaled_font_destroy);
     Check(cairo_scaled_font_status(faceBeforeNull.get()) == 1, "face status precedes null arguments");
-    Rejects([&] { cairo_scaled_font_create(face, reinterpret_cast<const CairoMatrix*>(1), &ctm, options); });
-    Rejects([&] { cairo_scaled_font_create(face, &matrix, reinterpret_cast<const CairoMatrix*>(1), options); });
+    const auto* unreadable = reinterpret_cast<const CairoMatrix*>(1);
+    Font faceBeforeUnreadable(cairo_scaled_font_create(cairo_scaled_font_get_font_face(bad.get()), unreadable,
+        unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(faceBeforeUnreadable.get()) == 1, "face status precedes unreadable matrices");
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    Faults([&] { cairo_scaled_font_create(face, unreadable, &ctm, options); });
+    Faults([&] { cairo_scaled_font_create(face, &matrix, unreadable, options); });
+    Font invalidBeforeUnreadable(cairo_scaled_font_create(face, &undefined, unreadable, options),
+        cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(invalidBeforeUnreadable.get()) == 5, "font matrix is validated before ctm is read");
+    Font nullBeforeUnreadable(cairo_scaled_font_create(face, nullptr, unreadable, options), cairo_scaled_font_destroy);
+    Check(cairo_scaled_font_status(nullBeforeUnreadable.get()) == 7, "null font matrix precedes an unreadable ctm");
+    Check(NotImplementedCalls_nid_no_patch() == notImplemented, "unreadable matrices are guest faults");
     cairo_font_options_destroy(options);
 }
 

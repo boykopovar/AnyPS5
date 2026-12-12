@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -112,7 +113,7 @@ struct StatDefinition {
     bool enumScalar = false;
     bool enumSet = false;
     bool statusSet = false;
-    std::map<std::string, std::uint64_t> enumValues;
+    std::shared_ptr<const std::map<std::string, std::uint64_t>> enumValues;
 };
 
 struct StatFilter {

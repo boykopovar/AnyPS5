@@ -151,6 +151,43 @@ class GuestTestTargets(unittest.TestCase):
         self.assertEqual(self.selections(build, None), ["atrac9_gradient_tests"])
         self.assertEqual(self.selections(build, [test_source]), ["atrac9_gradient_tests"])
 
+    def test_real_codemodel_selects_a_guest_test_linked_to_static_product(self):
+        cmake, ninja = shutil.which("cmake"), shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and a C compiler")
+        root = Path(self.temporary.name)
+        build = root / "build"
+        query = build / ".cmake/api/v1/query/codemodel-v2"
+        query.parent.mkdir(parents=True)
+        query.touch()
+        (root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.20)\nproject(guest_product C)\nenable_testing()\n"
+            "add_subdirectory(core/libs)\n", encoding="utf-8")
+        libs = root / "core/libs"
+        (libs / "tests").mkdir(parents=True)
+        (libs / "product.c").write_text("int probe(void) { return 42; }\n", encoding="utf-8")
+        (libs / "tests/guest.c").write_text(
+            "int probe(void); int main(void) { return probe() != 42; }\n", encoding="utf-8")
+        (libs / "tests/host.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        (libs / "CMakeLists.txt").write_text(
+            "add_library(product STATIC product.c)\n"
+            "add_executable(guest_product_tests tests/guest.c)\n"
+            "target_link_libraries(guest_product_tests PRIVATE product)\n"
+            "add_executable(host_only_tests tests/host.c)\n"
+            "add_test(NAME guest_product COMMAND guest_product_tests)\n", encoding="utf-8")
+        subprocess.run([cmake, "-S", str(root), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}"],
+                       check=True, capture_output=True, timeout=30)
+        self.assertEqual(self.selections(build, None), ["guest_product_tests"])
+        selected = self.selections(build, ["core/libs/tests/guest.c"])
+        self.assertEqual(selected, ["guest_product_tests"])
+        subprocess.run([cmake, "--build", str(build), "--target", *selected],
+                       check=True, capture_output=True, timeout=30)
+        result = subprocess.run(["ctest", "--test-dir", str(build), "-R", "^guest_product$", "--no-tests=error"],
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_a_header_change_selects_every_guest_test(self):
         guest_a = self.target("guest_a_tests", source="core/libs/tests/GuestA.cpp", fragment="libc.prx")
         guest_b = self.target("guest_b_tests", source="core/libs/tests/GuestB.cpp", fragment="libc.prx")

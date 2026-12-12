@@ -15,6 +15,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -287,6 +288,7 @@ struct CallbackSlot {
 struct EasyContext {
     CurlSockets::Easy sockets;
     std::array<CallbackSlot, 314> slots{};
+    std::shared_ptr<const HostForm> form;
     void* errorStream = &_Stderr_nid_postfix;
     EasyContext() {
         slots[1].data = &_Stdout_nid_postfix;
@@ -736,6 +738,23 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
     default: break;
     }
     switch (option) {
+    case CURLOPT_HTTPPOST: {
+        std::shared_ptr<HostForm> form;
+        curl_httppost* head = nullptr;
+        try {
+            form = std::make_shared<HostForm>();
+            head = HostFormFromGuest(static_cast<const guest_curl_httppost*>(value), *form);
+        } catch (const std::bad_alloc&) {
+            return CURLE_OUT_OF_MEMORY;
+        }
+        if (form->cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
+        for (const auto& node : form->nodes) {
+            if (node.flags & CURL_HTTPPOST_CALLBACK) NotImplemented_nid_no_patch(__func__);
+        }
+        auto result = ::curl_easy_setopt(easy, option, head);
+        if (result == CURLE_OK) context->form = std::move(form);
+        return result;
+    }
     case CURLOPT_WRITEFUNCTION: {
         auto result = ::curl_easy_setopt(easy, option, Write);
         if (result == CURLE_OK) context->slots[1].function = value;
@@ -1442,9 +1461,6 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     const auto option = static_cast<CURLoption>(guestOption);
     if (!handle) return CURLE_BAD_FUNCTION_ARGUMENT;
     switch (option) {
-    case CURLOPT_HTTPPOST:
-        if constexpr (sizeof(long) != 8) throw std::invalid_argument("CURLOPT_HTTPPOST");
-        break;
     case CURLOPT_SSL_CTX_FUNCTION: throw std::invalid_argument("CURLOPT_SSL_CTX_FUNCTION");
     case CURLOPT_SSL_CTX_DATA: throw std::invalid_argument("CURLOPT_SSL_CTX_DATA");
     default: break;

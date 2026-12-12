@@ -14,9 +14,32 @@ constexpr int EcType = 408;
 constexpr int EvpLibrary = 6;
 constexpr int AnyFunction = 0xfff;
 constexpr int ExpectingRsaKey = 127;
+constexpr int UnsupportedAlgorithm = 156;
 
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, reason);
+}
+
+bool HasAsn1Method(int type) {
+    switch (type) {
+    case 6:
+    case 19:
+    case 28:
+    case 66:
+    case 67:
+    case 70:
+    case 113:
+    case 116:
+    case 408:
+    case 855:
+    case 894:
+    case 912:
+    case 950:
+    case 952:
+        return true;
+    default:
+        return false;
+    }
 }
 
 LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* function) {
@@ -89,6 +112,11 @@ int APS5_VABI EVP_PKEY_set1_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3E
 }
 
 int APS5_VABI EVP_PKEY_assign_nid_postfix(LibreSsl3EvpPkey* key, int type, void* data) {
+    const LibreSsl3EvpPkey current = ReadKey_nid_no_patch(key, __func__);
+    if (!current.method && !current.key && !HasAsn1Method(type)) {
+        PutError(UnsupportedAlgorithm);
+        return 0;
+    }
     LibreSsl3EvpPkey value{};
     if (!PrepareAssign_nid_no_patch(key, data, value, __func__))
         return 0;

@@ -447,9 +447,16 @@ def fetch_each(remote, batch, base_sha, prs, options=()):
             if sha == base_sha or sha not in owners:
                 raise
         for number in owners[sha]:
-            moved = git("ls-remote", "--exit-code", remote, f"refs/pull/{number}/head").split()[0]
+            ref = f"refs/pull/{number}/head"
+            moved = git("ls-remote", "--exit-code", remote, ref).split()[0]
             if moved == sha:
-                raise ValueError(f"cannot fetch the head {sha} of pull request #{number}")
+                try:
+                    git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", *options, remote, ref)
+                except subprocess.CalledProcessError as error:
+                    raise ValueError(f"cannot fetch the head {sha} of pull request #{number}") from error
+                if missing_commits([sha]):
+                    raise ValueError(f"cannot fetch the head {sha} of pull request #{number}")
+                continue
             git("fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "-q", *options, remote, moved)
             progress(f"pull request #{number} moved from {sha[:10]} to {moved[:10]} during this run; comparing {moved[:10]}")
             prs[number]["sha"] = moved

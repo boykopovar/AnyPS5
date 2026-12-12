@@ -207,6 +207,58 @@ void FreeKeyData() {
     }
     Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
+
+    for (const int type : {855, 950, 952}) {
+        LibreSsl3EvpPkey* tableKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(tableKey != nullptr);
+        rejected = false;
+        try {
+            EVP_PKEY_assign_nid_postfix(tableKey, type, &guestData);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        Require(rejected && tableKey->type == 0 && tableKey->key == nullptr);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(tableKey);
+    }
+
+    while (ERR_get_error_nid_postfix() != 0) {}
+    for (const int type : {0, -1, 811, 815, 1034, 1087, 12345, std::numeric_limits<int>::max()}) {
+        for (void* data : {static_cast<void*>(&guestData), static_cast<void*>(nullptr)}) {
+            LibreSsl3EvpPkey* unknownKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+            Require(unknownKey != nullptr);
+            Require(EVP_PKEY_assign_nid_postfix(unknownKey, type, data) == 0);
+            Require(ERR_get_error_nid_postfix() == 0x06fff09c);
+            Require(ERR_get_error_nid_postfix() == 0);
+            Require(unknownKey->type == 0 && unknownKey->method == nullptr && unknownKey->key == nullptr);
+            Require(unknownKey->references == 1);
+            EVP_PKEY_free_nid_disambig1_nid_postfix(unknownKey);
+        }
+    }
+
+    LibreSsl3EvpPkey zeroKey{};
+    zeroKey.references = 1;
+    ReadOnlyPage unknownPage;
+    LibreSsl3EvpPkey* readOnlyUnknown = unknownPage.Set(zeroKey);
+    unknownPage.Protect();
+    Require(EVP_PKEY_assign_nid_postfix(readOnlyUnknown, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(std::memcmp(readOnlyUnknown, &zeroKey, sizeof(zeroKey)) == 0);
+
+    LibreSsl3Rsa heldRsa{};
+    heldRsa.references = 2;
+    LibreSsl3EvpPkey* heldKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(heldKey != nullptr && EVP_PKEY_assign_nid_postfix(heldKey, 6, &heldRsa) == 1);
+    rejected = false;
+    try {
+        EVP_PKEY_assign_nid_postfix(heldKey, 12345, &guestData);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    Require(rejected && heldKey->type == 6 && heldKey->key == &heldRsa);
+    Require(ERR_get_error_nid_postfix() == 0);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(heldKey);
+    Require(heldRsa.references == 1);
     Require(liveAllocations == 0);
 }
 

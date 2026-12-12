@@ -538,6 +538,7 @@
 #include "mbedtls/bignum.h"
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -1077,30 +1078,6 @@ bool DecodedTail(const Number& result, std::vector<unsigned char>& block, int si
     return WriteBytes(result, block.data(), static_cast<std::size_t>(length), function);
 }
 
-std::span<const unsigned char> DigestIdentifier(int type) {
-    static constexpr unsigned char Md4[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x04};
-    static constexpr unsigned char Md5[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05};
-    static constexpr unsigned char Sha1[] = {0x2b, 0x0e, 0x03, 0x02, 0x1a};
-    static constexpr unsigned char Ripemd160[] = {0x2b, 0x24, 0x03, 0x02, 0x01};
-    static constexpr unsigned char Sha224[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04};
-    static constexpr unsigned char Sha256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
-    static constexpr unsigned char Sha384[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02};
-    static constexpr unsigned char Sha512[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03};
-    static constexpr unsigned char Sha512_256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x06};
-    switch (type) {
-    case 4: return Md5;
-    case 64: return Sha1;
-    case 117: return Ripemd160;
-    case 257: return Md4;
-    case 672: return Sha256;
-    case 673: return Sha384;
-    case 674: return Sha512;
-    case 675: return Sha224;
-    case 1030: return Sha512_256;
-    default: return {};
-    }
-}
-
 void AppendDerLength(std::vector<unsigned char>& output, std::size_t length) {
     if (length < 0x80) {
         output.push_back(static_cast<unsigned char>(length));
@@ -1115,18 +1092,18 @@ void AppendDerLength(std::vector<unsigned char>& output, std::size_t length) {
 
 bool EncodeDigestInfo(int type, const unsigned char* message, unsigned int messageLength,
     std::vector<unsigned char>& encoded) {
-    if (type == 0) {
+    const LibreSslAsn1Object* const object = LibreSsl3::ObjectByNid(type);
+    if (!object) {
+        QueueError(ReasonUnknownAlgorithmType);
+        return false;
+    }
+    if (object->length == 0) {
         QueueError(ReasonObjectIdentifierNotKnownForDigest);
         return false;
     }
-    const auto identifier = DigestIdentifier(type);
-    if (identifier.empty()) {
-        NotImplemented_nid_no_patch(("RSA DigestInfo for an object without a known digest OID, NID " +
-            std::to_string(type)).c_str());
-    }
     std::vector<unsigned char> algorithm {0x06};
-    AppendDerLength(algorithm, identifier.size());
-    algorithm.insert(algorithm.end(), identifier.begin(), identifier.end());
+    AppendDerLength(algorithm, static_cast<std::size_t>(object->length));
+    algorithm.insert(algorithm.end(), object->data, object->data + object->length);
     algorithm.push_back(0x05);
     algorithm.push_back(0x00);
     std::vector<unsigned char> content {0x30};

@@ -23,6 +23,7 @@ OPERATIONS = (
     "protect",
     "unmap released view",
     "unmap",
+    "reserve within existing reservation",
     "reserve",
 )
 
