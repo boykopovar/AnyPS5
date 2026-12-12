@@ -1,8 +1,11 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +30,12 @@ constexpr int INVALID_INPUT_RATE = static_cast<int>(0x815D0004);
 constexpr int INVALID_OUTPUT_RATE = static_cast<int>(0x815D0005);
 constexpr int HANDLE_SIZE = 0x9678;
 constexpr std::uint64_t MAGIC = 0xDEADBEEFBAADF00Dull;
+
+std::array<std::byte, 64> process{};
+
+void SetProsperoSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x14, &version, sizeof(version));
+}
 
 void Require(bool value, const char* message) {
     if (value) return;
@@ -170,7 +179,6 @@ void CheckEarlyAnswers() {
         Require(sceSrcUtilityDeleteEx(bad) == INVALID_HANDLE, "delete ex needs an initialized handle");
         Require(sceSrcUtilityFlush(bad, -1, nullptr, nullptr) == INVALID_HANDLE, "flush checks the handle first");
         Require(sceSrcUtilityResample(bad, -1, nullptr, 0, nullptr, nullptr) == INVALID_HANDLE, "resample checks the handle first");
-        Require(sceSrcUtilityGetDelaySamples(bad, nullptr) == INVALID_HANDLE, "get delay samples checks the handle first");
     }
     std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
     std::uint32_t first = 0;
@@ -182,7 +190,6 @@ void CheckEarlyAnswers() {
     std::memcpy(handle.data() + 0x30, &flushed, sizeof(flushed));
     Require(sceSrcUtilityFlush(handle.data(), 0, &first, &second) == FLUSHED, "flush after a flush");
     Require(sceSrcUtilityResample(handle.data(), -1, nullptr, 0, nullptr, &second) == INVALID_POINTER, "resample refuses a negative count");
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), nullptr) == INVALID_POINTER, "get delay samples needs output pointer");
     Require(first == 0 && second == 0, "flush checks write nothing");
 
     Require(sceSrcUtilityGetAjmContext(nullptr, &context) == INVALID_HANDLE && context == 7, "the context needs a handle");
@@ -258,7 +265,58 @@ void CheckResampleAndFlush() {
 
 }
 
+void CheckDelaySamples() {
+    constexpr int InvalidInputRate = static_cast<int>(0x815D0004u);
+    constexpr int InvalidOutputRate = static_cast<int>(0x815D0005u);
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    Require(sceSrcUtilityGetDelaySamples(16000, 48000) == InvalidInputRate, "an unknown input rate was not refused first");
+    Require(sceSrcUtilityGetDelaySamples(16000, 12345) == InvalidInputRate, "the input rate was not checked before the output rate");
+    Require(sceSrcUtilityGetDelaySamples(-44100, 48000) == InvalidInputRate, "a negative input rate was taken");
+    Require(sceSrcUtilityGetDelaySamples(48000, 32000) == InvalidOutputRate, "an unknown output rate was taken");
+    Require(sceSrcUtilityGetDelaySamples(48000, -48000) == InvalidOutputRate, "a negative output rate was taken");
+
+    constexpr std::uint32_t inputRates[] = {22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000};
+    constexpr std::uint32_t outputRates[] = {44100, 48000, 96000, 192000};
+    constexpr std::uint32_t channels = 2;
+    std::array<int, std::size(inputRates) * std::size(outputRates)> delays{};
+    std::size_t pair = 0;
+    for (const std::uint32_t inputRate : inputRates) {
+        for (const std::uint32_t outputRate : outputRates) {
+            const int delay = sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate));
+            Require(delay >= 0, "a valid rate pair has no delay");
+            Require((delay == 0) == (inputRate == outputRate), "only an equal rate pair resamples without a delay");
+            delays[pair++] = delay;
+
+            std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+            Require(sceSrcUtilityInitialize(channels, 0, inputRate, outputRate, handle.data()) == 0, "initialize succeeds");
+            const std::vector<float> input(static_cast<std::size_t>(inputRate) * channels, 0.25f);
+            std::vector<float> output(static_cast<std::size_t>(outputRate) * channels);
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced) == 0, "a second of input resamples");
+            std::uint32_t flushed = 0;
+            Require(sceSrcUtilityFlush(handle.data(), static_cast<std::int32_t>(outputRate), output.data(), &flushed) == 0, "the flush succeeds");
+            Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
+            if (static_cast<int>(flushed) != delay || produced + flushed != outputRate) {
+                std::fprintf(stderr, "%u -> %u Hz: delay %d, but a second of input produced %u and the flush %u\n", inputRate, outputRate, delay, produced, flushed);
+                std::exit(1);
+            }
+        }
+    }
+
+    SetProsperoSdkVersion(0x05000000u);
+    for (std::size_t index = 0; index < delays.size(); ++index) {
+        const std::uint32_t inputRate = inputRates[index / std::size(outputRates)];
+        const std::uint32_t outputRate = outputRates[index % std::size(outputRates)];
+        Require(sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate)) == delays[index], "the delay changed with the compiled SDK version");
+    }
+}
+
 int main() {
+    if (!ProcessParametersFixture::Install(process.data(), process.size())) {
+        std::fprintf(stderr, "the process parameters fixture could not be installed\n");
+        return 2;
+    }
+    CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();
     CheckGuestPointerAccess();

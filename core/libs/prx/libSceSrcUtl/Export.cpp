@@ -1,15 +1,19 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 
 namespace {
 
@@ -78,6 +82,26 @@ struct AjmSidebandResampleResult {
 template <std::size_t N>
 bool IsRate(const std::uint32_t (&rates)[N], std::uint32_t rate) {
     return std::find(std::begin(rates), std::end(rates), rate) != std::end(rates);
+}
+
+template <std::size_t N>
+std::size_t RateIndex(const std::uint32_t (&rates)[N], int rate) {
+    return static_cast<std::size_t>(std::find(std::begin(rates), std::end(rates), static_cast<std::uint32_t>(rate)) - std::begin(rates));
+}
+
+std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_UTILITY_OUTPUT_RATES)> g_delaySamples{};
+
+int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
+    std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
+    const std::vector<float> input(inputRate);
+    std::vector<float> output(outputRate);
+    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
+    const std::unique_ptr<std::uint8_t, decltype(&sceSrcUtilityFinalize)> finalize(handle.data(), &sceSrcUtilityFinalize);
+    std::uint32_t produced = 0;
+    const int status = sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced);
+    if (status != 0) return status;
+    delay = static_cast<int>(outputRate - produced);
+    return 0;
 }
 
 bool CopyInPreserveErrno(void* dst, const void* src, std::size_t bytes) {
@@ -290,11 +314,21 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
     return 0;
 }
 
-int APS5_VABI sceSrcUtilityGetDelaySamples(const void* handle, std::uint32_t* delaySamples) {
-    if (handle == nullptr || !HandleIsInitialized(handle)) return SRC_UTILITY_ERROR_INVALID_HANDLE;
-    if (delaySamples == nullptr) return SRC_UTILITY_ERROR_INVALID_POINTER;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceSrcUtilityGetDelaySamples(int inputRate, int outputRate) {
+    const std::size_t input = RateIndex(SRC_UTILITY_INPUT_RATES, inputRate);
+    if (input == std::size(SRC_UTILITY_INPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_INPUT_RATE;
+    const std::size_t output = RateIndex(SRC_UTILITY_OUTPUT_RATES, outputRate);
+    if (output == std::size(SRC_UTILITY_OUTPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
+    if (sceKernelIsPs4Process() == 0) {
+        std::int32_t version = 0;
+        if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
+    }
+    auto& cached = g_delaySamples[input * std::size(SRC_UTILITY_OUTPUT_RATES) + output];
+    if (const int known = cached.load(std::memory_order_relaxed); known != 0) return known - 1;
+    int delay = 0;
+    if (const int status = MeasureDelaySamples(SRC_UTILITY_INPUT_RATES[input], SRC_UTILITY_OUTPUT_RATES[output], delay)) return status;
+    cached.store(delay + 1, std::memory_order_relaxed);
+    return delay;
 }
 
 int APS5_VABI sceSrcUtilityGetHandleSize(std::uint32_t channels, std::uint32_t mode, std::uint32_t input_rate, std::uint32_t output_rate) {

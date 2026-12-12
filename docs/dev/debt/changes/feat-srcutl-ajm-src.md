@@ -6,7 +6,7 @@
 
 ## change [sceSrcUtilityFinalize, sceSrcUtilityFlush, sceSrcUtilityGetDelaySamples, sceSrcUtilityInitialize, sceSrcUtilityInitializeEx and sceSrcUtilityResample]
 
-- [sceSrcUtilityGetDelaySamples](../../../core/libs/prx/libSceSrcUtl/Export.cpp) (libSceSrcUtl) - throws through `NotImplemented_nid_no_patch` after validating the initialized handle and output pointer; left unimplemented to avoid overlapping with open PR #22326.
+- [sceSrcUtilityGetDelaySamples](../../../core/libs/prx/libSceSrcUtl/Export.cpp) (libSceSrcUtl) - `int (int inputRate, int outputRate)` returns the delay of the resampler AnyPS5 runs, not the console's: the output samples a one-channel handle for the pair (AJM codec 19, `libswresample`) still holds after exactly one second of input, measured once per pair; `sceSrcUtilityFlush` then returns them. `libswresample` aligns its first output sample with the first input sample, so these samples come from the flush at the end, not as leading silence: a title that drops that many leading samples loses that much audio. The checks follow firmware 13.42 ([reading](https://github.com/boykopovar/AnyPS5/issues/21839#issuecomment-6939058941), disassembly only): `0x815D0004` for an input rate it does not take, then `0x815D0005` for an output rate. A PS5 process also reads the compiled SDK version and returns that call's error; the version does not change the delay here.
 
 ## change [sceSrcUtilityCreateEx, sceSrcUtilityDeleteEx and sceSrcUtilityTerminateEx]
 
