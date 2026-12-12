@@ -362,7 +362,7 @@ void ChangeForwardedDataBeforeCheck() {
     ForwardedData[0] = 0.25f;
 }
 
-void MovedForwardedWordReachesStageDataHit(bool libraries) {
+void MovedForwardedWordReachesStageDataHit(bool libraries, bool inputs = false) {
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ForwardedPixelHeader, ForwardedPixelCode.data(), sizeof(ForwardedPixelCode), 1);
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
@@ -398,8 +398,15 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
     Require(taught.empty(), mode + ": a draw through a pointer table with bit 4 of its address clear: " + taught);
     ForwardedData[0] = 0.25f;
     const auto before = counters;
+    if (inputs) AgcDriver::Graphics::FlushPipelineInputs();
+    const auto lostBefore = AgcDriver::Graphics::PipelineInputLostDraws();
     counters = draw(&OffsetTable[2]);
     Require(counters.lookups == before.lookups + 1 && counters.hits == before.hits + 1 && counters.stageDataHits == before.stageDataHits + 1, mode + ": a draw whose pointer table moved and whose data changed in place was not a relocated stage data hit (" + std::to_string(counters.hits - before.hits) + " hits, " + std::to_string(counters.stageDataHits - before.stageDataHits) + " stage data hits)");
+    if (inputs) {
+        AgcDriver::Graphics::FlushPipelineInputs();
+        const auto lost = AgcDriver::Graphics::PipelineInputLostDraws() - lostBefore;
+        Require(lost == 0, mode + ": a stage data hit lost its graphics input (" + std::to_string(lost) + " lost draws)");
+    }
     const auto moved = pixels({64, 255, 255, 64});
     Require(moved.empty(), mode + ": a relocated stage data hit did not draw with the moved user word: " + moved);
 
@@ -466,6 +473,7 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (retryInputs) {
             RelocatedDrawsReuseTheirRecipe(libraries, true);
+            MovedForwardedWordReachesStageDataHit(libraries, true);
             AgcDriverShutdown_nid_postfix();
             return 0;
         }
