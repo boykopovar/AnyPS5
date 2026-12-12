@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -27,12 +28,19 @@ char16_t* Find(const char16_t* text, std::int32_t count, const char16_t* needle,
         throw std::invalid_argument(std::string(caller) + ": unreadable operand");
     }
     if (count >= 0 && units.Empty()) return nullptr;
+    if (sub.Size() > units.Size()) return nullptr;
     if (count < 0) {
         units.EnsureCapacityBytes(units.Size() + 1, units.Size() * sizeof(char16_t));
         units.Data()[units.Size()] = 0;
     }
     const auto textLength = count < 0 ? -1 : count;
-    const auto subLength = static_cast<std::int32_t>(sub.Size());
+    std::int32_t subLength = -1;
+    if (sub.Size() <= static_cast<std::size_t>((std::numeric_limits<std::int32_t>::max)())) {
+        subLength = static_cast<std::int32_t>(sub.Size());
+    } else {
+        sub.EnsureCapacityBytes(sub.Size() + 1, sub.Size() * sizeof(char16_t));
+        sub.Data()[sub.Size()] = 0;
+    }
     const char16_t* found = last
         ? u_strFindLast(units.Data(), textLength, sub.Data(), subLength)
         : u_strFindFirst(units.Data(), textLength, sub.Data(), subLength);

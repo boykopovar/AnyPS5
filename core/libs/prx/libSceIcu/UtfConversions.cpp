@@ -222,7 +222,7 @@ char16_t* FromUtf8(char16_t* destination, std::int32_t capacity, std::int32_t* d
     char16_t* out = outBase;
     char16_t* const outEnd = outBase + maxOut;
     std::int64_t extra = 0;
-    std::int32_t replaced = 0;
+    std::size_t replaced = 0;
 
     while (in < inEnd && out < outEnd) {
         const std::uint8_t lead = *in++;
@@ -274,7 +274,8 @@ char16_t* FromUtf8(char16_t* destination, std::int32_t capacity, std::int32_t* d
     }
 
     const auto required = Icu::Checked(static_cast<std::int64_t>(written) + extra);
-    Complete(outBase, written, destination, capacity, required, replaced, destinationLength, substitutions, status, incoming, caller);
+    Complete(outBase, written, destination, capacity, required, static_cast<std::int32_t>(replaced), destinationLength,
+             substitutions, status, incoming, caller);
     return destination;
 }
 
@@ -307,7 +308,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
     char* out = outBase;
     char* const outEnd = outBase + maxOut;
     std::int64_t extra = 0;
-    std::int32_t replaced = 0;
+    std::size_t replaced = 0;
 
     while (in < inEnd && out < outEnd) {
         std::int32_t value = *in++;
@@ -316,7 +317,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
             continue;
         }
         if (value < 0x800) {
-            if (out + 2 <= outEnd) {
+            if (outEnd - out >= 2) {
                 out[0] = static_cast<char>(0xc0 | (value >> 6));
                 out[1] = static_cast<char>(0x80 | (value & 0x3f));
                 out += 2;
@@ -326,7 +327,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
             break;
         }
         if (!Icu::Surrogate(value)) {
-            if (out + 3 <= outEnd) {
+            if (outEnd - out >= 3) {
                 out[0] = static_cast<char>(0xe0 | (value >> 12));
                 out[1] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
                 out[2] = static_cast<char>(0x80 | (value & 0x3f));
@@ -349,7 +350,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
         if (value < 0x80) {
             *out++ = static_cast<char>(value);
         } else if (value < 0x800) {
-            if (out + 2 <= outEnd) {
+            if (outEnd - out >= 2) {
                 out[0] = static_cast<char>(0xc0 | (value >> 6));
                 out[1] = static_cast<char>(0x80 | (value & 0x3f));
                 out += 2;
@@ -358,7 +359,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
                 break;
             }
         } else if (value < 0x10000) {
-            if (out + 3 <= outEnd) {
+            if (outEnd - out >= 3) {
                 out[0] = static_cast<char>(0xe0 | (value >> 12));
                 out[1] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
                 out[2] = static_cast<char>(0x80 | (value & 0x3f));
@@ -368,7 +369,7 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
                 break;
             }
         } else {
-            if (out + 4 <= outEnd) {
+            if (outEnd - out >= 4) {
                 out[0] = static_cast<char>(0xf0 | (value >> 18));
                 out[1] = static_cast<char>(0x80 | ((value >> 12) & 0x3f));
                 out[2] = static_cast<char>(0x80 | ((value >> 6) & 0x3f));
@@ -403,7 +404,8 @@ char* ToUtf8(char* destination, std::int32_t capacity, std::int32_t* destination
     }
 
     const auto required = Icu::Checked(static_cast<std::int64_t>(written) + extra);
-    Complete(outBase, written, destination, capacity, required, replaced, destinationLength, substitutions, status, incoming, caller);
+    Complete(outBase, written, destination, capacity, required, static_cast<std::int32_t>(replaced), destinationLength,
+             substitutions, status, incoming, caller);
     return destination;
 }
 

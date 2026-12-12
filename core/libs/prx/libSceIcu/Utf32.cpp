@@ -74,7 +74,7 @@ char16_t* FromUtf32(char16_t* destination, std::int32_t capacity, std::int32_t* 
     const std::int32_t* in = input.Data();
     const std::int32_t* const inEnd = in + input.Size();
     std::int64_t overflow = 0;
-    std::int32_t replaced = 0;
+    std::size_t replaced = 0;
 
     while (in < inEnd && out < outEnd) {
         std::uint32_t u = static_cast<std::uint32_t>(*in++);
@@ -96,7 +96,7 @@ char16_t* FromUtf32(char16_t* destination, std::int32_t capacity, std::int32_t* 
                 continue;
             }
         }
-        if (out + 2 <= outEnd) {
+        if (outEnd - out >= 2) {
             out[0] = static_cast<char16_t>(0xd7c0u + (u >> 10));
             out[1] = static_cast<char16_t>(0xdc00u + (u & 0x3ffu));
             out += 2;
@@ -126,7 +126,8 @@ char16_t* FromUtf32(char16_t* destination, std::int32_t capacity, std::int32_t* 
     }
 
     const auto required = Icu::Checked(static_cast<std::int64_t>(written) + overflow);
-    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions, replaced, status)) {
+    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions,
+                static_cast<std::int32_t>(replaced), status)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }
@@ -157,7 +158,7 @@ std::int32_t* ToUtf32(std::int32_t* destination, std::int32_t capacity, std::int
     const char16_t* in = input.Data();
     const char16_t* const inEnd = in + input.Size();
     std::int64_t overflow = 0;
-    std::int32_t replaced = 0;
+    std::size_t replaced = 0;
 
     while (in < inEnd && out < outEnd) {
         std::int32_t value = *in++;
@@ -195,7 +196,8 @@ std::int32_t* ToUtf32(std::int32_t* destination, std::int32_t capacity, std::int
     }
 
     const auto required = Icu::Checked(static_cast<std::int64_t>(written) + overflow);
-    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions, replaced, status)) {
+    if (!Finish(destination, capacity, outBase, written, required, destinationLength, substitutions,
+                static_cast<std::int32_t>(replaced), status)) {
         *status = Icu::IllegalArgument;
         return nullptr;
     }
