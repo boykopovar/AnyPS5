@@ -1428,6 +1428,7 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
     struct Site {
         ShaderRecompiler::RdnaProgram program;
         std::optional<ShaderRecompiler::TableCall> call;
+        std::vector<ShaderRecompiler::TableCall> calls;
     };
     static std::mutex sitesMutex;
     static std::map<std::array<std::uint64_t, 5>, std::shared_ptr<const Site>> sites;
@@ -1442,28 +1443,29 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
         decoded->program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
         if (ShaderRecompiler::FindUserDataCalls(decoded->program, swappc).empty()) {
             auto tableCalls = ShaderRecompiler::FindTableCalls(decoded->program, swappc);
-            if (tableCalls.size() == 1u) decoded->call = std::move(tableCalls[0]);
+            if (tableCalls.size() == 1u) decoded->call = tableCalls[0];
+            decoded->calls = std::move(tableCalls);
         }
         std::lock_guard lock(sitesMutex);
         if (sites.size() >= 1024u) sites.clear();
         site = sites.emplace(siteKey, std::move(decoded)).first->second;
     }
-    if (!site->call.has_value()) return nullptr;
-    const auto& program = site->program;
-    const auto& call = *site->call;
+    const bool multiple = !site->call.has_value() && site->calls.size() >= 2u;
+    if (!site->call.has_value() && !multiple) return nullptr;
+    const auto& readCall = multiple ? site->calls.front() : *site->call;
 #ifdef __APPLE__
-    if (call.constantPointer && DriverDetail::RetargetPs5DriverMemory(*call.constantPointer) != *call.constantPointer) return nullptr;
+    if (readCall.constantPointer && DriverDetail::RetargetPs5DriverMemory(*readCall.constantPointer) != *readCall.constantPointer) return nullptr;
 #endif
     if (beforeRead) beforeRead();
     PerformanceTimer reading("Shader.SplitTableCallRead");
     std::vector<ShaderRecompiler::TableCallee> callees;
     try {
         std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> dependencies;
-        callees = ReadTableCallees(request, call, dependencies, true);
+        callees = ReadTableCallees(request, readCall, dependencies, true);
     } catch (const std::exception& error) {
-        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(call.programCounter) + ", but " + error.what());
+        throw std::runtime_error("AGC driver: compute shader " + hexText(request.shader.codeAddress) + " splits the call to a target loaded from a table at program counter " + hexText(readCall.programCounter) + ", but " + error.what());
     }
-    ReportTableCallSplit(request.shader.codeAddress, program, call, callees, request.context.waveSize);
+    ReportTableCallSplit(request.shader.codeAddress, site->program, readCall, callees, request.context.waveSize);
     std::vector<std::uint64_t> key{request.shader.codeAddress, codeHash, vectorCount, request.context.waveSize};
     for (const auto& callee : callees) {
         key.push_back(callee.target);
@@ -1484,6 +1486,26 @@ std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompil
             if (covered) return builtParts;
         }
     }
+    std::vector<std::uint32_t> mergedCode;
+    std::optional<ShaderRecompiler::RdnaProgram> mergedProgram;
+    ShaderRecompiler::TableCall mergedCall{};
+    if (multiple) {
+        for (const bool whole : {false, true}) {
+            std::string mergeRefusal;
+            auto merged = ShaderRecompiler::MergeTableCalls(site->program, site->calls, callees, whole, mergeRefusal);
+            if (!merged) return nullptr;
+            auto decodedMerged = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(merged->code);
+            std::string continuationRefusal;
+            if (!whole && !ShaderRecompiler::ContinueTableCall(decodedMerged, merged->call, callees, vectorCount, continuationRefusal)) continue;
+            std::fprintf(stderr, "[gpu] compute shader 0x%llx: %zu table call sites merged into one at pc 0x%x, selecting the site in s%u%s\n", static_cast<unsigned long long>(request.shader.codeAddress), site->calls.size(), merged->call.programCounter, merged->selector, whole ? ", the whole program after its first two instructions continued" : "");
+            mergedCode = std::move(merged->code);
+            mergedProgram = std::move(decodedMerged);
+            mergedCall = merged->call;
+            break;
+        }
+    }
+    const auto& program = mergedProgram ? *mergedProgram : site->program;
+    const auto& call = mergedProgram ? mergedCall : *site->call;
     std::string refusal;
     const auto split = ShaderRecompiler::SplitTableCall(program, call, callees, request.context.waveSize, refusal);
     auto parts = std::make_shared<SplitTableCallParts>();

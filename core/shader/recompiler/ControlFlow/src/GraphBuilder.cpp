@@ -2675,6 +2675,67 @@ SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, co
     return programs;
 }
 
+std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal) {
+    const auto refuse = [&](std::string reason) -> std::optional<MergedTableCalls> {
+        refusal = std::move(reason);
+        return std::nullopt;
+    };
+    if (calls.size() < 2u) return refuse("fewer than two table calls");
+    if (program.instructions.empty() || program.instructions.back().op != RdnaOpcode::SEndpgm) return refuse("the program does not end with s_endpgm");
+    const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
+    const auto sameTable = [&](const TableCall& call) {
+        const auto& first = calls.front();
+        return call.linkRegister == first.linkRegister && call.targetRegister == first.targetRegister && call.userDataRegister == first.userDataRegister && call.descriptorOffset == first.descriptorOffset && call.entryOffset == first.entryOffset &&
+            call.entryStride == first.entryStride && call.constantPointer == first.constantPointer && call.descriptorInUserData == first.descriptorInUserData && call.nestedDescriptorOffset == first.nestedDescriptorOffset;
+    };
+    std::vector<std::uint32_t> sites;
+    for (const auto& call : calls) {
+        if (!sameTable(call)) return refuse("the table calls at program counters " + toHexString(calls.front().programCounter) + " and " + toHexString(call.programCounter) + " read different tables or registers");
+        const auto index = instructionIndexOfProgramCounter(program, call.programCounter);
+        if (index == InvalidControlFlowId || program.instructions[index].op != RdnaOpcode::SSwappcB64 || program.instructions[index].wordCount != 1u) return refuse("the table call at program counter " + toHexString(call.programCounter) + " does not name a one-dword s_swappc_b64");
+        if (program.code[call.programCounter / 4u] != program.code[calls.front().programCounter / 4u]) return refuse("the table calls swap different register pairs");
+        if (index + 1u >= program.instructions.size()) return refuse("a table call ends the program");
+        sites.push_back(call.programCounter / 4u);
+    }
+    SplitRegisters used;
+    for (const auto& instruction : program.instructions) used |= splitReads(instruction, 64u) | splitWrites(instruction);
+    for (const auto& callee : callees) {
+        for (std::uint32_t word = 0; word < callee.code.size();) {
+            const auto instruction = DecodeRdnaInstruction(word * 4u, callee.code, word);
+            used |= splitReads(instruction, 64u) | splitWrites(instruction);
+            word += std::max(instruction.wordCount, 1u);
+        }
+    }
+    std::optional<std::uint32_t> selector;
+    for (std::uint32_t reg = 0; reg < SplitStateAbi::ScalarRegisters && !selector; ++reg) {
+        if (!used[reg]) selector = reg;
+    }
+    if (!selector) return refuse("the program and its callees use every SGPR, leaving none to select the call site");
+    if (calls.size() > 64u) return refuse("more than 64 table call sites");
+    std::vector<std::uint32_t> code(program.code.begin(), program.code.begin() + end);
+    const auto stubs = static_cast<std::uint32_t>(code.size());
+    const auto trampoline = stubs + 2u * static_cast<std::uint32_t>(sites.size());
+    for (std::uint32_t site = 0; site < sites.size(); ++site) {
+        code[sites[site]] = branchWord(BranchWord, sites[site], stubs + 2u * site);
+        code.push_back(0xbe800380u | (*selector << 16u) | (128u + site));
+        code.push_back(branchWord(BranchWord, stubs + 2u * site + 1u, trampoline));
+    }
+    code.push_back(program.code[sites.front()]);
+    for (std::uint32_t site = 0; site + 1u < sites.size(); ++site) {
+        code.push_back(0xbf068000u | *selector | ((128u + site) << 8u));
+        code.push_back(branchWord(BranchSccOneWord, static_cast<std::uint32_t>(code.size()), sites[site] + 1u));
+    }
+    code.push_back(branchWord(BranchWord, static_cast<std::uint32_t>(code.size()), sites.back() + 1u));
+    if (wholeProgram) {
+        if (program.instructions.size() < 3u) return refuse("the program is too short to hold its prefix outside the continuation");
+        code.push_back(branchWord(BranchWord, static_cast<std::uint32_t>(code.size()), program.instructions[2].programCounter / 4u));
+    }
+    code.push_back(EndProgramWord);
+    MergedTableCalls merged{std::move(code), calls.front(), *selector};
+    merged.call.programCounter = trampoline * 4u;
+    return merged;
+}
+
 ControlFlowGraph GraphBuilder::Build(const RdnaProgram& program, const SwappcInfo* swappc) const {
     std::vector<std::uint32_t> unlinked;
     LinkEscape linkEscape;

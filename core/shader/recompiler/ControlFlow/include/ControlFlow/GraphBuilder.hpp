@@ -128,6 +128,12 @@ struct TableCallContinuationFrame {
 [[nodiscard]] TableCallContinuationFrame PrepareTableCallContinuation(const RdnaProgram& program, const TableCall& call, const TableCallContinuation& continuation);
 [[nodiscard]] SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuationFrame& frame, const TableCallee& callee);
 
+struct MergedTableCalls {
+    std::vector<std::uint32_t> code;
+    TableCall call;
+    std::uint32_t selector = 0;
+};
+[[nodiscard]] std::optional<MergedTableCalls> MergeTableCalls(const RdnaProgram& program, std::span<const TableCall> calls, std::span<const TableCallee> callees, bool wholeProgram, std::string& refusal);
 [[nodiscard]] std::optional<std::vector<std::uint32_t>> RetargetTableCallPointer(std::span<const std::uint32_t> code, const RdnaProgram& program, const TableCall& call, std::uint64_t address);
 struct LinkedCalls {
     std::vector<std::uint32_t> code;

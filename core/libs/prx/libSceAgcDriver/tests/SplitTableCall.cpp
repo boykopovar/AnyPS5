@@ -191,6 +191,53 @@ void CheckInterpolationAfterCallReadsM0() {
     }
 }
 
+void CheckMergedTableCalls() {
+    auto caller = WaterfallCaller();
+    caller.pop_back();
+    const auto loop = caller;
+    caller.insert(caller.end(), loop.begin(), loop.end());
+    caller.push_back(0xbf810000u);
+    const auto program = RdnaInstructionDecoder{}.Decode(caller);
+    const auto calls = FindTableCalls(program, SwappcInfo{false, 0u, 16u});
+    Check(calls.size() == 2u, "the two-loop caller holds " + std::to_string(calls.size()) + " table calls, not 2");
+    const std::vector<TableCallee> callees{{0x1000u, {0xbf068000u, 0x4a020285u, 0xbe80200eu}}, {0x2000u, {0x4a0202c0u, 0xbf068001u, 0xbe80200eu}}};
+    std::string refusal;
+    Check(!MergeTableCalls(program, std::span(calls).first(1), callees, false, refusal).has_value(), "one table call merged");
+    auto other = calls;
+    other[1].entryStride += 8u;
+    Check(!MergeTableCalls(program, other, callees, false, refusal).has_value() && refusal.find("different tables") != std::string::npos, "table calls on different tables merged: " + refusal);
+    const auto merged = MergeTableCalls(program, calls, callees, false, refusal);
+    Check(merged.has_value(), "the two table calls do not merge: " + refusal);
+    const auto end = static_cast<std::uint32_t>(caller.size());
+    const auto selector = merged->selector;
+    Check(selector < SplitStateAbi::ScalarRegisters, "the selector is no scalar state register");
+    for (const auto& instruction : program.instructions) {
+        for (std::uint32_t word = 0; word < instruction.wordCount; ++word) Check(caller[instruction.programCounter / 4u + word] == merged->code[instruction.programCounter / 4u + word] || instruction.programCounter == calls[0].programCounter || instruction.programCounter == calls[1].programCounter, "the merge changed a caller word away from the call sites");
+    }
+    const auto branchTo = [](std::uint32_t word, std::uint32_t from) { return from + 1u + static_cast<std::uint32_t>(static_cast<std::int16_t>(word & 0xffffu)); };
+    const auto trampoline = merged->call.programCounter / 4u;
+    for (std::uint32_t site = 0; site < 2u; ++site) {
+        const auto at = calls[site].programCounter / 4u;
+        Check((merged->code[at] & 0xffff0000u) == 0xbf820000u && branchTo(merged->code[at], at) == end + 2u * site, "call site " + std::to_string(site) + " does not branch to its stub");
+        Check(merged->code[end + 2u * site] == (0xbe800380u | (selector << 16u) | (128u + site)), "stub " + std::to_string(site) + " does not set the selector");
+        Check(branchTo(merged->code[end + 2u * site + 1u], end + 2u * site + 1u) == trampoline, "stub " + std::to_string(site) + " does not reach the trampoline");
+    }
+    Check(trampoline == end + 4u && merged->code[trampoline] == caller[calls[0].programCounter / 4u], "the trampoline does not hold the s_swappc");
+    Check(merged->code[trampoline + 1u] == (0xbf068000u | selector | (128u << 8u)) && (merged->code[trampoline + 2u] & 0xffff0000u) == 0xbf850000u && branchTo(merged->code[trampoline + 2u], trampoline + 2u) == calls[0].programCounter / 4u + 1u, "selector 0 does not return after site 0");
+    Check(merged->code[trampoline + 3u] == (0xbf820000u | static_cast<std::uint16_t>(calls[1].programCounter / 4u + 1u - (trampoline + 4u))), "the last site's return is wrong");
+    Check(merged->code.back() == 0xbf810000u && merged->code.size() == trampoline + 5u, "the merged program does not end with s_endpgm");
+    const auto whole = MergeTableCalls(program, calls, callees, true, refusal);
+    Check(whole.has_value() && whole->code.size() == merged->code.size() + 1u && branchTo(whole->code[whole->code.size() - 2u], static_cast<std::uint32_t>(whole->code.size() - 2u)) == program.instructions[2].programCounter / 4u, "the whole program guard does not reach the third instruction");
+    const auto wholeProgram = RdnaInstructionDecoder{}.Decode(whole->code);
+    const auto continuation = ContinueTableCall(wholeProgram, whole->call, callees, 4u, refusal);
+    Check(continuation.has_value(), "the merged calls do not continue across dispatches: " + refusal);
+    const auto programs = BuildTableCallContinuation(wholeProgram, whole->call, callees, *continuation);
+    Check(programs.continuation, "the merged calls built no continuation");
+    const std::array<std::uint32_t, 16> userData{};
+    CheckSplitModule(RecompileSplit(programs.entry, userData, 0x740000u), "merged entry");
+    for (std::size_t callee = 0; callee < programs.callees.size(); ++callee) CheckSplitModule(RecompileSplit(programs.callees[callee], userData, 0x750000u + callee * 0x1000u), "merged callee " + std::to_string(callee));
+    CheckSplitModule(RecompileSplit(programs.resume, userData, 0x770000u), "merged resume");
+}
 }
 
 int main() {
@@ -199,6 +246,7 @@ int main() {
         CheckSplitPrograms();
         CheckInterpolationAfterCallReadsM0();
         CheckLazyContinuationMatches();
+        CheckMergedTableCalls();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "split table call: %s\n", error.what());
         return 1;
