@@ -4504,27 +4504,54 @@ bool NullRead() {
     return std::all_of(Pixels.begin(), Pixels.end(), [](std::byte value) { return value == std::byte{0}; });
 }
 
+constexpr std::array<std::uint32_t, 9> MeshStageTableSample{0x8f158514u, 0xf42c0708u, 0x2a000000u, 0xbf8cc07fu, 0x7e7802f0u, 0x7e7a02f0u, 0xf09c0f08u, 0x00c7303cu, 0xbf8c3f70u};
+constexpr std::size_t MeshExportWord = 99;
+constexpr std::size_t MeshExportBranchWord = 92;
+static_assert(AgcDriver::Test::MeshGeometryCode[MeshExportWord] == 0xf80008cfu && AgcDriver::Test::MeshGeometryCode[MeshExportBranchWord] == 0xbf88000au);
+alignas(256) constexpr auto MeshStageTableCode = [] {
+    const auto& geometry = AgcDriver::Test::MeshGeometryCode;
+    std::array<std::uint32_t, AgcDriver::Test::MeshGeometryCode.size() + MeshStageTableSample.size()> code{};
+    std::copy(geometry.begin(), geometry.begin() + MeshExportWord, code.begin());
+    std::copy(MeshStageTableSample.begin(), MeshStageTableSample.end(), code.begin() + MeshExportWord);
+    std::copy(geometry.begin() + MeshExportWord, geometry.end(), code.begin() + MeshExportWord + MeshStageTableSample.size());
+    code[MeshExportBranchWord] += static_cast<std::uint32_t>(MeshStageTableSample.size());
+    return code;
+}();
+alignas(256) constexpr std::array<std::uint32_t, 7> MeshFlatPixelCode{0xc8120002u, 0xc8160102u, 0xc81a0202u, 0xc81e0302u, 0xf800180fu, 0x07060504u, 0xbf810000u};
+constexpr std::uint32_t MeshStageTableWord = 16;
+constexpr std::uint32_t MeshStageKeyWord = 20;
+constexpr std::uint32_t MeshStageSamplerWord = 24;
+
 struct MeshPixelDraw {
     PixelDraw pixel;
     bool meshWindow = false;
+    bool meshTableBinding = false;
 };
 
-MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
+MeshPixelDraw DrawMeshTable(AgcDriver::VulkanDevice& device, bool heap, bool meshStage, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
     auto target = device.Target();
     target.bindlessImages = heap;
     std::fill(Pixels.begin(), Pixels.end(), std::byte{0xa5});
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(MeshTriangle.size()), 0, 1, 0, false};
     const ShaderRecompiler::GraphicsCompileContext graphics{0, {}, MeshTableSubgroup, std::nullopt, {draw.indexAddress, draw.indexCount, draw.indexSize, draw.instanceCount}};
-    std::vector<std::uint32_t> meshUserData(12, 0u);
+    std::vector<std::uint32_t> meshUserData(meshStage ? 28u : 12u, 0u);
     const auto index = AgcDriver::Graphics::MeshIndexBufferDescriptor(draw);
     std::copy(index.begin(), index.end(), meshUserData.begin() + ShaderRecompiler::MeshIndexBufferUserWord);
     const auto vertices = VertexBuffer(MeshTriangle.data(), 32u, static_cast<std::uint32_t>(MeshTriangle.size()));
     std::copy(vertices.begin(), vertices.end(), meshUserData.begin() + 8);
-    const auto& meshCode = AgcDriver::Test::MeshGeometryCode;
-    const std::array<ShaderRecompiler::MemoryRegion, 1> meshMemory{{{reinterpret_cast<std::uintptr_t>(meshCode.data()), std::as_bytes(std::span(meshCode))}}};
+    const auto tableBuffer = Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes()));
+    const std::span<const std::uint32_t> meshCode = meshStage ? std::span<const std::uint32_t>(MeshStageTableCode) : std::span<const std::uint32_t>(AgcDriver::Test::MeshGeometryCode);
+    std::vector<ShaderRecompiler::MemoryRegion> meshMemory{{reinterpret_cast<std::uintptr_t>(meshCode.data()), std::as_bytes(meshCode)}};
+    if (meshStage) {
+        std::copy(tableBuffer.begin(), tableBuffer.end(), meshUserData.begin() + MeshStageTableWord);
+        meshUserData[MeshStageKeyWord] = key;
+        std::copy(sampler.begin(), sampler.end(), meshUserData.begin() + MeshStageSamplerWord);
+        meshMemory.push_back({reinterpret_cast<std::uintptr_t>(table.data()), std::as_bytes(table)});
+        pixelCode = MeshFlatPixelCode;
+    }
     ShaderRecompiler::RecompileRequest mesh{
         {ShaderStage::Mesh, reinterpret_cast<std::uintptr_t>(meshCode.data()), meshCode, 0, {}},
-        {64, 0, meshUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, meshMemory},
+        {64, 0, meshUserData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, std::span<const ShaderRecompiler::MemoryRegion>(meshMemory)},
         target,
         {0, 0, 0, ShaderRecompiler::MeshDrawPushOffsetBytes},
         graphics
@@ -4538,8 +4565,11 @@ MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std
     pixel.posY = true;
     pixel.targetOutputMode[0] = 9;
     pixel.targetExportMapping.fill(0xe4u);
+    if (meshStage) {
+        pixel.interpolatorCount = 1;
+        pixel.interpolatorSettings[0] = 0x400u;
+    }
     std::vector<std::uint32_t> pixelUserData(18, 0u);
-    const auto tableBuffer = Buffer(table.data(), static_cast<std::uint32_t>(table.size_bytes()));
     std::copy(tableBuffer.begin(), tableBuffer.end(), pixelUserData.begin());
     pixelUserData[4] = key;
     std::copy(sampler.begin(), sampler.end(), pixelUserData.begin() + 12);
@@ -4582,8 +4612,17 @@ MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std
         if (opcode == SpirvQuadBroadcast) ++result.pixel.quadBroadcasts;
     });
     result.pixel.pixelTableBinding = std::any_of(pixelResult.bindings.begin(), pixelResult.bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
+    result.meshTableBinding = std::any_of(meshResult.bindings.begin(), meshResult.bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
     result.meshWindow = AgcDriver::Graphics::UsesMeshWindow(shaders);
     return result;
+}
+
+MeshPixelDraw DrawMeshPixelTable(AgcDriver::VulkanDevice& device, bool heap, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
+    return DrawMeshTable(device, heap, false, pixelCode, table, key, sampler, scaleU, scaleV);
+}
+
+MeshPixelDraw DrawMeshStageTable(AgcDriver::VulkanDevice& device, bool heap, std::uint32_t key) {
+    return DrawMeshTable(device, heap, true, {}, SampleTable, key, SamplePointSampler, 1.0f, 1.0f);
 }
 
 void RequireMeshPixelPath(const MeshPixelDraw& drawn, bool heap, const std::string& what) {
@@ -4659,6 +4698,46 @@ void RunMeshPixelTests(AgcDriver::VulkanDevice& device) {
     static_cast<void>(DrawMeshBothWays(device, PixelSampleTableCode, SampleTable, 0u, scale, "mesh image table: entry 0 after it changed back"));
     RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(0u), 7u, 255u}; }, "mesh image table: entry 0 after it changed back between draws");
     std::puts("mesh image table: a mesh pipeline's pixel table samples the same through both paths, including an entry changed between draws");
+}
+
+void RequireMeshStagePath(const MeshPixelDraw& drawn, bool heap, const std::string& what) {
+    Require(drawn.pixel.vertexHeap == heap, what + ": the mesh program that samples a table was " + (drawn.pixel.vertexHeap ? "" : "not ") + "lowered to the descriptor heap");
+    Require(!drawn.pixel.pixelHeap, what + ": the table-free pixel program was lowered to the descriptor heap");
+    Require(!heap || !drawn.meshTableBinding, what + ": the heap-served table of a mesh program kept its image table binding");
+    Require(heap || drawn.meshTableBinding, what + ": the per-draw table of a mesh program has no image table binding");
+}
+
+void DrawMeshStageBothWays(AgcDriver::VulkanDevice& device, std::uint32_t key, const std::string& what) {
+    const auto old = DrawMeshStageTable(device, false, key);
+    RequireMeshStagePath(old, false, what + " (per-draw tables)");
+    const std::vector<std::byte> reference(Pixels.begin(), Pixels.end());
+    if (!BindlessHeap()) return;
+    auto heap = DrawMeshStageTable(device, true, key);
+    if (LazyHeap() && !std::equal(reference.begin(), reference.end(), Pixels.begin())) {
+        Require(NullRead(), what + ": the first lazy heap draw neither matched the per-draw draw nor read null");
+        heap = DrawMeshStageTable(device, true, key);
+    }
+    RequireMeshStagePath(heap, true, what + " (bindless heap)");
+    for (std::size_t byte = 0; byte < reference.size(); ++byte) {
+        if (reference[byte] == Pixels[byte]) continue;
+        const auto pixelIndex = static_cast<std::uint32_t>(byte / 4u);
+        Require(false, what + ": the heap draw differs from the per-draw table draw at pixel " + std::to_string(pixelIndex % TargetWidth) + "," + std::to_string(pixelIndex / TargetWidth) + " component " + std::to_string(byte % 4u) + " (" + std::to_string(std::to_integer<unsigned>(Pixels[byte])) + " against " + std::to_string(std::to_integer<unsigned>(reference[byte])) + ")");
+    }
+}
+
+void RunMeshStageTableTests(AgcDriver::VulkanDevice& device) {
+    FillSampleTextures();
+    for (std::uint32_t texture = 0; texture < SampleTextures; ++texture) {
+        const auto what = "mesh stage image table: texture " + std::to_string(texture);
+        DrawMeshStageBothWays(device, texture, what);
+        RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(texture), 7u, 255u}; }, what);
+    }
+    const auto moved = SampleDescriptor(SampleTexels[2].data());
+    std::copy(moved.begin(), moved.end(), SampleTable.begin());
+    DrawMeshStageBothWays(device, 0u, "mesh stage image table: entry 0 after it changed");
+    RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(2u), 7u, 255u}; }, "mesh stage image table: entry 0 after it changed between draws");
+    FillSampleTextures();
+    std::puts("mesh stage image table: a mesh program that samples a table T# draws the same through both paths, including an entry changed between draws");
 }
 
 void RunMeshPixelFaultTests(AgcDriver::VulkanDevice& device) {
@@ -4845,6 +4924,7 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             RunMeshPixelTests(*device);
+            RunMeshStageTableTests(*device);
             if (BindlessHeap()) RunMeshPixelFaultTests(*device);
             return 0;
         }
