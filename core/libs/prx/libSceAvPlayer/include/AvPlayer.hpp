@@ -68,6 +68,7 @@ struct SourceSettings {
     AvPlayerMemAllocator memory;
     AvPlayerFileReplacement file;
     std::uint32_t videoBuffers;
+    bool ps4Process;
 };
 
 class ISource {

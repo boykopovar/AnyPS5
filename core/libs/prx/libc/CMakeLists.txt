@@ -197,6 +197,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/specifics/macos/GuestImages.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Strings.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AllocatingStrings.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringStorage.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/WideConversion.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/BoundsChecking.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Multibyte.cpp
@@ -211,12 +212,14 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambufTransfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambufLifecycle.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexLog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPrecision.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/MathExpf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Bessel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/J0f.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/J1f.cpp
@@ -353,6 +356,8 @@ set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPrecision.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExpf.cpp
+        TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math;-ffp-contract=off")
 
 if(ANYPS5_ENABLE_TSAN)
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/exception/Exports.cpp
@@ -592,6 +597,136 @@ if(BUILD_TESTING)
         set_tests_properties(guest_sce_v2_makeloc PROPERTIES TIMEOUT 10)
         if(WIN32)
             set_tests_properties(guest_sce_v2_makeloc PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_char_facet_virtuals_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2CharFacetVirtuals.cpp)
+        target_include_directories(guest_sce_v2_char_facet_virtuals_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_char_facet_virtuals_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_char_facet_virtuals_tests)
+        add_test(NAME guest_sce_v2_char_facet_virtuals COMMAND guest_sce_v2_char_facet_virtuals_tests)
+        set_tests_properties(guest_sce_v2_char_facet_virtuals PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_char_facet_virtuals PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_num_put_char_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2NumPutChar.cpp)
+        target_include_directories(guest_sce_v2_num_put_char_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_num_put_char_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_num_put_char_tests)
+        add_test(NAME guest_sce_v2_num_put_char COMMAND guest_sce_v2_num_put_char_tests)
+        set_tests_properties(guest_sce_v2_num_put_char PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_num_put_char PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_num_put_wide_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2NumPutWide.cpp)
+        target_include_directories(guest_sce_v2_num_put_wide_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_num_put_wide_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_num_put_wide_tests)
+        add_test(NAME guest_sce_v2_num_put_wide COMMAND guest_sce_v2_num_put_wide_tests)
+        set_tests_properties(guest_sce_v2_num_put_wide PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_num_put_wide PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_codecvt_wide_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2CodecvtWide.cpp)
+        target_include_directories(guest_sce_v2_codecvt_wide_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_codecvt_wide_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_codecvt_wide_tests)
+        add_test(NAME guest_sce_v2_codecvt_wide COMMAND guest_sce_v2_codecvt_wide_tests)
+        set_tests_properties(guest_sce_v2_codecvt_wide PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_codecvt_wide PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_collate_moneypunct_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2CollateMoneypunct.cpp)
+        target_include_directories(guest_sce_v2_collate_moneypunct_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_collate_moneypunct_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_collate_moneypunct_tests)
+        add_test(NAME guest_sce_v2_collate_moneypunct COMMAND guest_sce_v2_collate_moneypunct_tests)
+        set_tests_properties(guest_sce_v2_collate_moneypunct PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_collate_moneypunct PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_messages_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2Messages.cpp)
+        target_include_directories(guest_sce_v2_messages_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_messages_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_messages_tests)
+        add_test(NAME guest_sce_v2_messages COMMAND guest_sce_v2_messages_tests)
+        set_tests_properties(guest_sce_v2_messages PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_messages PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_money_put_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2MoneyPut.cpp)
+        target_include_directories(guest_sce_v2_money_put_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_money_put_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_money_put_tests)
+        add_test(NAME guest_sce_v2_money_put COMMAND guest_sce_v2_money_put_tests)
+        set_tests_properties(guest_sce_v2_money_put PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_money_put PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_money_get_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2MoneyGet.cpp)
+        target_include_directories(guest_sce_v2_money_get_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_money_get_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_money_get_tests)
+        add_test(NAME guest_sce_v2_money_get COMMAND guest_sce_v2_money_get_tests)
+        set_tests_properties(guest_sce_v2_money_get PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_money_get PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_time_get_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2TimeGet.cpp)
+        target_include_directories(guest_sce_v2_time_get_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_time_get_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_time_get_tests)
+        add_test(NAME guest_sce_v2_time_get COMMAND guest_sce_v2_time_get_tests)
+        set_tests_properties(guest_sce_v2_time_get PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_time_get PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_time_put_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2TimePut.cpp)
+        target_include_directories(guest_sce_v2_time_put_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_time_put_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_time_put_tests)
+        add_test(NAME guest_sce_v2_time_put COMMAND guest_sce_v2_time_put_tests)
+        set_tests_properties(guest_sce_v2_time_put PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_time_put PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_ushort_facets_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2UshortFacets.cpp)
+        target_include_directories(guest_sce_v2_ushort_facets_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_ushort_facets_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_ushort_facets_tests)
+        add_test(NAME guest_sce_v2_ushort_facets COMMAND guest_sce_v2_ushort_facets_tests)
+        set_tests_properties(guest_sce_v2_ushort_facets PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_ushort_facets PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_num_get_char_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2NumGetChar.cpp)
+        target_include_directories(guest_sce_v2_num_get_char_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_num_get_char_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_num_get_char_tests)
+        add_test(NAME guest_sce_v2_num_get_char COMMAND guest_sce_v2_num_get_char_tests)
+        set_tests_properties(guest_sce_v2_num_get_char PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_num_get_char PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test_executable(guest_sce_v2_num_get_wide_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2NumGetWide.cpp)
+        target_include_directories(guest_sce_v2_num_get_wide_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_sce_v2_num_get_wide_tests PRIVATE libc)
+        configure_windows_unwind(guest_sce_v2_num_get_wide_tests)
+        add_test(NAME guest_sce_v2_num_get_wide COMMAND guest_sce_v2_num_get_wide_tests)
+        set_tests_properties(guest_sce_v2_num_get_wide PROPERTIES TIMEOUT 10)
+        if(WIN32)
+            set_tests_properties(guest_sce_v2_num_get_wide PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
         add_test_executable(guest_filesystem_error_tests

@@ -117,6 +117,8 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
   A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
   none were recorded, collect a longer window with at least two presents before retrying.
+  Slices must overlap the window by a positive duration. A slice starting at the end of the window is omitted.
+  Present markers at either boundary are included, including in a zero-width time window.
   `trace_timeline.py --width <pixels>` sets the width in pixels of the time axis of the HTML page; it defaults to 1000.
   `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
