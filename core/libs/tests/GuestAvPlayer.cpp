@@ -1047,10 +1047,18 @@ void TestPlayback() {
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "resume event missing");
 
     Check(sceAvPlayerJumpToTime(player, 700) == 0, "jump failed");
+    Check(WaitFor([&] {
+        if (sceAvPlayerGetAudioData(player, &sound)) {
+            Check(sound.timestamp + 1024u * 1000u / SampleRate > 700, "pre-seek audio after a jump request");
+        }
+        return sceAvPlayerGetVideoDataEx(player, &frame) != 0;
+    }), "no frame after the jump");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
-    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after the jump");
     CheckVideoFrame(frame);
     Check(frame.timestamp >= 700 && frame.timestamp <= 767, "jump landed at " + std::to_string(frame.timestamp));
+    Check(WaitFor([&] { return sceAvPlayerGetAudioData(player, &sound) != 0; }), "no audio after the jump");
+    Check(sound.timestamp >= 700, "audio before the jump target: " + std::to_string(sound.timestamp));
+    CheckEnglishAudio(sound);
 
     events.Clear();
     const auto forward = sceAvPlayerCurrentTime(player);
@@ -1272,7 +1280,7 @@ void CheckAspectRatios(std::span<const std::uint8_t> movie, bool videoOnly, floa
     Check(WaitFor([&] { return events.Seen(EventReady); }), "aspect ready event missing");
     AvPlayerStreamInfo info{};
     Check(sceAvPlayerGetStreamInfo(player, VideoStream, &info) == 0, "aspect stream info failed");
-    Check(std::fabs(info.details.video.aspect_ratio - streamAspect) < 0.001f, std::string("unexpected stream aspect ratio for ") + what);
+    Check(info.details.video.aspect_ratio == streamAspect, std::string("unexpected stream aspect ratio for ") + what);
     Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "aspect enable video failed");
     if (videoOnly) Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "aspect no-sync mode rejected");
     Check(sceAvPlayerStart(player) == 0, "aspect start failed");
@@ -1284,7 +1292,29 @@ void CheckAspectRatios(std::span<const std::uint8_t> movie, bool videoOnly, floa
 
 void TestSampleAspect() {
     CheckAspectRatios(Movie, false, 0.0f, 0.0f, "a stream without a sample aspect ratio");
-    CheckAspectRatios(AnamorphicMovie, true, 16.0f / 15.0f, 16.0f / 15.0f, "a 16:15 sample aspect ratio");
+    CheckAspectRatios(AnamorphicMovie, true, 1.066666f, 16.0f / 15.0f, "a 16:15 sample aspect ratio");
+
+    std::vector<std::uint8_t> explicitUnspecified(AnamorphicMovie.begin(), AnamorphicMovie.end());
+    constexpr std::array<std::uint8_t, 24> sps{
+        0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x39, 0x3c, 0xf7, 0x80, 0x08, 0x00,
+        0x00, 0x03, 0x00, 0x08, 0x00, 0x00, 0x03, 0x01, 0xe0, 0x78, 0x91, 0x35
+    };
+    constexpr std::size_t spsOffset = 1274;
+    constexpr std::size_t previousSpsSize = 28;
+    constexpr auto removed = previousSpsSize - sps.size();
+    for (const std::size_t box : {747, 863, 999, 1084, 1148, 1156, 1172, 1258}) {
+        auto size = (std::uint32_t{explicitUnspecified[box]} << 24) |
+                    (std::uint32_t{explicitUnspecified[box + 1]} << 16) |
+                    (std::uint32_t{explicitUnspecified[box + 2]} << 8) |
+                    explicitUnspecified[box + 3];
+        size -= removed;
+        for (unsigned index = 0; index < 4; ++index) explicitUnspecified[box + index] = static_cast<std::uint8_t>(size >> (24 - 8 * index));
+    }
+    std::copy_n("free", 4, explicitUnspecified.begin() + 1318);
+    explicitUnspecified[spsOffset - 1] = static_cast<std::uint8_t>(sps.size());
+    std::copy(sps.begin(), sps.end(), explicitUnspecified.begin() + spsOffset);
+    explicitUnspecified.erase(explicitUnspecified.begin() + spsOffset + sps.size(), explicitUnspecified.begin() + spsOffset + previousSpsSize);
+    CheckAspectRatios(explicitUnspecified, true, 1.0f, 1.0f, "explicit sample aspect ratio ID 0");
 }
 
 void TestWithoutAllocators() {
@@ -1361,6 +1391,72 @@ void TestFileReplacementAutoStart() {
     Check(frame.details.video.width == 112 && frame.details.video.height == 64 && IsAllocation(frame.p_data, true), "unexpected auto start frame");
     Check(sceAvPlayerClose(player) == 0, "close failed");
     Check(!file.stream.is_open(), "replaced file left open");
+}
+
+
+struct FaultingMovie {
+    std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
+    bool fail = false;
+    std::atomic<unsigned> failedReads{0};
+};
+
+std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
+    auto& source = *static_cast<FaultingMovie*>(object);
+    if (source.fail) {
+        ++source.failedReads;
+        return -1;
+    }
+    if (position >= source.bytes.size()) return 0;
+    const auto count = std::min<std::uint64_t>({length, source.bytes.size() - position, 4096});
+    std::memcpy(buffer, source.bytes.data() + position, count);
+    return static_cast<std::int32_t>(count);
+}
+
+std::int32_t APS5_VABI OpenFaultingMovie(void*, const char*) { return 0; }
+std::int32_t APS5_VABI CloseFaultingMovie(void*) { return 0; }
+std::uint64_t APS5_VABI FaultingMovieSize(void* object) { return static_cast<FaultingMovie*>(object)->bytes.size(); }
+
+void TestReadErrorDoesNotLoop() {
+    FaultingMovie movie;
+    constexpr std::uint32_t gap = 128 * 1024;
+    constexpr std::size_t split = 3068;
+    constexpr std::size_t mediaBox = 2942;
+    const auto get = [&](std::size_t offset) {
+        std::uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i) value = (value << 8) | movie.bytes.at(offset + i);
+        return value;
+    };
+    const auto put = [&](std::size_t offset, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) movie.bytes.at(offset + i) = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+    };
+    Check(get(mediaBox + 4) == 0x6d646174, "test movie has a different media box");
+    put(mediaBox, get(mediaBox) + gap);
+    for (const std::size_t table : {1035u, 1662u, 2611u}) {
+        Check(get(table + 4) == 0x7374636f, "test movie has a different offset table");
+        const auto count = get(table + 12);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto entry = table + 16 + i * 4;
+            const auto chunk = get(entry);
+            if (chunk >= split) put(entry, chunk + gap);
+        }
+    }
+    movie.bytes.insert(movie.bytes.begin() + split, gap, 0);
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    init.file_replacement = {&movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "read error test init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/replaced.mp4") == 0 && sceAvPlayerStreamCount(player) == 3,
+          "read error test could not probe the replacement movie");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "read error test could not enable video");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "read error test could not enable looping");
+    movie.fail = true;
+    Check(sceAvPlayerStart(player) == 0, "read error test could not start");
+    const bool readFailed = WaitFor([&] { return movie.failedReads.load() != 0; }, 1000);
+    const bool becameInactive = readFailed && WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000);
+    Check(sceAvPlayerClose(player) == 0, "read error test could not close");
+    Check(readFailed, "demux never reached the failing read callback");
+    Check(becameInactive, "a replacement read error kept playback looping");
 }
 
 void CheckHandedOutFramesStayIntact(int buffers, std::size_t retained) {
@@ -1479,6 +1575,34 @@ void TestAutoStartKeepsStartedPlayback() {
         Check(sceAvPlayerClose(player) == 0, "close failed");
     }
     Check(startedByTitle, "auto-start won every race against the title's own start");
+}
+
+void TestNonzeroMediaOrigin() {
+    auto movie = WebmMovie;
+    constexpr std::array<std::uint8_t, 9> clusterTimestamp{0x1f, 0x43, 0xb6, 0x75, 0x43, 0xca, 0xe7, 0x81, 0x00};
+    const auto timestamp = std::search(movie.begin(), movie.end(), clusterTimestamp.begin(), clusterTimestamp.end());
+    Check(timestamp != movie.end(), "the WebM fixture has no cluster timestamp");
+    timestamp[clusterTimestamp.size() - 1] = 240;
+    {
+        std::ofstream file("app0/avplayer-offset.webm", std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(movie.data()), static_cast<std::streamsize>(movie.size()));
+        Check(static_cast<bool>(file), "cannot write the edited WebM fixture");
+    }
+    for (const std::uint64_t position : {0u, 100u}) {
+        Events events;
+        AvPlayerInitData init = InitData(&events);
+        auto* player = sceAvPlayerInit(&init);
+        Check(player != nullptr, "offset media init failed");
+        Check(sceAvPlayerAddSource(player, "/app0/avplayer-offset.webm") == 0, "offset media add source failed");
+        Check(sceAvPlayerEnableStream(player, 0) == 0, "enable offset media video failed");
+        Check(sceAvPlayerSetAvSyncMode(player, 1) == 0, "offset media no-sync mode rejected");
+        if (position != 0) Check(sceAvPlayerJumpToTime(player, position) == 0, "seek within offset media failed");
+        Check(sceAvPlayerStart(player) == 0, "offset media start failed");
+        AvPlayerFrameInfoEx frame{};
+        Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "offset media did not present a frame");
+        Check(frame.timestamp <= position + 35 && frame.timestamp + 35 >= position, "video timestamp is outside the source-relative frame interval");
+        Check(sceAvPlayerClose(player) == 0, "offset media close failed");
+    }
 }
 
 void TestRestartAfterPausedJumpKeepsClockRunning() {
@@ -1601,22 +1725,24 @@ void TestLoopWarningAtPlayback() {
     Check(sceAvPlayerJumpToTime(player, 0) == 0, "loop timing jump failed");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "loop timing jump warning missing");
     for (int index = 0; index < FrameCount; ++index) {
+        if (index == FrameCount - 1) Check(events.Count(EventWarning, LoopingBack) == 0, "seek delivered a pending loop warning");
         Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop timing seek frame missing");
         Check(FrameIndex(frame.timestamp) == index, "loop timing seek frame out of order");
     }
     Check(sceAvPlayerStop(player) == 0, "loop timing stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing stop event missing");
-    Check(events.Count(EventWarning, LoopingBack) == 0, "seek delivered a pending loop warning");
+    Check(events.Count(EventWarning, LoopingBack) <= 1, "seek delivered more than the end of file warning");
     events.Clear();
     Check(sceAvPlayerStart(player) == 0, "loop timing restart failed");
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "loop timing restart event missing");
     for (int index = 0; index < FrameCount; ++index) {
+        if (index == FrameCount - 1) Check(events.Count(EventWarning, LoopingBack) == 0, "restart delivered a pending loop warning");
         Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "loop timing restart frame missing");
         Check(FrameIndex(frame.timestamp) == index, "loop timing restart frame out of order");
     }
     Check(sceAvPlayerStop(player) == 0, "loop timing restart stop failed");
     Check(WaitFor([&] { return events.Seen(EventStop); }), "loop timing restart stop event missing");
-    Check(events.Count(EventWarning, LoopingBack) == 0, "restart delivered a pending loop warning");
+    Check(events.Count(EventWarning, LoopingBack) <= 1, "restart delivered more than the end of file warning");
     Check(sceAvPlayerClose(player) == 0, "loop timing close failed");
 }
 
@@ -1832,6 +1958,10 @@ void TestEofStopLatency() {
             stopAt = events.stopAt;
             const int stops = static_cast<int>(std::count_if(events.received.begin(), events.received.end(), [](const auto& event) { return event.first == EventStop; }));
             Check(stops == 1, "eof latency stop delivered " + std::to_string(stops) + " times");
+            const auto stop = std::find_if(events.received.begin(), events.received.end(), [](const auto& event) { return event.first == EventStop; });
+            const auto warning = std::find(events.received.begin(), events.received.end(), std::pair<std::int32_t, std::int32_t>{EventWarning, LoopingBack});
+            Check(warning != events.received.end() && warning < stop, "eof end warning missing before the stop");
+            Check(std::count(events.received.begin(), events.received.end(), std::pair<std::int32_t, std::int32_t>{EventWarning, LoopingBack}) == 1, "eof end warning delivered more than once");
         }
         elapsed[static_cast<std::size_t>(round)] = stopAt > inactive ? stopAt - inactive : std::chrono::steady_clock::duration::zero();
         Check(sceAvPlayerCurrentTime(player) >= 950, "eof latency clock not at the end");
@@ -2810,9 +2940,11 @@ int main(int argc, char** argv) {
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
         TestFileReplacementAutoStart();
+        TestReadErrorDoesNotLoop();
         TestHandedOutFramesStayIntact();
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
+        TestNonzeroMediaOrigin();
         TestRestartAfterPausedJumpKeepsClockRunning();
         TestJumpPastTheLatestTimeReportsTheDuration();
         TestUnsyncedVideoKeepsUpWithAudio();

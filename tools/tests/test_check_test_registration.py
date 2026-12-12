@@ -67,5 +67,79 @@ class CheckTestRegistrationTests(unittest.TestCase):
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
 
+    def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
+        content = (
+            "jobs:\n  always_off:\n    steps:\n"
+            "      - run: python3 tools/test_disabled_job.py\n"
+            "    if: false\n"
+            "  build:\n    steps:\n"
+            "      - if: ${{ false }}\n        run: python3 tools/test_disabled_before.py\n"
+            "      - run: >-\n          python3\n          tools/test_disabled_after.py\n"
+            "        if: 'false' # disabled for now\n"
+            "      - if: runner.os == 'Linux'\n        run: python3 tools/test_conditional.py\n"
+            "      - run: python3 tools/test_unconditional.py\n"
+            "  off_first:\n    if: ${{ false }}\n    steps:\n"
+            "      - run: |\n          python3 tools/test_disabled_early_job.py\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, ["python3 tools/test_conditional.py", "python3 tools/test_unconditional.py"])
+
+    def test_workflow_run_lines_reads_entire_plain_condition(self):
+        content = (
+            "jobs:\n  build:\n    if: false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: false # first term\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: false\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_handles_block_conditions(self):
+        content = (
+            "jobs:\n  off:\n    if: >- # job disabled\n      false\n"
+            "    steps:\n      - run: python3 tools/test_disabled_job.py\n"
+            "  build:\n    if: >-\n      false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: |2-\n          ${{\n          false\n          }}\n"
+            "        run: python3 tools/test_disabled_step.py\n"
+            "      - if: >-\n          false\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: |-\n          false # block content, not a YAML comment\n"
+            "        run: python3 tools/test_block_text.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py", "python3 tools/test_block_text.py"])
+
+    def test_workflow_run_lines_excludes_comments_outside_condition_blocks(self):
+        for header in (">-", ">4-", "|-4"):
+            with self.subTest(header=header):
+                content = (
+                    "jobs:\n  build:\n    steps:\n"
+                    f"      - if: {header}\n"
+                    "            false\n"
+                    "          # disabled temporarily\n"
+                    "        run: python3 tools/test_disabled.py\n"
+                    "      - run: python3 tools/test_live.py\n"
+                )
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)),
+                                 ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_keeps_quotes_inside_condition_blocks(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - if: >-\n          'false'\n"
+            "        run: python3 tools/test_truthy.py\n"
+            "      - if: 'false'\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        self.assertEqual(list(check_test_registration.workflow_run_lines(content)), ["python3 tools/test_truthy.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

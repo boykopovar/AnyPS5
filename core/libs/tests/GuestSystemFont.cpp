@@ -580,6 +580,22 @@ int main() {
     Require(SetAdvanceOf(library, 0x18072447u, 0xAC00) == 80.0f);
 
     for (FontHandle handle : {font, instance, substitute, memoryFont, mixed, mixedInstance}) Require(sceFontCloseFont(handle) == SCE_FONT_OK);
+#ifdef _WIN32
+    Require(_wputenv_s(L"ANYPS5_SYSTEM_FONTS", L"") == 0);
+    Require(SetAdvanceOf(library, European, 'A') > 0.0f);
+    Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
+#elif defined(__linux__)
+    Require(::unsetenv("ANYPS5_SYSTEM_FONTS") == 0);
+    if (std::filesystem::is_regular_file("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf") ||
+        std::filesystem::is_regular_file("/usr/share/fonts/noto/NotoSans-Regular.ttf")) {
+        Require(SetAdvanceOf(library, European, 'A') > 0.0f);
+    }
+    if (std::filesystem::is_regular_file("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc") ||
+        std::filesystem::is_regular_file("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc")) {
+        Require(SetAdvanceOf(library, 0x1808B4D4u, 0x65e5) > 0.0f);
+    }
+#endif
+
     Require(sceFontDestroyLibrary(&library) == SCE_FONT_OK);
     Require(allocations == 0);
     std::filesystem::remove_all(root);

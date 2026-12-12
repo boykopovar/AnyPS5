@@ -1,3 +1,4 @@
+import codecs
 import contextlib
 from functools import lru_cache
 import gzip
@@ -169,6 +170,61 @@ class GpuOccupancyTests(unittest.TestCase):
     def test_cpu_scope_accounting_is_unchanged(self):
         result = trace_digest.digest(self.trace([(0, 10000), (5000, 10000)], thread="worker"))
         self.assertEqual(result["threads"][0]["busy_ms_per_frame"], 10)
+
+    def test_gpu_classes_come_from_the_batches_with_class_ranges(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}},
+                  {"name": "present", "ph": "i", "ts": 0, "args": {"present": 1}},
+                  {"name": "present", "ph": "i", "ts": 10000, "args": {"present": 2}},
+                  {"name": "present", "ph": "i", "ts": 20000, "args": {"present": 3}},
+                  {"name": "present", "ph": "i", "ts": 30000, "args": {"present": 4}},
+                  {"name": "present", "ph": "i", "ts": 40000, "args": {"present": 5}},
+                  dict(complete(1, "batch", 0, 4000), args={"batch": 1}),
+                  dict(complete(1, "copy", 500, 1000), args={"batch": 1}),
+                  dict(complete(1, "draw", 1500, 2000), args={"batch": 1}),
+                  dict(complete(1, "batch", 5000, 4000), args={"batch": 2}),
+                  dict(complete(1, "draw", 5500, 3000), args={"batch": 2}),
+                  dict(complete(1, "batch", 10000, 3000), args={"batch": 3}),
+                  dict(complete(1, "batch", 15000, 3000), args={"batch": 4}),
+                  dict(complete(1, "batch", 20000, 3000), args={"batch": 5}),
+                  dict(complete(1, "batch", 25000, 3000), args={"batch": 6}),
+                  dict(complete(1, "batch", 30000, 3000), args={"batch": 7}),
+                  dict(complete(1, "batch", 35000, 3000), args={"batch": 8}),
+                  dict(complete(1, "batch", 45000, 4000), args={"batch": 9}),
+                  dict(complete(1, "draw", 45500, 3000), args={"batch": 9})]
+        classes = trace_digest.digest(trace_digest.Trace(events))["gpu_classes"]
+        self.assertEqual((classes["timed_batches"], classes["untimed_batches"]), (2, 6))
+        self.assertEqual(classes["timed_presents"], 1.0)
+        self.assertTrue(classes["timed_presents_estimated"])
+        self.assertEqual((classes["timed_batch_ms"], classes["untimed_batch_ms"]), (4.0, 3.0))
+        self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 2, "ms": 5.0, "ms_per_timed_present": 5.0},
+                                              {"name": "copy", "ranges": 1, "ms": 1.0, "ms_per_timed_present": 1.0}])
+        lines = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events))).splitlines()
+        self.assertIn("- draw x2 5.00, copy x1 1.00", lines)
+
+    def test_gpu_classes_count_the_presents_their_batches_were_recorded_in(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "gpu"}}]
+        events += [{"name": "present", "ph": "i", "ts": 10000 * index, "args": {"present": 100 + index, "first_batch": first}}
+                   for index, first in enumerate((1, 4, 5, 6))]
+        events.append({"name": "present", "ph": "i", "ts": 40000, "args": {"present": 104}})
+        events += [dict(complete(1, "batch", 1000, 2500), args={"batch": 1}), dict(complete(1, "draw", 1200, 2000), args={"batch": 1}),
+                   dict(complete(1, "batch", 4000, 2500), args={"batch": 2}), dict(complete(1, "draw", 4200, 2000), args={"batch": 2}),
+                   dict(complete(1, "batch", 10500, 2500), args={"batch": 3}), dict(complete(1, "draw", 10700, 2000), args={"batch": 3}),
+                   dict(complete(1, "batch", 20500, 2000), args={"batch": 4}), dict(complete(1, "batch", 30500, 2000), args={"batch": 5}),
+                   dict(complete(1, "batch", 35000, 2000), args={"batch": 6})]
+        result = trace_digest.digest(trace_digest.Trace(events))
+        classes = result["gpu_classes"]
+        self.assertEqual((classes["timed_presents"], classes["timed_presents_estimated"]), (1, False))
+        self.assertEqual(classes["classes"], [{"name": "draw", "ranges": 3, "ms": 6.0, "ms_per_timed_present": 6.0}])
+        self.assertIn("- draw x3 6.00", trace_digest.markdown(result).splitlines())
+
+    def test_first_batch_must_be_a_positive_integer(self):
+        for value in (0, -1, True, "4", 1.5):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "first_batch"):
+                    trace_digest.Trace([{"name": "present", "ph": "i", "ts": 0, "args": {"present": 1, "first_batch": value}}])
+
+    def test_no_class_ranges_leave_out_gpu_classes(self):
+        self.assertNotIn("gpu_classes", trace_digest.digest(self.trace([(0, 10000), (5000, 10000)])))
 
     def test_cli_reports_overlapping_gpu_batches_in_json_and_markdown(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -366,6 +422,16 @@ class TraceJsonNestingTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), original)
 
 class TraceDigestTests(unittest.TestCase):
+    def test_standalone_capture_includes_the_final_present_interval(self):
+        events = [
+            complete(1, "Driver.Packet", 1000, 4000),
+            {"name": "present", "ph": "i", "ts": 0, "args": {"present": 600}},
+            {"name": "present window end", "ph": "i", "ts": 16000},
+        ]
+        result = trace_digest.digest(trace_digest.Trace(events))
+        self.assertEqual((result["frames"], result["window_ms"]), (1, 16.0))
+        self.assertEqual(result["slowest_frames"][0]["present"], 600)
+
 
     def test_summary_symlink_loop_is_reported_without_traceback(self):
         loop = Path(self.directory.name) / "loop.jsonl"
@@ -433,7 +499,7 @@ class TraceDigestTests(unittest.TestCase):
         for record in ("{", '{"trace": }', "{} trailing"):
             for mode in ("capture", "intervals"):
                 with self.subTest(record=record, mode=mode):
-                    path.write_text("{}\n\n" + record + "\n", encoding="utf-8")
+                    path.write_text(json.dumps(SUMMARY) + "\n\n" + record + "\n", encoding="utf-8")
                     with self.assertRaises(ValueError) as raised:
                         if mode == "capture":
                             trace_digest.load_summary(path, self.trace)
@@ -885,6 +951,25 @@ class TraceDigestTests(unittest.TestCase):
                     trace.write_bytes(gzip.compress(data) if trace.suffix == ".gz" else data)
                     self.assertEqual(self.json_output(trace), expected)
 
+    def test_utf16_bom_trace_matches_native_gzip(self):
+        events = [dict(event, args={"name": "worker \u03a9"}) if event["name"] == "thread_name" and event["tid"] == 1
+                  else event for event in EVENTS]
+        text = json.dumps({"traceEvents": events}, ensure_ascii=False)
+        self.trace.write_bytes(gzip.compress(text.encode("utf-8")))
+        expected = self.json_output(self.trace)
+        plain = self.trace.with_suffix("")
+        for bom, encoding in ((codecs.BOM_UTF16_LE, "utf-16-le"), (codecs.BOM_UTF16_BE, "utf-16-be")):
+            data = bom + (text + "\r\n").encode(encoding)
+            cases = (
+                ("plain", plain, data),
+                ("gzip", self.trace, gzip.compress(data)),
+                ("split-gzip", self.trace, gzip.compress(data[:1]) + gzip.compress(data[1:])),
+            )
+            for kind, path, payload in cases:
+                with self.subTest(encoding=encoding, kind=kind):
+                    path.write_bytes(payload)
+                    self.assertEqual(self.json_output(path), expected)
+
     def test_utf8_bom_summary_preserves_the_digest(self):
         expected = self.json_output(self.trace)
         summary = self.trace.with_name("aps5-summary.jsonl")
@@ -960,6 +1045,16 @@ class TraceDigestTests(unittest.TestCase):
         summary = Path(self.directory.name) / "unrelated-summary.jsonl"
         summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
         self.assertIsNone(trace_digest.load_summary(summary, self.trace))
+
+    def test_cli_rejects_an_explicit_summary_for_another_trace(self):
+        summary = Path(self.directory.name) / "unrelated-summary.jsonl"
+        summary.write_text(json.dumps(dict(SUMMARY, trace="other.json.gz")) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--summary", str(summary), "--json"],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(str(summary), result.stderr)
+        self.assertIn(self.trace.name, result.stderr)
 
     def test_frames_end_at_the_window(self):
         result = self.result()
@@ -1591,6 +1686,8 @@ class IntervalDigestTests(unittest.TestCase):
         self.assertEqual(trace_digest.sparkline([0.0, 5.0, 10.0]), ".+@")
         self.assertEqual(trace_digest.sparkline([0.0, 0.0]), "..")
         self.assertEqual(trace_digest.sparkline([]), "")
+        self.assertEqual(trace_digest.sparkline([0.0, None, 10.0]), ".?@")
+        self.assertEqual(trace_digest.sparkline([None, 0.0]), "?.")
 
     def test_largest_phase_does_not_depend_on_json_key_order(self):
         phases = [("Driver.Completion", 1.0), ("Driver.Packet", 7.0), ("Driver.Present", 2.0)]
@@ -2063,6 +2160,151 @@ class DeviceAllocationDigestTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("device_allocations.buffer_pool", result.stderr + result.stdout)
         self.assertNotIn("Traceback", result.stderr)
+
+
+CPU_FIELDS = {"process_cpu_ms_per_present": 12.25, "thread_cpu_ms_per_present": {"presenter": 0.5, "queue worker 0x0": 3.0, "shader prepare": 3.0}}
+
+
+class CpuTimeDigestTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.trace = self.root / "aps5-trace-abc-7.json.gz"
+        with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": EVENTS}, handle)
+        self.intervals = self.root / "intervals.jsonl"
+
+    def window(self, summary):
+        (self.root / "aps5-summary.jsonl").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+        return trace_digest.markdown(trace_digest.digest(trace_digest.load_trace(self.trace), trace_digest.load_summary(None, self.trace)))
+
+    def write_intervals(self, lines):
+        self.intervals.write_text("\n".join(json.dumps(line) for line in lines) + "\n", encoding="utf-8")
+
+    def test_window_digest_prints_process_cpu_next_to_gpu_busy_and_each_thread_by_cpu(self):
+        lines = self.window(dict(SUMMARY, **CPU_FIELDS)).splitlines()
+        self.assertTrue(lines[0].endswith("GPU busy 5.0 ms per present, process CPU 12.2 ms per present"), lines[0])
+        self.assertEqual(lines[1], "Thread CPU (ms per present): queue worker 0x0 3.0, shader prepare 3.0, presenter 0.5")
+        self.assertTrue(lines[2].startswith("GPU, Driver 1, OS 1,"), lines[2])
+
+    def test_window_digest_without_cpu_fields_is_unchanged(self):
+        lines = self.window(SUMMARY).splitlines()
+        self.assertTrue(lines[0].endswith("GPU busy 5.0 ms per present"), lines[0])
+        self.assertTrue(lines[1].startswith("GPU, Driver 1, OS 1,"), lines[1])
+        self.assertNotIn("CPU", "\n".join(lines[:2]))
+
+    def test_window_digest_with_process_cpu_and_no_thread_times_prints_no_thread_line(self):
+        lines = self.window(dict(SUMMARY, process_cpu_ms_per_present=0.0, thread_cpu_ms_per_present={})).splitlines()
+        self.assertTrue(lines[0].endswith("process CPU 0.0 ms per present"), lines[0])
+        self.assertTrue(lines[1].startswith("GPU, Driver 1, OS 1,"), lines[1])
+
+    def test_window_digest_escapes_thread_names(self):
+        lines = self.window(dict(SUMMARY, process_cpu_ms_per_present=1.0, thread_cpu_ms_per_present={"a|b\n**c**": 1.0})).splitlines()
+        self.assertEqual(lines[1], "Thread CPU (ms per present): a&#124;b<br>&#42;&#42;c&#42;&#42; 1.0")
+
+    def test_window_cli_rejects_invalid_cpu_fields_without_traceback(self):
+        for field, value in (("process_cpu_ms_per_present", -1), ("process_cpu_ms_per_present", "1"), ("process_cpu_ms_per_present", float("nan")),
+                             ("thread_cpu_ms_per_present", []), ("thread_cpu_ms_per_present", {"presenter": -0.5}),
+                             ("thread_cpu_ms_per_present", {"presenter": float("inf")})):
+            for arguments in ([], ["--json"]):
+                with self.subTest(field=field, value=value, arguments=arguments):
+                    (self.root / "aps5-summary.jsonl").write_text(json.dumps(dict(SUMMARY, **{field: value})) + "\n", encoding="utf-8")
+                    result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), *arguments], capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(field, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_window_json_keeps_valid_cpu_fields(self):
+        (self.root / "aps5-summary.jsonl").write_text(json.dumps(dict(SUMMARY, process_cpu_ms_per_present=0, thread_cpu_ms_per_present={"presenter": 0})) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)["summary"]
+        self.assertEqual(summary["process_cpu_ms_per_present"], 0)
+        self.assertEqual(summary["thread_cpu_ms_per_present"], {"presenter": 0})
+
+    def test_interval_rows_carry_the_cpu_fields_only_when_present(self):
+        with_cpu = interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)
+        without = interval_line(30.0, 60.0, 20.0, 5.0)
+        rows = trace_digest.digest_intervals([with_cpu, without])["intervals"]
+        self.assertEqual(rows[0]["process_cpu_ms_per_present"], 12.25)
+        self.assertEqual(rows[0]["thread_cpu_ms_per_present"], CPU_FIELDS["thread_cpu_ms_per_present"])
+        self.assertNotIn("process_cpu_ms_per_present", rows[1])
+        self.assertNotIn("thread_cpu_ms_per_present", rows[1])
+
+    def test_interval_table_has_a_cpu_column_thread_table_and_sparkline(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)
+        second = interval_line(30.0, 60.0, 20.0, 5.0, process_cpu_ms_per_present=24.5, thread_cpu_ms_per_present={"presenter": 1.0})
+        third = interval_line(60.0, 90.0, 20.0, 5.0)
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([first, second, third]))
+        lines = text.splitlines()
+        self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | CPU | busiest worker | largest phase |", lines)
+        self.assertIn("|---|---|---|---|---|---|---|---|---|---|---|", lines)
+        self.assertIn("| 1 | 0.000-30.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | 12.2 | 50 % | Driver.Packet 7.0 |", lines)
+        self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | 50 % | Driver.Packet 7.0 |", lines)
+        table = lines.index("**Thread CPU** (ms per present)")
+        self.assertEqual(lines[table + 2:table + 7], ["| # | presenter | queue worker 0x0 | shader prepare |", "|---|---|---|---|",
+                                                      "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | - | - |", "| 3 | - | - | - |"])
+        self.assertIn("cpu ms  +@?  0-24.5", lines)
+
+    def test_interval_thread_table_shows_a_missing_thread_reading_as_unavailable(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, process_cpu_ms_per_present=4.0, thread_cpu_ms_per_present={"presenter": 0.0, "queue worker 0x0": 2.0})
+        second = interval_line(30.0, 60.0, 20.0, 5.0, process_cpu_ms_per_present=4.0, thread_cpu_ms_per_present={"queue worker 0x0": 2.5})
+        lines = trace_digest.markdown_intervals(trace_digest.digest_intervals([first, second])).splitlines()
+        table = lines.index("**Thread CPU** (ms per present)")
+        self.assertEqual(lines[table + 2:table + 6], ["| # | presenter | queue worker 0x0 |", "|---|---|---|", "| 1 | 0.0 | 2.0 |", "| 2 | - | 2.5 |"])
+
+    def test_interval_thread_table_is_printed_without_process_cpu(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, thread_cpu_ms_per_present={"presenter": 1.5})
+        trace_digest.validate_interval(line)
+        lines = trace_digest.markdown_intervals(trace_digest.digest_intervals([line])).splitlines()
+        self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | busiest worker | largest phase |", lines)
+        table = lines.index("**Thread CPU** (ms per present)")
+        self.assertEqual(lines[table + 2:table + 5], ["| # | presenter |", "|---|---|", "| 1 | 1.5 |"])
+        self.assertFalse(any(line.startswith("cpu ms") for line in lines))
+
+    def test_interval_table_without_cpu_fields_is_unchanged(self):
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0.0, 30.0, 20.0, 5.0)]))
+        self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | busiest worker | largest phase |\n|---|---|---|---|---|---|---|---|---|---|\n", text)
+        self.assertNotIn("CPU", text)
+        self.assertNotIn("cpu ms", text)
+
+    def test_interval_cli_prints_the_cpu_fields_in_json_and_markdown(self):
+        self.write_intervals([SUMMARY, interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)])
+        markdown = subprocess.run([sys.executable, trace_digest.__file__, str(self.intervals)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(markdown.returncode, 0, markdown.stderr)
+        self.assertIn("| 5.0 | 12.2 |", markdown.stdout)
+        self.assertIn("**Thread CPU** (ms per present)", markdown.stdout)
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.intervals), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)["intervals"][0]
+        self.assertEqual(row["process_cpu_ms_per_present"], 12.25)
+        self.assertEqual(row["thread_cpu_ms_per_present"], CPU_FIELDS["thread_cpu_ms_per_present"])
+
+    def test_interval_cli_json_without_cpu_fields_has_no_cpu_keys(self):
+        self.write_intervals([SUMMARY, interval_line(0.0, 30.0, 20.0, 5.0)])
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.intervals), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)["intervals"][0]
+        self.assertNotIn("process_cpu_ms_per_present", row)
+        self.assertNotIn("thread_cpu_ms_per_present", row)
+
+    def test_invalid_interval_cpu_fields_are_rejected(self):
+        changes = [("process_cpu_ms_per_present", value) for value in (-1, True, "1", None, float("nan"), float("inf"))]
+        changes += [("thread_cpu_ms_per_present", value) for value in ([], None, "presenter", {"presenter": -1}, {"presenter": "1"}, {"presenter": float("nan")}, {"presenter": False})]
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                self.write_intervals([SUMMARY, interval_line(0.0, 30.0, 20.0, 5.0, **{field: value})])
+                with self.assertRaisesRegex(ValueError, rf"intervals\.jsonl:2: {field}"):
+                    trace_digest.load_intervals(self.intervals)
+
+    def test_zero_cpu_values_are_accepted(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, process_cpu_ms_per_present=0, thread_cpu_ms_per_present={"presenter": 0})
+        trace_digest.validate_interval(line)
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([line]))
+        self.assertIn("| 5.0 | 0.0 |", text)
+        self.assertIn("cpu ms  .  0-0.0", text)
 
 
 if __name__ == "__main__":

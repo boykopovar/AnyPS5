@@ -29,6 +29,11 @@ add_library(atrac9_vibration STATIC EXCLUDE_FROM_ALL
 )
 set_target_properties(atrac9_vibration PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 
+add_library(wvorbis_codebooks STATIC EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/src/WVorbisCodebooks.c)
+target_include_directories(wvorbis_codebooks PRIVATE ${VGMSTREAM_ATRAC9_DIR})
+target_compile_options(wvorbis_codebooks PRIVATE $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-unused-const-variable>)
+set_target_properties(wvorbis_codebooks PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/AjmLibrary.cmake)
 add_sce_ajm_library(libSceAjm.native ${CMAKE_CURRENT_SOURCE_DIR}/src/DriverQueries.cpp)
 if(MINGW)
@@ -85,6 +90,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_ajm_wvorbis_tests PRIVATE libSceAjm.native libc)
     configure_windows_unwind(guest_ajm_wvorbis_tests)
     add_test(NAME guest_ajm_wvorbis COMMAND guest_ajm_wvorbis_tests)
+    add_test_executable(guest_ajm_wvorbis_setup_packet_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjmWVorbisSetupPacket.cpp)
+    target_include_directories(guest_ajm_wvorbis_setup_packet_tests PRIVATE ${LIBS_INCLUDE_DIR} ${VGMSTREAM_ATRAC9_DIR})
+    target_link_libraries(guest_ajm_wvorbis_setup_packet_tests PRIVATE libSceAjm.native libc)
+    configure_windows_unwind(guest_ajm_wvorbis_setup_packet_tests)
+    add_test(NAME guest_ajm_wvorbis_setup_packet COMMAND guest_ajm_wvorbis_setup_packet_tests)
     add_test_executable(guest_ajm_initialize_context_pointer_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjmInitializeContextPointer.cpp)
     target_include_directories(guest_ajm_initialize_context_pointer_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_ajm_initialize_context_pointer_tests PRIVATE libSceAjm.native libc ${CMAKE_DL_LIBS})
@@ -103,7 +113,7 @@ if(BUILD_TESTING)
         add_test(NAME guest_ajm_teardown COMMAND guest_ajm_teardown_tests $<TARGET_FILE:libSceAjm.native>)
     endif()
     if(WIN32)
-        set_tests_properties(guest_ajm guest_ajm_aac_multichannel guest_ajm_vibration guest_ajm_wvorbis guest_ajm_driver_queries guest_ajm_initialize_context_pointer guest_ajm_wvorbis_header_pointer PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_ajm guest_ajm_aac_multichannel guest_ajm_vibration guest_ajm_wvorbis guest_ajm_wvorbis_setup_packet guest_ajm_driver_queries guest_ajm_initialize_context_pointer guest_ajm_wvorbis_header_pointer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAjm.native>")
     endif()
 
