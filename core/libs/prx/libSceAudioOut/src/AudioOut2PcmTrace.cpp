@@ -4,12 +4,14 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -18,9 +20,11 @@
 #include <sys/stat.h>
 #include <utility>
 #ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -85,22 +89,46 @@ private:
         if (error && error != std::errc::no_such_file_or_directory) return false;
         if (std::filesystem::exists(status) && !std::filesystem::is_regular_file(status)) return false;
 #ifdef _WIN32
-        file.reset(_wfopen(path.c_str(), L"ab"));
+        descriptor = ::_wopen(path.c_str(), _O_WRONLY | _O_CREAT | _O_APPEND | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
         struct _stat64 info{};
-        if (!file || _fstat64(_fileno(file.get()), &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG) return false;
+        if (descriptor < 0 || _fstat64(descriptor, &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG) return false;
 #else
-        file.reset(std::fopen(path.c_str(), "ab"));
+        descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC, 0666);
         struct stat info{};
-        if (!file || fstat(fileno(file.get()), &info) != 0 || !S_ISREG(info.st_mode)) return false;
+        if (descriptor < 0 || fstat(descriptor, &info) != 0 || !S_ISREG(info.st_mode)) return false;
 #endif
         fileBytes = static_cast<std::uintmax_t>(info.st_size);
         return fileBytes < MaxFileBytes;
     }
 
+    bool WriteAll(std::string_view text) const {
+        while (!text.empty()) {
+#ifdef _WIN32
+            const int count = ::_write(descriptor, text.data(), static_cast<unsigned int>(std::min<std::size_t>(text.size(), INT_MAX)));
+#else
+            const auto count = ::write(descriptor, text.data(), text.size());
+#endif
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return false;
+            text.remove_prefix(static_cast<std::size_t>(count));
+        }
+        return true;
+    }
+
+    void Close() noexcept {
+        if (descriptor < 0) return;
+#ifdef _WIN32
+        ::_close(descriptor);
+#else
+        ::close(descriptor);
+#endif
+        descriptor = -1;
+    }
+
     bool WriteRecord(std::string_view text) {
-        if (!file && !Open()) return false;
+        if (descriptor < 0 && !Open()) return false;
         if (text.size() > MaxFileBytes - fileBytes) return false;
-        if (std::fwrite(text.data(), 1, text.size(), file.get()) != text.size() || std::fflush(file.get()) != 0) return false;
+        if (!WriteAll(text)) return false;
         fileBytes += text.size();
         return true;
     }
@@ -135,7 +163,7 @@ private:
             Write();
         } catch (...) {
         }
-        file.reset();
+        Close();
         std::lock_guard lock(mutex);
         stopped = true;
         halted.store(true, std::memory_order_release);
@@ -145,7 +173,7 @@ private:
     }
 
     std::filesystem::path path;
-    std::unique_ptr<std::FILE, int (*)(std::FILE*)> file{nullptr, std::fclose};
+    int descriptor = -1;
     std::uintmax_t fileBytes = 0;
     std::mutex mutex;
     std::condition_variable ready;
