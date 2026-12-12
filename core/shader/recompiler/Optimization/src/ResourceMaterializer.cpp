@@ -339,8 +339,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
-    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor)) {
-        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling; loads, stores and dimension queries through it stop at its last slice");
+    if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor) && (storage || table || !base.shortCubeCompatible)) {
+        return rejectImage(PoisonReason::Dimension, "a cube descriptor with fewer than six slices is implemented only for sampling, mip-0 loads and dimension queries; stores, atomics and loads at a mip level through it are not implemented");
     }
     decoded.fmask = IsFmaskTextureFormat(format);
     if (decoded.fmask && !base.fmaskCompatible) return rejectImage(PoisonReason::Fmask, "FMASK requires a direct 32-bit image load");
@@ -2990,7 +2990,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 56, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 57, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -3023,6 +3023,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u) | (image.laneTable ? 32u : 0u));
     mix(image.narrowAtomicCompatible ? 1u : 0u);
+    mix(image.shortCubeCompatible ? 1u : 0u);
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
     mix(image.byElements);
@@ -3305,6 +3306,12 @@ std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gc
         }
         const bool cubeFaceStorage = image.written && !image.read && !image.atomic && image.mipMode != ImageMipMode::DynamicStorage;
         if (image.dimension == RdnaImageDimension::Dim2D && image.cubeFaceCompatible && !image.adjustedSample && (!storage || cubeFaceStorage) && !depth && (conversion == IrBufferFormat::Invalid || (storage && cubeFaceStorage)) && packed == IrBufferFormat::Invalid) {
+            auto face = mode;
+            face.dimension = RdnaImageDimension::Dim2DArray;
+            face.cube = true;
+            modes.push_back(face);
+        }
+        if (image.dimension == RdnaImageDimension::Dim2D && image.dimensionQueryOnly && !image.sampledOnly && image.shortCubeCompatible && !table && !storage) {
             auto face = mode;
             face.dimension = RdnaImageDimension::Dim2DArray;
             face.cube = true;
@@ -3643,6 +3650,11 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+std::uint32_t ResourceMaterializer::ShortCubeFaceLimit(const DescriptorValue& descriptor) {
+    if (!descriptorIsShortCube(descriptor)) return 0u;
+    return (descriptor.dwords[4] & 0x1fffu) - ((descriptor.dwords[4] >> 16u) & 0x1fffu) + 1u;
 }
 
 void ResourceMaterializer::MarkNarrowImageAtomics(IrProgram& program, bool enabled) {
