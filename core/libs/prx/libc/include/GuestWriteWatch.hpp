@@ -17,7 +17,9 @@ bool GuestWriteWatchAliasRanges_nid_postfix(std::uintptr_t address, std::size_t 
 std::uint64_t GuestWriteWatchAliasSerial_nid_postfix();
 bool GuestWriteWatchCovers_nid_postfix(std::uintptr_t address, std::size_t bytes);
 bool GuestWriteWatchOverlaps_nid_postfix(std::uintptr_t address, std::size_t bytes);
-bool GuestWriteWatchHandleFault_nid_postfix(std::uintptr_t address);
+bool GuestWriteWatchBeginPublication_nid_no_patch(std::uintptr_t address, std::size_t bytes);
+void GuestWriteWatchEndPublication_nid_no_patch();
+bool GuestWriteWatchHandleFault_nid_postfix(std::uintptr_t address, bool write);
 bool GuestWriteWatchCollect_nid_postfix(std::uintptr_t address, std::size_t bytes, void (*written)(void* context, std::uintptr_t begin, std::uintptr_t end), void* context);
 void GuestWriteWatchBeginHostWrite_nid_postfix(const void* pointer, std::size_t bytes);
 bool GuestWriteWatchTryBeginHostWrite_nid_postfix(const void* pointer, std::size_t bytes);
