@@ -171,8 +171,8 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
             bool failed = false;
             for (const auto& value : values) {
                 std::optional<std::uint64_t> id;
-                const auto named = definition.enumValues.find(value);
-                if (named != definition.enumValues.end()) id = named->second;
+                const auto named = definition.enumValues->find(value);
+                if (named != definition.enumValues->end()) id = named->second;
                 else {
                     std::uint64_t number = 0;
                     const auto [stop, error] = std::from_chars(value.data(), value.data() + value.size(), number);
