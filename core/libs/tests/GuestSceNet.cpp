@@ -834,16 +834,20 @@ static void CheckReceiveWaitAll() {
     Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
     const int accepted = sceNetAccept(listener, nullptr, nullptr);
     Require(accepted >= 0);
-    for (const bool from : {false, true}) {
+    for (const int api : {0, 1, 2}) {
         auto sender = std::async(std::launch::async, [client] {
             const bool first = sceNetSend(client, "abc", 3, 0) == 3;
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             return first && sceNetSend(client, "def", 3, 0) == 3;
         });
         char received[6]{};
-        const auto count = from ? sceNetRecvfrom(accepted, received, sizeof(received), WaitAll, nullptr, nullptr)
-                                : sceNetRecv(accepted, received, sizeof(received), WaitAll);
+        NetIovec vectors[] = {{received, 2}, {received + 2, 4}};
+        NetMsghdr message{nullptr, 0, vectors, 2, nullptr, 0, -1};
+        const auto count = api == 2 ? sceNetRecvmsg(accepted, &message, WaitAll)
+                         : api == 1 ? sceNetRecvfrom(accepted, received, sizeof(received), WaitAll, nullptr, nullptr)
+                                    : sceNetRecv(accepted, received, sizeof(received), WaitAll);
         Require(sender.get() && count == 6 && std::memcmp(received, "abcdef", 6) == 0);
+        if (api == 2) Require(message.flags == 0);
     }
     Require(sceNetSend(client, "xy", 2, 0) == 2 && sceNetShutdown(client, 1) == 0);
     char partial[8]{};

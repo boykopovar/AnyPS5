@@ -2551,7 +2551,9 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     }
     const auto total = message_length(&validated);
     if (total < 0) return total;
-    if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT)) return fail(NET_EOPNOTSUPP);
+    if (!message_flags_supported(flags, NET_MSG_PEEK | NET_MSG_DONTWAIT | NET_MSG_WAITALL)) return fail(NET_EOPNOTSUPP);
+    const bool waitAll = (flags & NET_MSG_WAITALL) != 0 && (flags & NET_MSG_PEEK) == 0;
+    flags &= ~NET_MSG_WAITALL;
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2595,6 +2597,13 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         return ::recvfrom(socket.native->value, buffer.data(), static_cast<int>(buffer.size()),
             native_message_flags(flags), reinterpret_cast<sockaddr*>(&peer), &peer_length);
     });
+    while (waitAll && !datagram && received > 0 && received < total) {
+        const std::int64_t more = native_transfer(*socket.native, flags, false, [&](int) {
+            return ::recv(socket.native->value, buffer.data() + received, static_cast<int>(total - received), native_message_flags(flags));
+        });
+        if (more <= 0) break;
+        received += more;
+    }
     if (received < 0) {
 #ifdef _WIN32
         if (receive_shut_down(socket)) {
