@@ -25,6 +25,7 @@
 #include <windows.h>
 #else
 extern "C" int kill(int, int);
+#include <sys/resource.h>
 #endif
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -694,8 +695,11 @@ int main() {
             std::this_thread::sleep_for(std::chrono::seconds(2));
             std::_Exit(44);
         }
-        if (std::strcmp(role, "child-kill-bus") == 0) std::raise(SIGBUS);
-        if (std::strcmp(role, "child-kill-sys") == 0) std::raise(SIGSYS);
+        if (std::strcmp(role, "child-kill-bus") == 0 || std::strcmp(role, "child-kill-sys") == 0) {
+            const rlimit noCore{1, 1};
+            setrlimit(RLIMIT_CORE, &noCore);
+            std::raise(std::strcmp(role, "child-kill-bus") == 0 ? SIGBUS : SIGSYS);
+        }
         if (std::strcmp(role, "child-kill-usr1") == 0) std::raise(SIGUSR1);
 #endif
         if (std::strcmp(role, "child-sleep") == 0) {

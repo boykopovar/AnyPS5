@@ -5,6 +5,7 @@
 #include <csignal>
 #include <exception>
 #ifndef _WIN32
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -26,6 +27,8 @@ void RequireAbort(const char* message, const char* expected) {
     if (child == 0) {
         close(pipeEnds[0]);
         dup2(pipeEnds[1], 2);
+        const rlimit noCore{1, 1};
+        setrlimit(RLIMIT_CORE, &noCore);
         libSceLibcInternalInventory_237_nid_no_patch(message);
     }
     close(pipeEnds[1]);
