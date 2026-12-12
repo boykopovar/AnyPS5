@@ -161,17 +161,78 @@ void DefaultEntryCapExceedsThePreviousOne() {
     Require(sightings == previousSightings, "the draw key sightings hold " + std::to_string(sightings) + " keys, not the " + std::to_string(previousSightings) + " of the previous entry cap");
 }
 
+void DecodeChargedAndReleased() {
+    RegisterShaders();
+    for (std::size_t i = 0; i < Sources.size(); ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(Draws + 1), 0.0f, 0.0f, 1.0f};
+    auto commands = EveryDraw();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto seen = Pass(commands);
+    const auto inserted = Pass(commands);
+    const auto footprint = driver.DrawCacheSize();
+    std::cout << footprint.entries << " distinct draws held " << footprint.variantBytes << " accounted bytes, byte evictions " << (inserted.byteEvictions - seen.byteEvictions) << '\n';
+    Require(inserted.byteEvictions > seen.byteEvictions, "the retained DrawDecode storage did not trigger a draw-cache byte eviction; the decode is not charged against the byte budget");
+    Require(footprint.variantBytes <= AgcDriver::DriverDetail::Driver::DrawCacheBytes(), "the draw cache exceeds its byte budget after evicting for the decode charge");
+}
+
+void DecodeChargesRefundOnEviction() {
+    RegisterShaders();
+    constexpr std::size_t Rounds = 4;
+    for (std::size_t i = 0; i < Rounds * 2; ++i) Sources[i] = {static_cast<float>(i + 1) / static_cast<float>(Rounds * 2 + 1), 0.0f, 0.0f, 1.0f};
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto footprint = [&](std::size_t offset) {
+        auto commands = EveryDraw(std::span{Sources}.subspan(offset, 2));
+        Pass(commands);
+        Pass(commands);
+        return driver.DrawCacheSize();
+    };
+    const auto first = footprint(0);
+    auto last = first;
+    for (std::size_t round = 1; round < Rounds; ++round) last = footprint(round * 2);
+    std::cout << "decode refund: " << first.entries << " entries " << first.variantBytes << " bytes, then " << last.entries << " entries " << last.variantBytes << " bytes after " << (Rounds - 1) * 2 << " distinct draws evicted their predecessors\n";
+    Require(first.entries == 2 && last.entries == 2, "the two-entry cap should hold two entries while distinct draws churn");
+    Require(last.variantBytes <= first.variantBytes + 2048, "evicting a draw did not refund its DrawDecode charge; the accounted bytes grow across evictions");
+}
+
+void DecodeChargesStateVectorCapacity() {
+    using AgcDriver::DriverDetail::DrawDecode;
+    using AgcDriver::DriverDetail::Driver;
+    const auto base = Driver::DecodeBytesForTest(DrawDecode{});
+    DrawDecode decode{};
+    decode.state.colors.resize(4);
+    decode.state.blends.resize(4);
+    decode.state.extraViewports.resize(3);
+    decode.state.viewportScissors.resize(3);
+    const auto expected =
+        static_cast<std::uint64_t>(decode.state.colors.capacity() * sizeof(decode.state.colors[0])) +
+        static_cast<std::uint64_t>(decode.state.blends.capacity() * sizeof(decode.state.blends[0])) +
+        static_cast<std::uint64_t>(decode.state.extraViewports.capacity() * sizeof(decode.state.extraViewports[0])) +
+        static_cast<std::uint64_t>(decode.state.viewportScissors.capacity() * sizeof(decode.state.viewportScissors[0]));
+    const auto full = Driver::DecodeBytesForTest(decode);
+    std::cout << "decode state-vector charge: base " << base << " bytes, with 4 colors/blends and 3 extra viewports/scissors " << full << " bytes (+" << (full - base) << ", expected +" << expected << ")\n";
+    Require(expected > 0, "the test populated no state-vector capacity");
+    Require(full - base == expected, "the retained DrawDecode charge omits Graphics::State's heap vectors (colors/blends/extraViewports/viewportScissors): charged +" + std::to_string(full - base) + ", expected +" + std::to_string(expected));
+    decode.state.colors.clear();
+    decode.state.blends.clear();
+    decode.state.extraViewports.clear();
+    decode.state.viewportScissors.clear();
+    const auto emptied = Driver::DecodeBytesForTest(decode);
+    Require(emptied == full, "the charge dropped retained vector capacity after the state vectors were emptied: " + std::to_string(emptied) + " vs " + std::to_string(full));
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const auto test = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-        Require(argc == 1 || test == "--metadata-budget" || test == "--shared-result", "unknown draw cache capacity test argument");
+        Require(argc == 1 || test == "--metadata-budget" || test == "--shared-result" || test == "--decode-budget" || test == "--decode-refund" || test == "--decode-state", "unknown draw cache capacity test argument");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
         if (test == "--shared-result") SharedResultsAreChargedOnce();
+        else if (test == "--decode-budget") DecodeChargedAndReleased();
+        else if (test == "--decode-refund") DecodeChargesRefundOnEviction();
+        else if (test == "--decode-state") DecodeChargesStateVectorCapacity();
         else CacheDistinctDraws(test == "--metadata-budget");
         if (test.empty()) DefaultEntryCapExceedsThePreviousOne();
         AgcDriverShutdown_nid_postfix();
