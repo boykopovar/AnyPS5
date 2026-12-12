@@ -1780,7 +1780,7 @@ int main(int argc, char** argv) {
                     rewritten.close();
                     Require(rewritten.good(), "could not rewrite the input store with another source version's request");
                 }
-                static_cast<void>(CompileCompute(*device, code, words, 32, true));
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
                 FlushPipelineInputs();
                 const auto current = ReadPipelineInputs(path);
                 Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
