@@ -113,6 +113,29 @@ private:
     std::int64_t physical = 0;
 };
 
+class AllocatedDirectBuffer {
+public:
+    explicit AllocatedDirectBuffer(std::size_t bytes) : mappingBytes(bytes) {
+        Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, mappingBytes, 0x4000, 0, &physical) == 0, "cannot allocate direct memory");
+        if (sceKernelMapDirectMemory(&pointer, mappingBytes, 0x33, 0, physical, 0x4000) != 0) {
+            sceKernelReleaseDirectMemory(physical, mappingBytes);
+            throw std::runtime_error("cannot map direct memory");
+        }
+    }
+
+    ~AllocatedDirectBuffer() {
+        sceKernelMunmap(reinterpret_cast<std::uint64_t>(pointer), mappingBytes);
+        sceKernelReleaseDirectMemory(physical, mappingBytes);
+    }
+
+    std::uint8_t* Data() const { return static_cast<std::uint8_t*>(pointer); }
+
+private:
+    std::size_t mappingBytes = 0;
+    void* pointer = nullptr;
+    std::int64_t physical = 0;
+};
+
 void CheckRead(const Fixture& fixture, std::uint8_t* data, std::size_t bytes, std::uint64_t offset) {
     data[-1] = 0xA5;
     data[bytes] = 0x5A;
@@ -217,11 +240,40 @@ void TestEof(const Fixture& fixture) {
 }
 
 #ifdef _WIN32
+bool IsDotOrDotDot(const wchar_t* name) {
+    return name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0));
+}
+
+void RemoveExtendedTree(const std::filesystem::path& root) {
+    const auto ext = L"\\\\?\\" + root.wstring();
+    const DWORD attrs = GetFileAttributesW(ext.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        Require(DeleteFileW(ext.c_str()) != 0, "cannot delete leftover long path file");
+        return;
+    }
+    if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover directory link");
+        return;
+    }
+    WIN32_FIND_DATAW findData{};
+    const HANDLE find = FindFirstFileW((ext + L"\\*").c_str(), &findData);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (IsDotOrDotDot(findData.cFileName)) continue;
+            RemoveExtendedTree(root / findData.cFileName);
+        } while (FindNextFileW(find, &findData) != 0);
+        FindClose(find);
+    }
+    Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover long directory");
+}
+
 void TestLongEof() {
     constexpr std::size_t payloadBytes = 100;
     std::vector<std::filesystem::path> directories{std::filesystem::current_path() / "apr_long"};
     while (directories.back().native().size() < MAX_PATH + 16) directories.push_back(directories.back() / std::wstring(40, L'a'));
     const auto extended = [](const std::filesystem::path& path) { return L"\\\\?\\" + path.wstring(); };
+    RemoveExtendedTree(directories.front());
     for (const auto& directory : directories) Require(CreateDirectoryW(extended(directory).c_str(), nullptr) != 0, "cannot create the long directory");
     const auto file = directories.back() / L"payload.bin";
     const HANDLE handle = CreateFileW(extended(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -244,11 +296,15 @@ void TestLongEof() {
     } catch (const std::exception& caught) {
         error = caught.what();
     }
-    DeleteFileW(extended(file).c_str());
-    for (auto it = directories.rbegin(); it != directories.rend(); ++it) RemoveDirectoryW(extended(*it).c_str());
+    const bool deletedFile = DeleteFileW(extended(file).c_str()) != 0;
+    bool removedDirs = true;
+    for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+        if (RemoveDirectoryW(extended(*it).c_str()) == 0) removedDirs = false;
+    }
     Require(wrote, "cannot write the long path file");
     Require(resolved, "cannot resolve the long path APR file");
     Require(error.empty(), "APR read of the long path file failed");
+    Require(deletedFile && removedDirs, "cannot clean up the long path APR fixture");
     Require(storage.front() == 0xCC && storage.back() == 0xCC, "APR wrote outside the requested range");
     for (std::size_t index = 0; index < 2 * payloadBytes; ++index) {
         const auto expected = index < payloadBytes ? FileByte(index) : std::uint8_t{0};
@@ -788,12 +844,573 @@ void TestSmallStack(const Fixture& fixture) {
     CloseHandle(thread);
     Require(read.error.empty(), read.error.c_str());
 }
+
+std::uintptr_t watchedPage = 0;
+std::atomic<int> watchedFaults{0};
+
+LONG CALLBACK SeeGuardFault(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || record.NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
+    if ((static_cast<std::uintptr_t>(record.ExceptionInformation[1]) & ~std::uintptr_t{0xFFF}) != watchedPage) return EXCEPTION_CONTINUE_SEARCH;
+    if (record.ExceptionInformation[0] == 1) watchedFaults.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+LONG CALLBACK DisarmOnWrite(EXCEPTION_POINTERS* exception) {
+    const auto& record = *exception->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 || record.ExceptionInformation[0] != 1) return EXCEPTION_CONTINUE_SEARCH;
+    if ((static_cast<std::uintptr_t>(record.ExceptionInformation[1]) & ~std::uintptr_t{0xFFF}) != watchedPage) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD previous = 0;
+    if (VirtualProtect(reinterpret_cast<void*>(watchedPage), 0x1000, PAGE_READWRITE, &previous) == 0) return EXCEPTION_CONTINUE_SEARCH;
+    watchedFaults.fetch_add(1);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+class WatchedPage {
+public:
+    WatchedPage(std::uint8_t* page, DWORD protection, PVECTORED_EXCEPTION_HANDLER handler) : page(page) {
+        watchedPage = reinterpret_cast<std::uintptr_t>(page);
+        watchedFaults = 0;
+        Require(VirtualProtect(page, 0x1000, protection, &previous) != 0, "cannot protect the watched destination page");
+        this->handler = AddVectoredExceptionHandler(1, handler);
+        Require(this->handler != nullptr, "cannot install the watched page handler");
+    }
+
+    ~WatchedPage() {
+        RemoveVectoredExceptionHandler(handler);
+        DWORD ignored = 0;
+        VirtualProtect(page, 0x1000, previous, &ignored);
+        watchedPage = 0;
+    }
+
+    static DWORD Protection(const std::uint8_t* page) {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(page, &memory, sizeof(memory)) == sizeof(memory), "cannot query the watched destination page");
+        return memory.Protect;
+    }
+
+private:
+    std::uint8_t* page = nullptr;
+    DWORD previous = 0;
+    void* handler = nullptr;
+};
+
+void TestGuardPage(const Fixture& fixture) {
+    auto* storage = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(storage != nullptr, "cannot allocate the guarded destination");
+    std::string error;
+    int faults = 0;
+    DWORD after = 0;
+    try {
+        const WatchedPage guard(storage + 0x1000, PAGE_READWRITE | PAGE_GUARD, SeeGuardFault);
+        CheckRead(fixture, storage + 17, 0x2000, 7);
+        faults = watchedFaults.load();
+        after = WatchedPage::Protection(storage + 0x1000);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+    }
+    VirtualFree(storage, 0, MEM_RELEASE);
+    Require(error.empty(), error.c_str());
+    Require(faults == 1, "APR wrote a guarded destination page without the guard fault a user-mode store raises");
+    Require((after & PAGE_GUARD) == 0, "the guard of the destination page survived the APR write");
+}
+
+void TestArmedPage(const Fixture& fixture) {
+    const DirectBuffer storage;
+    int faults = 0;
+    {
+        const WatchedPage armed(storage.Data() + 0x3000, PAGE_READONLY, DisarmOnWrite);
+        CheckRead(fixture, storage.Data() + 17, 65537, 7);
+        faults = watchedFaults.load();
+    }
+    Require(faults == 1, "APR wrote a write-tracked guest page without the fault the tracker needs");
+}
 #endif
+
+Apr::CompactReadFileGatherCommand MakeCompactGather(std::uint64_t offset, std::uint32_t bytes) {
+    Apr::CompactReadFileGatherCommand cmd{};
+    cmd.opcodeAndOffsetHigh = static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | (static_cast<std::uint32_t>(offset >> 32u) << 8u);
+    cmd.sizeMinusOne = bytes - 1u;
+    cmd.offsetLow = static_cast<std::uint32_t>(offset & 0xFFFFFFFFull);
+    return cmd;
+}
+
+void CheckRange(const std::uint8_t* data, std::uint64_t offset, std::size_t bytes, std::uint64_t fileBytes, const char* context) {
+    Require(data[-1] == 0xA5 && data[bytes] == 0x5A, context);
+    for (std::size_t i = 0; i < bytes; ++i) {
+        const auto expected = offset + i < fileBytes ? FileByte(offset + i) : std::uint8_t{0};
+        Require(data[i] == expected, context);
+    }
+}
+
+void TestAliasedDirectBatch(const Fixture& fixture) {
+    constexpr std::size_t AliasBytes = 0x10000;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 13824ll << 20, AliasBytes, 0x4000, 0, &physical) == 0,
+            "cannot allocate direct memory for alias test");
+    void* aliasA = nullptr;
+    void* aliasB = nullptr;
+    const auto cleanup = [&] {
+        if (aliasB) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasB), AliasBytes);
+        if (aliasA) sceKernelMunmap(reinterpret_cast<std::uint64_t>(aliasA), AliasBytes);
+        sceKernelReleaseDirectMemory(physical, AliasBytes);
+    };
+    try {
+        Require(sceKernelMapDirectMemory(&aliasA, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map first direct memory alias");
+        Require(sceKernelMapDirectMemory(&aliasB, AliasBytes, 0x33, 0, physical, 0x4000) == 0,
+                "cannot map second direct memory alias");
+        Require(aliasA != aliasB, "aliased direct memory mappings did not produce distinct virtual addresses");
+        auto* viewA = static_cast<std::uint8_t*>(aliasA);
+        auto* viewB = static_cast<std::uint8_t*>(aliasB);
+        for (std::size_t round = 0; round < 24; ++round) {
+            const std::uint64_t offsetA = ((round * 131071ull) % (FileBytes - AliasBytes));
+            const std::uint64_t offsetB = ((offsetA + 262147ull) % (FileBytes - AliasBytes));
+            std::memset(viewA, 0xCC, AliasBytes);
+            std::vector<std::uint8_t> commands;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewA), AliasBytes, offsetA});
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)},
+                fixture.Id(), 0, reinterpret_cast<std::uint64_t>(viewB), AliasBytes, offsetB});
+            const auto bytes = static_cast<std::uint32_t>(commands.size());
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 2, bytes, commands.data()};
+            std::uint32_t id = 0;
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0,
+                    "aliased direct memory batch submit failed");
+            Require(sceKernelAprWaitCommandBuffer(id) == 0, "aliased direct memory batch wait failed");
+            for (std::size_t i = 0; i < AliasBytes; ++i) {
+                const auto expected = FileByte(offsetB + i);
+                Require(viewA[i] == expected && viewB[i] == expected,
+                        "aliased direct memory batch reads raced instead of executing in submission order");
+            }
+        }
+    } catch (...) {
+        cleanup();
+        throw;
+    }
+    cleanup();
+}
+
+void TestConcurrentBatch(const Fixture& fixture) {
+    constexpr int Enoent = static_cast<int>(0x80020002);
+    constexpr int Eio = static_cast<int>(0x80020005);
+
+    {
+        const DirectBuffer storage;
+        std::memset(storage.Data(), 0xCC, MappingBytes);
+        struct Slice {
+            std::uint8_t* ptr;
+            std::uint64_t offset;
+            std::size_t size;
+        };
+        std::vector<Slice> slices;
+        std::vector<std::uint8_t> commands;
+        constexpr std::size_t slotStride = 256u * 1024u;
+        for (std::size_t k = 0; k < 20; ++k) {
+            std::uint8_t* dst = storage.Data() + 64u + k * slotStride;
+            const std::size_t sz = (k == 19) ? 90000u : (513u + k * 4099u);
+            const std::uint64_t off = (k == 19) ? (FileBytes - 30000u) : ((k * 700001ull + 17ull) % (FileBytes - 200000u));
+            dst[-1] = 0xA5;
+            dst[sz] = 0x5A;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(dst), sz, off});
+            slices.push_back({dst, off, sz});
+        }
+        std::uint8_t* gatherDst = storage.Data() + (6u << 20u) + 64u;
+        gatherDst[-1] = 0xA5;
+        Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(gatherDst), 10000u, 100u});
+        slices.push_back({gatherDst, 100u, 10000u});
+        Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFileGather, sizeof(Apr::ReadFileCommand)}, 0, 0, 0, 20000u, 50000u});
+        slices.push_back({gatherDst + 10000u, 50000u, 20000u});
+        Append(commands, MakeCompactGather(90000u, 32768u));
+        slices.push_back({gatherDst + 30000u, 90000u, 32768u});
+        gatherDst[62768u] = 0x5A;
+        std::uint8_t* scatterDst = storage.Data() + (7u << 20u) + 64u;
+        scatterDst[-1] = 0xA5;
+        scatterDst[15000u] = 0x5A;
+        Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFileScatter, sizeof(Apr::ReadFileCommand)}, 0, 0, reinterpret_cast<std::uint64_t>(scatterDst), 15000u, 0});
+        slices.push_back({scatterDst, 90000u + 32768u, 15000u});
+        Append(commands, Apr::ResetGatherScatterStateCommand{{Apr::Opcode::ResetGatherScatterState, sizeof(Apr::ResetGatherScatterStateCommand)}});
+        Append(commands, Apr::CommandHeader{Apr::Opcode::PushMarker, sizeof(Apr::CommandHeader)});
+        Append(commands, Apr::NopHeader(0));
+        Append(commands, Apr::CommandHeader{Apr::Opcode::SetMarker, sizeof(Apr::CommandHeader)});
+        Append(commands, Apr::CommandHeader{Apr::Opcode::PopMarker, sizeof(Apr::CommandHeader)});
+
+        alignas(8) std::uint64_t barrierFlag = 0;
+        constexpr std::uint64_t barrierMarker = 0x123456789abcdef0ull;
+        Append(commands, WriteValue(&barrierFlag, barrierMarker));
+        Append(commands, WriteValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr), barrierMarker));
+
+        for (std::size_t k = 0; k < 8; ++k) {
+            std::uint8_t* dst = storage.Data() + (8u << 20u) + 64u + k * slotStride;
+            const std::size_t sz = 32771u + k * 2048u;
+            const std::uint64_t off = (k * 1048573ull + 99ull) % (FileBytes - 100000u);
+            dst[-1] = 0xA5;
+            dst[sz] = 0x5A;
+            Append(commands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(dst), sz, off});
+            slices.push_back({dst, off, sz});
+        }
+
+        const auto bytes = static_cast<std::uint32_t>(commands.size());
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, commands.data()};
+        std::uint32_t id = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "concurrent batch submit failed");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "concurrent batch returned nonzero status");
+        Require(LoadValue(&barrierFlag) == barrierMarker, "concurrent batch barrier write did not run");
+        Require(LoadValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr)) == barrierMarker,
+                "completion store did not overwrite the read destination");
+        Require(slices[0].ptr[-1] == 0xA5 && slices[0].ptr[slices[0].size] == 0x5A, "slice 0 sentinel corrupted");
+        for (std::size_t j = 8; j < slices[0].size; ++j) {
+            const auto expected = slices[0].offset + j < FileBytes ? FileByte(slices[0].offset + j) : std::uint8_t{0};
+            Require(slices[0].ptr[j] == expected, "slice 0 tail mismatch");
+        }
+        for (std::size_t i = 1; i < 20; ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "concurrent batch slice mismatch");
+        Require(gatherDst[-1] == 0xA5 && gatherDst[62768u] == 0x5A, "gather chain wrote out of bounds");
+        for (std::size_t i = 20; i <= 22; ++i) {
+            for (std::size_t j = 0; j < slices[i].size; ++j) Require(slices[i].ptr[j] == FileByte(slices[i].offset + j), "gather chain byte mismatch");
+        }
+        CheckRange(slices[23].ptr, slices[23].offset, slices[23].size, FileBytes, "scatter read mismatch");
+        for (std::size_t i = 24; i < slices.size(); ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "post-barrier batch slice mismatch");
+
+        std::uint8_t* overlapDst = storage.Data() + (10u << 20u) + 64u;
+        overlapDst[-1] = 0xA5;
+        overlapDst[65536u] = 0x5A;
+        std::vector<std::uint8_t> overlapCommands;
+        Append(overlapCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(overlapDst), 65536u, 1234u});
+        Append(overlapCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(overlapDst + 16384u), 32768u, 987654u});
+        Append(overlapCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(overlapDst + 8192u), 16384u, 400000u});
+        const auto overlapBytes = static_cast<std::uint32_t>(overlapCommands.size());
+        Apr::CommandBufferObject overlapBuffer{Apr::BufferType::Generic, 0, overlapBytes, 3, overlapBytes, overlapCommands.data()};
+        std::uint32_t overlapId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&overlapBuffer, 0, &overlapId) == 0, "overlapping batch submit failed");
+        Require(sceKernelAprWaitCommandBuffer(overlapId) == 0, "overlapping batch failed");
+        Require(overlapDst[-1] == 0xA5 && overlapDst[65536u] == 0x5A, "overlapping batch wrote out of bounds");
+        for (std::size_t i = 0; i < 8192u; ++i) Require(overlapDst[i] == FileByte(1234u + i), "overlap prefix mismatch");
+        for (std::size_t i = 8192u; i < 24576u; ++i) Require(overlapDst[i] == FileByte(400000u + (i - 8192u)), "overlap third write mismatch");
+        for (std::size_t i = 24576u; i < 49152u; ++i) Require(overlapDst[i] == FileByte(987654u + (i - 16384u)), "overlap second write mismatch");
+        for (std::size_t i = 49152u; i < 65536u; ++i) Require(overlapDst[i] == FileByte(1234u + i), "overlap tail mismatch");
+
+        std::vector<std::uint8_t> ok0(8192, 0xCC);
+        std::vector<std::uint8_t> ok1(8192, 0xCC);
+        std::vector<std::uint8_t> unused0(64, 0xA5);
+        std::vector<std::uint8_t> unused1(64, 0xA5);
+        std::vector<std::uint8_t> errOrderCommands;
+        Append(errOrderCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(ok0.data()), ok0.size(), 500u});
+        Append(errOrderCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(unused0.data()), unused0.size(), std::uint64_t{1} << 63u});
+        Append(errOrderCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, 0xFFFFFFFFu, 0, reinterpret_cast<std::uint64_t>(unused1.data()), unused1.size(), 0u});
+        Append(errOrderCommands, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(ok1.data()), ok1.size(), 9500u});
+        const auto errBytes = static_cast<std::uint32_t>(errOrderCommands.size());
+        Apr::CommandBufferObject errBuffer{Apr::BufferType::Generic, 0, errBytes, 4, errBytes, errOrderCommands.data()};
+        std::uint32_t errId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&errBuffer, 0, &errId) == 0, "error order batch submit failed");
+        Require(sceKernelAprWaitCommandBuffer(errId) == Eio, "concurrent batch did not return first failure status");
+        for (std::size_t i = 0; i < ok0.size(); ++i) Require(ok0[i] == FileByte(500u + i), "working read before error did not finish");
+        for (std::size_t i = 0; i < ok1.size(); ++i) Require(ok1[i] == FileByte(9500u + i), "working read after error did not finish");
+
+        constexpr std::size_t ThreadCount = 4;
+        std::vector<std::thread> readers;
+        std::array<std::string, ThreadCount> threadErrors;
+        for (std::size_t t = 0; t < ThreadCount; ++t) {
+            readers.emplace_back([&, t] {
+                try {
+                    for (std::size_t iter = 0; iter < 12; ++iter) {
+                        std::vector<std::uint8_t> tCmds;
+                        std::vector<Slice> tSlices;
+                        for (std::size_t r = 0; r < 8; ++r) {
+                            std::uint8_t* dst = storage.Data() + (11u << 20u) + 64u + (t * 8u + r) * (128u * 1024u);
+                            const std::size_t sz = 16384u + r * 4096u;
+                            const std::uint64_t off = ((t * 97ull + iter * 31ull + r * 17ull) * 16384ull) % (FileBytes - 65536u);
+                            dst[-1] = 0xA5;
+                            dst[sz] = 0x5A;
+                            Append(tCmds, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fixture.Id(), 0, reinterpret_cast<std::uint64_t>(dst), sz, off});
+                            tSlices.push_back({dst, off, sz});
+                        }
+                        const auto tBytes = static_cast<std::uint32_t>(tCmds.size());
+                        Apr::CommandBufferObject tBuf{Apr::BufferType::Generic, 0, tBytes, 8, tBytes, tCmds.data()};
+                        std::uint32_t tid = 0;
+                        Require(sceKernelAprSubmitCommandBufferAndGetId(&tBuf, static_cast<std::uint32_t>(t), &tid) == 0, "multi-thread APR submit failed");
+                        Require(sceKernelAprWaitCommandBuffer(tid) == 0, "multi-thread APR wait failed");
+                        for (const auto& s : tSlices) CheckRange(s.ptr, s.offset, s.size, FileBytes, "multi-thread concurrent read mismatch");
+                    }
+                } catch (const std::exception& failure) {
+                    threadErrors[t] = failure.what();
+                }
+            });
+        }
+        for (auto& th : readers) th.join();
+        for (std::size_t t = 0; t < ThreadCount; ++t) Require(threadErrors[t].empty(), threadErrors[t].c_str());
+    }
+
+    const char* swapPath = "apr_concurrent_swap.bin";
+    std::error_code cleanupErr;
+    std::filesystem::remove(swapPath, cleanupErr);
+    try {
+        {
+            std::ofstream out(swapPath, std::ios::binary | std::ios::trunc);
+            out << std::string(8192, 'A');
+            out.close();
+            Require(!out.fail(), "cannot create swap test file");
+        }
+        std::uint32_t swapId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&swapPath, 1, &swapId, &failed) == 0 && failed == 0, "cannot resolve swap test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(swapId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'A'; }), "initial swap file read mismatch");
+        {
+            std::ofstream out(swapPath, std::ios::binary | std::ios::trunc);
+            out << std::string(2048, 'Z');
+            out.close();
+            Require(!out.fail(), "cannot truncate swap test file");
+        }
+        std::fill(buf.begin(), buf.end(), 0xCC);
+        Fixture::ReadFile(swapId, buf.data(), buf.size(), 0);
+        for (std::size_t i = 0; i < 2048; ++i) Require(buf[i] == 'Z', "truncated swap file content mismatch");
+        for (std::size_t i = 2048; i < 4096; ++i) Require(buf[i] == 0, "truncated swap file tail not zero-filled");
+        Require(std::filesystem::remove(swapPath), "cannot remove swap test file");
+        Require(Fixture::ReadStatus(swapId, buf.data(), buf.size(), 0) == Enoent, "removed swap file did not fail with ENOENT");
+        {
+            std::ofstream out(swapPath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'Q');
+            out.close();
+            Require(!out.fail(), "cannot recreate swap test file");
+        }
+        Fixture::ReadFile(swapId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'Q'; }), "recreated swap file read mismatch");
+    } catch (...) {
+        std::filesystem::remove(swapPath, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove(swapPath, cleanupErr);
+
+    const char* replacePath = "apr_replace.bin";
+    const char* backupPath = "apr_replace.bak";
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+    try {
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'A');
+            out.close();
+            Require(!out.fail(), "cannot create replace test file");
+        }
+        std::uint32_t replaceId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&replacePath, 1, &replaceId, &failed) == 0 && failed == 0, "cannot resolve replace test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'A'; }), "initial replace file read mismatch");
+        std::filesystem::rename(replacePath, backupPath);
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'B');
+            out.close();
+            Require(!out.fail(), "cannot recreate replaced test file");
+        }
+        std::fill(buf.begin(), buf.end(), 0xCC);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'B'; }), "replaced file still returned old linked content");
+    } catch (...) {
+        std::filesystem::remove(replacePath, cleanupErr);
+        std::filesystem::remove(backupPath, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+
+    const std::filesystem::path dirA = "apr_dir_a";
+    const std::filesystem::path dirB = "apr_dir_b";
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+    try {
+        std::filesystem::create_directories(dirA);
+        {
+            std::ofstream out(dirA / "item.bin", std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'D');
+            out.close();
+            Require(!out.fail(), "cannot create dir rename test file");
+        }
+        const std::string itemGuest = "apr_dir_a/item.bin";
+        const char* itemPtr = itemGuest.c_str();
+        std::uint32_t itemId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&itemPtr, 1, &itemId, &failed) == 0 && failed == 0, "cannot resolve dir rename test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(itemId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'D'; }), "dir rename file read mismatch");
+        Require(sceKernelRename("apr_dir_a", "apr_dir_b") == 0, "directory rename after APR read failed");
+        Require(std::filesystem::exists(dirB / "item.bin"), "renamed directory did not contain item.bin");
+    } catch (...) {
+        std::filesystem::remove_all(dirA, cleanupErr);
+        std::filesystem::remove_all(dirB, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+
+    const std::filesystem::path appDir = std::filesystem::current_path() / "apr_app0_lru";
+    std::filesystem::remove_all(appDir, cleanupErr);
+    try {
+        std::filesystem::create_directories(appDir);
+        constexpr std::size_t fileCount = 70;
+        std::vector<std::string> guestPaths;
+        std::vector<const char*> pathPtrs;
+        std::vector<std::uint32_t> fileIds(fileCount, 0);
+        guestPaths.reserve(fileCount);
+        pathPtrs.reserve(fileCount);
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            const std::string name = "f" + std::to_string(i) + ".bin";
+            std::ofstream out(appDir / name, std::ios::binary | std::ios::trunc);
+            out << std::string(512, static_cast<char>(0x30 + (i % 64)));
+            out.close();
+            Require(!out.fail(), "cannot create /app0 LRU test file");
+            guestPaths.push_back("/app0/" + name);
+            pathPtrs.push_back(guestPaths.back().c_str());
+        }
+        AddPathAlias_nid_no_patch("/app0", appDir.string().c_str());
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(pathPtrs.data(), static_cast<std::uint32_t>(fileCount), fileIds.data(), &failed) == 0 && failed == 0,
+                "cannot resolve /app0 LRU test files");
+        std::array<std::uint8_t, 512> one{};
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            one.fill(0);
+            Fixture::ReadFile(fileIds[i], one.data(), one.size(), 0);
+            const auto expected = static_cast<std::uint8_t>(0x30 + (i % 64));
+            Require(std::all_of(one.begin(), one.end(), [expected](std::uint8_t b) { return b == expected; }),
+                    "/app0 LRU read content mismatch");
+        }
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 evicted entry re-read mismatch");
+        RemovePathAlias_nid_no_patch("/app0");
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 post-unbind read content mismatch");
+        const std::filesystem::path appDirRenamed = std::filesystem::current_path() / "apr_app0_lru_renamed";
+        std::filesystem::remove_all(appDirRenamed, cleanupErr);
+        std::filesystem::rename(appDir, appDirRenamed);
+        std::filesystem::remove_all(appDirRenamed);
+        Fixture::ReadFile(fixture.Id(), one.data(), 16, 0);
+    } catch (...) {
+        RemovePathAlias_nid_no_patch("/app0");
+        std::uint8_t dummy[16]{};
+        Fixture::ReadStatus(fixture.Id(), dummy, sizeof(dummy), 0);
+        std::filesystem::remove_all(appDir, cleanupErr);
+        std::filesystem::remove_all(std::filesystem::current_path() / "apr_app0_lru_renamed", cleanupErr);
+        throw;
+    }
+    TestAliasedDirectBatch(fixture);
+}
+
+std::uint64_t NextRng(std::uint64_t& state) {
+    state += 0x9E3779B97F4A7C15ull;
+    std::uint64_t z = state;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31u);
+}
+
+void RunBenchmark(const char* targetFile, std::size_t readSize, std::size_t readsPerBuffer, std::size_t bufferCount, std::uint64_t seed, std::size_t viewBytes) {
+    Require(readSize != 0 && readsPerBuffer != 0 && bufferCount != 0, "invalid APR benchmark arguments");
+    const std::filesystem::path hostFile(targetFile);
+    const std::filesystem::path parentDir = hostFile.has_parent_path() ? hostFile.parent_path() : std::filesystem::current_path();
+    const std::string aliasName = "/apr_bench";
+    AddPathAlias_nid_no_patch(aliasName.c_str(), parentDir.string().c_str());
+    const std::string guestPathString = aliasName + "/" + hostFile.filename().string();
+    const char* guestPath = guestPathString.c_str();
+    std::uint32_t fileId = 0;
+    std::uint64_t fileSize = 0;
+    std::uint32_t errorIndex = 0;
+    const int resolved = sceKernelAprResolveFilepathsToIdsAndFileSizes(&guestPath, 1, &fileId, &fileSize, &errorIndex);
+    RemovePathAlias_nid_no_patch(aliasName.c_str());
+    Require(resolved == 0, "APR bench cannot resolve target file");
+    Require(fileSize >= readSize, "APR bench target file is smaller than readSize");
+
+    const std::size_t alignedStride = ((readSize + 4095u) / 4096u) * 4096u;
+    const std::size_t stripe = std::max(alignedStride, viewBytes / readsPerBuffer / 4096u * 4096u);
+    const std::size_t mapBytes = ((readsPerBuffer * stripe + 0x3FFFull) / 0x4000ull) * 0x4000ull;
+    const AllocatedDirectBuffer dest(mapBytes);
+    std::memset(dest.Data(), 0, mapBytes);
+
+    const std::uint64_t pageCount = (fileSize - readSize) / 4096ull + 1ull;
+    const std::uint64_t placements = (stripe - alignedStride) / 4096u + 1u;
+    std::uint64_t rng = seed;
+    std::vector<std::vector<std::uint8_t>> commandStorage(bufferCount);
+    std::vector<std::vector<std::uint8_t*>> slots(bufferCount);
+    std::vector<Apr::CommandBufferObject> commandBuffers(bufferCount);
+    for (std::size_t b = 0; b < bufferCount; ++b) {
+        auto& cmds = commandStorage[b];
+        cmds.reserve(readsPerBuffer * sizeof(Apr::ReadFileCommand));
+        for (std::size_t r = 0; r < readsPerBuffer; ++r) {
+            const std::uint64_t offset = (NextRng(rng) % pageCount) * 4096ull;
+            std::uint8_t* slot = dest.Data() + r * stripe + (placements > 1 ? NextRng(rng) % placements * 4096u : 0u);
+            slots[b].push_back(slot);
+            Append(cmds, Apr::ReadFileCommand{{Apr::Opcode::ReadFile, sizeof(Apr::ReadFileCommand)}, fileId, 0, reinterpret_cast<std::uint64_t>(slot), readSize, offset});
+        }
+        const auto cmdBytes = static_cast<std::uint32_t>(cmds.size());
+        commandBuffers[b] = Apr::CommandBufferObject{Apr::BufferType::Generic, 0, cmdBytes, static_cast<std::uint32_t>(readsPerBuffer), cmdBytes, cmds.data()};
+    }
+
+#ifdef _WIN32
+    std::uint64_t queries = 0;
+    const auto queryStart = std::chrono::steady_clock::now();
+    for (const auto& buffer : slots) {
+        for (const auto* slot : buffer) {
+            const auto end = reinterpret_cast<std::uintptr_t>(slot) + readSize;
+            for (auto current = reinterpret_cast<std::uintptr_t>(slot); current < end; ++queries) {
+                MEMORY_BASIC_INFORMATION memory{};
+                Require(VirtualQuery(reinterpret_cast<const void*>(current), &memory, sizeof(memory)) == sizeof(memory), "APR bench cannot query a destination");
+                current = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+            }
+        }
+    }
+    const auto queryNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - queryStart).count();
+#endif
+
+    std::uint64_t digest = 14695981039346656037ull;
+    std::uint64_t totalNs = 0;
+    for (std::size_t b = 0; b < bufferCount; ++b) {
+        std::uint32_t id = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&commandBuffers[b], 0, &id) == 0 && id != 0, "APR bench submit failed");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "APR bench read failed");
+        const auto t1 = std::chrono::steady_clock::now();
+        totalNs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+        for (const auto* slot : slots[b]) {
+            for (std::size_t i = 0; i < readSize; ++i) {
+                digest ^= slot[i];
+                digest *= 1099511628211ull;
+            }
+        }
+    }
+
+    const double elapsedSec = totalNs > 0 ? static_cast<double>(totalNs) / 1e9 : 1e-9;
+    const std::uint64_t totalReads = static_cast<std::uint64_t>(bufferCount) * readsPerBuffer;
+    const double totalMb = static_cast<double>(totalReads * readSize) / (1024.0 * 1024.0);
+    std::printf("APR bench: readSize=%zu readsPerBuffer=%zu buffers=%zu viewBytes=%zu totalReads=%llu elapsedMs=%.2f readsPerSec=%.1f mbPerSec=%.2f digest=0x%016llx\n",
+        readSize, readsPerBuffer, bufferCount, mapBytes,
+        static_cast<unsigned long long>(totalReads),
+        elapsedSec * 1000.0,
+        static_cast<double>(totalReads) / elapsedSec,
+        totalMb / elapsedSec,
+        static_cast<unsigned long long>(digest));
+#ifdef _WIN32
+    std::printf("APR bench destination queries: queries=%llu queryMs=%.2f queryUsPerRead=%.2f\n",
+        static_cast<unsigned long long>(queries),
+        static_cast<double>(queryNs) / 1e6,
+        static_cast<double>(queryNs) / 1e3 / static_cast<double>(totalReads));
+#endif
+}
 
 }
 
 int main(int argc, char** argv) {
     try {
+        if ((argc == 7 || argc == 8) && std::string(argv[1]) == "bench") {
+            RunBenchmark(argv[2], std::stoull(argv[3]), std::stoull(argv[4]), std::stoull(argv[5]), std::stoull(argv[6]), argc == 8 ? std::stoull(argv[7]) << 20u : 0u);
+            return 0;
+        }
         Require(argc == 2, "expected host, direct, eof, errors, streams, resolve, fault or stack");
         const Fixture fixture;
         const std::string mode = argv[1];
@@ -817,8 +1434,11 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+            TestAliasedDirectBatch(fixture);
         } else if (mode == "completion_store") {
             TestCompletionStore();
+        } else if (mode == "concurrent") {
+            TestConcurrentBatch(fixture);
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();
@@ -830,6 +1450,10 @@ int main(int argc, char** argv) {
             Require(committedPages > 2, "APR did not exercise demand-committed destination pages");
         } else if (mode == "stack") {
             TestSmallStack(fixture);
+        } else if (mode == "guard") {
+            TestGuardPage(fixture);
+        } else if (mode == "armed") {
+            TestArmedPage(fixture);
         } else if (mode == "longeof") {
             TestLongEof();
 #endif
