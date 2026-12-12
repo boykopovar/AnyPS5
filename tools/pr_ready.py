@@ -11,6 +11,9 @@ import pr_labels
 QUEUE_LABEL = "review queue"
 UNBLOCKS_LABEL = pr_labels.UNBLOCKS_LABEL
 QUEUE_SIZE = 30
+UNBLOCKS_SLOTS = 18
+AREA_LABELS = ("agc", "shader", "relinker", "libc", "libkernel", "prx")
+TOOLING_AREA = "tooling"
 BLOCKING_LABELS = {"needs rebase", "perf numbers missing", "open PR limit"}
 CONVENTIONS_CHECK = "conventions"
 BOT_CHECKS = {"intake", "labels", "eligibility", "report", "pr"}
@@ -191,9 +194,45 @@ def built(pr):
                if str(check["name"]).split(" (")[0] in BUILD_CHECKS)
 
 
+def area(pr):
+    for name in AREA_LABELS:
+        if name in pr["labels"]:
+            return name
+    scope = pr["title"].split(":", 1)[0]
+    if "(" in scope and scope.endswith(")"):
+        scope = scope[scope.index("(") + 1:-1]
+    if scope.startswith("libSceAgc"):
+        return "agc"
+    for name in AREA_LABELS:
+        if scope == name or scope.startswith(name + "-"):
+            return name
+    if scope.startswith("libSce"):
+        return "prx"
+    return TOOLING_AREA
+
+
 def ranked(prs):
     ready = [pr for pr in prs if not blockers(pr)]
-    return sorted(ready, key=lambda pr: (UNBLOCKS_LABEL not in pr["labels"], pr["created"], pr["number"]))
+    ready.sort(key=lambda pr: (pr["created"], pr["number"]))
+    reserved = [pr for pr in ready if UNBLOCKS_LABEL in pr["labels"]][:min(UNBLOCKS_SLOTS, QUEUE_SIZE)]
+    taken = {pr["number"] for pr in reserved}
+    lanes = {}
+    for pr in ready:
+        if pr["number"] not in taken:
+            lanes.setdefault(area(pr), []).append(pr)
+    queue = list(reserved)
+    names = sorted(lanes, key=lambda name: (lanes[name][0]["created"], name))
+    while len(queue) < QUEUE_SIZE:
+        added = False
+        for name in names:
+            if lanes[name] and len(queue) < QUEUE_SIZE:
+                queue.append(lanes[name].pop(0))
+                added = True
+        if not added:
+            break
+    queued = {pr["number"] for pr in queue}
+    queue += [pr for pr in ready if pr["number"] not in queued]
+    return queue
 
 
 def clean(text):
@@ -204,8 +243,9 @@ def clean(text):
 
 
 def queue_body(queue, total, ready):
-    lines = [MARKER, f"Ready for a maintainer first look: the oldest {len(queue)} of {ready} pull requests that pass checks "
-                     f"({total} open). Pull requests with an `{UNBLOCKS_LABEL}` label come first.", ""]
+    lines = [MARKER, f"Ready for a maintainer first look: the next {len(queue)} of {ready} pull requests that pass checks "
+                     f"({total} open). Up to {UNBLOCKS_SLOTS} slots go to the oldest pull requests with an `{UNBLOCKS_LABEL}` "
+                     f"label; the remaining slots are shared across areas so none starves.", ""]
     for index, pr in enumerate(queue, 1):
         flag = (" (unblocks a title)" if UNBLOCKS_LABEL in pr["labels"] else "") + ("" if built(pr) else " (no build ran)")
         lines.append(f"{index}. #{pr['number']} {clean(pr['title'])} by {clean(pr['author'])}{flag}")
