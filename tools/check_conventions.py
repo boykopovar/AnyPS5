@@ -659,7 +659,7 @@ class Check:
 
     def environment_source_paths(self, ref, tokens, extensions=CPP):
         patterns = [arg for token in tokens for arg in ("-e", token)]
-        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core"],
+        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core", ":(top)tools"],
                                 capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode not in (0, 1):
             result.check_returncode()
@@ -680,7 +680,7 @@ class Check:
         added, removed, dropped = {}, set(), set()
         path, number, in_hunk = "", 0, False
         for line in git("diff", "-U0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-relative",
-                        "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", f":(top){doc}").split("\n"):
+                        "--find-renames", "--dst-prefix=b/", self.base, self.head, "--", ":(top)core", ":(top)tools", f":(top){doc}").split("\n"):
             if line.startswith("diff --git"):
                 path, in_hunk = "", False
             elif line.startswith("@@"):
@@ -718,7 +718,7 @@ class Check:
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
-                                     self.head, "--", ":(top)core"],
+                                     self.head, "--", ":(top)core", ":(top)tools"],
                                     capture_output=True, encoding="utf-8", errors="replace")
             for line in result.stdout.split("\n"):
                 reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
