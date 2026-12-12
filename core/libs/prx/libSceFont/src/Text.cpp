@@ -5,9 +5,15 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <iterator>
+
 #include <new>
 #include <stdexcept>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "prx/libSceFont/include/FontInternal.hpp"
 
@@ -30,6 +36,12 @@ constexpr std::int32_t WRITING_MASK_NONE = 0;
 constexpr std::int32_t WRITING_MASK_FORMAT_CHARACTERS = 1;
 constexpr std::uint64_t CHARACTER_FLAG_FORMAT = 1ull << 42;
 
+struct RenderRange {
+    FontTextCharacter* first;
+    const FontTextCharacter* last;
+    std::vector<FontTextCharacter> glyphs;
+};
+
 struct FontStringData {
     std::uint16_t magic = FONT_STRING_MAGIC;
     std::uint8_t flags = 0;
@@ -43,16 +55,19 @@ struct FontStringData {
     std::uint32_t textCount = 0;
     std::uint32_t renderCount = 0;
     FontTextCharacter* characters = nullptr;
+    FontTextCharacter* visual = nullptr;
+    std::vector<RenderRange>* ranges = nullptr;
 };
 
 struct FontWritingData {
     std::uint16_t magic = FONT_WRITING_MAGIC;
-    std::uint16_t reserved0 = 0;
+    std::uint16_t glyphCount = 0;
     std::uint32_t writingForm = WRITING_FORM_HORIZONTAL;
     FontString string = nullptr;
     FontHandle defaultFont = nullptr;
-    std::size_t nextIndex = 0;
-    std::size_t currentIndex = 0;
+    std::uint32_t nextIndex = 0;
+    std::uint32_t currentIndex = 0;
+    const FontTextCharacter* glyphs = nullptr;
     float penX = 0.0f;
     float penY = 0.0f;
     bool hasAggregateMetrics = false;
@@ -126,6 +141,69 @@ FontTextCharacter* TextCharacters(FontStringData* data) {
     return data && data->textCount != 0 ? data->characters : nullptr;
 }
 
+#ifdef _WIN32
+void LayoutArabic(FontStringData& data) {
+    static const auto icu = LoadLibraryExW(L"icu.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!icu) return;
+    using Status = std::int32_t;
+    using Level = std::uint8_t;
+    static const auto shape = reinterpret_cast<int (*)(const char16_t*, int, char16_t*, int, unsigned, Status*)>(GetProcAddress(icu, "u_shapeArabic"));
+    static const auto mirror = reinterpret_cast<int (*)(int)>(GetProcAddress(icu, "u_charMirror"));
+    static const auto property = reinterpret_cast<int (*)(int, int)>(GetProcAddress(icu, "u_getIntPropertyValue"));
+    static const auto open = reinterpret_cast<void* (*)()>(GetProcAddress(icu, "ubidi_open"));
+    static const auto close = reinterpret_cast<void (*)(void*)>(GetProcAddress(icu, "ubidi_close"));
+    static const auto setPara = reinterpret_cast<void (*)(void*, const char16_t*, int, Level, Level*, Status*)>(GetProcAddress(icu, "ubidi_setPara"));
+    static const auto getLevels = reinterpret_cast<const Level* (*)(void*, Status*)>(GetProcAddress(icu, "ubidi_getLevels"));
+    static const auto getMap = reinterpret_cast<void (*)(void*, int*, Status*)>(GetProcAddress(icu, "ubidi_getVisualMap"));
+    if (!shape || !open || !close || !setPara || !getLevels || !getMap) return;
+
+    const int n = static_cast<int>(data.textCount);
+    std::vector<char16_t> text(n + 1), shaped(n + 1);
+    std::vector<int> order(n);
+    for (int i = 0; i < n; ++i) {
+        const auto code = data.characters[i].characterCode;
+        if (code > 0xFFFF || (code >= 0xD800 && code <= 0xDFFF)) text[i] = 0xFFFC;
+        else if ((code >= 0xFB50 && code <= 0xFDFF) || (code >= 0xFE70 && code <= 0xFEFC)) text[i] = 0x200F;
+        else text[i] = static_cast<char16_t>(code);
+    }
+    Status status = 0;
+    text[n] = 0x200C;
+    if (shape(text.data(), n + 1, shaped.data(), n + 1, 8 | 1, &status) != n + 1 || status > 0) return;
+    status = 0;
+    auto* bidi = open();
+    if (!bidi) return;
+    setPara(bidi, text.data(), n, data.writingForm == WRITING_FORM_HORIZONTAL_RTL, nullptr, &status);
+    const auto* levels = getLevels(bidi, &status);
+    getMap(bidi, order.data(), &status);
+    if (status <= 0 && levels) {
+        data.ranges = new std::vector<RenderRange>();
+        data.ranges->push_back({data.characters, data.characters + n - 1, std::vector<FontTextCharacter>(n)});
+        data.visual = data.ranges->front().glyphs.data();
+        for (int i = 0; i < n; ++i) {
+            const int j = order[i];
+            auto& source = data.characters[j];
+            source.flags |= static_cast<std::uint64_t>(levels[j]) << 24;
+            auto& glyph = data.visual[i];
+            glyph = source;
+            glyph.shapeEntry = &source;
+            source.shapeEntry = &glyph;
+            const bool isolated = property && shaped[j] >= 0xFE80 && shaped[j] < 0xFEF5 &&
+                                  property(shaped[j], 0x1003) == 8;
+            if (!isolated && text[j] == source.characterCode) glyph.characterCode = shaped[j];
+            if (mirror && (levels[j] & 1) && glyph.characterCode == text[j])
+                glyph.characterCode = mirror(text[j]);
+            if (shaped[j] == u' ' && text[j] != u' ') {
+                glyph.characterCode = 0;
+                glyph.flags |= CHARACTER_FLAG_FORMAT;
+            }
+        }
+        LinkCharacters(data.visual, n);
+
+    }
+    close(bidi);
+}
+#endif
+
 bool IsRightToLeftLetter(std::uint32_t code) {
     return (code >= 0x0590u && code <= 0x08FFu) || (code >= 0xFB1Du && code <= 0xFDFFu) || (code >= 0xFE70u && code <= 0xFEFFu) ||
            (code >= 0x10800u && code <= 0x10FFFu) || (code >= 0x1E800u && code <= 0x1EFFFu);
@@ -173,8 +251,10 @@ void FillWritingMetricsFromGlyph(FontWritingData& writing, const FontGlyphMetric
 
 bool PopulateWritingStep(FontWritingData& writing, std::size_t index) {
     const FontStringData* data = GetStringData(writing.string);
-    if (!data || index >= data->textCount) return false;
-    const FontTextCharacter& character = data->characters[index];
+    if (!data || index >= writing.glyphCount) return false;
+    const auto& entry = writing.glyphs[index];
+    const FontTextCharacter& character = data->visual && writing.glyphs == data->characters
+        ? *static_cast<const FontTextCharacter*>(entry.shapeEntry) : entry;
     const FontHandle font = character.font ? character.font : writing.defaultFont;
     writing.step.x = writing.penX;
     writing.step.y = writing.penY;
@@ -364,6 +444,12 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource* 
         break;
     }
     if (state == PARSER_RESULT_FONT_CODE) state = SCE_FONT_ERROR_INVALID_TEXT_SOURCE;
+#ifdef _WIN32
+    const bool arabic = std::any_of(characters.begin(), characters.end(), [](const auto& c) {
+        const auto code = c.characterCode;
+        return (code >= 0x621 && code <= 0x63A) || (code >= 0x641 && code <= 0x64A);
+    });
+#endif
     if (state == SCE_FONT_OK && !characters.empty()) {
         data->characters = static_cast<FontTextCharacter*>(iface.alloc(memory.mspace_handle, static_cast<std::uint32_t>(characters.size() * sizeof(FontTextCharacter))));
         if (!data->characters) state = SCE_FONT_ERROR_ALLOCATION_FAILED;
@@ -378,7 +464,11 @@ int APS5_VABI sceFontCreateString(const FontMemory* fontMemory, FontTextSource* 
     LinkCharacters(data->characters, characters.size());
     data->textCount = static_cast<std::uint32_t>(characters.size());
     data->renderCount = data->textCount;
+#ifdef _WIN32
+    if (arabic) LayoutArabic(*data);
+#endif
     if (!CopyOutGuest(pFontString, reinterpret_cast<FontString>(data))) {
+        delete data->ranges;
         data->magic = 0;
         if (data->characters) iface.dealloc(memory.mspace_handle, data->characters);
         iface.dealloc(memory.mspace_handle, raw);
@@ -400,6 +490,7 @@ int APS5_VABI sceFontDestroyString(FontString* pFontString) {
     const FontMemory* memory = data->memory;
     data->magic = 0;
     if (data->characters) memory->iface->dealloc(memory->mspace_handle, data->characters);
+    delete data->ranges;
     memory->iface->dealloc(memory->mspace_handle, data);
     return SCE_FONT_OK;
 }
@@ -460,6 +551,37 @@ const FontTextCharacter* APS5_VABI sceFontStringRefersRenderCharacters(FontStrin
     }
     FontTextCharacter* start = characters + (startAddr - beginAddr) / sizeof(FontTextCharacter);
     FontTextCharacter* last = lastCharacter ? characters + (lastAddr - beginAddr) / sizeof(FontTextCharacter) : nullptr;
+    if (data->visual) {
+        if (!last) last = characters + data->renderCount - 1;
+        if (last < start) return none();
+        const auto selected = [&](const FontTextCharacter& glyph) {
+            const auto* source = static_cast<const FontTextCharacter*>(glyph.shapeEntry);
+            return source >= start && source <= last;
+        };
+        const auto* limit = data->visual + data->renderCount;
+        const auto* first = std::find_if(static_cast<const FontTextCharacter*>(data->visual), limit, selected);
+        if (first == limit) return none();
+        const auto count = static_cast<std::uint32_t>(last - start + 1);
+        if (!CopyOutGuest(characterCount, count)) return nullptr;
+        if (limit - first == count) return first;
+
+        for (const auto& range : *data->ranges)
+            if (range.first == start && range.last == last) return range.glyphs.data();
+        std::size_t cached = 0;
+        for (const auto& view : *data->ranges) cached += view.glyphs.size();
+        if (cached + count > MAX_PARSED_CHARACTERS * 2) {
+            return none();
+        }
+        RenderRange range{start, last, {}};
+        range.glyphs.reserve(count);
+        std::copy_if(first, limit, std::back_inserter(range.glyphs), selected);
+        if (range.glyphs.size() != count) {
+            return none();
+        }
+        LinkCharacters(range.glyphs.data(), count);
+        data->ranges->push_back(std::move(range));
+        return data->ranges->back().glyphs.data();
+    }
     FontTextCharacter* probe = start;
     if (start->clusterKind > 1) {
         do {
@@ -684,12 +806,27 @@ int APS5_VABI sceFontWritingInit(FontWriting* fontWriting, FontString fontString
     writing.string = fontString;
     writing.defaultFont = data->defaultFont;
     writing.writingForm = data->writingForm;
-    const FontTextCharacter* characters = TextCharacters(data);
-    if (!characters || fontCharacter < characters || fontCharacter >= characters + data->textCount) {
+    const auto address = reinterpret_cast<std::uintptr_t>(fontCharacter);
+    const auto contains = [address](const FontTextCharacter* first, std::size_t count) {
+        const auto offset = address - reinterpret_cast<std::uintptr_t>(first);
+        return first && offset < count * sizeof(FontTextCharacter) && offset % sizeof(FontTextCharacter) == 0;
+    };
+    if (contains(data->characters, data->textCount)) {
+        writing.glyphs = data->characters;
+        writing.glyphCount = static_cast<std::uint16_t>(data->textCount);
+    } else if (data->ranges) {
+        for (const auto& range : *data->ranges) {
+            if (!contains(range.glyphs.data(), range.glyphs.size())) continue;
+            writing.glyphs = range.glyphs.data();
+            writing.glyphCount = static_cast<std::uint16_t>(range.glyphs.size());
+            break;
+        }
+    }
+    if (!writing.glyphs) {
         writing.string = nullptr;
         return publish(SCE_FONT_ERROR_INVALID_PARAMETER);
     }
-    writing.nextIndex = static_cast<std::size_t>(fontCharacter - characters);
+    writing.nextIndex = static_cast<std::size_t>(fontCharacter - writing.glyphs);
     writing.currentIndex = writing.nextIndex;
     writing.hasCurrentStep = false;
     if (!PopulateWritingStep(writing, writing.nextIndex)) {
@@ -741,13 +878,15 @@ FontTextCharacter* APS5_VABI sceFontWritingRefersRenderStepCharacter(FontWriting
     letterStep.advanceX = writing->step.advanceX;
     letterStep.advanceY = writing->step.advanceY;
     letterStep.Components.textsCount = 1;
-    letterStep.Components.textsIndex = static_cast<std::uint32_t>(writing->currentIndex);
+    auto* source = data->visual && writing->glyphs != data->characters ? static_cast<FontTextCharacter*>(writing->glyphs[writing->currentIndex].shapeEntry)
+                                : data->characters + writing->currentIndex;
+    letterStep.Components.textsIndex = static_cast<std::uint32_t>(source - data->characters);
     letterStep.Components.glyphsCount = 1;
     letterStep.Components.glyphsIndex = static_cast<std::uint32_t>(writing->currentIndex);
     letterStep.Components.characterTextCount = static_cast<std::uint8_t>(std::max<std::uint32_t>(writing->step.Profile.characterCount, 1));
     if (pLetterStep && !CopyOutGuest(pLetterStep, static_cast<const FontWritingLetterStep*>(&letterStep))) return nullptr;
     writing->hasCurrentCharacter = false;
-    return &data->characters[writing->currentIndex];
+    return source;
 }
 
 int APS5_VABI sceFontWritingSetMaskInvisible(FontWriting* fontWriting, std::int32_t mask) {
