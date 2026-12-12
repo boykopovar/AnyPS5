@@ -16,6 +16,7 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -334,6 +335,27 @@ private:
 // either at once (WriteBack) or deferred: MarkDirty keeps them on the GPU until something reads that
 // memory (FlushPending, through the GuestMemory flush hook), the image is refreshed after a CPU write,
 // or it leaves the cache. Dispatches reusing the image meanwhile skip the round trip entirely.
+class TextureWriteBackObserver : public std::enable_shared_from_this<TextureWriteBackObserver> {
+public:
+    using Sink = std::function<void(std::uint64_t, std::span<const std::byte>)>;
+    using Report = std::function<void(const Sink&)>;
+    explicit TextureWriteBackObserver(Sink sink) : sink(std::move(sink)) {}
+    void Record(Recorder* recorder, Report report);
+    void Store(std::uint64_t address, std::span<const std::byte> bytes);
+    bool Await();
+
+private:
+    struct Write {
+        Recorder* recorder;
+        std::weak_ptr<Report> scheduled;
+        Report ready;
+    };
+    void drain();
+    Sink sink;
+    std::deque<Write> writes;
+    bool failed = false;
+};
+
 class StorageTexture : public std::enable_shared_from_this<StorageTexture> {
 public:
     struct CreationHandOver {
@@ -662,6 +684,12 @@ public:
     DccKeys UploadedKeys() const { return uploadedKeys; }
     DccKeys FilledKeys() const { return filledKeys; }
     bool GuestSnapshotValid() const { return originalHolds(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)); }
+    void ShareWriteBackObserver(std::shared_ptr<TextureWriteBackObserver> observer) { writeBackObserver = std::move(observer); }
+    void SetWriteBackObserver(TextureWriteBackObserver::Sink sink) { writeBackObserver = sink ? std::make_shared<TextureWriteBackObserver>(std::move(sink)) : nullptr; }
+    bool AwaitWriteBackSnapshot() {
+        const auto observer = writeBackObserver;
+        return !observer || observer->Await();
+    }
     DccKeyProof& KeyProof() const { return keyProof; }
     DccRangeProof& TargetKeyProof() const { return targetKeyProof; }
     DccKeys ProvedKeys() const;
@@ -772,8 +800,8 @@ private:
     // the batch completed (`savedTicket` names that write-back per unit; anything that replaces or
     // drops a unit's saved bytes first clears it).
     std::vector<std::uint32_t> prepareStoredSave(const std::vector<bool>& layers, const std::vector<bool>& skippedLayer);
-    void commitStoredSave(const std::vector<std::uint32_t>& units);
-    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units);
+    void commitStoredSave(const std::vector<std::uint32_t>& units, const std::vector<std::pair<std::uint64_t, std::uint64_t>>& stored);
+    void applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units, const std::shared_ptr<Buffer>& bytes);
     void cancelStoredSave(std::uint32_t unit);
     void cancelStoredSaves();
     void releaseUnheldOriginal();
@@ -1111,6 +1139,7 @@ private:
     std::atomic<bool> anyBaselineDue{false};
     std::vector<std::uint64_t> rebaseTicket;
     std::uint64_t lastRebaseTicket = 0;
+    std::shared_ptr<TextureWriteBackObserver> writeBackObserver;
     // The storage cache let the image go (Flush): a lookup makes a new image of the surface, so
     // no fill may put results into this one (guarded by the live-image registry lock).
     bool released = false;
