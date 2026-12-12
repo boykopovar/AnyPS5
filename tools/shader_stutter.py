@@ -1,0 +1,136 @@
+"""Compare shader work in one or two performance traces (JSON or gzip).
+
+Example: shader_stutter.py cold.json.gz --compare warm.json.gz --budget-ms 16.667
+Optionally pass --report and --compare-report with matching run reports.
+--jobs reads a JSON array of {shader,queued_us,start_us,end_us,cache} from
+an instrumented run on the same clock. cache is hit or miss. Standard traces
+do not give shader identity. Overlap measures wall time, not causation.
+"""
+
+import argparse
+import bisect
+import json
+import math
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from run_report_summary import read_report, validate_report
+from trace_digest import load_trace
+
+
+def union_ms(spans):
+    total = 0
+    until = -math.inf
+    for start, end in sorted(spans):
+        total += max(0, end - max(until, start))
+        until = max(until, end)
+    return total / 1000
+
+
+def category(name):
+    if name.endswith((".shader_compile_and_link", ".shader_compile")):
+        return "compile"
+    if name.endswith(".pipeline_create"):
+        return "create"
+    if name in ("Shader.PrepareArtifact", "Vulkan.GraphicsPipelinePrebuild", "Vulkan.ComputePipeline"):
+        return "prepare"
+    if "wait" in name.lower() and any(word in name.lower() for word in ("shader", "pipeline")):
+        return "wait"
+    return None
+
+
+def analyze_stutter(trace, budget, jobs=(), report=None):
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("expected a positive frame budget")
+    frames = trace.frames(None)
+    starts = [row[1] for row in frames]
+    activity = defaultdict(lambda: defaultdict(list))
+    identities = defaultdict(list)
+
+    def record(start, end, kind, shader=None):
+        for i in range(max(0, bisect.bisect_right(starts, start) - 1), len(frames)):
+            _, left, right, _ = frames[i]
+            if left >= end:
+                break
+            if max(start, left) < min(end, right):
+                activity[i][kind].append((max(start, left), min(end, right)))
+                if shader is not None:
+                    identities[i].append(shader)
+
+    for tid, slices in trace.slices.items():
+        if trace.name(tid) == "gpu":
+            continue
+        for ts, dur, name, *_ in slices:
+            kind = category(name)
+            if kind:
+                record(ts, ts + dur, kind)
+    misses = Counter()
+    queue = []
+    hits = 0
+    longest = {}
+    for job in jobs:
+        key = job["shader"]
+        q, start, end = (job[k] for k in ("queued_us", "start_us", "end_us"))
+        if (not isinstance(key, str) or not key or job["cache"] not in ("hit", "miss")
+                or not all(type(x) in (int, float) and math.isfinite(x) for x in (q, start, end))
+                or not q <= start <= end):
+            raise ValueError("invalid shader job")
+        if job["cache"] == "hit":
+            hits += 1
+            continue
+        queue.extend([(q, 1), (start, -1)])
+        misses[key] += 1
+        longest[key] = max(longest.get(key, 0), (end - start) / 1000)
+        record(start, end, "job", key)
+    depth = peak = 0
+    for _, delta in sorted(queue):
+        depth += delta
+        peak = max(peak, depth)
+    slow = []
+    for i, left, right, present in frames:
+        if right - left <= budget * 1000:
+            continue
+        spans = activity.get(i, {})
+        slow.append(dict(present=present, frame_ms=(right - left) / 1000,
+                         overlap_ms=union_ms([pair for values in spans.values() for pair in values]),
+                         by_phase_ms={k: union_ms(v) for k, v in spans.items()},
+                         shader_misses=Counter(identities[i])))
+    result = dict(frames=len(frames), slow=slow, losses=trace.losses, frames_with_activity=len(activity),
+                  slow_overlap_ms=sum(row["overlap_ms"] for row in slow))
+    if jobs:
+        result.update(hit_rate=hits / len(jobs), peak_queued=peak, longest_ms=longest,
+                      repeated_misses={k: n for k, n in misses.items() if n > 1})
+    if report is not None:
+        validate_report(report)
+        if report["coverage"]["shaders"]:
+            result["run_shaders"] = {k: report["shaders"].get(k) for k in ("compiled", "failed", "cacheHits")}
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--budget-ms", type=float, default=1000 / 60)
+    for key in ("compare", "jobs", "report", "compare-report", "compare-jobs"):
+        parser.add_argument("--" + key, type=Path)
+    args = parser.parse_args()
+
+    def analyze(path, jobs, report):
+        return analyze_stutter(load_trace(path), args.budget_ms, read_report(jobs) if jobs else [],
+                               read_report(report) if report else None)
+
+    try:
+        result = {"first": analyze(args.trace, args.jobs, args.report)}
+        if args.compare:
+            result["second"] = analyze(args.compare, args.compare_jobs, args.compare_report)
+            result["slow_count_delta"] = len(result["second"]["slow"]) - len(result["first"]["slow"])
+            result["overlap_delta_ms"] = result["second"]["slow_overlap_ms"] - result["first"]["slow_overlap_ms"]
+        elif args.compare_jobs or args.compare_report:
+            parser.error("comparison inputs require --compare")
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
