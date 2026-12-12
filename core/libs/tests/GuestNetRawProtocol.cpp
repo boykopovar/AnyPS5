@@ -26,8 +26,32 @@ static void CheckProtocol(int socket, int expected) {
     }
 }
 
-int main() {
+static int CheckProtocolZero() {
+    int checked = 0;
+    for (const int family : {2, 28}) {
+        const int wildcard = sceNetSocket("raw-protocol-zero", family, 3, 0);
+        if (wildcard < 0) {
+            const int error = *sceNetErrnoLoc();
+            if (error == 1 || error == 13 || error == 43) {
+                std::fprintf(stderr, "the runner cannot create a raw socket with protocol 0 in family %d (errno %d)\n", family, error);
+                continue;
+            }
+            Require(false);
+        }
+        CheckProtocol(wildcard, 255);
+        Require(sceNetSocketClose(wildcard) == 0);
+        ++checked;
+    }
+    if (checked == 0) {
+        std::fprintf(stderr, "skipped, the runner cannot create a raw socket with protocol 0 in any family\n");
+        return 77;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
     Require(sceNetInit_nid_postfix() == 0);
+    if (argc > 1 && std::strcmp(argv[1], "protocol-zero") == 0) return CheckProtocolZero();
     const int protocol = 1;
     const int socket = sceNetSocket("raw-protocol", 2, 3, protocol);
     if (socket < 0) {
