@@ -1,8 +1,18 @@
+// Derived from icu4c/source/common/locresdata.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2): uloc_getLineOrientation below.
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/locresdata.cpp
+//
+// The upstream file's notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1997-2012, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "loclikelysubtags.h"
+#include "ulocimp.h"
 #include "unicode/uchar.h"
 #include "unicode/uloc.h"
 #include "unicode/uscript.h"
@@ -247,6 +257,38 @@ std::int32_t APS5_VABI uloc_getCharacterOrientation(const char* localeId, std::i
         return uloc_isRightToLeft(safeLocale) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
     }
     return IsRightToLeftLanguage(subtags.language) ? ULOC_LAYOUT_RTL : ULOC_LAYOUT_LTR;
+}
+
+std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status) {
+    std::int32_t incoming = 0;
+    if (!status || !CopyIn(status, incoming)) GuestFault_nid_no_patch(__func__);
+    if (incoming > 0) return ULOC_LAYOUT_UNKNOWN;
+    std::string copiedLocale;
+    if (localeId && !CopyInCString(localeId, copiedLocale)) GuestFault_nid_no_patch(__func__);
+    UErrorCode local = static_cast<UErrorCode>(incoming);
+    std::int32_t result = ULOC_LAYOUT_UNKNOWN;
+    std::int32_t resolveStatus = incoming;
+    const std::string requested = localeId ? Icu::ResolveDefaultLocaleId(copiedLocale.c_str(), &resolveStatus)
+                                           : std::string(Icu::DefaultLocaleName());
+    if (resolveStatus > 0) local = static_cast<UErrorCode>(resolveStatus);
+    std::array<char, ULOC_FULLNAME_CAPACITY + 1> canonical{};
+    if (U_SUCCESS(local)) uloc_canonicalize(requested.c_str(), canonical.data(), ULOC_FULLNAME_CAPACITY, &local);
+    if (U_SUCCESS(local)) {
+        std::int32_t length = 0;
+        const UChar* value = uloc_getTableStringWithFallback(nullptr, canonical.data(), "layout", nullptr, "lines", &length, &local);
+        if (U_SUCCESS(local) && length != 0) {
+            switch (value[0]) {
+            case u'b': result = ULOC_LAYOUT_BTT; break;
+            case u'l': result = ULOC_LAYOUT_LTR; break;
+            case u'r': result = ULOC_LAYOUT_RTL; break;
+            case u't': result = ULOC_LAYOUT_TTB; break;
+            default: local = U_INTERNAL_PROGRAM_ERROR; break;
+            }
+        }
+    }
+    const auto outgoing = static_cast<std::int32_t>(local);
+    if (outgoing != incoming && !GuestCopyOut_nid_no_patch(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(__func__);
+    return result;
 }
 
 }

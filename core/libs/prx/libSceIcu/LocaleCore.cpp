@@ -648,6 +648,13 @@ std::int32_t WriteUnconverted(std::string_view id, char* destination, std::int32
     return static_cast<std::int32_t>(remainder.size());
 }
 
+Parts DefaultParts(const std::string& id) {
+    Parts parts = Parse(Icu::DefaultLocaleName());
+    const Parts input = Parse(id.c_str());
+    if (!input.keywords.empty()) parts.keywords = input.keywords;
+    return parts;
+}
+
 }
 
 const char* Icu::DefaultLocaleName() {
@@ -658,6 +665,12 @@ std::string Icu::CanonicalLocaleName(const char* locale) {
     std::int32_t status = 0;
     const std::string id = FromLanguageTag(locale, &status);
     return status > 0 ? id : CanonicalName(Parse(id.c_str()));
+}
+
+std::string Icu::ResolveDefaultLocaleId(const char* locale, std::int32_t* status) {
+    const std::string id = FromLanguageTag(locale, status);
+    if (*status > 0 || !Icu::DefaultLocaleId(id.c_str())) return id;
+    return CanonicalName(DefaultParts(id));
 }
 
 extern "C" {
@@ -760,12 +773,7 @@ std::int32_t APS5_VABI uloc_canonicalize(const char* locale, char* result,
     if (!status || *status > 0) return 0;
     const std::string id = locale ? FromLanguageTag(locale, status) : std::string(Icu::DefaultLocaleName());
     if (*status > 0) return WriteUnconverted(id, result, capacity);
-    if (Icu::DefaultLocaleId(id.c_str())) {
-        Parts parts = Parse(Icu::DefaultLocaleName());
-        const Parts input = Parse(id.c_str());
-        if (!input.keywords.empty()) parts.keywords = input.keywords;
-        return Write(CanonicalName(parts), result, capacity, status, false);
-    }
+    if (Icu::DefaultLocaleId(id.c_str())) return Write(CanonicalName(DefaultParts(id)), result, capacity, status, false);
     return Write(CanonicalName(Parse(id.c_str())), result, capacity, status, false);
 }
 

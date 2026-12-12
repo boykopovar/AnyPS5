@@ -777,7 +777,7 @@ int APS5_VABI _ZN6icu_686Locale8IteratorD0Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EOS0__nid_postfix();
 int APS5_VABI _ZN6icu_6817StringEnumeration19ensureCharsCapacityEiR10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_LHz_plus_LvKSpC8_nid_no_patch();
-int APS5_VABI uloc_getLineOrientation_nid_postfix();
+std::int32_t APS5_VABI uloc_getLineOrientation_nid_postfix(const char* localeId, std::int32_t* status);
 int APS5_VABI _ZN6icu_6810Normalizer4initEv_nid_postfix();
 int APS5_VABI _ZNK6icu_689LocaleKey13currentLocaleERNS_6LocaleE_nid_postfix();
 int APS5_VABI _ZN6icu_686Locale8getChinaEv_nid_postfix();
