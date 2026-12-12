@@ -22,6 +22,14 @@ template<typename Entry> Entry Bridged(Entry Jsc::ApiBridge::* member, const cha
 
 }
 
+namespace Jsc {
+
+StringBuilderAppendCharacters BridgedAppendStringBuilderCharacters(const char* function) {
+    return Bridged(&ApiBridge::appendStringBuilderCharacters, function);
+}
+
+}
+
 extern "C" {
 
 void RegisterApiBridge_nid_no_patch(const Jsc::ApiBridge* bridge) {
