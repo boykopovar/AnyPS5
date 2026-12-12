@@ -121,7 +121,7 @@ int APS5_VABI sceVideoOutGetBufferLabelAddress(int handle, uintptr_t* address) t
     cfg->CheckAlive();
     if (cfg->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     const auto labels = reinterpret_cast<uintptr_t>(cfg->bufferLabels.data());
-    if (!GuestPtr<uintptr_t>(address).CopyOut(labels)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+    if (!GuestPtr<uintptr_t>(address).CopyOut(labels)) GuestFault_nid_no_patch(__func__);
     return VIDEO_OUT_BUFFER_NUM_MAX;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();

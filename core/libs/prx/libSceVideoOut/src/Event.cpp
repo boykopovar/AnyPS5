@@ -229,13 +229,9 @@ int APS5_VABI sceVideoOutGetEventData(const KernelEvent* ev, int64_t* data) {
 }
 
 int APS5_VABI sceVideoOutGetEventCount(const KernelEvent* ev) {
-    if (ev == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (ev == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     KernelEvent event{};
-    if (!GuestPtr<const KernelEvent>(ev).CopyIn(event)) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
-    }
+    if (!GuestPtr<const KernelEvent>(ev).CopyIn(event)) GuestFault_nid_no_patch(__func__);
     return static_cast<int>((static_cast<uint64_t>(event.data) >> 12u) & 0xfu);
 }
 
