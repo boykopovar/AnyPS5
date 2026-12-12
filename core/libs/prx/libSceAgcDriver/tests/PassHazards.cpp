@@ -36,8 +36,9 @@ struct Use {
     bool anyReads = false;
     bool anyWrites = false;
     Ranges writeOnly;
+    bool bindlessImageReads = false;
 
-    PassAccess View() const { return {reads, writes, images, attachments, anyReads, anyWrites, writeOnly}; }
+    PassAccess View() const { return {reads, writes, images, attachments, anyReads, anyWrites, writeOnly, bindlessImageReads}; }
 };
 
 void testRangeSet() {
@@ -143,6 +144,16 @@ void testImages() {
     null.images = {{VK_NULL_HANDLE, true}};
     null.attachments = {{VK_NULL_HANDLE, true}};
     Expect(hazards.Check(null.View(), true) == PassHazard::None, "null images are ignored");
+
+    hazards.Clear();
+    Use heapSampler;
+    heapSampler.bindlessImageReads = true;
+    hazards.Add(heapSampler.View());
+    Expect(!hazards.Empty(), "heap sampling records a pass access without an explicit image");
+    Expect(hazards.Check(sampler.View(), true) == PassHazard::None, "a read after a bindless read");
+    Expect(hazards.Check(storer.View(), true) == PassHazard::Image, "a store after a bindless read must break the pass");
+    hazards.Clear();
+    Expect(hazards.Check(storer.View(), true) == PassHazard::None, "clearing the pass removes the bindless read");
 }
 
 void testAttachments() {

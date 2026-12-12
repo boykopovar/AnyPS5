@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -10,6 +11,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
+#include "Optimization/SrtWalker.hpp"
 #include "BindlessImageAbi.hpp"
 #include "DeviceImageTableAbi.hpp"
 #include "ImageTableAbi.hpp"
@@ -98,6 +100,10 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     ShaderRecompiler::DescriptorValue descriptor;
     descriptor.dwordCount = Abi::DescriptorWords;
     std::copy_n(key.begin(), Abi::DescriptorWords, descriptor.dwords.begin());
+    if (!found->image.r128) {
+        ShaderRecompiler::SrtImageViewIdentity identity;
+        ShaderMemory::NormalizeImageView(nullptr, context.limits.maxImageArrayLayers, descriptor.dwords, identity);
+    }
     const auto match = Materializer::TryRuntimeImageMode(found->image, descriptor, found->modes);
     if (!match.mode.has_value()) {
         const auto reason = ShaderRecompiler::ImageTableAbi::PoisonReasonName(match.reason);
@@ -114,7 +120,7 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
     if (mode.dimension == ShaderRecompiler::RdnaImageDimension::Dim2DMsaa || mode.dimension == ShaderRecompiler::RdnaImageDimension::Dim2DMsaaArray) throw BindlessKeyRefusal("AGC graphics: a multisampled image read through the bindless heap is not implemented");
     if ((mode.emulatedCompare & ShaderRecompiler::EmulatedCompare::Enabled) != 0u) throw BindlessKeyRefusal("AGC graphics: comparison sampling of a color texture through the bindless heap is not implemented");
     auto state = std::make_shared<Prepared>();
-    std::copy_n(key.begin(), Abi::DescriptorWords, state->words.begin());
+    state->words = descriptor.dwords;
     if (found->image.r128) {
         state->words = R128TextureWords(state->words);
         static const bool stats = BindlessStatsRequested();
@@ -153,6 +159,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
             if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
+        } else if ((state->sampler[0] & (1u << 15u)) != 0u) {
+            throw BindlessKeyRefusal("AGC graphics: an unnormalized direct sampler is unsupported on the bindless heap");
         }
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
     }

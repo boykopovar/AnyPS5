@@ -36,6 +36,10 @@ VKAPI_ATTR VkResult VKAPI_CALL AllocateSets(VkDevice, const VkDescriptorSetAlloc
 
 VKAPI_ATTR void VKAPI_CALL UpdateSets(VkDevice, std::uint32_t, const VkWriteDescriptorSet*, std::uint32_t, const VkCopyDescriptorSet*) {}
 
+VKAPI_ATTR void VKAPI_CALL LayoutSupport(VkDevice, const VkDescriptorSetLayoutCreateInfo*, VkDescriptorSetLayoutSupport* support) {
+    support->supported = VK_TRUE;
+}
+
 VKAPI_ATTR void VKAPI_CALL DestroyPool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
 
 VKAPI_ATTR void VKAPI_CALL DestroySampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
@@ -48,6 +52,7 @@ PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice, const char* name) {
     if (std::strcmp(name, "vkCreateDescriptorSetLayout") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CreateLayout);
     if (std::strcmp(name, "vkAllocateDescriptorSets") == 0) return reinterpret_cast<PFN_vkVoidFunction>(AllocateSets);
     if (std::strcmp(name, "vkUpdateDescriptorSets") == 0) return reinterpret_cast<PFN_vkVoidFunction>(UpdateSets);
+    if (std::strcmp(name, "vkGetDescriptorSetLayoutSupport") == 0) return reinterpret_cast<PFN_vkVoidFunction>(LayoutSupport);
     if (std::strcmp(name, "vkDestroyDescriptorPool") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroyPool);
     if (std::strcmp(name, "vkDestroySampler") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroySampler);
     if (std::strcmp(name, "vkDestroyDescriptorSetLayout") == 0) return reinterpret_cast<PFN_vkVoidFunction>(DestroyLayout);
@@ -117,10 +122,12 @@ void CheckViewMessage(const Context& context) {
     try {
         heap.Layout(DescriptorHeap::MaxViews + 1u);
     } catch (const std::runtime_error& error) {
-        Require(std::strcmp(error.what(), "AGC graphics: the descriptor heap has a view for every one of 16 stage combinations") == 0, error.what());
+        char expected[128];
+        std::snprintf(expected, sizeof(expected), "AGC graphics: the descriptor heap has a view for every one of %u stage combinations", static_cast<unsigned>(DescriptorHeap::MaxViews));
+        Require(std::strcmp(error.what(), expected) == 0, error.what());
         return;
     }
-    Require(false, "a seventeenth descriptor heap view must be refused");
+    Require(false, "a descriptor heap view past MaxViews must be refused");
 }
 
 }

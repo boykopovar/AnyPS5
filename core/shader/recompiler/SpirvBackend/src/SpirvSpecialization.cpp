@@ -738,7 +738,11 @@ private:
                 if (const auto selector = value(terminal.at(1))) {
                     target = terminal.at(2);
                     if ((terminal.size() - 3u) % 2u != 0u) throw std::runtime_error("invalid prepared 32-bit switch");
-                    for (std::size_t index = 3; index < terminal.size(); index += 2u) if (terminal[index] == *selector) target = terminal[index + 1u];
+                    const auto type = types.at(resultTypes.at(terminal.at(1)));
+                    const auto mask = type.width < 32u ? (1u << type.width) - 1u : ~0u;
+                    for (std::size_t index = 3; index < terminal.size(); index += 2u) {
+                        if ((terminal[index] & mask) == (*selector & mask)) target = terminal[index + 1u];
+                    }
                 }
             }
             if (target != 0u) {
