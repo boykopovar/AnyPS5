@@ -4200,6 +4200,7 @@ struct HiZPatchCounters {
     std::atomic<std::uint64_t> bindUnexpressed{0};
     std::atomic<std::uint64_t> bindStoreRefused{0};
     std::atomic<std::uint64_t> bindSwitchedOff{0};
+    std::atomic<std::uint64_t> bindSettled{0};
     std::atomic<std::uint64_t> bindNative{0};
     std::atomic<std::uint32_t> bindExamples{0};
     std::atomic<std::int64_t> lastReport{0};
@@ -4239,7 +4240,7 @@ void reportHiZPatches() {
             ranges += text;
         }
     }
-    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused, %llu not taken because APS5_NO_HTILE_HIZ_AFTER_STATE is set; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindSwitchedOff), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused, %llu not taken because APS5_NO_HTILE_HIZ_AFTER_STATE is set, %llu after every write over it had finished on the GPU; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindSwitchedOff), count(counters.bindSettled), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
 }
 
 void noteHiZPatchRange(const HtileClearedHiZPatch& patch) {
@@ -4289,6 +4290,9 @@ void noteHiZBindRead(const Recorder& recorder, const DepthTarget& target, std::s
     } else if (write->clear.fromHiZPatch && RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) {
         counters.bindSwitchedOff.fetch_add(1u, std::memory_order_relaxed);
         reason = "APS5_NO_HTILE_HIZ_AFTER_STATE is set";
+    } else if (write->clear.fromHiZPatch && recorder.PendingWriteSettled(target.htileAddress, bytes)) {
+        counters.bindSettled.fetch_add(1u, std::memory_order_relaxed);
+        reason = "every write over the HTILE had finished on the GPU";
     } else if (storeRefused) {
         counters.bindStoreRefused.fetch_add(1u, std::memory_order_relaxed);
         reason = "the GPU store of the expanded words was refused";
@@ -4326,7 +4330,7 @@ std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std:
     for (const auto& write : htileMasks()) {
         if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= address && write.clear.address + write.clear.bytes >= address + bytes) clear = write.clear;
     }
-    if (clear.has_value() && clear->fromHiZPatch && RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) return std::nullopt;
+    if (clear.has_value() && clear->fromHiZPatch && (RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState) || recorder.PendingWriteSettled(address, bytes))) return std::nullopt;
     return clear;
 }
 
@@ -5827,6 +5831,7 @@ HtileHiZPatchStatistics HtileHiZPatchCounts() {
     statistics.bindUnexpressed = counters.bindUnexpressed.load();
     statistics.bindStoreRefused = counters.bindStoreRefused.load();
     statistics.bindSwitchedOff = counters.bindSwitchedOff.load();
+    statistics.bindSettled = counters.bindSettled.load();
     statistics.bindNative = counters.bindNative.load();
     return statistics;
 }

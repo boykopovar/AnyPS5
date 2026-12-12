@@ -36,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 #include <mutex>
 #ifdef _WIN32
@@ -1619,7 +1621,8 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         return outcome;
     };
     enum class Current { Cleared, Mixed, Expanded };
-    enum class Twist { None, FillBetween, HalfPatch, FillAfter };
+    enum class Twist { None, FillBetween, HalfPatch, FillAfter, CpuStoreAfterFinish };
+    constexpr std::uint32_t CpuWord = 0x8000000fu;
     const auto current = [&](Current words, Twist twist) {
         Block depth(BlockBytes);
         Block htile(BlockBytes);
@@ -1642,6 +1645,24 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
         if (twist == Twist::FillAfter) {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
             Require(device.FillBuffer(htile.Address(), 4096u, std::array<std::uint32_t, 4>{}), "the HTILE fill after the Hi-Z patch was not recorded on the GPU");
+        }
+        if (twist == Twist::CpuStoreAfterFinish) {
+            bool settled = false;
+            {
+                std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                auto* recorder = Recorder::Active();
+                Require(recorder != nullptr, "the HTILE Hi-Z patch fixture has no active recorder");
+                recorder->Submit();
+            }
+            for (int attempt = 0; attempt < 10000 && !settled; ++attempt) {
+                {
+                    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+                    settled = Recorder::Active()->PendingWriteSettled(htile.Address(), bytes);
+                }
+                if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Require(settled, "the HTILE Hi-Z patch's batch did not finish on the GPU within 10 s");
+            for (std::uint32_t index = 0; index < bytes / 4u; ++index) htileWords[index] = CpuWord;
         }
         const auto waits = Recorder::ThreadHookWaits();
         const auto taken = HtileHiZPatchCounts().taken;
@@ -1667,6 +1688,10 @@ int HtileHiZPatchAfterClear(AgcDriver::VulkanDevice& device) {
     const auto uncovered = HtileHiZPatchCounts();
     const auto newer = current(Current::Expanded, Twist::FillAfter);
     const auto counts = HtileHiZPatchCounts();
+    const auto cpuStored = current(Current::Cleared, Twist::CpuStoreAfterFinish);
+    const auto cpuCounts = HtileHiZPatchCounts();
+    std::printf("the CPU stored expanded words after the Hi-Z patch's batch finished: known=%d took=%d cleared=%d first=0x%08x, binds refused after every write had finished %llu\n", cpuStored.known, cpuStored.took, cpuStored.cleared, cpuStored.first, static_cast<unsigned long long>(cpuCounts.bindSettled - counts.bindSettled));
+    Require(cpuStored.known && !cpuStored.took && !cpuStored.cleared && cpuStored.first == CpuWord && cpuCounts.bindSettled == counts.bindSettled + 1u, "a depth bind took an HTILE Hi-Z after-state after the patch's batch had finished and the CPU stored expanded words over the HTILE, or did not name that refusal");
     const auto switched = [&](bool beforePatch) {
         Block depth(BlockBytes);
         Block htile(BlockBytes);
