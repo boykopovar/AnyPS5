@@ -177,9 +177,12 @@ int main() {
     Require(roPage.IsIntact(sizeof(std::uint64_t)));
     auto* exactAvOut = span.ExactEnd<std::uint64_t>();
     *exactAvOut = 0;
-    std::memcpy(exactEvent, validEvent, 12);
-    Require(sceContentSearchGetContentIdByAvContentCreatedEvent(exactEvent, exactAvOut) == 0);
+    Require(sceContentSearchGetContentIdByAvContentCreatedEvent(validEvent, exactAvOut) == 0);
     Require(*exactAvOut == 0x1122334455667788u);
+    avContentId = 0;
+    std::memcpy(exactEvent, validEvent, 12);
+    Require(sceContentSearchGetContentIdByAvContentCreatedEvent(exactEvent, &avContentId) == 0);
+    Require(avContentId == 0x1122334455667788u);
 
     ContentSearchColumnValue photo{8, 1};
     ContentSearchContentColumn column{3, 0, &photo, 2};
@@ -218,16 +221,16 @@ int main() {
     Require(sceContentSearchGetNumOfContent(reinterpret_cast<const ContentSearchContentColumnSet*>(span.Guard()), 1, &count, &updateId) == kErrInvalidArgument);
     Require(sceContentSearchGetNumOfContent(span.Straddle<ContentSearchContentColumnSet>(), 1, &count, &updateId) == kErrInvalidArgument);
     auto* twoElementSets = reinterpret_cast<ContentSearchContentColumnSet*>(span.Guard() - sizeof(ContentSearchContentColumnSet) - 4);
-    twoElementSets[0] = columnSet;
+    std::memcpy(twoElementSets, &columnSet, sizeof(columnSet));
     Require(sceContentSearchGetNumOfContent(twoElementSets, 2, &count, &updateId) == kErrInvalidArgument);
 
     auto* twoCols = reinterpret_cast<ContentSearchContentColumn*>(span.Guard() - sizeof(ContentSearchContentColumn) - 4);
-    twoCols[0] = column;
+    std::memcpy(twoCols, &column, sizeof(column));
     ContentSearchContentColumnSet twoColsSet{twoCols, 2, 2};
     Require(sceContentSearchGetTotalContentSize(&twoColsSet, 1, &size, &updateId) == kErrInvalidArgument);
 
     auto* twoOrders = reinterpret_cast<ContentSearchContentOrderByCondition*>(span.Guard() - sizeof(ContentSearchContentOrderByCondition) - 4);
-    twoOrders[0] = orderBy;
+    std::memcpy(twoOrders, &orderBy, sizeof(orderBy));
     Require(sceContentSearchSearchContent(&columnSet, 1, twoOrders, 2, 0, 1, &count, infos, &updateId) == kErrInvalidArgument);
     Require(sceContentSearchGetNumOfApplication(&columnSet, 1, twoOrders, 2, &count, &updateId) == kErrInvalidArgument);
 
