@@ -401,6 +401,8 @@ public:
     static void SetFlushSelectedHookForTest(void (*hook)());
     static void SetFlushingHookForTest(void (*hook)());
     static void SetPendingHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetFlushingRangeHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
+    static void SetFlushingCheckHookForTest(void (*hook)(std::uint64_t address, std::size_t bytes));
     static constexpr std::uint64_t SmallStoreBytes = 64 * 1024;
     static constexpr std::uint64_t OccasionalStoreBytes = 1024 * 1024;
     static constexpr std::uint64_t OccasionalWriteFlips = 8;
@@ -894,6 +896,8 @@ private:
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
+    void listPending();
+    void returnSlot();
     // Pending images whose surface shares one of the 64 KiB write-stamp blocks firstBlock..lastBlock
     // (the span a write-back stamps) without overlapping this one: the tracked layer of theirs
     // holding the shared block, when its memory is unchanged since its generation (see writeBack),
@@ -1083,6 +1087,7 @@ private:
     std::uint32_t allowedViewFormatCount = 0;
     // Results are on the GPU only (guarded by the pending-write registry lock).
     bool dirty = false;
+    bool holdsSlot = false;
     bool drawnListed = false;
     mutable std::atomic<bool> readTrapped{false};
     mutable std::uint64_t readTrapGeneration = 0;
