@@ -34,6 +34,11 @@ the last 40 matches. Raise `--limit` to inspect earlier events, such as the mapp
 records, not confirmation that each attempted operation succeeded; no matching event does not prove the address was
 unmapped.
 
+Use the guest virtual address for `--address`. For example, in `[memory] map direct 0x100000000+0x4000 phys=0x8000`,
+`--address 0x100000010` finds the mapping. The `phys=0x8000` field identifies its backing in direct memory.
+The query ignores `allocate physical` and `release physical` records. To follow that backing, look for those
+records in the original log and check which physical ranges contain the offset.
+
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
 from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
 `address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
