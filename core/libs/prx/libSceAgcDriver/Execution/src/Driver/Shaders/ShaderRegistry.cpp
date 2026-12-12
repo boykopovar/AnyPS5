@@ -2785,7 +2785,7 @@ std::uint64_t RegistrationPrepareCommitBudgetBytes() {
 
 bool RegistrationPrepareWithinMemoryBudget() {
     const auto privateBytes = ReadProcessPrivateBytes();
-    return !privateBytes || RegistrationPreparationAllowed(RegistrationPreparationHeldBytes(*privateBytes, ShaderRecompiler::ShaderDiskCache::MappedBytes()), RegistrationPrepareCommitBudgetBytes());
+    return !privateBytes || RegistrationPreparationAllowed(*privateBytes, RegistrationPrepareCommitBudgetBytes());
 }
 
 void LogRegistrationPrepareDeferred() {
