@@ -1,5 +1,6 @@
 #if defined(__linux__) && defined(__x86_64__)
 #include "prx/libc/include/CallTrace.hpp"
+#include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/FailureReport.hpp"
@@ -39,11 +40,21 @@ struct Mapping {
 };
 
 struct sigaction g_previous[std::size(FatalSignals)]{};
+std::atomic<bool> g_oneShotClaimed[std::size(FatalSignals)]{};
 Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
+bool g_clwbTrace = false;
+std::atomic<unsigned long long> g_clwbEmulated{0};
+std::atomic<std::uint64_t> g_clwbTraceSeen[128]{};
+std::atomic<bool> g_clwbTraceFull{false};
+
+bool IsEnvironmentSet(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
 
 class ReportLine {
 public:
@@ -175,6 +186,50 @@ bool ReadMemory(std::uint64_t address, void* destination, std::size_t bytes) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(bytes);
 }
 
+void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    bool recorded = false;
+    for (auto& slot : g_clwbTraceSeen) {
+        std::uint64_t seen = slot.load(std::memory_order_acquire);
+        if (seen == rip) return;
+        if (seen == 0 && slot.compare_exchange_strong(seen, rip, std::memory_order_acq_rel)) {
+            recorded = true;
+            break;
+        }
+        if (seen == rip) return;
+    }
+    if (!recorded) {
+        if (!g_clwbTraceFull.exchange(true, std::memory_order_acq_rel)) {
+            ReportLine line;
+            line.Text("[clwb] trace table full; suppressing further new rips").Write();
+        }
+        return;
+    }
+    ReportLine line;
+    line.Text("[clwb] #").Decimal(count).Text(" clwb (").Decimal(size).Text(" bytes) at ").Hex(rip, 16).Write();
+}
+
+bool HandleClwb(int signal, void* context) {
+    if (signal != SIGILL || context == nullptr) return false;
+    const int savedErrno = errno;
+    auto* ucontext = static_cast<ucontext_t*>(context);
+    const auto rip = static_cast<std::uint64_t>(ucontext->uc_mcontext.gregs[REG_RIP]);
+    std::uint8_t bytes[clwb::kMaxInstructionSize];
+    std::size_t available = sizeof(bytes);
+    while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+    std::uint64_t nextRip = rip;
+    std::size_t size = 0;
+    const bool emulated = clwb::EmulateRip(bytes, available, nextRip, &size);
+    if (!emulated) {
+        errno = savedErrno;
+        return false;
+    }
+    ucontext->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+    const auto count = ++g_clwbEmulated;
+    if (g_clwbTrace) TraceClwb(rip, size, count);
+    errno = savedErrno;
+    return true;
+}
+
 bool ReadWord(std::uint64_t address, std::uint64_t& value) {
     return ReadMemory(address, &value, sizeof(value));
 }
@@ -245,10 +300,11 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
     DescribeAddress(line, rip);
     line.Write();
     if (signal == SIGILL) {
-        std::uint8_t bytes[8];
+        std::uint8_t bytes[clwb::kMaxInstructionSize];
         std::size_t available = sizeof(bytes);
         while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) line.Text("  ").Text(name).Text(" is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time").Write();
+        else if (clwb::InstructionLength(bytes, available) != 0) line.Text("  CLWB is a cache-line write-back instruction this CPU lacks").Write();
     }
     if (signal == SIGSEGV && info->si_code == SI_KERNEL && registers[REG_TRAPNO] == 13) {
         std::uint8_t trap[2];
@@ -293,6 +349,7 @@ void ReportCallTrace() {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
+    if (HandleClwb(signal, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
@@ -305,7 +362,14 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     errno = savedErrno;
     std::size_t slot = 0;
     while (slot < std::size(FatalSignals) && FatalSignals[slot] != signal) ++slot;
-    const struct sigaction& previous = g_previous[slot];
+    struct sigaction previous = g_previous[slot];
+    if ((previous.sa_flags & SA_RESETHAND) != 0) {
+        struct sigaction reset{};
+        reset.sa_handler = SIG_DFL;
+        sigemptyset(&reset.sa_mask);
+        if (g_oneShotClaimed[slot].exchange(true, std::memory_order_acq_rel)) previous = reset;
+        else sigaction(signal, &reset, nullptr);
+    }
     if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
         previous.sa_sigaction(signal, info, context);
         return;
@@ -522,6 +586,7 @@ void StartHangWatchdog() {
 }
 
 const bool g_installed = [] {
+    g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     stack_t alternate{};
     if (sigaltstack(nullptr, &alternate) != 0) {
         constexpr char message[] = "[libc] crash report: cannot query alternate signal stack\n";
@@ -544,7 +609,7 @@ const bool g_installed = [] {
         if (previous.sa_handler == SIG_IGN) continue;
         struct sigaction action{};
         action.sa_sigaction = OnFatalSignal;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER | SA_RESETHAND));
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER));
         action.sa_mask = previous.sa_mask;
         if (sigaction(FatalSignals[slot], &action, nullptr) != 0) {
             constexpr char message[] = "[libc] crash report: cannot install signal handler\n";

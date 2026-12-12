@@ -325,6 +325,24 @@ void ChunkedReverseSearch() {
     });
 }
 
+void ReverseSearchAtPageBoundary() {
+    GuestStorage storage;
+    auto* readable = storage.At(GuestStorage::Page);
+    auto* text = storage.At(GuestStorage::Page - sizeof(char16_t));
+    readable[0] = u'y';
+    readable[1] = u'x';
+    storage.Protect(0, 0);
+
+    Require(u_memrchr32_nid_postfix(text, u'x', 3) == readable + 1);
+    Require(u_memrchr32_nid_postfix(text, u'y', 3) == readable);
+    Throws([&] { u_memrchr32_nid_postfix(text, u'z', 3); });
+
+    readable[0] = 0xdc00;
+    Require(u_memrchr32_nid_postfix(text, 0x10001, 2) == nullptr);
+    Throws([&] { u_memrchr32_nid_postfix(text, 0x10000, 2); });
+    Throws([&] { u_memrchr32_nid_postfix(text, 0xdc00, 2); });
+}
+
 void IndependentState() {
     const auto tokenize = [](char16_t separator) {
         for (unsigned iteration = 0; iteration < 1000; ++iteration) {
@@ -354,5 +372,6 @@ int main() {
     ReadOnlyGuestTokens();
     InaccessibleGuestText();
     ChunkedReverseSearch();
+    ReverseSearchAtPageBoundary();
     IndependentState();
 }

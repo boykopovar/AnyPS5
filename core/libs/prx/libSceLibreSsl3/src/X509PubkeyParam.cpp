@@ -23,7 +23,7 @@ T CopyInPreservingErrno(const void* guest, const char* caller) {
     PreservedErrno guard;
     T value{};
     if (!GuestCopyIn_nid_no_patch(&value, guest, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     return value;
 }
 
@@ -32,14 +32,14 @@ void EnsureWritablePreservingErrno(T* guest, const char* caller) {
     PreservedErrno guard;
     const GuestArena::HostWrite write(guest, sizeof(*guest));
     if (!write.Open() || !GuestWritable_nid_no_patch(guest, sizeof(*guest)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 template <typename T>
 void CopyOutPreservingErrno(T* guest, const T& value, const char* caller) {
     PreservedErrno guard;
     if (!GuestCopyOut_nid_no_patch(guest, &value, sizeof(value)))
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
 }
 
 LibreSsl3X509Pubkey CopyCheckedPubkey(const void* pub, const char* function) {

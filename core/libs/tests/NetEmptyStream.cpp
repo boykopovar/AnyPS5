@@ -111,6 +111,8 @@ void Check(std::string_view api, std::string_view mode) {
         return;
     }
     if (mode == "queued" || datagram) pair.Send();
+    char peeked = 0;
+    if (datagram) Require(sceNetRecv(pair.receiver, &peeked, 1, 2) == 1 && peeked == 'x', "queued datagram did not arrive");
     if (mode == "nonblocking") SetOption(pair.receiver, 0x1200, 1);
     const int flags = mode == "dontwait" ? 0x80 : mode == "peek" ? 0x82 : 0;
     auto pending = std::async(std::launch::async, [&] { return Receive(api, pair.receiver, flags, mode == "nullbuf", datagram); });
