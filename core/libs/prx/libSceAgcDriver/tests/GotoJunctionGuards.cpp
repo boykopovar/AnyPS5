@@ -242,6 +242,150 @@ void CheckDeepJunctionChain() {
     require(replaced != 0u && use.Argument(0)->Resolve() == &base, "a junction Phi below 48 chained junctions was not narrowed to the value that entered the first one");
 }
 
+enum class Guard { Constant, Runtime, And, OrNot, Select, ReachedAround };
+
+void CheckDescriptorPhiBehindGuard(Guard kind) {
+    Graph graph;
+    MakeBlocks(graph, 8u);
+    IrBlock* first = graph.blocks[1];
+    IrBlock* second = graph.blocks[2];
+    IrBlock* skipped = graph.blocks[3];
+    IrBlock* junction = graph.blocks[4];
+    IrBlock* below = graph.blocks[5];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*graph.blocks[0]);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& outer = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(8u)});
+    auto& inner = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& runtimeGuard = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(24u)});
+    auto& firstValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& secondValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(2u)});
+    auto& staleValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    BranchIf(graph, 0u, outer, 1u, 7u);
+    BranchIf(graph, 7u, inner, 2u, 3u);
+    Branch(graph, 1u, 4u);
+    Branch(graph, 2u, 4u);
+    Branch(graph, 3u, 4u);
+    auto& guard = Phi(builder, *junction, IrType::Bool, {{first, &yes}, {second, &yes}, {skipped, kind == Guard::Runtime ? &runtimeGuard : &no}});
+    auto& dword = Phi(builder, *junction, IrType::U32, {{first, &firstValue}, {second, &secondValue}, {skipped, &staleValue}});
+    builder.SetInsertionPoint(*junction);
+    IrValue* condition = &guard;
+    if (kind == Guard::And) condition = &builder.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&runtimeGuard, &guard});
+    if (kind == Guard::OrNot) {
+        auto& skippedGuard = builder.Emit(IrOpcode::LogicalNot, IrType::Bool, {&guard});
+        auto& either = builder.Emit(IrOpcode::LogicalOr, IrType::Bool, {&skippedGuard, &runtimeGuard});
+        condition = &builder.Emit(IrOpcode::LogicalNot, IrType::Bool, {&either});
+    }
+    if (kind == Guard::Select) condition = &builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&guard, &runtimeGuard, &no});
+    BranchIf(graph, 4u, *condition, 5u, 6u);
+    if (kind == Guard::ReachedAround) Branch(graph, 6u, 5u);
+    builder.SetInsertionPoint(*below);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    const IrValue* narrowed = image.Argument(0)->Resolve();
+    if (kind == Guard::Runtime) {
+        require(narrowed == &dword, "a descriptor Phi arm whose goto guard is not a constant was dropped");
+        return;
+    }
+    if (kind == Guard::ReachedAround) {
+        require(narrowed == &dword, "a descriptor Phi arm whose goto guard is constant false was dropped although the false branch also reaches the use");
+        return;
+    }
+    require(narrowed != &dword && narrowed->IsPhi() && narrowed->Parent() == junction && narrowed->ArgumentCount() == 3u, "a descriptor Phi arm whose goto guard is constant false was kept below the true branch");
+    for (std::size_t index = 0; index < 3u; ++index) {
+        const IrValue* arm = narrowed->Argument(index)->Resolve();
+        const IrBlock* from = narrowed->PhiBlock(index);
+        if (from == skipped) require(!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32, "the skipped arm of a descriptor Phi below its goto guard is not undefined");
+        else require(arm == (from == first ? &firstValue : &secondValue), "a live arm of a descriptor Phi below its goto guard changed");
+    }
+}
+
+void CheckLoopHeaderDescriptorGuard(bool selfLoop) {
+    Graph graph;
+    MakeBlocks(graph, 6u);
+    IrBlock* entry = graph.blocks[0];
+    IrBlock* header = graph.blocks[1];
+    IrBlock* use = graph.blocks[2];
+    IrBlock* latch = graph.blocks[4];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& staleValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& leave = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    Branch(graph, 0u, 1u);
+    auto& guard = Phi(builder, *header, IrType::Bool, {{entry, &no}});
+    auto& dword = Phi(builder, *header, IrType::U32, {{entry, &staleValue}});
+    BranchIf(graph, 1u, guard, 2u, 3u);
+    builder.SetInsertionPoint(*use);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Branch(graph, 2u, 4u);
+    Branch(graph, 3u, 4u);
+    builder.SetInsertionPoint(*latch);
+    auto& freshValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    BranchIf(graph, 4u, leave, 5u, 1u);
+    guard.AddPhiOperand(latch, &yes);
+    IrValue& carried = selfLoop ? dword : freshValue;
+    dword.AddPhiOperand(latch, &carried);
+    const auto replaced = Refine(graph);
+    const IrValue* narrowed = image.Argument(0)->Resolve();
+    require(narrowed != &dword && narrowed->IsPhi() && narrowed->Parent() == header && narrowed->ArgumentCount() == 2u, "a loop-header descriptor Phi whose entry guard is constant false was kept in the guarded block");
+    for (std::size_t index = 0; index < 2u; ++index) {
+        const IrValue* arm = narrowed->Argument(index)->Resolve();
+        if (narrowed->PhiBlock(index) == entry) require(!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32, "the entry arm of a loop-header descriptor Phi behind a false guard is not undefined");
+        else require(arm == &carried, "the latch arm of a loop-header descriptor Phi changed");
+    }
+    std::size_t phis = 0;
+    for (const IrValue* inst : header->Instructions()) phis += inst->IsPhi() ? 1u : 0u;
+    require(replaced == 1u && phis == 3u, "refining a loop-header descriptor Phi took " + std::to_string(replaced) + " replacements and left " + std::to_string(phis) + " Phis in the header, expected 1 and 3");
+}
+
+void CheckLoopExitDescriptorGuard(bool header) {
+    Graph graph;
+    MakeBlocks(graph, 8u);
+    IrBlock* entry = graph.blocks[0];
+    IrBlock* first = graph.blocks[1];
+    IrBlock* skipped = graph.blocks[2];
+    IrBlock* junction = graph.blocks[3];
+    IrBlock* merge = graph.blocks[7];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& split = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& freshValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& staleValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    BranchIf(graph, 0u, split, 1u, 2u);
+    Branch(graph, 1u, 3u);
+    Branch(graph, 2u, 3u);
+    auto& guard = Phi(builder, *junction, IrType::Bool, {{first, &yes}, {skipped, &no}});
+    auto& dword = Phi(builder, *junction, IrType::U32, {{first, &freshValue}, {skipped, &staleValue}});
+    Branch(graph, 3u, 4u);
+    if (header) {
+        BranchIf(graph, 4u, guard, 7u, 5u);
+        Branch(graph, 5u, 6u);
+    } else {
+        Branch(graph, 4u, 5u);
+        BranchIf(graph, 5u, guard, 7u, 6u);
+    }
+    Branch(graph, 6u, 4u);
+    auto& loop = graph.program.Metadata().blockInfo[4].terminator;
+    loop.loopHeader = true;
+    loop.mergeBlock = 7u;
+    loop.continueBlock = 6u;
+    builder.SetInsertionPoint(*merge);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    require(image.Argument(0)->Resolve() == &dword, "a descriptor Phi arm used past a loop was dropped although the loop guard can take the loop exit");
+}
+
 }
 
 int main() {
@@ -253,6 +397,16 @@ int main() {
         {"junction rerun before the use", CheckJunctionRerunBeforeUse},
         {"loop header inner junction", CheckLoopHeaderInnerJunction},
         {"deep junction chain", CheckDeepJunctionChain},
+        {"descriptor Phi behind a constant guard", [] { CheckDescriptorPhiBehindGuard(Guard::Constant); }},
+        {"descriptor Phi behind a runtime guard", [] { CheckDescriptorPhiBehindGuard(Guard::Runtime); }},
+        {"descriptor Phi behind a guard and a runtime value", [] { CheckDescriptorPhiBehindGuard(Guard::And); }},
+        {"descriptor Phi behind a negated guard disjunction", [] { CheckDescriptorPhiBehindGuard(Guard::OrNot); }},
+        {"descriptor Phi behind a guard select", [] { CheckDescriptorPhiBehindGuard(Guard::Select); }},
+        {"descriptor Phi whose false guard still reaches the use", [] { CheckDescriptorPhiBehindGuard(Guard::ReachedAround); }},
+        {"loop-header descriptor Phi behind a guard", [] { CheckLoopHeaderDescriptorGuard(false); }},
+        {"self-looping descriptor Phi behind a guard", [] { CheckLoopHeaderDescriptorGuard(true); }},
+        {"descriptor Phi used past a loop-header exit", [] { CheckLoopExitDescriptorGuard(true); }},
+        {"descriptor Phi used past a loop-body exit", [] { CheckLoopExitDescriptorGuard(false); }},
     };
     int failures = 0;
     for (const auto& [name, check] : checks) {
