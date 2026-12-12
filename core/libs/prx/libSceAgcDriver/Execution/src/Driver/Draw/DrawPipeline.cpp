@@ -138,7 +138,9 @@ bool DrawFinisher::Overlap() {
 
 bool DrawFinisher::PendingOverlaps(std::uint64_t begin, std::uint64_t end) {
     if (!Busy() || !DrawThreadFlag(FinisherProducerBit)) return false;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     for (const auto& held : pending) {
         if (held.unknown) return true;
         for (const auto& [first, last] : held.writes) {
@@ -726,6 +728,8 @@ void DrawPipeline::ReleaseRetired() {
 }
 
 void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     drainRequests[std::min<std::uint32_t>(opcode, 0x100)].fetch_add(1, std::memory_order_relaxed);
     reasonRequests[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();
@@ -931,7 +935,9 @@ bool DrawPipeline::OverlapsAny(std::span<const std::pair<std::uint64_t, std::uin
 bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
     const auto end = address + bytes;
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
-    std::lock_guard lock(mutex);
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::PendingWrite);
     for (const auto& [range, count] : queuedWrites) {
         if (address < range.second && range.first < end) return true;
     }

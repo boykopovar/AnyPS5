@@ -685,6 +685,19 @@ ctest --test-dir build/register-context --output-on-failure
 On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build also registers these tests. Apple silicon runs the x86-64 tests through Rosetta. They cover the unwinder's register transfer, not the complete macOS runtime or guest exception handling.
 
 
+## Offline compute pipeline warming
+
+Build `agc_pipeline_warm` in the full build and pass the shader cache root used when recording the pipeline journal.
+
+```sh
+cmake --build build --target agc_pipeline_warm
+build/core/libs/prx/libSceAgcDriver/agc_pipeline_warm --cache-root /path/to/cache
+```
+
+Use the same GPU, shader cache key and runtime switches used to record the journal. Set `--dry-run` to list the compute recipes without compiling, or `--probe` to ask the Vulkan driver which recipes require compilation. On Windows, prepend `build/core/libs/libs/unpatched` to `PATH` before launching `agc_pipeline_warm.exe`.
+
+The tool reserves host memory before launching, cancels remaining work when available memory drops below the stop threshold and terminates if memory drops below the kill threshold. On macOS, the tool checks its physical memory footprint before warming and the watchdog samples it every 200 ms. The tool terminates if a sample exceeds `--memory-cap-mib`. On Windows the cap is the memory limit of the tool's job object, so `--no-job` runs without a cap and refuses `--memory-cap-mib`. `--help` lists the limits, worker count and exit codes. Run the tool while the workload that uses the cache is stopped.
+
 ## Build inspection tools
 
 - `tools/compile_database_inventory.py <database>` groups the raw records of a saved compilation database without invoking a compiler or build tool.

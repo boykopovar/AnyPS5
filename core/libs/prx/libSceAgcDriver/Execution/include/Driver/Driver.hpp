@@ -73,6 +73,9 @@ public:
     void WaitIdle();
     std::uint64_t DispatchesAdoptedAhead() const;
     std::uint64_t DispatchesRejectedAhead() const;
+    static SkippedDispatchPrebuilds SkippedPrebuildCounts();
+    static bool AwaitSkippedPrebuilds(std::chrono::milliseconds limit);
+    static void SetSkippedPrebuildHook(void (*hook)(std::uint32_t stage));
     void SetAheadAdoptHook(void (*hook)());
     void CheckFailure();
     bool Failed() const;
@@ -329,6 +332,11 @@ private:
     enum class IndirectDispatchResult { DispatchPath, SkippedEmpty };
     IndirectDispatchResult dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission);
     void stopOverLimit(QueueState& queue, const std::array<std::uint32_t, 5>& counts, std::uint64_t arguments, const Submission& submission);
+    void prebuildSkippedDispatch(const QueueState& queue, std::uint32_t initiator, const Submission& submission);
+    static void CloseSkippedPrebuilds();
+    static ShaderMemory::PendingWrite prebuildPendingWrite(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
+    static std::uint64_t dispatchKey(std::uint64_t address, std::uint32_t initiator, const std::array<std::uint32_t, 3>& partialThreads, std::span<const std::uint32_t> userData, const Registers& shader, bool windowSelects, bool splitWaveGroups);
+    static std::uint64_t mixDispatchKey(std::uint64_t key, std::uint64_t value);
     enum class AheadArguments { None, Matched, Differed };
     struct IndirectSource {
         std::uint64_t arguments = 0;

@@ -2945,16 +2945,34 @@ std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(cons
     return PreparedShaderInvocation(request, handle);
 }
 
-std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime) const {
+std::shared_ptr<const ResourceCapture> PreparedShaderInvocation::Capture(const SrtRuntime& runtime, bool readyOnly) const {
     return retryWithoutNanSpeculation(request, [&] {
         throwInjectedNanFailure(request);
         auto capture = std::make_shared<ResourceCapture>();
         capture->source = handle->source;
-        capture->plan = acquirePlan(request, handle->source, true, handle.get());
-        trimResourcePlansOverBudget();
+        if (readyOnly) {
+            std::unique_lock lock(handle->source->mutex, std::try_to_lock);
+            if (!lock.owns_lock() || handle->source->plan == nullptr) return std::shared_ptr<ResourceCapture>{};
+            handle->source->runtimeCaptured = true;
+            handle->source->planUsed = resourcePlans().clock.fetch_add(1, std::memory_order_relaxed) + 1u;
+            capture->plan = handle->source->plan;
+        } else {
+            capture->plan = acquirePlan(request, handle->source, true, handle.get());
+            trimResourcePlansOverBudget();
+        }
         materializeCapture(*capture, runtime, BindlessLowering(request));
         return capture;
     });
+}
+
+bool PreparedShaderInvocation::PlanReleased() const {
+    std::unique_lock lock(handle->source->mutex, std::try_to_lock);
+    return lock.owns_lock() && handle->source->plan == nullptr;
+}
+
+void PreparedShaderInvocation::LoadPlan() const {
+    static_cast<void>(acquirePlan(request, handle->source, false, handle.get()));
+    trimResourcePlansOverBudget();
 }
 
 std::shared_ptr<const RecompileResult> PreparedShaderInvocation::Materialize(const ResourceCapture& capture) const {
