@@ -7592,6 +7592,79 @@ void verifyPointerChainImageTable() {
     expectFailure([&] { static_cast<void>(GetResourcePlan(armOffsetRequest)); }, "GetImageResource dword 0 is not a valid runtime value", "pointer chain image table: a phi whose arms compute their own table offset was planned as a table");
 }
 
+void verifyPointerHopRuntimeHeap() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static std::array<std::uint32_t, 16> root{};
+    alignas(4096) static std::array<std::uint32_t, 256u * 4u> records{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 32>, 3> links{};
+    alignas(4096) static std::array<std::array<std::uint32_t, 16>, 3> descriptors{};
+    static std::array<std::uint32_t, 8> keys{};
+    static std::array<std::uint32_t, 4> output{};
+    const auto address = [](const void* pointer) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(pointer)); };
+    const auto keysV = TableV(keys.data(), 0u, static_cast<std::uint32_t>(sizeof(keys)));
+    const auto outputV = TableV(output.data(), 0u, static_cast<std::uint32_t>(sizeof(output)));
+    const auto recordsV = TableV(records.data(), 0u, static_cast<std::uint32_t>(sizeof(records)));
+    std::copy(keysV.begin(), keysV.end(), root.begin());
+    std::copy(outputV.begin(), outputV.end(), root.begin() + 4);
+    std::copy(recordsV.begin(), recordsV.end(), root.begin() + 12);
+    const auto store = [](std::uint32_t* at, std::uint64_t pointer) {
+        at[0] = static_cast<std::uint32_t>(pointer);
+        at[1] = static_cast<std::uint32_t>(pointer >> 32u);
+    };
+    for (std::uint32_t record = 0; record < 3u; record++) {
+        const auto descriptor = TableT(textures[record & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
+        std::copy(descriptor.begin(), descriptor.end(), descriptors[record].begin());
+        std::copy(descriptor.begin(), descriptor.end(), descriptors[record].begin() + 8);
+        store(records.data() + record * 4u + 2u, address(links[record].data()));
+        store(links[record].data() + 18u, address(descriptors[record].data()));
+    }
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address(root.data())), static_cast<std::uint32_t>(address(root.data()) >> 32u)};
+    const std::vector<std::uint32_t> indirectCode{0xf4080200u, 0xfa000000u, 0xf4080700u, 0xfa000010u, 0xf4080800u, 0xfa000020u, 0xf4080100u, 0xfa000030u, 0x7e200500u,
+        0x8f108210u, 0xf4200444u, 0x20000000u, 0x8711ff11u, 0x000000ffu, 0x8f128411u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000048u, 0xf40c0917u,
+        0xfa000020u, 0xf09c0f08u, 0x01090000u, 0xe0700000u, 0x80070000u, 0xbf810000u};
+    auto sharedCode = indirectCode;
+    sharedCode.insert(sharedCode.begin() + 21, {0xf40c0c17u, 0x20000000u});
+    sharedCode.insert(sharedCode.end() - 1, {0xf09c0f08u, 0x010c0400u, 0xe0700004u, 0x80070400u});
+    const auto hopMemory = [](const IrResourcePlan& plan) {
+        std::vector<const MemoryInfo*> found;
+        for (const auto& memory : plan.memoryInfo) {
+            if (memory.kind == ResourceKind::ScalarAddress && (memory.offset == 0x48u || memory.offset == 0x4cu)) found.push_back(&memory);
+        }
+        return found;
+    };
+
+    auto indirect = TableRequest(indirectCode, userData);
+    indirect.shader.codeAddress = 0x3c000u;
+    indirect.target.bindlessImages = true;
+    const auto indirectPlan = GetResourcePlan(indirect);
+    require(indirectPlan->info.images.size() == 1u && indirectPlan->descriptorSources.at(indirectPlan->info.images[0].source).tableColumn->indirect, "pointer hop runtime heap: the T# behind the pointer hop was not planned as an indirect column");
+    const auto indirectHops = hopMemory(*indirectPlan);
+    require(!indirectHops.empty() && std::ranges::all_of(indirectHops, [](const MemoryInfo* memory) { return memory->planningOnly; }), "pointer hop runtime heap: a pointer hop without a runtime consumer still reads through BDA");
+    const auto indirectCompiled = CompileTable(indirect);
+    require(indirectCompiled.result && indirectCompiled.result->bindlessHeap, "pointer hop runtime heap: the indirect column was not lowered to the bindless heap");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(indirectCompiled.result->spirv, indirect.target.vulkanVersion, indirect.target.spirvVersion));
+#endif
+
+    auto shared = TableRequest(sharedCode, userData);
+    shared.shader.codeAddress = 0x3d000u;
+    shared.target.bindlessImages = true;
+    const auto sharedPlan = GetResourcePlan(shared);
+    require(sharedPlan->info.images.size() == 2u, "pointer hop runtime heap: the indirect and runtime T#s were not planned as two images");
+    const auto columnOf = [&](std::uint32_t image) { return *sharedPlan->descriptorSources.at(sharedPlan->info.images.at(image).source).tableColumn; };
+    const auto first = columnOf(0u);
+    const auto second = columnOf(1u);
+    require((first.indirect && second.dynamic && second.address) || (second.indirect && first.dynamic && first.address), "pointer hop runtime heap: the shared pointer did not feed one indirect and one runtime address column");
+    const auto sharedHops = hopMemory(*sharedPlan);
+    require(!sharedHops.empty() && std::ranges::none_of(sharedHops, [](const MemoryInfo* memory) { return memory->planningOnly; }), "pointer hop runtime heap: a pointer hop feeding runtime heap words was suppressed as planning-only");
+    const auto sharedCompiled = CompileTable(shared);
+    require(sharedCompiled.result && sharedCompiled.result->bindlessHeap, "pointer hop runtime heap: the shared pointer columns were not lowered to the bindless heap");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    static_cast<void>(ValidateAndOptimizeSpirv(sharedCompiled.result->spirv, shared.target.vulkanVersion, shared.target.spirvVersion));
+#endif
+}
+
 void verifyWaterfallImageTable() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -7760,7 +7833,7 @@ void verifyBindlessHeapLowering() {
     require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
-    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses.Values().front().interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
@@ -10187,7 +10260,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUUAAAA=", "NVNQQUsAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -15434,6 +15507,7 @@ int main(int argc, char** argv) {
             verifySelectedRecordUniformIndex();
             verifyChainedTableOffset();
             verifyPointerChainImageTable();
+            verifyPointerHopRuntimeHeap();
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
             verifyBindlessHeapLowering();
@@ -15564,6 +15638,7 @@ int main(int argc, char** argv) {
         verifyPointerTableOffsetCarry();
         verifyChainedTableOffset();
         verifyPointerChainImageTable();
+        verifyPointerHopRuntimeHeap();
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
         verifyBindlessHeapLowering();
