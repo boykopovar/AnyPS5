@@ -1345,6 +1345,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             _modules.clear();
             return;
         }
+        const PerformanceCounters::PipelineBuild building;
         if (prebuilding) {
             if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
             static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));

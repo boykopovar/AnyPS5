@@ -83,6 +83,7 @@ extern "C" void AgcDriverTrackRewindTails_nid_postfix();
 extern "C" bool AgcDriverRewindTailsUnread_nid_postfix();
 extern "C" void AgcDriverCheckFailure_nid_postfix();
 extern "C" void AgcDriverWaitForPipelineJournal_nid_postfix();
+extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal);
 extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);

@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/shaders/PerformanceOverlayVert_spv.h"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/System/include/ThermalSensors.hpp"
@@ -59,6 +60,7 @@ std::atomic<std::uint64_t> toggleCount{0};
 std::atomic<std::uint32_t> currentPage{0};
 std::atomic<std::uint64_t> gpuTotal{0};
 std::atomic<std::uint64_t> driverTotal{0};
+std::atomic<std::uint64_t> pipelinesBuilding{0};
 std::atomic<std::uint64_t> pipelineTotal{0};
 std::atomic<std::uint64_t> drawPacketTotal{0};
 std::atomic<std::uint64_t> dispatchPacketTotal{0};
@@ -203,6 +205,18 @@ std::uint64_t PerformanceCounters::DriverNanoseconds() {
 
 std::uint64_t PerformanceCounters::Pipelines() {
     return pipelineTotal.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::PipelinesBuilding() {
+    return pipelinesBuilding.load(std::memory_order_relaxed);
+}
+
+PerformanceCounters::PipelineBuild::PipelineBuild() {
+    pipelinesBuilding.fetch_add(1, std::memory_order_relaxed);
+}
+
+PerformanceCounters::PipelineBuild::~PipelineBuild() {
+    pipelinesBuilding.fetch_sub(1, std::memory_order_relaxed);
 }
 
 PacketCounters& PacketCounters::ThisThread() {
@@ -1226,4 +1240,12 @@ OverlayRect PerformanceOverlay::RecordRects(VkCommandBuffer commands, std::size_
 
 extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix() {
     AgcDriver::PerformanceOverlay::Toggle();
+}
+
+extern "C" void AgcDriverPipelineBuildProgress_nid_no_patch(std::uint64_t* building, std::uint64_t* built, std::uint64_t* replayDone, std::uint64_t* replayTotal) {
+    const auto replay = AgcDriver::Graphics::PipelineJournalReplayed();
+    *building = AgcDriver::PerformanceCounters::PipelinesBuilding();
+    *built = AgcDriver::PerformanceCounters::Pipelines();
+    *replayDone = replay.running != 0 ? replay.done : 0;
+    *replayTotal = replay.running != 0 ? replay.total : 0;
 }

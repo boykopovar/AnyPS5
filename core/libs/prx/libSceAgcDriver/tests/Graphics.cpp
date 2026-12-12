@@ -17,6 +17,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -6740,6 +6742,7 @@ struct MockVulkan {
     std::vector<bool> fragmentLibraryMultisample;
     std::vector<bool> preRasterizationBiasEnableDynamic;
     std::uint32_t pipelineCreateCount = 0;
+    std::uint64_t buildingAtCreate = 0;
     struct DiscardPipeline {
         std::size_t fragmentStages = 0;
         std::uint32_t colorAttachments = ~0u;
@@ -6999,6 +7002,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateGraphicsPipelines(VkDevice, VkPipelineC
         }
         if (blockOptimizedLink && (infos[0].flags & VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT) != 0) pipelineCreateCondition.wait(lock, [] { return releaseOptimizedLink; });
     }
+    mock.buildingAtCreate = AgcDriver::PerformanceCounters::PipelinesBuilding();
     Require(count == 1, "mock expects exactly one graphics pipeline per call");
     if ((infos[0].flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) == 0) {
         MockVulkan::DiscardPipeline discarding;
@@ -15557,6 +15561,39 @@ void ResourceContentKeyTests(bool benchmark) {
 // into a second device) rebuilds the recorded graphics pipeline so the same configuration hits the
 // store, hands the compute result to its hook, recovers a tail torn inside a record's padding and
 // stops when cancelled.
+void pipelineBuildProgressTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 211;
+    fragment.variantId = 212;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{41}, fragmentKey{42};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    std::uint64_t building = ~0ull, built = 0, replayDone = ~0ull, replayTotal = ~0ull;
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && replayDone == 0 && replayTotal == 0, "an idle driver reported pipelines in flight or a replay");
+    const auto before = built;
+    auto pipeline = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    Require(mock.pipelineCreateCount != 0 && mock.buildingAtCreate == 1, "the driver did not count its pipeline build in flight while creating it");
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(building == 0 && built == before + 1, "a finished pipeline build stayed in flight or was not counted as built");
+    const auto created = mock.pipelineCreateCount;
+    auto again = CachedPipeline(context, State{}, VertexInputLayout{}, resources, shaders);
+    AgcDriverPipelineBuildProgress_nid_no_patch(&building, &built, &replayDone, &replayTotal);
+    Require(again == pipeline && mock.pipelineCreateCount == created && building == 0 && built == before + 1, "a pipeline served from the store was counted as a build");
+    ClearCachedPipelines(context.device);
+    again.reset();
+    pipeline.reset();
+}
+
 void pipelineStoreLazyBufferPoolTests() {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
@@ -16372,6 +16409,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(repeated.recordedGraphics == recorded.recordedGraphics && repeated.recordedCompute == recorded.recordedCompute && repeated.recordedModules == recorded.recordedModules, "a repeated pipeline was recorded again");
         Require(std::filesystem::file_size(journalFile) > 0, "the journal file is empty");
         const auto storeBefore = PipelineStoreTotals();
+        const auto progressBefore = PipelineJournalReplayed();
         std::vector<std::byte> receivedWords;
         ShaderRecompiler::RecompileResult received;
         bool receivedPush = false;
@@ -16388,6 +16426,8 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
+        const auto progress = PipelineJournalReplayed();
+        Require(progress.running == 0 && progress.total == progressBefore.total + 2 && progress.done == progressBefore.done + 2, "the replay did not count its two entries as its total and as done");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
@@ -16473,6 +16513,8 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             Require(cancelled != nullptr, "the third replay did not start");
             cancelled->Cancel();
             cancelled->Wait();
+            const auto cancelledProgress = PipelineJournalReplayed();
+            Require(cancelledProgress.running == 0 && cancelledProgress.done == cancelledProgress.total, "a cancelled replay left entries it never took counted as pending");
             const auto after = PipelineJournalTotals();
             Require(cancelled->Done() && after.replayFailed == 0 && after.replayRejected == 0 && after.replayedGraphics + after.replayPresent <= before.replayedGraphics + before.replayPresent + 1, "a cancelled replay did not stop cleanly");
         }
@@ -17258,6 +17300,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-touch") {
             pipelineStoreTouchTests();
             std::cout << "a touched pipeline is returned as a hit and stays recently used\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-build-progress") {
+            pipelineBuildProgressTests();
+            std::cout << "pipeline builds are counted in flight while created and as built once done\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-store-lazy-buffer-pool") {

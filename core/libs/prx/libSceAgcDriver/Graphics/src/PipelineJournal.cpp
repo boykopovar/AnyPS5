@@ -1316,7 +1316,8 @@ std::uint64_t validTail(const std::filesystem::path& path, std::uint64_t from, s
 struct ReplayCounters {
     std::atomic<std::uint64_t> graphics{0}, compute{0}, present{0}, skipped{0}, rejected{0}, failed{0};
     std::atomic<std::uint64_t> held{0}, heldPeak{0};
-    std::atomic<std::uint32_t> threads{0};
+    std::atomic<std::uint64_t> total{0}, done{0};
+    std::atomic<std::uint32_t> threads{0}, running{0};
     std::atomic<double> ms{0};
 };
 
@@ -1337,6 +1338,7 @@ public:
         started = std::chrono::steady_clock::now();
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
+        replayCounters().running.fetch_add(1, std::memory_order_relaxed);
         workers.reserve(threads);
         for (unsigned index = 0; index < threads; ++index) workers.push_back(Libc::StartHostThread([this] { run(); }));
     }
@@ -1388,6 +1390,8 @@ private:
                     journal.entries = std::move(kept);
                 }
                 loaded = std::move(journal);
+                loadedEntries = loaded.entries.size();
+                replayCounters().total.fetch_add(loadedEntries, std::memory_order_relaxed);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "[pipeline-journal] cannot load %s: %s\n", Journal::Instance().Path().string().c_str(), error.what());
             }
@@ -1403,11 +1407,15 @@ private:
                 static std::atomic<std::uint64_t> reported{0};
                 if (reported.fetch_add(1) < 8) std::fprintf(stderr, "[pipeline-journal] replay failed: %s\n", error.what());
             }
+            processed.fetch_add(1, std::memory_order_relaxed);
+            replayCounters().done.fetch_add(1, std::memory_order_relaxed);
         }
         if (active.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             loaded = LoadedJournal{};
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
             replayCounters().ms.store(ms, std::memory_order_relaxed);
+            replayCounters().done.fetch_add(loadedEntries - processed.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            replayCounters().running.fetch_sub(1, std::memory_order_relaxed);
             finished.store(true, std::memory_order_release);
             ReportPipelineJournal();
         }
@@ -1509,6 +1517,8 @@ private:
     std::once_flag loadOnce;
     LoadedJournal loaded;
     std::atomic<std::size_t> cursor{0};
+    std::atomic<std::size_t> processed{0};
+    std::size_t loadedEntries = 0;
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
     std::atomic<bool> cancelled{false};
@@ -1636,6 +1646,11 @@ bool PipelineJournalReplaying() {
 
 std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
+}
+
+PipelineJournalReplayProgress PipelineJournalReplayed() {
+    const auto& replay = replayCounters();
+    return {replay.done.load(std::memory_order_relaxed), replay.total.load(std::memory_order_relaxed), replay.running.load(std::memory_order_relaxed)};
 }
 
 PipelineJournalCounters PipelineJournalTotals() {

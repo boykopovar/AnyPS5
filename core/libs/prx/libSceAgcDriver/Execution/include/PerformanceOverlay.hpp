@@ -50,6 +50,15 @@ public:
     static std::uint64_t GpuNanoseconds();
     static std::uint64_t DriverNanoseconds();
     static std::uint64_t Pipelines();
+    static std::uint64_t PipelinesBuilding();
+
+    class PipelineBuild {
+    public:
+        PipelineBuild();
+        ~PipelineBuild();
+        PipelineBuild(const PipelineBuild&) = delete;
+        PipelineBuild& operator=(const PipelineBuild&) = delete;
+    };
     static bool GpuEnabled();
     static bool DriverEnabled();
 };
