@@ -8228,11 +8228,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
             bool unchanged = true;
             {
                 const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::BufferUpload);
-                if (const auto hook = GuestMemory::CurrentFlushHook()) {
+                if (GuestMemory::CurrentFlushHook() != nullptr) {
                     if (!region.sparse) {
-                        hook(region.begin, static_cast<std::size_t>(allocated));
+                        GuestMemory::FlushGpuWrites(region.begin, static_cast<std::size_t>(allocated));
                     } else {
-                        for (const auto& [first, last] : region.backed) hook(first, static_cast<std::size_t>(last - first));
+                        for (const auto& [first, last] : region.backed) GuestMemory::FlushGpuWrites(first, static_cast<std::size_t>(last - first));
                     }
                     unchanged = uploadUnchanged(region.begin, region.sparse, region.backed, static_cast<std::size_t>(allocated), uploadGeneration);
                 }
