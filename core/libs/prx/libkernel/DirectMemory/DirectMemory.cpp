@@ -857,7 +857,9 @@ void WatchMapping(std::uintptr_t address, std::size_t len) {
             const auto* otherAt = reinterpret_cast<const void*>(base + (first - other.phys));
             if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(addedAt, otherAt, last - first)) continue;
             GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addedAt, last - first);
-            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(otherAt, last - first);
+            if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(otherAt, last - first)) {
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(otherAt), last - first);
+            }
         }
     }
 }
@@ -1931,6 +1933,11 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
 #endif
         auto* insidePointer = reinterpret_cast<void*>(inside);
         const auto insideBytes = static_cast<std::size_t>(insideEnd - inside);
+        std::optional<GuestAllocations::Mutation> unreadable;
+        if ((nativeProtection & PROT_READ) == 0) {
+            unreadable.emplace();
+            unreadable->RequireUnpinned(insidePointer, insideBytes);
+        }
 #ifdef _WIN32
         if (nativeProtection != PROT_NONE && hostStack) CommitReservedPages(insidePointer, insideBytes);
         const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
@@ -1953,6 +1960,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
         const bool protectedPages = mprotect(insidePointer, insideBytes, nativeProtection) == 0;
 #endif
         if (!protectedPages) throw std::system_error(errno, std::generic_category(), "mprotect failed");
+        unreadable.reset();
         if (inside != requested) RecordProtection(requestedPointer, static_cast<std::size_t>(inside - requested), prot);
         NoteGuestStackProtection(inside, insideBytes, (prot & 3) == 3);
         GuestAllocations::GuestAllocationsInvalidate_nid_postfix(inside, insideBytes);
