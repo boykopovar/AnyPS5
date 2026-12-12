@@ -12,6 +12,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -701,8 +702,8 @@ void CheckBioGuestPointers() {
         bool destroyThrew = false;
         try {
             sslMethod->destroy(throwingDestroyBio);
-        } catch (const std::invalid_argument&) {
-            destroyThrew = true;
+        } catch (const std::runtime_error& error) {
+            destroyThrew = std::string(error.what()).starts_with("SSL_shutdown_nid_postfix");
         }
         Require(destroyThrew && throwingDestroyBio->data == nullptr);
         bool secondDestroyThrew = false;

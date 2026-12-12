@@ -1,6 +1,7 @@
 #include "prx/libSceNgs2.native/tests/Ngs2Test.hpp"
 #include "Ngs2Test.hpp"
 
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -128,8 +129,10 @@ static Ngs2CustomMasteringRackOption MasteringRackOption(std::uint32_t channels,
     common.size = sizeof(option);
     common.max_grain_samples = 512;
     common.max_voices = 2;
+#ifdef APS5_NGS2_PS4_LIBRARY
     common.max_matrices = 1;
     common.max_ports = 1;
+#endif
     option.custom_rack_option.num_buffers = 1;
     option.custom_rack_option.num_modules = 0;
     option.max_channels = channels;
@@ -698,7 +701,6 @@ static void TestCustomRackChecks() {
     option.custom_rack_option.module[1] = good.custom_rack_option.module[0];
     option.custom_rack_option.module[1].dest_buffer_id = 1;
     Require(create(option) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
-    Require(CreateThrows<std::runtime_error>(BuiltInRackOption(userFx2, 0x1d, nullptr, 0)));
 
     option = good;
     option.custom_rack_option.num_buffers = 0;
@@ -970,10 +972,13 @@ static void TestCustomDelayOptionErrors(std::uint32_t count) {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
+static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool useDefault = false) {
     const auto system = CreateSystem();
     const auto master = Mastering(system, 2);
     auto option = DelayRackOption(delay, count);
+    if (useDefault) {
+        for (std::uint32_t index = 0; index < count; ++index) option.custom_rack_option.module[index].option = nullptr;
+    }
     const auto rack = CustomRack(system, option);
     const auto custom = Voice(rack);
     Control(custom, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
@@ -1026,12 +1031,14 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
             const auto delaySystem = CreateSystem();
             const auto delayMaster = Mastering(delaySystem, 2);
             auto delayOpt = DelayRackOption(delay, 1);
+            if (useDefault) delayOpt.custom_rack_option.module[0].option = nullptr;
             const auto delayRack = CustomRack(delaySystem, delayOpt);
             const auto delayVoice = Voice(delayRack);
             Control(delayVoice, SCE_NGS2_CUSTOM_SUBMIXER_VOICE_PARAM_SETUP, Ngs2CustomSubmixerVoiceSetupParam{{}, 2, 2, 0, 0});
             Patch(delayVoice, delayMaster);
             Event(delayVoice, SCE_NGS2_VOICE_EVENT_PLAY);
-            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, 0, delayMs, 0.0f, 0.5f, 0.0f});
+            const auto tapIndex = useDefault ? 7u : 0u;
+            Control(delayVoice, SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY, Ngs2CustomVoiceDelayParam{{}, tapIndex, delayMs, 0.0f, 0.5f, 0.0f});
             std::vector<std::int16_t> impulse(Grain * 2 * 2, 0);
             impulse[0] = 16384;
             impulse[1] = 16384;
@@ -1053,9 +1060,6 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     option.custom_rack_option.module[0].state_size = 0;
     option.custom_rack_option.module[0].state_offset = 4;
     Require(CreateThrows<std::runtime_error>(option));
-    option.custom_rack_option.module[0].state_offset = 0;
-    option.custom_rack_option.module[0].option = nullptr;
-    Require(CreateThrows<std::runtime_error>(option));
     Ngs2CustomSamplerRackOption samplerOption{};
     samplerOption.custom_rack_option = DelayRackOption(delay, count).custom_rack_option;
     samplerOption.custom_rack_option.rack_option.size = sizeof(samplerOption);
@@ -1070,7 +1074,7 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay) {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-static void TestCustomConvolution(std::uint32_t grain) {
+static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
 #ifndef APS5_NGS2_PS4_LIBRARY
     const auto system = CreateSystem();
     Require(sceNgs2SystemSetGrainSamples(system, grain) == SCE_NGS2_OK);
@@ -1081,11 +1085,13 @@ static void TestCustomConvolution(std::uint32_t grain) {
     option.custom_rack_option.rack_option.max_voices = 1;
     option.custom_rack_option.rack_option.max_ports = 1;
     option.custom_rack_option.rack_option.max_matrices = 1;
-    option.custom_rack_option.num_buffers = 1;
+    option.custom_rack_option.num_buffers = routed ? 2 : 1;
     option.custom_rack_option.num_modules = 1;
     option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
     option.custom_rack_option.module[0].state_size = 64;
+    option.custom_rack_option.module[0].dest_buffer_id = routed ? 1 : 0;
+    option.custom_rack_option.port[0].source_buffer_id = routed ? 1 : 0;
     option.max_channels = 2;
     option.max_inputs = 1;
     const struct {
@@ -1520,7 +1526,11 @@ static void TestCustomMastering() {
     }
 
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, 2, 0});
-    Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 1.0f, 1.0f});
+#ifdef APS5_NGS2_PS4_LIBRARY
+    Require(ControlResult(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 1.0f, 1.0f}) == SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_ID);
+#else
+    Require(ControlResult(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 1.0f, 1.0f}) == SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID);
+#endif
     Control(voice, SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_OUTPUT, Ngs2MasteringVoiceOutputParam{{}, 0, 0});
     Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
 
@@ -1554,7 +1564,6 @@ static void TestCustomMastering() {
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
-#ifndef APS5_NGS2_PS4_LIBRARY
 struct MasteringModule {
     std::uint32_t id;
     std::uint32_t offset;
@@ -1578,6 +1587,7 @@ static Ngs2CustomMasteringRackOption TitleRackOption(std::uint32_t channels) {
     return ModulesRackOption(channels, 172, {{SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, 0, 0}, {SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER, 16, 156}});
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
 static Ngs2CustomMasteringRackOption OutputRackOption(std::uint32_t channels) {
     return ModulesRackOption(channels, 172, {{SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER, 0, 0}, {SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER, 16, 156}, {SCE_NGS2_CUSTOM_MODULE_ID_OUTPUT, 0, 0}});
 }
@@ -1595,6 +1605,7 @@ static bool MasteringQueryThrows(const Ngs2CustomMasteringRackOption& option) {
     }
     return false;
 }
+#endif
 
 static uintptr_t MasteringModulesRack(uintptr_t system, const Ngs2CustomMasteringRackOption& option) {
     Ngs2ContextBufferInfo query{};
@@ -1605,6 +1616,7 @@ static uintptr_t MasteringModulesRack(uintptr_t system, const Ngs2CustomMasterin
     return rack;
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
 static int MasteringCreate(uintptr_t system, const Ngs2CustomMasteringRackOption& option) {
     const auto good = TitleRackOption(2);
     Ngs2ContextBufferInfo query{};
@@ -1613,6 +1625,7 @@ static int MasteringCreate(uintptr_t system, const Ngs2CustomMasteringRackOption
     uintptr_t rack = 0;
     return sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &option.custom_rack_option.rack_option, &info, &rack);
 }
+#endif
 
 template <typename TParam>
 static int MasteringControl(uintptr_t voice, std::uint32_t id, TParam param) {
@@ -1659,8 +1672,55 @@ struct MasteringFixture {
     }
 };
 
+#ifdef APS5_NGS2_PS4_LIBRARY
+static void TestLegacyMasteringModules() {
+    const MasteringFixture fixture(TitleRackOption(2), 2, 0);
+    auto out = RenderChannels(fixture.system, 2);
+    Require(out[(Grain - 1) * 2] == 0.5f && out[(Grain - 1) * 2 + 1] == 0.0f);
+
+    Ngs2CustomVoiceChannelMixerParam matrix{};
+    matrix.level[1][0] = 0.5f;
+    Require(MasteringControl(fixture.voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER | 2, matrix) == SCE_NGS2_ERROR_INVALID_PARAM_ID);
+    Require(MasteringControl(fixture.voice, SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER, matrix) == SCE_NGS2_OK);
+    out = RenderChannels(fixture.system, 2);
+    Require(out[(Grain - 1) * 2] == 0.0f && out[(Grain - 1) * 2 + 1] == 0.25f);
+    fixture.Destroy();
+}
+#else
+static void TestCustomMasteringLimits(uintptr_t system, const Ngs2CustomMasteringRackOption& good) {
+    Ngs2ContextBufferInfo query{};
+    Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &good.custom_rack_option.rack_option, &query) == SCE_NGS2_OK);
+    const auto info = Buffer(query);
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    allocCalls = 0;
+    const auto check = [&](std::uint32_t ports, std::uint32_t matrices, int expected) {
+        auto option = good;
+        auto& common = option.custom_rack_option.rack_option;
+        common.max_ports = ports;
+        common.max_matrices = matrices;
+        uintptr_t rack = 0x1234;
+        Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &info, &rack) == expected);
+        Require(rack == 0x1234);
+        Require(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &common, &allocator, &rack) == expected);
+        Require(rack == 0x1234 && allocCalls == 0);
+    };
+    for (const auto count : {1u, std::numeric_limits<std::uint32_t>::max()}) {
+        check(count, 0, SCE_NGS2_ERROR_INVALID_MAX_PORTS);
+        check(0, count, SCE_NGS2_ERROR_INVALID_MAX_MATRICES);
+    }
+
+    uintptr_t rack = 0;
+    Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_MASTERING, &good.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_OK);
+    Ngs2RackInfo rackInfo{};
+    Require(sceNgs2RackGetInfo(rack, &rackInfo, sizeof(rackInfo)) == SCE_NGS2_OK);
+    Require(rackInfo.max_ports == 0 && rackInfo.max_matrices == 0);
+    Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestCustomMasteringCreation() {
     const auto system = CreateSystem();
+    TestCustomMasteringLimits(system, MasteringRackOption(2, 1));
+    TestCustomMasteringLimits(system, TitleRackOption(2));
     const auto title = [](std::uint32_t state) { return ModulesRackOption(2, state, {{0x17, 0, 0}, {0x18, 16, 156}}); };
     for (const std::uint32_t state : {172u, 176u, 1024u}) Require(MasteringQuery(title(state)) == SCE_NGS2_OK);
     Require(MasteringQuery(title(0)) == SCE_NGS2_ERROR_INVALID_STATE_SIZE);
@@ -1803,14 +1863,42 @@ static void TestMasteringPeakMeterState() {
     }
     Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
     Require(sceNgs2VoiceGetState(voice, header, 8) == SCE_NGS2_OK);
-    bool threw = false;
-    try {
-        sceNgs2VoiceGetState(voice, header, 172);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    const auto readWord = [&](std::size_t offset) {
+        std::uint32_t word = 0;
+        std::memcpy(&word, state.data() + offset, sizeof(word));
+        return word;
+    };
+    const auto readLevel = [&](std::size_t index) { return std::bit_cast<float>(readWord(16 + index * sizeof(float))); };
+    const auto peakOutput = RenderChannels(fixture.system, 2);
+    Require(peakOutput[(Grain - 1) * 2] == 0.5f);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && readLevel(0) == 0.5f && readLevel(1) == 0.0f && readLevel(2) == 0.5f);
+    Require(readLevel(3) == 0.0f);
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 2, 0}) == SCE_NGS2_OK);
+    const auto rmsOutput = RenderChannels(fixture.system, 2);
+    float squares = 0.0f;
+    for (std::uint32_t sample = 0; sample < Grain; ++sample) squares += rmsOutput[2 * sample] * rmsOutput[2 * sample];
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 2 && std::abs(readLevel(0) - std::sqrt(squares / Grain)) < 1e-6f);
+    Require(readLevel(1) == 0.0f && readLevel(2) == readLevel(0));
+    Require(MasteringControl(voice, 0x40001801, Ngs2VoicePeakMeterParam{{}, 0, 0}) == SCE_NGS2_OK);
+    RenderChannels(fixture.system, 2);
+    Require(sceNgs2VoiceGetState(voice, header, 172) == SCE_NGS2_OK);
+    Require(readWord(168) == 0 && readLevel(0) == 0.0f && readLevel(2) == 0.0f);
     fixture.Destroy();
+
+    const MasteringFixture upstreamMeter(ModulesRackOption(2, 176, {{0x18, 20, 156}, {0x17, 0, 0}}), 2, 0);
+    Ngs2CustomVoiceChannelMixerParam matrix{};
+    matrix.level[0][0] = 0.25f;
+    Require(MasteringControl(upstreamMeter.voice, 0x40001701, matrix) == SCE_NGS2_OK);
+    Require(MasteringControl(upstreamMeter.voice, 0x40001800, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
+    const auto attenuated = RenderChannels(upstreamMeter.system, 2);
+    Require(attenuated[(Grain - 1) * 2] == 0.125f);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 176) == SCE_NGS2_OK);
+    Require(readWord(16) == 0 && std::bit_cast<float>(readWord(20)) == 0.5f && readWord(24) == 0);
+    Require(readWord(172) == 2);
+    upstreamMeter.Destroy();
 
     const MasteringFixture plain(ModulesRackOption(2, 16, {{0x17, 0, 0}}), 2, 0);
     Require(sceNgs2VoiceGetState(plain.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
@@ -1869,8 +1957,10 @@ int main() {
             TestCustomDelay(count, delay);
         }
     }
+    TestCustomDelay(1, DelayOption{20, 1, 8, 20000.0f, 0}, true);
     TestCustomConvolution(Grain);
     TestCustomConvolution(192);
+    TestCustomConvolution(Grain, true);
     TestUserFxChain();
     TestWideCustomSubmixer();
     TestRackOptions();
@@ -1896,7 +1986,9 @@ int main() {
     TestCustomFilterCodes();
 #endif
     TestCustomMastering();
-#ifndef APS5_NGS2_PS4_LIBRARY
+#ifdef APS5_NGS2_PS4_LIBRARY
+    TestLegacyMasteringModules();
+#else
     TestCustomMasteringModules();
 #endif
     return 0;

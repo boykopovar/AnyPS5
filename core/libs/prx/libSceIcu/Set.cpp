@@ -36,7 +36,7 @@ GuestSet& Check(USet* set) {
 }
 
 void WriteError(std::int32_t* error, std::int32_t value, const char* caller) {
-    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyOut_nid_no_patch(error, &value, sizeof(value))) GuestFault_nid_no_patch(caller);
 }
 
 }
@@ -52,7 +52,7 @@ const USet* APS5_VABI u_getBinaryPropertySet_nid_postfix(std::int32_t property, 
     if (!error) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
     const bool readable = GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming));
-    if (!readable) NotImplemented_nid_no_patch(__func__);
+    if (!readable) GuestFault_nid_no_patch(__func__);
     if (incoming > 0) return nullptr;
     if (property < UCHAR_BINARY_START || property >= UCHAR_BINARY_LIMIT) {
         WriteError(error, U_ILLEGAL_ARGUMENT_ERROR, __func__);
@@ -115,7 +115,7 @@ std::int32_t APS5_VABI uset_getItem_nid_postfix(const USet* set, std::int32_t it
     if (!error) APS5_INVALID_ARG_EX;
     std::int32_t incoming = 0;
     const bool readable = GuestCopyIn_nid_no_patch(&incoming, error, sizeof(incoming));
-    if (!readable) NotImplemented_nid_no_patch(__func__);
+    if (!readable) GuestFault_nid_no_patch(__func__);
     if (incoming > 0) return 0;
     if (itemIndex < 0) {
         WriteError(error, IllegalArgumentError, __func__);
