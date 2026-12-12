@@ -385,6 +385,15 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
 
 } // namespace
 
+bool PkeyPayloadHasRelease_nid_no_patch(const LibreSsl3EvpPkey& copy, const char* function) {
+    if (copy.method) {
+        const auto* method = static_cast<const LibreSsl3PkeyAsn1Method*>(copy.method);
+        return (IsNativePkeyMethod_nid_no_patch(method) ? method->keyFree
+                                                        : ReadGuestValue(method, function, "unreadable key method").keyFree) != nullptr;
+    }
+    return copy.key && (copy.type == EcType || copy.type == RsaType || copy.type == LibreSsl3PkeyRsaPss);
+}
+
 bool ReleasePkeyPayload_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPkey& copy, const char* function) {
     const bool rsaKey = copy.type == RsaType || copy.type == LibreSsl3PkeyRsaPss;
     if (copy.method) {

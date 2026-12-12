@@ -244,6 +244,17 @@ void FreeKeyData() {
     Require(ERR_get_error_nid_postfix() == 0x06fff09c);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(std::memcmp(readOnlyUnknown, &zeroKey, sizeof(zeroKey)) == 0);
+    LibreSsl3PkeyAsn1Method noFree{};
+    LibreSsl3EvpPkey methodOnly{};
+    methodOnly.references = 1;
+    methodOnly.method = &noFree;
+    ReadOnlyPage methodPage;
+    LibreSsl3EvpPkey* readOnlyMethod = methodPage.Set(methodOnly);
+    methodPage.Protect();
+    Require(EVP_PKEY_assign_nid_postfix(readOnlyMethod, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(std::memcmp(readOnlyMethod, &methodOnly, sizeof(methodOnly)) == 0);
 
     LibreSsl3Rsa heldRsa{};
     heldRsa.references = 2;
@@ -393,6 +404,10 @@ int main() {
     Require(ecKey.type == 408 && ecKey.key == &secondEc && ecKey.method == nullptr);
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
     Require(secondEc.references == 2 && ecKey.key == &secondEc);
+    secondEc.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(secondEc.references == 1 && ecKey.key == &secondEc);
+    secondEc.references = 2;
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &replacedEc) == 1);
     Require(secondEc.references == 1 && replacedEc.references == 2 && ecKey.key == &replacedEc);
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, nullptr) == 0);
