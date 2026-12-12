@@ -120,8 +120,20 @@ void Retiring(const Region& region) {
     }
     Require(refused, "changes are answered while a range waits for its lease");
     Require(!done.load(), "a leased range was removed");
+    Spans retiring;
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(before, spans, current, &retiring), "changes are refused to a caller that takes the waiting ranges");
+    Require(retiring.size() == 1 && Covers(retiring, region.At(0), region.At(0x10000)) && !Covers(spans, region.At(0), region.At(0x10000)), "a range that waits for its lease is not reported as retiring");
+    {
+        const auto taken = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        Require(std::none_of(taken.begin(), taken.end(), [&](const auto& range) { return range->address == region.At(0); }), "a lease taken while a range retires holds it");
+    }
+    const auto during = Generation();
     lease.clear();
     remover.join();
+    retiring.clear();
+    spans.clear();
+    Require(GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(during, spans, current, &retiring) && retiring.empty() && Covers(spans, region.At(0), region.At(0x10000)), "a range that retired after a generation is not logged past it");
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
 

@@ -211,7 +211,6 @@ std::shared_ptr<const RangeList> listReadable() {
 
 std::atomic<std::uint64_t> generation{1};
 std::atomic<std::uint64_t> mapGeneration{1};
-std::atomic<std::size_t> retiringRanges{0};
 
 struct ChangeEntry {
     std::uint64_t generation;
@@ -224,6 +223,7 @@ constexpr std::size_t ChangeLogEntries = 16384;
 struct ChangeLog {
     std::mutex mutex;
     std::deque<ChangeEntry> entries;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> retiring;
     std::uint64_t incompleteThrough = 1;
 };
 
@@ -252,6 +252,25 @@ std::uint64_t logChanges(std::span<const std::pair<std::uint64_t, std::uint64_t>
         log.entries.pop_front();
     }
     return ended;
+}
+
+void logRetiring(std::uint64_t begin, std::uint64_t end) {
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    log.retiring.emplace_back(begin, end);
+}
+
+void logRetired(std::uint64_t begin, std::uint64_t end) noexcept {
+    auto& log = changeLog();
+    std::lock_guard lock(log.mutex);
+    const auto found = std::find(log.retiring.begin(), log.retiring.end(), std::pair{begin, end});
+    if (found != log.retiring.end()) log.retiring.erase(found);
+    const auto ending = generation.load(std::memory_order_acquire) + 1;
+    try {
+        if (begin < end) log.entries.push_back({ending, begin, end});
+    } catch (...) {
+        log.incompleteThrough = ending;
+    }
 }
 
 std::atomic<void (*)(std::uintptr_t, std::size_t)> invalidator{nullptr};
@@ -455,11 +474,12 @@ void GuestAllocationsInvalidate_nid_postfix(std::uintptr_t address, std::size_t 
     if (const auto callback = invalidator.load(std::memory_order_acquire)) callback(address, bytes);
 }
 
-bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current) {
+bool GuestAllocationsChangesSince_nid_no_patch(std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t& current, std::vector<std::pair<std::uint64_t, std::uint64_t>>* retiring) {
     auto& log = changeLog();
     std::lock_guard lock(log.mutex);
     current = generation.load(std::memory_order_acquire);
-    if (since < log.incompleteThrough || since > current || retiringRanges.load(std::memory_order_acquire) != 0) return false;
+    if (since < log.incompleteThrough || since > current || (retiring == nullptr && !log.retiring.empty())) return false;
+    if (retiring != nullptr) retiring->insert(retiring->end(), log.retiring.begin(), log.retiring.end());
     const auto first = std::upper_bound(log.entries.begin(), log.entries.end(), since, [](std::uint64_t value, const ChangeEntry& entry) { return value < entry.generation; });
     for (auto it = first; it != log.entries.end(); ++it) spans.emplace_back(it->begin, it->end);
     return true;
@@ -725,7 +745,7 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
         if (!state->lock.owns_lock()) state->lock.lock();
         auto& retiring = registry().retiring;
         retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, end}));
-        retiringRanges.fetch_sub(1, std::memory_order_release);
+        logRetired(address, end);
         registry().readableLease.reset();
         registry().allLease.reset();
         dropListedOverlapping(address, bytes);
@@ -757,8 +777,8 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
         }
         if (!marked && state != nullptr && state->lock.owns_lock()) {
             registry().retiring.emplace_back(address, end);
-            retiringRanges.fetch_add(1, std::memory_order_release);
             marked = true;
+            logRetiring(address, end);
         }
         if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
         const auto waiter = pinWaiter.load(std::memory_order_acquire);
