@@ -280,7 +280,7 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         window = diagnostics_gui.Window(root)
         root.clipboard_clear = mock.Mock()
         root.clipboard_append = mock.Mock()
-        for action in ("startup", "analyze", "summary", "show_guide"):
+        for action in ("startup", "analyze", "summary", "show_guide", "run_guide_step"):
             window.path.set(str(self.trace))
             if action != "startup":
                 getattr(window, action)()
@@ -289,6 +289,8 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                 root.update()
                 time.sleep(.02)
             self.assertIsNone(window.child)
+        self.assertEqual(window.tabs.index("current"), 2)
+        self.assertIn(window.step.get(), window.details.get("1.0", "end"))
         self.assertIn("investigations", window.guide.get("1.0", "end"))
         with mock.patch.object(window, "start") as start:
             window.run_guide_step()

@@ -258,6 +258,8 @@ class Window:
             args = json.loads(values["Arguments (JSON array)"] or "[]")
             if not isinstance(args, list) or not all(isinstance(x, str) for x in args):
                 raise ValueError("Expected an array of strings")
+            if any("\x00" in arg for arg in args):
+                raise ValueError("Arguments cannot contain a null character")
             if not values["Executable"] or not values["Output (new)"]:
                 raise ValueError("Select an executable and a new output directory")
         except ValueError as error:

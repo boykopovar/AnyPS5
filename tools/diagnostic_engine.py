@@ -25,8 +25,9 @@ PROFILES = {"performance": "seconds after first present", "frames": "present ind
 EXTENSIONS = ("hitch_runs", "exclusive_segments", "phase_deltas", "wait_context", "concurrency_times",
               "batch_delays", "overlap_times")
 TOOLS = "trace_digest trace_timeline performance_capture performance_compare run_report_summary memory_trace_address runtime_call_graph".split()
-COMMANDS = "readiness guide capabilities discover list doctor analyze summary findings compare capture timeline gui".split()
+COMMANDS = "guide capabilities discover list doctor analyze summary findings compare capture timeline gui".split()
 SECTIONS = "cpu gpu waits frames performance memory libraries audio metadata quality findings additional".split()
+COMMANDS.append("readiness")
 
 
 class DiagnosticError(Exception):
