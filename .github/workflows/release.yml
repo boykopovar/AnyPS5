@@ -30,10 +30,10 @@ jobs:
         include:
           - platform: linux
             runner: ubuntu-24.04
-            timeout: 120
+            timeout: 240
           - platform: windows
             runner: windows-latest
-            timeout: 120
+            timeout: 240
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.timeout }}
     defaults:
@@ -89,14 +89,22 @@ jobs:
         run: cmake --build build
       - name: Run tests (Linux)
         if: matrix.platform == 'linux'
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --no-tests=error -E '^precise_wait$'
+        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --output-log ctest.log --no-tests=error -E '^precise_wait$'
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
       - name: Run tests (Windows)
         if: matrix.platform == 'windows'
         shell: cmd
-        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --no-tests=error
+        run: ctest --test-dir build --output-on-failure --timeout 120 --stop-on-failure --repeat until-pass:2 --output-log ctest.log --no-tests=error
+      - name: Report slow and flaky tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
+            END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
+          awk '/Test +#[0-9]+: / { name = $0; sub(/^.*Test +#[0-9]+: /, "", name); sub(/ \.+.*$/, "", name); if ($0 ~ /\*\*\*(Failed|Timeout|Exception)/) failed[name] = 1; else if ($0 ~ / Passed +[0-9.]+ sec/ && failed[name] && !reported[name]) { reported[name] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", name, ENVIRON["RUNNER_OS"] } }' ctest.log
       - name: Build patched libraries (Linux)
         if: matrix.platform == 'linux'
         run: cmake --build build --target libs

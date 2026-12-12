@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -394,9 +395,19 @@ void Trace(const char* format, ...) {
     if (!TraceEnabled()) return;
     va_list args;
     va_start(args, format);
+#ifdef _WIN32
+    _lock_file(stderr);
+#else
+    flockfile(stderr);
+#endif
     std::fprintf(stderr, "[memory] ");
     std::vfprintf(stderr, format, args);
     std::fputc('\n', stderr);
+#ifdef _WIN32
+    _unlock_file(stderr);
+#else
+    funlockfile(stderr);
+#endif
     va_end(args);
 }
 
@@ -622,6 +633,9 @@ struct DirectMemoryState {
     std::map<std::uintptr_t, DirectMapping> directMappings;
     std::map<std::uint64_t, std::uint64_t> releaseClaims;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mapHolds;
+#ifdef _WIN32
+    std::condition_variable mapHoldEnded;
+#endif
     std::mutex protectionLock;
     std::map<std::uintptr_t, ProtectedRange> protections;
     std::mutex reservationLock;
@@ -783,7 +797,10 @@ bool MapHeldLocked(std::uint64_t first, std::uint64_t last) {
 class DirectMapHold {
 public:
     DirectMapHold(std::uint64_t first, std::uint64_t last) : first(first), last(last) {
-        std::lock_guard lock(g_directLock);
+        std::unique_lock lock(g_directLock);
+#ifdef _WIN32
+        MemoryState().mapHoldEnded.wait(lock, [&] { return !MapHeldLocked(first, last); });
+#endif
         if (FirstUnallocatedPage(first, last - first) || ReleasingLocked(first, last)) return;
         g_mapHolds.emplace_back(first, last);
         held = true;
@@ -795,6 +812,9 @@ public:
             std::lock_guard lock(g_directLock);
             g_mapHolds.erase(std::find(g_mapHolds.begin(), g_mapHolds.end(), std::pair{first, last}));
         }
+#ifdef _WIN32
+        MemoryState().mapHoldEnded.notify_all();
+#endif
         DirectMemoryWakeReleaseClaims();
     }
 
@@ -2113,7 +2133,8 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment, bool*
         mutation.RequireUnpinned(*addr, len);
         if (ArenaUsedOutsideRegistered(mutation, *addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
         try {
-            ValidateRange(*addr, len, ValidateAlignment(alignment));
+            ValidateAlignment(alignment);
+            ValidateRange(*addr, len, PS5_PAGE_SIZE);
         } catch (const std::invalid_argument&) {
             return SCE_KERNEL_ERROR_EINVAL;
         }
