@@ -84,7 +84,7 @@ void Driver::deferCompletion(const Submission& submission) {
 }
 
 void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause) {
-    const bool work = !deferredLabels().labels.empty() || Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
+    const bool work = !deferredLabels().labels.empty() || Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::WorkSinceSubmit();
     if (!work && !progress) return;
     ++submissionCosts(0).endSubmits;
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);

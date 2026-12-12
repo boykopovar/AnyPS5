@@ -11,6 +11,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
@@ -648,6 +649,7 @@ void DrawPipeline::run() {
     for (;;) {
         Commit* commit = nullptr;
         bool isDraw = false;
+        bool recordsWork = false;
         SpinUntil(HandoffSpinWindow(), [&] { return outstanding.load(std::memory_order_acquire) != 0; });
         {
             std::unique_lock lock(mutex);
@@ -657,13 +659,18 @@ void DrawPipeline::run() {
             if (items.empty()) break;
             commit = stopped ? nullptr : &items.front().commit;
             isDraw = items.front().draw;
+            const auto kind = items.front().kind;
+            recordsWork = kind == CommitKind::Draw || kind == CommitKind::IndirectDraw || kind == CommitKind::Dispatch;
         }
         const auto start = commitClock(timed);
         std::exception_ptr fatal;
         bool failed = false;
         bool shutdown = false;
         try {
-            if (commit != nullptr) (*commit)();
+            if (commit != nullptr) {
+                (*commit)();
+                if (recordsWork) Graphics::Recorder::NoteCommittedWork();
+            }
             if (!isDraw) GuestMemory::BreakProofs();
         } catch (const std::exception&) {
             failed = true;
