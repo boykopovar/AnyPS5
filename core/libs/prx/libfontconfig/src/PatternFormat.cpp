@@ -195,9 +195,18 @@ FcBool FcStrBufData(FcStrBuf* buf, const FcChar8* data, int length) {
     return FcTrue;
 }
 
+FcBool FcStrBufSpan(FcStrBuf* buf, const char* data, std::size_t length) {
+    if (buf->len < 0 || length > static_cast<std::size_t>((std::numeric_limits<int>::max)() - buf->len)) {
+        buf->failed = true;
+        return FcFalse;
+    }
+    return FcStrBufData(buf, reinterpret_cast<const FcChar8*>(data), static_cast<int>(length));
+}
+
 FcBool FcStrBufChar(FcStrBuf* buf, FcChar8 value) { return FcStrBufData(buf, &value, 1); }
 FcBool FcStrBufString(FcStrBuf* buf, const FcChar8* text) {
-    return FcStrBufData(buf, text, std::strlen(reinterpret_cast<const char*>(text)));
+    const auto* cursor = reinterpret_cast<const char*>(text);
+    return FcStrBufSpan(buf, cursor, std::strlen(cursor));
 }
 
 FcChar8* FcStrBufDone(FcStrBuf* buf) {
@@ -247,7 +256,7 @@ FcBool AddFormatValue(FcPattern* pat, const char* name, FcValue value) {
 FcBool UnparseString(FcStrBuf* buf, const FcChar8* text, const char* escape) {
     const auto* cursor = reinterpret_cast<const char*>(text);
     if (!escape || !escape[0]) {
-        return FcStrBufData(buf, text, static_cast<int>(std::strlen(cursor)));
+        return FcStrBufSpan(buf, cursor, std::strlen(cursor));
     }
     bool escapeMap[256]{};
     for (const auto* p = reinterpret_cast<const unsigned char*>(escape); *p; ++p) escapeMap[*p] = true;
@@ -256,7 +265,7 @@ FcBool UnparseString(FcStrBuf* buf, const FcChar8* text, const char* escape) {
     while (const auto c = static_cast<unsigned char>(*cursor)) {
         if (escapeMap[c]) {
             if (cursor > spanStart) {
-                if (!FcStrBufData(buf, reinterpret_cast<const FcChar8*>(spanStart), static_cast<int>(cursor - spanStart)))
+                if (!FcStrBufSpan(buf, spanStart, static_cast<std::size_t>(cursor - spanStart)))
                     return FcFalse;
             }
             const FcChar8 pair[2] = {static_cast<FcChar8>(escapePrefix), static_cast<FcChar8>(c)};
@@ -268,7 +277,7 @@ FcBool UnparseString(FcStrBuf* buf, const FcChar8* text, const char* escape) {
         ++cursor;
     }
     if (cursor > spanStart) {
-        if (!FcStrBufData(buf, reinterpret_cast<const FcChar8*>(spanStart), static_cast<int>(cursor - spanStart)))
+        if (!FcStrBufSpan(buf, spanStart, static_cast<std::size_t>(cursor - spanStart)))
             return FcFalse;
     }
     return !buf->failed;
