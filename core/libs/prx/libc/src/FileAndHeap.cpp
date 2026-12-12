@@ -450,7 +450,7 @@ FileStream* APS5_VABI fdopen_nid_postfix(int descriptor, const char* mode) {
         std::erase(nativeMode, 'x');
         const auto release = [](void* pointer) { ::operator delete(pointer); };
         std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
 #ifdef _WIN32
         const auto handle = WindowsDescriptorHandle_nid_no_patch(descriptor);
         if (handle == INVALID_HANDLE_VALUE) { errno = 9; return nullptr; }
@@ -562,7 +562,7 @@ static std::FILE* OpenDirectoryHandle(const std::filesystem::path& path) {
 static FileStream* OpenDirectoryStream(const std::filesystem::path& path) {
     const auto release = [](void* pointer) { ::operator delete(pointer); };
     std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
-    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto* native = OpenDirectoryHandle(path);
     if (!native) return nullptr;
     auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
@@ -718,7 +718,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
         if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
         if (!device) return nullptr;
-        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto preallocatedGate = std::make_shared<FileStreamGate>();
         auto stream = std::make_unique<FileStream>(device.get(), true, FileStream::Registration::Deferred);
         stream->MarkRandomDevice();
         stream->Register_nid_no_patch(std::move(preallocatedGate));
@@ -748,7 +748,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     // APS5_LOG_OUT("success: \"%s\"", abs_path.c_str());
     if (parsed->append) static_cast<void>(std::fseek(handle.get(), 0, SEEK_END));
     if (parsed->writes) RecordWrittenPath_nid_no_patch(fpath);
-    auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+    auto preallocatedGate = std::make_shared<FileStreamGate>();
     auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     handle.release();
@@ -838,16 +838,16 @@ std::uint64_t& ReservedRegistryIdsRef_nid_no_patch() {
 
 }
 
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate) {
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
     if (stream->_registered_nid_no_patch) return;
-    std::shared_ptr<std::recursive_mutex> gate;
+    std::shared_ptr<FileStreamGate> gate;
     std::FILE* const native = stream->RawHandle_nid_no_patch();
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr && !gate; cur = cur->_nextStream_nid_no_patch) {
         if (cur == stream) continue;
         if (cur->_gate_nid_no_patch && cur->RawHandle_nid_no_patch() == native) gate = cur->_gate_nid_no_patch;
     }
-    if (!gate) gate = preallocatedGate ? std::move(preallocatedGate) : std::make_shared<std::recursive_mutex>();
+    if (!gate) gate = preallocatedGate ? std::move(preallocatedGate) : std::make_shared<FileStreamGate>();
     auto& nextId = NextRegistryIdRef_nid_no_patch();
     if (nextId == 0 || ReservedRegistryIdsRef_nid_no_patch() > std::numeric_limits<std::uint64_t>::max() - nextId)
         throw std::runtime_error("FileStream: registry id overflow");
@@ -880,7 +880,7 @@ std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStre
             if (stream->_pinCount_nid_no_patch == std::numeric_limits<std::uint32_t>::max())
                 throw std::runtime_error("FileStream: pin count overflow");
             ++stream->_pinCount_nid_no_patch;
-            return stream->_gate_nid_no_patch;
+            return stream->GatePtr_nid_no_patch();
         }
     }
     return nullptr;
@@ -951,7 +951,7 @@ PinNextFileStream_nid_no_patch(std::uint64_t& cursor) {
         throw std::runtime_error("FileStream: pin count overflow");
     ++best->_pinCount_nid_no_patch;
     cursor = best->_registryId_nid_no_patch > 0 ? best->_registryId_nid_no_patch - 1 : 0;
-    return {best, best->_gate_nid_no_patch};
+    return {best, best->GatePtr_nid_no_patch()};
 }
 
 void DetachFileStreamAliasesForNative_nid_no_patch(FileStream* source, std::FILE* native) {
@@ -982,7 +982,7 @@ std::uint64_t FileStreamRegistrySnapshot_nid_no_patch() {
 
 void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* members, std::uint64_t snapshot) {
     std::lock_guard<std::recursive_mutex> lock(FileStreamRegistryMutex_nid_no_patch());
-    source->ClearPushback();
+    source->ClearPushbackFor(members);
     if (!members) return;
     for (FileStream* cur = FileStreamRegistryHead_nid_no_patch(); cur != nullptr; cur = cur->_nextStream_nid_no_patch) {
         if (cur == source || cur->_retired_nid_no_patch || cur->_registryId_nid_no_patch > snapshot
@@ -995,7 +995,6 @@ void SynchronizeFileStreamAliases_nid_no_patch(FileStream* source, std::FILE* me
         cur->directory = source->directory;
         cur->lowSurrogate = source->lowSurrogate;
         cur->pushedBack = source->pushedBack;
-        cur->ClearPushback();
         cur->seekableCache = source->seekableCache;
     }
 }

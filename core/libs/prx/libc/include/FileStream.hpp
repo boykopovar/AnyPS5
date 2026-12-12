@@ -135,9 +135,15 @@ extern "C" int KeepHostStandardError_nid_no_patch();
 extern "C" int KeepHostStandardOutput_nid_no_patch();
 
 class FileStream;
+struct FileStreamGate {
+    std::recursive_mutex mutex;
+    std::FILE* pushbackHandle = nullptr;
+    std::string pushedBackBytes;
+};
+
 extern "C" std::recursive_mutex& FileStreamRegistryMutex_nid_no_patch();
 extern "C" FileStream*& FileStreamRegistryHead_nid_no_patch();
-void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<std::recursive_mutex> preallocatedGate = {});
+void RegisterFileStream_nid_no_patch(FileStream* stream, std::shared_ptr<FileStreamGate> preallocatedGate = {});
 void UnlinkFileStream_nid_no_patch(FileStream* stream);
 std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream* stream, bool allowRetiredStatic = false);
 void UnpinFileStream_nid_no_patch(FileStream* stream);
@@ -175,13 +181,13 @@ class FileStream {
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
     FileStream* _nextStream_nid_no_patch = nullptr;
-    std::shared_ptr<std::recursive_mutex> _gate_nid_no_patch;
+    std::shared_ptr<FileStreamGate> _gate_nid_no_patch;
     std::uint64_t _registryId_nid_no_patch = 0;
     std::uint32_t _pinCount_nid_no_patch = 0;
     bool _registered_nid_no_patch = false;
     bool _retired_nid_no_patch = false;
 
-    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<std::recursive_mutex>);
+    friend void RegisterFileStream_nid_no_patch(FileStream*, std::shared_ptr<FileStreamGate>);
     friend void UnlinkFileStream_nid_no_patch(FileStream*);
     friend std::shared_ptr<std::recursive_mutex> PinFileStreamIfValid_nid_no_patch(FileStream*, bool);
     friend void UnpinFileStream_nid_no_patch(FileStream*);
@@ -204,8 +210,6 @@ class FileStream {
     void StoreHandleAtomic_nid_no_patch(std::FILE* value) {
         __atomic_store_n(&_handle, value, __ATOMIC_RELEASE);
     }
-    std::string bytesPushedBack;
-    bool pushbackLive = false;
     signed char seekableCache = -1;
 #ifdef _WIN32
     char* pushbackBuffer = nullptr;
@@ -243,13 +247,20 @@ class FileStream {
     }
 #endif
 
-public:
-    std::string& PushedBackBytes() { return bytesPushedBack; }
-    bool PushbackLive() const { return pushbackLive; }
-    void ClearPushback() {
-        bytesPushedBack.clear();
-        pushbackLive = false;
+    void ClearPushbackFor(std::FILE* native) {
+        if (_gate_nid_no_patch && _gate_nid_no_patch->pushbackHandle == native) {
+            _gate_nid_no_patch->pushedBackBytes.clear();
+            _gate_nid_no_patch->pushbackHandle = nullptr;
+        }
     }
+
+public:
+    std::string_view PushedBackBytes() const {
+        if (!_gate_nid_no_patch || _gate_nid_no_patch->pushbackHandle != LoadHandleAtomic_nid_no_patch()) return {};
+        return _gate_nid_no_patch->pushedBackBytes;
+    }
+    bool PushbackLive() const { return !PushedBackBytes().empty(); }
+    void ClearPushback() { ClearPushbackFor(LoadHandleAtomic_nid_no_patch()); }
 
     bool IsRegularFile() {
         if (seekableCache < 0) {
@@ -273,10 +284,14 @@ public:
 #endif
     }
 
-    void NotePushedBackByte(char byte, bool wasLive) {
-        if (!wasLive) bytesPushedBack.clear();
-        bytesPushedBack.push_back(byte);
-        pushbackLive = true;
+    void NotePushedBackByte(char byte) {
+        auto& gate = *_gate_nid_no_patch;
+        auto* native = LoadHandleAtomic_nid_no_patch();
+        if (gate.pushbackHandle != native) {
+            gate.pushedBackBytes.clear();
+            gate.pushbackHandle = native;
+        }
+        gate.pushedBackBytes.push_back(byte);
     }
 
 
@@ -305,7 +320,7 @@ public:
         if (_registered_nid_no_patch) UnlinkFileStream_nid_no_patch(this);
     }
 
-    void Register_nid_no_patch(std::shared_ptr<std::recursive_mutex> preallocatedGate = {}) {
+    void Register_nid_no_patch(std::shared_ptr<FileStreamGate> preallocatedGate = {}) {
         RegisterFileStream_nid_no_patch(this, std::move(preallocatedGate));
     }
 
@@ -313,7 +328,10 @@ public:
     static FileStream* RegistryHead_nid_no_patch() { return FileStreamRegistryHead_nid_no_patch(); }
     FileStream* NextStream_nid_no_patch() const { return _nextStream_nid_no_patch; }
     std::FILE* RawHandle_nid_no_patch() const { return LoadHandleAtomic_nid_no_patch(); }
-    std::shared_ptr<std::recursive_mutex> GatePtr_nid_no_patch() const { return _gate_nid_no_patch; }
+    std::shared_ptr<std::recursive_mutex> GatePtr_nid_no_patch() const {
+        if (!_gate_nid_no_patch) return {};
+        return {_gate_nid_no_patch, &_gate_nid_no_patch->mutex};
+    }
     bool IsRetired_nid_no_patch() const { return _retired_nid_no_patch; }
 
     FileStream(const FileStream&) = delete;
@@ -625,14 +643,22 @@ public:
     }
 
     void SyncStatus() {
-        pushbackLive = false;
+        ClearPushback();
+        RefreshStatus();
+    }
+
+    void RefreshStatus() {
         auto* h = LoadHandleAtomic_nid_no_patch();
         if (!h) return;
         PublishStatus(std::feof(h) != 0, std::ferror(h) != 0 || guestError);
     }
 
     void SyncUnlockedStatus() {
-        pushbackLive = false;
+        ClearPushback();
+        RefreshUnlockedStatus();
+    }
+
+    void RefreshUnlockedStatus() {
         auto* h = LoadHandleAtomic_nid_no_patch();
         if (!h) return;
 #ifdef _WIN32
@@ -776,7 +802,7 @@ public:
 
     void SetError() {
         guestError = true;
-        SyncStatus();
+        RefreshStatus();
     }
 
     void ClearError() {
@@ -784,7 +810,7 @@ public:
         if (!h) return;
         std::clearerr(h);
         guestError = false;
-        SyncStatus();
+        RefreshStatus();
     }
 
     char16_t TakeLowSurrogate() {
@@ -822,6 +848,7 @@ public:
         ReleasePushbackBuffer(native);
         ::_unlock_file(native);
 #endif
+        ClearPushbackFor(native);
         StoreHandleAtomic_nid_no_patch(nullptr);
         _guest.flags = 0;
         _guest.descriptor = -1;
