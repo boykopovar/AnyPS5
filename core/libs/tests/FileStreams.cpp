@@ -2765,6 +2765,55 @@ static void CheckOrdinaryCharacterScans() {
 #endif
 }
 
+static void CheckUnlockedStreamStatus() {
+    {
+        FileStream stream(TemporaryFile::Open());
+        Require(fwide_nid_postfix(&stream, 0) == 0, "fwide queries an unoriented stream");
+        Require(feof_unlocked_nid_postfix(&stream) == 0, "a fresh stream is not at end of file");
+        const int descriptor = fileno_nid_postfix(&stream);
+        Require(descriptor >= 0, "fileno returns a descriptor");
+        Require(fileno_unlocked_nid_postfix(&stream) == descriptor, "fileno_unlocked matches fileno");
+        Require(fileno_unlocked_nid_postfix(nullptr) == -1, "fileno_unlocked refuses a null stream");
+        Require(fwrite_nid_postfix("a", 1, 1, &stream) == 1, "write before the end-of-file case");
+        rewind_nid_postfix(&stream);
+        Require(fgetc_nid_postfix(&stream) == 'a', "read the only byte");
+        Require(fgetc_nid_postfix(&stream) == EOF, "read past the end");
+        Require(feof_unlocked_nid_postfix(&stream) != 0, "feof_unlocked reports end of file");
+        clearerr_unlocked_nid_postfix(&stream);
+        Require(feof_unlocked_nid_postfix(&stream) == 0, "clearerr_unlocked clears end of file");
+        Require(ferror_unlocked_nid_postfix(&stream) == 0, "clearerr_unlocked keeps the error clear");
+        Require(stream.Close() == 0, "close the unlocked status stream");
+        Require(fileno_unlocked_nid_postfix(&stream) == -1, "fileno_unlocked refuses a closed stream");
+    }
+    {
+        FileStream wide(TemporaryFile::Open());
+        Require(fwide_nid_postfix(&wide, 1) == 1, "fwide fixes wide orientation");
+        Require(fwide_nid_postfix(&wide, 0) == 1, "fwide keeps the wide orientation");
+        Require(wide.Close() == 0, "close the wide stream");
+    }
+    {
+        FileStream narrow(TemporaryFile::Open());
+        Require(fwide_nid_postfix(&narrow, -1) == -1, "fwide fixes narrow orientation");
+        Require(fwide_nid_postfix(&narrow, 0) == -1, "fwide keeps the narrow orientation");
+        Require(narrow.Close() == 0, "close the narrow stream");
+    }
+}
+
+static void CheckUnlockedErrorStatus(const std::string& base) {
+    const std::string path = base + ".unlocked-status";
+    auto* stream = fopen_nid_postfix(path.c_str(), "wb");
+    Require(stream != nullptr, "fopen for the unlocked error case");
+    Require(fwrite_nid_postfix("abc", 1, 3, stream) == 3, "write before the read error");
+    errno = 77;
+    Require(fgetc_nid_postfix(stream) == EOF && errno == 77, "read on a write-only stream");
+    Require(ferror_unlocked_nid_postfix(stream) != 0, "ferror_unlocked reports the read error");
+    clearerr_unlocked_nid_postfix(stream);
+    Require(ferror_unlocked_nid_postfix(stream) == 0, "clearerr_unlocked clears the error");
+    Require(feof_unlocked_nid_postfix(stream) == 0, "clearerr_unlocked keeps end of file clear");
+    Require(fclose_nid_postfix(stream) == 0, "close the unlocked error stream");
+    Require(std::remove(path.c_str()) == 0, "remove the unlocked error file");
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--freopen-standard-owner-child") == 0) return FreopenStandardOwnerChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-aliases-child") == 0) return FreopenAliasesChild(argv[1]);
@@ -2796,6 +2845,8 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--freopen-exhausted-slots-child") == 0) return FreopenExhaustedSlotsChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--freopen-failed-lock-child") == 0) return FreopenFailedLockChild(argv[1]);
     Require(argc == 2);
+    CheckUnlockedStreamStatus();
+    CheckUnlockedErrorStatus(argv[1]);
     CheckExclusiveCppOpen(argv[1]);
     CheckShortCharacterScans();
     CheckReadErrnoAndStatus(argv[1]);
