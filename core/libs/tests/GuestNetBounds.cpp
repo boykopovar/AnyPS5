@@ -28,7 +28,6 @@ constexpr int kNetMsgDontwait = 0x80;
 constexpr int kEfault = 14;
 constexpr int kEinval = 22;
 constexpr int kEnospc = 28;
-constexpr int kNetErrEfault = static_cast<int>(0x80410100u | kEfault);
 constexpr int kNetErrEinval = static_cast<int>(0x80410100u | kEinval);
 
 void Check(bool condition, int line) {
@@ -162,11 +161,15 @@ int main() {
     RequireNetFail(sceNetGetMacAddress(reinterpret_cast<NetEtherAddr*>(span.end() - 3), 0), kEfault);
     RequireNetFail(sceNetGetMacAddress(reinterpret_cast<NetEtherAddr*>(ro.ptr()), 0), kEfault);
     Require(sceNetGetMacAddress(&mac, 0) == 0);
+    Require(sceNetGetMacAddress(reinterpret_cast<NetEtherAddr*>(span.end() - sizeof(NetEtherAddr)), 0) == 0);
+    Require(std::memcmp(span.end() - sizeof(NetEtherAddr), &mac, sizeof(mac)) == 0);
 
     RequireNetFail(sceNetEtherNtostr(reinterpret_cast<const NetEtherAddr*>(span.end() - 3), ntopBuf, sizeof(ntopBuf)), kEfault);
     RequireNetFail(sceNetEtherNtostr(&mac, span.end() - 8, 18), kEfault);
     RequireNetFail(sceNetEtherNtostr(&mac, ro.ptr(), 18), kEfault);
     Require(sceNetEtherNtostr(&mac, ntopBuf, sizeof(ntopBuf)) == 0);
+    Require(sceNetEtherNtostr(&mac, span.end() - 18, 18) == 0);
+    Require(std::strcmp(span.end() - 18, ntopBuf) == 0);
 
     char* const splitMacStr = span.end() - 8;
     std::memcpy(splitMacStr, "02:50:53", 8);
@@ -180,6 +183,7 @@ int main() {
     RequireNetFail(sceNetGetStatisticsInfo(reinterpret_cast<NetStatisticsInfo*>(ro.ptr()), 0), kEfault);
     NetStatisticsInfo stats{};
     Require(sceNetGetStatisticsInfo(&stats, 0) == 0);
+    Require(sceNetGetStatisticsInfo(reinterpret_cast<NetStatisticsInfo*>(span.end() - sizeof(NetStatisticsInfo)), 0) == 0);
 
     Require(sceNetInit_nid_postfix() == 0);
 
@@ -188,6 +192,10 @@ int main() {
     NetInterfaceInfo loInfo{};
     Require(sceNetGetIfList(2, &loInfo, 1) == 1);
     Require(loInfo.interfaceId == 2);
+    Require(sceNetGetIfList(2, reinterpret_cast<NetInterfaceInfo*>(span.end() - sizeof(NetInterfaceInfo)), 1) == 1);
+    NetInterfaceInfo exactLoInfo{};
+    std::memcpy(&exactLoInfo, span.end() - sizeof(NetInterfaceInfo), sizeof(exactLoInfo));
+    Require(exactLoInfo.interfaceId == 2);
 
     char* const splitSockName = span.end() - 4;
     std::memcpy(splitSockName, "sock", 4);
@@ -214,6 +222,20 @@ int main() {
     optlen = 4;
     Require(sceNetGetsockopt(sock, kNetSolSocket, kNetSoType, &optval, &optlen) == 0);
     Require(optval == kNetSockDgram);
+    optlen = 4;
+    Require(sceNetGetsockopt(sock, kNetSolSocket, kNetSoType, span.end() - sizeof(int), &optlen) == 0);
+    int exactOptval = 0;
+    std::memcpy(&exactOptval, span.end() - sizeof(int), sizeof(exactOptval));
+    Require(exactOptval == kNetSockDgram);
+    Require(optlen == 4);
+    const std::uint32_t initOptlen = 4;
+    std::memcpy(span.end() - sizeof(std::uint32_t), &initOptlen, sizeof(initOptlen));
+    optval = 0;
+    Require(sceNetGetsockopt(sock, kNetSolSocket, kNetSoType, &optval, reinterpret_cast<std::uint32_t*>(span.end() - sizeof(std::uint32_t))) == 0);
+    Require(optval == kNetSockDgram);
+    std::uint32_t exactOptlen = 0;
+    std::memcpy(&exactOptlen, span.end() - sizeof(std::uint32_t), sizeof(exactOptlen));
+    Require(exactOptlen == 4);
 
     std::uint8_t sockNameBuf[16]{};
     std::uint32_t sockNameLen = 16;
@@ -224,6 +246,10 @@ int main() {
     RequireNetFail(sceNetGetsockname(sock, ro.ptr(), &sockNameLen), kEfault);
     sockNameLen = 16;
     Require(sceNetGetsockname(sock, sockNameBuf, &sockNameLen) == 0);
+    sockNameLen = 16;
+    Require(sceNetGetsockname(sock, span.end() - 16, &sockNameLen) == 0);
+    Require(sockNameLen == 16);
+    Require(std::memcmp(span.end() - 16, sockNameBuf, 16) == 0);
 
     constexpr char kPing[4] = {'p', 'i', 'n', 'g'};
     RequireNetFail(sceNetSendto(sock, kPing, sizeof(kPing), 0, span.end() - 4, 16), kEfault);
@@ -231,14 +257,14 @@ int main() {
     char recvBuf[16]{};
     std::uint8_t fromAddr[16]{};
     std::uint32_t fromLen = 16;
-    Require(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgDontwait, fromAddr, reinterpret_cast<std::uint32_t*>(span.end() - 2)) == kNetErrEfault);
-    Require(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgDontwait, fromAddr, reinterpret_cast<std::uint32_t*>(ro.ptr())) == kNetErrEfault);
+    RequireNetFail(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgDontwait, fromAddr, reinterpret_cast<std::uint32_t*>(span.end() - 2)), kEfault);
+    RequireNetFail(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgDontwait, fromAddr, reinterpret_cast<std::uint32_t*>(ro.ptr())), kEfault);
 
     Require(sceNetSendto(sock, kPing, sizeof(kPing), 0, sockNameBuf, sockNameLen) == 4);
     fromLen = 16;
-    Require(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgPeek, span.end() - 4, &fromLen) == kNetErrEfault);
+    RequireNetFail(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgPeek, span.end() - 4, &fromLen), kEfault);
     fromLen = 16;
-    Require(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgPeek, ro.ptr(), &fromLen) == kNetErrEfault);
+    RequireNetFail(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), kNetMsgPeek, ro.ptr(), &fromLen), kEfault);
     fromLen = 16;
     Require(sceNetRecvfrom(sock, recvBuf, sizeof(recvBuf), 0, fromAddr, &fromLen) == 4);
     Require(fromLen == 16);
@@ -248,14 +274,14 @@ int main() {
     NetMsghdr sendMsg{};
     sendMsg.iov = &sendVec;
     sendMsg.iov_length = 1;
-    Require(sceNetSendmsg(sock, reinterpret_cast<const NetMsghdr*>(span.end() - 8), 0) == kNetErrEfault);
+    RequireNetFail(sceNetSendmsg(sock, reinterpret_cast<const NetMsghdr*>(span.end() - 8), 0), kEfault);
     sendMsg.iov = reinterpret_cast<NetIovec*>(span.end() - 4);
-    Require(sceNetSendmsg(sock, &sendMsg, 0) == kNetErrEfault);
+    RequireNetFail(sceNetSendmsg(sock, &sendMsg, 0), kEfault);
     sendMsg.iov = &sendVec;
-    Require(sceNetSendmsg(sock, &sendMsg, 0) == kNetErrEfault);
+    RequireNetFail(sceNetSendmsg(sock, &sendMsg, 0), kEfault);
     sendVec.base = nullptr;
     sendVec.length = 4;
-    Require(sceNetSendmsg(sock, &sendMsg, 0) == kNetErrEfault);
+    RequireNetFail(sceNetSendmsg(sock, &sendMsg, 0), kEfault);
     sendVec.base = ro.ptr();
     sendVec.length = 0;
     Require(sceNetSendmsg(sock, &sendMsg, 0) == kNetErrEinval || *sceNetErrnoLoc() != kEfault);
@@ -264,9 +290,9 @@ int main() {
     NetMsghdr recvMsg{};
     recvMsg.iov = &recvVec;
     recvMsg.iov_length = 1;
-    Require(sceNetRecvmsg(sock, reinterpret_cast<NetMsghdr*>(span.end() - 8), kNetMsgDontwait) == kNetErrEfault);
+    RequireNetFail(sceNetRecvmsg(sock, reinterpret_cast<NetMsghdr*>(span.end() - 8), kNetMsgDontwait), kEfault);
     recvMsg.iov = reinterpret_cast<NetIovec*>(span.end() - 4);
-    Require(sceNetRecvmsg(sock, &recvMsg, kNetMsgDontwait) == kNetErrEfault);
+    RequireNetFail(sceNetRecvmsg(sock, &recvMsg, kNetMsgDontwait), kEfault);
 
     Require(sceNetSocketClose(sock) == 0);
     Require(sceNetTerm() == 0);
