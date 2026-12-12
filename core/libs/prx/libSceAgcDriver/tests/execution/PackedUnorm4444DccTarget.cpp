@@ -185,7 +185,47 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Registers TargetRegisters(const Block& block, const Block& keys, std::uint32_t swap) {
+struct ReadOnlyKeys {
+    explicit ReadOnlyKeys(std::uint8_t key) {
+#ifdef _WIN32
+        data = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, BlockBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr, "cannot map the read-only key block");
+        std::memset(data, key, BlockBytes);
+        DWORD previous = 0;
+        Require(VirtualProtect(data, BlockBytes, PAGE_READONLY, &previous) != 0, "cannot make the key block read-only");
+#else
+        void* raw = mmap(nullptr, BlockBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(raw != MAP_FAILED, "cannot map the read-only key block");
+        data = static_cast<std::uint8_t*>(raw);
+        std::memset(data, key, BlockBytes);
+        Require(mprotect(data, BlockBytes, PROT_READ) == 0, "cannot make the key block read-only");
+#endif
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(data, BlockBytes, true, false, true);
+        }
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Address(), BlockBytes);
+        Require(AgcDriver::GuestMemory::Accessible(data, BlockBytes) && !AgcDriver::GuestMemory::Accessible(data, BlockBytes, true), "the key block is not readable and read-only");
+    }
+    ~ReadOnlyKeys() {
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Remove(data);
+        }
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, BlockBytes);
+#endif
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(Address(), BlockBytes);
+    }
+    ReadOnlyKeys(const ReadOnlyKeys&) = delete;
+    ReadOnlyKeys& operator=(const ReadOnlyKeys&) = delete;
+    std::uint64_t Address() const { return reinterpret_cast<std::uintptr_t>(data); }
+    std::uint8_t* data = nullptr;
+};
+
+AgcDriver::Registers TargetRegisters(const Block& block, const auto& keys, std::uint32_t swap) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
@@ -201,7 +241,7 @@ AgcDriver::Registers TargetRegisters(const Block& block, const Block& keys, std:
     return cx;
 }
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block& keys, std::uint32_t swap) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const auto& keys, std::uint32_t swap) {
     auto color = AgcDriver::Graphics::DecodeColorBuffer(TargetRegisters(block, keys, swap), 0);
     Require(color.format == VK_FORMAT_R16_UINT && color.elementBytes == 2 && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the DCC 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     Require(color.samples == 1 && color.dccAddress == keys.Address() && color.dccAlphaOnMsb == (swap < 2u), "the DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
@@ -501,6 +541,41 @@ bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& k
     return true;
 }
 
+void ExpectUnwritableKeysRefused(const std::function<void()>& run, const Block& block, const std::vector<std::uint16_t>& before, const ReadOnlyKeys& keys, std::uint8_t key, const std::string& what) {
+    try {
+        run();
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("whose key range is not writable") != std::string::npos, what + " was refused for another reason: " + error.what());
+        Require(std::memcmp(block.data, before.data(), block.bytes) == 0, what + " changed the surface's texels before it was refused");
+        Require(std::all_of(keys.data, keys.data + BlockBytes, [&](std::uint8_t stored) { return stored == key; }), what + " changed the read-only DCC keys");
+        return;
+    }
+    throw std::runtime_error(what + " was accepted although its DCC key range is not writable");
+}
+
+void UnwritableKeyTests(AgcDriver::VulkanDevice& device, Block& block, const ReadOnlyKeys& keys, const KeyCase& item, std::span<const std::uint32_t> distinctChannels, bool resident) {
+    std::uint32_t seed = 3000u + item.key;
+    for (const std::uint32_t swap : {0u, 1u}) {
+        const auto color = DecodeTarget(block, keys, swap);
+        const std::string target = std::string(" a 4_4_4_4 unorm target with component swap ") + std::to_string(swap) + " under read-only " + item.code + " DCC keys";
+        if (resident) {
+            for (const bool proxy : {false, true}) {
+                auto drawn = color;
+                drawn.blendProxy = proxy;
+                const auto before = Fill(block, ++seed);
+                ExpectUnwritableKeysRefused([&] { Draw(device, drawn, Float32Export, distinctChannels); }, block, before, keys, item.key, std::string(proxy ? "a MAX blend through the proxy into" : "a draw into") + target);
+            }
+        }
+        for (const auto mode : {AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, AgcDriver::Graphics::ColorMetadataPass::Mode::DccDecompress}) {
+            const auto before = Fill(block, ++seed);
+            AgcDriver::Graphics::ColorMetadataPass pass{};
+            pass.mode = mode;
+            pass.targets = {color};
+            ExpectUnwritableKeysRefused([&] { device.ColorMetadataPass(pass); }, block, before, keys, item.key, std::string(mode == AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear ? "a fast-clear eliminate of" : "a DCC decompress of") + target);
+        }
+    }
+}
+
 void RefusalTests(const Block& block, const Block& keys) {
     auto cx = TargetRegisters(block, keys, 2u);
     cx[0x31d] = (1u << 12u) | (1u << 15u);
@@ -520,6 +595,8 @@ int main() {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         const auto surfaceBytes = ColorTargetLayout(Width, Height, ColorTileMode::RenderTarget, 2).Bytes();
+        const ReadOnlyKeys unwritableKeys[]{ReadOnlyKeys(OneChannelDifferentCases[0].key), ReadOnlyKeys(OneChannelDifferentCases[1].key)};
+        Block unwritable[]{Block(surfaceBytes), Block(surfaceBytes)};
         Block alphaHigh(surfaceBytes);
         Block alphaHighKeys(BlockBytes);
         Block alphaLow(surfaceBytes);
@@ -539,6 +616,7 @@ int main() {
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
         const bool filled = PendingKeyFillTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels) && PendingKeyFillTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+        for (std::size_t index = 0; index < OneChannelDifferentCases.size(); ++index) UnwritableKeyTests(*device, unwritable[index], unwritableKeys[index], OneChannelDifferentCases[index], distinctChannels, std::getenv("APS5_NO_RESIDENT_TARGETS") == nullptr);
         std::puts(filled ? "DCC 4_4_4_4 unorm color target tests passed" : "DCC 4_4_4_4 unorm color target tests passed; the pending key fill cases did not run: the device records no GPU fill of the keys");
         return 0;
     } catch (const std::exception& error) {
