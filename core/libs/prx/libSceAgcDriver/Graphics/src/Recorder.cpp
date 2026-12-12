@@ -1453,6 +1453,11 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
+    DeviceLostHook() = std::move(hook);
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> reached{0};
@@ -1482,6 +1487,7 @@ struct Recorder::ProgressWatcher {
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     watching.store(false, std::memory_order_release);
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
