@@ -1278,7 +1278,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                 if (index >= modules.size() || modules[index] != ((param->id >> 8) & 0xffu)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
             }
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING &&
-                (!PS4_LIBRARY || Ngs2IsMasteringModuleParam(voice, param->id))) {
+                (!PS4_LIBRARY || param->id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN || Ngs2IsMasteringModuleParam(voice, param->id))) {
                 const int result = Ngs2CheckMasteringParamId(*voice.rack, param->id);
                 if (result != SCE_NGS2_OK) return result;
             }
