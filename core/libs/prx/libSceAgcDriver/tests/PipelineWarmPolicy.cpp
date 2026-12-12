@@ -58,7 +58,9 @@ void ParseTests() {
     Require(Throws({"--cache-root", "a", "--cpu-percent", "50", "--no-job"}), "a CPU rate without the job object is accepted");
 #ifdef _WIN32
     Require(Parse({"--cache-root", "a", "--cpu-percent", "50"}).cpuPercent == 50, "--cpu-percent was not read");
+    Require(Throws({"--cache-root", "a", "--memory-cap-mib", "4096", "--no-job"}), "a memory cap without the job object that enforces it is accepted");
 #else
+    Require(Parse({"--cache-root", "a", "--memory-cap-mib", "4096", "--no-job"}).capMiB == 4096u, "--no-job refuses a memory cap on a host that enforces it without a job object");
     Require(Throws({"--cache-root", "a", "--cpu-percent", "50"}), "a CPU rate is accepted on a host that cannot cap it");
 #endif
     Require(Throws({"--cache-root", "a", "--fast"}), "an unknown option is accepted");
@@ -76,6 +78,9 @@ void MemoryTests() {
     Require(MemoryCapBytes(25ull << 30u, options) == (25ull << 30u) - 11776 * MiB, "the cap with 25 GiB free is not what stays above the 11.5 GiB reserve");
     Require(MemoryCapBytes(11776 * MiB, options) == 0, "a cap is given when nothing is free above the reserve");
     Require(MemoryCapBytes(37ull << 30u, Parse({"--cache-root", "cache", "--memory-cap-mib", "4096"})) == 4096 * MiB, "--memory-cap-mib does not set the cap");
+#ifdef _WIN32
+    Require(MemoryCapBytes(37ull << 30u, Parse({"--cache-root", "cache", "--no-job"})) == 0, "a memory cap is reported without the job object that enforces it");
+#endif
     using AgcDriver::PipelineWarm::MayStart;
     Require(!MayStart(11776 * MiB, options) && MayStart(11776 * MiB + 1, options), "the start does not need more than the 11.5 GiB reserve free");
 }
