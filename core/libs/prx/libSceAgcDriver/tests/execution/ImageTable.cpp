@@ -4577,7 +4577,7 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     const auto biasedLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale);
     RequirePixelHeap(biasedLod, "bindless table sampler: LOD bias +1", device);
     RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias +1 did not sample level 1");
-    if (service != nullptr) {
+    if (service != nullptr && baseLod.pixelHeap && biasedLod.pixelHeap) {
         const auto afterLod = service->Totals();
         Require(afterLod.imageSlots - beforeLod.imageSlots == 1u && afterLod.samplerSlots - beforeLod.samplerSlots == 2u,
             "bindless table sampler: LOD-bias-only S# difference expected 1 image slot and 2 sampler slots, got " +
@@ -4791,6 +4791,9 @@ int main(int argc, char** argv) {
             const auto outcome = RunDirect(*device, PointClamp, Image(FloatTexels.data(), Format32Float));
             Require(outcome.runtimeImageCount != 0u && !Faulted(outcome), "direct sampled image did not lower to runtime descriptor fields");
             RequireRed(outcome, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "direct sampled image with runtime descriptor fields");
+            const auto other = RunDirect(*device, PointClamp, Image(OtherFloatTexels.data(), Format32Float));
+            Require(other.runtimeImageCount != 0u && !Faulted(other), "a second direct T# did not lower to runtime descriptor fields");
+            RequireRed(other, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(OtherFloatTexels[x]); }, "second direct T# with runtime descriptor fields");
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
