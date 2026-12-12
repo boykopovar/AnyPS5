@@ -2917,7 +2917,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.mipCount);
     mix(static_cast<std::uint64_t>(image.conversionFormat));
     mix(image.shaderSwizzle);
-    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u));
+    mix((image.read ? 1u : 0u) | (image.written ? 2u : 0u) | (image.atomic ? 4u : 0u) | (image.atomic64 ? 8u : 0u) | (image.depthCompare ? 16u : 0u) | (image.cube ? 32u : 0u) | (image.r128 ? 64u : 0u) | (image.srgbDecode ? 128u : 0u) | (image.narrowAtomicCompatible ? 256u : 0u));
     mix((image.srgbDecodeCompatible ? 1u : 0u) | (image.depthBits ? 2u : 0u) | (image.depthUnorm16 ? 4u : 0u) | (image.packed ? 8u : 0u) | (image.fmaskCompatible ? 16u : 0u) | (image.depthBitsCompatible ? 32u : 0u) | (image.constantSwizzle ? 64u : 0u) | (image.constantSwizzleCompatible ? 128u : 0u));
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
@@ -3088,7 +3088,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
-    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, Bindless::TableUses> runs;
     for (const auto& [table, tableUses] : uses) {
         if (tableUses.empty()) continue;
         const auto& column = columns[table];
@@ -3096,10 +3096,18 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
+        const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto flush = [&] {
-            if (count != 0u) runs[{first, count, stride, dwords}].insert(tableUses.begin(), tableUses.end());
+            if (count != 0u) {
+                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
+                if (!inserted && run->second != shared) {
+                    std::vector<Bindless::TableUse> combined;
+                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                    run->second = Bindless::TableUses(std::move(combined));
+                }
+            }
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
@@ -3120,7 +3128,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     }
     std::vector<Bindless::TableRegistration> out;
     out.reserve(runs.size());
-    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
     return out;
 }
 

@@ -10,98 +10,129 @@ namespace AgcDriver::Graphics {
 
 namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
 
-namespace {
-
-std::uint32_t firstScanBucket(std::span<const std::uint32_t> source, std::uint32_t buckets) {
-    for (std::uint32_t bucket = 0; bucket < buckets; ++bucket) {
-        if (source[static_cast<std::size_t>(bucket) * Abi::BucketWords + Abi::StateWord] != Abi::LiveState) return (bucket + 1u) & (buckets - 1u);
-    }
-    return 0u;
-}
-
-}
-
 DeviceImageKeys::DeviceImageKeys(std::uint32_t buckets, std::uint32_t maxBuckets) : maxBuckets(maxBuckets) {
     if (!std::has_single_bit(buckets) || buckets < Abi::ProbeSteps || maxBuckets < buckets || !std::has_single_bit(maxBuckets)) throw std::invalid_argument("device image keys: the bucket counts must be powers of two of at least " + std::to_string(Abi::ProbeSteps) + " buckets, the maximum not below the start");
     words.assign(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
 }
 
-std::optional<std::uint32_t> DeviceImageKeys::place(std::vector<std::uint32_t>& target, const Key& key, bool& found) const {
-    const auto mask = static_cast<std::uint32_t>(target.size() / Abi::BucketWords) - 1u;
+std::optional<std::uint32_t> DeviceImageKeys::place(std::vector<std::uint32_t>& target, const Key& key, std::vector<std::uint32_t>* moved, const std::function<void()>& beforeWrite) const {
+    const auto buckets = static_cast<std::uint32_t>(target.size() / Abi::BucketWords);
+    const auto mask = buckets - 1u;
     const auto home = Abi::Hash(key) & mask;
-    found = false;
+    const auto at = [&](std::uint32_t bucket) { return target.data() + static_cast<std::size_t>(bucket & mask) * Abi::BucketWords; };
+    const auto live = [&](std::uint32_t bucket) { return at(bucket)[Abi::StateWord] == Abi::LiveState; };
+    const auto reserveChanges = [&](std::size_t extra) {
+        if (moved == nullptr || moved->size() + extra <= moved->capacity()) return;
+        moved->reserve(std::max(moved->size() + extra, 2u * moved->capacity()));
+    };
     for (std::uint32_t step = 0; step < Abi::ProbeSteps; ++step) {
         const auto bucket = (home + step) & mask;
-        const auto* at = target.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
-        if (at[Abi::StateWord] != Abi::LiveState) return bucket;
-        if (std::equal(key.begin(), key.end(), at)) {
-            found = true;
+        if (!live(bucket)) {
+            reserveChanges(1u);
+            if (beforeWrite) beforeWrite();
             return bucket;
         }
+    }
+    auto distance = Abi::ProbeSteps;
+    while (distance < buckets && live(home + distance)) ++distance;
+    if (distance == buckets) return std::nullopt;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> moves;
+    while (distance >= Abi::ProbeSteps) {
+        const auto hole = (home + distance) & mask;
+        auto back = Abi::ProbeSteps - 1u;
+        for (; back != 0u; --back) {
+            Key resident{};
+            std::copy_n(at(hole - back), Abi::KeyWords, resident.begin());
+            if (((hole - Abi::Hash(resident)) & mask) < Abi::ProbeSteps) break;
+        }
+        if (back == 0u) return std::nullopt;
+        moves.emplace_back((hole - back) & mask, hole);
+        distance -= back;
+    }
+    reserveChanges(2u * moves.size() + 1u);
+    if (beforeWrite) beforeWrite();
+    for (const auto& [from, to] : moves) {
+        std::copy_n(at(from), Abi::BucketWords, at(to));
+        at(from)[Abi::StateWord] = Abi::EmptyState;
+        if (moved != nullptr) {
+            moved->push_back(from);
+            moved->push_back(to);
+        }
+    }
+    return (home + distance) & mask;
+}
+
+std::optional<std::uint32_t> DeviceImageKeys::locate(const Key& key) const {
+    const auto mask = Buckets() - 1u;
+    const auto home = Abi::Hash(key) & mask;
+    for (std::uint32_t step = 0; step < Abi::ProbeSteps; ++step) {
+        const auto bucket = (home + step) & mask;
+        const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+        if (at[Abi::StateWord] != Abi::LiveState) return std::nullopt;
+        if (std::equal(key.begin(), key.end(), at)) return bucket;
     }
     return std::nullopt;
 }
 
 std::optional<DeviceImageValue> DeviceImageKeys::Find(const Key& key) const {
-    const auto mask = Buckets() - 1u;
-    const auto home = Abi::Hash(key) & mask;
-    for (std::uint32_t step = 0; step < Abi::ProbeSteps; ++step) {
-        const auto* at = words.data() + static_cast<std::size_t>((home + step) & mask) * Abi::BucketWords;
-        if (at[Abi::StateWord] != Abi::LiveState) return std::nullopt;
-        if (std::equal(key.begin(), key.end(), at)) return DeviceImageValue{at[Abi::SlotWord], at[Abi::ModeWord], at[Abi::FaultWord], at[Abi::SamplerSlotWord]};
-    }
-    return std::nullopt;
+    const auto bucket = locate(key);
+    if (!bucket.has_value()) return std::nullopt;
+    const auto* at = words.data() + static_cast<std::size_t>(*bucket) * Abi::BucketWords;
+    return DeviceImageValue{at[Abi::SlotWord], at[Abi::ModeWord], at[Abi::FaultWord], at[Abi::SamplerSlotWord]};
 }
 
-std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& keep) {
-    std::vector<std::uint32_t> kept(words.size(), 0u);
-    std::uint32_t dropped = 0;
-    std::uint32_t live = 0;
-    const auto buckets = Buckets();
-    const auto start = firstScanBucket(words, buckets);
-    for (std::uint32_t offset = 0; offset < buckets; ++offset) {
-        const auto bucket = (start + offset) & (buckets - 1u);
+bool DeviceImageKeys::copyEntries(std::vector<std::uint32_t>& target, const std::function<bool(const Key&)>& keep, std::uint32_t& kept) const {
+    const auto mask = Buckets() - 1u;
+    std::uint32_t first = 0;
+    while (words[static_cast<std::size_t>(first) * Abi::BucketWords + Abi::StateWord] == Abi::LiveState) ++first;
+    for (std::uint32_t step = 1; step < Buckets(); ++step) {
+        const auto bucket = (first + step) & mask;
         const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
         if (at[Abi::StateWord] != Abi::LiveState) continue;
         Key key{};
         std::copy_n(at, Abi::KeyWords, key.begin());
-        if (!keep(key)) {
-            ++dropped;
-            continue;
-        }
-        bool found = false;
-        const auto destination = place(kept, key, found);
-        if (!destination.has_value()) throw std::runtime_error("device image keys: a retained key found no bucket in a table of the same size");
-        std::copy_n(at, Abi::BucketWords, kept.begin() + static_cast<std::ptrdiff_t>(*destination) * Abi::BucketWords);
-        ++live;
+        if (keep && !keep(key)) continue;
+        const auto destination = place(target, key);
+        if (!destination.has_value()) return false;
+        std::copy_n(at, Abi::BucketWords, target.data() + static_cast<std::size_t>(*destination) * Abi::BucketWords);
+        ++kept;
     }
+    return true;
+}
+
+std::uint32_t DeviceImageKeys::Retain(const std::function<bool(const Key&)>& keep) {
+    std::vector<std::uint32_t> target(words.size(), 0u);
+    std::uint32_t kept = 0;
+    if (!copyEntries(target, keep, kept)) throw std::runtime_error("device image keys: a retained key found no bucket in a table of the same size");
+    const auto dropped = entries - kept;
     if (dropped == 0u) return 0u;
-    words = std::move(kept);
-    entries = live;
+    words = std::move(target);
+    entries = kept;
     rebuilt = true;
     changed.clear();
     return dropped;
 }
 
-bool DeviceImageKeys::grow() {
-    const auto oldBuckets = Buckets();
-    const auto start = firstScanBucket(words, oldBuckets);
-    for (auto buckets = oldBuckets * 2u; buckets != 0u && buckets <= maxBuckets; buckets *= 2u) {
-        std::vector<std::uint32_t> moved(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
-        bool complete = true;
-        for (std::uint32_t offset = 0; offset < oldBuckets && complete; ++offset) {
-            const auto bucket = (start + offset) & (oldBuckets - 1u);
-            const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
-            if (at[Abi::StateWord] != Abi::LiveState) continue;
-            Key key{};
-            std::copy_n(at, Abi::KeyWords, key.begin());
-            bool found = false;
-            const auto destination = place(moved, key, found);
-            complete = destination.has_value();
-            if (complete) std::copy_n(at, Abi::BucketWords, moved.begin() + static_cast<std::ptrdiff_t>(*destination) * Abi::BucketWords);
-        }
-        if (!complete) continue;
-        words = std::move(moved);
+void DeviceImageKeys::store(std::vector<std::uint32_t>& target, std::uint32_t bucket, const Key& key, const DeviceImageValue& value) {
+    auto* at = target.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+    std::copy(key.begin(), key.end(), at);
+    at[Abi::StateWord] = Abi::LiveState;
+    at[Abi::SlotWord] = value.slot;
+    at[Abi::ModeWord] = value.mode;
+    at[Abi::FaultWord] = value.fault;
+    at[Abi::SamplerSlotWord] = value.samplerSlot;
+}
+
+bool DeviceImageKeys::grow(const Key& key, const MakeValue& makeValue) {
+    for (auto buckets = Buckets() * 2u; buckets != 0u && buckets <= maxBuckets; buckets *= 2u) {
+        std::vector<std::uint32_t> target(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
+        std::uint32_t kept = 0;
+        if (!copyEntries(target, {}, kept)) continue;
+        const auto bucket = place(target, key);
+        if (!bucket.has_value()) continue;
+        store(target, *bucket, key, makeValue());
+        words = std::move(target);
+        ++entries;
         rebuilt = true;
         changed.clear();
         return true;
@@ -110,31 +141,48 @@ bool DeviceImageKeys::grow() {
 }
 
 DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceImageValue& value) {
-    const auto store = [&](std::uint32_t bucket) {
-        auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
-        at[Abi::SlotWord] = value.slot;
-        at[Abi::ModeWord] = value.mode;
-        at[Abi::FaultWord] = value.fault;
-        at[Abi::SamplerSlotWord] = value.samplerSlot;
-        changed.push_back(bucket);
-    };
-    bool found = false;
-    if (const auto bucket = place(words, key, found); bucket.has_value() && found) {
-        store(*bucket);
+    return InsertWithValue(key, [&] { return value; });
+}
+
+DeviceImageKeys::Insertion DeviceImageKeys::InsertWithValue(const Key& key, const MakeValue& makeValue) {
+    if (const auto bucket = locate(key); bucket.has_value()) {
+        if (changed.size() == changed.capacity()) changed.reserve(std::max<std::size_t>(1u, 2u * changed.capacity()));
+        const auto value = makeValue();
+        changed.push_back(*bucket);
+        store(words, *bucket, key, value);
         return Insertion::Updated;
     }
-    if ((entries + 1u) * 2u > Buckets() && !grow()) return Insertion::Full;
-    for (;;) {
-        if (const auto bucket = place(words, key, found); bucket.has_value()) {
-            auto* at = words.data() + static_cast<std::size_t>(*bucket) * Abi::BucketWords;
-            std::copy(key.begin(), key.end(), at);
-            at[Abi::StateWord] = Abi::LiveState;
+    if (entries < Buckets() / 2u) {
+        DeviceImageValue value;
+        const auto bucket = place(words, key, &changed, [&] { value = makeValue(); });
+        if (bucket.has_value()) {
+            store(words, *bucket, key, value);
+            changed.push_back(*bucket);
             ++entries;
-            store(*bucket);
             return Insertion::Inserted;
         }
-        if (!grow()) return Insertion::Full;
     }
+    return grow(key, makeValue) ? Insertion::Inserted : Insertion::Full;
+}
+
+std::uint32_t DeviceImageKeys::InsertAfterRetiring(const Key& key, const MakeValue& makeValue, const std::function<bool(const Key&)>& drop) {
+    if (locate(key).has_value()) throw std::invalid_argument("device image keys: staged retirement requires a missing key");
+    for (auto buckets = Buckets(); buckets != 0u && buckets <= maxBuckets; buckets *= 2u) {
+        std::vector<std::uint32_t> target(static_cast<std::size_t>(buckets) * Abi::BucketWords, 0u);
+        std::uint32_t kept = 0;
+        if (!copyEntries(target, [&](const Key& resident) { return !drop(resident); }, kept)) continue;
+        if (kept == entries) return 0u;
+        const auto bucket = place(target, key);
+        if (!bucket.has_value()) continue;
+        store(target, *bucket, key, makeValue());
+        const auto dropped = entries - kept;
+        words = std::move(target);
+        entries = kept + 1u;
+        rebuilt = true;
+        changed.clear();
+        return dropped;
+    }
+    return 0u;
 }
 
 void DeviceImageKeys::Clear() {
