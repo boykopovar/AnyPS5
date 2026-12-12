@@ -171,6 +171,44 @@ void writeCaptured(Driver& driver, SubmissionCapture& capture, const CapturedSub
     }
 }
 
+std::uint64_t WordsHash(std::span<const std::uint32_t> words) {
+    return CaptureCommandRange::Hash(std::as_bytes(words));
+}
+
+bool HasInitialQueueState(const QueueState& state) {
+    static const QueueState initial;
+    return state.shader.empty() && state.context == initial.context && state.userConfig == initial.userConfig &&
+           !state.savedContext && state.constantRam.empty() && state.indexBase == 0 && state.drawIndirectBase == 0 &&
+           state.dispatchIndirectBase == 0 && !state.indexBufferSize && state.indexType == 0 && state.instanceCount == 1 &&
+           state.markers.empty() && state.predication.operation == 0 && state.sampleDumpBlocks == AllSampleDumpBlocks &&
+           !state.splitRenderExtent && !state.splitPrepare;
+}
+
+bool KeepsQueueState(std::span<const std::uint32_t> commands) {
+    for (std::size_t cursor = 0; cursor < commands.size();) {
+        const auto header = commands[cursor];
+        if (Pm4::FillerPacket(header)) {
+            ++cursor;
+            continue;
+        }
+        if ((header >> 30u) != 3u || Pm4::Predicated(header) || Pm4::PacketWords(header) > commands.size() - cursor) return false;
+        const auto opcode = (header >> 8u) & 0xffu;
+        const bool plainNop = opcode == 0x10u && ((header >> 2u) & 0x3fu) == 0;
+        if (opcode == 0x37u && (Pm4::PacketWords(header) < 2u || (commands[cursor + 1] & 0xf00u) == 0)) return false;
+        if (!plainNop && !Pm4::IsTagMarker(commands.subspan(cursor, Pm4::PacketWords(header))) && opcode != 0x37u && opcode != 0x3cu && opcode != 0x93u && opcode != 0x42u && opcode != 0x49u && opcode != 0x50u && opcode != 0x58u) return false;
+        cursor += Pm4::PacketWords(header);
+    }
+    return true;
+}
+
+bool RewindPrefixesKeepQueueState(const Submission* segment) {
+    for (; segment != nullptr; segment = segment->rewindParent) {
+        const auto commands = std::span(segment->commands);
+        if (!KeepsQueueState(commands.first(commands.size() - 2))) return false;
+    }
+    return true;
+}
+
 bool EopRelease(std::span<const std::uint32_t> words) {
     return words.size() >= 8 && (words[0] >> 30u) == 3u && Pm4::PacketWords(words[0]) == 8u && ((words[0] >> 8u) & 0xffu) == 0x49u && ((words[2] >> 24u) & 7u) == 2u;
 }
@@ -212,6 +250,7 @@ void Driver::copyRewindTail(Submission& tail, const std::uint32_t* guest, std::s
     tail.rewindWords = 0;
     tail.rewindReturns.clear();
     copyCommands(tail, guest, words);
+    if (!returns.empty()) tail.directWords = 0;
     std::size_t next = 0;
     std::size_t budget = std::size_t{1} << 26u;
     while (tail.rewindTail == nullptr && next < returns.size()) {
@@ -252,6 +291,9 @@ void Driver::copyCommands(Submission& submission, const std::uint32_t* guest, st
     submission.scanCursors.clear();
     submission.scanAll = false;
     submission.indirectSegments.clear();
+    submission.source = guest;
+    submission.sourceWords = words;
+    submission.directWords = std::numeric_limits<std::size_t>::max();
     std::size_t budget = std::size_t{1} << 26u;
     if (words <= budget) submission.commands.reserve(std::min<std::size_t>(words, std::size_t{1} << 14u));
     copySegment(submission, guest, words, budget, 0);
@@ -285,6 +327,30 @@ bool Driver::copySegment(Submission& submission, const std::uint32_t* guest, std
 bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::size_t words, std::size_t& budget, std::size_t depth, const std::uint32_t*& chained, std::size_t& chainedWords, const std::uint32_t* origin) {
     require(words <= budget, "command buffer jumps exceed the copy limit (a jump loop?)");
     budget -= words;
+    const auto* source = origin != nullptr ? origin : guest;
+    std::vector<std::uint32_t> copiedCommands;
+    if (submission.captureCommands != nullptr && words != 0) {
+        const auto bytes = words * sizeof(std::uint32_t);
+        require(GuestMemory::Accessible(guest, bytes), "cannot inspect a copied command buffer");
+        copiedCommands.reserve(words);
+        for (std::size_t cursor = 0; cursor < words;) {
+            const auto header = guest[cursor];
+            const auto count = Pm4::FillerPacket(header) ? std::size_t{1} : Pm4::PacketWords(header);
+            require(count != 0 && count <= words - cursor, "cannot inspect a truncated copied packet");
+            if ((header >> 30u) == 3u && ((header >> 8u) & 0xffu) == 0x59u) {
+                require(count == 2, "a REWIND packet must be two dwords");
+                const auto control = std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(guest + cursor + 1)).load(std::memory_order_acquire);
+                require((control & Pm4::RewindValid) != 0, "cannot inspect a queued indirect buffer with an unreleased REWIND");
+                copiedCommands.push_back(header);
+                copiedCommands.push_back(control);
+            } else {
+                copiedCommands.insert(copiedCommands.end(), guest + cursor, guest + cursor + count);
+            }
+            cursor += count;
+        }
+        submission.captureCommands->push_back({reinterpret_cast<std::uint64_t>(source), bytes, CaptureCommandRange::Hash(std::as_bytes(std::span(copiedCommands)))});
+        guest = copiedCommands.data();
+    }
     std::vector<std::pair<std::size_t, std::size_t>> guarded;
     const auto noteScanned = [&](std::size_t index, std::uint32_t header, std::uint32_t opcode) {
         if (!ScannedPacket(header, opcode)) return;
@@ -301,7 +367,6 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
         });
         for (const auto& range : guarded) require(range.first >= next, "conditional execution range ends inside a packet");
     };
-    const std::uint32_t* source = origin != nullptr ? origin : guest;
     const auto resumeAfter = [&](std::size_t next) {
         if (next < words) submission.rewindReturns.push_back({std::make_shared<const std::vector<std::uint32_t>>(guest + next, guest + words), source + next});
     };
@@ -321,6 +386,7 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
         }
         reach(cursor, cursor + count);
         const auto opcode = (header >> 8u) & 0xffu;
+        if (opcode == 0x3fu) submission.directWords = std::min(submission.directWords, submission.commands.size());
         if (opcode == 0x3fu && count == 14) {
             const auto mode = guest[cursor + 1] & 3u;
             require(mode == 1u || mode == 2u, "invalid COND_INDIRECT_BUFFER mode");
@@ -689,6 +755,201 @@ bool Driver::submissionPaced() const {
     return true;
 }
 
+Driver::ParkPoint& Driver::parkPoint() {
+    static thread_local ParkPoint point;
+    return point;
+}
+
+Driver::ParkResume Driver::resumeAt(const Submission& submission, std::optional<std::size_t> parked) {
+    const auto refuse = [&](std::uint64_t reason) { return ParkResume{0, reason, submission.serial, 0, 0}; };
+    const auto cursor = parked.value_or(0);
+    if (submission.suspend || submission.source == nullptr) return refuse(ParkWithoutGuestCommands);
+    if (parked && submission.directWords != std::numeric_limits<std::size_t>::max()) return refuse(ParkInsideIndirect);
+    if (submission.registerLists.size() != 0) return refuse(ParkWithRegisterLists);
+    if (submission.heldAtSubmit.lower_bound(cursor) != submission.heldAtSubmit.end()) return refuse(ParkWithAcceptedWait);
+    if (parked && (!KeepsQueueState(std::span(submission.commands).first(cursor)) || !RewindPrefixesKeepQueueState(submission.rewindParent))) return refuse(ParkAfterQueueState);
+    bool hasReplayWait = false;
+    ScanPackets(submission, [&](std::size_t at) {
+        if (at < cursor || (parked && at == cursor)) return true;
+        const auto header = submission.commands[at];
+        const auto opcode = (header >> 8u) & 0xffu;
+        hasReplayWait = (header >> 30u) == 3u && (opcode == 0x3cu || opcode == 0x93u) &&
+                        Pm4::PacketWords(header) >= 7 && ((submission.commands[at + 1] >> 4u) & 3u) == 1u;
+        return !hasReplayWait;
+    });
+    if (hasReplayWait) return refuse(ParkWithReplayWait);
+    for (auto flip = submission.flips.lower_bound(cursor); flip != submission.flips.end(); ++flip) {
+        if (EopRelease(std::span(submission.commands).subspan(flip->first))) return refuse(ParkBeforeReservedFlip);
+    }
+    const auto direct = submission.directWords != std::numeric_limits<std::size_t>::max() ? submission.directWords : submission.commands.size() - (submission.rewindTail != nullptr ? 1 : 0);
+    const auto copied = std::span(submission.commands).subspan(cursor, direct - cursor);
+    return {reinterpret_cast<std::uint64_t>(submission.source + cursor), submission.sourceWords - cursor, submission.serial, copied.size(), WordsHash(copied)};
+}
+
+Driver::ParkResume Driver::resumeAtRewind(const Submission& stalled) {
+    if (!stalled.rewindReturns.empty()) return {0, ParkInsideIndirect, stalled.serial, 0, 0};
+    const auto commands = std::span(stalled.commands);
+    if (!RewindPrefixesKeepQueueState(&stalled)) return {0, ParkAfterQueueState, stalled.serial, 0, 0};
+    return {reinterpret_cast<std::uint64_t>(stalled.rewindTail - 2), stalled.rewindWords + 2, stalled.serial, 1, WordsHash(commands.subspan(commands.size() - 2, 1))};
+}
+
+const char* Driver::describeParkRefusal(std::uint64_t reason) {
+    if (reason == ParkInsideIndirect) return "inside an indirect buffer, behind a REWIND that returns into one, or before copied indirect commands";
+    if (reason == ParkWithRegisterLists) return "in a submission with a cached indirect register list";
+    if (reason == ParkBeforeReservedFlip) return "ahead of the reserved EOP flip it releases";
+    if (reason == ParkWithoutGuestCommands) return "with no command buffer in guest memory (a suspend point, a CPU flip or an empty submission)";
+    if (reason == ParkAfterQueueState) return "after packets of its submission that set queue state or are not known to leave it unchanged, which a submit resumed at the wait would not run";
+    if (reason == ParkWordsChanged) return "on command words that guest memory no longer holds as the driver read them";
+    if (reason == ParkWithAcceptedWait) return "with a wait already satisfied when the submission was accepted";
+    if (reason == ParkWithPriorQueueState) return "with queue state left by earlier submissions";
+    if (reason == ParkWithReplayWait) return "with a memory wait whose acceptance decision could change in replay";
+    if (reason == ParkOnUnregisteredOutput) return "ahead of a flip or rendering wait for a video output that was unregistered after the submission was accepted, which a replayed submit would refuse";
+    return "at a wait landed before a guest read";
+}
+
+std::string Driver::DescribeBusy() {
+    std::lock_guard lock(mutex);
+    char text[224];
+    std::snprintf(text, sizeof(text), "%llu of %llu accepted submissions completed", static_cast<unsigned long long>(completed), static_cast<unsigned long long>(accepted));
+    std::string report = text;
+    for (const auto& [queue, worker] : workers) {
+        const auto fields = readAwaited(awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1], 0);
+        if (!fields && worker.pending.empty()) continue;
+        if (fields) {
+            std::snprintf(text, sizeof(text), "; queue 0x%x parked on the %s at 0x%llx, which %s, with %zu queued", queue, (fields->shape >> 32u) == 0 ? "REWIND" : "WAIT_REG_MEM", static_cast<unsigned long long>(fields->address),
+                          awaitsTitle(fields->address) ? "only the title stores" : "GPU work in flight may still store", worker.pending.size());
+        } else {
+            std::snprintf(text, sizeof(text), "; queue 0x%x not parked, with %zu queued", queue, worker.pending.size());
+        }
+        report += text;
+    }
+    if (const auto running = runningWorkers.load(std::memory_order_acquire); running != 0) {
+        std::snprintf(text, sizeof(text), "; %u queue workers running", running);
+        report += text;
+    }
+    if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) report += "; queued draws or label writes not committed yet";
+    return report;
+}
+
+bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vector<std::uint64_t>& finishedAhead, std::string& refusal) {
+    std::lock_guard lock(mutex);
+    parked.clear();
+    finishedAhead.clear();
+    if (!captureHold.load(std::memory_order_relaxed)) {
+        refusal = "the queue workers are not held at a settled boundary";
+        return false;
+    }
+    finishedAhead.assign(completedOutOfOrder.begin(), completedOutOfOrder.end());
+    std::vector<ParkedSubmission> ordered;
+    char text[384];
+    const auto refuse = [&](std::uint32_t queue, std::uint64_t awaited, std::uint64_t reason, const char* which) {
+        std::snprintf(text, sizeof(text), "%s of queue 0x%x, parked on 0x%llx, cannot be resumed by a replay: it waits %s", which, queue, static_cast<unsigned long long>(awaited), describeParkRefusal(reason));
+        refusal = text;
+        return false;
+    };
+    const auto namesUnregisteredOutput = [&](const Submission& submission, std::optional<std::size_t> parkedAt) {
+        const auto cursor = parkedAt.value_or(0);
+        bool missing = false;
+        ScanPackets(submission, [&](std::size_t at) {
+            if (at < cursor || (parkedAt && at == cursor)) return true;
+            const auto header = submission.commands[at];
+            missing = (header == FlipPacketHeader || header == RenderingWaitPacketHeader) && at + 1 < submission.commands.size() && !outputs.contains(submission.commands[at + 1]);
+            return !missing;
+        });
+        return missing;
+    };
+    const auto changed = [](const ParkResume& resume) {
+        if (resume.copied == 0) return false;
+        const auto* const words = reinterpret_cast<const std::uint32_t*>(static_cast<std::uintptr_t>(resume.address));
+        return !GuestMemory::Accessible(words, resume.copied * sizeof(std::uint32_t)) || WordsHash(std::span(words, resume.copied)) != resume.hash;
+    };
+    for (const auto& [queue, worker] : workers) {
+        const auto& slot = awaitedSlots[queue == 0 ? 0 : queue - 0x20 + 1];
+        const auto awaited = slot.address.load(std::memory_order_acquire);
+        if (awaited == 0) {
+            if (worker.pending.empty()) continue;
+            std::snprintf(text, sizeof(text), "queue 0x%x has %zu submissions queued but is not parked on a wait", queue, worker.pending.size());
+            refusal = text;
+            return false;
+        }
+        const auto fields = blockedOn(slot, awaited);
+        if (!fields) {
+            std::snprintf(text, sizeof(text), "the wait of queue 0x%x at 0x%llx was released or satisfied", queue, static_cast<unsigned long long>(awaited));
+            refusal = text;
+            return false;
+        }
+        const auto& point = slot.park;
+        if (point.submission == nullptr) return refuse(queue, awaited, 0, "the submission");
+        const auto resume = point.rewind ? resumeAtRewind(*point.submission) : resumeAt(*point.submission, point.cursor);
+        if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
+        if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
+        if (!point.rewind && namesUnregisteredOutput(*point.submission, point.cursor)) return refuse(queue, awaited, ParkOnUnregisteredOutput, "the submission");
+        ParkedSubmission item{queue, resume.address, resume.words, resume.serial, fields->generation, {}};
+        item.wait = {fields->address, fields->reference, fields->mask, static_cast<std::uint32_t>(fields->shape), static_cast<std::uint32_t>(fields->shape >> 32u)};
+        if (resume.copied != 0) item.commands.push_back({resume.address, resume.copied * sizeof(std::uint32_t), resume.hash});
+        ordered.push_back(std::move(item));
+        for (const auto& pending : worker.pending) {
+            const auto queued = resumeAt(pending, std::nullopt);
+            if (queued.address == 0) return refuse(queue, awaited, queued.words, "a submission queued behind the one");
+            if (changed(queued)) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+            if (namesUnregisteredOutput(pending, std::nullopt)) return refuse(queue, awaited, ParkOnUnregisteredOutput, "a submission queued behind the one");
+            ParkedSubmission item{queue, queued.address, queued.words, queued.serial, 0, {}};
+            if (pending.directWords != std::numeric_limits<std::size_t>::max()) {
+                try {
+                    Submission observed{};
+                    observed.captureCommands = &item.commands;
+                    copyCommands(observed, pending.source, pending.sourceWords);
+                    const bool sameTargets = std::ranges::equal(observed.indirectSegments, pending.indirectSegments, [](const auto& a, const auto& b) {
+                        return a.start == b.start && a.target == b.target && a.words == b.words;
+                    });
+                    const bool sameReturns = std::ranges::equal(observed.rewindReturns, pending.rewindReturns, [](const auto& a, const auto& b) {
+                        return a.origin == b.origin && *a.words == *b.words;
+                    });
+                    if (observed.commands != pending.commands || observed.conditionalEnds != pending.conditionalEnds || !sameTargets ||
+                        observed.rewindTail != pending.rewindTail || observed.rewindWords != pending.rewindWords || !sameReturns) {
+                        return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                    }
+                } catch (const std::exception&) {
+                    return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                }
+            } else if (queued.copied != 0) {
+                item.commands.push_back({queued.address, queued.copied * sizeof(std::uint32_t), queued.hash});
+                if (pending.rewindTail != nullptr) {
+                    const auto* const control = pending.rewindTail - 1;
+                    if (!GuestMemory::Accessible(control, sizeof(*control))) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                    const auto address = reinterpret_cast<std::uint64_t>(control);
+                    const auto value = static_cast<std::uint32_t>(Pm4::LoadLabel(address, sizeof(*control)));
+                    item.commands.push_back({address, sizeof(value), CaptureCommandRange::Hash(std::as_bytes(std::span(&value, 1)))});
+                }
+            }
+            ordered.push_back(std::move(item));
+        }
+    }
+    if (runningWorkers.load(std::memory_order_seq_cst) != 0) {
+        refusal = "a queue worker passed its wait while the boundary was held";
+        return false;
+    }
+    if (!ordered.empty()) {
+        for (const auto& [queue, state] : queues) {
+            if (HasInitialQueueState(state)) continue;
+            const auto item = std::ranges::find(ordered, queue, &ParkedSubmission::queue);
+            if (item != ordered.end()) return refuse(queue, item->wait.address, ParkWithPriorQueueState, "the submission");
+            if (queue == 0 && resetGraphics) continue;
+            std::snprintf(text, sizeof(text), "idle queue 0x%x retains queue state left by earlier submissions", queue);
+            refusal = text;
+            return false;
+        }
+    }
+    if (ordered.size() + finishedAhead.size() != accepted - completed) {
+        std::snprintf(text, sizeof(text), "%llu submissions are in flight but %zu wait on a parked queue", static_cast<unsigned long long>(accepted - completed - finishedAhead.size()), ordered.size());
+        refusal = text;
+        return false;
+    }
+    std::ranges::sort(ordered, {}, &ParkedSubmission::serial);
+    parked = std::move(ordered);
+    return true;
+}
+
 void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
     if (queue != 0 || flipHolders.load(std::memory_order_acquire) == 0 || queue0AwaitsTitle.load(std::memory_order_acquire) || !awaitsTitle(awaited)) return;
     std::lock_guard lock(mutex);
@@ -899,6 +1160,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     std::atomic_ref<std::uint32_t> control(*const_cast<std::uint32_t*>(stalled.rewindTail - 1));
     if ((control.load(std::memory_order_acquire) & Pm4::RewindValid) == 0) {
         noteRewindWaitFields(stalled.queue);
+        const ParkPointScope resumable({&stalled, 0, true});
         noteWaitBlocked(stalled.queue, reinterpret_cast<std::uint64_t>(stalled.rewindTail - 1), true);
         struct BlockedWait {
             Driver& driver;
@@ -918,6 +1180,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
     }
     Submission tail{};
     tail.queue = stalled.queue;
+    tail.rewindParent = &stalled;
     if (APS5_ENABLE_TIMING_LOG) tail.receivedAt = std::chrono::steady_clock::now();
     auto& released = releasedTails();
     if (!released.empty() && released.front() == stalled.rewindTail - 1) {
@@ -1012,6 +1275,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
         GuestMemory::CheckRange(descriptor.addr, static_cast<std::size_t>(descriptor.dw_num) * sizeof(std::uint32_t), alignof(std::uint32_t));
         copyCommands(submission, descriptor.addr, descriptor.dw_num);
     }
+    if (cpuFlip) submission.source = nullptr;
     const auto copied = profile ? std::chrono::steady_clock::now() : start;
     if (APS5_ENABLE_TIMING_LOG) submission.copiedAt = std::chrono::steady_clock::now();
     validate(submission, descriptor.addr);
@@ -1248,6 +1512,8 @@ void Driver::noteWaitBlocked(std::uint32_t queue, std::uint64_t awaited, bool bl
         runningWorkers.fetch_add(1, std::memory_order_seq_cst);
         while (captureHold.load(std::memory_order_seq_cst)) PollSleep();
         slot.generation.fetch_add(1, std::memory_order_release);
+    } else {
+        slot.park = parkPoint();
     }
     slot.address.store(blocked ? awaited : 0, std::memory_order_release);
     if (blocked) {

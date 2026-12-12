@@ -416,6 +416,9 @@ void requireWatch(const FrameMemoryChunk& chunk) {
 
 Skipped restoreMemory(const FrameCaptureReader& reader) {
     if (reader.Version() < 2) throw std::runtime_error("frame replay: calls format 1 does not record whether GPU writes had landed before each memory delta was read; record the capture again");
+    if (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && std::ranges::none_of(reader.Calls(), [](const FrameCall& call) { return call.kind == FrameCallKind::FrameStart; })) {
+        throw std::runtime_error("frame replay: a calls format 5 capture has no FrameStart, so nothing after its resumed submissions releases them; keep FrameStart when filtering the capture");
+    }
     std::uintptr_t base = 0;
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);

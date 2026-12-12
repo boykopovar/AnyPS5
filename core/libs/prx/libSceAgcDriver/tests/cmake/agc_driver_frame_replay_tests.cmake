@@ -47,6 +47,14 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_replay_reservation_error PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+        add_test(NAME agc_driver_frame_replay_resumed_without_start COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> resumed_without_start)
+        set_tests_properties(agc_driver_frame_replay_resumed_without_start PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame replay resumed without start;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                TIMEOUT 30 SKIP_RETURN_CODE 77)
+        if(WIN32)
+            set_tests_properties(agc_driver_frame_replay_resumed_without_start PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
         add_test(NAME agc_driver_frame_replay_concurrent COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> concurrent)
         set_tests_properties(agc_driver_frame_replay_concurrent PROPERTIES
                 ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-concurrent-capture;APS5_FRAME_CAPTURE_AT_FLIP=1;APS5_FRAME_CAPTURE_FRAMES=8;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
@@ -125,6 +133,14 @@ if(BUILD_TESTING)
                 SKIP_RETURN_CODE 77 TIMEOUT 30)
         if(WIN32)
             set_tests_properties(agc_driver_frame_replay_rewind_after_last_call PROPERTIES ENVIRONMENT_MODIFICATION
+                    "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+        add_test(NAME agc_driver_frame_replay_busy_start COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> busy_start)
+        set_tests_properties(agc_driver_frame_replay_busy_start PROPERTIES
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_FRAME_CAPTURE=${CMAKE_CURRENT_BINARY_DIR}/frame-replay-busy_start-capture;APS5_FRAME_CAPTURE_AT_FLIP=2;APS5_FRAME_CAPTURE_FRAMES=2;APS5_FRAME_CAPTURE_BUSY_START_MS=5000;APS5_FRAME_CAPTURE_MIN_FREE_BYTES=0"
+                SKIP_RETURN_CODE 77 TIMEOUT 120)
+        if(WIN32)
+            set_tests_properties(agc_driver_frame_replay_busy_start PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
         add_test(NAME agc_driver_frame_replay_unfinished_exit COMMAND agc_driver_frame_replay_tests $<TARGET_FILE:agc_frame_replay> unfinished_exit)
