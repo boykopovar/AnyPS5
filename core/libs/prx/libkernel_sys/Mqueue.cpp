@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "SceTypes.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel_sys/MqueueWait.hpp"
@@ -153,7 +154,7 @@ auto FindQueueSlot(std::string_view name) {
 }
 
 int Fail(int error) {
-    *__error_nid_postfix() = error;
+    *__error_nid_no_patch() = error;
     return -1;
 }
 
@@ -224,7 +225,7 @@ int CheckName(const char* path, QueueName& name) {
 
 std::uint64_t MonotonicDeadline(const GuestTimespec* abstime) {
     KernelTimespec realtime{};
-    clock_gettime_nid_postfix(GuestClockRealtime, &realtime);
+    clock_gettime_nid_no_patch(GuestClockRealtime, &realtime);
     return MqueueWait::MonotonicDeadline(abstime->seconds, abstime->nanoseconds, realtime.tv_sec, realtime.tv_nsec,
                                          TimedWait::NowNanos());
 }

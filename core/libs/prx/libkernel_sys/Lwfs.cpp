@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/LibKernelSysProviders.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -22,7 +23,7 @@ int Reject(int32_t fd) {
     int error = GuestEbadf;
     if (GuestSocketIsOpen_nid_no_patch(fd)) error = GuestEaddrnotavail;
     else if (IsKqueueDescriptor_nid_no_patch(fd) || IsDirectoryDescriptor_nid_no_patch(fd) != 0 || DescriptorIsOpen_nid_no_patch(fd)) error = GuestEnotty;
-    *__error_nid_postfix() = error;
+    *__error_nid_no_patch() = error;
     return SceKernelError(error);
 }
 
@@ -43,14 +44,14 @@ int APS5_VABI sceKernelLwfsSetAttribute(int32_t fd, int32_t attribute) {
 int64_t APS5_VABI sceKernelLwfsWrite(int32_t fd, const void* data, std::size_t size) {
     const auto start = reinterpret_cast<std::uintptr_t>(data);
     if (size != 0 && (start == 0 || size > UINTPTR_MAX - start)) {
-        *__error_nid_postfix() = 14;
+        *__error_nid_no_patch() = 14;
         return SceKernelError(14);
     }
     std::array<unsigned char, 4096> buffer;
     for (std::size_t offset = 0; offset < size;) {
         const auto count = std::min(buffer.size(), size - offset);
         if (!GuestCopyIn_nid_no_patch(buffer.data(), reinterpret_cast<const void*>(start + offset), count)) {
-            *__error_nid_postfix() = 14;
+            *__error_nid_no_patch() = 14;
             return SceKernelError(14);
         }
         offset += count;
