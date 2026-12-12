@@ -588,6 +588,23 @@ static void UserEvents() {
     Require(close_nid_postfix(kq) == 0);
 }
 
+static void ReenabledUserEventFollowsQueuedEvents() {
+    const int kq = kqueue_nid_postfix();
+    Require(kq >= 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvAdd | EvClear)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, EvAdd | EvClear)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvDisable)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, 0, NoteTrigger)) == 0);
+    Require(Apply(kq, Change(1, EvfiltUser, EvEnable)) == 0);
+    Require(Apply(kq, Change(2, EvfiltUser, 0, NoteTrigger)) == 0);
+    KernelEvent event{};
+    Require(Poll(kq, &event, 1) == 1 && event.ident == 2);
+    Require(Poll(kq, &event, 1) == 1 && event.ident == 1);
+    Require(Poll(kq, &event, 1) == 0);
+    Require(close_nid_postfix(kq) == 0);
+}
+
 static void UserEventWakesEveryWaiter() {
     const int kq = kqueue_nid_postfix();
     Require(Apply(kq, Change(8, EvfiltUser, EvAdd)) == 0);
@@ -1757,6 +1774,34 @@ static void FileWatch() {
     Require(std::filesystem::remove(path));
 }
 
+static void VnodeNotesWhileDisabledAreReportedAfterEnable() {
+    for (const std::uint16_t mode : {EvDispatch, EvDisable}) {
+        const auto path = TemporaryName("disabled");
+        const int file = open_nid_postfix(path.c_str(), ReadWrite | Create, 0644);
+        Require(file >= 0);
+        const int kq = kqueue_nid_postfix();
+        KernelEvent events[4]{};
+        const auto ident = static_cast<std::uintptr_t>(file);
+        if (mode == EvDispatch) {
+            Require(Apply(kq, Change(ident, EvfiltVnode, EvAdd | EvClear | EvDispatch, NoteWrite)) == 0);
+            Require(write_nid_postfix(file, "abc", 3) == 3);
+            Require(Wait(kq, events, 4) == 1 && (events[0].fflags & NoteWrite) != 0);
+        } else {
+            Require(Apply(kq, Change(ident, EvfiltVnode, EvAdd | EvClear, NoteWrite)) == 0);
+            Require(Apply(kq, Change(ident, EvfiltVnode, EvDisable, NoteWrite)) == 0);
+        }
+        Require(write_nid_postfix(file, "def", 3) == 3);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        Require(Poll(kq, events, 4) == 0);
+        Require(Apply(kq, Change(ident, EvfiltVnode, EvEnable, NoteWrite)) == 0);
+        Require(Wait(kq, events, 4) == 1 && events[0].ident == ident && (events[0].fflags & NoteWrite) != 0);
+        Require(Poll(kq, events, 4) == 0);
+        Require(close_nid_postfix(file) == 0);
+        Require(close_nid_postfix(kq) == 0);
+        Require(std::filesystem::remove(path));
+    }
+}
+
 #ifndef _WIN32
 static void RenameAndDeleteWatchedFile() {
     const auto path = TemporaryName("moved");
@@ -2270,6 +2315,7 @@ int main(int argc, char** argv) {
 #endif
     FilesystemEvents();
     UserEvents();
+    ReenabledUserEventFollowsQueuedEvents();
     UserEventWakesEveryWaiter();
     ProcessExitOnSelf();
     WatchKqueue();
@@ -2293,6 +2339,7 @@ int main(int argc, char** argv) {
     ClearedKqueue();
     ClearedKqueueRechecksTheWatchedCount();
     FileWatch();
+    VnodeNotesWhileDisabledAreReportedAfterEnable();
 #ifndef _WIN32
     RenameAndDeleteWatchedFile();
     VnodeOneshotWatchStops();
