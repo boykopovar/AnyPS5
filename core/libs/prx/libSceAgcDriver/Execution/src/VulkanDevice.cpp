@@ -7742,6 +7742,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
                     else if (cached != nullptr) {
                         state->resourceCache.Remove(contentKey, cached.get());
                         ++d.cacheInvalidated;
+                        cached->KeepStorageImageBytes(*state->recorder);
                         state->recorder->Keep(std::move(cached));
                     }
                 }
