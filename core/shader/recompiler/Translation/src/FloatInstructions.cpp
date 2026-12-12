@@ -598,9 +598,12 @@ bool TranslationContext::vSatPkU8I16(const RdnaInstruction& inst) {
 bool TranslationContext::vMulLegacyF32(const RdnaInstruction& inst) {
     IrValue* lhs = readOperand(sourceAt(inst, 0u), IrType::F32);
     IrValue* rhs = readOperand(sourceAt(inst, 1u), IrType::F32);
-    const auto isZero = [&](IrValue* value) { return IrU1(ir.IEqual(ir.BitwiseAnd(ir.BitCastU32(*value), ir.Constant(0x7fffffffu)), ir.Constant(0u))); };
+    const auto isZero = [&](IrValue* value) {
+        IrValue& magnitude = ir.BitwiseAnd(ir.BitCastU32(*value), ir.Constant(0x7fffffffu));
+        return IrU1((f32DenormalFlush & 4u) != 0u ? ir.ULessThan(magnitude, ir.Constant(0x00800000u)) : ir.IEqual(magnitude, ir.Constant(0u)));
+    };
     const IrU1 zero(ir.LogicalOr(isZero(lhs).Value(), isZero(rhs).Value()));
-    writeOperand(inst.destination, &ir.Emit(IrOpcode::SelectF32, IrType::F32, {&zero.Value(), &ir.ConstantF32(0.0f), nanResultF32({lhs, rhs}, &flushTinyProduct(lhs, rhs, &ir.Emit(IrOpcode::FPMul32, IrType::F32, {lhs, rhs})).Value())}));
+    writeOperand(inst.destination, &ir.Emit(IrOpcode::SelectF32, IrType::F32, {&zero.Value(), &ir.ConstantF32(0.0f), nanResultF32({lhs, rhs}, &flushTinyProduct(lhs, rhs, &mulF32(*lhs, *rhs)).Value())}));
     return true;
 }
 
@@ -617,7 +620,7 @@ bool TranslationContext::vMullitF32(const RdnaInstruction& inst) {
     lowest = IrU1(ir.LogicalOr(lowest.Value(), isNan(rhs).Value()));
     IrValue& lhsF32 = ir.BitCastF32(lhs.Value());
     IrValue& rhsF32 = ir.BitCastF32(rhs.Value());
-    const IrU32 product(ir.BitCastU32(flushTinyProduct(&lhsF32, &rhsF32, &ir.Emit(IrOpcode::FPMul32, IrType::F32, {&lhsF32, &rhsF32})).Value()));
+    const IrU32 product(ir.BitCastU32(flushTinyProduct(&lhsF32, &rhsF32, &mulF32(lhsF32, rhsF32)).Value()));
     IrU32 result(ir.Select(isNan(lhs).Value(), quietNan32(lhs).Value(), product.Value()));
     result = IrU32(ir.Select(ir.LogicalOr(isZero(lhs).Value(), isZero(rhs).Value()), ir.Constant(0u), result.Value()));
     result = IrU32(ir.Select(lowest.Value(), ir.Constant(0xff7fffffu), result.Value()));
@@ -671,12 +674,25 @@ bool TranslationContext::vDivScaleF32(const RdnaInstruction& inst) {
             ir.LogicalAnd(ir.LogicalNot(nearMin.Value()), numeratorTiny.Value())))));
     const IrU1 scaleDown(ir.LogicalAnd(ir.LogicalAnd(normalRange.Value(), denominatorHuge.Value()),
         ir.LogicalOr(ir.LogicalNot(nearMin.Value()), isDenominator.Value())));
-    const IrF32 up(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&value.Value(), &ir.ConstantF32(18446744073709551616.0f)}));
-    const IrF32 down(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&value.Value(), &ir.ConstantF32(5.42101086242752217e-20f)}));
-    const IrU1 valueNan(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u)));
+    const IrU32 magnitude(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffffffu)));
+    const IrU32 sign(ir.BitwiseAnd(bits.Value(), ir.Constant(0x80000000u)));
+    const IrU1 valueFinite(ir.ULessThan(magnitude.Value(), ir.Constant(0x7f800000u)));
+    const IrU1 valueNonZero(ir.INotEqual(magnitude.Value(), ir.Constant(0u)));
+    const IrU32 overflowBits(f32OverflowBits(sign.Value()));
+    const IrU1 upOverflow(ir.LogicalAnd(valueFinite.Value(), ir.Emit(IrOpcode::UGreaterThanEqual32, IrType::U1, {&magnitude.Value(), &ir.Constant(0x5f800000u)})));
+    const IrF32 upMul(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&value.Value(), &ir.ConstantF32(18446744073709551616.0f)}));
+    const IrU32 up(ir.Select(upOverflow.Value(), overflowBits.Value(), ir.BitCastU32(upMul.Value())));
+    const IrU1 downOverflow(ir.LogicalAnd(ir.LogicalAnd(valueFinite.Value(), valueNonZero.Value()), ir.ULessThan(magnitude.Value(), ir.Constant(0x20000000u))));
+    const IrU1 downSubnormal(ir.LogicalAnd(ir.Emit(IrOpcode::UGreaterThanEqual32, IrType::U1, {&magnitude.Value(), &ir.Constant(0x20000000u)}), ir.ULessThan(magnitude.Value(), ir.Constant(0x20800000u))));
+    const bool flushDownSubnormal = (f32DenormalFlush & 2u) != 0u || (floatMode.has_value() && ((floatMode->floatMode >> 4u) & 2u) == 0u);
+    const IrU32 shiftedSubnormal(ir.BitwiseOr(sign.Value(), ir.ShiftRightLogical(ir.BitwiseOr(ir.Constant(0x00800000u), ir.BitwiseAnd(bits.Value(), ir.Constant(0x007fffffu))), ir.Constant(1u))));
+    const IrU32 downSubnormalBits(flushDownSubnormal ? sign.Value() : shiftedSubnormal.Value());
+    const IrF32 downMul(ir.Emit(IrOpcode::FPMul32, IrType::F32, {&value.Value(), &ir.ConstantF32(5.42101086242752217e-20f)}));
+    const IrU32 down(ir.Select(downOverflow.Value(), overflowBits.Value(), ir.Select(downSubnormal.Value(), downSubnormalBits.Value(), ir.BitCastU32(downMul.Value()))));
+    const IrU1 valueNan(ir.UGreaterThan(magnitude.Value(), ir.Constant(0x7f800000u)));
     const IrU1 scaleUpNumber(ir.LogicalAnd(scaleUp.Value(), ir.LogicalNot(valueNan.Value())));
     const IrU1 scaleDownNumber(ir.LogicalAnd(scaleDown.Value(), ir.LogicalNot(valueNan.Value())));
-    const IrU32 scaled(ir.Select(scaleUpNumber.Value(), ir.BitCastU32(up.Value()), ir.Select(scaleDownNumber.Value(), ir.BitCastU32(down.Value()), bits.Value())));
+    const IrU32 scaled(ir.Select(scaleUpNumber.Value(), up.Value(), ir.Select(scaleDownNumber.Value(), down.Value(), bits.Value())));
     const auto isZero = [&](IrU32 word) { return IrU1(ir.IEqual(ir.BitwiseAnd(word.Value(), ir.Constant(0x7fffffffu)), ir.Constant(0u))); };
     const IrU1 zero(ir.LogicalOr(isZero(denominator).Value(), isZero(numerator).Value()));
     const IrU32 result(ir.Select(zero.Value(), ir.Constant(0xffc00000u), scaled.Value()));
@@ -796,13 +812,43 @@ bool TranslationContext::floatUnaryClampInfinity(const RdnaInstruction& inst, Ir
     return true;
 }
 
+IrValue* TranslationContext::directedF32(IrValue& delta, IrValue& coordinate, IrValue& base, bool productZeroSign) {
+    const std::uint32_t rounding = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
+    const std::uint32_t mode = (ieeeMode ? InterpolationQuiet : 0u) | (rounding << InterpolationRound32Shift);
+    IrValue* result = &ir.Emit(IrOpcode::FPInterpolateF32, IrType::F32, {&delta, &coordinate, &base, &ir.Constant(mode)});
+    if (productZeroSign) {
+        const IrU32 magnitude(ir.BitwiseAnd(ir.BitCastU32(*result), ir.Constant(0x7fffffffu)));
+        const IrU32 sign(ir.BitwiseXor(ir.BitwiseAnd(ir.BitCastU32(delta), ir.Constant(0x80000000u)), ir.BitwiseAnd(ir.BitCastU32(coordinate), ir.Constant(0x80000000u))));
+        const IrU32 resultSign(ir.BitwiseAnd(ir.BitCastU32(*result), ir.Constant(0x80000000u)));
+        result = &ir.BitCastF32(ir.BitwiseOr(magnitude.Value(), ir.Select(ir.IEqual(magnitude.Value(), ir.Constant(0u)), sign.Value(), resultSign.Value())));
+    }
+    return result;
+}
+
+IrValue& TranslationContext::mulF32(IrValue& lhs, IrValue& rhs) {
+    const std::uint32_t rounding = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
+    return rounding != 0u ? *directedF32(lhs, rhs, ir.ConstantF32(0.0f), true) : ir.Emit(IrOpcode::FPMul32, IrType::F32, {&lhs, &rhs});
+}
+
 bool TranslationContext::floatBinary(const RdnaInstruction& inst, IrOpcode opcode, bool reverse) {
     std::array<IrValue*, 2> args{};
     for (std::uint32_t index = 0u; index < args.size(); ++index) {
         const RdnaOperand& operand = sourceAt(inst, reverse ? 1u - index : index);
         args[index] = readOperand(operand, IrOpcodeArgumentType(opcode, index));
     }
-    IrValue* result = &ir.Emit(opcode, IrOpcodeType(opcode), {args[0], args[1]});
+    const std::uint32_t rounding = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
+    IrValue* result = nullptr;
+    if (opcode == IrOpcode::FPMul32) {
+        result = &mulF32(*args[0], *args[1]);
+    } else if (rounding != 0u) {
+        const IrF32 one(ir.ConstantF32(1.0f));
+        if (opcode == IrOpcode::FPAdd32) result = directedF32(*args[0], one.Value(), *args[1]);
+        if (opcode == IrOpcode::FPSub32) {
+            IrValue* negated = &ir.BitCastF32(ir.BitwiseXor(ir.BitCastU32(*args[1]), ir.Constant(0x80000000u)));
+            result = directedF32(*args[0], one.Value(), *negated);
+        }
+    }
+    if (result == nullptr) result = &ir.Emit(opcode, IrOpcodeType(opcode), {args[0], args[1]});
     if (opcode == IrOpcode::FPMul32) result = &flushTinyProduct(args[0], args[1], result).Value();
     if (opcode == IrOpcode::FPAdd32) result = propagatedNanResultF32({args[0], args[1]}, result);
     if (opcode == IrOpcode::FPMul32) result = nanResultF32({args[0], args[1]}, result, nullptr, true);
@@ -822,15 +868,26 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
         args[index] = type == IrType::F32 && mix ? &readMixF32(operand).Value() : readOperand(operand, type);
     }
     const bool flushSeparateMad = opcode == IrOpcode::FPMad32 && (f32DenormalFlush & 2u) != 0u;
+    const bool f32Sources = !mix || !(sourceAt(inst, 0u).opSelHi || sourceAt(inst, 1u).opSelHi || (!accumulator && sourceAt(inst, 2u).opSelHi));
+    const std::uint32_t rounding = floatMode.has_value() ? floatMode->floatMode & 3u : 0u;
+    const bool directed = rounding != 0u && (opcode == IrOpcode::FPFma32 || opcode == IrOpcode::FPMad32);
     IrValue* result = nullptr;
-    if (flushSeparateMad) {
+    if (directed) {
+        if (opcode == IrOpcode::FPFma32) {
+            result = directedF32(*args[0], *args[1], *args[2]);
+        } else {
+            const IrF32 one(ir.ConstantF32(1.0f));
+            IrValue* product = &mulF32(*args[0], *args[1]);
+            if (flushSeparateMad) product = &flushTinyProduct(args[0], args[1], product).Value();
+            result = directedF32(*product, one.Value(), *args[2]);
+        }
+    }
+    if (result == nullptr && flushSeparateMad) {
         IrValue* product = &flushTinyProduct(args[0], args[1], &ir.Emit(IrOpcode::FPMul32, IrType::F32, {args[0], args[1]})).Value();
         result = &ir.Emit(IrOpcode::FPAdd32, IrType::F32, {product, args[2]});
-    } else {
-        result = &ir.Emit(opcode, IrOpcodeType(opcode), {args[0], args[1], args[2]});
     }
+    if (result == nullptr) result = &ir.Emit(opcode, IrOpcodeType(opcode), {args[0], args[1], args[2]});
     if (opcode == IrOpcode::FPFma32) result = &flushTinyProduct(args[0], args[1], result, args[2]).Value();
-    const bool f32Sources = !mix || !(sourceAt(inst, 0u).opSelHi || sourceAt(inst, 1u).opSelHi || (!accumulator && sourceAt(inst, 2u).opSelHi));
     if (opcode == IrOpcode::FPFma32 && !f32Sources && nanFast) {
         noteNan(ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {result}), *result, NanCheckWord);
     } else if (opcode == IrOpcode::FPFma32 && !f32Sources && !ExactF32Arithmetic()) {
