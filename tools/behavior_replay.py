@@ -125,7 +125,7 @@ def scalar(value):
 
 def generate_regression(rows):
     handles = {}
-    lines = ['#include "prx/libSceAudioOut/include/AudioOut.hpp"', "#include <array>", "#include <cstdint>", "",
+    lines = ['#include "prx/libSceAudioOut/include/AudioOut.hpp"', "#include <memory>", "#include <cstdint>", "",
              "int main() {"]
     count = 0
     for row in rows:
@@ -144,7 +144,7 @@ def generate_regression(rows):
                 port = f"port{count}"
                 handles[key] = port
                 lines.extend([f"    const int {port} = {call};", f"    if ({port} <= 0) return 1;",
-                              f"    std::array<std::int16_t, {2 * args[3]}> {port}Data{{}};"])
+                              f"    auto {port}Data = std::make_unique<std::int16_t[]>({2 * args[3]});"])
                 continue
             if result >= 0:
                 raise ValueError("tag successful open handles")
@@ -160,11 +160,13 @@ def generate_regression(rows):
             else:
                 if args[1] is not None:
                     identity(args[1], "$pointer")
-                data = "nullptr" if args[1] is None else port + "Data.data()"
+                data = "nullptr" if args[1] is None else port + "Data.get()"
                 call = f"{name}({port}, {data})"
         else:
             raise ValueError("unsupported AudioOut call")
         lines.append(f"    if ({call} != {scalar(result)}) return 1;")
+        if name == "sceAudioOutClose" and result == 0:
+            lines.append(f"    {port}Data.reset();")
     if not count or handles:
         raise ValueError("expected a complete AudioOut sequence")
     return "\n".join(lines + ["    return 0;", "}", ""])

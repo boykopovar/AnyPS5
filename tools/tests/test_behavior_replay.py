@@ -44,7 +44,9 @@ class BehaviorTests(unittest.TestCase):
                 dict(function="sceAudioOutOutput", args=[handle, {"$pointer": "private"}], result=256),
                 dict(function="sceAudioOutClose", args=[handle], result=0)]
         code = subject.generate_regression(rows)
-        self.assertIn("port1Data.data()", code)
+        self.assertIn("port1Data.get()", code)
+        self.assertIn("port1Data.reset();", code)
+        self.assertLess(code.index("sceAudioOutClose"), code.index("port1Data.reset();"))
         self.assertNotIn("private", code)
         self.assertNotIn("6789", code)
         with self.assertRaises(ValueError):
