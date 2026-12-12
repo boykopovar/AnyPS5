@@ -1207,6 +1207,59 @@ void fittingMissTests(const Device& device) {
     std::cout << "fitting miss: admitted beside a deferred miss whose probe window held only served keys, the deferred miss admitted once the window was no longer served\n";
 }
 
+void mixedMissBatchTests(const Device& device) {
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    constexpr auto Blocked = Table::ProbeSteps;
+    constexpr auto Fitting = Table::ProbeSteps + 1u;
+    std::uint32_t salt = 300000u;
+    const auto steer = [&](std::uint32_t record, std::uint32_t home) {
+        for (std::uint32_t attempt = 0; attempt < 65536u; ++attempt) {
+            fixture.records[record].salt = salt++;
+            if ((Table::Hash(fixture.Key(record)) & 63u) != home) continue;
+            fixture.write(record, true);
+            return;
+        }
+        Require(false, "the mixed miss batch fixture could not fill its probe window");
+    };
+    for (std::uint32_t record = 0; record <= Blocked; ++record) steer(record, Window);
+    steer(Fitting, 40u);
+    auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> ready{service.Register(fixture.Registration(0u, Table::ProbeSteps))};
+    service.Serve(ready, recorder);
+    Require(service.Totals().entries == Table::ProbeSteps, "the served table did not fill its probe window");
+    std::fill_n(order, Fixture::Records, Blocked);
+    service.Serve(ready, recorder);
+    fixture.Dispatch(recorder, 0x830u);
+    recorder.Sync();
+    std::fill_n(order, Fixture::Records, Fitting);
+    fixture.table->Publish(recorder);
+    fixture.Dispatch(recorder, 0x831u);
+    recorder.Sync();
+    const auto before = service.Totals();
+    const auto prepares = fixture.resolver->prepares.load();
+    service.Serve(ready, recorder);
+    const auto after = service.Totals();
+    Require(fixture.resolver->prepares.load() - prepares == 2u, "the blocked and the fitting miss were not staged together");
+    Require(service.Find(fixture.Key(Fitting)).has_value(), "a fitting miss after a blocked miss in the same batch was not admitted");
+    Require(!service.Find(fixture.Key(Blocked)).has_value(), "a key whose probe window holds only served keys was admitted");
+    Require(after.missesResolved - before.missesResolved == 1u && after.queued == 1u, "the blocked miss was not kept pending in its batch");
+    for (std::uint32_t record = 0; record < Table::ProbeSteps; ++record) Require(service.Find(fixture.Key(record)).has_value(), "a miss displaced a key used by the served table");
+    const std::array<std::uint64_t, 1> other{service.Register(fixture.Registration(Fitting, 1u))};
+    Advance(recorder);
+    recorder.Sync();
+    service.Serve(other, recorder);
+    Require(service.Find(fixture.Key(Blocked)).has_value(), "the blocked miss of a mixed batch was dropped instead of being admitted once its probe window had an unserved key");
+    recorder.Sync();
+    std::cout << "mixed miss batch: the fitting miss admitted behind a blocked miss in the same batch, the blocked miss kept and admitted later\n";
+}
+
 void pendingMissTests(const Device& device) {
     Fixture fixture(device, 128u, 128u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1991,6 +2044,48 @@ void stateConsistencyTests(const Device& device) {
         }
         Require(failed != 0u, "the fixture did not inject a bindless placement failure");
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array warm{service.Register(fixture.Registration(32u, 1u))};
+        service.Serve(warm, recorder);
+        recorder.Sync();
+        auto* order = reinterpret_cast<std::uint32_t*>(fixture.indices->Bytes().data());
+        unsigned failed = 0u;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const auto first = 100u + 2u * static_cast<std::uint32_t>(attempt);
+            const auto key = fixture.Key(first);
+            const std::array served{service.Register(fixture.Registration(first, 2u))};
+            fixture.resolver->failImage = fixture.records[first].image;
+            fixture.resolver->failCommits = 1u;
+            fixture.resolver->failAllocation = attempt;
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::bad_alloc&) {
+                ++failed;
+            }
+            SetAllocationFailureCountdown_nid_no_patch(-1);
+            fixture.resolver->failAllocation = -1;
+            fixture.table->ForgetReportedMisses();
+            std::fill_n(order, Fixture::Records, first);
+            fixture.table->Publish(recorder);
+            fixture.Dispatch(recorder, 0x840u);
+            recorder.Sync();
+            const auto prepares = fixture.resolver->prepares.load();
+            service.Serve(served, recorder);
+            Require(fixture.resolver->prepares.load() == prepares, "a queued retry was prepared again from its miss");
+            const auto installed = service.Find(key);
+            Require(installed.has_value() && installed->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, installed->slot), "a retried key was not installed from its queued batch");
+            fixture.resolver->failCommits = 0u;
+            recorder.Sync();
+        }
+        Require(failed != 0u, "the fixture did not inject an allocation failure while a retry was queued");
+    }
 #endif
     {
         Fixture fixture(device);
@@ -2313,6 +2408,7 @@ int main(int argc, char** argv) {
         rewrittenServedTablesTests(*device);
         pendingMissTests(*device);
         fittingMissTests(*device);
+        mixedMissBatchTests(*device);
         retryTests(*device);
         serveSubmitTests(*device);
         perUseTests(*device);
