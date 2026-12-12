@@ -1103,6 +1103,7 @@ CompiledVariant compileVariant(const RecompileRequest& request, IrProgram progra
 struct SpecializedModule {
     std::uint64_t specializationId = 0;
     std::vector<PipelineSpecializationConstant> specialization;
+    std::shared_ptr<const std::vector<PipelineSpecializationConstant>> preparedConstants;
     std::vector<std::uint32_t> bindings;
     bool pushData = false;
     SpirvContentHash hash;
@@ -1305,9 +1306,15 @@ void keepSpecializedWords(const SharedSpirv& spirv) {
     }
 }
 
+bool traceSpecializationVariants() {
+    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    return trace;
+}
+
 SpecializedSpirv buildSpecializedModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     auto materialized = cachedSpecializeWords(artifact, classes, constants, target);
     auto module = std::make_shared<SpecializedModule>();
+    if (traceSpecializationVariants()) module->preparedConstants = std::make_shared<const std::vector<PipelineSpecializationConstant>>(constants.begin(), constants.end());
     std::map<std::uint32_t, std::uint32_t> supplied;
     for (const auto& constant : constants) supplied.emplace(constant.id, constant.value);
     std::map<std::uint32_t, std::uint32_t> bindingNumbers;
@@ -1491,7 +1498,9 @@ std::string SpecializationConstantName(std::uint32_t id) {
         {FoldOffsetBase, "fold-offset", false}, {UnnormalizedBaseLevelBase, "unnormalized-base-level", false}, {MirrorUnnormalizedBase, "mirror-unnormalized", false}, {MinLodBase, "min-lod", false},
         {SamplerLodBiasBase, "sampler-lod-bias", false}, {GatherLodBase, "gather-lod", false}, {GatherLodBiasBase, "gather-lod-bias", false}, {GatherImageMinLodBase, "gather-image-min-lod", false},
         {FmaskFormatBase, "fmask-format", false}, {VolumeGatherBase, "volume-gather", false}, {GatherImageShapeBase, "gather-image-shape", false}, {StorageReadBase, "storage-read", false},
-        {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false}};
+        {HalfBorderUnnormalizedBase, "half-border-unnormalized", false}, {PackedStoreSwizzleModeBase, "packed-store-swizzle-mode", false}, {ImageComponentBase, "image-component", false}, {NormalizedImageBase, "normalized-image", false}, {D16TowardZeroBase, "d16-toward-zero", false},
+        {CompareReferenceFormatBase, "compare-reference-format", false}};
+    static_assert(std::ranges::is_sorted(ranges, {}, &Range::first), "SpecializationConstantName's ranges must stay in numeric order");
     static constexpr const char* bufferWords[] = {"word1", "word3", "tail", "misalignment"};
     static constexpr const char* imageWords[] = {"mode", "x", "y", "z", "w"};
     auto range = std::ranges::begin(ranges);
@@ -1535,7 +1544,7 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
 }
 
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    const bool trace = traceSpecializationVariants();
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
@@ -1820,6 +1829,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         result.specializationId = module->specializationId;
         result.spirv = std::move(built);
         result.specialization = module->specialization;
+        result.preparedConstants = module->preparedConstants;
         bindingPlan = &entry->bindings;
     } else {
         result.spirv = artifact.spirv;

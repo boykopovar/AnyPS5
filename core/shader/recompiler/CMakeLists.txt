@@ -354,6 +354,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderCacheDirectory
             ShaderDiskCache::Shutdown
             ShaderStage
+            SpecializationConstantName
             HashSpirvWords
             ShaderDiskCache::DecodeResult
             ShaderDiskCache::Enabled
