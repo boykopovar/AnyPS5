@@ -47,6 +47,7 @@ inline constexpr std::uint32_t SamplerHeapCapacity = 64u;
 inline constexpr std::uint32_t AtomicLockCount = 1u << 20u;
 inline constexpr std::uint32_t StateExportMappings = 0u;
 inline constexpr std::uint32_t StateDwords = 2u;
+inline constexpr std::uint32_t StateQuadPixelMaskDwords = 1u;
 inline constexpr std::uint32_t StateVertexSelectors = 0u;
 inline constexpr std::uint32_t VertexSelectorsPerDword = 2u;
 inline constexpr std::uint32_t ImageModeMask = 0xffu;
