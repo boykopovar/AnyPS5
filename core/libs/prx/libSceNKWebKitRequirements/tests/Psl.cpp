@@ -14,6 +14,10 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -119,6 +123,124 @@ void TestSuffixAndRegistrableDomain() {
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, reinterpret_cast<const char*>(0x10), "example.com") == 0, "an unreadable host should be rejected");
     AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", reinterpret_cast<const char*>(0x10)) == 0, "an unreadable cookie domain should be rejected");
     AssertTrue(errno == 37, "cookie domain checks should preserve errno");
+}
+
+void TestCookieDomainDifferential() {
+    const auto* psl = psl_builtin_nid_postfix();
+    const auto* nativePsl = psl_builtin();
+    AssertTrue(psl != nullptr && nativePsl != nullptr, "psl_builtin returned null");
+
+    const std::string label63(63, 'a');
+    const std::string long255 = std::string(243, 'b') + ".example.com";
+    const std::string long256 = std::string(244, 'b') + ".example.com";
+    const std::string long512 = std::string(500, 'c') + ".example.com";
+    const std::string long1023 = std::string(1011, 'd') + ".example.com";
+    const std::string long1024 = std::string(1012, 'e') + ".example.com";
+
+    const std::vector<std::pair<std::string, std::string>> pairs{
+        {"", ""},
+        {"", "."},
+        {"", "..."},
+        {"a.", ""},
+        {"a.", "."},
+        {"example.com", "example.com"},
+        {"example.com", ".example.com"},
+        {"example.com", "...example.com"},
+        {"www.example.com", "example.com"},
+        {"www.example.com", ".example.com"},
+        {"www.example.com", "com"},
+        {"a.b.c.example.co.uk", "example.co.uk"},
+        {"a.b.c.example.co.uk", "co.uk"},
+        {"foo.ck", "ck"},
+        {"bar.foo.ck", "foo.ck"},
+        {"www.ck", "www.ck"},
+        {"sub.www.ck", "www.ck"},
+        {"9.example.com", "example.com"},
+        {"1234567890123456.com", "com"},
+        {"1234567890123456.example.com", "example.com"},
+        {"a:b.example.com", "example.com"},
+        {label63 + ".example.com", "example.com"},
+        {long255, "example.com"},
+        {long255, long255},
+        {long256, "example.com"},
+        {long256, long256},
+        {long512, "example.com"},
+        {long1023, "example.com"},
+        {long1023, long1023},
+        {"sub." + long255, long255},
+        {"sub." + long256, long256},
+    };
+    for (const auto& [host, cookie] : pairs) {
+        const int expected = psl_is_cookie_domain_acceptable(nativePsl, host.c_str(), cookie.c_str());
+        const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, host.c_str(), cookie.c_str());
+        AssertTrue(observed == expected, "differential cookie domain mismatch");
+    }
+    struct IpCookieCase {
+        const char* host;
+        const char* cookie;
+        int expected;
+    };
+    const IpCookieCase ipCases[]{
+        {"127.0.0.1", "127.0.0.1", 1},
+        {"127.0.0.1", ".127.0.0.1", 1},
+        {"127.0.0.1", "0.0.1", 0},
+        {"255.255.255.255", "255.255", 0},
+        {"256.0.0.1", "0.0.1", 1},
+        {"01.2.3.4", "2.3.4", 1},
+        {"::1", "::1", 1},
+        {"::1", ".::1", 1},
+        {"::ffff:192.168.0.1", "::ffff:192.168.0.1", 1},
+        {"::ffff:192.168.0.1", "0.1", 0},
+        {"::ffff:192.168.0.1", "168.0.1", 0},
+        {"::ffff:1.2.3", "2.3", 1},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 0},
+        {"ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", 1},
+        {"0ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255", "255.255", 1},
+    };
+    for (const auto& ipCase : ipCases) {
+        const int observed = psl_is_cookie_domain_acceptable_nid_postfix(psl, ipCase.host, ipCase.cookie);
+        AssertTrue(observed == ipCase.expected, "IP cookie domain check mismatch");
+#ifndef _WIN32
+        const int nativeExpected = psl_is_cookie_domain_acceptable(nativePsl, ipCase.host, ipCase.cookie);
+        AssertTrue(nativeExpected == ipCase.expected, "native libpsl IP cookie domain check mismatch");
+#endif
+    }
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, long1024.c_str(), "example.com") == 0,
+               "hostnames of 1024 bytes without terminator in window should be rejected");
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, "www.example.com", long1024.c_str()) == 0,
+               "cookie domains of 1024 bytes without terminator in window should be rejected");
+
+    alignas(4096) char pages[8192]{};
+    const std::string crossHost = "www.example.com";
+    const std::string crossCookie = "example.com";
+    for (std::size_t remain : {std::size_t{1}, std::size_t{5}, std::size_t{15}, std::size_t{16}, std::size_t{32}}) {
+        char* hostPtr = pages + 4096 - remain;
+        std::memcpy(hostPtr, crossHost.c_str(), crossHost.size() + 1);
+        char* cookiePtr = pages + 4096 + 64;
+        std::memcpy(cookiePtr, crossCookie.c_str(), crossCookie.size() + 1);
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, hostPtr, cookiePtr) == 1,
+                   "page-crossing host string should match");
+        std::memcpy(pages + 4096 - remain, crossCookie.c_str(), crossCookie.size() + 1);
+        AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, crossHost.c_str(), pages + 4096 - remain) == 1,
+                   "page-crossing cookie string should match");
+    }
+
+#if defined(__linux__)
+    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    AssertTrue(mapped != MAP_FAILED, "mmap failed for guard page test");
+    AssertTrue(mprotect(static_cast<char*>(mapped) + 4096, 4096, PROT_NONE) == 0, "mprotect failed for guard page");
+    char* endHost = static_cast<char*>(mapped) + 4096 - (crossHost.size() + 1);
+    std::memcpy(endHost, crossHost.c_str(), crossHost.size() + 1);
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, endHost, crossCookie.c_str()) == 1,
+               "host ending right before unmapped page should succeed");
+    char* unterminated = static_cast<char*>(mapped) + 4096 - 4;
+    std::memcpy(unterminated, "abcd", 4);
+    errno = 41;
+    AssertTrue(psl_is_cookie_domain_acceptable_nid_postfix(psl, unterminated, crossCookie.c_str()) == 0,
+               "unterminated host hitting guard page should fail cleanly");
+    AssertTrue(errno == 41, "guard page rejection should preserve errno");
+    munmap(mapped, 8192);
+#endif
 }
 
 void TestStringConversionAndFileLoading() {
@@ -285,6 +407,7 @@ int main() {
     if (!paths || !selection) return 1;
     TestBuiltinMetadata();
     TestSuffixAndRegistrableDomain();
+    TestCookieDomainDifferential();
     TestStringConversionAndFileLoading();
     std::printf("Psl tests passed.\n");
     return 0;
