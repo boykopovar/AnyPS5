@@ -138,6 +138,38 @@ bool Same(const VkRect2D& a, const VkRect2D& b) {
     return a.offset.x == b.offset.x && a.offset.y == b.offset.y && a.extent.width == b.extent.width && a.extent.height == b.extent.height;
 }
 
+void ClipRuleTests() {
+    using AgcDriver::Graphics::DecodeState;
+    auto queue = DecodableQueue();
+    queue.context[0x1b3] = 0;
+    queue.context[0x1b4] = 0;
+    queue.context[0x83] = 0xf0f0;
+    queue.context[0x88] = 0x00010005;
+    queue.context[0x89] = 0x0003000b;
+    Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "a draw clipped to rectangle 2 failed the precheck");
+    Require(Same(DecodeState(queue).scissor, {{5, 1}, {6u, 2u}}), "rectangle 2 read unused registers or selected the wrong pixels");
+    queue.context[0x83] = 0xff00;
+    ExpectFailure([&] { DecodeState(queue); }, "missing");
+    queue.context[0x8a] = 0;
+    queue.context[0x8b] = 0x00040040;
+    Require(Same(DecodeState(queue).scissor, {{0, 0}, {64u, 4u}}), "rectangle 3 did not cover the target");
+    queue.context[0x83] = 0xffcc;
+    Require(Same(DecodeState(queue).scissor, {{0, 0}, {64u, 4u}}), "a missing rectangle changed coverage already guaranteed by rectangle 3");
+    queue.context[0x8b] = 0x0004003f;
+    ExpectFailure([&] { DecodeState(queue); }, "missing");
+    queue.context[0x83] = 0x0f0f;
+    ExpectFailure([&] { DecodeState(queue); }, "non-rectangular");
+    queue.context[0x83] = 0x1ffff;
+    Require(!AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck ignored reserved clip rule bits");
+    ExpectFailure([&] { DecodeState(queue); }, "reserved");
+    queue.context[0x83] = 0xf0f0;
+    queue.context[0x88] |= 0x8000;
+    ExpectFailure([&] { DecodeState(queue); }, "reserved");
+    queue.context[0x88] = 0x00020013;
+    const auto empty = DecodeState(queue).scissor;
+    Require(empty.extent.width == 0 || empty.extent.height == 0, "an inverted clip rectangle covered pixels");
+}
+
 void DecodeTests() {
     auto single = DecodableQueue();
     const auto baseline = AgcDriver::Graphics::DecodeState(single);
@@ -177,6 +209,17 @@ void DecodeTests() {
         if (index == 5u || index == 15u) continue;
         Require(state.viewportScissors[index].extent.width == 0u || state.viewportScissors[index].extent.height == 0u, "viewport " + std::to_string(index) + " with zero scale is not empty");
     }
+    auto clipped = queue;
+    clipped.context[0x83] = 0xeeee;
+    clipped.context[0x84] = 0x00010008;
+    clipped.context[0x85] = 0x0004000a;
+    clipped.context[0x86] = 0x00020030;
+    clipped.context[0x87] = 0x00040040;
+    clipped.context[0x95] = 0x00040010;
+    const auto selected = AgcDriver::Graphics::DecodeState(clipped);
+    Require(Same(selected.viewportScissors[0], {{8, 1}, {2u, 3u}}) && Same(selected.viewportScissors[1], {{48, 2}, {12u, 1u}}) &&
+            Same(selected.viewportScissors[5], {{8, 1}, {2u, 2u}}) && selected.viewportScissors[15].extent.width == 0 &&
+            Same(selected.scissor, {{8, 1}, {52u, 3u}}), "the clip rule did not intersect each viewport before computing their bounds");
     std::int64_t left = baseline.scissor.offset.x;
     std::int64_t top = baseline.scissor.offset.y;
     std::int64_t right = left + baseline.scissor.extent.width;
@@ -439,6 +482,7 @@ void Check(const std::byte* memory, const AgcDriver::Graphics::ColorTarget& colo
 
 int main() {
     try {
+        ClipRuleTests();
         DecodeTests();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;

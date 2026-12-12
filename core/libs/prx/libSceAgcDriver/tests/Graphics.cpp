@@ -3641,6 +3641,7 @@ void depthExpandPassTests() {
         {0x002u, 1u << 26u, "of a depth view with a mip level"},
         {0x002u, 0x02000000u | (1u << 26u), "of a depth view with a mip level"},
         {0x014u, 0x20298b01u, "between bases that are not 64 KiB aligned"},
+        {0x83u, 0u, "over part of the depth surface"},
         {0x10fu, std::bit_cast<std::uint32_t>(480.0f), "over part of the depth surface"},
         {0x91u, (1080u << 16u) | 1920u, "over part of the depth surface"},
     };
@@ -3945,6 +3946,13 @@ void depthCopyPassTests() {
     queue.context[0x007] = 0x0003003f;
     queue.context[0x31c] = 0x40710;
     queue.context[0x8e] = 1;
+    auto clipped = queue;
+    clipped.context[0x83] = 0xaaaa;
+    clipped.context[0x84] = 0;
+    clipped.context[0x85] = 0x0004003f;
+    expectFailure([&] { DecodeDepthCopyPass(clipped); }, "clip");
+    clipped.context[0x85] = 0x00040040;
+    Require(DecodeDepthCopyPass(clipped).has_value(), "a full depth copy was rejected by a covering clip rectangle");
     auto pass = DecodeDepthCopyPass(queue);
     Require(pass.has_value() && pass->source.address == 0x100000 && pass->source.samples == 2 && pass->sample == 0 && pass->source.extent.width == 64 && pass->source.extent.height == 4, "a centroid DB depth copy of a two-sample depth plane decoded differently");
     {
@@ -4046,6 +4054,9 @@ void metadataPassTests() {
     queue.context[0x202] = 0xcc0020;
     queue.context[0x323] = 0x11223344;
     queue.context[0x324] = 0x55667788;
+    auto clipped = queue;
+    clipped.context[0x83] = 0;
+    Require(DecodeColorMetadataPass(clipped).has_value(), "a clip rule refused a metadata pass without CMASK or DCC keys");
     auto pass = DecodeColorMetadataPass(queue);
     Require(pass.has_value() && pass->mode == ColorMetadataPass::Mode::EliminateFastClear && pass->targets.size() == 1, "fast-clear eliminate did not decode");
     Require(pass->targets[0].address == reinterpret_cast<std::uintptr_t>(colorMemory.data()) && pass->targets[0].extent.width == 64 && pass->targets[0].extent.height == 4, "fast-clear eliminate target changed");
@@ -4128,6 +4139,11 @@ void metadataPassTests() {
     queue.context[0x324] = 0;
     pass = DecodeColorMetadataPass(queue);
     Require(pass.has_value() && pass->targets.size() == 1 && pass->targets[0].dccAddress == keysAddress, "the metadata pass lost the target's DCC keys");
+    clipped = queue;
+    clipped.context[0x83] = 0xaaaa;
+    clipped.context[0x84] = 0x00000001;
+    clipped.context[0x85] = 0x00040040;
+    expectFailure([&] { DecodeColorMetadataPass(clipped); }, "over part of a color target");
     auto partial = queue;
     partial.context[0x10f] = std::bit_cast<std::uint32_t>(16.0f);
     expectFailure([&] { DecodeColorMetadataPass(partial); }, "over part of a color target");
