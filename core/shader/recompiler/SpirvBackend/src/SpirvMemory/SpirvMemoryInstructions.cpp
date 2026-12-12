@@ -1753,10 +1753,28 @@ std::uint32_t EmitReadConst(SpirvValueEmitContext& ctx, const IrValue& inst) {
             StopBdaInvocationIf(state, poisoned);
         }
     }
+    const auto index = ctx.Arg(inst, 1);
+    const bool canCache = state.nestedRegionDepth == 0u && state.currentBlock != nullptr && !state.module.InHelperFunction();
+    if (canCache) {
+        const IrBlock* block = state.currentBlock;
+        for (std::size_t depth = 0u; block != nullptr && depth <= state.faultDominators.size(); ++depth) {
+            if (const auto foundBlock = state.flattenedSrtLoads.find(block); foundBlock != state.flattenedSrtLoads.end()) {
+                if (const auto foundValue = foundBlock->second.find(index); foundValue != foundBlock->second.end()) {
+                    return foundValue->second;
+                }
+            }
+            const auto dom = state.faultDominators.find(block);
+            if (dom == state.faultDominators.end() || dom->second == block) break;
+            block = dom->second;
+        }
+    }
     const auto pointer = state.module.AllocateId();
-    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.flattenedSrtVariable, ConstantU32(state, 0u), ctx.Arg(inst, 1));
+    state.module.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer, state.flattenedSrtVariable, ConstantU32(state, 0u), index);
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
+    if (canCache) {
+        state.flattenedSrtLoads[state.currentBlock].emplace(index, value);
+    }
     return value;
 }
 

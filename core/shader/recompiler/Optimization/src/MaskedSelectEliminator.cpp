@@ -1235,6 +1235,68 @@ bool hasUnreadCandidate(const std::vector<IrValue*>& selects, const std::vector<
     return std::any_of(selects.begin(), selects.end(), [&](const IrValue* select) { return select->Parent() != nullptr && select->HasUses() && familyOf(regions, select->Argument(0)->Resolve(), waveSize) == family; });
 }
 
+std::uint32_t removeIntraBlockLoopSelects(IrProgram& program, const std::vector<Region>& regions, std::uint32_t& immediate) {
+    std::uint32_t removed = 0;
+    std::unordered_map<const IrValue*, const IrValue*> guardedBy;
+    for (IrBlock* block : program.BlockOrder()) {
+        if (regionOf(regions, block) == Region::Once) continue;
+        guardedBy.clear();
+        auto& instructions = block->Instructions();
+        auto it = instructions.end();
+        while (it != instructions.begin()) {
+            --it;
+            IrValue* inst = *it;
+            if (!inst->HasUses() || inst->Opcode() == IrOpcode::Phi) continue;
+            const bool select = isSelect(inst->Opcode()) && inst->ArgumentCount() == 3u;
+            if (!select && !isLaneLocal(inst->Opcode())) continue;
+            const IrValue* target = select ? inst->Argument(0)->Resolve() : nullptr;
+            const IrValue* common = nullptr;
+            bool ok = true;
+            for (const IrUse& use : inst->OperandUses()) {
+                IrValue* user = use.user;
+                if (user == nullptr || user->Parent() != block || user->Opcode() == IrOpcode::Phi) {
+                    ok = false;
+                    break;
+                }
+                const IrValue* direct = nullptr;
+                if (isSelect(user->Opcode()) && user->ArgumentCount() == 3u && use.operand == 1u) {
+                    direct = user->Argument(0)->Resolve();
+                } else if (user->Opcode() == IrOpcode::LogicalAnd && use.operand < 2u) {
+                    direct = user->Argument(1u - use.operand)->Resolve();
+                } else if (readsOnlyWhereActive(user->Opcode()) && use.operand + 1u < user->ArgumentCount()) {
+                    direct = user->Argument(user->ArgumentCount() - 1u)->Resolve();
+                }
+                const auto propagatedIt = guardedBy.find(user);
+                const IrValue* propagated = propagatedIt != guardedBy.end() ? propagatedIt->second : nullptr;
+                const IrValue* chosen = nullptr;
+                if (target != nullptr) {
+                    if (direct == target || propagated == target) chosen = target;
+                } else if (common != nullptr) {
+                    if (direct == common || propagated == common) chosen = common;
+                } else {
+                    chosen = direct != nullptr ? direct : propagated;
+                }
+                if (chosen == nullptr) {
+                    ok = false;
+                    break;
+                }
+                common = chosen;
+            }
+            if (!ok || common == nullptr) continue;
+            guardedBy.emplace(inst, common);
+            if (select && target == common) {
+                if (inst->Argument(1)->Resolve()->HasImmediate()) ++immediate;
+                inst->ReplaceAllUsesWith(inst->Argument(1));
+                inst->Invalidate();
+                inst->SetParent(nullptr);
+                it = instructions.erase(it);
+                ++removed;
+            }
+        }
+    }
+    return removed;
+}
+
 }
 
 MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& program) const {
@@ -1246,6 +1308,7 @@ MaskedSelectEliminationStats MaskedSelectEliminator::Eliminate(IrProgram& progra
     for (const MaskFamily family : {MaskFamily{true, false}, MaskFamily{true, true}, MaskFamily{false, false}, MaskFamily{false, true}}) {
         if (hasUnreadCandidate(selects, regions, family, program.WaveSize())) removed += UnreadLanes(program, regions, uniform, family, stats.steps).Remove(stats.immediateSelects);
     }
+    removed += removeIntraBlockLoopSelects(program, regions, stats.immediateSelects);
     stats.removedSelects = removed;
     if (removed != 0u) DeadCodeEliminator{}.Eliminate(program);
     return stats;

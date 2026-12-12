@@ -393,6 +393,9 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
                 constantFolder.Fold(program);
                 deadCodeEliminator.RemoveIdentities(program);
                 deadCodeEliminator.Eliminate(program);
+            } else {
+                deadCodeEliminator.RemoveIdentities(program);
+                deadCodeEliminator.Eliminate(program);
             }
         }
         if (constantFolder.ComposePackedAncillary(program)) {
@@ -436,7 +439,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     }
 
     constexpr DenormalFlushEliminator denormalFlushEliminator;
-    if (denormalFlushEliminator.Eliminate(program).removedFlushes != 0u) {
+    if (denormalFlushEliminator.Eliminate(program, translateOptions.float32FlushToZero && translateOptions.float32FlushDeclared).removedFlushes != 0u) {
         deadCodeEliminator.Eliminate(program);
     }
 
@@ -1221,6 +1224,39 @@ std::vector<std::uint32_t> specializeWords(const CompiledShaderArtifact& artifac
     return materialized;
 }
 
+std::shared_ptr<const std::vector<std::uint32_t>> artifactDeclaredSpecIds(const CompiledShaderArtifact& artifact) {
+    static PrimedSharedMutex mutex;
+    static std::unordered_map<std::uint64_t, std::shared_ptr<const std::vector<std::uint32_t>>> cache;
+    if (artifact.variantId != 0u) {
+        std::shared_lock lock(mutex);
+        if (const auto found = cache.find(artifact.variantId); found != cache.end()) return found->second;
+    }
+    std::vector<std::uint32_t> ids;
+    const auto words = artifact.spirv.Words();
+    if (words.size() >= 5u && words[0] == spv::MagicNumber) {
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = SpirvInstructions::InstructionWordCount(words, cursor);
+            const auto op = static_cast<spv::Op>(words[cursor] & 0xffffu);
+            if (op == spv::OpFunction) break;
+            if (op == spv::OpDecorate && count == 4u && words[cursor + 2u] == spv::DecorationSpecId) ids.push_back(words[cursor + 3u]);
+            cursor += count;
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    auto entry = std::make_shared<const std::vector<std::uint32_t>>(std::move(ids));
+    if (artifact.variantId != 0u) {
+        std::unique_lock lock(mutex);
+        return cache.try_emplace(artifact.variantId, std::move(entry)).first->second;
+    }
+    return entry;
+}
+
+bool isRelevantSpecializationConstant(std::span<const std::uint32_t> declaredSpecIds, std::uint32_t id) {
+    if (id == PipelineSpecialization::DualSourceBlend || id == PipelineSpecialization::ReversedBlend || (id >= PipelineSpecialization::ExportPackingBase && id < PipelineSpecialization::ExportPackingBase + 8u)) return true;
+    return std::binary_search(declaredSpecIds.begin(), declaredSpecIds.end(), id);
+}
+
 std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     constexpr std::string_view tag = "specialized-spirv";
     std::vector<std::byte> key(tag.size());
@@ -1246,8 +1282,14 @@ std::vector<std::byte> specializedCacheKey(const CompiledShaderArtifact& artifac
     put(artifact.runtimeAbiVersion);
     put(classes.size());
     for (const auto value : classes) put(value);
-    put(constants.size());
-    for (const auto& constant : constants) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
+    std::vector<PipelineSpecializationConstant> relevant;
+    relevant.reserve(constants.size());
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) relevant.push_back(constant);
+    }
+    put(relevant.size());
+    for (const auto& constant : relevant) put((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
     put(target.vulkanVersion);
     put(target.spirvVersion);
     put(target.subgroupSize);
@@ -1536,11 +1578,14 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
 
 SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
     static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
     struct ModuleKeyStorage {};
     auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
     key.push_back(artifact.variantId);
-    for (const auto& constant : constants) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    for (const auto& constant : constants) {
+        if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
+    }
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
     std::shared_ptr<SpecializedModuleEntry> entry;
