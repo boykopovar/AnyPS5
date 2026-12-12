@@ -318,7 +318,16 @@ std::uint16_t FloatToHalf(float value) {
     bits &= 0x7FFFFFFF;
     if (bits > 0x7F800000) return sign | 0x7E00;
     if (bits >= 0x477FF000) return sign | 0x7C00;
-    if (bits < 0x38800000) return sign | static_cast<std::uint16_t>(std::nearbyint(std::bit_cast<float>(bits) * 16777216.0f));
+    if (bits < 0x33000000) return sign;
+    if (bits < 0x38800000) {
+        const auto shift = 126u - (bits >> 23);
+        const auto significand = (bits & 0x7FFFFF) | 0x800000;
+        const auto halfway = 1u << (shift - 1);
+        const auto rest = significand & ((1u << shift) - 1);
+        auto half = significand >> shift;
+        if (rest > halfway || (rest == halfway && (half & 1))) ++half;
+        return sign | static_cast<std::uint16_t>(half);
+    }
     std::uint32_t half = ((((bits >> 23) - 112) << 10) | ((bits & 0x7FFFFF) >> 13));
     const std::uint32_t rest = bits & 0x1FFF;
     if (rest > 0x1000 || (rest == 0x1000 && (half & 1))) ++half;
