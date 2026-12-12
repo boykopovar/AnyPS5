@@ -6220,7 +6220,15 @@ namespace {
 std::size_t KeptSets() {
     static const std::size_t count = [] {
         const char* text = std::getenv("APS5_KEPT_DESCRIPTOR_SETS");
-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{8};
+        return text != nullptr ? static_cast<std::size_t>(std::min(std::strtoull(text, nullptr, 10), 65536ull)) : std::size_t{8};
+    }();
+    return count;
+}
+
+std::size_t RecycledSets() {
+    static const std::size_t count = [] {
+        const char* text = std::getenv("APS5_DESCRIPTOR_RECYCLE_SETS");
+        return text != nullptr ? static_cast<std::size_t>(std::min(std::strtoull(text, nullptr, 10), 1ull << 20u)) : std::size_t{4096};
     }();
     return count;
 }
@@ -6315,14 +6323,13 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &layout;
     if (!fits) {
-        dedicated.reserve(dedicated.size() + 1);
         const auto same = std::find_if(kept.begin(), kept.end(), [&](const SetAllocation& set) {
             return set.layout == layout && set.updateAfterBind == updateAfterBind && set.variableCount == variableCount && std::equal(set.sizes.begin(), set.sizes.end(), sizes.begin(), sizes.end(), [](const VkDescriptorPoolSize& a, const VkDescriptorPoolSize& b) { return a.type == b.type && a.descriptorCount == b.descriptorCount; });
         });
         if (same != kept.end()) {
+            dedicated.insert(same->pool);
             auto reused = std::move(*same);
             kept.erase(same);
-            dedicated.push_back(reused.pool);
             ++stats.reusedSets;
             ++stats.sets;
             return reused;
@@ -6335,10 +6342,17 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
             destroyPool(context.device, pool, nullptr);
             Check(result, "vkAllocateDescriptorSets");
         }
-        dedicated.push_back(pool);
+        SetAllocation created;
+        try {
+            created = {set, pool, 0, updateAfterBind, layout, std::vector<VkDescriptorPoolSize>(sizes.begin(), sizes.end()), variableCount, {}};
+            dedicated.insert(pool);
+        } catch (...) {
+            destroyPool(context.device, pool, nullptr);
+            throw;
+        }
         ++stats.dedicatedPools;
         ++stats.sets;
-        return {set, pool, 0, updateAfterBind, layout, std::vector<VkDescriptorPoolSize>(sizes.begin(), sizes.end()), variableCount, {}};
+        return created;
     }
     auto& chain = updateAfterBind ? updateAfterBindPools : pools;
     for (std::size_t index = chain.size(); index != 0; --index) {
@@ -6376,10 +6390,21 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
 
 bool DescriptorCache::TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken) {
     std::lock_guard lock(mutex);
-    const auto found = recycled.find({layout, variableCount.value_or(0u)});
-    if (found == recycled.end() || found->second.empty()) return false;
-    taken = std::move(found->second.back());
+    const RecycleKey key{layout, variableCount.value_or(0u)};
+    for (auto entry = recycledDedicated.end(); entry != recycledDedicated.begin();) {
+        --entry;
+        if (entry->key != key) continue;
+        taken = std::move(entry->allocation);
+        spareRecycleEntries.splice(spareRecycleEntries.begin(), recycledDedicated, entry);
+        return true;
+    }
+    const auto found = recycled.find(key);
+    if (found == recycled.end()) return false;
+    const auto entry = found->second.back();
+    taken = std::move(entry->allocation);
     found->second.pop_back();
+    if (found->second.empty()) spareRecycleBucket = recycled.extract(found);
+    spareRecycleEntries.splice(spareRecycleEntries.begin(), recycleOrder, entry);
     return true;
 }
 
@@ -6389,26 +6414,73 @@ DescriptorCache::SetAllocation DescriptorCache::AllocateRewritten(VkDescriptorSe
     return Allocate(layout, sizes, updateAfterBind, variableCount);
 }
 
-void DescriptorCache::Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept {
+void DescriptorCache::Recycle(VkDescriptorSetLayout layout, SetAllocation&& allocation) noexcept {
     if (allocation.set == VK_NULL_HANDLE || allocation.pool == VK_NULL_HANDLE) return;
-    {
-        std::lock_guard lock(mutex);
+    std::lock_guard lock(mutex);
+    const RecycleKey key{layout, allocation.variableCount.value_or(0u)};
+    const bool isDedicated = dedicated.contains(allocation.pool);
+    auto& order = isDedicated ? recycledDedicated : recycleOrder;
+    const auto limit = isDedicated ? KeptSets() : RecycledSets();
+    const auto discard = [&](const SetAllocation& dropped) {
+        if (isDedicated) {
+            dedicated.erase(dropped.pool);
+            destroyPool(context.device, dropped.pool, nullptr);
+        } else {
+            release(dropped, {});
+        }
+    };
+    if (limit == 0) {
+        discard(allocation);
+        return;
+    }
+    try {
+        if (spareRecycleEntries.empty()) order.emplace_back();
+        else order.splice(order.end(), spareRecycleEntries, spareRecycleEntries.begin());
+    } catch (...) {
+        discard(allocation);
+        return;
+    }
+    const auto newest = std::prev(order.end());
+    *newest = {key, std::move(allocation)};
+    if (!isDedicated) {
+        auto bucket = recycled.end();
         try {
-            auto& list = recycled[{layout, allocation.variableCount.value_or(0u)}];
-            if (list.size() < 4096) {
-                list.push_back(allocation);
-                return;
+            bucket = recycled.find(key);
+            if (bucket == recycled.end()) {
+                if (spareRecycleBucket.empty()) bucket = recycled.try_emplace(key).first;
+                else {
+                    spareRecycleBucket.key() = key;
+                    bucket = recycled.insert(std::move(spareRecycleBucket)).position;
+                }
             }
+            bucket->second.push_back(newest);
         } catch (...) {
+            if (bucket != recycled.end() && bucket->second.empty()) spareRecycleBucket = recycled.extract(bucket);
+            discard(newest->allocation);
+            order.erase(newest);
+            return;
         }
     }
-    Free(allocation);
+    if (order.size() <= limit) return;
+    const auto oldest = order.begin();
+    if (!isDedicated) {
+        const auto bucket = recycled.find(oldest->key);
+        if (bucket == recycled.end() || bucket->second.front() != oldest) std::terminate();
+        bucket->second.pop_front();
+        if (bucket->second.empty()) spareRecycleBucket = recycled.extract(bucket);
+    }
+    discard(oldest->allocation);
+    order.erase(oldest);
 }
 
 void DescriptorCache::Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table) noexcept {
     if (allocation.set == VK_NULL_HANDLE || allocation.pool == VK_NULL_HANDLE) return;
     std::lock_guard lock(mutex);
-    if (const auto found = std::find(dedicated.begin(), dedicated.end(), allocation.pool); found != dedicated.end()) {
+    release(allocation, std::move(table));
+}
+
+void DescriptorCache::release(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table) noexcept {
+    if (const auto found = dedicated.find(allocation.pool); found != dedicated.end()) {
         dedicated.erase(found);
         if (KeptSets() == 0u || allocation.layout == VK_NULL_HANDLE) {
             destroyPool(context.device, allocation.pool, nullptr);
@@ -6441,7 +6513,17 @@ void DescriptorCache::Free(const SetAllocation& allocation, std::shared_ptr<cons
 
 DescriptorCache::Stats DescriptorCache::Counters() const {
     std::lock_guard lock(mutex);
-    return stats;
+    auto result = stats;
+    result.liveDedicatedPools = dedicated.size();
+    result.liveKept = kept.size();
+    result.recycledSets = recycleOrder.size() + recycledDedicated.size();
+    result.recycledDedicatedSets = recycledDedicated.size();
+    std::set<RecycleKey> dedicatedKeys;
+    for (const auto& entry : recycledDedicated) {
+        if (!recycled.contains(entry.key)) dedicatedKeys.insert(entry.key);
+    }
+    result.recycledKeys = recycled.size() + dedicatedKeys.size();
+    return result;
 }
 
 std::uint64_t ShaderResources::guestBufferBytes(std::span<const std::uint32_t> words) const {
@@ -8352,9 +8434,9 @@ bool ShaderResources::LayoutUpdateAfterBind() const {
 
 ShaderResources::DrawBindings::~DrawBindings() {
     if (cache == nullptr) return;
-    const auto release = [&](VkDescriptorSetLayout setLayout, const DescriptorCache::SetAllocation& set) {
+    const auto release = [&](VkDescriptorSetLayout setLayout, DescriptorCache::SetAllocation& set) {
         if (set.set == VK_NULL_HANDLE) return;
-        if (setLayout != VK_NULL_HANDLE) cache->Recycle(setLayout, set);
+        if (setLayout != VK_NULL_HANDLE) cache->Recycle(setLayout, std::move(set));
         else cache->Free(set);
     };
     release(layout, allocation);
