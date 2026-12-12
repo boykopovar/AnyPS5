@@ -280,6 +280,12 @@ elseif(ANYPS5_ENABLE_TSAN)
     add_compile_definitions(ANYPS5_ENABLE_TSAN=1)
 elseif(NOT APPLE)
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static -static-libgcc -static-libstdc++")
+    check_cxx_source_compiles("int main() { return 0; }" ANYPS5_CXX_LINKS_STATICALLY)
+    if(NOT ANYPS5_CXX_LINKS_STATICALLY)
+        message(FATAL_ERROR "The C++ compiler ${CMAKE_CXX_COMPILER} cannot link a program statically, which every build outside the sanitizer and fuzzer ones requires. "
+            "Install the toolchain's static C and C++ libraries (on Fedora: sudo dnf install glibc-static libstdc++-static; on Debian and Ubuntu: libc6-dev and libstdc++-dev provide them) and configure in a new build directory. "
+            "Supported toolchains are listed in docs/dev/BUILD.md.")
+    endif()
 endif()
 
 if(APPLE AND NOT ANYPS5_RELINKER_ONLY)
@@ -467,8 +473,15 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_encoding.py)
         add_test(NAME pr_overlap_dependencies COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_dependencies.py)
-        add_test(NAME pr_overlap_tools COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap.py)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(pr_overlap_tools_test_name pr_overlap_tools)
+            else()
+                set(pr_overlap_tools_test_name pr_overlap_tools_shard_${shard})
+            endif()
+            add_test(NAME ${pr_overlap_tools_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap.py --shard ${shard}/4)
+        endforeach()
         add_test(NAME pr_overlap_from_file COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_from_file.py)
         add_test(NAME pr_labels COMMAND ${Python3_EXECUTABLE}
@@ -618,9 +631,16 @@ if(BUILD_TESTING)
         add_test(NAME performance_csv COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_csv.py)
         set_tests_properties(performance_csv PROPERTIES TIMEOUT 20)
-        add_test(NAME performance_bisect COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_bisect.py)
-        set_tests_properties(performance_bisect PROPERTIES TIMEOUT 20)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(performance_bisect_test_name performance_bisect)
+            else()
+                set(performance_bisect_test_name performance_bisect_shard_${shard})
+            endif()
+            add_test(NAME ${performance_bisect_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_bisect.py --shard ${shard}/4)
+            set_tests_properties(${performance_bisect_test_name} PROPERTIES TIMEOUT 20)
+        endforeach()
         add_test(NAME emsdk_pin COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_emsdk_pin.py)
         set_tests_properties(emsdk_pin PROPERTIES TIMEOUT 20)
@@ -951,6 +971,9 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_package_release.py)
         add_test(NAME package_headers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_package_headers.py)
+        add_test(NAME linux_release_abi COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_linux_release_abi.py)
+        set_tests_properties(linux_release_abi PROPERTIES TIMEOUT 60)
         add_test(NAME web_release COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_web_release.py)
         set_tests_properties(web_release PROPERTIES TIMEOUT 120)
@@ -979,9 +1002,9 @@ if(BUILD_TESTING)
                 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_compile.py")
                 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_compile.py"
-                    check_compile_lines REGEX "^class CheckCompile|^    def test_")
+                    check_compile_lines REGEX "^class[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*[(]|^    def test_")
                 foreach(line IN LISTS check_compile_lines)
-                    if(line MATCHES "^class (CheckCompile[A-Za-z0-9_]*)")
+                    if(line MATCHES "^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*[(]")
                         set(check_compile_class "${CMAKE_MATCH_1}")
                     elseif(NOT check_compile_class MATCHES "^CheckCompile(Fixture|Tests|OutputTests)$")
                         string(REGEX REPLACE "^    def (test_[A-Za-z0-9_]+).*" "\\1" test_case "${line}")
@@ -1002,6 +1025,8 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_compile_modes.py" CheckCompileModeTests.${test_case})
             set_tests_properties(check_compile_modes_${test_case} PROPERTIES TIMEOUT 30)
         endforeach()
+        add_test(NAME behavior_replay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_behavior_replay.py)
         add_test(NAME trace_digest COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_trace_digest.py)
         add_test(NAME memory_trace_address COMMAND ${Python3_EXECUTABLE}
@@ -1132,9 +1157,9 @@ if(BUILD_TESTING)
         set_tests_properties(check_compile_preprocessor PROPERTIES TIMEOUT 20)
         set(check_compile_test_source "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_compile.py")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${check_compile_test_source}")
-        file(STRINGS "${check_compile_test_source}" check_compile_cases REGEX "^class CheckCompile|^    def test_")
+        file(STRINGS "${check_compile_test_source}" check_compile_cases REGEX "^class[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]*[(]|^    def test_")
         foreach(test_case IN LISTS check_compile_cases)
-            if(test_case MATCHES "^class (CheckCompile[A-Za-z0-9_]*)")
+            if(test_case MATCHES "^class[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*[(]")
                 set(check_compile_class "${CMAKE_MATCH_1}")
             else()
                 string(REGEX REPLACE "^    def (test_[A-Za-z0-9_]+).*" "\\1" test_case "${test_case}")
@@ -1191,6 +1216,12 @@ if(BUILD_TESTING)
         add_test(NAME relinker_fuzz_seeds COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_relinker_fuzz_seeds.py)
         set_tests_properties(relinker_fuzz_seeds PROPERTIES TIMEOUT 20)
+        foreach(ctest_bundle_class Prepare Finish Path Cli CMake Repeat)
+            string(TOLOWER "${ctest_bundle_class}" ctest_bundle_group)
+            add_test(NAME ctest_bundle_${ctest_bundle_group} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle.py CTestBundle${ctest_bundle_class}Tests)
+            set_tests_properties(ctest_bundle_${ctest_bundle_group} PROPERTIES TIMEOUT 30)
+        endforeach()
         get_property(tooling_tests_after DIRECTORY PROPERTY TESTS)
         list(REMOVE_ITEM tooling_tests_after ${tooling_tests_before})
         function(configure_tooling_tests)

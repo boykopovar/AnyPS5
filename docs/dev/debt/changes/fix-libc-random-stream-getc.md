@@ -1,0 +1,5 @@
+# libc
+
+## change [`fopen` and `freopen` of /dev/random and /dev/urandom]
+
+- [`fopen` and `freopen` of /dev/random and /dev/urandom](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) for reading return a stream whose `fread` returns host OS entropy, as the libkernel [random device](../../../core/libs/prx/libkernel/File/src/RandomDevice.cpp) descriptors do. Its byte reads (`fgetc`, `getc`, `getchar`, `getc_unlocked`, `getchar_unlocked` and `__srget`) [return](../../../core/libs/prx/libc/src/StandardStreams.cpp) one entropy byte each and set neither `errno` nor the end-of-file or error indicator, as FreeBSD 11.4's `__srefill` over [`randomdev_read`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/sys/dev/random/randomdev.c#L160-L173) does. Only the exact paths are recognised, the stream has no descriptor, `setvbuf`, `feof`, `ferror`, `clearerr`, the lock functions and `fclose` work on it, `fflush` returns 0, and every other stream function throws, as does opening them for writing. ProsperoTV (PPSA99003) reads its phone pairing code this way

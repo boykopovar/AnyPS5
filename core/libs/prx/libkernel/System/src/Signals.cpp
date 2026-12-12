@@ -12,6 +12,7 @@
 #include "prx/libkernel/System/include/TimerSignals.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/System/include/GuestFpState.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -431,7 +432,10 @@ InfoReturn RunInfoHandler(int guest, GuestHandler handler, const QueuedSignal& e
     context.stackSize = alternateStack.size;
     context.stackFlags = alternateStack.flags;
     const UserMcontext delivered = context.mcontext;
-    reinterpret_cast<GuestInfoHandler>(handler)(guest, &info, &context);
+    {
+        const GuestFpState::Scope guestFp;
+        reinterpret_cast<GuestInfoHandler>(handler)(guest, &info, &context);
+    }
     if (std::memcmp(&context.mcontext, &delivered, sizeof(delivered)) != 0)
         return context.mcontext.rip == delivered.rip || context.mcontext.rsp == delivered.rsp ? InfoReturn::DeliveryFrame : InfoReturn::Context;
     return std::memcmp(context.sigmask, interrupted.bits, sizeof(context.sigmask)) == 0 ? InfoReturn::Unchanged : InfoReturn::Mask;
@@ -478,7 +482,10 @@ std::optional<GuestSignalSet> RunHandler(int guest, GuestHandler handler, int fl
     UserUcontext context{};
     const InfoReturn returned = HoldDuring(guest, flags, [&] {
         if ((flags & SaSiginfo) != 0) return RunInfoHandler(guest, handler, entry, interrupted, context);
-        handler(guest);
+        {
+            const GuestFpState::Scope guestFp;
+            handler(guest);
+        }
         return InfoReturn::Unchanged;
     });
     if (returned == InfoReturn::Uncaptured) throw std::runtime_error("signal: capturing the context of an SA_SIGINFO delivery failed");

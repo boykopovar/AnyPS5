@@ -55,7 +55,6 @@ void APS5_VABI _ZNSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEEC2E
 int APS5_VABI _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix();
 int APS5_VABI _ZNSt13basic_filebufIwSt11char_traitsIwEED2Ev_nid_postfix();
 int APS5_VABI _ZNSt7_MpunctIcEC2Emb_nid_postfix();
-int APS5_VABI __kernel_sin_nid_postfix();
 int APS5_VABI __srefill_nid_postfix();
 int APS5_VABI malloc_get_footer_value_nid_postfix();
 int APS5_VABI malloc_get_malloc_state_nid_postfix();

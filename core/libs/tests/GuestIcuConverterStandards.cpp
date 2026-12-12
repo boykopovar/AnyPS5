@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #ifndef _WIN32
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -53,15 +54,16 @@ void RequiresInvalidArgument(TCall call, const char* message) {
 }
 
 template<class TCall>
-void RequiresRuntimeErrorKeepingErrno(TCall call, const char* message) {
+void RequiresGuestFaultKeepingErrno(TCall call, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
 void Parity() {
@@ -117,10 +119,16 @@ void GuestPointers() {
     auto* readOnlyZero = reinterpret_cast<std::int32_t*>(page);
     auto* readOnlyFailing = reinterpret_cast<std::int32_t*>(page + 16);
     auto* unreadable = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
-    RequiresRuntimeErrorKeepingErrno([&] { ucnv_getStandard_nid_postfix(0, unreadable); },
-                                     "unreadable status throws and keeps errno");
-    RequiresRuntimeErrorKeepingErrno([&] { ucnv_getStandard_nid_postfix(0, readOnlyZero); },
-                                     "unwritable active status throws and keeps errno");
+    RequiresGuestFaultKeepingErrno([&] { ucnv_getStandard_nid_postfix(0, unreadable); },
+                                   "unreadable status faults and keeps errno");
+    auto nativeStatus = U_ZERO_ERROR;
+    ucnv_getStandard(0, &nativeStatus);
+    if (nativeStatus != U_ZERO_ERROR) {
+        RequiresGuestFaultKeepingErrno([&] { ucnv_getStandard_nid_postfix(0, readOnlyZero); },
+                                       "read-only status that ICU writes faults and keeps errno");
+    } else {
+        Require(ucnv_getStandard_nid_postfix(0, readOnlyZero) != nullptr, "read-only status that ICU leaves alone works");
+    }
     Require(!ucnv_getStandard_nid_postfix(0, readOnlyFailing), "read-only failing status returns immediately");
     Require(*readOnlyFailing == failing, "read-only failing status remains unchanged");
 #ifdef _WIN32
@@ -164,8 +172,8 @@ void HostWriteGuard() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require((name == nullptr) == (expected == nullptr) && *status == static_cast<std::int32_t>(nativeStatus), "host write guard matches bundled ICU");
     Require(savedErrno == 71, "host write guard preserves errno");
-    const std::size_t expectedHits = static_cast<std::int32_t>(nativeStatus) != 0 ? 2 : 1;
-    Require(g_hostWriteHits == expectedHits, "ucnv_getStandard enters HostWrite before GuestWritable");
+    const std::size_t expectedHits = static_cast<std::int32_t>(nativeStatus) != 0 ? 1 : 0;
+    Require(g_hostWriteHits == expectedHits, "ucnv_getStandard enters HostWrite only to write the status");
 #ifndef _WIN32
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);

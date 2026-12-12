@@ -276,6 +276,18 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_dependency_order(self):
+        requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
+                        2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
+        pulls = {n: {"depends": set(required), "sha": str(n)} for n, required in requirements.items()}
+        with patch.object(progress_prs, "is_ancestor", return_value=False), \
+                patch.object(progress_prs, "closed_dependency_status", return_value=None):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [2, 5, 3, 4, 9, 6, 11])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 7: "dependency_cycle",
+                                    8: "dependency_cycle", 10: "dependency_cycle"})
+        self.assertEqual({n: pr["depends"] for n, pr in pulls.items()}, requirements)
+
     def test_missing_dependency_excludes_only_its_dependency_chain(self):
         pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
                  3: {"depends": set(), "sha": "third"}}

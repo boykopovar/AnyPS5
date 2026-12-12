@@ -206,8 +206,8 @@ void ValidateHdrModeEnumerationAndNegativePointers(int handle) {
     expectRuntimeError([&] { sceVideoOutColorSettingsSetGamma(&colorSettings, std::numeric_limits<float>::quiet_NaN()); }, "NaN gamma was accepted");
     expectRuntimeError([&] { sceVideoOutColorSettingsSetGamma(&colorSettings, std::numeric_limits<float>::infinity()); }, "inf gamma was accepted");
 
-    expectRuntimeError([] { sceVideoOutSetGlobalBlendSpace(0, 0, 0); }, "handle 0 was accepted in set global blend space");
-    expectRuntimeError([] { sceVideoOutSetGlobalBlendSpace(-1, 0, 0); }, "handle -1 was accepted in set global blend space");
+    Require(sceVideoOutSetGlobalBlendSpace(0, 0, 0) == static_cast<int>(0x8029000Bu), "handle 0 was accepted in set global blend space");
+    Require(sceVideoOutSetGlobalBlendSpace(-1, 0, 0) == static_cast<int>(0x8029000Bu), "handle -1 was accepted in set global blend space");
 }
 
 }

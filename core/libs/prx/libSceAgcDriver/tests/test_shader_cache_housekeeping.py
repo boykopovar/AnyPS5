@@ -20,7 +20,9 @@ def snapshot(directory):
 def main():
     executable = str(Path(sys.argv[1]).resolve())
     mode = sys.argv[2]
-    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'extended', 'extended-long', 'device', 'device-long')
+    assert mode in ('plain', 'plain-long', 'plain-no-prune', 'plain-cap', 'extended', 'extended-long', 'device', 'device-long')
+    if mode == 'plain-cap':
+        return cap_scenario(executable)
     assert os.name == 'nt' or mode.startswith('plain')
     no_prune = mode == 'plain-no-prune'
     sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
@@ -61,7 +63,7 @@ def main():
                 (folder / 'sentinel').write_bytes(b'preserve outside the cache root')
                 if index != 1:
                     (folder / 'last-used').write_bytes(b'')
-                    os.utime(folder / 'last-used', (old if index == 0 else time.time(),) * 2)
+                    os.utime(folder / 'last-used', (old if index == 0 else time.time() - 60 * index,) * 2)
                 os.utime(folder, (old, old))
         (outside / 'outside.tmp.1').write_bytes(b'not a cache temporary')
         os.utime(outside / 'outside.tmp.1', (old, old))
@@ -96,7 +98,7 @@ def main():
         assert result.returncode == 0, result.stdout
         assert 'housekeeping version ' + version in result.stdout, result.stdout
         assert (current / 'last-used').stat().st_mtime >= started - 2, 'active cache stamp was not refreshed'
-        for name in siblings[:2]:
+        for name in siblings[:2] + siblings[3:]:
             if no_prune:
                 assert (root / name / 'sentinel').read_bytes() == b'preserve outside the cache root'
             else:
@@ -111,9 +113,74 @@ def main():
             result = run()
             assert snapshot(outside) == before, 'housekeeping changed files outside its root'
             assert result.returncode == 0, result.stdout
-            for name in siblings[:2]:
+            for name in siblings[:2] + siblings[3:]:
                 assert not (root / name).exists(), 'a stale cache directory was kept with the switch set to 0'
             assert (root / siblings[2] / 'sentinel').read_bytes() == b'preserve outside the cache root'
+    finally:
+        assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
+        shutil.rmtree(native(sandbox))
+
+
+def cap_scenario(executable):
+    sandbox = Path(tempfile.mkdtemp(prefix='aps5-housekeeping-')).resolve()
+    temporary = Path(tempfile.gettempdir()).resolve()
+    try:
+        root = native(sandbox / 'cache')
+        environment = dict(os.environ, ANYPS5_NO_SHADER_CACHE='0', ANYPS5_SHADER_CACHE_DIR=str(root))
+        environment.pop('APS5_SHADER_CACHE_NO_PRUNE', None)
+        environment.pop('APS5_SHADER_CACHE_MAX_MB', None)
+
+        def run():
+            result = subprocess.run([executable, '--housekeeping-safety'], cwd=sandbox, env=environment,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    errors='replace', timeout=5)
+            assert result.returncode == 0, result.stdout
+            return result.stdout
+
+        match = re.search(r'housekeeping version ([0-9a-f]{16})', run())
+        assert match
+        version = match.group(1)
+        current = root / version
+        now = time.time()
+
+        def version_folder(name, hours_ago, kib):
+            folder = root / name
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'shader.bin').write_bytes(b'x' * (kib * 1024))
+            (folder / 'last-used').write_bytes(b'')
+            os.utime(folder / 'last-used', (now - hours_ago * 3600,) * 2)
+            return folder
+
+        others = [digit + version[1:] for digit in '0123' if digit != version[0]]
+        (current / 'shader.bin').write_bytes(b'x' * (600 * 1024))
+        newest = version_folder(others[0], 1, 600)
+        older = [version_folder(others[1], 2, 600), version_folder(others[2], 3, 600)]
+        run()
+        assert newest.exists(), 'the most recently used other version was removed'
+        assert not any(folder.exists() for folder in older), 'more than one other version was kept'
+
+        environment['APS5_SHADER_CACHE_MAX_MB'] = '1'
+        run()
+        assert not newest.exists(), 'the size cap did not remove the other version'
+        assert (current / 'shader.bin').stat().st_size == 600 * 1024, 'the size cap touched the active version'
+
+        (current / 'more.bin').write_bytes(b'x' * (1024 * 1024))
+        extra = version_folder(others[1], 1, 100)
+        run()
+        assert not extra.exists(), 'the size cap kept an other version while over the cap'
+        assert (current / 'more.bin').exists() and (current / 'shader.bin').exists(), 'the active version was trimmed'
+
+        environment['APS5_SHADER_CACHE_MAX_MB'] = '0'
+        extra = version_folder(others[1], 1, 100)
+        run()
+        assert extra.exists(), 'APS5_SHADER_CACHE_MAX_MB=0 still applied a cap'
+        shutil.rmtree(extra)
+        stamped = version_folder(others[0], 2, 100)
+        leftover = version_folder(others[2], 3, 100)
+        (leftover / 'last-used').unlink()
+        run()
+        assert stamped.exists() and not leftover.exists(), 'a version without a stamp outranked a stamped one'
+        print('plain-cap: one other version kept, size cap removes other versions only')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
         shutil.rmtree(native(sandbox))
