@@ -332,6 +332,19 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+if(BUILD_TESTING)
+    add_test_executable(guest_mat_tests tests/GuestMat.cpp)
+    target_include_directories(guest_mat_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_mat_tests PRIVATE libSceMat libc)
+    configure_windows_unwind(guest_mat_tests)
+    add_test(NAME guest_mat COMMAND guest_mat_tests)
+    set_tests_properties(guest_mat PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_mat PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceMat>")
+    endif()
+endif()
+
 include(prx/libSceFreeType/PostScriptInfo.cmake)
 
 if(TARGET mimalloc AND WIN32)
