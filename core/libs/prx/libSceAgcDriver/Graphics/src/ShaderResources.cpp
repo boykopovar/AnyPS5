@@ -3176,6 +3176,7 @@ ShaderResources::ShaderResources(const Context& context, const CompiledShader& c
     // Every use of a compute build is a recorded dispatch that calls MarkGpuWrites, which staged
     // buffers need (a synchronous draw's use would not).
     guestMemory.AllowDeviceStaging();
+    guestMemory.AllowResidentStaging();
     static const std::uint64_t addressStagingMinThreads = [] {
         const char* value = std::getenv("APS5_BDA_STAGING_MIN_THREADS");
         return value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull;
@@ -6198,6 +6199,7 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         proved.epoch = 0;
         return false;
     }
+    guestMemory.LandResidentUses();
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;
         const auto stamp = currentExitStamp();
@@ -6605,6 +6607,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
         }
         return true;
     };
+    const ResidentJoinScope joinScope(guestMemory.StagedJoinKeys());
     if (EpochRevalidate()) {
         if ((!directRegions.empty() || !guestMemory.Writes().empty()) && !(pendingSerialSeen != 0 && pendingSerialSeen == StorageTexture::PendingSerial())) {
             struct RegionsTag {};

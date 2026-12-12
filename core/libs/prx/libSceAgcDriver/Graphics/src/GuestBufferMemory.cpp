@@ -254,6 +254,8 @@ void SetImportRetireCredit(bool enabled) {
 namespace {
 void clearCarriedShadows(VkDevice device);
 void clearPassShadows(VkDevice device);
+void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered);
+bool residentOwedOn(VkDevice device, VkBuffer buffer);
 struct RefreshBlock;
 static thread_local GuestBufferMemory* buildingBufferMemory = nullptr;
 static thread_local std::vector<RefreshBlock>* buildingBlocks = nullptr;
@@ -869,6 +871,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     // readable registered range (the import retires because its registration vanished or changed
     // size); the holder below outlives the batch that copies them.
     RetireShadow(device, it->second, [&lease, joined = it->second.joined](std::uint64_t begin, std::uint64_t end) { return runCovers(lease, begin, end) || (joined && joinedCovers(lease, begin, end)); });
+    landResidentForRetire(device, it->second.buffer, [&lease, joined = it->second.joined](std::uint64_t begin, std::uint64_t end) { return runCovers(lease, begin, end) || (joined && joinedCovers(lease, begin, end)); });
     bumpEpoch(state);
     retiredImports.fetch_add(1, std::memory_order_release);
     state.liveBytes -= it->second.pinnedBytes;
@@ -5113,7 +5116,7 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                     ++it;
                     continue;
                 }
-                if (!leased && RetireShadowReadsRegistered(it->second)) {
+                if (!leased && (RetireShadowReadsRegistered(it->second) || residentOwedOn(imports.device, it->second.buffer))) {
                     needed = true;
                     break;
                 }
@@ -8490,9 +8493,9 @@ bool GuestBufferMemory::adaptiveInPlace(const Region& region, bool use) const {
 
 bool GuestBufferMemory::StagingDecisionsCurrent() {
     if (passStaging) {
-        const bool shared = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
+        const bool shared = sharedStagingOn();
         for (const auto& region : regions) {
-            if (region.gpuCopy && region.deviceLocal && !region.residentOnly && region.sharedShadow != shared) return false;
+            if (region.gpuCopy && region.deviceLocal && !region.residentOnly && region.sharedShadow != (shared && (region.sharedEligible || !residentOnly))) return false;
         }
     }
     for (auto& region : regions) {
@@ -8857,6 +8860,9 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     for (const auto& region : regions) CompletePendingCpuWrites(context, region.begin, static_cast<std::size_t>(region.end - region.begin));
     if (space != nullptr) completeSpaceWrites();
     uploaded = true;
+    const auto joinKeys = residentJoinKeys(addressable);
+    std::optional<ResidentJoinScope> joinScope;
+    if (!joinKeys.empty()) joinScope.emplace(joinKeys);
     {
         auto& state = Mirrors();
         std::lock_guard lock(state.mutex);
@@ -9091,6 +9097,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
         const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
+        static_cast<void>(LandResidentShadows(heapsBegin, queried, ResidentLand::Access));
         if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
             for (const auto* descriptorRanges : {&writes, &reads}) {
                 for (const auto& [begin, end] : *descriptorRanges) {
@@ -9107,6 +9114,8 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
             StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
         }
     }
+    joinScope.reset();
+    landUnjoinedResidents(joinKeys);
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable, true);
     addAddressStoreSpans();
     if (!shadowOverlays.empty() && space != nullptr && writes.empty() && regions.empty()) {
@@ -9671,6 +9680,11 @@ struct PassShadow {
     GuestTopology topology;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::weak_ptr<void> owedToken;
+    std::optional<Context> context;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
+    bool counted = false;
+    bool trapped = false;
+    bool published = false;
 };
 
 struct SharedShadow {
@@ -9696,12 +9710,169 @@ std::atomic<std::uint64_t> passShadowsJoined{0};
 std::atomic<std::uint64_t> passShadowsDeferred{0};
 std::atomic<std::uint64_t> passShadowsLanded{0};
 std::atomic<std::uint64_t> passShadowsShared{0};
+std::atomic<std::uint64_t> residentOwed{0};
+std::atomic<std::size_t> residentCap{PassShadows::MaxEntries};
+std::array<std::atomic<std::uint64_t>, 6> residentLanded{};
+std::atomic<std::uint64_t> residentTrapped{0};
+std::atomic<std::uint64_t> residentTrapsLive{0};
+std::atomic<std::uint64_t> residentLost{0};
+thread_local const std::vector<std::pair<std::uint64_t, std::uint64_t>>* residentJoinExempt = nullptr;
+
+void uncountResident(PassShadow& shadow) {
+    if (!shadow.counted) return;
+    shadow.counted = false;
+    residentOwed.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void releaseResidentTrap(PassShadow& shadow) {
+    if (!std::exchange(shadow.trapped, false)) return;
+    residentTrapsLive.fetch_sub(1, std::memory_order_acq_rel);
+#ifdef _WIN32
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(shadow.begin), static_cast<std::size_t>(shadow.end - shadow.begin));
+#endif
+}
 
 void clearPassShadows(VkDevice device) {
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
+    for (auto& [range, shadow] : shadows.entries) {
+        if (shadow->device != device || !shadow->counted) continue;
+        uncountResident(*shadow);
+        releaseResidentTrap(*shadow);
+        residentLost.fetch_add(1, std::memory_order_relaxed);
+    }
     std::erase_if(shadows.entries, [&](const auto& entry) { return entry.second->device == device; });
     std::erase_if(shadows.shared, [&](const auto& entry) { return entry.second.device == device; });
+}
+
+bool reachOverlaps(const PassShadow& shadow, std::uint64_t address, std::uint64_t end) {
+    return std::any_of(shadow.reach.begin(), shadow.reach.end(), [&](const auto& range) { return range.first < end && address < range.second; });
+}
+
+bool joinExempt(const PassShadow& shadow) {
+    const auto* keys = residentJoinExempt;
+    return keys != nullptr && std::find(keys->begin(), keys->end(), std::pair{shadow.begin, shadow.end}) != keys->end();
+}
+
+std::vector<std::shared_ptr<PassShadow>> owedResidents(std::uint64_t address, std::uint64_t end, bool honourExempt) {
+    std::vector<std::shared_ptr<PassShadow>> found;
+    if (residentOwed.load(std::memory_order_acquire) == 0) return found;
+    auto& shadows = Passes();
+    std::lock_guard lock(shadows.mutex);
+    for (const auto& [range, shadow] : shadows.entries) {
+        if (shadow->counted && reachOverlaps(*shadow, address, end) && !(honourExempt && joinExempt(*shadow))) found.push_back(shadow);
+    }
+    return found;
+}
+
+void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Recorder& recorder);
+
+bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder, ResidentLand cause) {
+    {
+        auto& shadows = Passes();
+        std::lock_guard lock(shadows.mutex);
+        if (!shadow->counted) return false;
+        uncountResident(*shadow);
+        releaseResidentTrap(*shadow);
+    }
+    if (!shadow->context.has_value() || shadow->device != recorder.Device() || shadow->recorderId != recorder.Id()) {
+        shadow->owed.clear();
+        residentLost.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    auto owed = shadow->owed;
+    recordPassShadowCopyBack(*shadow->context, *shadow, recorder);
+    if (owed.empty()) return false;
+    recorder.NotePendingWrites(owed);
+    for (const auto& [from, to] : owed) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
+    shadow->generation = GuestMemory::TrackerGeneration();
+    if (shadow->note != 0) shadow->note = newestViewNote(recorder, shadow->topology.views);
+    residentLanded[static_cast<std::size_t>(cause)].fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cause, bool wait = false) {
+    if (residentOwed.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return false;
+    auto owed = owedResidents(address, end, cause == ResidentLand::Access);
+    if (owed.empty()) return false;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    bool landed = false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> landedRanges;
+    for (const auto& shadow : owed) {
+        if (recorder == nullptr) {
+            std::lock_guard lock(Passes().mutex);
+            if (!shadow->counted) continue;
+            uncountResident(*shadow);
+            releaseResidentTrap(*shadow);
+            shadow->owed.clear();
+            residentLost.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        if (landResident(shadow, *recorder, cause)) {
+            landed = true;
+            landedRanges.emplace_back(shadow->begin, shadow->end);
+        }
+    }
+    if (wait && recorder != nullptr && !landedRanges.empty()) {
+        auto first = landedRanges.front().first;
+        auto last = landedRanges.front().second;
+        for (const auto& [begin, rangeEnd] : landedRanges) {
+            first = std::min(first, begin);
+            last = std::max(last, rangeEnd);
+        }
+        Recorder::CountSync(2);
+        recorder->SyncThrough(first, static_cast<std::size_t>(last - first), true);
+    }
+    return landed;
+}
+
+bool residentOwedOn(VkDevice device, VkBuffer buffer) {
+    if (residentOwed.load(std::memory_order_acquire) == 0) return false;
+    auto& shadows = Passes();
+    std::lock_guard lock(shadows.mutex);
+    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) { return entry.second->counted && entry.second->device == device && entry.second->copySource == buffer; });
+}
+
+void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered) {
+    if (residentOwed.load(std::memory_order_acquire) == 0) return;
+    std::vector<std::shared_ptr<PassShadow>> owed;
+    {
+        auto& shadows = Passes();
+        std::lock_guard lock(shadows.mutex);
+        for (const auto& [range, shadow] : shadows.entries) {
+            if (shadow->counted && shadow->device == device && shadow->copySource == buffer) owed.push_back(shadow);
+        }
+    }
+    auto* recorder = GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() ? Recorder::Active() : nullptr;
+    for (const auto& shadow : owed) {
+        if (recorder != nullptr && registered(shadow->begin, shadow->end) && landResident(shadow, *recorder, ResidentLand::Retired)) continue;
+        std::lock_guard lock(Passes().mutex);
+        if (!shadow->counted) continue;
+        uncountResident(*shadow);
+        releaseResidentTrap(*shadow);
+        shadow->owed.clear();
+        residentLost.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool owesResident(const PassShadow& shadow) {
+    return shadow.topology.listing == ViewListing::Listed || guestTopology(shadow.begin, shadow.end).listing == ViewListing::Listed;
+}
+
+void markResidentOwed(const std::shared_ptr<PassShadow>& shadow, const Context& context) {
+    const auto topology = guestTopology(shadow->begin, shadow->end);
+    auto& shadows = Passes();
+    std::lock_guard lock(shadows.mutex);
+    shadow->context = context;
+    shadow->reach.assign(1, {shadow->begin, shadow->end});
+    for (const auto& view : topology.views) {
+        if (view != std::pair{shadow->begin, shadow->end}) shadow->reach.push_back(view);
+    }
+    if (shadow->counted) return;
+    shadow->counted = true;
+    residentOwed.fetch_add(1, std::memory_order_acq_rel);
 }
 
 std::shared_ptr<Buffer> sharedStagingBuffer(const Context& context, std::uint64_t begin, std::uint64_t end, VkBufferUsageFlags usage) {
@@ -9737,15 +9908,25 @@ void forgetPassShadow(std::uint64_t begin, std::uint64_t end) {
     shadows.entries.erase(std::pair{begin, end});
 }
 
-void rememberPassShadow(const std::shared_ptr<PassShadow>& shadow) {
-    auto& shadows = Passes();
-    std::lock_guard lock(shadows.mutex);
-    shadows.entries[{shadow->begin, shadow->end}] = shadow;
-    std::uint64_t bytes = 0;
-    for (const auto& [range, entry] : shadows.entries) bytes += 2u * (range.second - range.first);
-    if (shadows.entries.size() <= PassShadows::MaxEntries && bytes <= PassShadows::MaxBytes) return;
-    shadows.entries.clear();
-    shadows.entries[{shadow->begin, shadow->end}] = shadow;
+void rememberPassShadow(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder) {
+    std::vector<std::shared_ptr<PassShadow>> evicted;
+    {
+        auto& shadows = Passes();
+        std::lock_guard lock(shadows.mutex);
+        auto& slot = shadows.entries[{shadow->begin, shadow->end}];
+        if (slot != nullptr && slot != shadow && slot->counted) evicted.push_back(slot);
+        slot = shadow;
+        std::uint64_t bytes = 0;
+        for (const auto& [range, entry] : shadows.entries) bytes += 2u * (range.second - range.first);
+        if (shadows.entries.size() > std::min(PassShadows::MaxEntries, residentCap.load(std::memory_order_relaxed)) || bytes > PassShadows::MaxBytes) {
+            for (const auto& [range, entry] : shadows.entries) {
+                if (entry != shadow && entry->counted) evicted.push_back(entry);
+            }
+            shadows.entries.clear();
+            shadows.entries[{shadow->begin, shadow->end}] = shadow;
+        }
+    }
+    for (const auto& entry : evicted) static_cast<void>(landResident(entry, recorder, ResidentLand::Evicted));
 }
 
 std::shared_ptr<PassShadow> currentPassShadow(const Context& context, const Recorder& recorder, std::uint64_t begin, std::uint64_t end, const Buffer& buffer, VkBuffer copySource, std::uint64_t copySourceBase) {
@@ -9760,10 +9941,12 @@ std::shared_ptr<PassShadow> currentPassShadow(const Context& context, const Reco
     const auto bytes = static_cast<std::size_t>(end - begin);
     if (shadow->device != context.device || shadow->recorderId != recorder.Id() || shadow->buffer == nullptr || shadow->snapshot == nullptr || shadow->buffer->Handle() != buffer.Handle()) return nullptr;
     if (shadow->copySource != copySource || shadow->copySourceBase != copySourceBase) return nullptr;
-    if (!shadow->owed.empty() && shadow->owedToken.expired()) return nullptr;
-    if (shadow->note == 0) return nullptr;
+    if (!shadow->owed.empty() && shadow->owedToken.expired() && !shadow->counted) return nullptr;
+    if (!shadow->published || (shadow->note == 0 && !shadow->counted)) return nullptr;
     const auto topology = guestTopology(begin, end);
-    if (topology.listing != ViewListing::Listed || topology != shadow->topology || newestViewNote(recorder, topology.views) != shadow->note) return nullptr;
+    if (topology.listing != ViewListing::Listed || topology != shadow->topology) return nullptr;
+    const auto newest = newestViewNote(recorder, topology.views);
+    if (newest != shadow->note && !(shadow->counted && newest == 0)) return nullptr;
     if (shadow->importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow->importSerial) return nullptr;
     const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
@@ -9778,6 +9961,9 @@ void reportPassStaging() {
     auto last = reported.load();
     if (nowMs - last < 10000 || !reported.compare_exchange_strong(last, nowMs)) return;
     AgcDriver::ProfilePrint_nid_no_patch("[buffers] pass staging: %llu uses joined a resident shadow, %llu armed one, %llu copy-backs landed at a pass end, %llu builds bound a shared shadow\n", static_cast<unsigned long long>(passShadowsJoined.load()), static_cast<unsigned long long>(passShadowsDeferred.load()), static_cast<unsigned long long>(passShadowsLanded.load()), static_cast<unsigned long long>(passShadowsShared.load()));
+    if (!RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging)) return;
+    const auto landed = [](ResidentLand cause) { return static_cast<unsigned long long>(residentLanded[static_cast<std::size_t>(cause)].load(std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[buffers] resident staging: %llu shadows owed; copied back at a CPU access %llu, at a label %llu, for a use that could not join %llu, past the cap %llu, at an import retire %llu, for an unstaged use %llu; %llu kept owed behind a read trap, %llu dropped without copy-back\n", static_cast<unsigned long long>(residentOwed.load()), landed(ResidentLand::Access), landed(ResidentLand::Label), landed(ResidentLand::Refused), landed(ResidentLand::Evicted), landed(ResidentLand::Retired), landed(ResidentLand::Unstaged), static_cast<unsigned long long>(residentTrapped.load()), static_cast<unsigned long long>(residentLost.load()));
 }
 
 void recordPassShadowCopyBack(const Context& context, PassShadow& shadow, Recorder& recorder) {
@@ -9853,12 +10039,147 @@ std::uint64_t GuestBufferMemory::CarriedShadowCopies() {
 }
 
 GuestBufferMemory::PassStagingCounts GuestBufferMemory::PassStagingTotals() {
-    return {passShadowsJoined.load(std::memory_order_relaxed), passShadowsDeferred.load(std::memory_order_relaxed), passShadowsLanded.load(std::memory_order_relaxed), passShadowsShared.load(std::memory_order_relaxed)};
+    const auto landed = [](ResidentLand cause) { return residentLanded[static_cast<std::size_t>(cause)].load(std::memory_order_relaxed); };
+    return {passShadowsJoined.load(std::memory_order_relaxed), passShadowsDeferred.load(std::memory_order_relaxed), passShadowsLanded.load(std::memory_order_relaxed), passShadowsShared.load(std::memory_order_relaxed), residentOwed.load(std::memory_order_relaxed), landed(ResidentLand::Access), landed(ResidentLand::Label), landed(ResidentLand::Refused), landed(ResidentLand::Evicted), landed(ResidentLand::Retired), landed(ResidentLand::Unstaged), residentTrapped.load(std::memory_order_relaxed), residentLost.load(std::memory_order_relaxed)};
+}
+
+bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes) {
+    if (residentOwed.load(std::memory_order_acquire) == 0 || bytes == 0) return false;
+    const auto end = address + bytes;
+    auto& shadows = Passes();
+    std::lock_guard lock(shadows.mutex);
+    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) { return entry.second->counted && reachOverlaps(*entry.second, address, end); });
+}
+
+bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
+    if (residentTrapsLive.load(std::memory_order_acquire) == 0 || bytes == 0) return false;
+    constexpr std::uint64_t TrapBlock = 65536;
+    const auto first = address & ~(TrapBlock - 1);
+    const auto last = (address + bytes + TrapBlock - 1) & ~(TrapBlock - 1);
+    auto& shadows = Passes();
+    std::lock_guard lock(shadows.mutex);
+    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) {
+        const auto& shadow = *entry.second;
+        return shadow.trapped && (shadow.begin & ~(TrapBlock - 1)) < last && first < ((shadow.end + TrapBlock - 1) & ~(TrapBlock - 1));
+    });
+}
+
+bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait) {
+    if (bytes == 0) return false;
+    return landResidentOver(address, address + bytes, cause, wait);
+}
+
+void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes)) {
+    if (residentOwed.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return;
+    auto owed = owedResidents(0, std::numeric_limits<std::uint64_t>::max(), false);
+    if (owed.empty()) return;
+    constexpr std::uint64_t TrapBlock = 65536;
+    const auto blocks = [](const PassShadow& shadow) { return std::pair{shadow.begin & ~(TrapBlock - 1), (shadow.end + TrapBlock - 1) & ~(TrapBlock - 1)}; };
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    for (const auto& shadow : owed) {
+        bool keep = false;
+        const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
+        if (trap != nullptr && recorder != nullptr && shadow->context.has_value() && (shadow->trapped || ReadTrappableHostImportCovers(*shadow->context, shadow->begin, bytes, 4096))) {
+            auto& shadows = Passes();
+            bool claimed = false;
+            {
+                std::lock_guard lock(shadows.mutex);
+                if (shadow->counted && shadow->trapped) {
+                    keep = true;
+                } else if (shadow->counted) {
+                    const auto [first, last] = blocks(*shadow);
+                    claimed = std::none_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) {
+                        if (entry.second == shadow || !entry.second->counted) return false;
+                        const auto [otherFirst, otherLast] = blocks(*entry.second);
+                        return otherFirst < last && first < otherLast;
+                    });
+                    if (claimed) {
+                        shadow->trapped = true;
+                        residentTrapsLive.fetch_add(1, std::memory_order_acq_rel);
+                    }
+                }
+            }
+            if (claimed) {
+                keep = trap(shadow->begin, bytes);
+                if (keep) {
+                    residentTrapped.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    std::lock_guard lock(shadows.mutex);
+                    if (std::exchange(shadow->trapped, false)) residentTrapsLive.fetch_sub(1, std::memory_order_acq_rel);
+                }
+            }
+        }
+        if (keep) continue;
+        if (recorder != nullptr) {
+            static_cast<void>(landResident(shadow, *recorder, ResidentLand::Label));
+            continue;
+        }
+        std::lock_guard lock(Passes().mutex);
+        if (!shadow->counted) continue;
+        uncountResident(*shadow);
+        releaseResidentTrap(*shadow);
+        shadow->owed.clear();
+        residentLost.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void SetResidentShadowCapForTests(std::size_t entries) {
+    residentCap.store(entries != 0 ? entries : PassShadows::MaxEntries, std::memory_order_relaxed);
+}
+
+ResidentJoinScope::ResidentJoinScope(std::vector<std::pair<std::uint64_t, std::uint64_t>> keys) : keys(std::move(keys)), previous(residentJoinExempt) {
+    residentJoinExempt = &this->keys;
+}
+
+ResidentJoinScope::~ResidentJoinScope() {
+    residentJoinExempt = previous;
+}
+
+bool GuestBufferMemory::sharedStagingOn() const {
+    return passStaging && (RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging) || (!residentOnly && RuntimeSwitches::Set(RuntimeSwitch::PassStaging)));
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::residentJoinKeys(bool addressable) const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+    if (addressable || residentOwed.load(std::memory_order_acquire) == 0 || !sharedStagingOn()) return keys;
+    for (const auto& region : regions) {
+        if (region.writable && stagingEligible(region, addressable)) keys.emplace_back(region.begin, region.end);
+    }
+    return keys;
+}
+
+void GuestBufferMemory::landUnjoinedResidents(std::span<const std::pair<std::uint64_t, std::uint64_t>> keys) const {
+    for (const auto& [begin, end] : keys) {
+        const bool staged = std::any_of(regions.begin(), regions.end(), [&](const Region& region) { return region.begin == begin && region.end == end && region.gpuCopy && region.deviceLocal; });
+        if (!staged) static_cast<void>(landResidentOver(begin, end, ResidentLand::Unstaged));
+    }
+}
+
+void GuestBufferMemory::LandResidentUses() const {
+    if (residentOwed.load(std::memory_order_acquire) == 0) return;
+    const ResidentJoinScope joinScope(StagedJoinKeys());
+    for (const auto& region : regions) {
+        if (region.gpuCopy && region.deviceLocal && region.sharedShadow) continue;
+        static_cast<void>(landResidentOver(region.begin, region.end, ResidentLand::Access));
+    }
+    if (space != nullptr && !space->base.empty()) static_cast<void>(landResidentOver(space->base.front().begin, space->base.back().end, ResidentLand::Access));
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::StagedJoinKeys() const {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+    if (residentOwed.load(std::memory_order_acquire) == 0 || !sharedStagingOn()) return keys;
+    for (const auto& region : regions) {
+        if (region.gpuCopy && region.deviceLocal && region.sharedShadow) keys.emplace_back(region.begin, region.end);
+    }
+    return keys;
 }
 
 std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool addressable) const {
     const auto usage = gpuCopyUsage(context, addressable);
-    region.sharedShadow = !region.residentOnly && passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
+    region.sharedEligible = !region.residentOnly && !addressable;
+    region.sharedShadow = region.sharedEligible && sharedStagingOn();
     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
     if (region.residentOnly && !residentSnapshot(region)) {
         residentRefuse(region.begin, region.end);
@@ -9903,7 +10224,13 @@ void GuestBufferMemory::unstageResident(Region& region) const {
 }
 
 bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* const> copies) {
-    if (!passStaging || !RuntimeSwitches::Set(RuntimeSwitch::PassStaging)) return false;
+    const auto landCopies = [&] {
+        for (const auto* region : copies) static_cast<void>(landResidentOver(region->begin, region->end, ResidentLand::Refused));
+    };
+    if (!sharedStagingOn()) {
+        landCopies();
+        return false;
+    }
     std::vector<std::shared_ptr<PassShadow>> joined;
     joined.reserve(copies.size());
     for (const auto* region : copies) {
@@ -9913,6 +10240,7 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
         joined.push_back(std::move(shadow));
     }
     if (copies.empty() || joined.size() != copies.size()) {
+        landCopies();
         for (const auto* region : copies) forgetPassShadow(region->begin, region->end);
         return false;
     }
@@ -9932,7 +10260,8 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
 
 void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
     if (!uploaded || committed || !passStaging) return;
-    const bool defer = RuntimeSwitches::Set(RuntimeSwitch::PassStaging) && recorder.RenderPassOpen() && changedCopyBacks(context);
+    const bool resident = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);
+    const bool defer = sharedStagingOn() && (resident || recorder.RenderPassOpen()) && changedCopyBacks(context);
     const bool addressed = addressedChangedCopyBacks(context);
     for (auto& region : regions) {
         if (!region.gpuCopy || !region.deviceLocal) continue;
@@ -9954,13 +10283,22 @@ void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
             region.releasedShadowCopy.reset();
             region.passShadow = shadow;
             region.copiedBack = true;
-            rememberPassShadow(shadow);
+            rememberPassShadow(shadow, recorder);
             passShadowsDeferred.fetch_add(1, std::memory_order_relaxed);
         }
         for (const auto& [begin, end] : writes) {
             const auto from = std::max(begin, region.begin);
             const auto to = std::min(end, region.end);
             if (from < to) addOwedRange(shadow->owed, from, to);
+        }
+        if (resident && !shadow->owed.empty() && owesResident(*shadow)) {
+            markResidentOwed(shadow, context);
+            continue;
+        }
+        {
+            std::lock_guard lock(Passes().mutex);
+            uncountResident(*shadow);
+            releaseResidentTrap(*shadow);
         }
         owePassShadow(recorder, context, shadow);
     }
@@ -9976,6 +10314,7 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
         shadow->topology = guestTopology(region.begin, region.end);
         const bool published = shadow->topology.listing == ViewListing::Listed && !writesOtherView(shadow->topology.views, region.begin, region.end, writes) && !writesOtherView(shadow->topology.views, region.begin, region.end, reach);
         shadow->note = published ? newestViewNote(recorder, shadow->topology.views) : 0;
+        shadow->published = published;
         if (shadow->generation == 0) {
             shadow->generation = GuestMemory::CollectWrites(region.begin, bytes);
             shadow->aliasGeneration = region.carriedAliasGeneration.value_or(shadow->generation);
@@ -10061,12 +10400,16 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
             if (recorder->HasQueuedStores()) recorder->FlushStores();
         }
     }
-    if (!capture && joinPassShadows(*recorder, copies)) return;
+    if (capture) {
+        for (const auto* region : copies) static_cast<void>(landResidentOver(region->begin, region->end, ResidentLand::Refused));
+    } else if (joinPassShadows(*recorder, copies)) {
+        return;
+    }
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;
     bool inRun = false;
     std::vector<Recorder::RunAccess> runAccesses;
-    const bool canShareStaging = passStaging && !addressable && RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
+    const bool canShareStaging = !addressable && sharedStagingOn();
     const auto runKey = !canShareStaging && Recorder::DispatchOverlapEnabled() && recorder->RunOpen() ? Recorder::PeekUnorderedDispatch() : 0u;
     if (runKey != 0) RunAccesses(runAccesses);
     const auto commands = runKey != 0 ? recorder->RunCommands(runKey, this, runAccesses, inRun, &covered, PassBreak::Upload, &coveredStages) : recorder->Commands(PassBreak::Upload, &covered, &coveredStages);

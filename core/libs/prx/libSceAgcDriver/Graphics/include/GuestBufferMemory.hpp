@@ -274,6 +274,24 @@ HostImportsProof HostImportsIdentity(const Context& context);
 std::uint64_t RetiredImportSerial();
 void SetDeviceLocalFullForTests(bool full);
 std::uint64_t StagingShadowsRefused();
+enum class ResidentLand : std::uint8_t { Access, Label, Refused, Evicted, Retired, Unstaged };
+bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes);
+bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes);
+bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait = false);
+void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes));
+void SetResidentShadowCapForTests(std::size_t entries);
+
+class ResidentJoinScope {
+public:
+    explicit ResidentJoinScope(std::vector<std::pair<std::uint64_t, std::uint64_t>> keys);
+    ~ResidentJoinScope();
+    ResidentJoinScope(const ResidentJoinScope&) = delete;
+    ResidentJoinScope& operator=(const ResidentJoinScope&) = delete;
+
+private:
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> keys;
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>>* previous;
+};
 std::uint64_t ChangedCopySnapshotBytes();
 std::uint64_t ChangedCopySnapshotsMade();
 
@@ -469,6 +487,10 @@ public:
     // guest memory by that copy alone. Call before Upload.
     void AllowDeviceStaging() { stagingAllowed = true; }
     void AllowPassStaging() { passStaging = true; }
+    void AllowResidentStaging() {
+        passStaging = true;
+        residentOnly = true;
+    }
     void DisallowAddressStaging() { addressStaging = false; }
     void AllowAdjustedRegions() { adjustedRegions = true; }
     std::vector<const ImageMirror*> HeldMirrors() const;
@@ -551,11 +573,22 @@ public:
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
     void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> StagedJoinKeys() const;
+    void LandResidentUses() const;
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
         std::uint64_t landed = 0;
         std::uint64_t shared = 0;
+        std::uint64_t owed = 0;
+        std::uint64_t landedAccess = 0;
+        std::uint64_t landedLabel = 0;
+        std::uint64_t landedRefused = 0;
+        std::uint64_t landedEvicted = 0;
+        std::uint64_t landedRetired = 0;
+        std::uint64_t landedUnstaged = 0;
+        std::uint64_t trapped = 0;
+        std::uint64_t lost = 0;
     };
     static PassStagingCounts PassStagingTotals();
     bool HasGpuCopies() const {
@@ -684,6 +717,7 @@ private:
         bool partialOverlay = false;
         bool adaptiveInPlace = false;
         bool sharedShadow = false;
+        bool sharedEligible = false;
         std::shared_ptr<void> passShadow;
     };
 
@@ -746,6 +780,9 @@ private:
     void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
     void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
+    bool sharedStagingOn() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> residentJoinKeys(bool addressable) const;
+    void landUnjoinedResidents(std::span<const std::pair<std::uint64_t, std::uint64_t>> keys) const;
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
     bool residentSnapshot(Region& region) const;
     bool stageResident(Region& region, const HostImport* entry, bool addressable) const;
@@ -759,6 +796,7 @@ private:
     Context context;
     bool stagingAllowed = false;
     bool passStaging = false;
+    bool residentOnly = false;
     bool addressStaging = true;
     bool adjustedRegions = false;
     bool addressStores = false;
