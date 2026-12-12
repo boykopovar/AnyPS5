@@ -196,7 +196,10 @@ def guide_steps(topic, context, options, capabilities):
     else:
         steps.append(["summary", "INPUT"])
         if topic in ("crash", "startup", "missing-function", "audio", "quality"):
-            steps.append(["findings", "INPUT"])
+            step = ["findings", "INPUT"]
+            if capabilities["budget"] and options.budget_ms is not None:
+                step.extend(["--budget-ms", str(options.budget_ms)])
+            steps.append(step)
     missing = []
     for section in fields.split():
         if context and section not in context["sections"]:
@@ -241,7 +244,8 @@ def diagnostic_guide(options):
 
 
 def finding(item, kind, section, subject, evidence, severity, limitation, check, confidence="observed"):
-    item["findings"].append({"id": identifier(item["id"], kind, subject), "category": kind, "severity": severity,
+    identity = (evidence["library"], evidence["name"]) if kind == "missing" else subject
+    item["findings"].append({"id": identifier(item["id"], kind, identity), "category": kind, "severity": severity,
                              "subject": subject, "confidence": confidence, "evidence": evidence,
                              "source": {"artifact": item["artifact"], "section": section},
                              "limitations": [limitation], "suggested_checks": [check]})
@@ -319,6 +323,15 @@ def trace_data(item, data, options, summary):
                                "frame_time_p99_ms": intervals[math.ceil(count * .99) - 1],
                                "frame_time_max_ms": intervals[-1]}
     limit = sys.maxsize if options.full else options.top
+    import bisect
+
+    bounds = trace.frame_boundaries()
+    work = 0
+    for rows in trace.slices.values():
+        for start, duration, *_ in rows:
+            work += max(1, bisect.bisect_left(bounds, start + duration) - bisect.bisect_right(bounds, start) + 1)
+            if work > 2000000:
+                raise ValueError("too many frame and slice overlaps, try a shorter capture or filter threads")
     result = digest.digest(trace, summary=summary, worst=limit, top=limit)
     if not count:
         result["threads"] = []
@@ -376,8 +389,10 @@ def mapping_data(item, path, options):
     selection = memory.parse_range(options.address, options.length) if options.address else None
     counts = collections.Counter()
     events = []
+    mapped = False
     with path.open("rb") as source, memory.decode_trace(source) as stream:
         for event in memory.iter_events(scan(stream)):
+            mapped = True
             if not selection or memory.overlaps(event, *selection):
                 counts[event.operation] += 1
                 if options.full or len(events) < options.top:
@@ -390,7 +405,7 @@ def mapping_data(item, path, options):
                         "Repeated messages may be sampled", "Check the selected audio device and port")
         if not counts:
             return
-    if not counts and not selection:
+    if not mapped:
         raise ValueError("no memory mapping records")
     item.update(kind="log", memory={"operations": dict(counts), "events": events,
                                       "omitted": sum(counts.values()) - len(events)})
@@ -457,11 +472,19 @@ def analyze_capture(path, options):
                     run_data(item, data)
                 elif isinstance(data, dict) and "dropped_callsite_events" in data and "edges" in data:
                     import runtime_call_graph
-                    item.update(kind="graph", libraries=runtime_call_graph.load_graph(file),
+                    item.update(kind="graph", libraries=runtime_call_graph.validate_graph(data, file),
                                 additional={k: v for k, v in data.items() if k != "edges"})
                     if data["dropped_callsite_events"]:
                         item["quality"]["warnings"].append("Dropped callsite events")
                 else:
+                    companion = file.with_name("aps5-summary.jsonl")
+                    if not path.is_dir() and not companion.is_symlink() and companion.is_file():
+                        matches = [r for r in digest.load_summary_lines(companion)
+                                   if r.get("trace") == file.name and "window" in r]
+                        if len(matches) == 1:
+                            summaries[file.name] = matches[0]
+                        elif matches:
+                            item["quality"]["warnings"].append("Multiple matching summaries")
                     trace_data(item, data, options, summaries.get(file.name))
                 del data
             items.append(item)
@@ -573,7 +596,33 @@ def launch_capture(options):
             code = child.poll()
             if code:
                 raise DiagnosticError(5, f"launched process exited with {code}, see stderr.log")
-            state = capture.inspect_capture(folder, kind, window, None)
+            import queue
+            import threading
+
+            result = queue.Queue()
+
+            def validate():
+                try:
+                    result.put(capture.inspect_capture(folder, kind, window, None))
+                except Exception as error:
+                    result.put(error)
+
+            worker = threading.Thread(target=validate, daemon=True)
+            worker.start()
+            while True:
+                if options.cancel_file and options.cancel_file.exists():
+                    raise DiagnosticError(6, "cancelled, launched process stopped")
+                if time.monotonic() - start >= options.timeout:
+                    raise DiagnosticError(6, "capture validation timed out")
+                code = child.poll()
+                if code:
+                    raise DiagnosticError(5, f"launched process exited with {code}, see stderr.log")
+                if not worker.is_alive():
+                    break
+                worker.join(.1)
+            state = result.get_nowait()
+            if isinstance(state, Exception):
+                raise state
             if state.get("process_id", child.pid) != child.pid:
                 raise DiagnosticError(5, "trace process does not match the launched executable")
             complete = state["state"] == "complete" and not state.get("warnings")
@@ -600,6 +649,8 @@ def timeline(options):
         trace.select_threads(options.thread)
     end = max(max(trace.frame_boundaries(), default=0), max((t + duration for rows in trace.slices.values()
                                                             for t, duration, *_ in rows), default=0))
+    end = max(end, max((ts for _, ts, _ in trace.losses), default=0),
+              max((ts for rows in trace.folded.values() for ts, _ in rows), default=0))
     if end <= 0:
         raise ValueError("no timeline window")
     slices = trace_timeline.iter_window_slices(trace, 0, end, options.thread)
@@ -672,7 +723,7 @@ def bounded(result, limit):
 
     def visit(value, path):
         if isinstance(value, dict):
-            return {key: visit(child, path + "/" + key) for key, child in value.items()}
+            return {key: visit(child, path + "/" + key.replace("~", "~0").replace("/", "~1")) for key, child in value.items()}
         if isinstance(value, list):
             if len(value) > limit:
                 omitted[path] = len(value) - limit

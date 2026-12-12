@@ -158,6 +158,9 @@ class Window:
 
     def export(self):
         data = self.tools if self.tabs.index("current") == 3 else self.report
+        if not data:
+            self.status.set("No current data to export")
+            return
         path = filedialog.asksaveasfilename(defaultextension=".json")
         if path:
             try:
@@ -191,6 +194,9 @@ class Window:
         self.status.set("Choose an existing capture or record a new one first")
 
     def open(self, folder):
+        if self.child:
+            self.status.set("Operation in progress. Cancel or wait for completion.")
+            return
         path = filedialog.askdirectory() if folder else filedialog.askopenfilename()
         if path:
             self.path.set(path)
@@ -244,6 +250,10 @@ class Window:
         self.source = (args[0], list(args[1:])) if command == "analyze" else None
         if command == "analyze":
             self.analyzed = None
+            self.report = {}
+            self.evidence_rows = []
+            self.populate()
+            self.display(self.details, {})
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
         if command == "capture":
