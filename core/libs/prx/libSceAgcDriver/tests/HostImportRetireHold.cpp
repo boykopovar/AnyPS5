@@ -490,12 +490,16 @@ struct ReleaseOutcome {
     std::uint64_t rebuiltGrowth = 0;
     std::uint64_t rebuiltGrowthRelease = 0;
     std::uint64_t releasesWithoutRoom = 0;
+    bool laterRange = false;
 };
 
 template <std::size_t Heaps>
-ReleaseOutcome ReleaseBesideARefusedRun() {
+ReleaseOutcome ReleaseBesideARefusedRun(bool retireCredit = true) {
     constexpr std::uint64_t budget = 5 * RangeBytes;
     const RestoreBudget restore;
+    struct RestoreCredit {
+        ~RestoreCredit() { SetImportRetireCredit(true); }
+    } restoreCredit;
     const auto context = mockContext();
     ClearHostImports(context.device);
     Heap heaps[Heaps];
@@ -523,11 +527,12 @@ ReleaseOutcome ReleaseBesideARefusedRun() {
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Expect(HostImportCounters().retiredPinnedBytes == 0, "the retired bytes were not released when the recorder completed");
+        SetImportRetireCredit(retireCredit);
         const auto before = AddressSpaceCounters();
         PromoteThroughBuild(context);
         PromoteThroughBuild(context);
         const auto after = AddressSpaceCounters();
-        outcome = {imported(heaps[1]), after.hits - before.hits, after.rebuiltGrowth - before.rebuiltGrowth, after.rebuiltGrowthRelease - before.rebuiltGrowthRelease, after.releasesWithoutRoom - before.releasesWithoutRoom};
+        outcome = {imported(heaps[1]), after.hits - before.hits, after.rebuiltGrowth - before.rebuiltGrowth, after.rebuiltGrowthRelease - before.rebuiltGrowthRelease, after.releasesWithoutRoom - before.releasesWithoutRoom, ExistingHostImportFor(context, heaps[1].Address(RangeBytes), RangeBytes) != nullptr};
         Expect(HostImportCounters().liveBytes <= budget, "the live imports exceed the budget after the release");
     }
     ClearHostImports(context.device);
@@ -538,6 +543,12 @@ void ReleaseWithoutRoomKeepsTheSpace() {
     const auto counted = ReleaseBesideARefusedRun<4>();
     Expect(!counted.promoted, "a grown run that does not fit beside the pinned bytes, its own import credited, was imported");
     Expect(counted.rebuiltGrowth == 0 && counted.releasesWithoutRoom == 1 && counted.hits >= 2, "a release that left no room for the refused run rebuilt the address space: " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.releasesWithoutRoom) + " releases without room, " + std::to_string(counted.hits) + " hits in 2 builds");
+}
+
+void ReleaseThatFitsOnlyALaterRangeRebuilds() {
+    const auto counted = ReleaseBesideARefusedRun<3>(false);
+    Expect(!counted.promoted, "a grown run that fits only with credit for the import it replaces was imported with the retire credit off");
+    Expect(counted.laterRange && counted.rebuiltGrowth == 1 && counted.rebuiltGrowthRelease == 1 && counted.releasesWithoutRoom == 0, "a release that left room for the run's new range alone did not wake one growth rebuild that imports it: range imported " + std::to_string(counted.laterRange) + ", " + std::to_string(counted.rebuiltGrowth) + " growth rebuilds, " + std::to_string(counted.rebuiltGrowthRelease) + " after a release, " + std::to_string(counted.releasesWithoutRoom) + " releases without room");
 }
 
 void ReleaseThatFitsTheRunWithItsOwnImportRebuilds() {
@@ -650,6 +661,7 @@ int main() {
         PinnedBytesBoundTheBudget();
         ReleaseWithoutRoomKeepsTheSpace();
         ReleaseThatFitsTheRunWithItsOwnImportRebuilds();
+        ReleaseThatFitsOnlyALaterRangeRebuilds();
         RepeatedPromotionsStayInTheBudget();
         RetiredBytesReleaseOnce();
         ParkedImportsStayPinned();

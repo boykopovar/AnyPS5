@@ -2465,16 +2465,26 @@ bool releaseMadeRoom(const Context& context, HostImports& state, const GuestAllo
     const bool freed = retireFreesAtOnce(true);
     const auto allowance = !freed && importRetireCredit.load(std::memory_order_relaxed) ? budget / 4 : 0;
     const auto retired = pinned - budgetedLive(state);
-    const bool stepDown = importWindow.load(std::memory_order_relaxed) != 0;
+    const auto fits = [&](std::uint64_t base, std::uint64_t bytes) {
+        const auto replaced = replacedWithin(state, base, bytes);
+        const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
+        return pinned - (immediate ? std::min(pinned, replaced) : 0) + bytes <= budget;
+    };
+    const auto alignment = context.hostImportAlignment;
+    const auto limit = importMaxBytes.load(std::memory_order_relaxed);
+    const auto importable = [&](std::size_t index) {
+        const auto& range = *lease[index];
+        if (!range.HostReadable() || !range.gpu || alignment == 0 || range.address % alignment != 0 || range.bytes % alignment != 0 || (limit != 0 && range.bytes > limit)) return false;
+        if (peekImport(state, range.address, range.address + range.bytes) != nullptr) return false;
+        const auto failed = state.failed.find(range.address);
+        return failed == state.failed.end() || !sameRun(failed->second, leasedRun(lease, index, index));
+    };
     for (const auto& [begin, run] : state.growth) {
         if (run.blocked == GrowthBlock::Failed || (run.blocked == GrowthBlock::Budget && budget <= run.budget && pinned >= run.pinnedBytes)) continue;
-        const auto replaced = replacedWithin(state, begin, run.end - begin);
-        const bool immediate = freed || (allowance != 0 && retired + replaced <= allowance);
-        const auto live = pinned - (immediate ? std::min(pinned, replaced) : 0);
-        const auto room = budget > live ? budget - live : 0;
-        if (room >= run.end - begin) return true;
-        const auto index = leasedIndexContaining(lease, begin);
-        if (stepDown && index != lease.size() && lease[index]->address + lease[index]->bytes < run.end && room >= lease[index]->bytes) return true;
+        if (fits(begin, run.end - begin)) return true;
+        for (auto index = leasedIndexContaining(lease, begin); index < lease.size() && lease[index]->address < run.end; ++index) {
+            if (importable(index) && fits(lease[index]->address, lease[index]->bytes)) return true;
+        }
     }
     Spaces().releasesWithoutRoom.fetch_add(1, std::memory_order_relaxed);
     return false;
