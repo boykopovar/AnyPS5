@@ -900,6 +900,33 @@ class BuildErrorTests(unittest.TestCase):
         self.assertIn("Ninja 1.11", stderr.getvalue())
         self.assertIn("\ufffd invalid option", stderr.getvalue())
 
+    def test_explain_selection_details(self):
+        entry = dict(target=None, registered=[], arguments=[], sets=[], requires=[], depends=[])
+        graph = {"tests": {"script": dict(entry, arguments=["check.py"]),
+                           "setup": dict(entry, target="bin/setup", sets=["data"]),
+                           "unit": dict(entry, target="bin/unit", requires=["data"]),
+                           "shared": dict(entry, target="bin/unit", registered=["local/tests.cmake"])},
+                 "closures": {"bin/unit": ["src/a.cpp", "include/a.h"], "bin/setup": []}}
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "graph.json"
+            saved.write_text(json.dumps(graph), encoding="utf-8")
+            changed = Path(directory) / "changed"
+            for paths, outputs, unmatched in [
+                    (["src/new.cpp", "unknown", "src/new.cpp"], ["bin/setup", "bin/unit"], ["src/new.cpp", "unknown"]),
+                    (["check.py", "include/a.h", "local/tests.cmake"], ["bin/setup", "bin/unit"], []),
+                    (["other/x"], [], ["other/x"]),
+                    ([], [], []),
+                    (["CMakeLists.txt"], None, None)]:
+                with self.subTest(paths=paths):
+                    changed.write_bytes("\0".join(paths).encode())
+                    result = self.run_tool("explain", saved, changed)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["executable_outputs"], outputs)
+                    self.assertEqual(report["paths_without_exact_match"], unmatched)
+                    if outputs == []:
+                        self.assertEqual(report["tests"], ["script"])
+
     def test_explain_accepts_utf8_bom_in_graph_and_changed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
