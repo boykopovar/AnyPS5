@@ -2231,6 +2231,10 @@ std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<co
     return cachedTexture(context, words, resource, ViewComponents(resource), guestBytes, depthCompare);
 }
 
+bool PendingSourceServesSample(const Context& context, const StorageTexture& source, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare) {
+    return pendingLookupSource(context, resource, guestBytes, depthCompare).source.get() == &source;
+}
+
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second) {
     Require(first.size() == 8 && second.size() == 8, "sampled texture keys take eight descriptor words");
     const VkComponentMapping components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
@@ -3146,9 +3150,13 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 if (flat != programBindings.end()) srtGuardFaults.push_back({IrStage(shader.stage), flat->guestDescriptor});
             }
             const VkShaderStageFlags flags = VulkanStage(shader.stage);
-            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
-            std::uint64_t stageStorageBuffers = 0;
-            std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0;
+            for (const auto& [base, bytes] : BindlessReadableRanges(*shader.program)) {
+                guestMemory.AddReadable(base, static_cast<std::size_t>(bytes));
+                bindlessReads.emplace_back(base, base + bytes);
+            }
+            const std::uint64_t heapHeader = shader.program->bindlessHeap ? 1u : 0u;
+            std::uint64_t stageStorageBuffers = heapHeader;
+            std::uint64_t stageResources = heapHeader + (shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0);
             Require(stageResources <= context.limits.maxPerStageResources, "shader descriptors exceed per-stage limits");
             std::vector<std::size_t> offsetsInData;
             std::int64_t shaderData = -1;
@@ -8906,6 +8914,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
         }
         return snapshotted;
     });
+    reads.insert(reads.end(), bindlessReads.begin(), bindlessReads.end());
     return reads;
 }
 

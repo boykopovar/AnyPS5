@@ -29,6 +29,8 @@ public:
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override;
     BindlessResolution Commit(const BindlessPrepared& prepared) override;
     bool Current(const BindlessResolution& resolution) override;
+    void ScanProducers(std::span<BindlessProducerQuery> queries) override;
+    std::optional<std::uint64_t> ProducerSerial() override;
     bool RefreshGeneration(BindlessPrepared& prepared) override;
 
 private:
