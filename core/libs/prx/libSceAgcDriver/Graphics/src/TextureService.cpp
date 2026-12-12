@@ -794,7 +794,15 @@ void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& l
         changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
         if (tracked.state == TableState::Queued) {
             std::erase(queue, tracked.id);
-            prepareTable(tracked, lock);
+            try {
+                prepareTable(tracked, lock);
+            } catch (...) {
+                if (options.worker && tracked.state == TableState::Queued) {
+                    queue.push_back(tracked.id);
+                    changed.notify_all();
+                }
+                throw;
+            }
         }
         if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
     }
