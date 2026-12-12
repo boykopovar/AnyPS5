@@ -206,12 +206,14 @@ endif()
 if(BUILD_TESTING)
     add_test_executable(guest_icu_script_code_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ScriptCode.cpp)
     target_include_directories(guest_icu_script_code_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_script_code_tests PRIVATE libSceIcu libc)
+    target_link_libraries(guest_icu_script_code_tests PRIVATE libSceIcu libc icu_common)
     configure_windows_unwind(guest_icu_script_code_tests)
     add_test(NAME guest_icu_script_code COMMAND guest_icu_script_code_tests)
-    set_tests_properties(guest_icu_script_code PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_icu_script_code_data COMMAND guest_icu_script_code_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/langInfo.res")
+    set_tests_properties(guest_icu_script_code guest_icu_script_code_data PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_script_code PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_script_code guest_icu_script_code_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
