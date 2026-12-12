@@ -98,7 +98,7 @@ int CachedAfterWindowAttach() {
     AgcDriverUnlockVulkanLoader_nid_postfix();
     if (!window) {
         Require(std::getenv("ANYPS5_REQUIRE_DISPLAY") == nullptr, SDL_GetError());
-        std::cout << "skipped, no Vulkan window: " << SDL_GetError() << '\n';
+        std::cout << "skipped, no display for a Vulkan window: " << SDL_GetError() << '\n';
         SDL_Quit();
         return VulkanTestSkipped;
     }

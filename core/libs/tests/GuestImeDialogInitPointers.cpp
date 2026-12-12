@@ -3,7 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libSceIme/include/ImeInput.hpp"
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -82,7 +82,7 @@ int main() {
         Require(star == 0, "the star state is written as 0");
         Require(sceImeDialogTerm() == 0, "the star state dialog closes");
     }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     {
         void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(page != MAP_FAILED, "map a page for the read-only buffer");
