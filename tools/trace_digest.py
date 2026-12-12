@@ -1078,14 +1078,17 @@ def diagnostic_markdown(report):
     for title, rows, fields in sections:
         lines.extend(["", f"### {title}", ""])
         if rows is batches["gaps"]:
-            lines.extend([f"{batches['matched']} matched, {batches['negative']} negative gaps, "
-                          f"{batches['cpu_only']} CPU only, {batches['gpu_only']} GPU only, "
-                          f"{batches['ambiguous']} duplicate GPU IDs. Gaps do not measure submission latency.", ""])
+            lines.extend([f"Matched IDs: {batches['matched']}. Negative gaps: {batches['negative']}. "
+                          f"CPU-only IDs: {batches['cpu_only']}. Unique GPU-only IDs: {batches['gpu_only']}. "
+                          f"Duplicate GPU IDs: {batches['ambiguous']}.",
+                          "A negative gap means the GPU batch started before the CPU slice ended. "
+                          "Gaps do not measure submission latency.", ""])
         if rows:
             lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
                           "|" + "---|" * len(fields)])
             for row in rows:
-                values = [row[field] for field in fields]
+                values = [json.dumps(row[field], ensure_ascii=False) if field == "batch" else row[field]
+                          for field in fields]
                 lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
                                                else table_cell(value) for value in values) + " |")
         else:

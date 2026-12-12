@@ -144,9 +144,12 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
 5. **Follow recorder batches.** Across the capture, match each unique GPU batch ID to the end of the last
    CPU slice carrying that ID. The signed gap is GPU start minus CPU end, ranked by absolute size.
-   A negative value indicates overlap. Frame shift counts the difference in frame indices when both
-   timestamps fall inside known frames. CPU slice ends are only a proxy for submission. Duplicate GPU IDs
-   are excluded and counted separately, as are IDs present on just one side.
+   A negative gap means the GPU batch started before the CPU slice ended. It may even have finished
+   before that slice began. CPU slice ends are only a proxy for submission. Frame shift is the GPU frame
+   index minus the CPU frame index when both timestamps fall inside known frames.
+   Each ID with multiple GPU batches counts once as ambiguous, even without a CPU match. GPU-only IDs
+   have exactly one GPU batch and no CPU slice. CPU-only IDs have no GPU batch. The gap table quotes
+   string IDs to distinguish them from integers.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
