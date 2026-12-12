@@ -1064,9 +1064,16 @@ void PssSmallModulusBounds() {
         auto* rsa = static_cast<LibreSsl3Rsa*>(key->key);
         for (const int mode : {LibreSsl3RsaPssSaltLengthAuto, 0}) {
             std::vector<unsigned char> block(entry.modulusBytes, 0);
-            Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-                mode) == 0);
-            ExpectErrors({RsaCode(110)});
+            if (mode == LibreSsl3RsaPssSaltLengthAuto) {
+                Require(Throws([&] {
+                    RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256, mode);
+                }));
+                Require(ERR_get_error_nid_postfix() == 0);
+            } else {
+                Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                    mode) == 0);
+                ExpectErrors({RsaCode(110)});
+            }
             block.back() = 0xbc;
             Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
                 mode) == 0);
@@ -1105,9 +1112,11 @@ void PssSmallModulusBounds() {
         Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
             std::numeric_limits<int>::max()) == 0);
         ExpectErrors({RsaCode(109)});
-        Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-            std::numeric_limits<int>::max()) == 0);
-        ExpectErrors({RsaCode(110)});
+        Require(Throws([&] {
+            RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                std::numeric_limits<int>::max());
+        }));
+        Require(ERR_get_error_nid_postfix() == 0);
         ReleaseKey(key);
     }
 }
@@ -1475,18 +1484,20 @@ void RsaPaddingDigestList() {
         Require(current == EVP_sha1_nid_postfix());
         EVP_PKEY_CTX_free_nid_postfix(context);
     }
-    LibreSsl3::DigestMethod withoutIdentifier {};
-    withoutIdentifier.type = 1029;
-    withoutIdentifier.digestSize = 28;
+    const void* const sha512_224 = EVP_get_digestbyname_nid_postfix("sha512-224");
+    Require(sha512_224 != nullptr);
     const std::array<unsigned char, 28> shortDigest {};
     std::array<unsigned char, 256> signature {};
     std::size_t length = signature.size();
-    auto* context = SignatureContext(key, true, &withoutIdentifier);
-    Require(Throws([&] {
-        EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size());
-    }));
+    auto* context = SignatureContext(key, true, sha512_224);
+    Require(EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size()) == 1);
+    Require(length == 256);
     Require(ERR_get_error_nid_postfix() == 0);
     EVP_PKEY_CTX_free_nid_postfix(context);
+    auto* verifyContext = SignatureContext(key, false, sha512_224);
+    Require(EVP_PKEY_verify_nid_postfix(verifyContext, signature.data(), length, shortDigest.data(),
+        shortDigest.size()) == 1);
+    EVP_PKEY_CTX_free_nid_postfix(verifyContext);
     ReleaseKey(key);
 }
 
@@ -1796,7 +1807,17 @@ void EcdhDerivation() {
     auto* rsaKey = NewNativeKey(LibreSsl3PkeyRsa);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, rsaKey) == 0);
     ExpectErrors({EvpCode(101)});
+    auto* otherRsa = NewNativeKey(LibreSsl3PkeyRsa);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(otherRsa, rsaKey) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherRsa);
     ReleaseKey(rsaKey);
+    auto* empty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    auto* otherEmpty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(empty, otherEmpty) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherEmpty);
+    ReleaseKey(empty);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, source) == 1);
     auto* copied = static_cast<EcKey*>(destination->key);
     Require(copied->group != nullptr && copied->group->curve.nid == P256);

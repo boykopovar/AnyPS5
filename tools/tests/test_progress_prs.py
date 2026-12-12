@@ -276,6 +276,18 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_dependency_order(self):
+        requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
+                        2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
+        pulls = {n: {"depends": set(required), "sha": str(n)} for n, required in requirements.items()}
+        with patch.object(progress_prs, "is_ancestor", return_value=False), \
+                patch.object(progress_prs, "closed_dependency_status", return_value=None):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [2, 5, 3, 4, 9, 6, 11])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 7: "dependency_cycle",
+                                    8: "dependency_cycle", 10: "dependency_cycle"})
+        self.assertEqual({n: pr["depends"] for n, pr in pulls.items()}, requirements)
+
     def test_missing_dependency_excludes_only_its_dependency_chain(self):
         pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
                  3: {"depends": set(), "sha": "third"}}
@@ -393,6 +405,16 @@ class TimestampTests(unittest.TestCase):
             self.assertEqual(progress_prs.timestamp(), "2026-01-02T03:04:05Z")
     def test_timestamp_on_the_live_clock_has_no_offset_suffix(self):
         self.assertRegex(progress_prs.timestamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+
+
+class MainTests(unittest.TestCase):
+    def test_a_directory_output_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", directory])
+            self.assertEqual(raised.exception.code, 2)
+            estimate.assert_not_called()
 
 
 if __name__ == "__main__":

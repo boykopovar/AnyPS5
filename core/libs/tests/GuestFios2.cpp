@@ -677,6 +677,7 @@ static void CheckSelfDeleteAndExternalDelete(const std::string& file) {
         std::unique_lock lock(selfCtx.mutex);
         REQUIRE(selfCtx.cv.wait_for(lock, std::chrono::seconds(2), [&] { return selfCtx.deletes.load() == 1; }));
     }
+    sceFiosOpWait(selfOp);
     REQUIRE(selfCtx.completes.load() == 1);
     REQUIRE(selfCtx.deletes.load() == 1);
     REQUIRE(!sceFiosIsValidHandle(selfOp));
@@ -739,6 +740,7 @@ static void CheckOwnSyncWait(const std::string& file) {
         std::unique_lock lock(ctx.mutex);
         REQUIRE(ctx.cv.wait_for(lock, std::chrono::seconds(2), [&] { return ctx.done; }));
     }
+    sceFiosOpWait(op);
     REQUIRE(ctx.syncResult == 10);
     REQUIRE(ctx.deleteEvents.load() == 1);
     REQUIRE(!sceFiosIsValidHandle(op));
@@ -749,12 +751,12 @@ struct NestedAncestorContext {
     std::condition_variable cv;
     bool done = false;
     int waitResult = -1;
-    SceFiosOp opA = 0;
     std::string filePath;
 };
 
 struct NestedBContext {
     NestedAncestorContext* parent = nullptr;
+    SceFiosOp opA = 0;
 };
 
 static int APS5_VABI NestedBCallback(void* context, SceFiosOp op, SceFiosOpEvent event, int error) {
@@ -762,17 +764,16 @@ static int APS5_VABI NestedBCallback(void* context, SceFiosOp op, SceFiosOpEvent
     (void)error;
     if (event == SCE_FIOS_OPEVENT_COMPLETE) {
         auto* bCtx = static_cast<NestedBContext*>(context);
-        bCtx->parent->waitResult = sceFiosOpWait(bCtx->parent->opA);
+        bCtx->parent->waitResult = sceFiosOpWait(bCtx->opA);
     }
     return 0;
 }
 
 static int APS5_VABI NestedACallback(void* context, SceFiosOp op, SceFiosOpEvent event, int error) {
-    (void)op;
     (void)error;
     if (event == SCE_FIOS_OPEVENT_COMPLETE) {
         auto* aCtx = static_cast<NestedAncestorContext*>(context);
-        NestedBContext bCtx{aCtx};
+        NestedBContext bCtx{aCtx, op};
         SceFiosOpAttr bAttr{};
         bAttr.pCallbackContext = &bCtx;
         bAttr.pCallback = NestedBCallback;
@@ -791,15 +792,15 @@ static void CheckNestedAncestorWait(const std::string& file) {
     SceFiosOpAttr attr{};
     attr.pCallbackContext = &ctx;
     attr.pCallback = NestedACallback;
-    ctx.opA = sceFiosFileGetSize(&attr, file.c_str());
-    REQUIRE(ctx.opA > 0);
+    const SceFiosOp opA = sceFiosFileGetSize(&attr, file.c_str());
+    REQUIRE(opA > 0);
     {
         std::unique_lock lock(ctx.mutex);
         REQUIRE(ctx.cv.wait_for(lock, std::chrono::seconds(2), [&] { return ctx.done; }));
     }
     REQUIRE(ctx.waitResult == SCE_FIOS_OK);
-    REQUIRE(sceFiosOpWait(ctx.opA) == SCE_FIOS_OK);
-    sceFiosOpDelete(ctx.opA);
+    REQUIRE(sceFiosOpWait(opA) == SCE_FIOS_OK);
+    sceFiosOpDelete(opA);
 }
 
 struct DeferredDeleteBarrierContext {

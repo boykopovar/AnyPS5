@@ -5,6 +5,7 @@
 #include <hb-ot.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <type_traits>
@@ -52,10 +53,20 @@ std::uint32_t Enumerate(hb_face_t* face, std::uint32_t start, std::uint32_t* cou
     if (!WritableGuest(count, sizeof(*count))) GuestFault_nid_no_patch(caller);
     if (written && !WritableGuest(tags, static_cast<std::size_t>(written) * sizeof(*tags)))
         GuestFault_nid_no_patch(caller);
-    std::vector<std::uint32_t> hostTags(written);
-    const std::uint32_t result = query(&hostCount, written ? hostTags.data() : nullptr);
+    std::array<std::uint32_t, 64> stackTags{};
+    std::vector<std::uint32_t> heapTags;
+    std::uint32_t* hostTags = nullptr;
+    if (written != 0) {
+        if (written <= stackTags.size()) {
+            hostTags = stackTags.data();
+        } else {
+            heapTags.resize(written);
+            hostTags = heapTags.data();
+        }
+    }
+    const std::uint32_t result = query(&hostCount, hostTags);
     if (!WriteGuest(count, &hostCount, sizeof(hostCount))) GuestFault_nid_no_patch(caller);
-    if (written && !WriteGuest(tags, hostTags.data(), static_cast<std::size_t>(written) * sizeof(*tags)))
+    if (written && !WriteGuest(tags, hostTags, static_cast<std::size_t>(written) * sizeof(*tags)))
         GuestFault_nid_no_patch(caller);
     return result;
 }

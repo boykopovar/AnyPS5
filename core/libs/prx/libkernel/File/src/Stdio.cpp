@@ -830,6 +830,15 @@ static bool NativeIsPipe(int descriptor) {
 #endif
 }
 
+#ifdef __APPLE__
+static int NativeSync(int descriptor) {
+    if (::fsync(descriptor) == 0) return 0;
+    const int error = errno;
+    errno = error == ENOTSUP && NativeIsPipe(descriptor) ? EINVAL : error;
+    return -1;
+}
+#endif
+
 static int FillStatfs(const struct statvfs& host, bool noexec, KernelStatfs* fs);
 
 static int NativeFstatfs(int descriptor, KernelStatfs* fs) {
@@ -1518,6 +1527,7 @@ int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
     if (whence < 0 || whence > 2) {
         if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return PosixResult(error);
+        if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return PosixResult(SCE_KERNEL_ERROR_ENOTTY);
         return PosixFailure(GUEST_EINVAL);
     }
     return PosixResult(sceKernelLseek(d, offset, whence));
@@ -1739,7 +1749,7 @@ static int KernelFsync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
     if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
 #else
     if (::fsync(fd) != 0) return SceErrorFromErrno(errno);
@@ -1755,10 +1765,8 @@ static int KernelFdatasync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
     if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
-#elif defined(__APPLE__)
-    if (::fsync(fd) != 0) return SceErrorFromErrno(errno);
 #else
     if (::fdatasync(fd) != 0) return SceErrorFromErrno(errno);
 #endif
