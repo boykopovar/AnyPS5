@@ -5461,6 +5461,7 @@ std::optional<StorageTexture::WriteRecord> StorageTexture::LastWrite(std::uint64
 namespace {
 std::atomic<std::uint64_t> flipSerial{0};
 std::atomic<std::uint64_t> occasionalLabelStores{0};
+std::atomic<std::uint64_t> occasionalLabelTraps{0};
 }
 
 void StorageTexture::NoteFlip() {
@@ -5473,6 +5474,10 @@ std::uint64_t StorageTexture::FlipSerial() {
 
 std::uint64_t StorageTexture::OccasionalLabelStores() {
     return occasionalLabelStores.load(std::memory_order_relaxed);
+}
+
+std::uint64_t StorageTexture::OccasionalLabelTraps() {
+    return occasionalLabelTraps.load(std::memory_order_relaxed);
 }
 
 void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
@@ -6831,7 +6836,12 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
             auto& pending = Pending();
             std::lock_guard lock(pending.mutex);
             for (auto* texture : pending.textures) {
-                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes) || texture->readTrapped.load(std::memory_order_acquire)) continue;
+#ifdef _WIN32
+                const bool occasionalTrap = texture->guestBytes <= OccasionalStoreBytes && texture->writtenOccasionally.load(std::memory_order_relaxed);
+#else
+                const bool occasionalTrap = false;
+#endif
+                if ((texture->descriptor.tileMode != TextureTileMode::kLinear && texture->guestBytes > SmallStoreBytes && !occasionalTrap) || texture->readTrapped.load(std::memory_order_acquire)) continue;
                 if (auto alive = texture->weak_from_this().lock()) imported.push_back(std::move(alive));
             }
         }
@@ -6909,12 +6919,34 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
         for (auto* texture : pending.textures) {
             if (texture->descriptor.tileMode == TextureTileMode::kLinear || texture->guestBytes <= SmallStoreBytes || texture->guestBytes > OccasionalStoreBytes) continue;
             if (device != VK_NULL_HANDLE && texture->context.device != device) continue;
+#ifdef _WIN32
+            const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
+            const auto bytes = static_cast<std::size_t>(texture->guestBytes);
+            if (trap && texture->readTrapped.load(std::memory_order_acquire)) {
+                if (texture->readTrapGeneration == generation) continue;
+                texture->writtenOccasionally.store(false, std::memory_order_relaxed);
+                if (!sharesPage(texture) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                    texture->readTrapGeneration = generation;
+                    continue;
+                }
+                occasional.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
+                continue;
+            }
+#endif
             if (!texture->writtenOccasionally.load(std::memory_order_relaxed)) continue;
 #if defined(__APPLE__) || defined(_WIN32)
             const auto coversTrapped = [&](const StorageTexture* other) { return other != texture && other->readTrapped.load(std::memory_order_acquire) && other->overlaps(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)); };
             if (trap && std::any_of(pending.textures.begin(), pending.textures.end(), coversTrapped)) continue;
 #endif
             if (!texture->writtenOccasionally.exchange(false, std::memory_order_relaxed)) continue;
+#ifdef _WIN32
+            if (trap && !sharesPage(texture) && storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(address, bytes) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) {
+                texture->readTrapped.store(true, std::memory_order_release);
+                texture->readTrapGeneration = generation;
+                occasionalLabelTraps.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+#endif
             occasionalLabelStores.fetch_add(1, std::memory_order_relaxed);
             occasional.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
         }
