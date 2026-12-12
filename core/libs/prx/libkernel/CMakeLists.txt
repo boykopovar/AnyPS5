@@ -3246,6 +3246,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_posix_mutex_trylock PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_mutex_static_first_use_race_tests ${LIBS_INCLUDE_DIR}/tests/GuestMutexStaticFirstUseRace.cpp)
+    target_include_directories(guest_mutex_static_first_use_race_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_mutex_static_first_use_race_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_mutex_static_first_use_race_tests)
+    add_test(NAME guest_mutex_static_first_use_race COMMAND guest_mutex_static_first_use_race_tests)
+    set_tests_properties(guest_mutex_static_first_use_race PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_mutex_static_first_use_race PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_posix_specific_tests ${LIBS_INCLUDE_DIR}/tests/GuestPosixSpecific.cpp)
     target_include_directories(guest_posix_specific_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_posix_specific_tests PRIVATE libkernel libc)
