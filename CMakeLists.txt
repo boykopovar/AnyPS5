@@ -473,8 +473,15 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_encoding.py)
         add_test(NAME pr_overlap_dependencies COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_dependencies.py)
-        add_test(NAME pr_overlap_tools COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap.py)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(pr_overlap_tools_test_name pr_overlap_tools)
+            else()
+                set(pr_overlap_tools_test_name pr_overlap_tools_shard_${shard})
+            endif()
+            add_test(NAME ${pr_overlap_tools_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap.py --shard ${shard}/4)
+        endforeach()
         add_test(NAME pr_overlap_from_file COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_from_file.py)
         add_test(NAME pr_labels COMMAND ${Python3_EXECUTABLE}
