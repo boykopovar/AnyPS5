@@ -29,9 +29,13 @@ struct OpInfo {
     void* buffer = nullptr;
 };
 
+struct ArchiveFile;
+
 struct FileHandle {
     std::mutex mutex;
     int descriptor = -1;
+    std::shared_ptr<ArchiveFile> archiveFile;
+    std::int64_t archiveOffset = 0;
     std::string path;
     SceFiosOpenParams params{};
 };

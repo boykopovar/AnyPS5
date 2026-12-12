@@ -230,17 +230,20 @@ static bool ThrowsNotImplemented(const char* name, Call call) {
 static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
     SceFiosSize mountSize = 0;
     SceFiosFH archive = 0;
-    const std::int32_t completedBefore = g_completed;
     const SceFiosOpAttr attr = CountingAttr();
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
-    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
-    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    const SceFiosOp sizeOp = sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize);
+    REQUIRE(sizeOp > 0 && sceFiosOpSyncWait(sizeOp) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    const SceFiosOp mountOp = sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr);
+    REQUIRE(mountOp > 0 && sceFiosOpSyncWait(mountOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp orderOp = sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0);
+    REQUIRE(orderOp > 0 && sceFiosOpSyncWait(orderOp) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_BAD_PTR);
+    const SceFiosOp unmountOp = sceFiosArchiveUnmount(&attr, INT32_MAX);
+    REQUIRE(unmountOp > 0 && sceFiosOpSyncWait(unmountOp) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(mountSize == 0 && archive == 0);
     SceFiosOp ops[4]{};
     REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }

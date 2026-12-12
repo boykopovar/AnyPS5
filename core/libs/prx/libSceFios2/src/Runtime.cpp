@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -838,6 +839,7 @@ void Terminate() {
         }
     }
 
+    ArchiveUnmountAll();
     CloseAllFiles();
 
     {
@@ -988,6 +990,7 @@ void FillStat(const FileStat& native, SceFiosStat& stat) {
 } // namespace
 
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat) {
+    if (ArchiveStatPath(path, stat)) return SCE_FIOS_OK;
     FileStat native{};
     if (const int result = sceKernelStat(path.c_str(), &native); result < 0) return FromKernelError(result);
     FillStat(native, stat);
