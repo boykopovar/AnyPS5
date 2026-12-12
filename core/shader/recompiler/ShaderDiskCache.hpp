@@ -17,13 +17,15 @@ struct NanSpeculationConfig;
 
 namespace ShaderRecompiler::ShaderDiskCache {
 
-inline constexpr std::uint32_t FormatVersion = 123;
+inline constexpr std::uint32_t FormatVersion = 125;
+inline constexpr std::uint32_t EntryLayoutVersion = 1;
 
 enum class LoadStatus {
     Loaded,
     Absent,
     KeyMismatch,
     Rejected,
+    Stale,
 };
 
 struct Counters {
@@ -52,10 +54,20 @@ struct Counters {
     std::uint64_t maxLoadNanoseconds = 0;
     std::uint64_t prebuiltBytesRead = 0;
     std::uint64_t prebuiltLoadNanoseconds = 0;
+    std::uint64_t frontReused = 0;
+    std::uint64_t frontRebuilt = 0;
+    std::uint64_t reuseChecks = 0;
+    std::uint64_t reuseMismatches = 0;
+    std::uint64_t specializedReused = 0;
+    std::uint64_t specializedRebuilt = 0;
+    std::uint64_t refreshes = 0;
 };
 
 [[nodiscard]] std::uint64_t SourceVersion();
 [[nodiscard]] std::uint64_t SourceVersionFor(const NanSpeculationConfig& speculation, bool exactF32);
+[[nodiscard]] std::uint64_t SourceVersionFor(std::uint64_t finalStepVersion, const NanSpeculationConfig& speculation, bool exactF32);
+[[nodiscard]] std::uint64_t FrontVersion();
+[[nodiscard]] std::uint64_t BuildVersion();
 
 void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
 
@@ -64,7 +76,8 @@ void BuildKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, s
 void EncodeResult(const RecompileResult& result, std::vector<std::byte>& out);
 [[nodiscard]] bool DecodeResult(std::span<const std::byte> bytes, RecompileResult& result, std::shared_ptr<const void> owner = nullptr);
 
-[[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant);
+[[nodiscard]] std::vector<std::byte> EncodeEntry(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion = FrontVersion());
+[[nodiscard]] std::vector<std::byte> EncodeEntryAt(std::span<const std::byte> key, const CompiledVariant& variant, std::uint64_t frontVersion, std::uint32_t format);
 [[nodiscard]] LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byte> key, CompiledVariant& variant, std::shared_ptr<const void> owner = nullptr);
 
 void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSize, std::vector<std::byte>& key);
@@ -77,13 +90,20 @@ void BuildPlanKey(const RecompileRequest& request, std::uint32_t hostSubgroupSiz
 [[nodiscard]] std::filesystem::path EntryDirectory();
 
 [[nodiscard]] bool Load(std::span<const std::byte> key, CompiledVariant& variant);
+[[nodiscard]] LoadStatus Find(std::span<const std::byte> key, CompiledVariant& variant);
+void NoteFrontEndChange(bool reused);
+void NoteReuseCheck(bool mismatch);
 void Store(std::vector<std::byte> key, std::shared_ptr<const CompiledVariant> variant);
 [[nodiscard]] std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant);
 [[nodiscard]] bool LoadPlan(std::span<const std::byte> key, IrResourcePlan& plan);
 [[nodiscard]] std::shared_ptr<const IrResourcePlan> LoadSharedPlan(std::span<const std::byte> key, std::uint64_t shaderHash);
 void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan> plan);
 [[nodiscard]] bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words);
-void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words);
+[[nodiscard]] LoadStatus FindSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, SpirvContentHash& input);
+void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words, SpirvContentHash input = {});
+void NoteSpecializedFrontEndChange(bool reused);
+[[nodiscard]] std::shared_ptr<const CompiledVariant> Refresh(std::span<const std::byte> key, const CompiledVariant& variant);
+[[nodiscard]] bool RefreshSpecialized(std::span<const std::byte> key, std::span<const std::uint32_t> words, const SpirvContentHash& input);
 void Flush();
 void ReleaseMapped(const SharedSpirv& spirv) noexcept;
 void Shutdown();
