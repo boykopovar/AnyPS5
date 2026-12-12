@@ -9903,9 +9903,15 @@ void GuestBufferMemory::WriteBack() {
                     };
                     for (const auto& [first, last] : addressStores ? clipPieces(declared, begin, served) : Pieces{{begin, served}}) {
                         const auto readback = std::find_if(heapReadbacks.begin(), heapReadbacks.end(), [&](const auto& entry) { return entry.first <= first && last - entry.first <= entry.second->Bytes().size(); });
-                        std::vector<std::byte> current(static_cast<std::size_t>(last - first));
-                        if (readback != heapReadbacks.end()) std::memcpy(current.data(), readback->second->Bytes().data() + (first - readback->first), current.size());
-                        else resident.ReadDevice(first, current);
+                        std::vector<std::byte> read;
+                        std::span<const std::byte> current;
+                        if (readback != heapReadbacks.end()) {
+                            current = readback->second->Bytes().subspan(static_cast<std::size_t>(first - readback->first), static_cast<std::size_t>(last - first));
+                        } else {
+                            read.resize(static_cast<std::size_t>(last - first));
+                            resident.ReadDevice(first, read);
+                            current = read;
+                        }
                         exact(first, current);
                     }
                     const auto pages = storeRuns && storedPages.has_value() ? clipPieces(*storedPages, begin, served) : Pieces{};

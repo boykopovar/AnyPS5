@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -40,6 +41,17 @@ namespace AgcDriver {
 struct VulkanDeviceTestAccess {
     static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
 };
+
+namespace Graphics {
+
+struct GuestBufferReadbackTestAccess {
+    static void AddReadback(GuestBufferMemory& memory, std::uint64_t start, std::shared_ptr<Buffer> buffer) {
+        memory.heapReadbacks.emplace_back(start, std::move(buffer));
+    }
+    static std::size_t ReadbackCount(const GuestBufferMemory& memory) { return memory.heapReadbacks.size(); }
+};
+
+}
 
 }
 
@@ -331,6 +343,91 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     Require(AgcDriver::Graphics::MirrorCounters().blocksCopied == settled.blocksCopied, "resident heap mirror: a block stamped without a byte change was copied into its mirror again");
     CheckReads(output, "a stamped block that did not change", true);
     CheckStores(written, "a stamped block that did not change");
+}
+
+enum class HeapWriteBack { SeparateReadbacks, SharedReadback, DirectRead };
+
+void DeclaredResidentWriteBack(AgcDriver::VulkanDevice& device, HeapWriteBack method) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint64_t window = 128;
+    constexpr std::size_t windowBytes = 768;
+    constexpr std::uint64_t first = 256;
+    constexpr std::size_t firstBytes = 64;
+    constexpr std::uint64_t second = 704;
+    constexpr std::size_t secondBytes = 32;
+    constexpr std::uint32_t initial = 0x11111111u;
+    constexpr std::uint32_t firstValue = 0x34567abcu;
+    constexpr std::uint32_t secondValue = 0x76543210u;
+    constexpr std::uint64_t guestWrite = 512;
+    constexpr std::uint64_t undeclaredDeviceWrite = 544;
+    constexpr std::uint32_t guestValue = 0xa6a6a6a6u;
+
+    GuestHeap heap(true);
+    std::memset(heap.Data(), 0x11, Block);
+    const ImportBudget budget(HostImportLiveBytes() + Block);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    auto* recorder = Recorder::Active();
+    Require(recorder != nullptr && recorder->Device() == context.device,
+            "declared resident write-back needs the device recorder");
+    GuestBufferMemory memory(context);
+    memory.AllowAddressStores();
+    memory.AcquireRegistered();
+    memory.AddWritable(heap.Address() + first, firstBytes);
+    memory.AddWritable(heap.Address() + second, secondBytes);
+    memory.Upload(true);
+    const auto held = HeapMirrorsWithin(heap.Address(), heap.Address() + HeapBytes);
+    Require(held.mirrors == 1 && held.resident != 0, "declared write-back did not use a resident heap mirror");
+    Require(memory.HasCopiedWrites(), "declared resident write-back was not deferred");
+
+    std::uint32_t adjustment = 0;
+    const auto view = memory.Descriptor(heap.Address() + window, windowBytes, adjustment);
+    const auto fill = context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer");
+    const auto offset = view.offset + adjustment;
+    const auto recordWrites = [&](VkCommandBuffer commands) {
+        fill(commands, view.buffer, offset, sizeof(std::uint32_t), 0xb4b4b4b4u);
+        fill(commands, view.buffer, offset + first - window, firstBytes, firstValue);
+        fill(commands, view.buffer, offset + undeclaredDeviceWrite - window, sizeof(std::uint32_t), 0x6c6c6c6cu);
+        fill(commands, view.buffer, offset + second - window, secondBytes, secondValue);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    };
+    std::size_t expectedReadbacks = 0;
+    if (method == HeapWriteBack::SeparateReadbacks) {
+        recordWrites(recorder->Commands());
+        memory.RecordCopyBacks(*recorder);
+        expectedReadbacks = 2;
+    } else if (method == HeapWriteBack::SharedReadback) {
+        const auto commands = recorder->Commands();
+        recordWrites(commands);
+        auto readback = std::make_shared<Buffer>(context, windowBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        CopyBuffer(context, commands, view.buffer, offset, readback->Handle(), 0, windowBytes);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        GuestBufferReadbackTestAccess::AddReadback(memory, heap.Address() + window, std::move(readback));
+        expectedReadbacks = 1;
+    } else {
+        CommandBatch batch(context);
+        recordWrites(batch.Handle());
+        batch.SubmitAndWait();
+    }
+    Require(GuestBufferReadbackTestAccess::ReadbackCount(memory) == expectedReadbacks,
+            "declared resident write-back did not use the expected readbacks");
+    recorder->Sync();
+    heap.Store(guestWrite, guestValue);
+    memory.WriteBack();
+
+    for (auto at = window - sizeof(std::uint32_t); at <= window + windowBytes; at += sizeof(std::uint32_t)) {
+        auto expected = initial;
+        if (at >= first && at < first + firstBytes) expected = firstValue;
+        else if (at >= second && at < second + secondBytes) expected = secondValue;
+        else if (at == guestWrite) expected = guestValue;
+        const auto actual = heap.Load(at);
+        Require(actual == expected, "declared resident write-back at +" + Hex(at)
+                + " held " + Hex(actual) + " instead of " + Hex(expected)
+                + " with " + std::to_string(expectedReadbacks) + " recorded readbacks");
+    }
+    std::cout << "declared resident write-back verified with " << expectedReadbacks << " recorded readbacks\n";
 }
 
 void StagingChunkTests(AgcDriver::VulkanDevice& device) {
@@ -1158,6 +1255,9 @@ int main() {
         }
         if (sparse) {
             ResidentTests(*device);
+            for (const auto method : {HeapWriteBack::SeparateReadbacks, HeapWriteBack::SharedReadback, HeapWriteBack::DirectRead}) {
+                DeclaredResidentWriteBack(*device, method);
+            }
             StagingChunkTests(*device);
             ReusedAddressTests(*device);
             JoinedImportTests(*device);

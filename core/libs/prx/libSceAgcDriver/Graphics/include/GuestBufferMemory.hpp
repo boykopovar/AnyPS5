@@ -586,6 +586,8 @@ public:
     void AddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) const;
 
 private:
+    friend struct GuestBufferReadbackTestAccess;
+
     struct Region {
         std::uint64_t begin;
         std::uint64_t end;
