@@ -147,6 +147,8 @@ public:
     static std::size_t DrawCacheEntries();
     static std::size_t DrawKeySightingKeys();
     static std::uint64_t DrawCacheBytes();
+    static std::uint64_t DrawCacheEntryBytes();
+    static std::uint64_t DrawCacheEntryLimit(std::uint64_t budget, const char* configured);
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());

@@ -81,6 +81,17 @@ std::uint64_t Driver::DrawCacheBytes() {
     return bytes;
 }
 
+std::uint64_t Driver::DrawCacheEntryLimit(std::uint64_t budget, const char* configured) {
+    if (configured != nullptr && *configured != '\0') return std::strtoull(configured, nullptr, 10);
+    static_cast<void>(budget);
+    return 0;
+}
+
+std::uint64_t Driver::DrawCacheEntryBytes() {
+    static const std::uint64_t bytes = DrawCacheEntryLimit(DrawCacheBytes(), std::getenv("APS5_DRAW_CACHE_ENTRY_BYTES"));
+    return bytes;
+}
+
 bool Driver::drawCacheIndirect() {
     static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
     return indirect;
@@ -266,6 +277,17 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
 
 void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
     std::lock_guard cacheLock(drawCacheMutex);
+    if (const auto limit = DrawCacheEntryBytes(); limit != 0) {
+        std::uint64_t bytes = 0;
+        for (const auto& variant : fresh) {
+            if (variant != nullptr) bytes += variantBytes(*variant);
+        }
+        if (bytes > limit) {
+            ++drawEntryCounters.oversized;
+            drawEntryCounters.oversizedBytes += bytes;
+            return;
+        }
+    }
     struct CacheUpdate {
         Driver& driver;
         bool committed = false;
