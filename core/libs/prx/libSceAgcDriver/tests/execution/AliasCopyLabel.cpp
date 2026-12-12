@@ -110,7 +110,7 @@ int main() {
                 return VulkanTestSkipped;
             }
             const std::uint32_t value = LabelValue;
-            const int reason = device->WriteLabelOnGpu(AddressOf(const_cast<std::uint32_t*>(label)), std::as_bytes(std::span(&value, 1)), 1, 0);
+            const int reason = device->WriteLabelOnGpu(AddressOf(const_cast<std::uint32_t*>(label)), std::as_bytes(std::span(&value, 1)), 4, 1, 0);
             if (reason != 0) {
                 std::printf("skipped, the label was not recorded on the GPU (reason %d)\n", reason);
                 return VulkanTestSkipped;

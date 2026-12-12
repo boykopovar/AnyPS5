@@ -144,7 +144,7 @@ int LabelPass(AgcDriver::VulkanDevice& device, const GuestBlock& records, std::s
     std::uint64_t epoch = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        reason = device.WriteLabelOnGpu(labels.Address() + labelOffset, bytes, stamp, 0, false);
+        reason = device.WriteLabelOnGpu(labels.Address() + labelOffset, bytes, 4, stamp, 0, false);
         if (reason == 3) {
             device.WaitIdle();
             return 1;
@@ -156,7 +156,7 @@ int LabelPass(AgcDriver::VulkanDevice& device, const GuestBlock& records, std::s
         } else if (reason == 5) {
             Require(Recorder::PendingWriteBackCompletions() == 1 && Recorder::PendingCompletionStores() == 1, what + ": the label behind the write-back drained the device or is not a pending completion store");
             const std::array<std::byte, 16> wide{};
-            Require(!wideStore || device.WriteLabelOnGpu(labels.Address() + labelOffset + 0x100, wide, stamp, 0, false) == 0, what + ": a 16-byte store away from the copied writer and the pending completion store was not recorded on the GPU");
+            Require(!wideStore || device.WriteLabelOnGpu(labels.Address() + labelOffset + 0x100, wide, 4, stamp, 0, false) == 0, what + ": a 16-byte store away from the copied writer and the pending completion store was not recorded on the GPU");
             epoch = device.SubmitAndEpoch();
         } else {
             device.SubmitRecorded(true);
@@ -202,7 +202,7 @@ void StreamOrderPass(AgcDriver::VulkanDevice& device, const GuestBlock& copied, 
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Require(Recorder::PendingWriteBackCompletions() == 1, "stream order: the copied writer was written back before the first label");
-        const int reason = device.WriteLabelOnGpu(address, LabelBytes(First), stamp, 0, false);
+        const int reason = device.WriteLabelOnGpu(address, LabelBytes(First), 4, stamp, 0, false);
         Require(reason == 5, "stream order: the first label behind the copied writer was handled with reason " + std::to_string(reason) + ", expected 5");
         firstEpoch = device.SubmitAndEpoch();
     }
@@ -218,7 +218,7 @@ void StreamOrderPass(AgcDriver::VulkanDevice& device, const GuestBlock& copied, 
     std::uint64_t secondEpoch = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(address, LabelBytes(Second), stamp + 1, 0, false);
+        const int reason = device.WriteLabelOnGpu(address, LabelBytes(Second), 4, stamp + 1, 0, false);
         Require(reason == 5, "stream order: a later label to the address of a pending completion store was handled with reason " + std::to_string(reason) + ", expected 5");
         secondEpoch = device.SubmitAndEpoch();
         Require(secondEpoch > firstEpoch, "stream order: the second label went into the first label's batch");

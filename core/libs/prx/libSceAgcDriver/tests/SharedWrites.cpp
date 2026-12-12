@@ -265,6 +265,28 @@ void run() {
     for (unsigned i = 0; i < 8; ++i) require(std::all_of(bytes + i * part, bytes + (i + 1) * part, [i](auto x) { return x == static_cast<std::byte>(i + 57); }), "concurrent write differs");
 }
 
+template <std::size_t Width>
+void labelPublish() {
+    Mapping mapping(1u << 16u);
+    std::memset(mapping.data, 0, 128);
+    const auto label = mapping.Address() + 64;
+#ifdef __linux__
+    const std::array<std::byte, Width> unchanged{};
+    require(GuestArena::GuestArenaWriteSharedBacking_nid_no_patch(label, unchanged.data(), unchanged.size()), "shared writer rejected the label's direct backing");
+#endif
+    auto* payload = static_cast<std::uint32_t*>(mapping.data);
+    std::thread writer([&] {
+        for (std::uint32_t i = 0; i < 8; ++i) payload[i] = i + 1;
+        const std::uint64_t value = 1;
+        StoreOwnBytes(label, std::as_bytes(std::span(&value, 1)).first(Width));
+    });
+    while (LoadAlignedLabel(label, Width) != 1) std::this_thread::yield();
+    std::array<std::uint32_t, 8> seen{};
+    std::memcpy(seen.data(), payload, sizeof(seen));
+    writer.join();
+    for (std::uint32_t i = 0; i < 8; ++i) require(seen[i] == i + 1, "a label stored over direct backing was seen before the data written ahead of it");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -275,6 +297,15 @@ int main(int argc, char** argv) {
                 return 77;
             }
             partialCollect();
+        }
+        else if (argc == 2 && (std::string_view(argv[1]) == "--label-publish-dword" || std::string_view(argv[1]) == "--label-publish-qword")) {
+            if (!WriteWatched()) {
+                std::cout << "Label publication over direct backing skipped: write tracking unavailable\n";
+                return 77;
+            }
+            if (std::string_view(argv[1]) == "--label-publish-dword") labelPublish<4>();
+            else labelPublish<8>();
+            std::cout << "Label publication over direct backing test passed\n";
         }
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark") benchmark();
         else if (argc == 2 && std::string_view(argv[1]) == "--benchmark-labels") benchmark(true);

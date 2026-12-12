@@ -799,7 +799,7 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
 
 std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
     auto label = DecodeLabelWrite(packet);
-    if (label) GuestMemory::Write(label->address, label->Bytes(), label->Bytes().size());
+    if (label) GuestMemory::WriteLabels(label->address, label->Bytes(), label->Width());
     return label;
 }
 
@@ -1403,8 +1403,8 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             }
             const auto destination = address(packet[2], packet[3]);
             if ((packet[1] & 0x10000u) != 0) {
-                for (const auto& value : packet.subspan(4)) GuestMemory::Write(destination, std::as_bytes(std::span(&value, 1)), 4);
-            } else GuestMemory::Write(destination, std::as_bytes(packet.subspan(4)), 4);
+                for (const auto& value : packet.subspan(4)) GuestMemory::WriteLabels(destination, std::as_bytes(std::span(&value, 1)), sizeof(value));
+            } else GuestMemory::WriteLabels(destination, std::as_bytes(packet.subspan(4)), sizeof(std::uint32_t));
             return;
         }
         case 0x40: {

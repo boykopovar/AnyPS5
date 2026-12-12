@@ -260,7 +260,7 @@ void RunArgumentLabel(Slot& slot) {
     gate.Arm(*recorder);
     const std::uint32_t labelValue = 2;
     const auto labelAddress = reinterpret_cast<std::uintptr_t>(&slot.arguments[1]);
-    Require(device->WriteLabelOnGpu(labelAddress, std::as_bytes(std::span(&labelValue, 1)), 1, Graphics, false) == 0, "the argument label was not recorded on the GPU");
+    Require(device->WriteLabelOnGpu(labelAddress, std::as_bytes(std::span(&labelValue, 1)), 4, 1, Graphics, false) == 0, "the argument label was not recorded on the GPU");
     device->SubmitRecorded(false);
     const auto producerSerial = recorder->OpenSerial();
     gate.ReleaseAfterSubmission(*recorder, producerSerial);
