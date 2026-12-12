@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -491,7 +493,7 @@ std::array<std::byte, 16> clearTexel(const ColorTarget& color, DccKeys keys) {
         Require(elementBytes <= sizeof(color.clearWords), "the DCC register clear of a texel over 64 bits is not modeled");
         std::memcpy(texel.data(), color.clearWords.data(), elementBytes);
     } else {
-        Require(FillDccClear(color.format, keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
+        Require(FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
     }
     return texel;
 }
@@ -538,14 +540,28 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
+    return ColorTargetDccClearFormat(color) != color.format && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110);
+}
+
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
     if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
-    if (ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof()) != DccKeys::ClearRegister) return;
+    const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
+    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
+    if (clearNeedsTargetLayout(color, provedKeys)) {
+        if (auto* recorder = Recorder::Active(); keyBytes != 0 && recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
+            Recorder::CountSync(2);
+            recorder->SyncThrough(color.dccAddress, keyBytes);
+        }
+        storeClearTexels(context, color, clearTexel(color, DccKeys::ClearRegister));
+        resident.Refresh();
+        return;
+    }
+    if (provedKeys != DccKeys::ClearRegister) return;
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool pendingKeysKnown = KnownPendingDccKeys(color.dccAddress, color.bytes) == DccKeys::ClearRegister;
     bool cleared = clearToTexel(resident, texel, color.elementBytes, refusal, pendingKeysKnown);
-    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (!cleared && keyBytes != 0) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
             Recorder::CountSync(2);
@@ -2060,6 +2076,8 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool shaderCountsSamples = false;
+    std::uint64_t countingProgram = 0;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2461,13 +2479,19 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
+    inputs.shaderCountsSamples = ShadersCountSamples(shaders);
+    if (inputs.shaderCountsSamples) inputs.countingProgram = std::ranges::find(shaders, ShaderRecompiler::ShaderStage::Fragment, &CompiledShader::stage)->codeAddress;
     const bool partialWriteWithLateKill = state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; });
     const bool sampleMaskAfterEarlyTests = SampleMaskAfterEarlyTests(context, state, shaders);
     const auto requireCompatibleSampleCounting = [&] {
-        if (!partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
+        if (!inputs.shaderCountsSamples && !partialWriteWithLateKill && !sampleMaskAfterEarlyTests) return;
         const auto* recorder = Recorder::Active();
         if (recorder == nullptr || !recorder->CountingSamples()) return;
-        Require(!partialWriteWithLateKill, "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        if (inputs.shaderCountsSamples || partialWriteWithLateKill) {
+            Require(!inputs.shaderCountsSamples || state.samples == 1u, "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a multisampled target while occlusion queries count samples: a merge into a multisampled target runs the pixel shader once per sample, and the shader sample counter's count of those invocations is not verified against the occlusion queries");
+            Require(!inputs.shaderCountsSamples || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.coverageSamples > 1u; }), "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a color target with several coverage samples while occlusion queries count samples: the shader sample counter counts surviving invocations, not covered samples");
+            Require(inputs.shaderCountsSamples && recorder->CountsShaderSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, so a shader that kills pixels under late tests counts its own samples while occlusion queries count samples, which needs the device's shader sample counter and the GPU occlusion counter");
+        }
         Require(!sampleMaskAfterEarlyTests, "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported while occlusion queries count samples: the early tests would count the masked pixels");
     };
     requireCompatibleSampleCounting();
@@ -3131,7 +3155,8 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
 bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
     bool emitted = false;
-    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (context.recorder != nullptr && inputs.shaderCountsSamples) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
+    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
@@ -3842,7 +3867,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         passWrites = hazardWrites;
         passWriteOnly = writeOnly;
     }
-    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly};
+    const PassAccess passAccess{passReads, passWrites, passImages, passAttachments.Span(), unknownMemory, unknownWrites, passWriteOnly, heap};
     const bool fenced = state.depth.has_value() || !record.proxies.empty();
     resources.RequireGuestBuffers();
     if (UsesMeshWindow(shaders)) PrepareMeshWindow(context);
@@ -5012,7 +5037,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     if (keys == DccKeys::ClearRegister) {
                         const auto texel = clearTexel(color, keys);
                         for (std::size_t offset = 0; offset + color.elementBytes <= pixels.size(); offset += color.elementBytes) std::memcpy(pixels.data() + offset, texel.data(), color.elementBytes);
-                    } else if (!FillDccClear(color.format, keys, color.dccAlphaOnMsb, pixels)) {
+                    } else if (!FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, pixels)) {
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
@@ -5334,18 +5359,19 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto built = resources->SetLayouts();
         Require(described.layouts.main == built.main && described.layouts.fragment == built.fragment && described.layouts.split == built.split && std::ranges::equal(described.mainKey, built.mainKey) && std::ranges::equal(described.fragmentKey, built.fragmentKey), "set layouts described from the shaders differ from the draw's");
     }
+    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
         auto selected = pipelineState;
         selected.stencilReplayReference = reference;
         selected.stencilFront.reference = reference;
         selected.stencilBack.reference = reference;
-        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) : stencilReplay.front().second;
+        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, attachmentLayout) : stencilReplay.front().second;
         Require(!selectedPipeline->SplitsFaces() && !selectedPipeline->SplitsSecondChannel(), "stencil replay refuses pipeline face or channel splits");
+        if (stencilReplay.empty()) RecordGraphicsPipelineInputs(context, selected, inputs.VertexLayout(), resources->SetLayouts(), shaders, attachmentLayout, selectedPipeline);
         stencilReplay.emplace_back(reference, std::move(selectedPipeline));
     }
     auto& pipeline = prepared.pipeline;
-    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (!stencilReplay.empty()) {
         pipeline = stencilReplay.front().second;
     } else {
@@ -5366,6 +5392,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
+        RecordGraphicsPipelineInputs(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, pipeline);
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -5498,6 +5525,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
             recipe->targetViews = targetViews;
             recipe->passKey = DrawRenderPassKey(context, state, targetViews);
             recipe->vertexInput = inputs.VertexLayout();
+            recipe->attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             recipe->pushStages = PushConstantStages(shaders);
             if (recipe->pushStages != 0) {
                 recipe->pushBytes = AssemblePushConstants(shaders);
@@ -5966,7 +5994,9 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
                         prepared.masked->color = window.color;
                     }
                     const auto& pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
-                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), prepared.resolved.resources->SetLayouts(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    const auto layouts = prepared.resolved.resources->SetLayouts();
+                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    RecordGraphicsPipelineInputs(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL, prepared.pipeline);
                     prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, window.renderExtent, window.renderLayers);
                     recordDrawWork(context, window, draw, shaders, prepared);
                     base += window.renderLayers;
@@ -6185,6 +6215,8 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // same objects), so AcquireFramebuffer only runs when the list evicted it.
     auto pipeline = recipe.pipeline.lock();
     if (pipeline == nullptr) return miss(DrawRecipeMiss::ObjectsGone);
+    RecordGraphicsPipelineInputs(context, recipe.masked ? *recipe.masked : state, recipe.vertexInput,
+                                 resources->SetLayouts(), shaders, recipe.attachmentLayout, pipeline);
     auto framebuffer = recipe.framebuffer.lock();
     if (framebuffer == nullptr) {
         const auto stored = targets.Span();
@@ -6296,7 +6328,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
             const char* refusal = nullptr;
-            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || resident->UploadedKeys() == keys;
+            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || (!clearNeedsTargetLayout(color, keys) && resident->UploadedKeys() == keys);
             if (current) {
                 resident->MarkDirty();
                 MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
@@ -6308,6 +6340,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             if (materializeMipClear(context, color, chain)) continue;
         }
         storeClearTexels(context, color, texel);
+        if (resident != nullptr && clearNeedsTargetLayout(color, keys)) resident->Refresh();
     }
 }
 

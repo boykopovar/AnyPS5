@@ -1087,9 +1087,15 @@ public:
             VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             allocation.allocationSize = requirements.size;
             allocation.memoryTypeIndex = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-            memory = AllocateImageMemory(context, allocation, requirements.memoryTypeBits, "vkAllocateMemory depth target");
+            std::uint32_t allocatedType = allocation.memoryTypeIndex;
+            memory = AllocateImageMemory(context, allocation, requirements.memoryTypeBits, "vkAllocateMemory depth target", &allocatedType);
             Check(context.Function<PFN_vkBindImageMemory>("vkBindImageMemory")(context.device, image, memory, 0), "vkBindImageMemory depth");
-            if (target.samples != 1u) owned = std::make_shared<OwnedImage>(this->context, image, memory);
+            memoryBytes = allocation.allocationSize;
+            if (target.samples != 1u) {
+                owned = std::make_shared<OwnedImage>(this->context, image, memory);
+                owned->memoryBytes = allocation.allocationSize;
+                owned->memoryType = allocatedType;
+            }
             VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             viewInfo.image = image;
             viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1445,6 +1451,7 @@ public:
         const auto viewType = multisampled ? multisampleViewType : resource.dimension == TextureDimension::k2DArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
         const auto sampledImage = useSampleShadow ? sampleShadow : owned;
         auto texture = std::make_shared<Texture>(context, useSampleShadow ? sampleShadow->image : image, hostFormat, stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, components, viewType, 0, sampledImage);
+        if (sampledImage == nullptr) texture->RetainAllocation(this, memoryBytes);
         if (multisampled) {
             Require(copySource || samplingActive, "native multisample depth sampling requires its creation-time owner");
             texture->MarkRefreshedPerUse();
@@ -2297,6 +2304,7 @@ public:
     bool expanded = false;
     std::uint32_t renderControl = 0u;
     std::shared_ptr<OwnedImage> owned;
+    VkDeviceSize memoryBytes = 0;
     std::shared_ptr<OwnedImage> sampleShadow;
     bool useSampleShadow = false;
     bool directSampled = false;

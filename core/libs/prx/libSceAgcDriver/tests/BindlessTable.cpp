@@ -123,7 +123,7 @@ public:
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
                 physicalFeatures2(physical, &features);
-                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
+                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
                 VkPhysicalDeviceDescriptorIndexingPropertiesEXT indexingLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT, &subgroup};
@@ -492,10 +492,12 @@ void keyTests() {
     const auto withSampler = Abi::MakeKey(plain, InterfaceId, 9u, sampler);
     Require(withSampler[Table::SamplerClassWord] == 9u && withSampler[Table::SamplerWord + 3u] == 4u, "the bindless key lost its S# words");
     Require(Abi::PackSlot(5u, 3u) == (5u | (3u << Abi::SlotBits)) && Abi::SlotIndex(Abi::PackSlot(0x3ffffu, 0xfffu)) == 0x3ffffu && Abi::SlotGeneration(Abi::PackSlot(1u, 0xfffu)) == 0xfffu, "slot packing changed");
-    Require(!AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet + 1u}).has_value(), "a complete feature set was refused");
-    const auto missing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, false, false, Abi::HeapDescriptorSet + 1u});
+    Require(!AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet + 1u}).has_value(), "a complete feature set was refused");
+    const auto missing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, false, false, true, Abi::HeapDescriptorSet + 1u});
     Require(missing.has_value() && *missing == "descriptorBindingStorageImageUpdateAfterBind, descriptorBindingUpdateUnusedWhilePending", "the missing bindless features were not named");
-    const auto sets = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet});
+    const auto indexing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, false, Abi::HeapDescriptorSet + 1u});
+    Require(indexing && indexing->find("shaderSampledImageArrayDynamicIndexing") != std::string::npos, "the heap admitted a device without dynamically indexed sampled images");
+    const auto sets = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet});
     Require(sets.has_value() && *sets == "maxBoundDescriptorSets " + std::to_string(Abi::HeapDescriptorSet) + " of " + std::to_string(Abi::HeapDescriptorSet + 1u), "a device without a descriptor set for the heap was not refused");
     std::cout << "bindless key tests passed\n";
 }
@@ -613,7 +615,10 @@ void gpuTests(const Device& device) {
     const auto lateSlot = fixture.table->Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(3u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     std::array<std::shared_ptr<Buffer>, 4> results;
     for (auto& result : results) result = std::make_shared<Buffer>(context, Threads * 4u, AddressUsage);
+    const auto keptBefore = recorder.OpenKeptBytes();
     table.Publish(recorder);
+    Require(recorder.OpenKeptBytes() - keptBefore == table.Totals().buckets * ShaderRecompiler::DeviceImageTableAbi::BucketBytes,
+            "the rebuilt bindless table upload was not charged to the recorder");
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x111u), Groups);
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated + 1u], 0x42u, 0u, 0u}) == DeviceImageKeys::Insertion::Updated, "updating a bindless entry inserted it");
     Require(table.Insert(RecordKey(late), DeviceImageValue{lateSlot, 0x5u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a late bindless entry was not inserted");
@@ -1019,6 +1024,15 @@ void capacityTests() {
     indexed.maxUpdateAfterBindDescriptorsInAllPools = ~0u;
     const auto wide = DescriptorHeap::DeviceCapacities(context);
     Require(wide.samplers == 4000u && wide.storageImages == ShaderRecompiler::BindlessImageAbi::StorageImageSlots && wide.sampledImages == ShaderRecompiler::BindlessImageAbi::SampledImageSlots, "heap capacities shrank on a device whose pools have room");
+    {
+        auto unbounded = context;
+        auto& samplerLimits = unbounded.descriptorIndexingLimits;
+        samplerLimits.maxDescriptorSetUpdateAfterBindSamplers = samplerLimits.maxPerStageDescriptorUpdateAfterBindSamplers = ~0u;
+        samplerLimits.maxUpdateAfterBindDescriptorsInAllPools = 0u;
+        unbounded.limits.maxSamplerAllocationCount = ~0u;
+        const auto capacities = DescriptorHeap::DeviceCapacities(unbounded);
+        Require(capacities.samplers == Abi::SlotMask + 1u, "a device with unbounded sampler limits got " + std::to_string(capacities.samplers) + " heap samplers, more than a packed slot can name");
+    }
     for (const std::uint32_t pools : {1u << 20u, 1u << 22u, 5000000u}) {
         indexed.maxUpdateAfterBindDescriptorsInAllPools = pools;
         const auto narrow = DescriptorHeap::DeviceCapacities(context);
