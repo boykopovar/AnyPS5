@@ -273,9 +273,6 @@ APS5_EXPORT("GYYIk8cGKzw", SSL_get_current_cipher_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("BN_mod_inverse_nid_no_patch") "jmp *__imp_BN_mod_inverse_nid_postfix(%rip)\n");
 APS5_EXPORT("Gz+I4uxmv7M", BN_mod_inverse_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_CIPHER_get_name_nid_no_patch") "jmp *__imp_SSL_CIPHER_get_name_nid_postfix(%rip)\n");
-APS5_EXPORT("HBqaZUMi6wU", SSL_CIPHER_get_name_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("SSL_use_PrivateKey_ASN1_nid_no_patch") "jmp *__imp_SSL_use_PrivateKey_ASN1_nid_postfix(%rip)\n");
 APS5_EXPORT("HH8uEbhmUbg", SSL_use_PrivateKey_ASN1_nid_no_patch);
 

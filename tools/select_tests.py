@@ -1,5 +1,6 @@
 import argparse
 import collections
+import errno
 import functools
 import importlib.util
 import json
@@ -500,6 +501,22 @@ def ctest_rerun_arguments(arguments):
     return [*remaining, *registry_args], registry_args
 
 
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -578,9 +595,9 @@ def main(argv=None):
             picked, full = select(graph, changed, reasons)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        print(json.dumps({"tests": sorted(picked) if picked is not None else None,
-                          "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
-                         indent=2, sort_keys=True))
+        write_output(json.dumps({"tests": sorted(picked) if picked is not None else None,
+                                 "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
+                                indent=2, sort_keys=True) + "\n")
         return 0
     try:
         build = Build(args.build)

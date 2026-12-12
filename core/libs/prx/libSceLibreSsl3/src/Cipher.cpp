@@ -43,6 +43,13 @@ char* APS5_VABI SSL_CIPHER_get_version_nid_disambig1_nid_postfix(const void* cip
     }
 }
 
+const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher) {
+    if (!cipher)
+        return "(NONE)";
+    return ReadFieldAt<const char*>(cipher, offsetof(LibreSsl3Cipher, name),
+                                     "SSL_CIPHER_get_name requires a readable cipher");
+}
+
 int APS5_VABI EVP_CIPHER_block_size_nid_disambig1_nid_postfix(const LibreSsl3EvpCipher* cipher) {
     if (!cipher)
         throw std::invalid_argument("EVP_CIPHER_block_size requires a cipher");

@@ -1484,18 +1484,20 @@ void RsaPaddingDigestList() {
         Require(current == EVP_sha1_nid_postfix());
         EVP_PKEY_CTX_free_nid_postfix(context);
     }
-    LibreSsl3::DigestMethod withoutIdentifier {};
-    withoutIdentifier.type = 1029;
-    withoutIdentifier.digestSize = 28;
+    const void* const sha512_224 = EVP_get_digestbyname_nid_postfix("sha512-224");
+    Require(sha512_224 != nullptr);
     const std::array<unsigned char, 28> shortDigest {};
     std::array<unsigned char, 256> signature {};
     std::size_t length = signature.size();
-    auto* context = SignatureContext(key, true, &withoutIdentifier);
-    Require(Throws([&] {
-        EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size());
-    }));
+    auto* context = SignatureContext(key, true, sha512_224);
+    Require(EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size()) == 1);
+    Require(length == 256);
     Require(ERR_get_error_nid_postfix() == 0);
     EVP_PKEY_CTX_free_nid_postfix(context);
+    auto* verifyContext = SignatureContext(key, false, sha512_224);
+    Require(EVP_PKEY_verify_nid_postfix(verifyContext, signature.data(), length, shortDigest.data(),
+        shortDigest.size()) == 1);
+    EVP_PKEY_CTX_free_nid_postfix(verifyContext);
     ReleaseKey(key);
 }
 
