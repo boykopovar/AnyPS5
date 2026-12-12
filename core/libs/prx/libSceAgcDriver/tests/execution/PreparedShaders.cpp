@@ -1876,6 +1876,54 @@ void CommittedAbis() {
     Require(returned && ShaderRecompiler::FrontEndBuilds() > queued, "a new static ABI was prepared on the resolving thread instead of the registration pool");
 }
 
+void ResolveAbiMemoization() {
+    static AbiHeader front;
+    static AbiHeader pixelA;
+    static AbiHeader pixelB;
+    DescribeFront(front);
+    DescribeAbi(pixelA, PassthroughPixelCode, 1, {{0x8, ProgramLow(PassthroughPixelCode.data())}, {0x9, ProgramHigh(PassthroughPixelCode.data())}, {0xa, 0}, {0xb, 0}}, {{0x1b6, 1}, {0x1b3, 2}, {0x1b4, 2}, {0x191, 0}, {0x1c5, 4}});
+    DescribeAbi(pixelB, PassthroughPixelCode, 1, {{0x8, ProgramLow(PassthroughPixelCode.data())}, {0x9, ProgramHigh(PassthroughPixelCode.data())}, {0xa, 0}, {0xb, 0}}, {{0x1b6, 1}, {0x1b3, 2}, {0x1b4, 2}, {0x191, 0}, {0x1c5, 4}});
+    for (auto* header : {&front, &pixelA, &pixelB}) AgcDriverRegisterShader_nid_postfix(&header->shader);
+    const auto registry = AgcDriver::DriverDetail::Driver::Get().RegisteredShaders();
+    Require(registry != nullptr, "resolve ABI memoization: no shader registry");
+    const auto snapshotA = AgcDriver::DriverDetail::RegisteredHeader(*registry, &pixelA.shader);
+    const auto snapshotB = AgcDriver::DriverDetail::RegisteredHeader(*registry, &pixelB.shader);
+    Require(snapshotA != nullptr && snapshotB != nullptr, "resolve ABI memoization: missing snapshots");
+    Require(snapshotA != snapshotB, "resolve ABI memoization: two shader objects share the same snapshot");
+    {
+        AgcDriver::ShaderPreparationScope scope({&pixelA.shader});
+        AgcDriverResolveShaderAbi_nid_postfix(&pixelA.shader, {}, {});
+        scope.Commit();
+    }
+    SettleResolvedAbis();
+    const auto abisA = [&] {
+        std::lock_guard lock(snapshotA->prepared->mutex);
+        return snapshotA->prepared->registeredAbis.size();
+    };
+    const auto abisB = [&] {
+        std::lock_guard lock(snapshotB->prepared->mutex);
+        return snapshotB->prepared->registeredAbis.size();
+    };
+    Require(abisA() > 0, "resolve ABI memoization: first shader has no registered ABIs after resolve");
+    {
+        AgcDriver::ShaderPreparationScope scope({&pixelB.shader});
+        AgcDriverResolveShaderAbi_nid_postfix(&pixelB.shader, {}, {});
+        scope.Commit();
+    }
+    SettleResolvedAbis();
+    Require(abisB() > 0, "resolve ABI memoization: second shader with equal semantics was not resolved (cache skipped ABI registration)");
+    const auto before = ShaderRecompiler::FrontEndBuilds();
+    {
+        AgcDriver::ShaderPreparationScope scope({&pixelA.shader, &pixelB.shader});
+        AgcDriverResolveShaderAbi_nid_postfix(&pixelA.shader, {}, {});
+        AgcDriverResolveShaderAbi_nid_postfix(&pixelB.shader, {}, {});
+        scope.Commit();
+    }
+    SettleResolvedAbis();
+    Require(ShaderRecompiler::FrontEndBuilds() == before, "resolve ABI memoization: repeated resolve with same parameters caused additional front-end builds");
+    std::cout << "resolve ABI memoization tests passed\n";
+}
+
 class PoolGate {
 public:
     PoolGate() {
@@ -2242,6 +2290,7 @@ int main(int argc, char** argv) {
         SharedCodeHeaders();
         RelocatedHeaders();
         CommittedAbis();
+        ResolveAbiMemoization();
         UnprovenProgramsAtSubmit();
         RegistrationRetry();
         RegistrationWithoutSpecials();
