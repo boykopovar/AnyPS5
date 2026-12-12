@@ -428,6 +428,10 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         auto target = device->Target();
+        if (!integer && std::ranges::find(target.supportedCapabilities, 10u) == target.supportedCapabilities.end()) {
+            std::puts("skipped, the device has no Float64, so integer=0 would test the integer path");
+            return VulkanTestSkipped;
+        }
         std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
         if (integer) {
             std::erase(capabilities, 10u);
