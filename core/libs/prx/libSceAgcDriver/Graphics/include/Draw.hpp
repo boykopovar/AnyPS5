@@ -97,7 +97,7 @@ struct DrawInputCopy {
     std::size_t from = 0;
     std::size_t guestBytes = 0;
     std::uint64_t generation = 0;
-    std::uint64_t registryGeneration = 0;
+    std::uint64_t forgetSerial = 0;
     Recorder::OwnedDrawInputProof owned;
 };
 DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0);

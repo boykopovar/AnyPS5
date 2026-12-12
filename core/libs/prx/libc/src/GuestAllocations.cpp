@@ -408,6 +408,9 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     const auto ended = logChanges(spans, complete);
     if (const auto callback = invalidator.load(std::memory_order_acquire)) {
         for (const auto& [address, bytes] : state->changed) callback(address, bytes);
+        for (const auto& range : state->unpinned) {
+            if (std::find(state->changed.begin(), state->changed.end(), range) == state->changed.end()) callback(range.first, range.second);
+        }
     }
     if (!state->gpuMapped.empty()) gpuMapObserverCalls.fetch_add(1);
     const auto observer = state->gpuMapped.empty() ? nullptr : gpuMapObserver.load();
@@ -480,9 +483,9 @@ void GuestAllocationsSetPinWaiter_nid_postfix(bool (*callback)(std::uintptr_t, s
 
 #ifdef _WIN32
 namespace {
-void registerImage(const void* image) {
+std::size_t registerImage(const void* image) {
     auto& state = registry();
-    if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return;
+    if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return 0;
     auto replacement = state.ranges;
     auto cursor = reinterpret_cast<std::uintptr_t>(image);
     bool registered = false;
@@ -513,6 +516,7 @@ void registerImage(const void* image) {
     state.ranges.swap(replacement);
     state.listed.clear();
     state.registeredImages.emplace(reinterpret_cast<std::uintptr_t>(image), cursor);
+    return cursor - reinterpret_cast<std::uintptr_t>(image);
 }
 }
 
@@ -522,10 +526,10 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     if (state.mainImageRegistered) return;
     const auto image = GetModuleHandleW(nullptr);
     require(image != nullptr, "cannot locate the main guest image");
-    const bool registered = state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image));
-    registerImage(image);
+    const auto bytes = registerImage(image);
+    recordChange(mutation, image, bytes);
     state.mainImageRegistered = true;
-    if (!registered) noteMapChange(mutation);
+    if (bytes != 0) noteMapChange(mutation);
 }
 
 void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image) {
@@ -533,7 +537,7 @@ void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image
     require(image != nullptr, "cannot register a guest image without a base");
     auto& state = registry();
     if (state.registeredImages.contains(reinterpret_cast<std::uintptr_t>(image))) return;
-    registerImage(image);
+    recordChange(mutation, image, registerImage(image));
     noteMapChange(mutation);
 }
 
@@ -638,7 +642,8 @@ void GuestAllocationsRegisterMainImage_nid_postfix(void* mutation) {
     dl_iterate_phdr(collectImagePages, &collected);
 #endif
     require(!collected.pages.empty(), "main guest image has no loadable segments");
-    registerImagePages(collected);
+    const auto begin = collected.pages.begin()->first;
+    recordChange(mutation, reinterpret_cast<const void*>(begin), registerImagePages(collected) - begin);
     state.mainImageRegistered = true;
     noteMapChange(mutation);
 }
@@ -658,7 +663,9 @@ void GuestAllocationsRegisterImage_nid_postfix(void* mutation, const void* image
     require(collected.found, "cannot locate a guest image");
     require(!collected.pages.empty(), "guest image has no loadable segments");
     require(collected.pages.begin()->first == base, "guest image does not start at its base");
-    state.registeredImages.emplace(base, registerImagePages(collected));
+    const auto end = registerImagePages(collected);
+    state.registeredImages.emplace(base, end);
+    recordChange(mutation, image, end - base);
     noteMapChange(mutation);
 }
 #endif
