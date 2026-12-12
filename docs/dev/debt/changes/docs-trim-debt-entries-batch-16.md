@@ -1,9 +1,3 @@
-# libSceAddressSanitizer
-
-## change libSceAddressSanitizer_nosubmission.txt
-
-- [__asan_*, __sancov_default_options, __sanitizer_*, and __ubsan_* stubs (__asan_addr_is_in_fake_stack..__ubsan_vptr_type_cache)](../../../core/libs/prx/libSceAddressSanitizer/Export.cpp) (libSceAddressSanitizer) - names and NIDs verified from pinned [ps5rs stubs](https://github.com/claimore22/ps5rs/tree/5f252a658ff470bcb2b6cd15205fd8ca64ae4477/data/stubs/by_library) (`libSceAddressSanitizer_nosubmission.txt`), confirmed via `tools/nid_names.py` `compute_nid`. Signatures, parameter layouts, and runtime behavior remain unverified; all paths throw through `NotImplemented_nid_no_patch`.
-
 # libSceAgc
 
 ## change [sceAgcDcbSetIndexIndirectArgs, sceAgcDcbSetIndexIndirectArgsGetSize]
