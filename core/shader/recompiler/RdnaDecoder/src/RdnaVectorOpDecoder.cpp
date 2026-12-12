@@ -1866,6 +1866,10 @@ void decodeVopcDpp(std::uint32_t programCounter, std::span<const std::uint32_t> 
     if (info == nullptr || !info->supportsDpp) {
         throw std::invalid_argument("VOPC DPP modifier is not supported for opcode");
     }
+    constexpr std::uint32_t SourceModifierBits = 0xfu << 20u;
+    if (isVopcIntegerCompareOpcode(instruction.op) && (modifier & SourceModifierBits) != 0u) {
+        throw std::invalid_argument("VOPC DPP source modifiers are not supported for opcode");
+    }
     instruction.source1 = DecodeRdnaVectorGpr(vsrc1);
     instruction.source0 = DecodeRdnaScalarSource(src0 + 256u, programCounter);
     instruction.destination.kind = isVopcCompareExec(instruction.op) ? RdnaOperandKind::ExecLo : RdnaOperandKind::VccLo;

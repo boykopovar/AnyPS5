@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -551,12 +552,52 @@ void TestRefusedSdwa64BitCompares() {
     }
 }
 
+void TestRefusedDppCompareModifiers() {
+    struct Form {
+        const char* name;
+        std::uint32_t opcode;
+        bool refused;
+    };
+    constexpr std::array<Form, 9> Forms{{
+        {"v_cmp_lt_f32_dpp", 0x01u, false},
+        {"v_cmp_lt_i32_dpp", 0x81u, true},
+        {"v_cmp_lt_i16_dpp", 0x89u, true},
+        {"v_cmpx_lt_i32_dpp", 0x91u, true},
+        {"v_cmpx_ge_i16_dpp", 0x9eu, true},
+        {"v_cmp_lt_u16_dpp", 0xa9u, true},
+        {"v_cmp_lt_u32_dpp", 0xc1u, true},
+        {"v_cmp_lt_f16_dpp", 0xc9u, false},
+        {"v_cmpx_lt_u32_dpp", 0xd1u, true},
+    }};
+    constexpr std::uint32_t VopcEncoding = 0x7c000000u;
+    constexpr std::uint32_t DppSource = 0xfau;
+    constexpr std::uint32_t Source1 = 5u;
+    constexpr std::uint32_t IdentityControl = (0xffu << 24u) | (0xe4u << 8u) | 4u;
+    constexpr std::array<std::pair<const char*, std::uint32_t>, 4> Modifiers{{
+        {"neg on src0", 1u << 20u},
+        {"abs on src0", 1u << 21u},
+        {"neg on src1", 1u << 22u},
+        {"abs on src1", 1u << 23u},
+    }};
+    for (const auto& form : Forms) {
+        const std::uint32_t opWord = VopcEncoding | (form.opcode << 17u) | (Source1 << 9u) | DppSource;
+        const std::string plain = DecodeError(std::array<std::uint32_t, 2>{opWord, IdentityControl});
+        Require(plain.empty(), std::string(form.name) + " without source modifiers must decode: " + plain);
+        for (const auto& [modifier, bit] : Modifiers) {
+            const std::string error = DecodeError(std::array<std::uint32_t, 2>{opWord, IdentityControl | bit});
+            Require(error == (form.refused ? "VOPC DPP source modifiers are not supported for opcode" : ""),
+                std::string(form.name) + " with " + modifier + (form.refused ? " must be refused" : " must decode") + (error.empty() ? "" : ": " + error));
+        }
+    }
+}
+
 }
 
 int main() {
     try {
         TestDecodedModifiers();
         TestRefusedSdwa64BitCompares();
+        TestRefusedDppCompareModifiers();
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (device->Target().subgroupSize < Threads) {
