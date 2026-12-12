@@ -2168,10 +2168,21 @@ void Recorder::flushDeferredDispatch() {
     open->runAccess.clear();
     auto after = std::move(open->afterRun);
     open->afterRun.clear();
-    constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
-    recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
-    CountBarriers(CommandClass::DispatchTrailing);
-    open->coveredAccess = dispatchedAccess;
+    if (MergeBarriers()) {
+        constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        constexpr VkPipelineStageFlags dispatchedStages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dispatchedStages, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
+        CountBarriers(CommandClass::DispatchTrailing);
+        open->coveredAccess = dispatchedAccess;
+        open->coveredStages = dispatchedStages;
+        open->hostReadOwed = true;
+    } else {
+        constexpr VkAccessFlags dispatchedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+        recordBarrier(open->commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, dispatchedAccess);
+        CountBarriers(CommandClass::DispatchTrailing);
+        open->coveredAccess = dispatchedAccess;
+        open->coveredStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
     overlapFlushed.fetch_add(1, std::memory_order_relaxed);
     std::exception_ptr failure;
     for (auto& work : after) {
@@ -2201,11 +2212,12 @@ bool Recorder::joinsRun(std::uint32_t queueKey, std::span<const void* const> own
     return std::none_of(owners.begin(), owners.end(), taken) && !runConflict(accesses);
 }
 
-VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy) {
+VkCommandBuffer Recorder::RunCommands(std::uint32_t queueKey, const void* owner, std::span<const RunAccess> accesses, bool& inRun, VkAccessFlags* coveredAccess, PassBreak closedBy, VkPipelineStageFlags* coveredStages) {
     GuestMemory::AssertGpuLockHeld("Recorder::RunCommands");
     inRun = joinsRun(queueKey, std::span(&owner, 1), accesses);
-    if (!inRun) return Commands(closedBy, coveredAccess);
+    if (!inRun) return Commands(closedBy, coveredAccess, coveredStages);
     if (coveredAccess != nullptr) *coveredAccess = 0;
+    if (coveredStages != nullptr) *coveredStages = 0;
     return open->commands;
 }
 
@@ -2221,11 +2233,12 @@ bool Recorder::CloseRunOwing(const void* owner) {
     return true;
 }
 
-VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy) {
+VkCommandBuffer Recorder::OverlapCommands(std::uint32_t queueKey, std::span<const void* const> owners, std::span<const RunAccess> accesses, VkAccessFlags* coveredAccess, bool& overlapped, PassBreak closedBy, VkPipelineStageFlags* coveredStages) {
     GuestMemory::AssertGpuLockHeld("Recorder::OverlapCommands");
     overlapped = joinsRun(queueKey, owners, accesses);
-    if (!overlapped) return Commands(closedBy, coveredAccess);
+    if (!overlapped) return Commands(closedBy, coveredAccess, coveredStages);
     if (coveredAccess != nullptr) *coveredAccess = 0;
+    if (coveredStages != nullptr) *coveredStages = 0;
     return open->commands;
 }
 
@@ -2241,6 +2254,7 @@ void Recorder::DeferDispatchBarrier(std::uint32_t queueKey, std::span<const void
     open->runAccess.insert(open->runAccess.end(), accesses.begin(), accesses.end());
     open->deferredDispatchQueue = queueKey;
     open->coveredAccess = 0;
+    open->coveredStages = 0;
     overlapDeferred.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -2275,7 +2289,7 @@ std::uint64_t Recorder::ReapsWithWork() {
     return holdCounters.reapsWithWork;
 }
 
-VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess) {
+VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAccess, VkPipelineStageFlags* coveredStages) {
     ensureOpen();
     flushDeferredDispatch();
     // Work recorded after a draw's render pass or an inline store run must see their writes: the
@@ -2283,18 +2297,24 @@ VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAcc
     // for a caller whose ranges overlap a queued store: FlushStores).
     if (open->renderPass.open) endOpenRenderPass(closedBy);
     if (open->run.open && !LabelRunsPerBatch()) closeStoreRun();
-    if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
+    if (coveredAccess != nullptr) *coveredAccess = coveredStages != nullptr || (open->coveredStages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 ? open->coveredAccess : 0;
+    if (coveredStages != nullptr) *coveredStages = open->coveredStages;
     open->coveredAccess = 0;
+    open->coveredStages = 0;
     return open->commands;
 }
 
-void Recorder::MarkCovered(VkAccessFlags access) {
-    if (open != nullptr) open->coveredAccess = access;
+void Recorder::MarkCovered(VkAccessFlags access, VkPipelineStageFlags stages, bool hostReadOwed) {
+    if (open == nullptr) return;
+    open->coveredAccess = access;
+    open->coveredStages = access != 0 ? stages : 0;
+    if (hostReadOwed) open->hostReadOwed = true;
 }
 
 Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents) {
     ensureOpen();
     flushDeferredDispatch();
+    graphicsWritesPending = true;
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
@@ -2373,10 +2393,12 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     if (barrier) {
         recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, PassEndBarrier.dstAccess);
         CountBarriers(CommandClass::Draw);
+        graphicsWritesPending = false;
     }
     if (pass.afterPass) pass.afterPass(open->graphicsState);
     EndGpuTiming(pass.timing);
     open->coveredAccess = barrier ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : 0;
+    open->coveredStages = barrier ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0;
     open->hostReadOwed = true;
     auto after = std::move(pass.afterEnd);
     pass = {};
@@ -2456,6 +2478,7 @@ void Recorder::recordKeyStores(bool forWriter) {
     CountBarriers(CommandClass::DccKeyStore, 2);
     EndGpuTiming(timing, bytes);
     open->coveredAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    open->coveredStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     keyStoreRuns.fetch_add(1, std::memory_order_relaxed);
     if (forWriter) keyStoreRunsForWriter.fetch_add(1, std::memory_order_relaxed);
 }
@@ -2572,14 +2595,17 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
     if (!open->keyStores.empty()) recordKeyStores(true);
     if (open->renderPass.open) endOpenRenderPass(PassBreak::Label);
     open->coveredAccess = 0;
+    open->coveredStages = 0;
     // Two transfers to the same bytes have no order of their own within the run.
     const auto overlapsRecorded = [&] { return std::any_of(run.recorded.begin(), run.recorded.end(), [&](const auto& store) { return std::get<0>(store) == buffer && offset < std::get<2>(store) && std::get<1>(store) < end; }); };
     if (!run.open) {
         run.timing = beginTiming(ClassKey(CommandClass::LabelRun));
         run.storedBytes = 0;
-        // The run's leading barrier: every earlier write of the range (a shader's, a transfer's, a
-        // color attachment's) lands before the stores of the run.
-        recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (open->hostReadOwed) {
+            recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+        } else {
+            recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
         CountBarriers(CommandClass::LabelRun);
         run.open = true;
         storeRuns.fetch_add(1, std::memory_order_relaxed);
@@ -2643,7 +2669,6 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         // A label says the work before it is done: the queued key stores (results of that work)
         // land ahead of every store of the run, and the pass a draw left open ends.
         if (!open->keyStores.empty()) recordKeyStores(true);
-        const bool passEndLast = open->renderPass.open && !open->renderPass.afterPass && open->renderPass.afterEnd.empty();
         if (open->renderPass.open) endOpenRenderPass(PassBreak::Label);
         const auto commands = open->commands;
         run.timing = beginTiming(ClassKey(CommandClass::LabelRun));
@@ -2652,14 +2677,9 @@ bool Recorder::closeStoreRun(bool atSubmit) {
             for (const auto& store : stores) ranges.emplace_back(store.address, store.End());
             NoteAccess(CommandClass::LabelRun, Access{{}, ranges, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
         }
-        // At Submit every result of the batch reaches the host before the stores (the title's
-        // pollers read results after the label); in place, later work sees the stores as well.
         std::uint32_t barriers = 2;
-        if (atSubmit) {
+        if (atSubmit || open->hostReadOwed) {
             recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
-        } else if (passEndLast && BarrierBatch() && Covers(PassEndBarrier, LabelLeadingBarrier)) {
-            CountMerged(CommandClass::LabelRun);
-            barriers = 1;
         } else {
             recordBarrier(commands, LabelLeadingBarrier.srcStage, LabelLeadingBarrier.dstStage, LabelLeadingBarrier.srcAccess, LabelLeadingBarrier.dstAccess);
         }
@@ -2720,10 +2740,12 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         if (atSubmit) {
             recordBarrier(commands, written, VK_PIPELINE_STAGE_HOST_BIT, writtenAccess, VK_ACCESS_HOST_READ_BIT);
             open->coveredAccess = 0;
+            open->coveredStages = 0;
             storeRunsAtSubmit.fetch_add(1, std::memory_order_relaxed);
         } else {
             recordBarrier(commands, written, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, writtenAccess, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             open->coveredAccess = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            open->coveredStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
             storeRunsForced.fetch_add(1, std::memory_order_relaxed);
         }
         CountBarriers(CommandClass::LabelRun, barriers);
@@ -2733,12 +2755,12 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         return atSubmit;
     }
     flushPendingStore();
-    // The run's stores are visible to the host and to everything recorded after them.
     recordBarrier(open->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
     CountBarriers(CommandClass::LabelRun);
     EndGpuTiming(run.timing, run.storedBytes);
     run.timing = NoTiming;
     open->coveredAccess = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    open->coveredStages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     run.open = false;
     run.buffer = VK_NULL_HANDLE;
     run.recorded.clear();
@@ -2902,8 +2924,8 @@ bool Recorder::BarrierBatch() {
     return MergeBarriers() && !RuntimeSwitches::Set(RuntimeSwitch::NoBarrierBatch);
 }
 
-bool Recorder::ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered) {
-    if (!BarrierBatch() || !OrderedByTrailing(covered, wanted)) return false;
+bool Recorder::ElideCovered(CommandClass which, const BarrierMask& wanted, VkAccessFlags covered, VkPipelineStageFlags coveredStages) {
+    if (!BarrierBatch() || !OrderedByTrailing(covered, coveredStages, wanted)) return false;
     CountMerged(which);
     return true;
 }
@@ -3509,6 +3531,7 @@ void Recorder::EndPassSamples() {
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
     Commands();
+    graphicsWritesPending = true;
     if (open->segmentActive) endSegment(*open);
     const bool counted = open->sampleActive;
     if (counted) {

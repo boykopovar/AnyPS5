@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "Recompiler.hpp"
 #include "ImageTableAbi.hpp"
 #include "VulkanTestDevice.hpp"
@@ -22,8 +23,10 @@ struct alignas(4096) GuestData {
 };
 
 alignas(256) std::array<std::array<std::uint32_t, 64>, 2> textures{};
+alignas(256) std::array<std::uint32_t, 64> storageTexture{};
 std::array<GuestData, 12> guest;
 constexpr std::array<std::uint32_t, 23> code{0xbf068002u, 0xbf850013u, 0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u, 0x7e200500u, 0x93109010u, 0xf4200406u, 0x20000004u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u, 0xbf800000u};
+constexpr std::array<std::uint32_t, 7> storeImageCode{0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x11111111u, 0xf0200108u, 0x00010200u, 0xbf810000u};
 
 std::array<std::uint32_t, 4> Buffer(const void* pointer, std::uint32_t stride, std::uint32_t records) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
@@ -84,6 +87,41 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         const auto expected = iteration % 6u == 0u ? 0xdeadbeefu : iteration % 4u < 2u ? textures[iteration % 2u][0] : 0u;
         Require(guest[iteration].output[0] == expected, "bindless resource selection or lifetime failed at " + std::to_string(iteration) + " value=" + std::to_string(guest[iteration].output[0]) + " expected=" + std::to_string(expected));
     }
+    if (!heap || !AgcDriver::Graphics::Recorder::DispatchOverlapEnabled()) return;
+    storageTexture.fill(0u);
+    const auto storageAddress = reinterpret_cast<std::uintptr_t>(storageTexture.data());
+    const std::array<std::uint32_t, 12> storageDescriptor{0u, 0u, 0u, 0u, static_cast<std::uint32_t>(storageAddress >> 8u), static_cast<std::uint32_t>((storageAddress >> 40u) & 0xffu) | (20u << 20u) | (3u << 30u), 7u, 0x90000facu, 0u, 0u, 0u, 0u};
+    const ShaderComputeStageInfo storeCompute{{1u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    const RecompileRequest storeRequest{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(storeImageCode.data()), storeImageCode, 0u, {}}, {32u, 0u, storageDescriptor, storeCompute, std::nullopt, std::nullopt, {}}, device.Target(), {0u, 0u, 0u, 128u}};
+    const auto storeShader = Recompile(storeRequest);
+    Require(std::ranges::any_of(storeShader.bindings, [](const DescriptorBinding& b) { return b.kind == DescriptorKind::StorageImage; }), "bindless overlap regression store shader has no storage image binding");
+    auto& overlapData = guest[1];
+    overlapData.output.fill(0xdeadbeefu);
+    const auto srtAddress = reinterpret_cast<std::uintptr_t>(overlapData.srt.data());
+    const std::array<std::uint32_t, 3> overlapUserData{static_cast<std::uint32_t>(srtAddress), static_cast<std::uint32_t>(srtAddress >> 32u), 1u};
+    const std::array overlapRegions{MemoryRegion{reinterpret_cast<std::uintptr_t>(&overlapData), std::as_bytes(std::span(&overlapData, 1u))}};
+    const ShaderComputeStageInfo overlapCompute{{threads, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    const RecompileRequest overlapRequest{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {32u, 0u, overlapUserData, overlapCompute, std::nullopt, std::nullopt, overlapRegions}, device.Target(), {0u, 0u, 0u, 128u}};
+    const auto bindlessShader = Recompile(overlapRequest);
+    Require(bindlessShader.bindlessHeap, "bindless overlap regression shader did not use the bindless heap");
+
+    AgcDriver::Graphics::Recorder::SetDispatchOrder(1u, false);
+    device.Dispatch(storeShader, 1u, 1u, 1u);
+    const auto afterStore = AgcDriver::Graphics::Recorder::OverlapCounts();
+    AgcDriver::Graphics::Recorder::SetDispatchOrder(1u, true);
+    device.Dispatch(bindlessShader, 1u, 1u, 1u);
+    const auto afterBindless = AgcDriver::Graphics::Recorder::OverlapCounts();
+    Require(afterBindless.overlapped == afterStore.overlapped, "bindless heap dispatch overlapped an open storage image write");
+    Require(afterBindless.deferred > afterStore.deferred, "bindless heap dispatch did not enter a deferred overlap run");
+
+    AgcDriver::Graphics::Recorder::SetDispatchOrder(1u, true);
+    device.Dispatch(storeShader, 1u, 1u, 1u);
+    const auto afterSecondStore = AgcDriver::Graphics::Recorder::OverlapCounts();
+    Require(afterSecondStore.overlapped == afterBindless.overlapped, "storage image write overlapped an open bindless heap dispatch");
+
+    device.SubmitRecorded(false);
+    device.WaitIdle();
+    Require(overlapData.output[0] == textures[1][0], "bindless heap dispatch after storage image write produced wrong output");
 }
 
 }
