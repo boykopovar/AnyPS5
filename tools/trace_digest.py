@@ -892,6 +892,51 @@ def markdown_intervals(result):
     return "\n".join(lines) + "\n"
 
 
+def positive_budget(value):
+    budget = float(value)
+    if not math.isfinite(budget) or not 0 < budget < 1e300:
+        raise argparse.ArgumentTypeError("frame budget must be positive and finite below 1e300")
+    return budget
+
+
+def hitch_runs(frames, budget, top):
+    runs = []
+    slow = 0
+    current = None
+    for _, begin, end, present in frames:
+        duration = (end - begin) / 1000
+        if duration <= budget:
+            current = None
+            continue
+        slow += 1
+        if current is None:
+            current = {"first": present, "at_ms": begin / 1000, "frames": 0, "excess_ms": 0, "peak_ms": 0}
+            runs.append(current)
+        current["last"] = present
+        current["frames"] += 1
+        current["peak_ms"] = max(current["peak_ms"], duration)
+        current["excess_ms"] += duration - budget
+    return {"over_budget": slow, "runs": len(runs),
+            "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
+
+
+def frame_diagnostics(trace, end, budget, top):
+    frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
+    if not frames:
+        raise ValueError("--budget-ms needs at least one positive frame interval")
+    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top)}
+
+
+def diagnostic_markdown(report):
+    lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             "Only retained slices are measured. Gaps do not establish idle time.", ""]
+    for run in report["hitches"]:
+        lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
+                     f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
+    return "\n".join(lines) + "\n"
+
+
 def nonnegative_integer(value):
     number = int(value)
     if number < 0:
@@ -912,8 +957,11 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame budget overruns")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
+    if options.budget_ms is not None and interval_input:
+        parser.error("--budget-ms requires an event trace")
     if options.summary and interval_input:
         parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
@@ -951,7 +999,12 @@ def main(arguments=None):
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
+        if options.budget_ms is not None:
+            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
+        if not options.json and "diagnostics" in result:
+            output += diagnostic_markdown(result["diagnostics"])
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
     sys.stdout.write(output)

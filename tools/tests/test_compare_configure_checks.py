@@ -35,6 +35,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(before,{p.name:(p.read_bytes(),p.stat().st_mtime_ns) for p in self.root.iterdir()})
         self.assertEqual(self.run_tool(a,a).returncode,0)
 
+    def test_ignores_build_settings_when_probes_match(self):
+        before, after = self.root / "before.txt", self.root / "after.txt"
+        probe = "//Have include stdint.h\nHAVE_STDINT_H:INTERNAL=1\n"
+        before.write_text(probe + "CMAKE_C_COMPILER:FILEPATH=/opt/gcc\nBUILD_TESTING:BOOL=ON\n", encoding="utf-8")
+        after.write_text(probe + "CMAKE_C_COMPILER:FILEPATH=/opt/clang\nBUILD_TESTING:BOOL=OFF\n", encoding="utf-8")
+        result = self.run_tool(before, after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"added": [], "removed": [], "changed": []})
+
     def test_empty_and_invalid_inputs(self):
         a,b=self.root/"a",self.root/"b"
         a.write_text("OPT:BOOL=ON\n",encoding="utf-8")

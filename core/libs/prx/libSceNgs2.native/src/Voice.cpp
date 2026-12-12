@@ -166,6 +166,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                 }
                 if (IsSampler()) {
                     Ngs2ReplaySampler(*this);
+                    pausedAfterDecode = false;
                     Ngs2ResetFilterHistory(*this);
                 }
                 if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {

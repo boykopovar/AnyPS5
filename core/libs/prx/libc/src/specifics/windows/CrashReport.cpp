@@ -68,7 +68,8 @@ constexpr std::uint64_t AbortReportExpired = UINT64_MAX;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 std::atomic<std::uint64_t> g_abortReportState{0};
 std::atomic<ULONGLONG> g_dumpDeadline{0};
-DWORD g_endDeadlineThread = 0;
+std::atomic<DWORD> g_endDeadlineThread{0};
+std::atomic<int> g_endDeadlineState{0};
 
 DWORD WINAPI EndAtDeadline(LPVOID) {
     for (;;) {
@@ -84,24 +85,44 @@ DWORD WINAPI EndAtDeadline(LPVOID) {
     return 0;
 }
 
-void InstallEndDeadline() {
+bool PinSelfModule() {
     HMODULE pinned = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                            reinterpret_cast<LPCWSTR>(&EndAtDeadline), &pinned)) return;
-    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &g_endDeadlineThread)) {
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              reinterpret_cast<LPCWSTR>(&PinSelfModule), &pinned) != 0;
+}
+
+void InstallEndDeadline() {
+    if (!PinSelfModule()) return;
+    DWORD threadId = 0;
+    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &threadId)) {
+        g_endDeadlineThread.store(threadId, std::memory_order_release);
         CloseHandle(watchdog);
     } else {
-        g_endDeadlineThread = 0;
+        g_endDeadlineThread.store(0, std::memory_order_release);
     }
 }
 
+void EnsureEndDeadline() {
+    int expected = 0;
+    if (g_endDeadlineState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        InstallEndDeadline();
+        g_endDeadlineState.store(2, std::memory_order_release);
+        return;
+    }
+    while (g_endDeadlineState.load(std::memory_order_acquire) == 1) SwitchToThread();
+}
+
 void ArmDumpDeadline() {
-    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return;
+    if (IsDebuggerPresent()) return;
+    EnsureEndDeadline();
+    if (g_endDeadlineThread.load(std::memory_order_acquire) == 0) return;
     g_dumpDeadline.store(GetTickCount64() + EndDeadlineMilliseconds);
 }
 
 bool BeginAbortReport() {
-    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return false;
+    if (IsDebuggerPresent()) return false;
+    EnsureEndDeadline();
+    if (g_endDeadlineThread.load(std::memory_order_acquire) == 0) return false;
     auto active = g_abortReportState.load();
     while (active != AbortReportExpired) {
         const auto next = active == 0 ? (std::uint64_t{GetTickCount()} << 32) | 1 : active + 1;
@@ -237,6 +258,7 @@ void InstallWatch() {
     // APS5_WATCH_ADDR=<absolute hex address> watches guest data that is mapped later: the page is
     // protected once it has been committed.
     if (const char* absolute = std::getenv("APS5_WATCH_ADDR")) {
+        if (!PinSelfModule()) return;
         g_watchAddress = std::strtoull(absolute, nullptr, 16);
         const auto page = g_watchAddress & ~static_cast<std::uintptr_t>(0xfff);
         CreateThread(nullptr, 0, [](void* parameter) -> DWORD {
@@ -256,6 +278,7 @@ void InstallWatch() {
     }
     const char* value = std::getenv("APS5_WATCH_WRITE");
     if (!value) return;
+    if (!PinSelfModule()) return;
     const auto elfAddress = std::strtoull(value, nullptr, 0);
     g_watchAddress = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + 0x10000 + elfAddress;
     g_watchPage = g_watchAddress & ~static_cast<std::uintptr_t>(0xfff);
@@ -719,7 +742,7 @@ void ReportAllThreads(ReportScratch& scratch) {
     std::size_t skippedCount = 0;
     if (Thread32First(snapshot, &entry)) {
         do {
-            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread) continue;
+            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread.load(std::memory_order_acquire)) continue;
             if (capturedCount >= sizeof(captured) / sizeof(captured[0])) {
                 ++skippedCount;
                 continue;
@@ -830,14 +853,35 @@ struct ExitReporter {
     }
 } g_exitReporter;
 
+struct InstalledHandlers {
+    PVOID vectored = nullptr;
+    bool abortInstalled = false;
+    void (*previousAbort)(int) = SIG_DFL;
+    _invalid_parameter_handler previousInvalidParameter = nullptr;
+
+    void Install() {
+        vectored = AddVectoredExceptionHandler(1, ReportCrash);
+        const auto abort = std::signal(SIGABRT, AbortSignalHandler);
+        abortInstalled = abort != SIG_ERR;
+        if (abortInstalled) previousAbort = abort;
+        previousInvalidParameter = _set_invalid_parameter_handler(InvalidParameterHandler);
+    }
+
+    ~InstalledHandlers() {
+        if (vectored != nullptr) RemoveVectoredExceptionHandler(vectored);
+        if (abortInstalled) {
+            const auto current = std::signal(SIGABRT, previousAbort);
+            if (current != AbortSignalHandler && current != SIG_ERR) std::signal(SIGABRT, current);
+        }
+        if (_get_invalid_parameter_handler() == InvalidParameterHandler) _set_invalid_parameter_handler(previousInvalidParameter);
+    }
+} g_installedHandlers;
+
 const bool g_crashReportInstalled = [] {
-    InstallEndDeadline();
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
-    AddVectoredExceptionHandler(1, ReportCrash);
-    std::signal(SIGABRT, AbortSignalHandler);
-    _set_invalid_parameter_handler(InvalidParameterHandler);
+    g_installedHandlers.Install();
     InstallWatch();
     if (const char* hang = std::getenv("APS5_HANG_DUMP_SECS")) {
         unsigned long long seconds = 0;
@@ -846,7 +890,7 @@ const bool g_crashReportInstalled = [] {
             const auto value = std::strtoull(hang, &end, 10);
             if (end && *end == 0) seconds = value;
         }
-        if (seconds > 0) CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(seconds)), 0, nullptr);
+        if (seconds > 0 && PinSelfModule()) CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(seconds)), 0, nullptr);
     }
     return true;
 }();

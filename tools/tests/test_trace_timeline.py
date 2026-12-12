@@ -53,6 +53,24 @@ class TimelineTests(unittest.TestCase):
         durations = sorted(slice_["dur"] for slice_ in slices)
         self.assertEqual(durations, [1000, 2000, 3000])
 
+    def test_cli_ranks_clipped_durations_before_applying_the_slice_cap(self):
+        path = Path(self.tmp.name) / "capture.json"
+        capture = document([
+            complete(1, "ends at start", 0, 10000),
+            complete(1, "crosses start", 0, 11000),
+            complete(2, "inside", 12000, 4000),
+            complete(1, "crosses end", 18000, 12000),
+            complete(2, "starts at end", 20000, 10000),
+        ])
+        path.write_text(json.dumps(capture), encoding="utf-8")
+
+        status = trace_timeline.main([str(path), "--from-ms", "10", "--to-ms", "20", "--max-slices", "1"])
+        self.assertEqual(status, 0)
+        page = path.with_suffix(".html").read_text(encoding="utf-8")
+        self.assertIn("inside (4.000 ms), tid 2", page)
+        self.assertEqual(page.count("<rect "), 1)
+        self.assertIn("2 shorter slices left out by --max-slices", page)
+
     def test_cli_saves_trace_labels_with_invalid_svg_characters(self):
         path = Path(self.tmp.name) / "capture.json"
         capture = document([complete(1, "driver\u0000\ufffe", 0, 1)])
