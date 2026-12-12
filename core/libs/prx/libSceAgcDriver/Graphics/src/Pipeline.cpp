@@ -2231,6 +2231,10 @@ bool DefersPipelineBuild(std::span<const CompiledShader> shaders) {
     return words >= threshold;
 }
 
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    return DefersPipelineBuild(shaders) && !(DepthStencilWrites(state) && SampleMaskAfterEarlyTests(context, state, shaders));
+}
+
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {
     if (storeHash != nullptr) *storeHash = 0;
     const bool disabled = pipelineCacheDisabled();

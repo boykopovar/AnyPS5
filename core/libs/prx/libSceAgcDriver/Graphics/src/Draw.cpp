@@ -2099,6 +2099,7 @@ struct DrawPlan {
     bool candidate = false;
     bool keyed = false;
     const ResourceCache::Key* contentKey = nullptr;
+    RenderOverride renderOverride;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2124,6 +2125,19 @@ bool KeyForDevice(const std::vector<std::uint32_t>& key, VkDevice device) {
     return key.size() >= 3 && key[0] == 0xffffffffu && key[1] == static_cast<std::uint32_t>(handle) && key[2] == static_cast<std::uint32_t>(handle >> 32u);
 }
 
+void applyRenderOverride(State& state, const RenderOverride& renderOverride) {
+    if (renderOverride.disableCull) state.cullMode = VK_CULL_MODE_NONE;
+    if (renderOverride.disableDepthTest) state.depthTest = false;
+    if (renderOverride.forceDepthWrite) state.depthWrite = true;
+    if (renderOverride.disableBlend) {
+        for (auto& blend : state.blends) blend.blendEnable = VK_FALSE;
+    }
+}
+
+bool sameDrawOverride(const RenderOverride& left, const RenderOverride& right) {
+    return left.disableCull == right.disableCull && left.disableDepthTest == right.disableDepthTest && left.forceDepthWrite == right.forceDepthWrite && left.disableBlend == right.disableBlend;
+}
+
 void planVertexInput(const Context& context, std::span<const CompiledShader> shaders, VertexInputLayout& built, std::shared_ptr<const VertexInputLayout>& retained) {
     const auto& attributes = shaders.front().program->vertexAttributes;
     if (attributes.empty()) return;
@@ -2133,6 +2147,7 @@ void planVertexInput(const Context& context, std::span<const CompiledShader> sha
 
 DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe* recipe, DrawOutcome& outcome, DrawTimer& timer, const std::vector<std::uint32_t>* earlyKey = nullptr, ResourceCache::Key* scratchKey = nullptr, bool deferKey = false) {
     DrawPlan plan;
+    plan.renderOverride = CurrentRenderOverride();
     APS5_LOG_OUT_DEBUG("Draw indices=%u instances=%u indexSize=%u flags=%u indexAddress=0x%llx", draw.indexCount, draw.instanceCount, draw.indexSize, draw.flags, static_cast<unsigned long long>(draw.indexAddress));
     APS5_LOG_OUT_DEBUG("State colorTarget=%u render=%ux%u colorAddress=0x%llx colorBytes=%llu colorExtent=%ux%u", state.hasColorTarget ? 1u : 0u, state.renderExtent.width, state.renderExtent.height, static_cast<unsigned long long>(state.color.address), static_cast<unsigned long long>(state.color.bytes), state.color.extent.width, state.color.extent.height);
     APS5_LOG_OUT_DEBUG("Viewport x=%f y=%f w=%f h=%f minDepth=%f maxDepth=%f", state.viewport.x, state.viewport.y, state.viewport.width, state.viewport.height, state.viewport.minDepth, state.viewport.maxDepth);
@@ -2202,7 +2217,13 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     ValidateViewport(context, state.viewport);
     for (const auto& viewport : state.extraViewports) ValidateViewport(context, viewport);
     ValidateDepthBounds(context, state);
-    ValidateSampleMask(context, state, shaders);
+    if (plan.renderOverride.ChangesDrawState()) {
+        auto overridden = state;
+        applyRenderOverride(overridden, plan.renderOverride);
+        ValidateSampleMask(context, overridden, shaders);
+    } else {
+        ValidateSampleMask(context, state, shaders);
+    }
     ValidateLeadingSamples(state, shaders);
     timer.phase(PhaseValidate);
     const auto layoutStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2291,7 +2312,7 @@ const PreparedDraw* preparedFor(const Context& context, const PreparedDraw* prep
 
 const DrawPlan& takePlan(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const PreparedDraw* prepared, std::optional<DrawPlan>& inlinePlan, DrawOutcome& outcome, DrawTimer& timer) {
     auto& counters = preparedDrawCounters();
-    if (prepared != nullptr && prepared->plan.has_value()) {
+    if (prepared != nullptr && prepared->plan.has_value() && sameDrawOverride(prepared->plan->renderOverride, CurrentRenderOverride())) {
         counters.used.Add();
         static const bool verifyKey = std::getenv("APS5_VERIFY_EARLY_DRAW_KEY") != nullptr;
         if (verifyKey && prepared->plan->contentKey != nullptr) Require(*prepared->plan->contentKey == drawContentKey(context, state, draw, shaders), "the draw resource key made before the commit differs from the commit's");
@@ -5314,17 +5335,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
     }
-    const auto renderOverride = CurrentRenderOverride();
+    const auto& renderOverride = plan.renderOverride;
     const State& baseState = masked.has_value() ? *masked : state;
     std::optional<State> overriddenState;
     const State* pipelineSource = &baseState;
     if (renderOverride.ChangesDrawState()) {
         overriddenState = baseState;
-        if (renderOverride.disableCull) overriddenState->cullMode = VK_CULL_MODE_NONE;
-        if (renderOverride.disableDepthTest) overriddenState->depthTest = false;
-        if (renderOverride.disableBlend) {
-            for (auto& blend : overriddenState->blends) blend.blendEnable = VK_FALSE;
-        }
+        applyRenderOverride(*overriddenState, renderOverride);
         pipelineSource = &*overriddenState;
     }
     const State& pipelineState = *pipelineSource;
@@ -5358,7 +5375,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             noteShapeMemoVerified(true);
         }
         const bool repeated = pipeline != nullptr;
-        if (!repeated && DefersPipelineBuild(shaders)) {
+        if (!repeated && DefersDrawPipelineBuild(context, pipelineState, shaders)) {
             pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
                 report(" pipeline building in the background");
@@ -5392,7 +5409,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
-    if (SampleMaskAfterEarlyTests(context, state, shaders) && DepthStencilWrites(state)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, QuadPixelMask(state)};
+    if (SampleMaskAfterEarlyTests(context, pipelineState, shaders) && DepthStencilWrites(pipelineState)) prepared.maskedDepth = MaskedDepth{DepthSurfaceMaskedTarget(context, *state.depth), state.renderExtent, QuadPixelMask(state)};
     timer.phase(PhasePipeline);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline created");
     if (VerifyDrawPlan()) requireDrawPlanAfterRecordWork(context, state, draw, shaders, plan, planSource);
