@@ -164,6 +164,33 @@ static void CheckPlainScanResults() {
 #endif
 }
 
+static void CheckPercentAndLiteralAtEnd() {
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        int value = -7;
+        int count = -7;
+        Require(scan("", "x%d", &value) == 0 && value == -7);
+        Require(scan("", "x") == 0);
+        Require(scan("%", "%%%d", &value) == 0 && value == -7);
+        Require(scan(" %", "%%%d", &value) == 0 && value == -7);
+        Require(scan("", "%5%%d", &value) == EOF);
+        Require(scan(" ", "%3%") == EOF);
+        for (const char* format : {"%5%%d", "%*%%d", "%l%%d", "%*5%%d"}) {
+            value = -7;
+            Require(scan("%5", format, &value) == 1 && value == 5);
+        }
+        value = -7;
+        Require(scan("", "%n%d", &count, &value) == 0 && count == 0 && value == -7);
+        count = -7;
+        Require(scan("%", "%%%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("x", "x%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("", "x%n%d", &count, &value) == 0 && count == -7);
+        Require(scan("", "%d", &value) == EOF && scan("  ", "%d", &value) == EOF);
+    }
+}
+
 static void CheckFloatingScanRange() {
     const auto scan = [](const std::string& input) {
         double value = 0.0;
@@ -194,6 +221,59 @@ static void CheckDanglingExponentMantissa() {
     for (const Case test : {Case{"1e5", 0, 0, 0}, Case{"1e+5", 0, 0, 0}, Case{"e5", 0, 0, 0}, Case{".e1", 0, 0, 0}, Case{".", 0, 0, 0}, Case{"15", 0, 0, 0}, Case{"0x1p3", 0, 0, 0}, Case{"1e", 1, 0, 0}}) {
         std::size_t span = 77;
         Require(LibcDetail::DanglingExponentMantissa(test.field, test.width, span) == 0 && span == 77);
+    }
+}
+
+static void CheckNanSequenceScan() {
+    struct Case {
+        const char* input;
+        const char* format;
+        int result;
+        int consumed;
+        char next;
+    };
+    const Case cases[]{{"nan(12)", "%lf%n%c", 1, 7, '?'}, {"-nan(1)", "%lf%n%c", 1, 7, '?'}, {"+nan()", "%lf%n%c", 1, 6, '?'}, {"nAn(Z9)z", "%lf%n%c", 2, 7, 'z'},
+        {"  nan(1)", "%lf%n%c", 1, 8, '?'}, {"nan(12)", "%7lf%n%c", 1, 7, '?'}, {"nan(12)", "%3lf%n%c", 2, 3, '('}, {"-nan(1)", "%4lf%n%c", 2, 4, '('},
+        {"nan(12)", "%6lf%n%c", 0, -7, '?'}, {"nan(a.b)", "%lf%n%c", 0, -7, '?'}, {"nan(", "%lf%n%c", 0, -7, '?'}, {"nan(12", "%lf%n%c", 0, -7, '?'},
+        {"nan(1 2)", "%lf%n%c", 0, -7, '?'}};
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        for (const Case& test : cases) {
+            double value = 1.0;
+            int consumed = -7;
+            char next = '?';
+            const int result = scan(test.input, test.format, &value, &consumed, &next);
+            const bool stored = test.result > 0 ? std::bit_cast<std::uint64_t>(value) == 0x7ff8000000000000ull : value == 1.0;
+            if (result != test.result || consumed != test.consumed || next != test.next || !stored) {
+                std::fprintf(stderr, "sscanf(\"%s\", \"%s\"): result %d, count %d, next %c; expected %d, %d, %c\n", test.input, test.format, result, consumed, next, test.result, test.consumed, test.next);
+                Require(false);
+            }
+        }
+        float single = 0;
+        int consumed = -7;
+        char next = '?';
+        Require(scan("nan(12)x", "%f%n%c", &single, &consumed, &next) == 2 && std::bit_cast<std::uint32_t>(single) == 0x7fc00000u && consumed == 7 && next == 'x');
+        consumed = -7;
+        Require(scan("nan(12)", "%*lf%n", &consumed) == 0 && consumed == 7);
+        consumed = -7;
+        Require(scan("nan(", "%*lf%n", &consumed) == 0 && consumed == -7);
+        double value = 0;
+        int number = 0;
+        consumed = -7;
+        Require(scan("nan(12) 5", "%lf%d%n", &value, &number, &consumed) == 2 && number == 5 && consumed == 9);
+    }
+    for (const Scanner scan : {Scanner{sscanf_s_nid_postfix}, Scanner{ScanListS}}) {
+        unsigned char extended[16];
+        std::memset(extended, 0x55, sizeof(extended));
+        int consumed = -7;
+        Require(scan("-nan(ab)", "%Lf%n", extended, &consumed) == 1 && consumed == 8);
+        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+        Require(std::memcmp(extended, quiet, sizeof(quiet)) == 0 && std::all_of(extended + 10, extended + 16, [](unsigned char byte) { return byte == 0x55; }));
+        float single = 1.0f;
+        consumed = -7;
+        Require(scan("nan(a.b)", "%f%n", &single, &consumed) == 0 && single == 1.0f && consumed == -7);
+        double value = 1.0;
+        Require(scan("nan(12)", "%6lf%n", &value, &consumed) == 0 && value == 1.0 && consumed == -7);
     }
 }
 
@@ -730,6 +810,16 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
     Require(FormatList(buffer, sizeof(buffer), "%2$d %d %ls|%*5$d|%1$d", 1, 2, 3, u"x", 4) == 12 && std::strcmp(buffer, "2 3 x|   4|1") == 0);
     Require(FormatList(buffer, sizeof(buffer), "[%*3$d]%ls", 5, u"", 3) == 5 && std::strcmp(buffer, "[  5]") == 0);
     Require(FormatList(buffer, sizeof(buffer), "%100$d %2$d%1$ls", u"", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 4 && std::strcmp(buffer, "99 1") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%3$d", 1, 2, 3) == 1 && std::strcmp(buffer, "3") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%1$d %3$d", 1, 2, 3) == 3 && std::strcmp(buffer, "1 3") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%0$d", 1) == 3 && std::strcmp(buffer, "%$d") == 0);
+    Require(FormatList(buffer, sizeof(buffer), "%99$d", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 2 && std::strcmp(buffer, "99") == 0);
+    Require(FormatList(buffer, sizeof(buffer), "%1$d %100$d", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 5 && std::strcmp(buffer, "1 100") == 0);
+    Require(sprintf_nid_postfix(buffer, "%2$s", 1, "x") == 1 && std::strcmp(buffer, "x") == 0);
+    Require(printf_nid_postfix("%2$d\n", 1, 2) == 2 && PrintList("%3$d\n", 1, 2, 3) == 2 && fprintf_nid_postfix(&_Stdout_nid_postfix, "%1$d %3$d\n", 1, 2, 3) == 4);
+#if defined(__GLIBC__)
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%2$d %1$d %d", 1, 2) == 5 && std::strcmp(buffer, "2 1 1") == 0);
+#endif
     char expected[1024];
     std::snprintf(expected, sizeof(expected), "%#08x %.3e %a %g %llx", 42u, 1.25, 1.25, 1.25,
         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(buffer)));
@@ -1183,6 +1273,8 @@ static void CheckAllocatingFormat() {
     int count = -1;
     Require(asprintf_nid_postfix(&allocated, counting, "hey", &count) == 3 && count == 3 && std::strcmp(allocated, "hey") == 0);
     free_nid_postfix(allocated);
+    Require(asprintf_nid_postfix(&allocated, "%2$d", 1, 2) == 1 && std::strcmp(allocated, "2") == 0);
+    free_nid_postfix(allocated);
 
 }
 
@@ -1357,8 +1449,10 @@ int main(int argc, char** argv) {
     CheckPositionalUnknownConversion();
     CheckDanglingExponentMantissa();
     CheckDanglingExponentScan();
+    CheckNanSequenceScan();
     CheckSecureCountBeforeInputFailure();
     CheckFloatingScanRange();
+    CheckPercentAndLiteralAtEnd();
     CheckScanIgnoredLengths();
     CheckPlainScanResults();
     CheckSizeLimits();

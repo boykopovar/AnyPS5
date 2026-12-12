@@ -21,6 +21,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+#include <string_view>
 #ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -28,7 +29,7 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/resource.h>
 #endif
 #endif
@@ -52,6 +53,18 @@ void RequireInvalidArgument(TAction action, std::source_location location = std:
 }
 
 template <typename TAction>
+void RequireFaultPreservingErrno(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, location);
+}
+
+template <typename TAction>
 void RequireInvalidArgumentPreservingErrno(TAction action, std::source_location location = std::source_location::current()) {
     errno = 71;
     RequireInvalidArgument(action, location);
@@ -59,10 +72,14 @@ void RequireInvalidArgumentPreservingErrno(TAction action, std::source_location 
 }
 
 long PeakKilobytes() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
+#ifdef __APPLE__
+    return usage.ru_maxrss / 1024;
+#else
     return usage.ru_maxrss;
+#endif
 #else
     return 0;
 #endif
@@ -222,8 +239,8 @@ void TestAsn1ValuesBounds() {
     {
         auto* const unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
         auto* const unmappedData = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
-        RequireInvalidArgumentPreservingErrno([&] { ASN1_STRING_set_nid_postfix(unmapped, "abc", 3); });
-        RequireInvalidArgumentPreservingErrno([&] { ASN1_INTEGER_set_nid_postfix(unmapped, 42); });
+        RequireFaultPreservingErrno([&] { ASN1_STRING_set_nid_postfix(unmapped, "abc", 3); });
+        RequireFaultPreservingErrno([&] { ASN1_INTEGER_set_nid_postfix(unmapped, 42); });
         Asn1String badString{4, 4, unmappedData, 0};
         RequireInvalidArgumentPreservingErrno([&] { ASN1_STRING_set_nid_postfix(&badString, "abc", 3); });
         Require(badString.data == unmappedData && badString.length == 4);
@@ -237,7 +254,7 @@ void TestAsn1ValuesBounds() {
         const long rssBefore = PeakKilobytes();
         Asn1String hugeCmpA{0x7fffffff, 4, unmappedData, 0};
         Asn1String hugeCmpB{0x7fffffff, 4, unmappedData, 0};
-        RequireInvalidArgumentPreservingErrno([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&hugeCmpA, &hugeCmpB); });
+        RequireFaultPreservingErrno([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&hugeCmpA, &hugeCmpB); });
         auto* hugeInt = static_cast<Asn1String*>(malloc_nid_postfix(sizeof(Asn1String)));
         Require(hugeInt != nullptr);
         *hugeInt = {0x7fffffff, 2, unmappedData, 0};

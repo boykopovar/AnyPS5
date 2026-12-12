@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -754,7 +755,15 @@ int main(int argc, char** argv) {
     Require(*reinterpret_cast<void**>(transfer + 40) == &user && *reinterpret_cast<std::uint8_t**>(transfer + 48) == buffer, "user data or buffer not filled");
     Require(sceUsbdCancelTransfer(reinterpret_cast<UsbdTransfer*>(transfer)) == static_cast<std::int32_t>(0x80240005), "cancelling an unsubmitted transfer did not report not found");
     Require(sceUsbdSubmitTransfer(nullptr) == invalidArgument, "null transfer submitted");
+    Require(sceUsbdCancelTransfer(nullptr) == invalidArgument, "null transfer cancelled");
     Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transfer)) == invalidArgument, "transfer without a handle submitted");
+    errno = 71;
+    Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(0x10)) == invalidArgument && errno == 71, "an unreadable transfer was submitted");
+    std::uint8_t* const transferTail = page + GuardedPageSize() - offsetof(UsbdTransfer, numIsoPackets);
+    void* const tailHandle = &foreign;
+    std::memset(transferTail, 0, offsetof(UsbdTransfer, numIsoPackets));
+    std::memcpy(transferTail + offsetof(UsbdTransfer, deviceHandle), &tailHandle, sizeof(tailHandle));
+    Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transferTail)) == invalidArgument && errno == 71, "a transfer running into a guard page was submitted");
     sceUsbdFillInterruptTransfer(reinterpret_cast<UsbdTransfer*>(transfer), &foreign, 0x81, buffer, 8, reinterpret_cast<UsbdTransferCallback>(&Require), &user, 250);
 
     Require(Throws([&] { sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transfer)); }), "submitting on a handle that was never opened did not throw");

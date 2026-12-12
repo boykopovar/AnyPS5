@@ -13,7 +13,7 @@ namespace {
 constexpr int InvalidPacket = static_cast<int>(0x8a6c000cu);
 
 bool ReadCondExecPacket(const std::uint32_t* cmd, std::array<std::uint32_t, 5>& words) {
-    if (cmd == nullptr || (reinterpret_cast<std::uintptr_t>(cmd) & 3u) != 0) {
+    if (cmd == nullptr) {
         return false;
     }
     const int savedErrno = errno;

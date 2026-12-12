@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/WaitMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -355,7 +356,10 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 if (takeLabel(localDevice->PendingLabel(awaited, awaitedBytes, received, &refusal), refusal, false, false)) return;
             }
 
-            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) localDevice->SubmitRecorded(false);
+            if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
+                localDevice->SubmitRecorded(false);
+            }
         }
     }
 
@@ -427,11 +431,13 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 pollRefused(refusal);
             }
             if (localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
                 localDevice->SubmitRecorded(false);
                 submitted = true;
             }
         }
         if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
+            const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
             localDevice->SubmitRecorded(false);
             submitted = true;
         }
@@ -535,6 +541,20 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 const std::uint64_t current = Pm4::LoadLabel(awaited, awaitedBytes);
                 WriteLogLine(stderr, "[gpu] queue 0x%x WAIT_REG_MEM%s%s at 0x%llx timed out after %dms (function %u ref 0x%llx mask 0x%llx value 0x%llx)\n", queue, wide ? "_64" : "", requireMemory ? " (landing)" : "",
                              static_cast<unsigned long long>(awaited), waitTimeoutMs(), packet[1] & 7u, static_cast<unsigned long long>(reference), static_cast<unsigned long long>(mask), static_cast<unsigned long long>(current));
+                if (const auto* writers = TracedLabelWriters()) {
+                    for (std::size_t offset = 0; offset < awaitedBytes; offset += sizeof(std::uint32_t)) {
+                        const auto address = awaited + offset;
+                        if (const auto writer = writers->Find(address)) {
+                            const auto age = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - writer->time).count();
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: last recorded writer queue 0x%x value 0x%x %.1f ms ago\n", static_cast<unsigned long long>(address), writer->queue, writer->value, age);
+                        } else {
+                            std::fprintf(stderr, "[frame-waits] label 0x%llx: no recorded writer\n", static_cast<unsigned long long>(address));
+                        }
+                    }
+                    if (const auto evictions = writers->Evictions(); evictions != 0) {
+                        std::fprintf(stderr, "[frame-waits] label writer table evicted %llu older writers\n", static_cast<unsigned long long>(evictions));
+                    }
+                }
                 const auto address = awaited;
                 {
                     std::lock_guard historyLock(writeHistoryMutex());
