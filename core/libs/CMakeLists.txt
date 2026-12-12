@@ -1142,6 +1142,10 @@ if(BUILD_TESTING)
         set_tests_properties(windows_crash_text PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "faulting[^~]*FATAL: unhandled exception 0xc0000005[^~]*  \\[r12\\] \"allocation failed in the heap\"[\r\n]+  \\[r13\\] u\"LowLevelFatalError \\[File:Unknown\\] \\[Line: 42\\] Out of memory\"[\r\n]+  \\[r14\\] \"PAGE END\"[.][.][.]"
             FAIL_REGULAR_EXPRESSION "\\[rbx\\] u?\"|did not fault")
+        add_test(NAME windows_crash_in_page COMMAND windows_crash_text_tests $<TARGET_FILE:libc> in-page)
+        set_tests_properties(windows_crash_in_page PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc0000006[^~]*read of 0x0000000000010000[^~]*in-page status 0xc000007f"
+            FAIL_REGULAR_EXPRESSION "in-page exception returned")
         add_test_executable(windows_integer_overflow_report_tests tests/WindowsIntegerOverflowReport.cpp)
         add_dependencies(windows_integer_overflow_report_tests libc)
         configure_host_test_executable(windows_integer_overflow_report_tests)
