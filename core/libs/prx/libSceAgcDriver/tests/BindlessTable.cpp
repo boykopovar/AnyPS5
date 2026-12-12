@@ -595,6 +595,8 @@ void gpuTests(const Device& device) {
     Fixture fixture(device, Records, Missing, 1u << 16u, 0u, BindlessTable::DefaultRingCapacity, Records + 3u);
     const auto& context = fixture.context;
     auto& table = *fixture.table;
+    std::array<std::shared_ptr<Buffer>, 4> results;
+    for (auto& result : results) result = std::make_shared<Buffer>(context, Threads * 4u, AddressUsage);
     Recorder recorder(context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -618,8 +620,6 @@ void gpuTests(const Device& device) {
     fixture.order[14] = updated + 1u;
     std::memcpy(fixture.indices->Bytes().data(), fixture.order.data(), fixture.order.size() * 4u);
     const auto lateSlot = fixture.table->Heap().AllocateImage(DescriptorHeap::Array::SampledImages, fixture.images->View(3u), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    std::array<std::shared_ptr<Buffer>, 4> results;
-    for (auto& result : results) result = std::make_shared<Buffer>(context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x111u), Groups);
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated + 1u], 0x42u, 0u, 0u}) == DeviceImageKeys::Insertion::Updated, "updating a bindless entry inserted it");
@@ -729,6 +729,10 @@ void discardTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     Fixture fixture(device, Records, Missing, 1u << 10u);
     auto& table = *fixture.table;
+    auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    std::array<std::shared_ptr<Buffer>, 2> discarded;
+    for (auto& buffer : discarded) buffer = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -737,7 +741,6 @@ void discardTests(const Device& device) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
     }
-    auto initial = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *initial, 0x775u), Groups);
     recorder.OweHostRead();
@@ -752,10 +755,9 @@ void discardTests(const Device& device) {
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
             "the discard fixture did not update a published key");
-    for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
-        auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+    for (const auto& output : discarded) {
         table.Publish(recorder);
-        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
+        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *output, 0x777u), Groups);
         Recorder::FailNextSubmitsForTest(1u);
         bool failed = false;
         try {
@@ -766,7 +768,6 @@ void discardTests(const Device& device) {
         Recorder::FailNextSubmitsForTest(0u);
         Require(failed, "the injected submit failure did not fail the batch");
     }
-    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);
     recorder.OweHostRead();
@@ -791,6 +792,7 @@ void dedupTests(const Device& device) {
     Fixture fixture(device, Records, Missing, 1u << 10u, 0u, Ring);
     auto& table = *fixture.table;
     Require(table.RingCapacity() == Ring && table.SeenSlots() >= 64u, "the miss ring capacity was not taken from the constructor");
+    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -807,7 +809,6 @@ void dedupTests(const Device& device) {
         }
     }
     Require(missing.size() > 2u * Ring, "the test's index list touches too few missing records: " + std::to_string(missing.size()));
-    auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     const auto batch = [&](std::uint32_t pc) {
         const auto before = table.Totals();
         table.Publish(recorder);
