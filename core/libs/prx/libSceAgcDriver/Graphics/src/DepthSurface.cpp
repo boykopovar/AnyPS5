@@ -23,6 +23,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/DepthToStorage_spv.h"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaDescriptorFormat.hpp"
@@ -4117,13 +4118,16 @@ void forgetHtileReads(std::uint64_t address, std::size_t bytes) {
     forgetOverlapping(untrackedHtileScans(), address, bytes);
 }
 
+bool overlapsDepthGuard(std::uint64_t address, std::uint64_t bytes) {
+    if (!anyDepthGuard().load(std::memory_order_acquire) || !mayOverlapDepthGuard(address, bytes)) return false;
+    std::shared_lock lock(depthGuardMutex());
+    return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && address < range.address + range.bytes && range.address < address + bytes; });
+}
+
 bool RoutesToNativeDepthOwner(const DepthTarget& target) {
     if (target.samples != 1u) return true;
-    if (target.htileAddress == 0 || !anyDepthGuard().load(std::memory_order_acquire)) return false;
-    const auto bytes = static_cast<std::uint64_t>(HtileMetadataBytes(target.extent));
-    if (!mayOverlapDepthGuard(target.htileAddress, bytes)) return false;
-    std::shared_lock lock(depthGuardMutex());
-    return std::ranges::any_of(depthGuards(), [&](const auto& range) { return range.active->load(std::memory_order_acquire) && target.htileAddress < range.address + range.bytes && range.address < target.htileAddress + bytes; });
+    if (target.htileAddress == 0) return false;
+    return overlapsDepthGuard(target.htileAddress, static_cast<std::uint64_t>(HtileMetadataBytes(target.extent)));
 }
 
 std::optional<std::uint32_t> htileAfterPendingFills(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
@@ -4177,23 +4181,178 @@ std::vector<HtileMaskWrite>& htileMasks() {
     return *masks;
 }
 
-std::optional<std::pair<VkImageAspectFlags, std::uint32_t>> htileAfterMaskClear(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
-    const auto newest = recorder.NewestWriteNote(target.htileAddress, bytes);
-    if (newest == 0) return std::nullopt;
-    std::optional<HtileMaskClear> clear;
+struct HiZPatchCounters {
+    std::atomic<std::uint64_t> matched{0};
+    std::atomic<std::uint64_t> wholeWord{0};
+    std::atomic<std::uint64_t> skipped{0};
+    std::atomic<std::uint64_t> fromFill{0};
+    std::atomic<std::uint64_t> fromMask{0};
+    std::atomic<std::uint64_t> fromCurrent{0};
+    std::atomic<std::uint64_t> noPending{0};
+    std::atomic<std::uint64_t> unknown{0};
+    std::atomic<std::uint64_t> registered{0};
+    std::atomic<std::uint64_t> taken{0};
+    std::atomic<std::uint64_t> kept{0};
+    std::atomic<std::uint64_t> switchedOff{0};
+    std::atomic<std::uint64_t> bindNone{0};
+    std::atomic<std::uint64_t> bindUncovered{0};
+    std::atomic<std::uint64_t> bindNewer{0};
+    std::atomic<std::uint64_t> bindUnexpressed{0};
+    std::atomic<std::uint64_t> bindStoreRefused{0};
+    std::atomic<std::uint64_t> bindSwitchedOff{0};
+    std::atomic<std::uint64_t> bindSettled{0};
+    std::atomic<std::uint64_t> bindNative{0};
+    std::atomic<std::uint32_t> bindExamples{0};
+    std::atomic<std::int64_t> lastReport{0};
+    struct Range {
+        std::uint64_t address = 0;
+        std::size_t bytes = 0;
+        std::uint64_t patches = 0;
+    };
+    std::mutex rangesMutex;
+    std::vector<Range> ranges;
+};
+
+bool profileHtile() {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    return profile;
+}
+
+HiZPatchCounters& hiZPatchCounters() {
+    static HiZPatchCounters counters;
+    return counters;
+}
+
+void reportHiZPatches() {
+    if (!profileHtile()) return;
+    auto& counters = hiZPatchCounters();
+    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    auto last = counters.lastReport.load(std::memory_order_relaxed);
+    if (nowMs - last < 10000 || !counters.lastReport.compare_exchange_strong(last, nowMs)) return;
+    const auto count = [](const std::atomic<std::uint64_t>& value) { return static_cast<unsigned long long>(value.load(std::memory_order_relaxed)); };
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patches (cumulative): %llu matched (%llu whole-word, %llu keep-low-12), %llu skipped as no-ops over native depth; before-state known from a pending fill %llu, from a pending mask clear %llu, from current memory with no write pending %llu; unknown: %llu no pending write (memory guarded or unreadable), %llu other pending writes; %llu after-states registered on the patch's write, %llu depth binds took one instead of reading the HTILE (%llu of them found it not cleared); %llu patches left to the bind's read with APS5_NO_HTILE_HIZ_AFTER_STATE set\n", count(counters.matched), count(counters.wholeWord), count(counters.matched) - count(counters.wholeWord), count(counters.skipped), count(counters.fromFill), count(counters.fromMask), count(counters.fromCurrent), count(counters.noPending), count(counters.unknown), count(counters.registered), count(counters.taken), count(counters.kept), count(counters.switchedOff));
+    std::string ranges;
     {
-        std::lock_guard lock(htileMasksMutex());
-        for (const auto& write : htileMasks()) {
-            if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= target.htileAddress && write.clear.address + write.clear.bytes >= target.htileAddress + bytes) clear = write.clear;
+        std::lock_guard lock(counters.rangesMutex);
+        for (const auto& range : counters.ranges) {
+            char text[96];
+            std::snprintf(text, sizeof(text), "%s0x%llx+0x%zx x%llu", ranges.empty() ? "" : ", ", static_cast<unsigned long long>(range.address), range.bytes, static_cast<unsigned long long>(range.patches));
+            ranges += text;
         }
     }
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-states at depth binds (cumulative): reads of the HTILE with a write pending: %llu with no Hi-Z after-state over it, %llu whose registered range does not cover the bind's HTILE, %llu after a newer write over it, %llu not expressible for the target, %llu whose GPU store was refused, %llu not taken because APS5_NO_HTILE_HIZ_AFTER_STATE is set, %llu after every write over it had finished on the GPU; %llu binds routed to a native depth owner with one registered and a write pending; patches per range: %s\n", count(counters.bindNone), count(counters.bindUncovered), count(counters.bindNewer), count(counters.bindUnexpressed), count(counters.bindStoreRefused), count(counters.bindSwitchedOff), count(counters.bindSettled), count(counters.bindNative), ranges.empty() ? "none" : ranges.c_str());
+}
+
+void noteHiZPatchRange(const HtileClearedHiZPatch& patch) {
+    auto& counters = hiZPatchCounters();
+    std::lock_guard lock(counters.rangesMutex);
+    const auto found = std::ranges::find_if(counters.ranges, [&](const auto& range) { return range.address == patch.address && range.bytes == patch.bytes; });
+    if (found != counters.ranges.end()) {
+        ++found->patches;
+        return;
+    }
+    constexpr std::size_t KeptRanges = 16;
+    if (counters.ranges.size() >= KeptRanges) return;
+    counters.ranges.push_back({patch.address, patch.bytes, 1u});
+    if (profileHtile()) AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z patch range %zu: 0x%llx+0x%zx (%s, value 0x%08x)\n", counters.ranges.size(), static_cast<unsigned long long>(patch.address), patch.bytes, patch.keepLow12 ? "keep-low-12" : "whole-word", patch.value);
+}
+
+std::optional<HtileMaskWrite> hiZMaskOver(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    std::optional<HtileMaskWrite> found;
+    std::lock_guard lock(htileMasksMutex());
+    for (const auto& write : htileMasks()) {
+        if (write.recorderId == recorder.Id() && write.clear.fromHiZPatch && write.clear.address < address + bytes && address < write.clear.address + write.clear.bytes) found = write;
+    }
+    return found;
+}
+
+void exampleHiZBind(const char* reason, const DepthTarget& target, std::size_t bytes, const HtileMaskWrite& write, std::uint64_t newest) {
+    if (!profileHtile() || hiZPatchCounters().bindExamples.fetch_add(1u, std::memory_order_relaxed) >= 8u) return;
+    const auto& clear = write.clear;
+    AgcDriver::ProfilePrint_nid_no_patch("[htile] Hi-Z after-state not taken at a depth bind: %s; bind HTILE 0x%llx+0x%zx (stencil %d, first slice %u, samples %u), registered 0x%llx+0x%zx on note %llu (mask 0x%08x value 0x%08x, from %s), newest note over the bind's HTILE %llu\n", reason, static_cast<unsigned long long>(target.htileAddress), bytes, target.htileStencil ? 1 : 0, static_cast<unsigned>(target.firstSlice), static_cast<unsigned>(target.samples), static_cast<unsigned long long>(clear.address), clear.bytes, static_cast<unsigned long long>(write.note), clear.mask, clear.value, clear.fromCurrent ? "current memory" : "a pending fill or mask clear", static_cast<unsigned long long>(newest));
+}
+
+void noteHiZBindRead(const Recorder& recorder, const DepthTarget& target, std::size_t bytes, bool storeRefused) {
+    auto& counters = hiZPatchCounters();
+    const auto write = hiZMaskOver(recorder, target.htileAddress, bytes);
+    if (!write.has_value()) {
+        counters.bindNone.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    const auto newest = recorder.NewestWriteNote(target.htileAddress, bytes);
+    const char* reason = nullptr;
+    if (write->clear.address > target.htileAddress || write->clear.address + write->clear.bytes < target.htileAddress + bytes) {
+        counters.bindUncovered.fetch_add(1u, std::memory_order_relaxed);
+        reason = "the registered range does not cover the bind's HTILE";
+    } else if (write->note != newest) {
+        counters.bindNewer.fetch_add(1u, std::memory_order_relaxed);
+        reason = "a newer write over the HTILE";
+    } else if (write->clear.fromHiZPatch && RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) {
+        counters.bindSwitchedOff.fetch_add(1u, std::memory_order_relaxed);
+        reason = "APS5_NO_HTILE_HIZ_AFTER_STATE is set";
+    } else if (write->clear.fromHiZPatch && recorder.PendingWriteSettled(target.htileAddress, bytes)) {
+        counters.bindSettled.fetch_add(1u, std::memory_order_relaxed);
+        reason = "every write over the HTILE had finished on the GPU";
+    } else if (storeRefused) {
+        counters.bindStoreRefused.fetch_add(1u, std::memory_order_relaxed);
+        reason = "the GPU store of the expanded words was refused";
+    } else {
+        counters.bindUnexpressed.fetch_add(1u, std::memory_order_relaxed);
+        reason = "not expressible for this target";
+    }
+    exampleHiZBind(reason, target, bytes, *write, newest);
+    reportHiZPatches();
+}
+
+void noteHiZNativeBind(const Context& context, const DepthTarget& target) {
+    if (target.htileAddress == 0u) return;
+    const auto* recorder = RecorderFor(context);
+    if (recorder == nullptr) return;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
+    const auto write = hiZMaskOver(*recorder, target.htileAddress, bytes);
+    if (!write.has_value()) return;
+    std::uint64_t newest = 0;
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        if (!recorder->PendingWriteOverlaps(target.htileAddress, bytes)) return;
+        newest = recorder->NewestWriteNote(target.htileAddress, bytes);
+    }
+    hiZPatchCounters().bindNative.fetch_add(1u, std::memory_order_relaxed);
+    exampleHiZBind("routed to a native depth owner", target, bytes, *write, newest);
+    reportHiZPatches();
+}
+
+std::optional<HtileMaskClear> registeredMaskClear(const Recorder& recorder, std::uint64_t address, std::size_t bytes) {
+    const auto newest = recorder.NewestWriteNote(address, bytes);
+    if (newest == 0) return std::nullopt;
+    std::optional<HtileMaskClear> clear;
+    std::lock_guard lock(htileMasksMutex());
+    for (const auto& write : htileMasks()) {
+        if (write.recorderId == recorder.Id() && write.note == newest && write.clear.address <= address && write.clear.address + write.clear.bytes >= address + bytes) clear = write.clear;
+    }
+    if (clear.has_value() && clear->fromHiZPatch && (RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState) || recorder.PendingWriteSettled(address, bytes))) return std::nullopt;
+    return clear;
+}
+
+std::optional<std::pair<VkImageAspectFlags, std::uint32_t>> htileAfterMaskClear(const Recorder& recorder, const DepthTarget& target, std::size_t bytes, bool* fromHiZPatch = nullptr) {
+    const auto clear = registeredMaskClear(recorder, target.htileAddress, bytes);
     if (!clear.has_value() || (clear->mask & 0xfu) != 0 || (clear->value & 0xfu) != 0) return std::nullopt;
+    if (fromHiZPatch != nullptr) *fromHiZPatch = clear->fromHiZPatch;
     if (target.firstSlice != 0 && clear->mask != 0) return std::nullopt;
     if (!target.htileStencil) return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT, 0xfffc000fu};
     if ((clear->mask & 0x300u) != 0) return std::nullopt;
     if (((clear->value >> 8u) & 0x3u) == 0) return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0xfffff3ffu};
     if ((clear->mask & 0x3f0u) != 0) return std::nullopt;
     return std::pair<VkImageAspectFlags, std::uint32_t>{VK_IMAGE_ASPECT_DEPTH_BIT, (clear->value & 0x3f0u) | 0xfffff00fu};
+}
+
+bool htileKeptByHiZPatch(const Recorder& recorder, const DepthTarget& target, std::size_t bytes) {
+    const auto clear = registeredMaskClear(recorder, target.htileAddress, bytes);
+    if (!clear.has_value() || !clear->fromHiZPatch) return false;
+    const auto inside = [&](std::uint64_t address) { return address >= target.htileAddress && address - target.htileAddress < bytes; };
+    const bool depthKept = (clear->value & 0xfu) != 0u || inside(clear->depthKept);
+    const bool stencilKept = ((clear->value >> 8u) & 0x3u) != 0u || inside(clear->stencilKept);
+    return depthKept && (!target.htileStencil || stencilKept);
 }
 
 bool storeHtileOnGpu(const Context& context, Recorder& recorder, std::uint64_t address, std::size_t bytes, std::uint32_t word) {
@@ -4274,6 +4433,7 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
     static const bool pendingFills = std::getenv("APS5_NO_PENDING_HTILE_FILLS") == nullptr;
     if (pending && pendingFills) {
         std::lock_guard gpu(GuestMemory::GpuMutex());
+        bool fromHiZPatch = false;
         if (const auto landed = htileAfterPendingFills(*recorder, target.htileAddress, bytes)) {
             const VkImageAspectFlags cleared = (VK_IMAGE_ASPECT_DEPTH_BIT | (target.htileStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & HtileFillClears(*landed, target.htileStencil);
             if (cleared == 0) {
@@ -4287,11 +4447,18 @@ VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarg
                 htileReads()[target.htileAddress] = {bytes, generation};
                 return cleared;
             }
-        } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
+        } else if (const auto known = htileAfterMaskClear(*recorder, target, bytes, &fromHiZPatch); known.has_value() && storeHtileOnGpu(context, *recorder, target.htileAddress, bytes, known->second)) {
+            if (fromHiZPatch) hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
             const auto generation = GuestMemory::CollectWrites(target.htileAddress, bytes);
             std::lock_guard lock(htileReadsMutex());
             htileReads()[target.htileAddress] = {bytes, generation};
             return known->first;
+        } else if (htileKeptByHiZPatch(*recorder, target, bytes)) {
+            hiZPatchCounters().taken.fetch_add(1u, std::memory_order_relaxed);
+            hiZPatchCounters().kept.fetch_add(1u, std::memory_order_relaxed);
+            return 0;
+        } else {
+            noteHiZBindRead(*recorder, target, bytes, known.has_value());
         }
     }
     std::vector<std::uint32_t> words(bytes / 4u);
@@ -4945,7 +5112,9 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     ClaimMultisampleTargetMemory(target.address, planeBytes(target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u));
     if (target.stencilAddress != 0u) ClaimMultisampleTargetMemory(target.stencilAddress, planeBytes(1u));
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
-    auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
+    const bool nativeOwner = RoutesToNativeDepthOwner(target);
+    if (nativeOwner) noteHiZNativeBind(context, target);
+    auto htileCleared = nativeOwner ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
@@ -5338,17 +5507,195 @@ std::optional<HtileMaskClear> MatchHtileBufferMaskClear(std::span<const std::uin
     return HtileMaskClear{address, static_cast<std::size_t>(records * 16u), userData[8], userData[4]};
 }
 
+namespace {
+
+enum class HiZValue : std::uint8_t { Unknown, Constant, UserData, GroupId, ThreadId, Index, Loaded, LowBits, Inserted, Cleared, Patched, Changed, AllLanes };
+
+struct HiZSymbol {
+    HiZValue kind = HiZValue::Unknown;
+    std::uint32_t value = 0;
+    std::uint32_t form = 0;
+    bool operator==(const HiZSymbol&) const = default;
+};
+
+std::optional<bool> htileHiZPatchForm(std::span<const std::uint32_t> code, std::size_t userWords, std::uint32_t groupWidth, bool wave64) {
+    constexpr std::uint32_t Whole = 1u;
+    constexpr std::uint32_t KeepLow12 = 2u;
+    constexpr std::size_t MaxWords = 96u;
+    constexpr std::uint32_t ValueWord = 4u;
+    std::array<HiZSymbol, 128> scalars{};
+    std::array<HiZSymbol, 64> vectors{};
+    HiZSymbol vcc{};
+    HiZSymbol exec{HiZValue::AllLanes};
+    for (std::uint32_t index = 0; index < userWords && index < scalars.size(); ++index) scalars[index] = {HiZValue::UserData, index};
+    if (userWords < scalars.size()) scalars[userWords] = {HiZValue::GroupId};
+    vectors[0] = {HiZValue::ThreadId};
+    bool loaded = false;
+    bool stored = false;
+    std::optional<std::uint32_t> skipTarget;
+    std::optional<std::uint32_t> storedForm;
+    const auto plain = [](const ShaderRecompiler::RdnaOperand& operand) {
+        return operand.sdwaSel == 6u && !operand.sdwaSext && !operand.negate && !operand.absolute && !operand.opSel && !operand.dpp && !operand.dpp8 && operand.omod == 0u;
+    };
+    const auto read = [&](const ShaderRecompiler::RdnaOperand& operand) -> HiZSymbol {
+        using Kind = ShaderRecompiler::RdnaOperandKind;
+        switch (operand.kind) {
+        case Kind::ScalarRegister: return operand.reg < scalars.size() ? scalars[operand.reg] : HiZSymbol{};
+        case Kind::VectorRegister: return operand.reg < vectors.size() ? vectors[operand.reg] : HiZSymbol{};
+        case Kind::VccLo: return vcc;
+        case Kind::ExecLo: return exec;
+        case Kind::IntegerInlineConstant:
+        case Kind::LiteralConstant: return {HiZValue::Constant, operand.value};
+        default: return {};
+        }
+    };
+    const auto write = [&](const ShaderRecompiler::RdnaOperand& operand, HiZSymbol value, bool pair) {
+        using Kind = ShaderRecompiler::RdnaOperandKind;
+        switch (operand.kind) {
+        case Kind::ScalarRegister:
+            if (operand.reg >= scalars.size()) return false;
+            scalars[operand.reg] = value;
+            if (pair && operand.reg + 1u < scalars.size()) scalars[operand.reg + 1u] = {};
+            return true;
+        case Kind::VectorRegister:
+            if (operand.reg >= vectors.size()) return false;
+            vectors[operand.reg] = value;
+            return true;
+        case Kind::VccLo: vcc = value; return true;
+        case Kind::ExecLo: exec = value; return true;
+        default: return false;
+        }
+    };
+    const auto writeMask = [&](const ShaderRecompiler::RdnaOperand& operand, HiZSymbol value) {
+        if (wave64 && operand.kind == ShaderRecompiler::RdnaOperandKind::ScalarRegister && (operand.reg & 1u) != 0u) return false;
+        return write(operand, value, wave64);
+    };
+    const auto either = [](HiZSymbol a, HiZSymbol b, auto&& test) { return test(a, b) ? std::optional{std::pair{a, b}} : test(b, a) ? std::optional{std::pair{b, a}} : std::nullopt; };
+    std::uint32_t word = 0;
+    try {
+        while (word < code.size() && word < MaxWords) {
+            const auto instruction = ShaderRecompiler::DecodeRdnaInstruction(word * 4u, code, word);
+            if (instruction.wordCount == 0u) return std::nullopt;
+            const auto pc = word * 4u;
+            word += instruction.wordCount;
+            using Op = ShaderRecompiler::RdnaOpcode;
+            const auto count = instruction.sourceCount;
+            if (instruction.clampResult || !plain(instruction.destination) || (count > 0u && !plain(instruction.source0)) || (count > 1u && !plain(instruction.source1)) || (count > 2u && !plain(instruction.source2))) return std::nullopt;
+            if (stored && instruction.op != Op::SEndpgm) return std::nullopt;
+            switch (instruction.op) {
+            case Op::SInstPrefetch:
+            case Op::SWaitcnt:
+            case Op::SNop:
+                break;
+            case Op::SEndpgm:
+                if (!stored || (skipTarget && *skipTarget != pc)) return std::nullopt;
+                return *storedForm == Whole ? std::optional{false} : std::optional{true};
+            case Op::SCbranchExecz:
+                if (skipTarget) return std::nullopt;
+                skipTarget = instruction.branchTarget;
+                break;
+            case Op::VLshlAddU32: {
+                if (count != 3u || exec.kind != HiZValue::AllLanes || read(instruction.source0).kind != HiZValue::GroupId || read(instruction.source1) != HiZSymbol{HiZValue::Constant, static_cast<std::uint32_t>(std::countr_zero(groupWidth))} || read(instruction.source2).kind != HiZValue::ThreadId) return std::nullopt;
+                if (!write(instruction.destination, {HiZValue::Index}, false)) return std::nullopt;
+                break;
+            }
+            case Op::BufferLoadDwordx4:
+            case Op::BufferStoreDwordx4: {
+                if (!instruction.idxen || instruction.offen || instruction.lds || instruction.memoryOffset != 0u || instruction.dataDwordCount != 4u) return std::nullopt;
+                if (read(instruction.source0).kind != HiZValue::Index || read(instruction.source2) != HiZSymbol{HiZValue::Constant, 0u}) return std::nullopt;
+                if (instruction.source1.kind != ShaderRecompiler::RdnaOperandKind::ScalarRegister || instruction.source1.reg != 0u) return std::nullopt;
+                for (std::uint32_t part = 0; part < 4u; ++part) {
+                    if (scalars[part] != HiZSymbol{HiZValue::UserData, part}) return std::nullopt;
+                }
+                if (instruction.destination.kind != ShaderRecompiler::RdnaOperandKind::VectorRegister || instruction.destination.reg + 4u > vectors.size()) return std::nullopt;
+                const auto data = instruction.destination.reg;
+                if (instruction.op == Op::BufferLoadDwordx4) {
+                    if (loaded || exec.kind != HiZValue::AllLanes) return std::nullopt;
+                    loaded = true;
+                    for (std::uint32_t part = 0; part < 4u; ++part) vectors[data + part] = {HiZValue::Loaded, part};
+                    break;
+                }
+                if (!loaded) return std::nullopt;
+                const auto form = vectors[data].form;
+                for (std::uint32_t part = 0; part < 4u; ++part) {
+                    if (vectors[data + part] != HiZSymbol{HiZValue::Patched, part, form}) return std::nullopt;
+                }
+                if (exec.kind != HiZValue::AllLanes && exec != HiZSymbol{HiZValue::Changed, 0xfu, form}) return std::nullopt;
+                stored = true;
+                storedForm = form;
+                break;
+            }
+            case Op::VAndB32: {
+                const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a == HiZSymbol{HiZValue::Constant, 15u} && b.kind == HiZValue::Loaded; });
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !write(instruction.destination, {HiZValue::LowBits, pair->second.value}, false)) return std::nullopt;
+                break;
+            }
+            case Op::VBfiB32: {
+                const auto source = read(instruction.source1);
+                if (count != 3u || exec.kind != HiZValue::AllLanes || read(instruction.source0) != HiZSymbol{HiZValue::Constant, 0xfffu} || source.kind != HiZValue::Loaded || read(instruction.source2) != HiZSymbol{HiZValue::UserData, ValueWord}) return std::nullopt;
+                if (!write(instruction.destination, {HiZValue::Inserted, source.value}, false)) return std::nullopt;
+                break;
+            }
+            case Op::VMovB32: {
+                if (count != 1u || exec.kind != HiZValue::AllLanes || !write(instruction.destination, read(instruction.source0), false)) return std::nullopt;
+                break;
+            }
+            case Op::VCmpEqU32: {
+                const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a == HiZSymbol{HiZValue::Constant, 0u} && b.kind == HiZValue::LowBits; });
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !writeMask(instruction.destination, {HiZValue::Cleared, pair->second.value})) return std::nullopt;
+                break;
+            }
+            case Op::VCmpNeU32: {
+                const auto pair = either(read(instruction.source0), read(instruction.source1), [](HiZSymbol a, HiZSymbol b) { return a.kind == HiZValue::Patched && b == HiZSymbol{HiZValue::Loaded, a.value}; });
+                if (count != 2u || !pair || exec.kind != HiZValue::AllLanes || !writeMask(instruction.destination, {HiZValue::Changed, 1u << pair->first.value, pair->first.form})) return std::nullopt;
+                break;
+            }
+            case Op::VCndmaskB32: {
+                const auto kept = read(instruction.source0);
+                const auto chosen = read(instruction.source1);
+                const auto lanes = count > 2u ? read(instruction.source2) : vcc;
+                if (count < 2u || exec.kind != HiZValue::AllLanes || kept.kind != HiZValue::Loaded || lanes != HiZSymbol{HiZValue::Cleared, kept.value}) return std::nullopt;
+                std::uint32_t form = 0;
+                if (chosen == HiZSymbol{HiZValue::UserData, ValueWord}) form = Whole;
+                else if (chosen == HiZSymbol{HiZValue::Inserted, kept.value}) form = KeepLow12;
+                if (form == 0u || !write(instruction.destination, {HiZValue::Patched, kept.value, form}, false)) return std::nullopt;
+                break;
+            }
+            case Op::SOrB32:
+            case Op::SOrB64: {
+                const auto a = read(instruction.source0);
+                const auto b = read(instruction.source1);
+                if (a.kind != HiZValue::Changed || b.kind != HiZValue::Changed || a.form != b.form) return std::nullopt;
+                if (!write(instruction.destination, {HiZValue::Changed, a.value | b.value, a.form}, instruction.op == Op::SOrB64)) return std::nullopt;
+                break;
+            }
+            case Op::SMovB32:
+            case Op::SMovB64: {
+                if (instruction.destination.kind != ShaderRecompiler::RdnaOperandKind::ExecLo || read(instruction.source0).kind != HiZValue::Changed || exec.kind != HiZValue::AllLanes) return std::nullopt;
+                exec = read(instruction.source0);
+                break;
+            }
+            case Op::SAndSaveexecB32:
+            case Op::SAndSaveexecB64: {
+                const auto lanes = read(instruction.source0);
+                if (lanes.kind != HiZValue::Changed || exec.kind != HiZValue::AllLanes || !write(instruction.destination, exec, instruction.op == Op::SAndSaveexecB64)) return std::nullopt;
+                exec = lanes;
+                break;
+            }
+            default:
+                return std::nullopt;
+            }
+        }
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+}
+
 std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const ShaderRecompiler::ShaderComputeStageInfo& compute, std::span<const std::uint32_t> packet, std::uint64_t indirectArguments) {
-    static constexpr std::array<std::uint32_t, 51> kernel{
-        0xbfa00003u, 0xd7460008u, 0x04010a05u, 0xe0382000u, 0x80000008u, 0xbf8c3f70u, 0x360e048fu, 0x3612068fu,
-        0x360c028fu, 0x360a008fu, 0xd54a0004u, 0x001204ffu, 0x00000fffu, 0x7d840ef9u, 0x06868680u, 0x7d8412f9u,
-        0x06868880u, 0xd54a0007u, 0x001206ffu, 0x00000fffu, 0x7d840cf9u, 0x06868a80u, 0xd54a0009u, 0x001202ffu,
-        0x00000fffu, 0x7d840a80u, 0xd54a000au, 0x001200ffu, 0x00000fffu, 0xd5010006u, 0x001a0902u, 0xd5010007u,
-        0x00220f03u, 0xd5010005u, 0x002a1301u, 0x02081500u, 0x7d8a04f9u, 0x06068406u, 0x7d8a0707u, 0x7d8a02f9u,
-        0x06068605u, 0x7d8a00f9u, 0x06068804u, 0x88ea6a04u, 0x88ea6a06u, 0x88ea6a08u, 0xbefe046au, 0xbf880002u,
-        0xe0782000u, 0x80000408u, 0xbf810000u};
     if (userData.size() != 5u || packet.size() < 5u || indirectArguments != 0u) return std::nullopt;
-    if (code.size() < kernel.size() || !std::equal(kernel.begin(), kernel.end(), code.begin())) return std::nullopt;
     if (compute.numThreads != std::array<std::uint32_t, 3>{32u, 1u, 1u} || !compute.groupIdEnable[0] || compute.threadIdComponentCount == 0u || compute.threadIdComponentCount > 3u) return std::nullopt;
     if (packet[1] == 0u || packet[2] != 1u || packet[3] != 1u || (packet[4] & 0x3u) != 0x1u) return std::nullopt;
     const auto stride = (userData[1] >> 16u) & 0x3fffu;
@@ -5361,7 +5708,12 @@ std::optional<HtileClearedHiZPatch> MatchHtileClearedHiZPatch(std::span<const st
     const std::uint64_t threads = (packet[4] & 0x20u) != 0u ? packet[1] : static_cast<std::uint64_t>(packet[1]) * 32u;
     const auto records = std::min<std::uint64_t>(threads, userData[2]);
     if (address == 0u || (address & 3u) != 0u || records == 0u || records > 0x400000u) return std::nullopt;
-    return HtileClearedHiZPatch{address, static_cast<std::size_t>(records * 16u), userData[4]};
+    const auto keepLow12 = htileHiZPatchForm(code, userData.size(), compute.numThreads[0], (packet[4] & 0x8000u) == 0u);
+    if (!keepLow12) return std::nullopt;
+    auto& counters = hiZPatchCounters();
+    counters.matched.fetch_add(1u, std::memory_order_relaxed);
+    if (!*keepLow12) counters.wholeWord.fetch_add(1u, std::memory_order_relaxed);
+    return HtileClearedHiZPatch{address, static_cast<std::size_t>(records * 16u), userData[4], *keepLow12};
 }
 
 bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch) {
@@ -5374,12 +5726,114 @@ bool SkipNoOpHtileHiZPatch(const HtileClearedHiZPatch& patch) {
     if (owner == surfaces().end() || (*owner)->clearPending || (*owner)->pendingClear != 0u || !(*owner)->sampling.refusal.empty()) return false;
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes)) return false;
     if (auto* recorder = RecorderFor((*owner)->context); recorder != nullptr && recorder->PendingWriteOverlaps(patch.address, patch.bytes)) recorder->SyncThrough(patch.address, patch.bytes);
-    const auto bounds = patch.value & ~0xfffu;
+    const auto replaced = patch.keepLow12 ? ~0xfffu : ~0u;
+    const auto bounds = patch.value & replaced;
     const auto* words = reinterpret_cast<const std::uint32_t*>(patch.address);
     for (std::size_t index = 0u; index < patch.bytes / sizeof(std::uint32_t); ++index) {
-        if ((words[index] & 15u) == 0u && (words[index] & ~0xfffu) != bounds) return false;
+        if ((words[index] & 15u) == 0u && (words[index] & replaced) != bounds) return false;
     }
+    hiZPatchCounters().skipped.fetch_add(1u, std::memory_order_relaxed);
+    reportHiZPatches();
     return true;
+}
+
+namespace {
+
+template<class Patched>
+std::optional<HtileMaskClear> htileHiZPatchOverCurrent(const Recorder& recorder, const HtileClearedHiZPatch& patch, const Patched& patched) {
+    if (overlapsDepthGuard(patch.address, patch.bytes) || !GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes)) return std::nullopt;
+    std::vector<std::uint32_t> words(patch.bytes / 4u);
+    try {
+        GuestMemory::Read(patch.address, std::as_writable_bytes(std::span(words)), 4);
+    } catch (const std::runtime_error&) {
+        return std::nullopt;
+    }
+    if (recorder.PendingWriteOverlaps(patch.address, patch.bytes)) return std::nullopt;
+    HtileMaskClear after{patch.address, patch.bytes, 0u, ~0u};
+    std::uint32_t any = 0u;
+    for (std::size_t index = 0; index < words.size(); ++index) {
+        const auto word = patched(words[index]);
+        after.value &= word;
+        any |= word;
+        if (after.depthKept == 0u && (word & 0xfu) != 0u) after.depthKept = patch.address + index * 4u;
+        if (after.stencilKept == 0u && ((word >> 8u) & 0x3u) != 0u) after.stencilKept = patch.address + index * 4u;
+    }
+    after.mask = after.value ^ any;
+    after.fromCurrent = true;
+    return after;
+}
+
+}
+
+std::optional<HtileMaskClear> HtileHiZPatchAfter(const Context& context, const HtileClearedHiZPatch& patch) {
+    auto& counters = hiZPatchCounters();
+    noteHiZPatchRange(patch);
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoHtileHiZAfterState)) {
+        counters.switchedOff.fetch_add(1u, std::memory_order_relaxed);
+        reportHiZPatches();
+        return std::nullopt;
+    }
+    std::optional<HtileMaskClear> after;
+    auto* recorder = RecorderFor(context);
+    if (recorder == nullptr || patch.bytes == 0u || patch.address % 4u != 0u || patch.bytes % 4u != 0u) {
+        counters.unknown.fetch_add(1u, std::memory_order_relaxed);
+        reportHiZPatches();
+        return std::nullopt;
+    }
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        const auto note = recorder->NewestWriteNote(patch.address, patch.bytes);
+        const auto patched = [&](std::uint32_t word) { return (word & 15u) != 0u ? word : patch.keepLow12 ? (word & 0xfffu) | (patch.value & ~0xfffu) : patch.value; };
+        if (note == 0u || !recorder->PendingWriteOverlaps(patch.address, patch.bytes)) {
+            after = htileHiZPatchOverCurrent(*recorder, patch, patched);
+            if (after.has_value()) counters.fromCurrent.fetch_add(1u, std::memory_order_relaxed);
+            else counters.noPending.fetch_add(1u, std::memory_order_relaxed);
+        } else if (const auto landed = !overlapsDepthGuard(patch.address, patch.bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(patch.address), patch.bytes) ? htileAfterPendingFills(*recorder, patch.address, patch.bytes) : std::nullopt) {
+            counters.fromFill.fetch_add(1u, std::memory_order_relaxed);
+            after = HtileMaskClear{patch.address, patch.bytes, 0u, patched(*landed)};
+        } else if (const auto mask = registeredMaskClear(*recorder, patch.address, patch.bytes); mask.has_value() && ((mask->mask | mask->value) & 15u) == 0u) {
+            counters.fromMask.fetch_add(1u, std::memory_order_relaxed);
+            after = patch.keepLow12 ? HtileMaskClear{patch.address, patch.bytes, mask->mask & 0xfffu, (mask->value & 0xfffu) | (patch.value & ~0xfffu)} : HtileMaskClear{patch.address, patch.bytes, 0u, patch.value};
+        } else if (mask.has_value() && (mask->value & 15u) != 0u) {
+            counters.fromMask.fetch_add(1u, std::memory_order_relaxed);
+            after = HtileMaskClear{patch.address, patch.bytes, mask->mask, mask->value};
+        } else {
+            counters.unknown.fetch_add(1u, std::memory_order_relaxed);
+        }
+        if (after.has_value()) {
+            after->afterNote = note;
+            after->recorderId = recorder->Id();
+            after->fromHiZPatch = true;
+        }
+    }
+    reportHiZPatches();
+    return after;
+}
+
+HtileHiZPatchStatistics HtileHiZPatchCounts() {
+    const auto& counters = hiZPatchCounters();
+    HtileHiZPatchStatistics statistics;
+    statistics.matched = counters.matched.load();
+    statistics.wholeWord = counters.wholeWord.load();
+    statistics.skipped = counters.skipped.load();
+    statistics.fromFill = counters.fromFill.load();
+    statistics.fromMask = counters.fromMask.load();
+    statistics.fromCurrent = counters.fromCurrent.load();
+    statistics.noPending = counters.noPending.load();
+    statistics.unknown = counters.unknown.load();
+    statistics.registered = counters.registered.load();
+    statistics.taken = counters.taken.load();
+    statistics.kept = counters.kept.load();
+    statistics.switchedOff = counters.switchedOff.load();
+    statistics.bindNone = counters.bindNone.load();
+    statistics.bindUncovered = counters.bindUncovered.load();
+    statistics.bindNewer = counters.bindNewer.load();
+    statistics.bindUnexpressed = counters.bindUnexpressed.load();
+    statistics.bindStoreRefused = counters.bindStoreRefused.load();
+    statistics.bindSwitchedOff = counters.bindSwitchedOff.load();
+    statistics.bindSettled = counters.bindSettled.load();
+    statistics.bindNative = counters.bindNative.load();
+    return statistics;
 }
 
 std::optional<MemoryValueFill> MatchMemoryValueFill(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads, const std::array<std::uint32_t, 3>& groups) {
@@ -5480,15 +5934,19 @@ void NoteHtileMaskOnGpu(const Context& context, const HtileMaskClear& clear) {
     const auto end = clear.address + clear.bytes;
     std::uint64_t note = 0;
     bool covers = false;
-    for (const auto& write : recorder->PendingWritesOver(clear.address, clear.bytes)) {
+    const auto writes = recorder->PendingWritesOver(clear.address, clear.bytes);
+    for (const auto& write : writes) {
         if (write.note <= note) continue;
         note = write.note;
         covers = write.begin <= clear.address && write.end >= end;
     }
+    if (clear.afterNote != 0u && (recorder->Id() != clear.recorderId || note <= clear.afterNote)) covers = false;
+    if (clear.fromCurrent && (recorder->Id() != clear.recorderId || std::ranges::any_of(writes, [&](const auto& write) { return write.note != note; }))) covers = false;
     std::lock_guard lock(htileMasksMutex());
     auto& masks = htileMasks();
     std::erase_if(masks, [&](const HtileMaskWrite& write) { return clear.address < write.clear.address + write.clear.bytes && write.clear.address < end; });
     if (!covers) return;
+    if (clear.fromHiZPatch) hiZPatchCounters().registered.fetch_add(1u, std::memory_order_relaxed);
     constexpr std::size_t KeptMasks = 64;
     if (masks.size() >= KeptMasks) masks.erase(masks.begin());
     masks.push_back({clear, note, recorder->Id(), context.device});
