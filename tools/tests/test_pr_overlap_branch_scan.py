@@ -1,10 +1,13 @@
 import copy
+import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -86,6 +89,130 @@ class BranchScanFixture(RepositoryTestCase):
 
 
 class BranchScanTests(BranchScanFixture):
+    def batch(self, *names, extra=()):
+        output = io.StringIO()
+        prs = {n: dict(pr) for n, pr in self.prs.items() if n}
+        args = ["--repo", "owner/project", "--head-repo", "mine/project", "--json", *extra]
+        with patch.object(pr_overlap, "open_prs", return_value=prs) as inventory, \
+                patch.object(pr_overlap, "base_commit", return_value=run("rev-parse", "refs/pr/base")), \
+                patch.object(pr_overlap, "BASE_REF"), patch.object(pr_overlap, "progress"), \
+                patch.object(pr_overlap, "fetch_heads", wraps=pr_overlap.fetch_heads) as fetch, \
+                patch.object(sys, "stdout", output):
+            result = pr_overlap.main(args + [part for name in names for part in ("--branch", name)])
+        inventory.assert_called_once()
+        fetch.assert_called_once()
+        return result, json.loads(output.getvalue())
+
+    def test_shared_probes_keep_fork_and_branch_identity(self):
+        head = self.prs[0]["ref"]
+        names = ["topic/+é", "second", self.prs[2]["sha"]]
+        for name in names[:2]:
+            run("branch", name, head)
+        self.prs[1].update(branch=names[0], head_repo="Mine/project")
+        self.prs[3].update(branch=names[0], head_repo="other/project")
+        self.prs[4].update(branch=names[1], head_repo="mine/project")
+        with patch.object(pr_overlap, "probe", wraps=pr_overlap.probe) as probe:
+            code, snapshot = self.batch(*names)
+        self.assertEqual(code, 0)
+        self.assertEqual(probe.call_count, 4)
+        results = snapshot["results"]
+        self.assertEqual([row["overlaps"] for row in results], [[3], [1, 3], []])
+        self.assertEqual([row["branch"] for row in results], names)
+        for name, row in zip(names, results):
+            self.assertEqual(row, self.batch(name, extra=["--no-cache"])[1]["results"][0])
+
+    def test_snapshot_changes_and_cache_recovery(self):
+        head = self.prs[0]["ref"]
+        first = self.batch(head)
+        path = Path(".git/pr_overlap-bases.json")
+        original = path.read_bytes()
+        with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+            self.assertEqual(first, self.batch(head))
+            merge_base.assert_not_called()
+        for broken in (original[:10], original.replace(b"unique-base", b"stale"), original.replace(b"files", b"wrong")):
+            path.write_bytes(broken)
+            self.assertEqual(first, self.batch(head))
+            self.assertEqual(json.loads(path.read_bytes()), json.loads(original))
+        path.unlink()
+        self.assertEqual(first, self.batch(head, extra=["--no-cache"]))
+        self.assertFalse(path.exists())
+        self.batch(head)
+        self.prs[1]["sha"] = self.prs[4]["sha"]
+        self.prs[5] = self.prs.pop(3)
+        self.prs[5].update(branch=head, head_repo="mine/project")
+        self.assertEqual(self.batch(head)[1]["results"][0]["status"], "clean")
+        self.prs[5]["head_repo"] = "other/project"
+        self.assertEqual(self.batch(head)[1]["results"][0]["overlaps"], [5])
+        run("update-ref", "refs/pr/base", self.prs[2]["sha"])
+        self.assertEqual(self.batch(head), self.batch(head, extra=["--no-cache"]))
+
+    def test_batch_fails_closed_for_shared_base_conflict(self):
+        old = run("rev-parse", "refs/pr/base")
+        base = commit_on_base(old, "upstream", {"a.txt": "upstream\n"})
+        run("update-ref", "refs/pr/base", base)
+        code, snapshot = self.batch(base, self.prs[0]["ref"])
+        self.assertEqual(code, 2)
+        clean, conflict = snapshot["results"]
+        self.assertEqual(clean["status"], "clean")
+        self.assertEqual(conflict["status"], "unverified")
+        self.assertEqual(conflict["unverified"], {"1": ["a.txt"]})
+        self.assertEqual(conflict["overlaps"], [3])
+
+    def test_worktrees_share_only_immutable_bases(self):
+        head = self.prs[0]["ref"]
+        expected = self.batch(head)
+        root = Path.cwd()
+        linked = root.parent / "linked"
+        run("worktree", "add", "--quiet", "--detach", str(linked), head)
+        os.chdir(linked)
+        try:
+            with patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+                self.assertEqual(self.batch(head), expected)
+                merge_base.assert_not_called()
+            with patch.dict(os.environ, {"GIT_REPLACE_REF_BASE": "refs/custom/"}), \
+                    patch.object(pr_overlap, "merge_base", wraps=pr_overlap.merge_base) as merge_base:
+                self.assertEqual(self.batch(head), expected)
+                self.assertEqual(merge_base.call_count, 4)
+        finally:
+            os.chdir(root)
+
+    def test_fallback_rejects_moving_head_or_base(self):
+        pr = {"_number": 7, "sha": "head"}
+        metadata = {"head": {"sha": "head"}, "base": {"sha": "base"}, "changed_files": 0}
+        for key in ("head", "base"):
+            changed = {**metadata, key: {"sha": "moved"}}
+            with patch.object(pr_overlap, "BASE_REF", "base"), patch.object(pr_overlap, "REPO", "a/b", create=True), \
+                    patch.object(pr_overlap, "gh", side_effect=[json.dumps(metadata), "[]", json.dumps(changed)]), \
+                    self.assertRaisesRegex(ValueError, "changed during"):
+                pr_overlap.pull_file_data(pr)
+
+    def test_shared_cache_writers_and_failed_replace(self):
+        path = Path(".git/pr_overlap-bases.json")
+        records = [{str(i): "a" * 40} for i in range(12)]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda data: pr_overlap.save_export_cache(path, "v1", data), records))
+        saved = pr_overlap.load_export_cache(path, "v1")
+        self.assertIn(saved, records)
+        with patch.object(os, "replace", side_effect=PermissionError):
+            pr_overlap.save_export_cache(path, "v1", {})
+        self.assertEqual(pr_overlap.load_export_cache(path, "v1"), saved)
+        self.assertFalse(list(path.parent.glob("pr_overlap-bases.json.*.tmp")))
+
+    def test_branch_movement_and_api_failure_do_not_print_clean_results(self):
+        args = ["--repo", "owner/project", "--branch", "tip", "--json"]
+        for error in (True, False):
+            output = io.StringIO()
+            with patch.object(pr_overlap, "open_prs", return_value={}, side_effect=ValueError("api") if error else None), \
+                    patch.object(pr_overlap, "base_commit", return_value="base"), \
+                    patch.object(pr_overlap, "BASE_REF"), patch.object(pr_overlap, "fetch_heads"), \
+                    patch.object(pr_overlap, "push_head", return_value=("tip", None)), \
+                    patch.object(pr_overlap, "resolve_branch", side_effect=["before", "after"]), \
+                    patch.object(pr_overlap, "own", return_value={}), patch.object(pr_overlap, "scan_all"), \
+                    patch.object(pr_overlap, "base_exports", return_value={}), patch.object(sys, "stdout", output), \
+                    self.assertRaises(SystemExit):
+                pr_overlap.main(args)
+            self.assertEqual(json.loads(output.getvalue()), {"status": "failed"})
+
     def test_reports_match_a_scan_of_every_pull_request(self):
         everything = copy.deepcopy(self.prs)
         for pr in everything.values():

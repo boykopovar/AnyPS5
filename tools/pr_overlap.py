@@ -10,6 +10,8 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from pathlib import Path
@@ -642,20 +644,31 @@ def export_cache_version():
     return hashlib.sha256(b"".join(path.read_bytes() for path in parsers)).hexdigest()
 
 
+def cache_digest(version, files):
+    data = json.dumps([version, files], sort_keys=True).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
 def load_export_cache(path, version):
     try:
         cache = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     if not isinstance(cache, dict) or cache.get("version") != version or not isinstance(cache.get("files"), dict):
         return {}
-    return cache["files"]
+    try:
+        if cache.get("digest") == cache_digest(version, cache["files"]):
+            return cache["files"]
+    except RecursionError:
+        pass
+    return {}
 
 
 def save_export_cache(path, version, files):
-    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(json.dumps({"version": version, "files": files}), encoding="utf-8")
+        record = {"version": version, "files": files, "digest": cache_digest(version, files)}
+        temporary.write_text(json.dumps(record), encoding="utf-8")
         os.replace(temporary, path)
     except OSError:
         try:
@@ -692,12 +705,12 @@ def blob_texts(root, blobs):
     return texts
 
 
-def base_exports(ref):
+def base_exports(ref, use_cache=True):
     root = _repository_root()
     common_dir = git("rev-parse", "--path-format=relative", "--git-common-dir").strip()
     cache_path = root / common_dir / "pr_overlap-exports.json"
     version = export_cache_version()
-    cached = load_export_cache(cache_path, version)
+    cached = load_export_cache(cache_path, version) if use_cache else {}
     sources = base_sources(root, ref)
     keys = {(blob, name): f"{blob} {library_for_path(name)}" for blob, name in sources}
     texts = blob_texts(root, sorted({blob for (blob, name), key in keys.items() if key not in cached}))
@@ -711,12 +724,26 @@ def base_exports(ref):
             found.setdefault((library, nid), set()).update(names)
     older_bases_fit = len(cached) + len(files) <= 4 * len(files)
     kept = {**cached, **files} if older_bases_fit else files
-    if kept != cached:
+    if use_cache and kept != cached:
         save_export_cache(cache_path, version, kept)
     return found
 
 
-def merge_base(ref):
+def merge_cache():
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", BASE_REF):
+        return None
+    try:
+        common = _repository_root() / git("rev-parse", "--path-format=relative", "--git-common-dir").strip()
+        if ("GIT_GRAFT_FILE" in os.environ or "GIT_REPLACE_REF_BASE" in os.environ
+                or (common / "info" / "grafts").exists() or git("for-each-ref", "--count=1", "refs/replace/")
+                or git("rev-parse", "--is-shallow-repository").strip() != "false"):
+            return None
+        return common / "pr_overlap-bases.json"
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def merge_base(ref, resolved=None):
     try:
         bases = git("merge-base", "--all", BASE_REF, ref).split()
     except subprocess.CalledProcessError as error:
@@ -726,6 +753,8 @@ def merge_base(ref):
     if not bases:
         return None
     if len(bases) == 1:
+        if resolved is not None:
+            resolved[ref] = bases[0]
         return bases[0]
     return min(bases, key=lambda base: git("diff", "--name-only", "--no-renames", "-z", base, ref).count("\0"))
 
@@ -735,10 +764,19 @@ def pull_file_data(pr):
     if number is None:
         raise RuntimeError("pull request number is required when histories have no merge base")
     metadata = json.loads(gh("api", f"repos/{REPO}/pulls/{number}"))
+
+    def verify_snapshot(data):
+        if "sha" in pr and (data.get("head", {}).get("sha") != pr["sha"]
+                            or data.get("base", {}).get("sha") != BASE_REF):
+            raise ValueError(f"pull request {number} changed during the scan, run again")
+
+    verify_snapshot(metadata)
     changed_files = metadata.get("changed_files")
     if type(changed_files) is not int or changed_files < 0:
         raise ValueError(f"pull request {number} returned an invalid changed_files count")
     pages = json_pages(gh("api", "--paginate", f"repos/{REPO}/pulls/{number}/files?per_page=100"))
+    if "sha" in pr:
+        verify_snapshot(json.loads(gh("api", f"repos/{REPO}/pulls/{number}")))
     files, added, existing, patches = set(), set(), set(), []
     entries = 0
     for page_items in pages:
@@ -809,8 +847,9 @@ def scan(pr):
     pr["removed_exports"] = source_changed_exports(identity_diff, "-")
 
 
-def probe(pr):
-    base = merge_base(pr["ref"])
+def probe(pr, bases=None):
+    ref = pr["ref"]
+    base = bases[ref] if bases is not None and ref in bases else merge_base(ref, bases)
     if base is None:
         files, _, existing, diff = pull_file_data(pr)
         if not any(path.startswith("core/libs/prx/") and path.endswith(".cpp") for path in files):
@@ -828,38 +867,66 @@ def probe(pr):
     return files, (exports(diff), source_changed_exports(identity_diff, "+")), existing
 
 
-def related(prs, executor):
-    mine = prs[0]
-    scan(mine)
-    others = {n: pr for n, pr in prs.items() if n}
+def related(branches, executor, use_cache):
+    by_path, by_name, by_key = defaultdict(set), defaultdict(set), defaultdict(set)
+    others = {}
+    for i, prs in enumerate(branches):
+        mine = prs[0]
+        scan(mine)
+        for path in mine["files"]:
+            by_path[path].add(i)
+        for name in mine["exports"]:
+            by_name[name].add(i)
+        for key in mine.get("added_exports", {}):
+            by_key[key].add(i)
+        others.update((n, pr) for n, pr in prs.items() if n)
+
     base_paths = set(git("ls-tree", "-r", "--name-only", "-z", BASE_REF).split("\0"))
-    chosen = {}
-    mine_files = mine["files"]
-    mine_exports = mine["exports"]
-    mine_keys = set(mine.get("added_exports", {}))
+    cache_path = merge_cache() if use_cache else None
+    version = f"unique-base-v1:{BASE_REF}"
+    cached = load_export_cache(cache_path, version) if cache_path else {}
+    resolved, chosen = {}, {}
 
     def inspect(item):
         number, pr = item
-        pr["_number"] = number
-        try:
-            return probe(pr)
-        finally:
-            pr.pop("_number", None)
+        item = dict(pr, _number=number)
+        if not cache_path:
+            return probe(item), {}
+        ref = pr["ref"]
+        bases = {ref: cached[ref]} if ref in cached else {}
+        return probe(item, bases), bases
 
-    for index, ((n, pr), (files, found, existing)) in enumerate(zip(others.items(), executor.map(inspect, others.items())), 1):
-        found_exports, found_added = found
-        if files & mine_files or (found_exports & mine_exports) or (set(found_added) & mine_keys) or existing - base_paths:
-            chosen[n] = pr
-        else:
-            pr.update(tree=None, files=set(), added=set(), exports=set(), added_exports={}, removed_exports={})
+    probes = executor.map(inspect, others.items())
+    for index, ((n, pr), (result, bases)) in enumerate(zip(others.items(), probes), 1):
+        files, (names, added), existing = result
+        resolved.update(bases)
+        matches = set(range(len(branches))) if existing - base_paths else set()
+        for keys, lookup in ((files, by_path), (names, by_name), (added, by_key)):
+            for key in keys:
+                matches.update(lookup.get(key, ()))
+        skipped = dict(pr, tree=None, files=set(), added=set(), exports=set(), added_exports={}, removed_exports={})
+        for i, prs in enumerate(branches):
+            if n not in prs:
+                continue
+            if i in matches:
+                chosen[n] = pr
+                prs[n] = pr
+            else:
+                prs[n] = skipped
         if index % PROGRESS_EVERY == 0 or index == len(others):
-            progress(f"probed {index}/{len(others)} pull requests, {len(chosen)} share files or exports with the branch")
+            target = "the branch" if len(branches) == 1 else "at least one branch"
+            progress(f"probed {index}/{len(others)} pull requests, {len(chosen)} share files or exports with {target}")
+    if cache_path:
+        hits = sum(pr["ref"] in cached for pr in others.values())
+        progress(f"reused {hits} merge bases for {len(others)} pull requests")
+        if resolved != cached:
+            save_export_cache(cache_path, version, resolved)
     return chosen
 
 
-def scan_all(prs, jobs):
+def scan_all(prs, jobs, *others, use_cache=True):
     with ThreadPoolExecutor(max_workers=jobs) as executor:
-        pending = related(prs, executor) if 0 in prs else prs
+        pending = related((prs, *others), executor, use_cache) if 0 in prs else prs
 
         def inspect(item):
             number, pr = item
@@ -1320,6 +1387,63 @@ def resolve_branch(name):
         raise ValueError(f"no single branch or commit is named {name!r}; check `git branch --show-current`") from None
 
 
+def branch_result(name, sha, prs, jobs, main_exports, blob):
+    rows = compare_all(prs, ((0, n) for n in prs if n), jobs)[0]
+    body = report(rows, blob, main_exports)
+    unresolved = unverified_overlaps(rows)
+    for number, files in sorted(unresolved.items()):
+        shared = sorted(rows[number].get("uncompared_functions", ()))
+        detail = ", ".join(sorted(files))
+        if shared:
+            detail += f"; same functions: {', '.join(shared)}"
+        progress(f"cannot confirm overlap with PR {number}: {detail}")
+    confirmed = sorted(n for n, row in rows.items() if any(row.get(k) for k in ("added", "exports", "conflicts", "issues")))
+    return {
+        "branch": name, "head_sha": sha,
+        "status": "unverified" if unresolved else "overlap" if confirmed or main_exports else "clean",
+        "overlaps": confirmed,
+        "unverified": {n: sorted(files) for n, files in sorted(unresolved.items())},
+        "report": body or "No overlap with open pull requests.",
+    }
+
+
+def check_branches(args, heads, prs, blob):
+    branches = []
+    for name, sha in heads.items():
+        identity = (name, args.head_repo) if args.head_repo else push_head(name)
+        selected = without_own_pull_request(own(prs, sha), *identity)
+        selected[0] = {"ref": sha, "author": None, "depends": set()}
+        branches.append(selected)
+    progress(f"checking {len(heads)} branches against {BASE_REF} and the fetched pull request snapshot")
+    options = {"use_cache": False} if args.no_cache else {}
+    scan_all(branches[0], args.jobs, *branches[1:], **options)
+    local = {name: selected[0] for name, selected in zip(heads, branches)}
+    findings = main_export_findings(local, base_exports(BASE_REF, **options))
+    results = []
+    for (name, sha), selected in zip(heads.items(), branches):
+        if len(heads) > 1:
+            progress(f"comparing {name} ({sha})")
+        results.append(branch_result(name, sha, selected, args.jobs, findings.get(name), blob))
+    for name, sha in heads.items():
+        if resolve_branch(name) != sha:
+            raise ValueError(f"{name!r} moved during the scan, run again")
+    if args.json:
+        print(json.dumps({
+            "repo": REPO, "base_sha": BASE_REF, "open_pr_count": len(prs),
+            "pr_heads": {n: pr["sha"] for n, pr in prs.items()},
+            "branches_checked": len(results), "results": results,
+        }, sort_keys=True))
+    else:
+        for result in results:
+            if len(results) > 1:
+                print(f"== {result['branch']} ({result['head_sha']}) ==")
+            print(result["report"], end="" if len(results) == 1 or result["report"].endswith("\n") else "\n")
+    if any(result["unverified"] for result in results):
+        progress("overlap check failed closed; manually compare every reported PR branch before opening this one")
+        return 2
+    return 0
+
+
 def main(argv=None):
     global BASE_REF
     if hasattr(sys.stdout, "reconfigure"):
@@ -1332,7 +1456,9 @@ def main(argv=None):
                "directory; deleting that file only makes the next run slower.")
     parser.add_argument("--base", default="main")
     parser.add_argument("--out", type=Path, help="write <number>.md for every open pull request (empty when clean)")
-    parser.add_argument("--branch", help="check a local branch against the open pull requests instead")
+    parser.add_argument("--branch", action="append", help="check a local branch or commit (repeat for a batch)")
+    parser.add_argument("--json", action="store_true", help="print branch results and snapshot as JSON")
+    parser.add_argument("--no-cache", action="store_true", help="skip branch and export caches in branch mode")
     parser.add_argument("--names", nargs="+", metavar="NAME",
                         help="before writing code, show whether each function is implemented on the base and which open pull requests add it or edit its body")
     parser.add_argument("--from-file", action="append", default=[], metavar="PATH",
@@ -1345,6 +1471,8 @@ def main(argv=None):
         parser.error("pass exactly one of --out, --branch, --names or --from-file")
     if args.head_repo is not None and (not args.branch or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+", args.head_repo) or args.head_repo.split("/", 1)[1] in (".", "..")):
         parser.error("--head-repo needs --branch and a GitHub owner/name")
+    if (args.json or args.no_cache) and not args.branch:
+        parser.error("--json and --no-cache require --branch")
     if args.jobs < 1:
         parser.error("--jobs must be at least 1")
     global REPO
@@ -1368,42 +1496,29 @@ def main(argv=None):
         REPO = args.repo or upstream()
         prs = open_prs(args.base)
         BASE_REF = base_commit(args.base)
-        branch_sha = resolve_branch(args.branch) if args.branch else None
+        heads = {name: resolve_branch(name) for name in dict.fromkeys(args.branch or ())}
+        original_heads = {n: pr.get("sha") for n, pr in prs.items()} if args.branch else {}
         fetch_heads(BASE_REF, prs, check_existing=bool(args.names or args.branch))
+        if any(prs[n].get("sha") != sha for n, sha in original_heads.items()):
+            raise ValueError("a pull request moved while fetching the snapshot, run again")
         if args.names:
             found = pull_requests_with(args.names, prs, args.jobs)
             status = main_status(args.names, BASE_REF)
             blob = f'https://github.com/{REPO}/blob/{BASE_REF}'
             print(lookup_report(args.names, found, status, prs, blob), end="")
             return 0
-        if args.branch:
-            sha = branch_sha
-            head_branch, head_repo = (args.branch, args.head_repo) if args.head_repo else push_head(args.branch)
-            prs = without_own_pull_request(own(prs, sha), head_branch, head_repo)
-            prs[0] = {"ref": sha, "author": None, "depends": set()}
-        scan_all(prs, args.jobs)
-        current_exports = base_exports(BASE_REF)
-        main_exports = main_export_findings(prs, current_exports)
-        pairs = [(0, n) for n in prs if n] if args.branch else combinations(prs, 2)
-        rows = compare_all(prs, pairs, args.jobs)
         blob = f'https://github.com/{REPO}/blob/{BASE_REF}'
-    except subprocess.CalledProcessError as error:
-        raise SystemExit(describe_failure(error))
-    except ValueError as error:
+        if args.branch:
+            return check_branches(args, heads, prs, blob)
+        scan_all(prs, args.jobs)
+        main_exports = main_export_findings(prs, base_exports(BASE_REF))
+        rows = compare_all(prs, combinations(prs, 2), args.jobs)
+    except (subprocess.CalledProcessError, ValueError, RuntimeError, OSError) as error:
+        if args.json:
+            print(json.dumps({"status": "failed"}))
+        if isinstance(error, subprocess.CalledProcessError):
+            raise SystemExit(describe_failure(error))
         raise SystemExit(f"pr_overlap: {error}")
-    if args.branch:
-        print(report(rows[0], blob, main_exports.get(0)) or "No overlap with open pull requests.", end="")
-        unresolved = unverified_overlaps(rows[0])
-        if unresolved:
-            for number, files in sorted(unresolved.items()):
-                shared = sorted(rows[0][number].get("uncompared_functions", ()))
-                detail = ", ".join(sorted(files))
-                if shared:
-                    detail += f"; same functions: {', '.join(shared)}"
-                progress(f"cannot confirm overlap with PR {number}: {detail}")
-            progress("overlap check failed closed; manually compare every reported PR branch before opening this one")
-            return 2
-        return 0
     write_reports(args.out, rows, blob, main_exports)
     return 0
 
