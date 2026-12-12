@@ -1020,8 +1020,6 @@ RelinkResult RelinkerPipeline::Relink() {
         && !hasSceDynlibData) {
         const bool hasPreinitAddress = hasTag(DT_PREINIT_ARRAY);
         const bool hasPreinitSize = hasTag(DT_PREINIT_ARRAYSZ);
-        if (hasPreinitAddress && !hasPreinitSize)
-            throw RelinkerException("DT_PREINIT_ARRAY requires DT_PREINIT_ARRAYSZ");
         const auto size = hasPreinitSize ? getTagValue(DT_PREINIT_ARRAYSZ) : 0;
         if (size != 0) {
             if (!hasPreinitAddress)

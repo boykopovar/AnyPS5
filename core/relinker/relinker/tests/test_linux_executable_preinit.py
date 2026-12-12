@@ -61,6 +61,7 @@ def main():
 
         for name, tags, os_abi in (
                 ("empty", [preinit[0], (DT_PREINIT_ARRAYSZ, 0)], ELFOSABI_NONE),
+                ("missing-size", preinit[:1], ELFOSABI_NONE),
                 ("size-only-empty", [(DT_PREINIT_ARRAYSZ, 0)], ELFOSABI_NONE),
                 ("freebsd", preinit, ELFOSABI_FREEBSD)):
             result, output = relink(relinker, work, name, preinit_fixture(tags, os_abi))
@@ -68,11 +69,9 @@ def main():
             emitted = dict(dynamic_tags(output.read_bytes()))
             assert emitted.keys().isdisjoint((DT_PREINIT_ARRAY, DT_PREINIT_ARRAYSZ)), (name, emitted)
 
-        for name, tags, diagnostic in (
-                ("missing-size", preinit[:1], "DT_PREINIT_ARRAY requires DT_PREINIT_ARRAYSZ"),
-                ("missing-address", preinit[1:], "Nonzero DT_PREINIT_ARRAYSZ requires DT_PREINIT_ARRAY")):
-            result, output = relink(relinker, work, name, preinit_fixture(tags, ELFOSABI_NONE))
-            assert result.returncode == 2 and diagnostic in result.stderr and not output.exists(), result
+        result, output = relink(relinker, work, "missing-address", preinit_fixture(preinit[1:], ELFOSABI_NONE))
+        assert result.returncode == 2 and "Nonzero DT_PREINIT_ARRAYSZ requires DT_PREINIT_ARRAY" in result.stderr, result
+        assert not output.exists()
 
         load_end = max(header[3] + header[6] for header in headers(fixture()) if header[0] == PT_LOAD)
         for name, address, size, diagnostic in (
