@@ -139,6 +139,16 @@ void TestMissingRootReportsNs() {
 void TestRejectsBadArguments() {
     g_records.clear();
     *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, Recorder, 4, FtwPhys | FtwDepth) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    Require(g_records.empty());
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, nullptr, 1, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    *__error_nid_postfix() = 0;
+    Require(nftw_nid_postfix(nullptr, Recorder, 0, 0) == -1);
+    Require(*__error_nid_postfix() == GuestEinval);
+    *__error_nid_postfix() = 0;
     Require(nftw_nid_postfix("/anyps5-nftw-test", Recorder, 0, 0) == -1);
     Require(*__error_nid_postfix() == GuestEinval);
     Require(g_records.empty());
