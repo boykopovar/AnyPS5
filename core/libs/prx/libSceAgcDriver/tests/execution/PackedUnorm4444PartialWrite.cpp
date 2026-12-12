@@ -912,15 +912,21 @@ std::uint64_t CoveredPixels(const std::vector<bool>& covered) {
 int GuestCounted(bool verifyReplay) {
     using namespace AgcDriver::Graphics;
     bool interlock = false;
+    bool sampleCounter = false;
     bool precise = false;
     {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         interlock = TargetHasCapability(device->Target(), spv::CapabilityFragmentShaderPixelInterlockEXT) && TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat);
+        sampleCounter = device->graphicsContext().bufferDeviceAddress;
         precise = device->graphicsContext().occlusionQueryPrecise;
     }
     if (!interlock) {
         std::puts("pipeline retranslation fixture lacks pixel interlock or formatless storage image reads");
+        return VulkanTestSkipped;
+    }
+    if (!sampleCounter) {
+        std::puts("pipeline retranslation fixture lacks bufferDeviceAddress, which the shader sample counter and the GPU occlusion counter need");
         return VulkanTestSkipped;
     }
     RegisterGuestShader(GuestVertexCode, 2);
