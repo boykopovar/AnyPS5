@@ -104,4 +104,6 @@ extern const JxrGuestGuid GUID_PKPixelFormat64bppCMYKDIRECT_nid_no_patch;
 extern const JxrGuestGuid GUID_PKPixelFormat40bppCMYKDIRECTAlpha_nid_no_patch;
 extern const JxrGuestGuid GUID_PKPixelFormat80bppCMYKDIRECTAlpha_nid_no_patch;
 
+const JxrGuestGuid* JxrExportedPixelFormat_nid_no_patch(const void* guid);
+
 }

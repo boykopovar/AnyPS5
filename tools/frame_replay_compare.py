@@ -20,14 +20,22 @@ import vulkan_validation_gate as processes
 ARMS = ("baseline", "candidate")
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_HOST_REPORT": "1"}
 LIMITS = {"trials": (1, 20, 3), "warmups": (0, 5, 1), "timeout": (0.1, 3600, 120),
-          "log_mib": (1, 128, 16)}
+          "log_mib": (1, evidence.MAX_LOG_BYTES // (1024 * 1024), 16), "repeat": (1, 100, 1)}
 NOTES = [
     "These are observations of captured driver work, not live-title FPS or proof of capture fidelity.",
-    "Each trial is a fresh process with --strict --no-synthesize --repeat 1; in-process caches start fresh.",
     "Application cache seeds are private to each arm. Identical cache bytes do not establish equal warmness across builds.",
     "Driver caches, GPU clocks, scheduling and physical-device identity are not controlled or verified.",
     "Runtime file hashes identify staged bytes, not a clean source build or all libraries actually loaded by the OS.",
 ]
+
+
+def _trial_notes(repeat):
+    if repeat == 1:
+        trial = "Each trial is a fresh process with --strict --no-synthesize --repeat 1; in-process caches start fresh."
+    else:
+        trial = (f"Each trial is a fresh process with --strict --no-synthesize --repeat {repeat}; the warm metrics are the median "
+                 f"of passes 2 to {repeat}, whose in-process caches the earlier passes of the same frames filled.")
+    return [NOTES[0], trial, *NOTES[1:]]
 
 
 def _relative_file(root, value):
@@ -52,7 +60,7 @@ def _environment(value, shared=False):
             raise ValueError(f"invalid environment value: {key}")
         if key in FORCED or key == "ANYPS5_SHADER_CACHE_DIR" or key.startswith("APS5_FRAME_CAPTURE"):
             raise ValueError(f"environment key is controlled by the runner: {key}")
-        if not shared and (key.startswith("VK_") or key == "ANYPS5_GPU"):
+        if not shared and (key.startswith("VK_") or key in ("ANYPS5_GPU", "ANYPS5_GPU_INDEX")):
             raise ValueError(f"device selection must be shared by both arms: {key}")
     return value
 
@@ -121,9 +129,12 @@ def _write_json(path, value):
     temporary.replace(path)
 
 
-def _read_json(path):
+def _read_json(path, strip_bom=False):
     with path.open("rb") as stream:
-        return evidence.load_replay_json(stream.read(evidence.MAX_JSON_BYTES + 1))
+        data = stream.read(evidence.MAX_JSON_BYTES + 1)
+    if len(data) > evidence.MAX_JSON_BYTES:
+        raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
+    return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
 
 
 def _copy_tree(source, target, manifest):
@@ -254,10 +265,10 @@ def _read_log(path):
         return stream.read(evidence.MAX_LOG_BYTES + 1).decode("utf-8", errors="replace")
 
 
-def _assess_replay(directory, commit, requires_validation):
+def _assess_replay(directory, commit, requires_validation, repeat=1):
     stdout = _read_log(directory / "stdout.txt")
     stderr = _read_log(directory / "stderr.txt")
-    assessment = evidence.parse_replay_result(stdout, stderr, commit)
+    assessment = evidence.parse_replay_result(stdout, stderr, commit, repeat)
     if requires_validation:
         logs = (stdout, stderr)
         if any(processes.MISSING_LAYER in log for log in logs):
@@ -298,16 +309,18 @@ def _comparison_checks(report):
     for run in report["runs"]:
         if run["phase"] != "trial" or run["assessment"]["issues"]:
             continue
-        host = run["assessment"]["host"]
+        context = evidence.comparison_host_context(run["assessment"].get("host"))
+        if context is None:
+            report["issues"].append("observed invocation host context is unavailable")
+        else:
+            contexts.append(context)
         native = run["assessment"]["native"]
-        contexts.append({section: {key: host[section].get(key) for key in keys} for section, keys in (
-            ("system", ("os", "cpu", "cpu_threads")),
-            ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
         work.append({key: native[key] for key in ("frames", "submits", "threads", "frames_compared")})
     if contexts and any(context != contexts[0] for context in contexts[1:]):
         report["issues"].append("observed host/GPU/driver context differs between trials")
     if work and any(counts != work[0] for counts in work[1:]):
         report["issues"].append("reported frame/submission/thread/reference counts differ between trials")
+    report["issues"] = list(dict.fromkeys(report["issues"]))
 
 
 def _capture_metadata(capture, report):
@@ -338,10 +351,10 @@ def _run_one(recipe, report, output, arm_name, phase, iteration, runtime, captur
     seed_manifest = evidence.replay_tree_manifest(seed)
     _copy_tree(seed, cache, seed_manifest)
     arm = recipe["arms"][arm_name]
-    command = [str(runtime / arm["replay"]), str(capture), "--strict", "--no-synthesize", "--repeat", "1"]
+    command = [str(runtime / arm["replay"]), str(capture), "--strict", "--no-synthesize", "--repeat", str(recipe["repeat"])]
     result = execute_replay_trial(command, root, _trial_environment(recipe, arm, runtime, cache),
                                   recipe["timeout"], recipe["log_mib"] * 1024 * 1024)
-    assessment = _assess_replay(root, arm["commit"], _requires_validation(recipe["environment"]))
+    assessment = _assess_replay(root, arm["commit"], _requires_validation(recipe["environment"]), recipe["repeat"])
     for key in ("timed_out", "log_limit"):
         if result[key]:
             assessment["issues"].append(key)
@@ -400,7 +413,7 @@ def run_replay_comparison(recipe, output):
     manifests = {name: evidence.replay_tree_manifest(path) for name, path in paths.items()}
     output.mkdir(parents=True, exist_ok=False)
     report = {"format": "aps5-frame-replay-comparison/1", "recipe": recipe, "input_paths": {name: str(path) for name, path in paths.items()},
-              "inputs": manifests, "runs": [], "issues": [], "unknowns": list(NOTES), "complete": False}
+              "inputs": manifests, "runs": [], "issues": [], "unknowns": _trial_notes(recipe["repeat"]), "complete": False}
     _write_json(output / "report.json", report)
     try:
         capture = output / "capture"
@@ -438,6 +451,7 @@ def run_replay_comparison(recipe, output):
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["issues"].append(str(error))
     finally:
+        report["issues"] = list(dict.fromkeys(report["issues"]))
         _write_json(output / "comparison.json", report)
         try:
             report["artifacts"] = evidence.replay_tree_manifest(output, exclude=("report.json", "report.md"))
@@ -464,18 +478,29 @@ def _offline_report(directory):
         raise ValueError("invalid original comparison state")
     environment = _environment(original["recipe"].get("environment", {}), shared=True)
     requires_validation = _requires_validation(environment)
+    low, high, default = LIMITS["repeat"]
+    repeat = original["recipe"].get("repeat", default)
+    if type(repeat) is not int or not low <= repeat <= high:
+        raise ValueError("invalid saved recipe repeat")
     original["artifacts"] = report["artifacts"]
+    seen_run_paths = set()
     for run in original["runs"]:
         if not isinstance(run, dict) or run.get("arm") not in ARMS or run.get("phase") not in ("warmup", "trial"):
             raise ValueError("invalid run identity")
         if type(run.get("iteration")) is not int or not 1 <= run["iteration"] <= 20:
             raise ValueError("invalid run iteration")
-        if run.get("path") != f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}":
+        run_path = f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}"
+        if run.get("path") != run_path:
             raise ValueError("invalid run evidence path")
-        root = directory / run["path"]
+        if run_path in seen_run_paths:
+            raise ValueError(f"duplicate run evidence path: {run_path}")
+        seen_run_paths.add(run_path)
+        root = directory / run_path
         process = _read_json(root / "process.json")
         if not isinstance(process, dict) or type(process.get("timed_out")) is not bool or type(process.get("log_limit")) is not bool:
             raise ValueError("invalid process evidence")
+        if process.keys() & {"arm", "phase", "iteration", "path"}:
+            raise ValueError(f"process evidence contains run identity: {run_path}")
         if process.get("returncode") is not None and type(process["returncode"]) is not int:
             raise ValueError("invalid process return code")
         if not isinstance(process.get("io_errors"), list) or any(not isinstance(error, str) for error in process["io_errors"]):
@@ -487,7 +512,7 @@ def _offline_report(directory):
         commit = arms[run["arm"]].get("commit")
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("invalid expected runtime commit")
-        native = _assess_replay(root, commit, requires_validation)
+        native = _assess_replay(root, commit, requires_validation, repeat)
         for key in ("timed_out", "log_limit"):
             if run[key]:
                 native["issues"].append(key)
@@ -495,6 +520,21 @@ def _offline_report(directory):
             native["issues"].append(f"process exit {run['returncode']}")
         native["issues"].extend(run["io_errors"])
         run["assessment"] = native
+    if original["complete"]:
+        expected_run_paths = set()
+        for phase, key in (("warmup", "warmups"), ("trial", "trials")):
+            low, high, default = LIMITS[key]
+            count = original["recipe"].get(key, default)
+            if type(count) is not int or not low <= count <= high:
+                raise ValueError(f"invalid saved recipe {key}")
+            expected_run_paths.update(f"runs/{phase}-{iteration:02d}-{arm}"
+                                      for iteration in range(1, count + 1) for arm in ARMS)
+        missing = expected_run_paths - seen_run_paths
+        if missing:
+            raise ValueError("complete comparison is missing planned runs: " + ", ".join(sorted(missing)))
+        unexpected = seen_run_paths - expected_run_paths
+        if unexpected:
+            raise ValueError("complete comparison has unexpected runs: " + ", ".join(sorted(unexpected)))
     _comparison_checks(original)
     return evidence.replay_comparison_report(original)
 
@@ -518,7 +558,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command in ("run", "validate"):
-            recipe = validate_replay_recipe(_read_json(args.recipe), args.recipe.absolute().parent)
+            recipe = validate_replay_recipe(_read_json(args.recipe, strip_bom=True), args.recipe.absolute().parent)
             if args.command == "validate":
                 for name, (files, size) in preflight_replay_inputs(recipe).items():
                     print(f"{name}: {files} files, {size} bytes")
