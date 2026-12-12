@@ -85,18 +85,38 @@ def cluster_crashes(entries, stacks):
 
 def annotate(rows, db):
     locations = defaultdict(list)
+    names = {row["function"] for row in rows}
+    aliases = {}
+    if names:
+        for path in nid_names.source_files(nid_names.PRX):
+            for nid, name in nid_names.source_aliases(path.read_text(encoding="utf-8")):
+                canonical = re.sub(r"_nid_no_patch(?:_cut)?$", "", nid_names.strip_nid_postfix(name))
+                for key in (name, canonical):
+                    if key in names:
+                        aliases.setdefault(key, nid)
     for row in rows:
         name = row["function"]
-        row["symbol"] = db.get(name, name)
-        row["nid"] = name if name in db else nid_names.compute_nid(nid_names.strip_nid_postfix(name))
+        nid = aliases.get(name, name if name in db else None)
+        row["nid"] = nid or nid_names.compute_nid(nid_names.strip_nid_postfix(name))
+        row["symbol"] = db.get(row["nid"], name)
     if rows:
         for entry in nid_names.source_locations({row["nid"] for row in rows}):
             locations[entry["nid"]].append(entry)
+    root = (nid_names.ROOT / "docs/dev/debt").resolve()
     for row in rows:
         row["sources"] = locations[row["nid"]]
-        debt = nid_names.ROOT / "docs/dev/debt" / ((row["library"] or "") + ".md")
-        row["debt_lines"] = [i for i, line in enumerate(debt.read_text(encoding="utf-8").splitlines(), 1)
-                             if row["symbol"] in line] if debt.is_file() else []
+        row["debt_lines"] = []
+        library = row["library"] or ""
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", library) or ".." in library or library == ".":
+            continue
+        try:
+            debt = (root / (library + ".md")).resolve(strict=True)
+            if debt.parent != root or debt.suffix != ".md" or not debt.is_file():
+                continue
+            lines = debt.read_text(encoding="utf-8").splitlines()
+        except (OSError, RuntimeError):
+            continue
+        row["debt_lines"] = [i for i, line in enumerate(lines, 1) if row["symbol"] in line]
 
 
 def analyze(reports, stacks):
