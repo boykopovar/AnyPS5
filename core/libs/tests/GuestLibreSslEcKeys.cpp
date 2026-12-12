@@ -1,11 +1,15 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include <cerrno>
 #include <climits>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 
@@ -542,6 +546,60 @@ static void CheckCompressedPoints() {
     }
 }
 
+template<typename TAction> static void RequireSignRejected(TAction action, const char* reason, const char* what) {
+    errno = 71;
+    try {
+        action();
+    } catch (const std::invalid_argument& error) {
+        Require(std::string(error.what()) == std::string("ECDSA_sign_nid_postfix: ") + reason, what);
+        Require(errno == 71, what);
+        return;
+    }
+    Require(false, what);
+}
+
+static void CheckSignGuestPointers() {
+    auto* const unmapped = reinterpret_cast<unsigned char*>(static_cast<std::uintptr_t>(0x10));
+    EcKey* key = EC_KEY_new_by_curve_name_nid_postfix(415);
+    Require(EC_KEY_generate_key_nid_postfix(key) == 1, "EC_KEY_generate_key for guest pointer checks");
+    unsigned char digest[32];
+    for (std::size_t i = 0; i < sizeof(digest); ++i) digest[i] = static_cast<unsigned char>(i * 29 + 5);
+    unsigned char signature[160];
+    unsigned int signatureLength = 0;
+
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, unmapped, sizeof(digest), signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of an unmapped digest");
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, unmapped, INT_MAX, signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of an unmapped digest with the largest length");
+    GuardedBuffer digestTail;
+    unsigned char* const shortDigest = digestTail.At(16);
+    std::memcpy(shortDigest, digest, 16);
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, shortDigest, sizeof(digest), signature, &signatureLength, key); }, "unreadable digest", "ECDSA_sign of a digest that runs into a guard page");
+    Require(signatureLength == 0, "a faulting digest leaves the signature length");
+
+    unsigned char* const edgeDigest = digestTail.At(sizeof(digest));
+    std::memcpy(edgeDigest, digest, sizeof(digest));
+    GuardedBuffer output;
+    const auto size = static_cast<std::size_t>(ECDSA_size_nid_postfix(key));
+    unsigned char* const edgeSignature = output.At(size);
+    unsigned int* const edgeLength = output.At<unsigned int>(1);
+    Require(ECDSA_sign_nid_postfix(0, edgeDigest, sizeof(digest), signature, edgeLength, key) == 1, "ECDSA_sign of a digest that ends at a guard page");
+    Require(*edgeLength > 0 && *edgeLength <= size, "ECDSA_sign length before a guard page");
+    Require(Verify(digest, sizeof(digest), Bytes(signature, signature + *edgeLength), key) == 1, "ECDSA_verify of a signature from a guarded digest");
+    signatureLength = 0;
+    Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), edgeSignature, &signatureLength, key) == 1, "ECDSA_sign into a signature that ends at a guard page");
+    Require(Verify(digest, sizeof(digest), Bytes(edgeSignature, edgeSignature + signatureLength), key) == 1, "ECDSA_verify of a signature before a guard page");
+
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature, reinterpret_cast<unsigned int*>(unmapped), key); }, "unwritable signature length", "ECDSA_sign with an unmapped length");
+    output.ReadOnly();
+    signatureLength = 0;
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), edgeSignature, &signatureLength, key); }, "unwritable signature", "ECDSA_sign into a read-only signature");
+    Require(signatureLength == 0, "a read-only signature leaves the signature length");
+    EC_KEY_free_nid_postfix(key);
+
+    EcKey* empty = EC_KEY_new_by_curve_name_nid_postfix(415);
+    RequireSignRejected([&] { ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature, reinterpret_cast<unsigned int*>(unmapped), empty); }, "unwritable signature length", "ECDSA_sign without a private key and an unmapped length");
+    EC_KEY_free_nid_postfix(empty);
+}
+
 int main() {
     CheckCompressedPoints();
     CheckPointEncoding();
@@ -549,5 +607,6 @@ int main() {
     CheckKnownSignatures();
     CheckSharedSecrets();
     CheckKeyChanges();
+    CheckSignGuestPointers();
     return 0;
 }
