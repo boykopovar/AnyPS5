@@ -43,6 +43,18 @@ void Require(bool condition, std::source_location location = std::source_locatio
 }
 
 template <typename Callable>
+void RequireFault(Callable call, std::string_view function, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+template <typename Callable>
 void RequireInvalidArgument(Callable call, std::source_location location = std::source_location::current()) {
     try {
         call();
@@ -585,6 +597,15 @@ void TestExtensions() {
     Require(allocations.empty());
 }
 
+bool GetExtensionFaults(const LibreSsl3X509Crl* crl) {
+    try {
+        X509_CRL_get_ext_d2i_nid_postfix(crl, 88, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestExtensionArgumentErrors() {
     const Bytes der = BuildCrl(Join({
         TbsHead(),
@@ -595,6 +616,10 @@ void TestExtensionArgumentErrors() {
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(nullptr, 88, nullptr, nullptr); });
     LibreSsl3X509Crl withoutInfo{};
     RequireInvalidArgument([&] { X509_CRL_get_ext_d2i_nid_postfix(&withoutInfo, 88, nullptr, nullptr); });
+    Require(GetExtensionFaults(reinterpret_cast<const LibreSsl3X509Crl*>(static_cast<std::uintptr_t>(0x10))));
+    LibreSsl3X509Crl badInfo{};
+    badInfo.crl = reinterpret_cast<LibreSsl3CrlInfo*>(static_cast<std::uintptr_t>(0x10));
+    Require(GetExtensionFaults(&badInfo));
     FreeCrlValue(crl);
     Require(allocations.empty());
 }
@@ -630,11 +655,20 @@ void TestGet0ByCert() {
     LibreSsl3CertificateInfo withoutSerialInfo{};
     LibreSsl3Certificate withoutSerial{};
     SetCertificate(withoutSerial, withoutSerialInfo, nullptr, nullptr);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr) == -1);
-    Require(X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &withoutSerial); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3CrlInfo withoutRevokedInfo{};
+    LibreSsl3X509Crl withoutRevoked{};
+    withoutRevoked.crl = &withoutRevokedInfo;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    LibreSsl3Stack noRevoked{};
+    withoutRevokedInfo.revoked = &noRevoked;
+    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutRevoked, nullptr, &withoutSerial) == 0);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, nullptr); }, "X509_CRL_get0_by_cert_nid_postfix");
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(nullptr, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
     LibreSsl3X509Crl withoutInfo{};
-    Require(X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate) == -1);
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(&withoutInfo, nullptr, &matchingCertificate); }, "X509_CRL_get0_by_cert_nid_postfix");
+    LibreSsl3Certificate certificateWithoutInfo{};
+    RequireFault([&] { X509_CRL_get0_by_cert_nid_postfix(crl, nullptr, &certificateWithoutInfo); }, "X509_CRL_get0_by_cert_nid_postfix");
 
     LibreSsl3CertificateInfo matchingIssuerInfo{};
     LibreSsl3Certificate matchingIssuer{};

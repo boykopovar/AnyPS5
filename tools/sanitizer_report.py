@@ -74,6 +74,9 @@ def report_excerpt(text):
 
 
 def first_report(output, patterns=REPORT_LINES):
+    if ((patterns is REPORT_LINES or patterns is FAILURE_LINES) and
+            "Sanitizer:" not in output and "runtime error: " not in output):
+        return ""
     for pattern in patterns:
         if match := pattern.search(output):
             return report_excerpt(match.group(0))

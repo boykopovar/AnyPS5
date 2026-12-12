@@ -27,6 +27,7 @@ struct Options {
     std::optional<std::uint64_t> retranslateFrom;
     std::optional<std::filesystem::path> inputs;
     unsigned workers = 6;
+    unsigned batch = 256;
     bool dryRun = false;
     bool probe = false;
     bool job = true;
@@ -53,6 +54,7 @@ inline Options Parse(std::span<const std::string_view> arguments) {
     Options options;
     bool seenCap = false;
     bool seenCpu = false;
+    bool seenBatch = false;
     for (std::size_t index = 0; index < arguments.size(); ++index) {
         const auto argument = arguments[index];
         const auto value = [&]() -> std::string_view {
@@ -73,6 +75,10 @@ inline Options Parse(std::span<const std::string_view> arguments) {
             options.inputs = std::filesystem::path(file);
         }
         else if (argument == "--workers") options.workers = static_cast<unsigned>(ParseNumber(argument, value(), 1, 64));
+        else if (argument == "--batch" && !seenBatch) {
+            seenBatch = true;
+            options.batch = static_cast<unsigned>(ParseNumber(argument, value(), 1, 1u << 20u));
+        }
         else if (argument == "--dry-run") options.dryRun = true;
         else if (argument == "--probe") options.probe = true;
         else if (argument == "--no-job") options.job = false;
@@ -94,10 +100,14 @@ inline Options Parse(std::span<const std::string_view> arguments) {
     if (seenCpu) throw std::runtime_error("--cpu-percent caps the CPU rate of the Windows job object; other hosts have no such cap");
 #endif
     if (seenCpu && !options.job) throw std::runtime_error("--cpu-percent needs the job object that --no-job turns off");
+#ifdef _WIN32
+    if (seenCap && !options.job) throw std::runtime_error("--memory-cap-mib is enforced by the job object that --no-job turns off");
+#endif
     if (options.cacheRoot.empty()) throw std::runtime_error("--cache-root DIRECTORY is required: the root the title's shader cache uses");
     if (options.probe) options.dryRun = true;
     if (options.inputs && options.retranslateFrom) throw std::runtime_error("use either --inputs or --retranslate");
     if ((options.inputs || options.retranslateFrom) && options.dryRun) throw std::runtime_error("retranslation needs build mode");
+    if (seenBatch && !options.inputs && !options.retranslateFrom) throw std::runtime_error("--batch sizes the recipe batches of --retranslate or --inputs");
     if (options.killMiB >= options.stopMiB) throw std::runtime_error("--kill-free-mib must be below --stop-free-mib");
     if (options.stopMiB > options.reserveMiB) throw std::runtime_error("--reserve-mib must be at least --stop-free-mib");
     return options;
@@ -110,6 +120,9 @@ inline MemoryAction Judge(std::uint64_t availableBytes, const Options& options) 
 }
 
 inline std::uint64_t MemoryCapBytes(std::uint64_t availableBytes, const Options& options) {
+#ifdef _WIN32
+    if (!options.job) return 0;
+#endif
     if (options.capMiB) return *options.capMiB * MiB;
     const auto reserve = options.reserveMiB * MiB;
     if (availableBytes <= reserve) return 0;

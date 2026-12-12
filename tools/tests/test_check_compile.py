@@ -200,6 +200,44 @@ target_compile_definitions(unit PRIVATE $<$<CONFIG:Release>:USE_RELEASE>)
                 self.assertEqual(len(owners), 1)
                 self.assertIn("-DUSE_RELEASE", owners[0]["arguments"])
 
+    def test_ninja_ignores_the_database_left_after_disabling_export(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", '''cmake_minimum_required(VERSION 3.17)
+project(ReconfiguredSyntax C)
+add_library(probe STATIC source.c)
+target_compile_definitions(probe PRIVATE PROBE_MODE=${PROBE_MODE})
+''')
+        self.source("source.c", "int probe(void) { return PROBE_MODE; }\n")
+
+        for generator in ("Ninja", "Ninja Multi-Config"):
+            with self.subTest(generator=generator):
+                build = self.root / generator
+                configure = [cmake, "-S", str(self.root), "-B", str(build), "-G", generator,
+                             f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                             "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY"]
+                subprocess.run([*configure, "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DPROBE_MODE=1"],
+                               check=True, capture_output=True)
+                database = build / "compile_commands.json"
+                original = database.read_bytes()
+                self.assertIn(b"-DPROBE_MODE=1", original)
+                subprocess.run([*configure, "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF", "-DPROBE_MODE=2"],
+                               check=True, capture_output=True)
+                if not database.is_file():
+                    database.write_bytes(original)
+                self.assertEqual(database.read_bytes(), original)
+
+                result = self.tool("--build", build, "--dry-run", "source.c")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = json.loads(result.stdout)["translation_units"][0]["commands"]
+                self.assertTrue(commands)
+                for command in commands:
+                    self.assertIn("-DPROBE_MODE=2", command["arguments"])
+                    self.assertNotIn("-DPROBE_MODE=1", command["arguments"])
+
     def test_source_only_request_does_not_require_ninja(self):
         self.source("source.c")
         self.manifest([self.entry("source.c", "cc -c source.c")])

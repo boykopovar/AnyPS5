@@ -48,6 +48,7 @@ constexpr int ErrorFileBufferSize = static_cast<int>(0x80848105);
 constexpr int ErrorNotInitialized = static_cast<int>(0x80848110);
 constexpr int ErrorAlreadyInitialized = static_cast<int>(0x80848111);
 constexpr std::size_t InlineCapacity = 15;
+constexpr std::size_t MaxNestingDepth = 512;
 constexpr std::size_t MaxStringSize = std::numeric_limits<std::size_t>::max() - 2;
 constexpr char Red = 0;
 constexpr char Black = 1;
@@ -1086,7 +1087,7 @@ bool ParseString(String& out, InputStream& stream) {
     }
 }
 
-bool ParseValue(Value& value, InputStream& stream, Value* parent);
+bool ParseValue(Value& value, InputStream& stream, Value* parent, std::size_t depth);
 
 bool ParseStringValue(Value& value, InputStream& stream, Value* parent) {
     SetType(value, TypeString);
@@ -1094,7 +1095,7 @@ bool ParseStringValue(Value& value, InputStream& stream, Value* parent) {
     return ParseString(*Required(value.type == TypeString ? value.payload.string : nullptr), stream);
 }
 
-bool ParseArray(Value& value, InputStream& stream, Value* parent) {
+bool ParseArray(Value& value, InputStream& stream, Value* parent, std::size_t depth) {
     SetType(value, TypeArray);
     SetParent(value, parent);
     Array* array = value.type == TypeArray ? value.payload.array : nullptr;
@@ -1109,12 +1110,12 @@ bool ParseArray(Value& value, InputStream& stream, Value* parent) {
             throw;
         }
         DestroyValue(element);
-        if (!ParseValue(array->head->previous->value, stream, &value)) return false;
+        if (!ParseValue(array->head->previous->value, stream, &value, depth)) return false;
         if (!Expect(stream, ',')) return Expect(stream, ']');
     }
 }
 
-bool ParseObject(Value& value, InputStream& stream, Value* parent) {
+bool ParseObject(Value& value, InputStream& stream, Value* parent, std::size_t depth) {
     SetType(value, TypeObject);
     SetParent(value, parent);
     Object* object = value.type == TypeObject ? value.payload.object : nullptr;
@@ -1123,7 +1124,7 @@ bool ParseObject(Value& value, InputStream& stream, Value* parent) {
     for (;;) {
         if (!Expect(stream, '"') || !ParseString(key.text, stream) || !Expect(stream, ':')) return false;
         Value& member = Subscript(*Required(object), key.text);
-        if (!ParseValue(member, stream, &value)) return false;
+        if (!ParseValue(member, stream, &value, depth)) return false;
         Truncate(key.text);
         if (!Expect(stream, ',')) return Expect(stream, '}');
     }
@@ -1196,7 +1197,7 @@ bool ParseNumber(Value& value, InputStream& stream, Value* parent) {
     return true;
 }
 
-bool ParseValue(Value& value, InputStream& stream, Value* parent) {
+bool ParseValue(Value& value, InputStream& stream, Value* parent, std::size_t depth) {
     SkipWhitespace(stream);
     if (stream.status < 0) return false;
     const int character = Get(stream);
@@ -1220,9 +1221,11 @@ bool ParseValue(Value& value, InputStream& stream, Value* parent) {
     case '"':
         return ParseStringValue(value, stream, parent);
     case '[':
-        return ParseArray(value, stream, parent);
+        if (depth >= MaxNestingDepth) return false;
+        return ParseArray(value, stream, parent, depth + 1);
     case '{':
-        return ParseObject(value, stream, parent);
+        if (depth >= MaxNestingDepth) return false;
+        return ParseObject(value, stream, parent, depth + 1);
     default:
         Unget(stream);
         if ((character >= '0' && character <= '9') || character == '-') return ParseNumber(value, stream, parent);
@@ -1234,7 +1237,7 @@ int Parse(Value& value, ParserReadCallback read, void* context) {
     if (_ZN3sce4Json11s_initparamE_nid_no_patch == nullptr) return ErrorNotInitialized;
     InputStream stream {read, context, -1, 0, false};
     try {
-        if (ParseValue(value, stream, nullptr)) return 0;
+        if (ParseValue(value, stream, nullptr, 0)) return 0;
         return stream.status < 0 ? stream.status : ErrorParse;
     } catch (...) {
         SetType(value, TypeNull);
@@ -1783,17 +1786,17 @@ bool APS5_VABI _ZN3sce4Json6Parser11parseStringERNS0_5ValueERNS0_11InputStreamEP
 APS5_EXPORT("bglw6PJL4nw", _ZN3sce4Json6Parser11parseStringERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser10parseArrayERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(Value* value, InputStream* stream, Value* parent) {
-    return ParseArray(*value, *stream, parent);
+    return ParseArray(*value, *stream, parent, 1);
 }
 APS5_EXPORT("cYDA0oEX5Y4", _ZN3sce4Json6Parser10parseArrayERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(Value* value, InputStream* stream, Value* parent) {
-    return ParseValue(*value, *stream, parent);
+    return ParseValue(*value, *stream, parent, 0);
 }
 APS5_EXPORT("vR3+bfUo-Qo", _ZN3sce4Json6Parser10parseValueERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch);
 
 bool APS5_VABI _ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch(Value* value, InputStream* stream, Value* parent) {
-    return ParseObject(*value, *stream, parent);
+    return ParseObject(*value, *stream, parent, 1);
 }
 APS5_EXPORT("HwBrtLl-5IY", _ZN3sce4Json6Parser11parseObjectERNS0_5ValueERNS0_11InputStreamEPS2__nid_no_patch);
 

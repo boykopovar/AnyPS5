@@ -303,6 +303,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     if (retryStageInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
+        const auto seeded = ReadPipelineInputs(PipelineInputsPath());
+        Require(seeded.present && !seeded.headerValid && seeded.requests.empty() && seeded.graphics.empty(), "the first graphics input write replaced or appended to the incompatible input store");
         Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
         device.Draw(state, draw, shaders);
     }
@@ -1215,8 +1217,10 @@ void ComputeInputIdentityTests() {
     const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
     const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
     auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
+    bool waitedForLock = false;
     if (replay) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        const auto lockDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!(waitedForLock = replay->WaitedForJournalLock()) && !replay->Done() && std::chrono::steady_clock::now() < lockDeadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         replay->Cancel();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1226,6 +1230,7 @@ void ComputeInputIdentityTests() {
     release.set_value();
     if (replay) replay->Wait();
     Inputs::FlushPipelineJournal();
+    Require(waitedForLock, "journal replay finished or timed out before it waited for the stalled writer's journal lock");
     Require(cancelled, "journal replay cancellation waited for a stalled writer");
     Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
     Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
@@ -1963,10 +1968,29 @@ int main(int argc, char** argv) {
                     auto older = contents.requests.front();
                     --older.sourceVersion;
                     older.output.low ^= 1u;
+                    auto stale = graphics;
+                    auto staleRequests = contents.requests;
+                    GraphicsPipelineRecipe staleRecipe;
+                    Require(DecodeGraphicsPipelineRecipe(stale.recipe, staleRecipe) && staleRecipe.stages.size() == stale.stages.size(),
+                            "could not decode the recorded graphics recipe");
+                    for (std::size_t index = 0; index < stale.stages.size(); ++index) {
+                        auto& stage = stale.stages[index];
+                        if (stage.Generated()) continue;
+                        const auto request = std::ranges::find_if(staleRequests, [&](const PipelineInputRequest& entry) {
+                            return entry.id == stage.request && entry.stage == stage.stage && entry.output == stage.output;
+                        });
+                        Require(request != staleRequests.end(), "a recorded graphics stage has no request");
+                        stage.output.low ^= 2u;
+                        request->output = stage.output;
+                        staleRecipe.stages[index].identity = stage.output;
+                    }
+                    stale.recipe = EncodeGraphicsPipelineRecipe(staleRecipe);
+                    for (auto& stage : staleRecipe.stages) stage.identity = {};
+                    stale.id = GraphicsPipelineInputId(stale.stages, EncodeGraphicsPipelineRecipe(staleRecipe));
                     std::ofstream source(path, std::ios::binary | std::ios::trunc);
                     for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
-                                              EncodePipelineInputRequest(contents.requests[0]), EncodePipelineInputRequest(contents.requests[1]),
-                                              EncodePipelineInputGraphics(graphics)}) {
+                                              EncodePipelineInputRequest(staleRequests[0]), EncodePipelineInputRequest(staleRequests[1]),
+                                              EncodePipelineInputGraphics(stale)}) {
                         source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
                     }
                     source.close();
@@ -2180,6 +2204,22 @@ int main(int argc, char** argv) {
                 auto marker = path;
                 marker += ".incomplete";
                 Require(std::filesystem::exists(marker), "cutting the torn tail did not record the store's loss first");
+                {
+                    auto foreign = input;
+                    ++foreign.sourceVersion;
+                    std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
+                    for (const auto& bytes : {EncodePipelineInputsHeader(recovered.generation), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
+                        rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    }
+                    rewritten.close();
+                    Require(rewritten.good(), "could not rewrite the input store with another source version's request");
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
+                FlushPipelineInputs();
+                const auto current = ReadPipelineInputs(path);
+                Require(current.headerValid && current.requests.size() == 2 && current.compute.size() == 1 &&
+                        std::ranges::count(current.requests, input.sourceVersion, &PipelineInputRequest::sourceVersion) == 1,
+                        "a compute pipeline already in the store did not record its current source version's request");
                 if (externalDirectory) {
                     device->WaitForPipelineJournalReplay();
                     device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -2188,9 +2228,13 @@ int main(int argc, char** argv) {
                     auto older = input;
                     --older.sourceVersion;
                     older.output.low ^= 1u;
+                    auto stale = input;
+                    stale.output.low ^= 2u;
+                    auto staleCompute = contents.compute.front();
+                    staleCompute.output = stale.output;
                     std::ofstream source(path, std::ios::binary | std::ios::trunc);
                     for (const auto& record : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(older),
-                                              EncodePipelineInputRequest(input), EncodePipelineInputCompute(contents.compute.front())}) {
+                                              EncodePipelineInputRequest(stale), EncodePipelineInputCompute(staleCompute)}) {
                         source.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
                     }
                     source.close();
