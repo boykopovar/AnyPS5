@@ -259,6 +259,12 @@ const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {
     }
 }
 
+void* APS5_VABI SSL_get_wbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_get_wbio requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::wbio, __func__);
+}
+
 int APS5_VABI SSL_CTX_set_min_proto_version_nid_postfix(LibreSsl3SslCtx* context, std::uint16_t version) {
     return SetContextVersionBound(context, version, true, __func__);
 }
