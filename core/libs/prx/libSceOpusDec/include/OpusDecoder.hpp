@@ -114,6 +114,7 @@ public:
         }
         auto& decoder = *decoderPtr;
         std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
         const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
@@ -203,6 +204,7 @@ public:
         }
         auto& decoder = *decoderPtr;
         std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
@@ -261,8 +263,16 @@ public:
 
     int Destroy(void* state) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        if (decoders.erase(state) == 0) return error(1);
+        std::shared_ptr<Decoder> decoder;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoder = std::move(found->second);
+            decoders.erase(found);
+        }
+        std::lock_guard decoderLock(decoder->mutex);
+        decoder->destroyed = true;
         return 0;
     }
 
@@ -469,6 +479,7 @@ private:
         std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
+        bool destroyed = false;
         std::int32_t inbandFec = 0;
         std::int32_t gain = 0;
         std::int32_t unknownFlag = 0;

@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <thread>
 #include <opus.h>
 
 namespace {
@@ -383,6 +385,61 @@ void RequireCtl(int callerApplication, int codecApplication) {
     opus_encoder_destroy(reference);
 }
 
+void RequireConcurrentDestroyAndIndependentEncoders(int callerApplication, int codecApplication) {
+    std::uint32_t context = 0;
+    Require(sceOpusCeltEncInitialize(&context) == 0);
+    std::array<std::int16_t, 1920> samples{};
+    FillSine(samples.data(), 960, 2, 48000, 0);
+    bool sawCompleted = false;
+    bool sawDestroyed = false;
+    for (int round = 0; round < 64; ++round) {
+        std::array<std::uint8_t, 1024> state{};
+        Require(sceOpusCeltEncCreateEx(&context, ToState(state), 48000, 2, callerApplication) == 0);
+        std::array<std::uint8_t, 1024> packet{};
+        packet.fill(0x23u);
+        std::atomic<bool> started{false};
+        int result = 0;
+        std::thread worker([&] {
+            started.store(true, std::memory_order_release);
+            result = sceOpusCeltEncEncode(ToState(state), samples.data(), 960, packet.data(), static_cast<int>(packet.size()));
+        });
+        while (!started.load(std::memory_order_acquire)) {}
+        Require(sceOpusCeltEncDestroy(ToState(state)) == 0);
+        packet.fill(0x5Au);
+        worker.join();
+        Require(result > 2 || result == EncoderError(CtlMarkerError));
+        if (result > 2) sawCompleted = true;
+        else sawDestroyed = true;
+        Require(std::all_of(packet.begin(), packet.end(), [](std::uint8_t byte) { return byte == 0x5Au; }));
+    }
+    Require(sawCompleted || sawDestroyed);
+
+    std::array<std::uint8_t, 1024> stateA{}, stateB{};
+    Require(sceOpusCeltEncCreateEx(&context, ToState(stateA), 48000, 2, callerApplication) == 0);
+    Require(sceOpusCeltEncCreateEx(&context, ToState(stateB), 48000, 2, callerApplication) == 0);
+    const auto runWorker = [&](OpusCeltEncoder* encoderState) {
+        int opusError = OPUS_OK;
+        auto* reference = opus_encoder_create(48000, 2, codecApplication, &opusError);
+        Require(reference && opusError == OPUS_OK);
+        std::array<std::int16_t, 1920> frameSamples{};
+        std::array<std::uint8_t, 1024> packet{}, expected{};
+        for (int frame = 0; frame < 32; ++frame) {
+            FillSine(frameSamples.data(), 960, 2, 48000, frame * 960);
+            const int bytes = sceOpusCeltEncEncode(encoderState, frameSamples.data(), 960, packet.data(), static_cast<int>(packet.size()));
+            const int expectedBytes = opus_encode(reference, frameSamples.data(), 960, expected.data(), static_cast<int>(expected.size()));
+            Require(bytes > 2 && bytes == expectedBytes && std::equal(packet.begin(), packet.begin() + bytes, expected.begin()));
+        }
+        opus_encoder_destroy(reference);
+    };
+    std::thread threadA(runWorker, ToState(stateA));
+    std::thread threadB(runWorker, ToState(stateB));
+    threadA.join();
+    threadB.join();
+    Require(sceOpusCeltEncDestroy(ToState(stateA)) == 0);
+    Require(sceOpusCeltEncDestroy(ToState(stateB)) == 0);
+    Require(sceOpusCeltEncTerminate(&context) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -559,6 +616,7 @@ int main() {
     Require(sceOpusCeltEncDestroy(ToState(liveState)) == 0);
     RequireCtl(callerApplication, codecApplication);
     RequireEarlyAnswers(callerApplication);
+    RequireConcurrentDestroyAndIndependentEncoders(callerApplication, codecApplication);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
