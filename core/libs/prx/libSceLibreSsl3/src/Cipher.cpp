@@ -32,6 +32,12 @@ std::uint64_t APS5_VABI SSL_CIPHER_get_id_nid_postfix(const LibreSsl3Cipher* cip
     return ReadFieldAt<std::uint64_t>(cipher, offsetof(LibreSsl3Cipher, id), "SSL_CIPHER_get_id requires a readable cipher");
 }
 
+int APS5_VABI EVP_CIPHER_block_size_nid_disambig1_nid_postfix(const LibreSsl3EvpCipher* cipher) {
+    if (!cipher)
+        throw std::invalid_argument("EVP_CIPHER_block_size requires a cipher");
+    return ReadFieldAt<int>(cipher, offsetof(LibreSsl3EvpCipher, blockSize), "EVP_CIPHER_block_size requires a readable cipher");
+}
+
 int APS5_VABI EVP_CIPHER_iv_length_nid_postfix(const LibreSsl3EvpCipher* cipher) {
     if (!cipher)
         throw std::invalid_argument("EVP_CIPHER_iv_length requires a cipher");

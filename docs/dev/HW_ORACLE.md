@@ -229,6 +229,31 @@ measured here; a result that depends on these differences needs a run on RDNA2.
 - `probe_catalog.py` passes 0 or 1 for both modes, so its probes don't run on gfx12.
 - `ds_cmpst_b32` is not accepted, as on gfx11.
 
+## f64 reciprocal and root tables
+
+`tools/rdna2-datapath/` derives the 128 rows of `ReciprocalRows`, `RootReciprocalRows` and `RootRows` in
+`SpirvAluEmitterFloat64.cpp` from the hardware, on Linux with an RDNA 2 GPU:
+
+```sh
+python3 tools/rdna2-datapath/record.py /tmp/datapath
+python3 tools/rdna2-datapath/tables.py /tmp/datapath --check
+```
+
+`record.py` runs `v_rcp_f64` on every value of the top 23 fraction bits at exponent 0, and `v_rsq_f64` and `v_sqrt_f64`
+at exponents 0 and 1, with the low 29 input bits zero (5 x 2^23 results). It then runs 2^20 sample inputs per
+instruction with f64 denormals kept and flushed: zeros, infinities, NaNs, denormals, the exponent extremes, fractions
+with only the low 29 bits set and fractions with all bits set. All of it takes about 20 minutes on gfx1036.
+
+`tables.py` builds `solve.cpp`, which fits each segment (32 for `v_rcp_f64`, 32 per exponent parity for `v_rsq_f64`,
+16 per parity for `v_sqrt_f64`). A least-squares cubic gives the first guesses; the slope and base of the linear term
+are searched until the rounded linear value matches every point the cubic places unambiguously, and the cubic weight
+`curve + 2 * floor((cubic * t + phase) / 2^shift)` is searched until the segment's model reproduces all its results. A
+segment without an exact fit fails. With `--check`, the rows are compared with the arrays in
+`SpirvAluEmitterFloat64.cpp`, and the emitter's model (the rows, the constants of each `DatapathUnit`, the low input
+bits and the special cases) is replayed on the sample recordings; any difference fails. The emitter rounds
+`cubic * (t + 1)` to nearest even instead of using the phase, which the replay covers. Without `--check` the arrays are
+printed.
+
 ## Limits
 
 Only compute kernels. Pixel-shader ops that read their inputs from LDS also work: `v_interp_*` reads the attribute

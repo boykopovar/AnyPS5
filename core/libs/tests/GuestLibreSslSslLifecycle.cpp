@@ -673,6 +673,28 @@ void TestDescriptors() {
 
     Require(SSL_set_fd_nid_postfix(ssl, 7) == 1);
     RequireSocketBio(ssl, 7);
+    auto* socketBio = static_cast<LibreSsl::Bio*>(SSL_get_rbio_nid_postfix(ssl));
+    int fd = 0;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == 7 && fd == 7);
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, nullptr) == 7);
+    fd = 13;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 13);
+    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, nullptr); });
+    RequireSocketBio(ssl, 13);
+    fd = 14;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 1, &fd) == 1);
+    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    fd = 15;
+    RequireThrows([&] { BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd); });
+    Require(socketBio->shutdown == 1 && socketBio->number == 14 && socketBio->initialized == 1);
+    socketBio->initialized = 0;
+    socketBio->flags = 1;
+    fd = 99;
+    Require(BIO_ctrl_nid_postfix(socketBio, 105, 0, &fd) == -1 && fd == 99);
+    fd = 16;
+    Require(BIO_ctrl_nid_postfix(socketBio, 104, 0, &fd) == 1);
+    RequireSocketBio(ssl, 16);
     Require(SSL_set_fd_nid_postfix(ssl, 12) == 1);
     RequireSocketBio(ssl, 12);
     Require(SSL_set_fd_nid_postfix(ssl, 0) == 1);
