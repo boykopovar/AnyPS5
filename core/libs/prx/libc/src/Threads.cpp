@@ -267,15 +267,25 @@ int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, in
 
 void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
     if (!handle)
-        throw std::invalid_argument("_Mtx_destroy: null mutex handle pointer");
-    if (!*handle || *handle == &destroyedMutexMarker)
+        GuestFault_nid_no_patch(__func__);
+    void* slot = nullptr;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&slot, handle, sizeof(slot));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    if (!slot || slot == &destroyedMutexMarker)
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
     if (mutex->count != 0)
         throw std::logic_error("_Mtx_destroy: mutex destroyed while locked");
+    void* const destroyed = &destroyedMutexMarker;
+    const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
+    errno = savedErrno;
+    if (!marked)
+        GuestFault_nid_no_patch(__func__);
     mutex->tag = 0;
     delete mutex;
-    *handle = &destroyedMutexMarker;
 }
 
 int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
@@ -337,9 +347,15 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
-    if (!target)
-        APS5_INVALID_ARG_EX;
-    const auto deadline = XtimePoint(*target, "_Mtx_timedlock");
+    if (!handle || !target)
+        GuestFault_nid_no_patch(__func__);
+    Xtime wanted{};
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&wanted, target, sizeof(wanted));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
     auto* mutex = ResolveMutex(handle, "_Mtx_timedlock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {

@@ -410,7 +410,7 @@ std::int64_t APS5_VABI PKFormatConverter_EnumConversions_nid_postfix(const JxrGu
     if (!GuestCopyIn_nid_no_patch(&localSource, sourcePF, sizeof(localSource))) APS5_INVALID_ARG_EX;
     const void* nativeTarget = nullptr;
     const auto result = JxrFormatConverterEnumConversions_nid_no_patch(&localSource, index, &nativeTarget);
-    const auto* guestTarget = reinterpret_cast<const JxrGuestGuid*>(nativeTarget);
+    const auto* guestTarget = JxrExportedPixelFormat_nid_no_patch(nativeTarget);
     if (!GuestCopyOut_nid_no_patch(targetPF, &guestTarget, sizeof(guestTarget))) APS5_INVALID_ARG_EX;
     return result;
 }

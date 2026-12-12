@@ -151,7 +151,7 @@ void testLifetime(bool reopen) {
         std::lock_guard lock(replacement->mutex);
         check(replacement->flipStatus.flipPendingNum == 0 && replacement->flipStatus.count == 0, "old request changed new port counters");
     } else {
-        check(expectFailure([&] { sceVideoOutWaitVblank(handle); }).find("closed") != std::string::npos, "closed port accepted a vblank wait");
+        check(sceVideoOutWaitVblank(handle) == VIDEO_OUT_ERROR_INVALID_HANDLE, "closed port accepted a vblank wait");
     }
     if (reopen) sceVideoOutClose(handle);
     LibcRunShutdown_nid_postfix();

@@ -17,7 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/socket.h>
 #endif
 #include <iostream>
@@ -233,7 +233,7 @@ static void CheckWriteFlushErrno(const std::string& base) {
         drainPipe();
         Require(stream.Close() == 0);
     }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     {
         fillPipe();
         const auto pageSize = ::sysconf(_SC_PAGESIZE);
@@ -786,7 +786,7 @@ static void CheckReadErrnoAndStatus(const char* path) {
         }
         if (descriptors[1] >= 0) ::close(descriptors[1]);
     }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     for (int reader = 0; reader < 6; ++reader) {
         int descriptors[2];
         Require(::socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors) == 0);

@@ -122,6 +122,17 @@ class RuntimeCallGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
             runtime_call_graph.load_graph(self.write(document([item])))
 
+    def test_filtered_load_aggregates_before_ranking_and_validates_excluded_edges(self):
+        matching = [edge(calls=5), edge(calls=5), edge(calls=9, address="0x1180")]
+        excluded = edge(calls=50, library="libSceNet")
+        graph = runtime_call_graph.load_graph(self.write(document(matching + [excluded])),
+                                              library="libSceAudioOut", limit=1)
+        self.assertEqual([item["calls"] for item in graph["edges"]], [11])
+        excluded["provider"]["offset"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "lowercase hexadecimal"):
+            runtime_call_graph.load_graph(self.write(document(matching + [excluded])),
+                                          library="libSceAudioOut", limit=0)
+
     def test_cli_applies_filters_before_limiting_json_edges(self):
         self.write({**document([edge(calls=10, provider="other.guest.prx")]), "total_calls": 15})
         tool = Path(runtime_call_graph.__file__)

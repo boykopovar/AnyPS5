@@ -1182,6 +1182,7 @@ if os.name == "nt":
     kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
     kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel32.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
@@ -1205,6 +1206,7 @@ if os.name == "nt":
     user32.SetWinEventHook.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.HMODULE, WinEventCallback, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
     user32.UnhookWinEvent.argtypes = (wintypes.HANDLE,)
     user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+    user32.PeekMessageW.argtypes = (*user32.GetMessageW.argtypes, wintypes.UINT)
     user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 
     def send_to_back(window):
@@ -1225,19 +1227,25 @@ class Session:
             self.job = kernel32.CreateJobObjectW(None, None)
             if not self.job or (not kernel32.AssignProcessToJobObject(self.job, int(self.process._handle)) and self.process.poll() is None):
                 error = ctypes.get_last_error()
+                if self.job:
+                    kernel32.CloseHandle(self.job)
                 self.process.kill()
                 raise ctypes.WinError(error)
             self.placed = set()
             self.watcher = None
+            self.watcher_thread = None
             if not interactive:
                 ready = threading.Event()
-                threading.Thread(target=self.watch_windows, args=(ready,), daemon=True).start()
+                self.watcher_thread = threading.Thread(target=self.watch_windows, args=(ready,), daemon=True)
+                self.watcher_thread.start()
                 ready.wait()
         else:
             self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
                                               f"cannot start {command[0]}")
 
     def job_process_ids(self):
+        if self.job is None:
+            return set()
         listing = ProcessIdList()
         kernel32.QueryInformationJobObject(self.job, 3, ctypes.byref(listing), ctypes.sizeof(listing), None)
         return set(listing.ids[:listing.listed])
@@ -1271,9 +1279,10 @@ class Session:
 
         callback = WinEventCallback(created)
         hook = user32.SetWinEventHook(0x8000, 0x8002, None, callback, 0, 0, 2)
+        message = wintypes.MSG()
+        user32.PeekMessageW(ctypes.byref(message), None, 0, 0, 0)
         self.watcher = kernel32.GetCurrentThreadId()
         ready.set()
-        message = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             pass
         user32.UnhookWinEvent(hook)
@@ -1341,9 +1350,17 @@ class Session:
 
     def kill(self):
         if os.name == "nt":
-            kernel32.TerminateJobObject(self.job, KILLED_EXIT)
-            if self.watcher is not None:
-                user32.PostThreadMessageW(self.watcher, 0x12, 0, 0)
+            if self.job is not None:
+                kernel32.TerminateJobObject(self.job, KILLED_EXIT)
+                if self.watcher_thread is not None:
+                    user32.PostThreadMessageW(self.watcher, 0x12, 0, 0)
+                    self.watcher_thread.join()
+                for handle in self.handles.values():
+                    if handle:
+                        kernel32.CloseHandle(handle)
+                self.handles.clear()
+                kernel32.CloseHandle(self.job)
+                self.job = None
         else:
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)

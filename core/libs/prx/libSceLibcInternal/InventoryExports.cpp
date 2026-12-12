@@ -891,7 +891,7 @@ void APS5_VABI libSceLibcInternalInventory_234_nid_no_patch(void* self) {
 APS5_EXPORT("zb3436295XU", libSceLibcInternalInventory_234_nid_no_patch);
 
 [[noreturn]] void APS5_VABI libSceLibcInternalInventory_237_nid_no_patch(const char* message) {
-    if (message == nullptr) NotImplemented_nid_no_patch("std::_Rng_abort with a null message");
+    if (message == nullptr) GuestFault_nid_no_patch("std::_Rng_abort with a null message");
     _Thrd_abort_nid_postfix(message);
 }
 APS5_EXPORT("VrWUXy1gqn8", libSceLibcInternalInventory_237_nid_no_patch);
@@ -907,7 +907,7 @@ APS5_EXPORT("Zn44KZgJtWY", libSceLibcInternalInventory_239_nid_no_patch);
     What what = nullptr;
     if (!GuestCopyIn_nid_no_patch(&table, error, sizeof(table)) || table > std::numeric_limits<std::uintptr_t>::max() - 2 * sizeof(what) ||
         !GuestCopyIn_nid_no_patch(&what, reinterpret_cast<const void*>(table + 2 * sizeof(what)), sizeof(what)) || what == nullptr)
-        NotImplemented_nid_no_patch("std::_Throw with an unreadable exception or what callback");
+        GuestFault_nid_no_patch("std::_Throw with an unreadable exception or what callback");
     const char* message = what(error);
     fflush_nid_postfix(nullptr);
     fprintf_nid_postfix(&_Stderr_nid_postfix, "%s(%u) : error : %s\n", message, 0u, "exception");

@@ -395,5 +395,15 @@ class TimestampTests(unittest.TestCase):
         self.assertRegex(progress_prs.timestamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
+class MainTests(unittest.TestCase):
+    def test_a_directory_output_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", directory])
+            self.assertEqual(raised.exception.code, 2)
+            estimate.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

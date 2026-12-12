@@ -69,6 +69,10 @@ constexpr int OperationTypeSign = OperationSign | OperationVerify | OperationVer
 
 constexpr int ControlMd = 1;
 constexpr int ControlDigestInit = 7;
+constexpr int ControlPadding = 0x1001;
+constexpr int ControlPssSaltLen = 0x1002;
+constexpr int ControlGetPadding = 0x1006;
+constexpr int ControlGetPssSaltLen = 0x1007;
 
 int APS5_VABI EvpSha1Init(EvpMdContext* context) {
     return SHA1_Init_nid_postfix(static_cast<Sha1Context*>(context->mdData));
@@ -258,6 +262,8 @@ int APS5_VABI RsaContextCopy(PkeyContext* target, PkeyContext* source) {
     to.bits = from.bits;
     to.padding = from.padding;
     to.digest = from.digest;
+    to.maskDigest = from.maskDigest;
+    to.saltLength = from.saltLength;
     CopyRsaDigestSnapshot(&to, &from);
     return 1;
 }
@@ -302,7 +308,19 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
             return RSA_verify_nid_postfix(digest->type, data, static_cast<unsigned int>(dataLength), verifySignature,
                 static_cast<unsigned int>(signatureLength), rsa);
         }
-        if (method.padding == PaddingPss) NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA-PSS padding");
+        if (method.padding == PaddingPss) {
+            const int digestSize = EVP_MD_size_nid_postfix(&*digest);
+            if (digestSize < 0 || dataLength != static_cast<std::size_t>(digestSize) || !SetupTemporaryBuffer(method, *rsa, "pkey_rsa_verify")) return -1;
+            if (signatureLength > static_cast<std::size_t>(std::numeric_limits<int>::max())) return 0;
+            std::vector<unsigned char> signatureCopy;
+            const unsigned char* decryptSignature = signature;
+            if (modulusSize > 0 && signatureLength > 0 && signatureLength <= static_cast<std::size_t>(modulusSize)) {
+                CopyGuestBytes(signature, signatureLength, signatureCopy, "EVP_DigestVerifyFinal: unreadable signature");
+                decryptSignature = signatureCopy.data();
+            }
+            const int recovered = RSA_public_decrypt_nid_postfix(static_cast<int>(signatureLength), decryptSignature, method.buffer, rsa, PaddingNone);
+            return recovered <= 0 ? 0 : RSA_verify_PKCS1_PSS_nid_postfix(rsa, data, &*digest, method.buffer, method.saltLength);
+        }
         if (method.padding != PaddingX931) return -1;
         NotImplemented_nid_no_patch("EVP_DigestVerifyFinal with RSA X9.31 padding");
     }
@@ -324,7 +342,7 @@ int APS5_VABI RsaVerify(PkeyContext* context, const unsigned char* signature, st
 
 bool CheckPaddingDigest(const EvpMd* digest, int padding) {
     if (!digest) return true;
-    if (padding != PaddingPkcs1) NotImplemented_nid_no_patch("pkey_rsa_ctrl with a padding mode other than PKCS#1 v1.5");
+    if (padding != PaddingPkcs1 && padding != PaddingPss) NotImplemented_nid_no_patch("pkey_rsa_ctrl with a padding mode other than PKCS#1 v1.5 or PSS");
     return true;
 }
 
@@ -359,6 +377,21 @@ int APS5_VABI RsaControl(PkeyContext* context, int command, int argument, void* 
         return 1;
     }
     case ControlDigestInit:
+        return 1;
+    case ControlPadding:
+        if (argument != PaddingPkcs1 && argument != PaddingPss) return -2;
+        data.padding = argument;
+        return 1;
+    case ControlGetPadding:
+        *static_cast<int*>(pointer) = data.padding;
+        return 1;
+    case ControlPssSaltLen:
+        if (data.padding != PaddingPss || argument < LongestSalt) return -2;
+        data.saltLength = argument;
+        return 1;
+    case ControlGetPssSaltLen:
+        if (data.padding != PaddingPss) return -2;
+        *static_cast<int*>(pointer) = data.saltLength;
         return 1;
     default:
         return -2;

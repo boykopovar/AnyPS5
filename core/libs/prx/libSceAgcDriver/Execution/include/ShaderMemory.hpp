@@ -178,6 +178,7 @@ private:
     PendingWriteObserver observe = nullptr;
     HookWaitCounter hookWaits = nullptr;
     PendingWriteQuery pendingSpan = nullptr;
+    bool queuedWritesRecorded = false;
     bool spanQuery = false;
     const bool traceTableRepeats;
     std::size_t descriptorSpanBytes = 0;
