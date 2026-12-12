@@ -47,6 +47,7 @@
 #include "ScriptCode.hpp"
 #include "CaseMapping.hpp"
 #include "Bidi.hpp"
+#include "FilteredBreakIteratorBuilderObject.hpp"
 #include "CharsetDetection.hpp"
 #include "Normalization.hpp"
 #include "ClassIds.hpp"
