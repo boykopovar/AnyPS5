@@ -455,10 +455,12 @@ struct HostImports {
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
     std::vector<RefreshedRange> refreshedRanges;
+    bool refreshedRangesValid = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> loggedChanges;
     std::vector<const HostImport*> loggedImports;
     GuestAllocations::Mapped loggedMapped;
     std::uint64_t refreshedWindow = 0;
+    bool hasRefreshed = false;
     std::set<std::uint64_t> pendingImports;
     std::map<std::uint64_t, GrowthRun> growth;
     std::uint64_t growthFloor = std::numeric_limits<std::uint64_t>::max();
@@ -3047,6 +3049,43 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> changedSpans(std::vector<Re
     return spans;
 }
 
+void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t merged = 0;
+    for (const auto& span : spans) {
+        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
+        else spans[merged++] = span;
+    }
+    spans.resize(merged);
+}
+
+std::vector<std::pair<std::uint64_t, std::uint64_t>> expandUnwindowedSpans(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed, const GuestAllocations::Lease& lease) {
+    if (changed.empty() || lease.empty()) return changed;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
+    expanded.reserve(changed.size());
+    for (const auto& [begin, end] : changed) {
+        auto low = begin;
+        auto high = end;
+        const auto left = std::lower_bound(lease.begin(), lease.end(), begin, [](const auto& range, std::uint64_t value) { return range->address + range->bytes < value; });
+        if (left != lease.end() && (*left)->address <= end) {
+            auto index = static_cast<std::size_t>(left - lease.begin());
+            while (index > 0 && continuesRun(*lease[index - 1], *lease[index])) --index;
+            low = std::min(low, lease[index]->address);
+        }
+        const auto right = std::upper_bound(lease.begin(), lease.end(), end, [](std::uint64_t value, const auto& range) { return value < range->address; });
+        if (right != lease.begin()) {
+            auto index = static_cast<std::size_t>(std::prev(right) - lease.begin());
+            if (lease[index]->address + lease[index]->bytes >= begin) {
+                while (index + 1 < lease.size() && continuesRun(*lease[index], *lease[index + 1])) ++index;
+                high = std::max(high, lease[index]->address + lease[index]->bytes);
+            }
+        }
+        if (!expanded.empty() && low <= expanded.back().second) expanded.back().second = std::max(expanded.back().second, high);
+        else expanded.emplace_back(low, high);
+    }
+    return expanded;
+}
+
 // Drops imports whose registered range changed or disappeared: their pages may no longer back the
 // guest addresses. Walks the imports only when the registry changed since the last walk.
 void refreshImports(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
@@ -3089,7 +3128,9 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
         state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
         state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
         state.refreshedWindow = 0;
+        state.hasRefreshed = false;
         state.pendingImports.clear();
         state.growth.clear();
         state.growthFloor = std::numeric_limits<std::uint64_t>::max();
@@ -3101,23 +3142,49 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     }
     if (state.destroyBuffer == nullptr) state.destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
+    const auto previousGeneration = state.refreshedGeneration;
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
-    if (generation == state.refreshedGeneration) return;
+    if (generation == previousGeneration) return;
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
     forgetTrapRefusalsBefore(state, generation);
     const auto budget = effectiveBudget(context, state);
     const auto window = importWindow.load(std::memory_order_relaxed);
-    const bool whole = window == 0 || window != state.refreshedWindow;
-    const auto changed = changedSpans(state.refreshedRanges, lease);
+    bool whole = !state.hasRefreshed || window != state.refreshedWindow;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> expanded;
+    bool useLogged = false;
+    if (!whole) {
+        auto& logged = state.loggedChanges;
+        logged.clear();
+        std::uint64_t current = 0;
+        if (GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(previousGeneration, logged, current) && current == generation) {
+            mergeSpans(logged);
+            if (window == 0) expanded = expandUnwindowedSpans(logged, lease);
+            else useLogged = true;
+            if (state.refreshedRangesValid) {
+                state.refreshedRanges.clear();
+                state.refreshedRangesValid = false;
+            }
+        } else {
+            if (!state.refreshedRangesValid) whole = true;
+            const auto changed = changedSpans(state.refreshedRanges, lease);
+            state.refreshedRangesValid = true;
+            if (!whole) expanded = window == 0 ? expandUnwindowedSpans(changed, lease) : changed;
+        }
+    } else if (state.refreshedRangesValid) {
+        state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
+    }
+    const auto& spans = useLogged ? state.loggedChanges : expanded;
     state.refreshedWindow = window;
+    state.hasRefreshed = true;
     auto pending = std::exchange(state.pendingImports, {});
     const auto affected = [&](std::uint64_t base, std::uint64_t bytes) {
         if (whole) return true;
-        const auto low = base / window * window;
-        const auto high = std::max(low + window, base + bytes);
-        const auto found = std::upper_bound(changed.begin(), changed.end(), low, [](std::uint64_t value, const auto& span) { return value < span.second; });
-        return found != changed.end() && found->first < high;
+        const auto low = window != 0 ? base / window * window : base;
+        const auto high = window != 0 ? std::max(low + window, base + bytes) : base + bytes;
+        const auto found = std::upper_bound(spans.begin(), spans.end(), low, [](std::uint64_t value, const auto& span) { return value < span.second; });
+        return found != spans.end() && found->first < high;
     };
     const auto starts = [&](std::uint64_t address) {
         const auto index = leasedIndexContaining(lease, address);
@@ -3144,10 +3211,11 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         for (auto it = state.imports.begin(); it != state.imports.end();) it = check(it);
     } else {
         std::uint64_t unchecked = 0;
-        for (const auto& [begin, end] : changed) {
-            auto it = state.imports.lower_bound(std::max(begin / window * window, unchecked));
+        for (const auto& [begin, end] : spans) {
+            const auto low = window != 0 ? begin / window * window : begin;
+            auto it = state.imports.lower_bound(std::max(low, unchecked));
             if (it != state.imports.begin() && std::prev(it)->first >= unchecked && std::prev(it)->first + std::prev(it)->second.bytes > begin) --it;
-            while (it != state.imports.end() && it->first / window * window < end) {
+            while (it != state.imports.end() && (window != 0 ? it->first / window * window < end : it->first < end)) {
                 pending.erase(it->first);
                 it = check(it);
             }
@@ -3257,13 +3325,7 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     spans.clear();
     std::uint64_t current = 0;
     if (!GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(state.refreshedGeneration, spans, current)) return false;
-    std::sort(spans.begin(), spans.end());
-    std::size_t merged = 0;
-    for (const auto& span : spans) {
-        if (merged != 0 && span.first <= spans[merged - 1].second) spans[merged - 1].second = std::max(spans[merged - 1].second, span.second);
-        else spans[merged++] = span;
-    }
-    spans.resize(merged);
+    mergeSpans(spans);
     const auto touched = [&](std::uint64_t base, std::uint64_t bytes) {
         const auto low = base / window * window;
         const auto high = std::max(low + window, base + bytes);
@@ -3330,6 +3392,10 @@ bool refreshedFromLoggedChanges(const Context& context, HostImports& state) {
     }
     resetGrowthFloor(state);
     state.refreshedGeneration = current;
+    if (state.refreshedRangesValid) {
+        state.refreshedRanges.clear();
+        state.refreshedRangesValid = false;
+    }
     state.gateRefusals.clear();
     forgetTrapRefusalsBefore(state, current);
     state.pendingImports.clear();
@@ -5102,6 +5168,9 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.reportNoted = 0;
     state.device = VK_NULL_HANDLE;
     state.refreshedGeneration = 0;
+    state.refreshedRanges.clear();
+    state.refreshedRangesValid = false;
+    state.hasRefreshed = false;
     bumpEpoch(state);
 }
 
