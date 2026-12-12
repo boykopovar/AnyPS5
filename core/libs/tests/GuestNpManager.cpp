@@ -1019,7 +1019,8 @@ void CheckValueClasses() {
     constexpr int AccountIdMissing = static_cast<int>(0x80559E2Bu);
     constexpr int GuestUser = 0x20000000;
 
-    Require(sceUserServiceInitialize(nullptr) == 0, "the value classes need an initialized user service");
+    const int userServiceState = sceUserServiceInitialize(nullptr);
+    Require(userServiceState == USER_SERVICE_OK || userServiceState == USER_SERVICE_ERROR_ALREADY_INITIALIZED, "the value classes need an initialized user service");
 
     NpOnlineIdObject onlineId;
     _ZN3sce2np10NpOnlineIdC1Ev(&onlineId);
@@ -1576,6 +1577,7 @@ int main() {
     std::memcpy(process.data() + 8, &processMagic, sizeof(processMagic));
     SetSdkVersion(FirstSdkWithTitleIdCheck);
     Require(ProcessParametersFixture::Install(process.data(), process.size()), "process parameters were not installed");
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     CheckNpOfflineGetters();
     CheckRequestIds();
     CheckAsmLifecycle();
