@@ -200,12 +200,13 @@ void CertificateReaders() {
     Check(sceSslGetSerialNumber(id, cert, serialData, &serialLen) == 0, "get serial failed");
     Check(serialLen == sizeof(serialData) && serialData[3] == 0, "a large enough serial buffer changed the caller's length");
     Check(serialData[0] == 0x00 && serialData[1] == 0x80 && serialData[2] == 0xa1, "serial bytes mismatch");
-    Throws([&] { sceSslGetSerialNumber(id, cert, serialData, nullptr); });
+    Check(sceSslGetSerialNumber(id, cert, serialData, nullptr) == static_cast<int>(0x8095f007), "null length error mismatch");
     Check(sceSslGetSerialNumber(id, cert, nullptr, nullptr) == 0, "empty serial query failed");
     Check(sceSslGetSerialNumber(id, nullptr, serialData, &serialLen) == static_cast<int>(0x8095f007), "null certificate error mismatch");
     void* fake = &serialLen;
     Throws([&] { sceSslGetSerialNumber(id, fake, serialData, &serialLen); });
     Check(sceSslGetSerialNumber(9999, cert, serialData, &serialLen) == InvalidId, "unknown context error mismatch");
+    Check(sceSslGetSerialNumber(9999, cert, serialData, nullptr) == InvalidId, "unknown context error precedence mismatch");
 
     void* subject = sceSslGetSubjectName(id, cert);
     Check(subject != nullptr, "get subject failed");

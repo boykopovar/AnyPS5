@@ -1220,7 +1220,7 @@ int APS5_VABI sceSslGetSerialNumber(int sslCtxId, void* sslCert, unsigned char* 
         if (sboLen && !CopyGuestOut(sboLen, crt->serial.len)) return ErrorInvalidValue;
         return 0;
     }
-    if (!sboLen) throw std::invalid_argument("sceSslGetSerialNumber: output buffer requires a length pointer");
+    if (!sboLen) return ErrorInvalidValue;
     std::size_t requestedLen = 0;
     if (!CopyGuestIn(requestedLen, sboLen)) return ErrorInvalidValue;
     const auto copyLength = std::min(requestedLen, crt->serial.len);

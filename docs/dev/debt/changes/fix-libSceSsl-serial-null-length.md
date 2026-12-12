@@ -1,0 +1,5 @@
+# libSceSsl
+
+## change [SSL guest-pointer copies and bounds]
+
+- [SSL guest-pointer copies and bounds](../../../core/libs/prx/libSceSsl/Export.cpp) (libSceSsl) - `CopyInput`, `sceSslLoadCert`, `sceSslGetCaList`, `sceSslFreeCaList`, `sceSslGetCaCerts`, `sceSslFreeCaCerts`, `sceSslGetSerialNumber`, `sceSslSetAlpn`, `sceSslGetNameEntryInfo`, `sceSslGetFingerprint`, `sceSslGetPem`, `CA_MGMT_extractKeyBlobEx`, `CRYPTO_initAsymmetricKey`, and `sceSslGetNanoSSLModuleId` use `GuestCopyIn/Out_nid_no_patch` and `CopyGuestString_nid_no_patch` while preserving `errno`. Returning `SSL_ERROR_INVALID_VALUE`, `SSL_ERROR_INVALID_ARG`, or `SSL_ERROR_BAD_LENGTH` (or throwing `std::invalid_argument` for unreadable cert/key data) on unmapped guest pointers is a host-safety fallback with console behaviour unmeasured, and a null `sboLen` with a non-null output buffer in `sceSslGetSerialNumber` likewise returns `SSL_ERROR_INVALID_VALUE`; the 65535-byte caps in `sceSslSetAlpn` and `sceSslGetNameEntryInfo` are host limits.
