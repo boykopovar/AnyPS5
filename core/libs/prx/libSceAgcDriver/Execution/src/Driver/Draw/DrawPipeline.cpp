@@ -726,6 +726,8 @@ void DrawPipeline::ReleaseRetired() {
 }
 
 void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* site) {
+    if (GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Drain);
+    GuestMemory::NoteWaitPoint();
     drainRequests[std::min<std::uint32_t>(opcode, 0x100)].fetch_add(1, std::memory_order_relaxed);
     reasonRequests[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     const bool finisherBusy = DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread();

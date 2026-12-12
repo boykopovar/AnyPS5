@@ -1248,6 +1248,11 @@ bool flushForAccess(std::uint64_t address, std::size_t bytes, const Recorder* dr
     return true;
 }
 
+bool FlushForAccessMayWait(std::uint64_t address, std::size_t bytes) {
+    if (QueuedLabelsOnThread::Get() && QueuedLabelOverlaps(address, bytes)) return true;
+    return !HookSnapshotEnabled() || StorageTexture::AccessMayWait(address, bytes) || SnapshotOverlaps(address, bytes);
+}
+
 void FlushForAccess(std::uint64_t address, std::size_t bytes) {
     flushForAccess(address, bytes, nullptr, {});
 }
@@ -1892,7 +1897,7 @@ void Recorder::Activate() {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;
     }
-    GuestMemory::SetFlushHook(&FlushForAccess);
+    GuestMemory::SetFlushHook(&FlushForAccess, &FlushForAccessMayWait);
     GuestMemory::SetQueuedWriteRecorder(&Recorder::RecordQueuedLabelsOver);
     GuestMemory::SetQueuedWriteSubmitter(&Recorder::SubmitActiveBatch);
 }
