@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -169,6 +170,36 @@ int main() {
     Require(CallVasprintf(inaccessibleDestination, "value=%d", 42) == -1);
     Require(*__error_nid_postfix() == 22);
     Require(allocations == allocationsBeforeBadDestination);
+
+#ifdef _WIN32
+    const auto faultsOnArgument = [](const char* format, std::uint32_t gp, std::uint32_t fp, void* overflow, void* registers) {
+        VaList list{};
+        list.gp_offset = gp;
+        list.fp_offset = fp;
+        list.overflow_arg_area = overflow;
+        list.reg_save_area = registers;
+        char* output = nullptr;
+        try {
+            (void)vasprintf_nid_postfix(&output, format, &list);
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return false;
+    };
+    void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    Require(faultsOnArgument("%d", 0, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%d", 48, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%f", 0, 176, unmapped, unmapped));
+    Require(faultsOnArgument("%Lf", 0, 0, unmapped, unmapped));
+    bool listFaulted = false;
+    try {
+        (void)vasprintf_nid_postfix(&allocated, "value=%d", reinterpret_cast<VaList*>(unmapped));
+    } catch (const std::runtime_error& error) {
+        listFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(listFaulted);
+    Require(allocated == nullptr);
+#endif
 
     InitializeHeap();
 

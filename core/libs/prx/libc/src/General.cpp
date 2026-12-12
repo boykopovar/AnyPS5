@@ -1460,7 +1460,7 @@ extern "C" [[noreturn]] void (GuestFault_nid_no_patch)(const char* funcName) {
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line) {
     std::string message = std::string(funcName) + " called with an input the console module faults on";
     if (file != nullptr && *file != '\0') message += std::string(" at ") + file + ":" + std::to_string(line);
-    throw std::runtime_error(message);
+    throw GuestFaultError(message);
 }
 
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch() {
