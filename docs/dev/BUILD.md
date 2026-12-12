@@ -202,6 +202,58 @@ foreach ($runtimeName in @("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthre
 
 When preparing a title's `libs/` directory, copy these DLLs with the patched `.prx` files. The Windows runtime loader does not search `PATH` for these dependencies; missing DLLs can cause error 126 even when the `.prx` is present. See [runtime layout](../user/USAGE.md#runtime-layout).
 
+## macOS setup and troubleshooting
+
+The full build is x86-64 on macOS too, so on Apple silicon it runs under Rosetta 2 like relinked titles. Install Rosetta 2 (Apple silicon only), the Xcode command-line tools (`xcode-select --install`, as for the [relinker-only build](#relinker-only)) and the Homebrew tools:
+
+```sh
+softwareupdate --install-rosetta --agree-to-license
+brew install cmake ninja ccache
+```
+
+The command-line tools provide AppleClang and Git. Homebrew's CMake meets the macOS minimum of 3.24 from the [requirements](#requirements).
+
+CPU tests need nothing more. GPU tests and titles also need a Vulkan loader and MoltenVK. Both come with the [LunarG Vulkan SDK for macOS](https://vulkan.lunarg.com/sdk/home), whose libraries contain `x86_64` and `arm64` code, so Rosetta processes load them too. The installer puts the SDK in `~/VulkanSDK/<version>`. Load its environment in each shell that runs GPU tests or titles:
+
+```sh
+source ~/VulkanSDK/<version>/setup-env.sh
+```
+
+Configure with `CMAKE_OSX_ARCHITECTURES=x86_64`, tests enabled and the offscreen VideoOut test driver, and route the compiler through ccache:
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_TESTING=ON -DANYPS5_VIDEO_OUT_TEST_DRIVER=offscreen -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+cmake --build build --parallel
+```
+
+A single test needs only its own executable. For example, the ICU comparison test:
+
+```sh
+cmake --build build --target guest_icu_comparison_tests
+ctest --test-dir build -R '^guest_icu_comparisons$' --output-on-failure
+```
+
+GPU tests run in a shell where `setup-env.sh` was sourced. `ANYPS5_REQUIRE_VULKAN=1` makes a test fail instead of skipping when no Vulkan device is found:
+
+```sh
+ANYPS5_REQUIRE_VULKAN=1 ctest --test-dir build -R '^agc_driver_split_table_call_driver_gpu_rounds$' --output-on-failure
+```
+
+Without the SDK environment the Vulkan loader is not found, and with `ANYPS5_REQUIRE_VULKAN=1` the GPU tests fail at startup with `Vulkan loader: Failed loading libvulkan.1.dylib: dlopen(libvulkan.1.dylib, 0x0006): tried: 'libvulkan.1.dylib' (no such file)`. Source `setup-env.sh` in that shell and run them again.
+
+The first start of every newly linked executable is slow, because macOS scans it with XProtect and Rosetta translates it. On an M1, a test that later took 0.3 s needed 3.4 s on its first run. Compare test times only from a second run.
+
+When Homebrew updates ccache while a build runs, for example through `brew install ccache` or `brew upgrade`, every compilation started in that moment fails with `/bin/sh: ccache: command not found`. Run the build again once Homebrew has finished.
+
+Spotlight indexes build directories like any other folder, so it also reads the files every build writes. It skips a directory whose name ends in `.noindex`, so a build directory named `build.noindex` stays out of the index; use that name in place of `build` in the commands above.
+
+macOS can sleep during a long build or test run when the Mac is idle. `caffeinate -i` keeps the system awake for as long as the command it starts:
+
+```sh
+caffeinate -i ctest --test-dir build -R '^guest_icu_comparisons$' --output-on-failure
+```
+
 ## CMake flags
 
 Project switches accept `ON` or `OFF`:
