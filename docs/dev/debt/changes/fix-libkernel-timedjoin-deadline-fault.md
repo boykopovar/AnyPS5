@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_join, pthread_timedjoin_np and scePthreadJoin]
+
+- [pthread_join, pthread_timedjoin_np and scePthreadJoin](../../../core/libs/prx/libkernel/Pthread/src/Thread.cpp) (libkernel) - a deadline pointer that cannot be read raises `GuestFault_nid_no_patch` in `pthread_timedjoin_np` before the thread is looked up (a PS5 payload process, firmware 11.60, prototype assumed, took SIGSEGV on a deadline on a `PROT_NONE` page and at `0x10`, two runs), and a result pointer that cannot be written fails the join with `EFAULT` (`SCE_KERNEL_ERROR_EFAULT` from `scePthreadJoin`), where FreeBSD 11.4's [`_pthread_timedjoin_np` and `join_common`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/libthr/thread/thr_join.c) dereference both unchecked and the process faults. The thread is still joined and released when the result cannot be stored, because the result is written after the wait. The result pointer `EFAULT` is a host-safety fallback, unmeasured on a console. A null deadline keeps returning `EINVAL` and a null result is skipped.
