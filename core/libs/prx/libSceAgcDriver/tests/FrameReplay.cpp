@@ -1936,9 +1936,15 @@ void testSettledBesideReleasedTail() {
     auto* const control = submitRewound(layout.firstCommands, [](CommandBuffer&) {}, [&](CommandBuffer& buffer) { writeDone(buffer, layout.label); });
     waitUntil([&] { return parkedOn(control); }, "the queue did not park at the unreleased REWIND");
     check(AgcDriverHoldSettled_nid_postfix(10000), "the driver did not settle with its queue parked at an unreleased REWIND");
+    auto capture = std::async(std::launch::async, [] { return AgcDriver::DriverDetail::Driver::Get().CaptureNativeDepth(); });
+    const bool captured = capture.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    const bool held = AgcDriverSettledHeld_nid_postfix();
     release(control);
     const bool settledUnread = AgcDriverSettled_nid_postfix();
     AgcDriverReleaseSettled_nid_postfix();
+    const auto snapshots = capture.get();
+    check(captured, "native depth capture waited for a REWIND that only the title can release");
+    check(held && snapshots.empty(), "native depth capture released the queue hold or invented a depth surface");
     check(!settledUnread, "the driver counted as settled while a released REWIND tail was unread, so a replay holding it would wait for a tail its queue cannot copy");
     const bool settled = AgcDriverHoldSettled_nid_postfix(10000);
     const bool unread = AgcDriverRewindTailsUnread_nid_postfix();
