@@ -504,6 +504,33 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
     }
 }
 
+std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordPatchedGraphicsPipelineStageInput(
+    const ShaderRecompiler::RecompileResult& donor, ShaderRecompiler::RecompileResult&& patched) {
+    if (!PipelineInputsEnabled() || PipelineJournalReplaying()) return std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(patched));
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded;
+    try {
+        auto& registered = registeredInputs();
+        std::lock_guard lock(registered.mutex);
+        const auto found = registered.entries.find(&donor);
+        const auto object = found == registered.entries.end() ? nullptr : found->second.object.lock();
+        auto request = object ? found->second.request.lock() : nullptr;
+        if (!request || request->output != patched.Identity()) return std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(patched));
+        const auto bytes = found->second.bytes;
+        const auto owner = std::make_shared<const CapturedStage>(std::move(patched), std::move(request));
+        recorded = std::shared_ptr<const ShaderRecompiler::RecompileResult>(owner, &owner->object);
+        if (registered.entries.size() >= registered.pruneAt) {
+            std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
+            std::erase_if(registered.sources, [](const auto& entry) { return entry.second.source.expired() || entry.second.recorded.expired(); });
+            registered.pruneAt = std::max<std::size_t>(4096u, std::max(registered.entries.size(), registered.sources.size()) * 2u);
+        }
+        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, owner->request, bytes});
+        return recorded;
+    } catch (const std::exception& error) {
+        reportFailure(error.what());
+        return recorded ? recorded : std::make_shared<const ShaderRecompiler::RecompileResult>(std::move(patched));
+    }
+}
+
 std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result) {
     if (!pipelineInputsConfigured()) return 0;
     auto& registered = registeredInputs();
