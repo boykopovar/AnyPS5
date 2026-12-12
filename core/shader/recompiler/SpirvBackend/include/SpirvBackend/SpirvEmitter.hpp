@@ -59,6 +59,7 @@ struct SpirvTargetOptions {
     bool spannedUnreachableVerify = false;
     bool narrowReadFirstLaneExchange = true;
     bool bindlessImages = false;
+    bool bindlessFragmentSubgroups = true;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
 };
