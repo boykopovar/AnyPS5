@@ -1064,9 +1064,16 @@ void PssSmallModulusBounds() {
         auto* rsa = static_cast<LibreSsl3Rsa*>(key->key);
         for (const int mode : {LibreSsl3RsaPssSaltLengthAuto, 0}) {
             std::vector<unsigned char> block(entry.modulusBytes, 0);
-            Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-                mode) == 0);
-            ExpectErrors({RsaCode(110)});
+            if (mode == LibreSsl3RsaPssSaltLengthAuto) {
+                Require(Throws([&] {
+                    RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256, mode);
+                }));
+                Require(ERR_get_error_nid_postfix() == 0);
+            } else {
+                Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                    mode) == 0);
+                ExpectErrors({RsaCode(110)});
+            }
             block.back() = 0xbc;
             Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
                 mode) == 0);
@@ -1105,9 +1112,11 @@ void PssSmallModulusBounds() {
         Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, DigestSha256, sha256, sha256, block.data(),
             std::numeric_limits<int>::max()) == 0);
         ExpectErrors({RsaCode(109)});
-        Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
-            std::numeric_limits<int>::max()) == 0);
-        ExpectErrors({RsaCode(110)});
+        Require(Throws([&] {
+            RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, block.data(), DigestSha256, sha256, sha256,
+                std::numeric_limits<int>::max());
+        }));
+        Require(ERR_get_error_nid_postfix() == 0);
         ReleaseKey(key);
     }
 }
@@ -1475,18 +1484,20 @@ void RsaPaddingDigestList() {
         Require(current == EVP_sha1_nid_postfix());
         EVP_PKEY_CTX_free_nid_postfix(context);
     }
-    LibreSsl3::DigestMethod withoutIdentifier {};
-    withoutIdentifier.type = 1029;
-    withoutIdentifier.digestSize = 28;
+    const void* const sha512_224 = EVP_get_digestbyname_nid_postfix("sha512-224");
+    Require(sha512_224 != nullptr);
     const std::array<unsigned char, 28> shortDigest {};
     std::array<unsigned char, 256> signature {};
     std::size_t length = signature.size();
-    auto* context = SignatureContext(key, true, &withoutIdentifier);
-    Require(Throws([&] {
-        EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size());
-    }));
+    auto* context = SignatureContext(key, true, sha512_224);
+    Require(EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, shortDigest.data(), shortDigest.size()) == 1);
+    Require(length == 256);
     Require(ERR_get_error_nid_postfix() == 0);
     EVP_PKEY_CTX_free_nid_postfix(context);
+    auto* verifyContext = SignatureContext(key, false, sha512_224);
+    Require(EVP_PKEY_verify_nid_postfix(verifyContext, signature.data(), length, shortDigest.data(),
+        shortDigest.size()) == 1);
+    EVP_PKEY_CTX_free_nid_postfix(verifyContext);
     ReleaseKey(key);
 }
 
@@ -1796,7 +1807,17 @@ void EcdhDerivation() {
     auto* rsaKey = NewNativeKey(LibreSsl3PkeyRsa);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, rsaKey) == 0);
     ExpectErrors({EvpCode(101)});
+    auto* otherRsa = NewNativeKey(LibreSsl3PkeyRsa);
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(otherRsa, rsaKey) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherRsa);
     ReleaseKey(rsaKey);
+    auto* empty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    auto* otherEmpty = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(empty, otherEmpty) == 0);
+    ExpectErrors({});
+    ReleaseKey(otherEmpty);
+    ReleaseKey(empty);
     Require(EVP_PKEY_copy_parameters_nid_disambig1_nid_postfix(destination, source) == 1);
     auto* copied = static_cast<EcKey*>(destination->key);
     Require(copied->group != nullptr && copied->group->curve.nid == P256);
@@ -1850,6 +1871,49 @@ bool CompareFaults(const LibreSsl3EvpPkey* first, const LibreSsl3EvpPkey* second
         return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
+}
+
+void PartialRsaInCheck() {
+    bool faulted = false;
+    try {
+        RSA_check_key_nid_postfix(nullptr);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted);
+    auto* key = NewSigningKey(true, true, true);
+    const auto* rsa = static_cast<const LibreSsl3Rsa*>(key->key);
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageBytes = info.dwPageSize;
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * pageBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous {};
+    Require(VirtualProtect(pages + pageBytes, pageBytes, PAGE_NOACCESS, &previous) != 0);
+#else
+    const auto pageBytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* const mapped = mmap(nullptr, 2 * pageBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
+#endif
+    auto* const withoutCrt = pages + pageBytes - offsetof(LibreSsl3Rsa, dmq1);
+    std::memcpy(withoutCrt, rsa, offsetof(LibreSsl3Rsa, dmq1));
+    reinterpret_cast<LibreSsl3Rsa*>(withoutCrt)->dmp1 = nullptr;
+    Require(RSA_check_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(withoutCrt)) == 1);
+    ExpectErrors({});
+    auto* const withoutPrime = pages + pageBytes - offsetof(LibreSsl3Rsa, q);
+    std::memcpy(withoutPrime, rsa, offsetof(LibreSsl3Rsa, q));
+    reinterpret_cast<LibreSsl3Rsa*>(withoutPrime)->p = nullptr;
+    Require(RSA_check_key_nid_postfix(reinterpret_cast<const LibreSsl3Rsa*>(withoutPrime)) == 0);
+    ExpectErrors({RsaCode(147)});
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, 2 * pageBytes);
+#endif
+    ReleaseKey(key);
 }
 
 void UnreadableRsaInCompare() {
@@ -2282,10 +2346,11 @@ void DigestVerifyErrors() {
             AsDigestMethod(EVP_sha256_nid_postfix()), nullptr, rsaKey);
     }));
     int engineMarker = 0;
-    Require(Throws([&] {
-        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr,
-            AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey);
-    }));
+    auto* engineMd = EVP_MD_CTX_new_nid_postfix();
+    Require(engineMd != nullptr);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(engineMd, nullptr,
+        AsDigestMethod(EVP_sha256_nid_postfix()), &engineMarker, rsaKey) == 1);
+    EVP_MD_CTX_free_nid_postfix(engineMd);
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(nullptr, nullptr, 0); }));
     Require(Throws([&] { EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(md, nullptr, 0); }));
 
@@ -2742,6 +2807,7 @@ int main() {
     KeyConsistency();
     NativeKeyQueries();
     UnreadableRsaInCompare();
+    PartialRsaInCheck();
     DigestSignatures();
     SignFinalVerifyFinal();
     RsaPaddingDigestList();

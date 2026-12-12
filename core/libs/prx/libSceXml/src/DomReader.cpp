@@ -1,7 +1,7 @@
 #include "prx/libSceXml/src/DomReader.hpp"
 
+#include <algorithm>
 #include <cstring>
-#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -14,11 +14,88 @@ constexpr std::uint64_t MeasuredTail = 2;
 constexpr std::uint64_t ZeroedTextCapacity = 5240;
 constexpr std::uint64_t ZeroedNameCapacity = 2024;
 
+constexpr std::uint64_t EmptySparseOffset = ~std::uint64_t{0};
+
+std::size_t HashOffset(std::uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccduLL;
+    x ^= x >> 33;
+    return static_cast<std::size_t>(x);
+}
+
 std::uint64_t FieldLength(std::uint8_t lead) {
     constexpr std::uint8_t Lengths[] = {3, 4, 1, 1, 4};
     return lead >= 0xf0 && lead <= 0xf4 ? Lengths[lead - 0xf0] : 1;
 }
 
+}
+
+void SeenOffsets::Spill() {
+    spilled = true;
+    if (maxOffset == 0) {
+        overflow.assign(64, EmptySparseOffset);
+        for (std::size_t i = 0; i < smallCount; ++i) {
+            InsertSparse(small[i]);
+        }
+        return;
+    }
+    const std::size_t words = static_cast<std::size_t>((maxOffset >> 6) + 1);
+    if (words <= InlineWords) {
+        wordCount = words;
+        std::memset(inlineWords.data(), 0, wordCount * sizeof(std::uint64_t));
+    } else {
+        overflow.assign(words, 0);
+    }
+    for (std::size_t i = 0; i < smallCount; ++i) {
+        InsertBit(small[i]);
+    }
+}
+
+bool SeenOffsets::InsertSparse(std::uint64_t offset) {
+    if ((sparseCount + 1) * 10 > overflow.size() * 7) {
+        const std::size_t nextCap = overflow.empty() ? 64 : overflow.size() * 2;
+        std::vector<std::uint64_t> next(nextCap, EmptySparseOffset);
+        const std::size_t mask = nextCap - 1;
+        for (const std::uint64_t value : overflow) {
+            if (value == EmptySparseOffset) continue;
+            std::size_t index = HashOffset(value) & mask;
+            while (next[index] != EmptySparseOffset) index = (index + 1) & mask;
+            next[index] = value;
+        }
+        overflow = std::move(next);
+    }
+    const std::size_t mask = overflow.size() - 1;
+    std::size_t index = HashOffset(offset) & mask;
+    while (overflow[index] != EmptySparseOffset) {
+        if (overflow[index] == offset) return false;
+        index = (index + 1) & mask;
+    }
+    overflow[index] = offset;
+    ++sparseCount;
+    return true;
+}
+
+bool SeenOffsets::InsertBit(std::uint64_t offset) {
+    const std::size_t word = static_cast<std::size_t>(offset >> 6);
+    if (overflow.empty()) {
+        if (word >= wordCount) {
+            if (word < InlineWords) {
+                std::memset(inlineWords.data() + wordCount, 0, (word + 1 - wordCount) * sizeof(std::uint64_t));
+                wordCount = word + 1;
+            } else {
+                overflow.assign(word + 1, 0);
+                std::memcpy(overflow.data(), inlineWords.data(), wordCount * sizeof(std::uint64_t));
+                wordCount = 0;
+            }
+        }
+    } else if (word >= overflow.size()) {
+        overflow.resize(word + 1, 0);
+    }
+    std::uint64_t* words = overflow.empty() ? inlineWords.data() : overflow.data();
+    const std::uint64_t mask = std::uint64_t{1} << (offset & 63u);
+    if ((words[word] & mask) != 0) return false;
+    words[word] |= mask;
+    return true;
 }
 
 void Reader::CheckNode(std::uint64_t node) const {
@@ -92,9 +169,9 @@ std::uint64_t Reader::Sibling(std::uint64_t node) const {
 
 std::uint64_t Reader::LastChild(std::uint64_t node) const {
     std::uint64_t child = FirstChild(node);
-    std::set<std::uint64_t> seen;
+    SeenOffsets seen(buffers.nodes.size() + MeasuredTail);
     while (child != 0) {
-        if (!seen.insert(child).second) throw std::logic_error("libSceXml: a sibling cycle was not measured");
+        if (!seen.Insert(child)) throw std::logic_error("libSceXml: a sibling cycle was not measured");
         const std::uint64_t next = Sibling(child);
         if (next == 0) return child;
         child = next;
@@ -112,14 +189,14 @@ std::uint64_t Reader::Parent(std::uint64_t node, int& status) const {
     if (buffers.nodes.empty()) return 0;
     const std::uint64_t root = PrologEnd();
     if (root == node) return 0;
-    std::set<std::uint64_t> seen;
+    SeenOffsets seen(buffers.nodes.size() + MeasuredTail);
     const std::uint64_t found = Search(root, node, seen);
     if (found != 0) return found;
     status = StatusNodeNotFound;
     return 0;
 }
 
-std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node, std::set<std::uint64_t>& seen) const {
+std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node, SeenOffsets& seen) const {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> frames{{parent, FirstChild(parent)}};
     while (!frames.empty()) {
         const auto [owner, child] = frames.back();
@@ -128,7 +205,7 @@ std::uint64_t Reader::Search(std::uint64_t parent, std::uint64_t node, std::set<
             if (!frames.empty()) frames.back().second = Sibling(frames.back().second);
             continue;
         }
-        if (!seen.insert(child).second) throw std::logic_error("libSceXml: a node cycle was not measured");
+        if (!seen.Insert(child)) throw std::logic_error("libSceXml: a node cycle was not measured");
         if (child == node) return owner;
         frames.emplace_back(child, FirstChild(child));
     }
@@ -242,9 +319,9 @@ const char* Reader::Attribute(std::uint64_t node, const char* name) const {
 }
 
 const char* Reader::Attribute(std::uint64_t node, const std::function<bool(const char*)>& matches) const {
-    std::set<std::uint64_t> seen;
+    SeenOffsets seen;
     for (std::uint64_t attribute = FirstAttribute(node); attribute != 0; attribute = NextAttribute(attribute)) {
-        if (!seen.insert(attribute).second) throw std::logic_error("libSceXml: an attribute cycle was not measured");
+        if (!seen.Insert(attribute)) throw std::logic_error("libSceXml: an attribute cycle was not measured");
         const char* attributeName = AttributeName(attribute);
         if (attributeName == nullptr) throw std::logic_error("libSceXml: getAttribute on a record that is not an attribute was not measured");
         if (matches(attributeName)) return AttributeValue(attribute);

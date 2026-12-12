@@ -577,6 +577,14 @@ void testLengthPrefixLooksLikeStartCode() {
     mixed[1].insert(mixed[1].begin(), mixedFiller.begin(), mixedFiller.end());
     check(mixed[0][2] == 0 && mixed[0][3] == 1 && mixed[1][0] == 0 && mixed[1][1] == 0 && mixed[1][2] == 1, "the length-prefixed unit does not follow an Annex-B unit with a four-byte start code");
     decodeInOrder(mixed);
+
+    auto switched = accessUnits(true);
+    switched.front() = accessUnits(false).front();
+    switched.front().erase(switched.front().begin());
+    check(switched.front()[2] == 1 && !readsAsOneLengthPrefix(switched.front()), "the first unit needs an unambiguous short start code");
+    check(switched[1][2] != 1 && (switched[1][2] != 0 || switched[1][3] != 1), "the second unit needs an unambiguous length prefix");
+    switched[2].insert(switched[2].begin(), mixedFiller.begin(), mixedFiller.end());
+    decodeInOrder(switched);
 }
 
 void testStartCodeLooksLikeLengthPrefix() {
@@ -1202,6 +1210,24 @@ void testParameterSetsBound() {
     check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture info differs from original staged state");
     check(sceVideodec2Reset_nid_postfix(handle) == 0, "reset failed");
     check(sceVideodec2DeleteDecoder_nid_postfix(handle) == 0, "delete failed");
+
+    std::uint64_t fresh = 0;
+    check(sceVideodec2CreateDecoder_nid_postfix(&config, &memory, &fresh) == 0, "decoder creation failed");
+    frame = FrameBuffer{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    output = OutputInfo{sizeof(OutputInfo)};
+    check(sceVideodec2Decode_nid_postfix(fresh, &paramInput, &frame, &output) == 0, "valid parameter unit failed");
+    check(sceVideodec2Reset_nid_postfix(fresh) == 0, "reset failed");
+    frame = FrameBuffer{sizeof(FrameBuffer), buffer.data(), buffer.size(), false};
+    output = OutputInfo{sizeof(OutputInfo)};
+    bool decoded = false;
+    try {
+        decoded = sceVideodec2Decode_nid_postfix(fresh, &sliceInput, &frame, &output) == 0;
+        if (decoded && !output.isValid) decoded = sceVideodec2Flush_nid_postfix(fresh, &frame, &output) == 0;
+    } catch (const std::runtime_error&) {
+        decoded = false;
+    }
+    check(decoded && output.isValid && frame.isAccepted, "a reset dropped the parameter sets of a unit decoded before it");
+    check(sceVideodec2DeleteDecoder_nid_postfix(fresh) == 0, "delete failed");
 }
 
 void testHevcParameterSets() {

@@ -204,12 +204,17 @@ struct DinkumwareCondition {
     DinkumwareNativeCondition native;
 };
 
+char destroyedMutexMarker;
+
 DinkumwareMutex* ResolveMutex(void** handle, const char* function) {
     if (!handle)
         throw std::invalid_argument(std::string(function) + ": null mutex handle pointer");
-    auto* mutex = static_cast<DinkumwareMutex*>(*handle);
+    void* const current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+    auto* mutex = static_cast<DinkumwareMutex*>(current);
     if (!mutex)
         throw std::invalid_argument(std::string(function) + ": null mutex handle");
+    if (current == &destroyedMutexMarker)
+        throw std::invalid_argument(std::string(function) + ": destroyed mutex");
     if (mutex->tag != mutexTag)
         throw std::invalid_argument(std::string(function) + ": not a mutex created by _Mtx_init");
     return mutex;
@@ -262,15 +267,25 @@ int APS5_VABI _Mtx_init_with_default_name_override_nid_postfix(void** handle, in
 
 void APS5_VABI _Mtx_destroy_nid_postfix(void** handle) {
     if (!handle)
-        throw std::invalid_argument("_Mtx_destroy: null mutex handle pointer");
-    if (!*handle)
+        GuestFault_nid_no_patch(__func__);
+    void* slot = nullptr;
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&slot, handle, sizeof(slot));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    if (!slot || slot == &destroyedMutexMarker)
         return;
     auto* mutex = ResolveMutex(handle, "_Mtx_destroy");
     if (mutex->count != 0)
         throw std::logic_error("_Mtx_destroy: mutex destroyed while locked");
+    void* const destroyed = &destroyedMutexMarker;
+    const bool marked = GuestCopyOut_nid_no_patch(handle, &destroyed, sizeof(destroyed));
+    errno = savedErrno;
+    if (!marked)
+        GuestFault_nid_no_patch(__func__);
     mutex->tag = 0;
     delete mutex;
-    *handle = nullptr;
 }
 
 int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
@@ -295,6 +310,25 @@ int APS5_VABI _Mtx_lock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
+    void* current = handle ? __atomic_load_n(handle, __ATOMIC_ACQUIRE) : nullptr;
+    if (current == &destroyedMutexMarker)
+        return threadError;
+    if (handle && !current) {
+        const GuestArena::HostWrite slotWrite(handle, sizeof(*handle));
+        if (slotWrite.Open() && GuestWritable_nid_no_patch(handle, sizeof(*handle))) {
+            auto* created = new (std::nothrow) DinkumwareMutex();
+            if (!created)
+                return threadNomem;
+            void* expected = nullptr;
+            if (!__atomic_compare_exchange_n(handle, &expected, static_cast<void*>(created), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+                delete created;
+            current = __atomic_load_n(handle, __ATOMIC_ACQUIRE);
+            if (current == &destroyedMutexMarker)
+                return threadError;
+        }
+    }
+    if (current && static_cast<const DinkumwareMutex*>(current)->tag != mutexTag)
+        return threadError;
     auto* mutex = ResolveMutex(handle, "_Mtx_trylock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
@@ -313,9 +347,15 @@ int APS5_VABI _Mtx_trylock_nid_postfix(void** handle) {
 }
 
 int APS5_VABI _Mtx_timedlock_nid_postfix(void** handle, const Xtime* target) {
-    if (!target)
-        APS5_INVALID_ARG_EX;
-    const auto deadline = XtimePoint(*target, "_Mtx_timedlock");
+    if (!handle || !target)
+        GuestFault_nid_no_patch(__func__);
+    Xtime wanted{};
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(&wanted, target, sizeof(wanted));
+    errno = savedErrno;
+    if (!readable)
+        GuestFault_nid_no_patch(__func__);
+    const auto deadline = XtimePoint(wanted, "_Mtx_timedlock");
     auto* mutex = ResolveMutex(handle, "_Mtx_timedlock");
     const auto self = std::this_thread::get_id();
     if (mutex->owner.load(std::memory_order_acquire) == self) {
@@ -477,6 +517,10 @@ unsigned APS5_VABI _ZNSt3__16thread20hardware_concurrencyEv_nid_postfix() {
     return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
 }
 
+unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix() {
+    return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
+}
+
 int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
     if (!target)
         APS5_INVALID_ARG_EX;
@@ -629,6 +673,7 @@ void APS5_VABI _ZNSt4_PadC2Ev_nid_postfix(GuestPad* pad) {
     const int locked = _Mtx_lock_nid_postfix(&pad->mutex);
     if (locked != threadSuccess) {
         _Mtx_destroy_nid_postfix(&pad->mutex);
+        pad->mutex = nullptr;
         _Cnd_destroy_nid_postfix(&pad->condition);
 
         RequireThrd(locked, "_Pad::_Pad: _Mtx_lock");
@@ -662,6 +707,7 @@ void APS5_VABI _ZNSt4_PadD2Ev_nid_postfix(GuestPad* pad) {
     if (!pad) APS5_INVALID_ARG_EX;
     RequireThrd(_Mtx_unlock_nid_postfix(&pad->mutex), "_Pad::~_Pad: _Mtx_unlock");
     _Mtx_destroy_nid_postfix(&pad->mutex);
+    pad->mutex = nullptr;
     _Cnd_destroy_nid_postfix(&pad->condition);
 
 }

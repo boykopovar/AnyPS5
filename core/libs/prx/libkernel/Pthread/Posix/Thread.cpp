@@ -271,10 +271,14 @@ void APS5_VABI pthread_exit_nid_postfix(void* value) {
 
 int APS5_VABI scePthreadGetschedparam(Pthread thread, int* policy, KernelSchedParam* param) {
     if (!policy || !param) return SCE_KERNEL_ERROR_EINVAL;
-    const auto live = LockLiveGuestThread(thread);
-    if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    const int currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
-    const KernelSchedParam current{thread->priority.load(std::memory_order_relaxed)};
+    int currentPolicy = 0;
+    KernelSchedParam current{};
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+        current.sched_priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(param, &current, sizeof(current)) ||
         !GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)))
         return SCE_KERNEL_ERROR_EFAULT;
@@ -315,13 +319,9 @@ static std::unique_lock<std::mutex> SchedTarget(int pid, Pthread& thread, const 
         thread = scePthreadSelf();
         return LockLiveGuestThread(thread);
     }
-#ifndef __APPLE__
     auto lock = LockMainGuestThread_nid_no_patch(thread);
     if (lock.owns_lock()) return lock;
     throw std::runtime_error(std::string(function) + ": the own pid selects the main thread, which has not called scePthreadSelf or has exited");
-#else
-    throw std::runtime_error(std::string(function) + ": the own pid selects the guest main thread, which is not identified on macOS");
-#endif
 }
 
 static int SchedFailure(int error) {
@@ -479,10 +479,7 @@ const RegisterPthreadOnLoad gRegisterPthread;
 }
 
 int APS5_VABI pthread_rename_np_nid_postfix(Pthread thread, const char* name) {
-    if (!thread || !name) return PosixThread::ToErrno(scePthreadRename(thread, name));
-    std::string copy;
-    if (const int error = CopyGuestString_nid_no_patch(name, 32, copy)) return error;
-    return PosixThread::ToErrno(scePthreadRename(thread, copy.c_str()));
+    return PosixThread::ToErrno(scePthreadRename(thread, name));
 }
 
 int APS5_VABI pthread_getname_np_nid_postfix(Pthread thread, char* name) {

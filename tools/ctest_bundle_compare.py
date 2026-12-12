@@ -19,6 +19,7 @@ MAX_XML_DEPTH = 64
 MAX_XML_NODES = 200000
 MAX_CASES = 50000
 STATES = ("passed", "failed", "error", "skipped", "disabled", "notrun", "unknown")
+CTEST_RUNTIME_SKIP = re.compile(r"SKIP_RETURN_CODE=\d+|SKIP_REGULAR_EXPRESSION_MATCHED", re.IGNORECASE)
 NOTES = [
     "These are recorded observations; matching names, states or diagnostics do not establish test equivalence or causality.",
     "The bundle format records checkout provenance and configured settings, not a per-test command/environment inventory or proof of the executed binaries or hardware.",
@@ -239,10 +240,19 @@ def _case_state(status, details):
                       "skipped": (None, "run", "skipped", "notrun")}
         if status not in compatible[kind]:
             return "unknown", "JUnit status contradicts outcome element"
+        if kind == "skipped" and status == "notrun":
+            skipped = all(CTEST_RUNTIME_SKIP.fullmatch((detail["message"] or "").strip()) for detail in details)
+            return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if messages == {"Timeout"}:
-                return "error", None
+            if len(messages) == 1:
+                message = next(iter(messages))
+                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
+                if windows_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                        "Subprocess aborted", "BAD_COMMAND",
+                }:
+                    return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
         return {"failure": "failed", "error": "error", "skipped": "skipped"}[kind], None
@@ -265,6 +275,7 @@ def parse_bundle_junit(raw):
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError("expected a JUnit testsuite or testsuites root")
     cases, gaps, declared_counters = {}, [], []
+    supported_suites, supported_cases = {root}, set()
     for suite in root.iter():
         if suite.tag not in ("testsuite", "testsuites"):
             continue
@@ -273,6 +284,11 @@ def parse_bundle_junit(raw):
         for child in suite:
             if child.tag not in allowed:
                 gaps.append(_gap("unknown_junit_structure", "unsupported suite child", tag=child.tag))
+            elif suite in supported_suites:
+                if child.tag in ("testsuite", "testsuites"):
+                    supported_suites.add(child)
+                elif child.tag == "testcase":
+                    supported_cases.add(child)
         observed = list(suite.iter("testcase"))
         skipped = sum(any(child.tag == "skipped" for child in case) for case in observed)
         disabled = sum(case.get("status") == "disabled" for case in observed)
@@ -306,8 +322,10 @@ def parse_bundle_junit(raw):
                   for channel, tag in (("system_out", "system-out"), ("system_err", "system-err"))}
         status = element.get("status")
         state, reason = _case_state(status, details)
-        if any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
-               for child in element):
+        if element not in supported_cases:
+            state, reason = "unknown", "unsupported testcase ancestry"
+        elif any(child.tag not in ("properties", "failure", "error", "skipped", "system-out", "system-err")
+                 for child in element):
             state, reason = "unknown", "unsupported testcase child structure"
         duration = None
         if element.get("time") is not None:

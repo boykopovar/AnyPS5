@@ -1,6 +1,9 @@
 import argparse
+import functools
+import errno
 import json
 import ntpath
+import os
 import posixpath
 import stat
 import sys
@@ -17,6 +20,7 @@ def output_key(paths, directory, output):
 
 
 def latest_ninja_outputs(log, paths, build_directory):
+    key = functools.lru_cache(maxsize=16384)(lambda output: output_key(paths, build_directory, output))
     if not stat.S_ISREG(log.stat().st_mode):
         raise ValueError(f"{log}: Ninja log must be a regular file")
     with log.open(encoding="utf-8-sig") as source:
@@ -31,7 +35,7 @@ def latest_ninja_outputs(log, paths, build_directory):
                     raise ValueError
             except ValueError:
                 raise ValueError(f"{log}:{line_number}: invalid Ninja build log record") from None
-            outputs[output_key(paths, build_directory, output)] = {
+            outputs[key(output)] = {
                 "output": output, "duration_ms": end - start,
             }
     return outputs
@@ -69,6 +73,22 @@ def add_ninja_timings(units, log, build_directory):
     }
 
 
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -102,7 +122,7 @@ def main(argv=None):
         for (directory, file), records in sorted(units.items())]}
     if timing is not None:
         report["ninja_timings"] = timing
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    write_output(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
     return 0
 
 
