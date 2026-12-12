@@ -10,6 +10,8 @@
 
 namespace {
 
+constexpr std::size_t MaxImportedCacheBytes = std::size_t{4} << 30u;
+
 struct Options {
     std::filesystem::path source;
     std::filesystem::path cacheIn;
@@ -18,6 +20,8 @@ struct Options {
     std::filesystem::path fixtureDirectory;
     bool fixture = false;
     bool inspect = false;
+    bool validateSpirv = true;
+    bool exactSpecialization = false;
 };
 
 Options Parse(int argc, char** argv) {
@@ -34,12 +38,14 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--write-fixture") value(result.fixtureDirectory);
         else if (argument == "--fixture" && !result.fixture) result.fixture = true;
         else if (argument == "--inspect" && !result.inspect) result.inspect = true;
+        else if (argument == "--no-validate" && result.validateSpirv) result.validateSpirv = false;
+        else if (argument == "--exact-specialization" && !result.exactSpecialization) result.exactSpecialization = true;
         else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
         else result.source = argument;
     }
     const auto sources = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty());
     if (sources != 1) throw std::runtime_error("select a capture file, --fixture, or --write-fixture DIRECTORY");
-    if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
+    if (!result.fixtureDirectory.empty() && (!result.cacheIn.empty() || !result.cacheOut.empty() || !result.output.empty() || result.inspect || !result.validateSpirv || result.exactSpecialization)) throw std::runtime_error("--write-fixture cannot be combined with replay options");
     for (const auto& path : {result.cacheOut, result.output}) {
         if (!path.empty() && std::filesystem::exists(path)) throw std::runtime_error("output already exists: " + path.string());
     }
@@ -50,7 +56,7 @@ Options Parse(int argc, char** argv) {
 std::vector<std::byte> ReadCache(const std::filesystem::path& path) {
     if (path.empty()) return {};
     const auto bytes = std::filesystem::file_size(path);
-    if (bytes == 0 || bytes > 64u * 1024u * 1024u) throw std::runtime_error("imported pipeline cache must contain 1 byte to 64 MiB");
+    if (bytes == 0 || bytes > MaxImportedCacheBytes) throw std::runtime_error("imported pipeline cache must contain 1 byte to 4 GiB");
     std::vector<std::byte> result(static_cast<std::size_t>(bytes));
     std::ifstream input(path, std::ios::binary);
     input.read(reinterpret_cast<char*>(result.data()), static_cast<std::streamsize>(result.size()));
@@ -132,7 +138,7 @@ std::string Report(const Options& options, const AgcDriver::ComputePipelineCaptu
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect]\n"
+        std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect] [--no-validate] [--exact-specialization]\n"
                      "agc_compute_pipeline_replay --write-fixture DIRECTORY\n"
                      "--inspect requires APS5_PIPELINE_STATS=1, prints executable counters to stderr and omits benchmark timings.\n"
                      "Compiles one compute pipeline without dispatch. Fresh application cache does not clear driver caches.\n";
@@ -153,10 +159,10 @@ int main(int argc, char** argv) {
         const auto cache = ReadCache(options.cacheIn);
         AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
         const auto replay = [&] {
-            if (!options.inspect) return device.ReplayComputePipeline(capture, cache);
+            if (!options.inspect) return device.ReplayComputePipeline(capture, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
             auto inspection = capture;
             inspection.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
-            return device.ReplayComputePipeline(inspection, cache);
+            return device.ReplayComputePipeline(inspection, cache, options.validateSpirv, !options.cacheOut.empty(), options.exactSpecialization);
         }();
         if (!options.cacheOut.empty()) WriteBytes(options.cacheOut, replay.cache);
         const auto report = Report(options, capture, replay);
