@@ -164,9 +164,18 @@ struct TempWorkDir {
     TempWorkDir& operator=(const TempWorkDir&) = delete;
 };
 
+void ClearPlayGoEnv() {
+#ifdef _WIN32
+    _putenv_s("APS5_PLAYGO_UNLISTED_CHUNKS", "");
+#else
+    unsetenv("APS5_PLAYGO_UNLISTED_CHUNKS");
+#endif
+}
+
 }
 
 int main() {
+    ClearPlayGoEnv();
     const TempWorkDir workDir;
     const GuardSpan span;
     const ReadOnlyPage roPage;
@@ -218,7 +227,8 @@ int main() {
     auto* exactChunk = span.ExactEnd<std::uint16_t>();
     *exactChunk = 0;
     auto* twoChunks = reinterpret_cast<std::uint16_t*>(span.Guard() - sizeof(std::uint16_t) - 1);
-    twoChunks[0] = 0;
+    const std::uint16_t zeroChunk = 0;
+    std::memcpy(twoChunks, &zeroChunk, sizeof(zeroChunk));
 
     std::int64_t eta = -1;
     std::int8_t locusBuf[2]{};
@@ -330,7 +340,8 @@ int main() {
     Require(scePlayGoSetToDoList(handle, reinterpret_cast<const PlayGoToDo*>(span.Guard()), 1) == kErrBadPointer);
     Require(scePlayGoSetToDoList(handle, span.Straddle<PlayGoToDo>(), 1) == kErrBadPointer);
     auto* twoTodos = reinterpret_cast<PlayGoToDo*>(span.Guard() - sizeof(PlayGoToDo) - 1);
-    twoTodos[0] = {0, 3, 0};
+    const PlayGoToDo todoEntry{0, 3, 0};
+    std::memcpy(twoTodos, &todoEntry, sizeof(todoEntry));
     Require(scePlayGoSetToDoList(handle, twoTodos, 2) == kErrBadPointer);
     auto* exactTodo = span.ExactEnd<PlayGoToDo>();
     *exactTodo = {0, 3, 0};
