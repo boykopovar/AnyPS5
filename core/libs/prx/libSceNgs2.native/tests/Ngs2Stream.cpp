@@ -299,6 +299,69 @@ static void RequireF32Prefix(const std::vector<float>& output, const float* samp
     RequireNamed(matches, assertion);
 }
 
+static void TestFinitePcmWrap(std::uint32_t frames, std::uint32_t samples, std::uint32_t repeats, std::vector<std::uint32_t> order) {
+    constexpr std::uint32_t frameBytes = 2 * sizeof(std::int16_t);
+    const auto system = CreateSystem();
+    const auto master = Mastering(system, 2);
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    Patch(voice, master);
+
+    std::vector<std::int16_t> pcm(2 * (frames + Grain));
+    for (std::uint32_t i = 0; i < frames + Grain; ++i) {
+        pcm[2 * i] = static_cast<std::int16_t>(1024 + i);
+        pcm[2 * i + 1] = -pcm[2 * i];
+    }
+    const Ngs2WaveformBlock blocks[] = {
+        {0, frames * frameBytes, repeats, 0, samples, 0, 101},
+        {frames * frameBytes, Grain * frameBytes, 0, 0, Grain, 0, 202},
+    };
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 2, blocks});
+    Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+    for (std::uint32_t i = 0; i < Grain; ++i) order.push_back(frames + i);
+    for (std::uint32_t start = 0; start < order.size() + 3; start += Grain) {
+        const auto out = RenderF32(system, 2);
+        for (std::uint32_t i = 0; i < Grain; ++i) {
+            const auto left = SamplerReference(start + i, 1.0f, [&](std::uint32_t frame) {
+                return frame < order.size() ? pcm[2 * order[frame]] / 32768.0f : 0.0f;
+            });
+            Require(out[2 * i] == left && out[2 * i + 1] == -left);
+        }
+        const auto decoded = start + Grain;
+        if (decoded < order.size()) {
+            const auto state = SamplerState(voice);
+            Require(state.num_decoded_samples == decoded);
+            if (samples % frames == 0) Require(state.decoded_data_size == decoded * frameBytes);
+            Require(state.user_data == (order[decoded] < frames ? 101u : 202u));
+            Require(state.waveform_data == pcm.data() + 2 * order[decoded]);
+        }
+    }
+    Require(Flags(voice) == 0);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
+static void TestFinitePcmWrapBounds() {
+    const auto system = CreateSystem();
+    const auto voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
+    Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+    const std::int16_t pcm[10]{};
+    const Ngs2WaveformBlock shortBlock{0, 12, 2, 0, 5, 0, 0};
+    const Ngs2WaveformBlock full{12, 8, 0, 0, 2, 0, 0};
+    const auto reject = [&](Ngs2WaveformBlock first, Ngs2WaveformBlock second, std::uint32_t count = 2) {
+        const Ngs2WaveformBlock blocks[] = {first, second};
+        const Ngs2SamplerVoiceWaveformBlocksParam param{{}, pcm, 0, count, blocks};
+        Require(Throws([&] { Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, param); }));
+    };
+    reject(shortBlock, {}, 1);
+    reject(shortBlock, {});
+    reject(full, shortBlock);
+    reject({0, 12, 2, 1, 5, 0, 0}, full);
+    reject({0, 10, 2, 0, 4, 0, 0}, full);
+    reject({0, 12, 3, 0, 5, 0, 0}, full);
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestF32LStream(std::uint32_t channels, std::span<const float> first,
                            std::span<const float> middle, std::span<const float> last) {
     constexpr std::uint32_t append = SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND;
@@ -597,6 +660,11 @@ int main() {
     const float stereoMiddle[] = {-0.75f, 0.625f, 0.5f, -0.375f};
     const float stereoLast[] = {0.875f, -0.125f, -0.25f, 0.75f};
     TestF32LStream(2, stereoFirst, stereoMiddle, stereoLast);
+    std::vector<std::uint32_t> order;
+    for (std::uint32_t i = 0; i < 200; ++i) order.push_back(i % 100);
+    TestFinitePcmWrap(100, 200, 2, order);
+    TestFinitePcmWrap(3, 5, 4, {0, 1, 2, 0, 1, 0, 1, 2, 0, 1});
+    TestFinitePcmWrapBounds();
     TestStreamEndsAtDeclaredSamples();
     TestStreamClosedBeforeDeclaredSamples();
     TestStreamRejections();
