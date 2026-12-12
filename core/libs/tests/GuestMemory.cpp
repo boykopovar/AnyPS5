@@ -1847,11 +1847,13 @@ static void CheckFixedReservationOverPartlyMappedRange() {
     static_cast<unsigned char*>(flexible)[page] = 0x6b;
     std::int64_t phys = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page, 0, 0, &phys) == 0);
-    constexpr std::size_t coarse = 0x100000;
-    void* misaligned = (reinterpret_cast<std::uintptr_t>(base) & (coarse - 1)) == 0 ? base + page * 2 : base;
-    void* const requested = misaligned;
-    Require(sceKernelReserveVirtualRange(&misaligned, page * 2, 0x10, coarse) == SCE_KERNEL_ERROR_EINVAL);
-    Require(misaligned == requested && static_cast<unsigned char*>(flexible)[0] == 0x6b && static_cast<unsigned char*>(flexible)[page] == 0x6b);
+    const auto requireRefused = [&](unsigned char* address, std::size_t alignment) {
+        void* refused = address;
+        Require(sceKernelReserveVirtualRange(&refused, page * 2, 0x10, alignment) == SCE_KERNEL_ERROR_EINVAL);
+        Require(refused == address && static_cast<unsigned char*>(flexible)[0] == 0x6b && static_cast<unsigned char*>(flexible)[page] == 0x6b);
+    };
+    requireRefused(base, page * 3);
+    requireRefused(base + 0x1000, 0);
     void* fixed = base;
     Require(sceKernelReserveVirtualRange(&fixed, length, 0x10, 0) == 0 && fixed == base);
     requireReserved(base);
@@ -1907,6 +1909,34 @@ static bool ClaimGapWhileTheReservationWaits(std::uintptr_t, std::size_t) {
     }
     reservationPin.clear();
     return true;
+}
+
+static void CheckFixedReservationIgnoresAlignment() {
+    constexpr std::size_t page = 0x4000;
+    constexpr std::size_t alignment = 0x200000;
+    void* range = nullptr;
+    Require(sceKernelReserveVirtualRange(&range, alignment * 2, 0, alignment) == 0);
+    Require(reinterpret_cast<std::uintptr_t>(range) % alignment == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(range), alignment * 2) == 0);
+    auto* target = static_cast<unsigned char*>(range) + page;
+    const auto requireReservedThenUnmap = [&] {
+        VirtualQueryInfo info{};
+        Require(sceKernelVirtualQuery(target, 0, &info, sizeof(info)) == 0);
+        Require(!info.is_committed && !info.is_direct && !info.is_flexible && info.protection == 0);
+        Require(info.start == reinterpret_cast<std::uintptr_t>(target) && info.end == reinterpret_cast<std::uintptr_t>(target) + alignment);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(target), alignment) == 0);
+    };
+    void* overFree = target;
+    Require(sceKernelReserveVirtualRange(&overFree, alignment, 0x10, alignment) == 0 && overFree == target);
+    requireReservedThenUnmap();
+    void* flexible = target;
+    Require(sceKernelMapFlexibleMemory(&flexible, page, 3, 0x10) == 0 && flexible == target);
+    void* overPartlyMapped = target;
+    Require(sceKernelReserveVirtualRange(&overPartlyMapped, alignment, 0x10, alignment) == 0 && overPartlyMapped == target);
+    requireReservedThenUnmap();
+    void* pooled = nullptr;
+    Require(sceKernelMemoryPoolReserve(target, alignment, alignment, 0x10, &pooled) == 0 && pooled == target);
+    requireReservedThenUnmap();
 }
 
 static void CheckFixedReservationChecksAfterTheLeaseWait() {
@@ -5781,6 +5811,7 @@ int main(int argc, char** argv) {
     CheckFixedVirtualReservation();
     CheckFixedReservationOverPartlyMappedRange();
     CheckFixedReservationChecksAfterTheLeaseWait();
+    CheckFixedReservationIgnoresAlignment();
     CheckReservedRangeIsNotCommitted();
     CheckHintInsideReservation();
     CheckAlignedHintInsideReservation();

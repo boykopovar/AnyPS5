@@ -270,8 +270,9 @@ int main(int argc, char** argv) {
             }
         } cache;
         if (argc == 1 || mode == "--dispatch") {
-            cache.path = std::filesystem::temp_directory_path() / ("anyps5-window-input-" + std::to_string(std::random_device{}()));
-            Require(std::filesystem::create_directory(cache.path), "cannot create the window-select input store directory");
+            const auto candidate = std::filesystem::temp_directory_path() / ("anyps5-window-input-" + std::to_string(std::random_device{}()));
+            Require(std::filesystem::create_directory(candidate), "cannot create the window-select input store directory");
+            cache.path = candidate;
             SetEnvironment("ANYPS5_SHADER_CACHE_DIR", cache.path.string());
             SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
             SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
