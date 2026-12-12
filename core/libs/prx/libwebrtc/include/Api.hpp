@@ -312,7 +312,7 @@ bool APS5_VABI _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRt
 void APS5_VABI _ZN6webrtc4rtcp3AppC1Ev_nid_postfix(WebRtcRtcpApp* app);
 void APS5_VABI _ZN6webrtc4rtcp3AppD1Ev_nid_postfix(WebRtcRtcpApp* app);
 bool APS5_VABI _ZN6webrtc4rtcp12CommonHeader5ParseEPKhm_nid_postfix(WebRtcRtcpCommonHeader* header, const std::uint8_t* buffer, std::size_t size);
-int APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(void);
+void APS5_VABI _ZN6webrtc4rtcp14CompoundPacket6AppendENSt8__sce_v210unique_ptrINS0_10RtcpPacketENS2_14default_deleteIS4_EEEE_nid_postfix(WebRtcRtcpCompoundPacket* compound, void** packet);
 void APS5_VABI _ZN6webrtc4rtcp14CompoundPacketC1Ev_nid_postfix(WebRtcRtcpCompoundPacket* compound);
 void APS5_VABI _ZN6webrtc4rtcp14CompoundPacketD1Ev_nid_postfix(WebRtcRtcpCompoundPacket* compound);
 bool APS5_VABI _ZN6webrtc4rtcp4Nack5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRtcRtcpNack* nack, const WebRtcRtcpCommonHeader* packet);
