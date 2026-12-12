@@ -715,7 +715,7 @@ void testContextState() {
     }
     expectFailure([] { sceAgcDcbContextStateOp_0100(nullptr, 0); });
     Storage invalid;
-    expectFailure([&] { sceAgcDcbContextStateOp_0100(&invalid.buffer, 4); });
+    check(sceAgcDcbContextStateOp_0100(&invalid.buffer, 4) == nullptr, "invalid context state operation did not return null");
     check(invalid.buffer.cursor_up == invalid.words.data(), "invalid context operation advanced cursor");
     invalid.buffer.cursor_up = invalid.words.data() + 1;
     invalid.buffer.cursor_down = invalid.words.data();
