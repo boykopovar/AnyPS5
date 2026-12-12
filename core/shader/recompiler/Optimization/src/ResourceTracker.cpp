@@ -107,6 +107,7 @@ std::uint32_t possibleU32BitsDepth(const IrValue* value, std::uint32_t depth) {
             return shift->HasImmediate() && shift->Type() == IrType::U32 ? possibleU32BitsDepth(value->Argument(0), depth - 1u) << (shift->ImmediateU32() & 31u) : std::numeric_limits<std::uint32_t>::max();
         }
         case IrOpcode::ReadFirstLane:
+        case IrOpcode::ReadLane:
             return value->ArgumentCount() >= 1u ? possibleU32BitsDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::SelectU32:
             return value->ArgumentCount() == 3u ? (possibleU32BitsDepth(value->Argument(1), depth - 1u) | possibleU32BitsDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
@@ -141,6 +142,7 @@ std::uint32_t possibleU32UpperBoundDepth(const IrValue* value, std::uint32_t dep
             return bits != 0u && upper > (std::numeric_limits<std::uint32_t>::max() >> bits) ? std::numeric_limits<std::uint32_t>::max() : upper << bits;
         }
         case IrOpcode::ReadFirstLane:
+        case IrOpcode::ReadLane:
             return value->ArgumentCount() >= 1u ? possibleU32UpperBoundDepth(value->Argument(0), depth - 1u) : std::numeric_limits<std::uint32_t>::max();
         case IrOpcode::SelectU32:
             return value->ArgumentCount() == 3u ? (possibleU32UpperBoundDepth(value->Argument(1), depth - 1u) | possibleU32UpperBoundDepth(value->Argument(2), depth - 1u)) : std::numeric_limits<std::uint32_t>::max();
@@ -607,6 +609,11 @@ private:
         return true;
     }
 
+    bool ScalarReadLane(const IrValue* value) const {
+        value = value->Resolve();
+        return value->Opcode() == IrOpcode::ReadLane && value->ArgumentCount() == 2u && value->Argument(0)->Type() == IrType::U32 && value->Argument(1)->Type() == IrType::U32 && !Detail::StageHasHelperLanes(m_program.Resources().stage) && Detail::ScalarLaneSelector(value->Argument(1));
+    }
+
     bool MatchAffineOffset(IrValue* value, IrValue*& key, std::uint32_t& stride, std::uint32_t& addend) const {
         value = value->Resolve();
         if (value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u) {
@@ -615,6 +622,8 @@ private:
             while (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, value->Argument(0))) {
                 value = value->Argument(1)->Resolve();
             }
+        } else if (ScalarReadLane(value)) {
+            value = value->Argument(0)->Resolve();
         }
         addend = 0;
         bool matched = MatchScale(value, key, stride);
@@ -728,6 +737,8 @@ private:
             search.mask = value->Argument(1)->Resolve();
             multiple = KnownMultiple(value->Argument(0), search, depth - 1u);
             search.mask = nullptr;
+        } else if (ScalarReadLane(value) && search.mask == nullptr) {
+            multiple = KnownMultiple(value->Argument(0), search, depth - 1u);
         }
         visiting.pop_back();
         if (!search.cycle) {
@@ -739,7 +750,7 @@ private:
 
     bool MatchFirstLaneOffset(IrValue* value, IrValue*& key, std::uint32_t& stride) const {
         value = value->Resolve();
-        if (value->Opcode() != IrOpcode::ReadFirstLane || value->ArgumentCount() != 2u || value->Type() != IrType::U32) {
+        if ((value->Opcode() != IrOpcode::ReadFirstLane && !ScalarReadLane(value)) || value->ArgumentCount() != 2u || value->Type() != IrType::U32) {
             return false;
         }
         MultipleSearch search;
@@ -768,7 +779,7 @@ private:
 
     std::optional<KeyDomain> MatchKeyDomain(IrValue* key) {
         key = key->Resolve();
-        while (key->Opcode() == IrOpcode::ReadFirstLane && key->ArgumentCount() >= 1u) key = key->Argument(0)->Resolve();
+        while ((key->Opcode() == IrOpcode::ReadFirstLane || ScalarReadLane(key)) && key->ArgumentCount() >= 1u) key = key->Argument(0)->Resolve();
         DescriptorSource direct;
         direct.dwordCount = 1u;
         direct.dwords[0] = key;
@@ -836,6 +847,8 @@ private:
             form.addend <<= shift;
         } else if (depth != 0u && mask == nullptr && value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u) {
             if (!ParseFirstLaneOffset(value->Argument(0)->Resolve(), value->Argument(1)->Resolve(), form, depth - 1u)) return false;
+        } else if (depth != 0u && mask == nullptr && ScalarReadLane(value)) {
+            if (!ParseFirstLaneOffset(value->Argument(0)->Resolve(), value->Argument(1)->Resolve(), form, depth - 1u)) return false;
         } else {
             if (mask == nullptr) return false;
             form = FirstLaneOffset{value, mask, 0u, 0u};
@@ -878,6 +891,7 @@ private:
         for (std::uint32_t dword = 0; dword < words; dword++) {
             IrValue* read = ResolveInvariantPhi(m_program.Resources(), handle.Argument(dword));
             if (read == nullptr) return false;
+            if (ScalarReadLane(read)) read = read->Argument(0)->Resolve();
             std::uint32_t memoryIndex = 0;
             const MemoryInfo* memory = ScalarReadMemory(*read, memoryIndex);
             const bool addressRead = memory == nullptr && (memory = ScalarAddressMemory(*read, memoryIndex)) != nullptr;
@@ -1794,7 +1808,7 @@ private:
             }
             return;
         }
-        if (depth != 0u && value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u) {
+        if (depth != 0u && (value->Opcode() == IrOpcode::ReadFirstLane || ScalarReadLane(value)) && value->ArgumentCount() == 2u) {
             CollectDescriptorPhis(value->Argument(0), phis, depth - 1u);
             return;
         }
@@ -2238,7 +2252,7 @@ private:
         IrValue* lane = nullptr;
         std::size_t laneOrder = 0;
         for (IrValue* value : tuple) {
-            if (value->Opcode() != IrOpcode::SelectU32 && value->Opcode() != IrOpcode::ReadFirstLane) {
+            if (value->Opcode() != IrOpcode::SelectU32 && value->Opcode() != IrOpcode::ReadFirstLane && !ScalarReadLane(value)) {
                 continue;
             }
             const auto found = web.order.find(value->Parent());

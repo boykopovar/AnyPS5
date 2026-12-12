@@ -1,6 +1,7 @@
 #include "Optimization/SrtWalker/SrtInstructionPredicates.hpp"
 
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler::Detail {
@@ -171,6 +172,60 @@ bool holdsFoldableValue(IrValue* value, std::uint32_t depth, std::vector<const I
 bool HoldsFoldableValue(IrValue* value, std::uint32_t depth) {
     std::vector<const IrValue*> seen;
     return holdsFoldableValue(value, depth, seen);
+}
+
+bool StageHasHelperLanes(IrShaderStage stage) {
+    return stage == IrShaderStage::Pixel;
+}
+
+bool ScalarLaneSelector(const IrValue* value) {
+    std::vector<const IrValue*> pending{value};
+    std::unordered_set<const IrValue*> seen;
+    while (!pending.empty()) {
+        const IrValue* current = pending.back()->Resolve();
+        pending.pop_back();
+        if (!seen.insert(current).second) continue;
+        if (current->HasImmediate() && current->Type() == IrType::U32) continue;
+        switch (current->Opcode()) {
+            case IrOpcode::Ballot:
+            case IrOpcode::GetExec:
+            case IrOpcode::GetExecLo:
+            case IrOpcode::GetExecHi:
+                continue;
+            case IrOpcode::CompositeExtractU32x4: {
+                const IrValue* ballot = current->ArgumentCount() == 2u ? current->Argument(0)->Resolve() : nullptr;
+                const IrValue* index = current->ArgumentCount() == 2u ? current->Argument(1)->Resolve() : nullptr;
+                if (ballot == nullptr || ballot->Opcode() != IrOpcode::Ballot || index == nullptr || !index->HasImmediate() || index->Type() != IrType::U32) return false;
+                continue;
+            }
+            case IrOpcode::FindILsb32:
+            case IrOpcode::FindUMsb32:
+                if (current->ArgumentCount() != 1u) return false;
+                pending.push_back(current->Argument(0));
+                continue;
+            case IrOpcode::SelectU32:
+                if (current->ArgumentCount() != 3u) return false;
+                pending.push_back(current->Argument(1));
+                pending.push_back(current->Argument(2));
+                continue;
+            case IrOpcode::BitwiseAnd32:
+            case IrOpcode::BitwiseOr32:
+            case IrOpcode::IAdd32:
+            case IrOpcode::ISub32:
+            case IrOpcode::ShiftLeftLogical32:
+            case IrOpcode::ShiftRightLogical32:
+                if (current->ArgumentCount() != 2u) return false;
+                pending.push_back(current->Argument(0));
+                pending.push_back(current->Argument(1));
+                continue;
+            case IrOpcode::Phi:
+                for (std::size_t index = 0; index < current->ArgumentCount(); ++index) pending.push_back(current->Argument(index));
+                continue;
+            default:
+                return false;
+        }
+    }
+    return true;
 }
 
 }

@@ -1,6 +1,7 @@
 #ifndef CORE_SHADER_RECOMPILIER_OPTIMIZATION_SRTWALKER_SRTINSTRUCTIONPREDICATES_HPP
 #define CORE_SHADER_RECOMPILIER_OPTIMIZATION_SRTWALKER_SRTINSTRUCTIONPREDICATES_HPP
 
+#include "IntermediateRepresentation/IrMetadata/ShaderStage.hpp"
 #include "IntermediateRepresentation/IrProgram.hpp"
 
 #include <algorithm>
@@ -21,6 +22,8 @@ bool IsDescriptorHandle(IrOpcode opcode);
 bool IsRuntimeSelect(IrOpcode opcode);
 bool IsRuntimeUniformOp(IrOpcode opcode);
 bool HoldsFoldableValue(IrValue* value, std::uint32_t depth);
+bool StageHasHelperLanes(IrShaderStage stage);
+bool ScalarLaneSelector(const IrValue* value);
 
 bool ActiveMaskImplies(const IrResourcePlan& program, const IrValue* mask, const IrValue* condition);
 
