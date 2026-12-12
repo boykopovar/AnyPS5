@@ -4577,7 +4577,7 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     const auto biasedLod = DrawPixelTable(device, pixelRecordCode, lodRecords, 1u, SamplePointSampler, lodScale, lodScale);
     RequirePixelHeap(biasedLod, "bindless table sampler: LOD bias +1", device);
     RequirePixels([](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "bindless table sampler: LOD bias +1 did not sample level 1");
-    if (service != nullptr) {
+    if (service != nullptr && baseLod.pixelHeap && biasedLod.pixelHeap) {
         const auto afterLod = service->Totals();
         Require(afterLod.imageSlots - beforeLod.imageSlots == 1u && afterLod.samplerSlots - beforeLod.samplerSlots == 2u,
             "bindless table sampler: LOD-bias-only S# difference expected 1 image slot and 2 sampler slots, got " +

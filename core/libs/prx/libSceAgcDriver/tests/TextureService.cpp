@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -475,6 +476,15 @@ private:
 class HostMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
+        {
+            std::unique_lock gate(gateMutex);
+            if (heldAddress == address) {
+                ++heldReaders;
+                gateChanged.notify_all();
+                gateChanged.wait(gate, [&] { return heldAddress != address; });
+                --heldReaders;
+            }
+        }
         std::lock_guard lock(mutex);
         reads += words.size();
         if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
@@ -526,6 +536,19 @@ public:
         std::lock_guard lock(mutex);
         failRead = true;
     }
+    void HoldReadsAt(std::uint64_t address) {
+        std::lock_guard gate(gateMutex);
+        heldAddress = address;
+    }
+    bool WaitHeldReader(std::uint32_t milliseconds) {
+        std::unique_lock gate(gateMutex);
+        return gateChanged.wait_for(gate, std::chrono::milliseconds(milliseconds), [&] { return heldReaders != 0u; });
+    }
+    void ReleaseReads() {
+        std::lock_guard gate(gateMutex);
+        heldAddress = 0;
+        gateChanged.notify_all();
+    }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
         return reads;
@@ -543,6 +566,10 @@ private:
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
     bool failRead = false;
+    std::mutex gateMutex;
+    std::condition_variable gateChanged;
+    std::uint64_t heldAddress = 0;
+    std::uint32_t heldReaders = 0;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -1630,6 +1657,38 @@ void stateConsistencyTests(const Device& device) {
         }
         service.Serve(served, recorder);
         Require(service.Primed(served[0]) && service.Find(fixture.Key(0u)).has_value(), "Serve did not retry the failed table read");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->HoldReadsAt(fixture.Address(0u));
+        const auto busy = service.Register(fixture.Registration(0u, 1u));
+        const bool held = fixture.memory->WaitHeldReader(10000u);
+        bool failed = false;
+        std::uint64_t id = 0;
+        if (held) {
+            fixture.memory->FailNextRead();
+            id = service.Register(fixture.Registration(1u, 1u));
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            const std::array served{id};
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()) == "injected texture table read failure";
+            }
+        }
+        fixture.memory->ReleaseReads();
+        Require(held, "the worker did not start reading the first table");
+        Require(failed, "Serve did not propagate the foreground table read failure");
+        Require(service.WaitPrimed(id, 10000u) && service.WaitPrimed(busy, 10000u), "a table whose foreground read failed was left off the worker queue");
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array served{id};
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(1u)).has_value(), "the worker's retry of a failed foreground read did not install the record");
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
