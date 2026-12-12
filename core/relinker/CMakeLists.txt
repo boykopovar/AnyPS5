@@ -1422,6 +1422,18 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/RelocTableBoundsTests.cpp
         )
         add_test(NAME reloc_table_bounds COMMAND reloc_table_bounds_tests $<TARGET_FILE:relinker>)
+
+        add_test_executable(hash_bound_symbol_table_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/HashBoundSymbolTableTests.cpp
+        )
+        add_test(NAME hash_bound_symbol_table COMMAND hash_bound_symbol_table_tests $<TARGET_FILE:relinker>)
+        set_tests_properties(hash_bound_symbol_table PROPERTIES LABELS relinker)
+
+        add_test_executable(local_relocation_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/LocalRelocationTests.cpp
+        )
+        add_test(NAME local_relocation COMMAND local_relocation_tests $<TARGET_FILE:relinker>)
+        set_tests_properties(local_relocation PROPERTIES LABELS relinker)
     endif()
 endif()
 
