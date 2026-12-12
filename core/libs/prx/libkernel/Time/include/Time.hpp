@@ -1,8 +1,10 @@
 #ifndef CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIME_HPP
 #define CORE_LIBS_PRX_LIBKERNEL_TIME_INCLUDE_TIME_HPP
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -40,8 +42,15 @@ extern "C" {
     std::uint64_t ChainHoldingGuestSleepsForTesting();
 #endif
 
+    bool KernelGuestClockPauseEnabled_nid_no_patch();
     void KernelPauseGuestClock_nid_no_patch();
     void KernelResumeGuestClock_nid_no_patch();
+    std::uint64_t KernelGuestClockNanos_nid_no_patch();
+    std::uint64_t KernelGuestClockPausedNanos_nid_no_patch();
+    std::uint64_t KernelGuestClockPauseGeneration_nid_no_patch();
+    void KernelWaitGuestClockResume_nid_no_patch(std::uint64_t generation, std::uint64_t deadline, bool cancellable);
+    void KernelSetGuestSleepObserverForTests_nid_no_patch(void (*observer)(bool wokeAfterPause));
+    void KernelNotifyGuestSleepObserver_nid_no_patch(bool wokeAfterPause);
     std::uint64_t KernelBeginHostStall_nid_no_patch();
     void KernelEndHostStall_nid_no_patch(std::uint64_t stall);
 
@@ -55,6 +64,46 @@ extern "C" {
 inline bool KernelTraceWaitEnabled() {
     static const bool enabled = std::getenv("APS5_TRACE_WAITS") != nullptr;
     return enabled;
+}
+
+template <class TSleep>
+bool SleepEndedByWake(TSleep& sleep, std::uint64_t nanos) {
+    if constexpr (std::is_same_v<std::invoke_result_t<TSleep&, std::uint64_t>, bool>) {
+        return sleep(nanos);
+    } else {
+        sleep(nanos);
+        return false;
+    }
+}
+
+template <class TSleep>
+void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
+    if (nanos == 0 || !KernelGuestClockPauseEnabled_nid_no_patch()) {
+        sleep(nanos);
+        return;
+    }
+    KernelNotifyGuestSleepObserver_nid_no_patch(false);
+    auto pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+    const auto start = KernelGuestClockNanos_nid_no_patch();
+    const auto target = start + std::min(nanos, UINT64_MAX - start);
+    auto remaining = nanos;
+    bool held = false;
+    for (;;) {
+        if (SleepEndedByWake(sleep, remaining)) return;
+        if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
+            held = true;
+            KernelNotifyGuestSleepObserver_nid_no_patch(true);
+            const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+            if (KernelGuestClockNanos_nid_no_patch() >= target) return;
+            KernelWaitGuestClockResume_nid_no_patch(generation, target, cancellable);
+            pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+        } else if (!held) {
+            return;
+        }
+        const auto now = KernelGuestClockNanos_nid_no_patch();
+        if (now >= target) return;
+        remaining = target - now;
+    }
 }
 
 #endif
