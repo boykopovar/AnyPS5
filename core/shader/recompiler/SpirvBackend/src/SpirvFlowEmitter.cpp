@@ -378,6 +378,18 @@ void Invoke(TReturn (*emit)(TContext&, TArguments...), SpirvValueEmitContext& ct
     }(std::index_sequence_for<TArguments...>{});
 }
 
+std::uint32_t EmitDirectSelectU32(SpirvValueEmitContext& ctx, const IrValue& inst, std::uint32_t condition, std::uint32_t yes, std::uint32_t no) {
+    auto& state = ctx.state;
+    const auto* fallback = inst.Argument(2)->Resolve();
+    if (state.f32NanSourceLabel == state.currentLabel && fallback->HasImmediate() && fallback->ImmediateU32() == 0xffc00000u) {
+        const auto source = state.f32NanSources.find(yes);
+        if (source != state.f32NanSources.end() && source->second.nan == condition) {
+            return EmitF32NanDefaultPayload(state, source->second);
+        }
+    }
+    return EmitSelectU32(state, condition, yes, no);
+}
+
 void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
     switch (inst.Opcode()) {
         case IrOpcode::Identity: return Invoke(EmitIdentity, ctx, inst);
@@ -825,7 +837,7 @@ void EmitDirectInstruction(SpirvValueEmitContext& ctx, const IrValue& inst) {
         case IrOpcode::Sendmsg: return Invoke(EmitSendmsg, ctx, inst);
         case IrOpcode::TtraceData: return Invoke(EmitTtraceData, ctx, inst);
         case IrOpcode::InstPrefetch: return Invoke(EmitInstPrefetch, ctx, inst);
-        case IrOpcode::SelectU32: return Invoke(EmitSelectU32, ctx, inst);
+        case IrOpcode::SelectU32: return Invoke(EmitDirectSelectU32, ctx, inst);
         default: ctx.Fail(inst, "has no direct SPIR-V emitter");
     }
 }
@@ -1122,8 +1134,7 @@ bool EmitNanRegion(SpirvValueEmitContext& ctx, const std::vector<const IrValue*>
     auto magnitude = ConstantU32(state, 0u);
     const auto accumulate = [&](const IrValue* value) {
         const auto native = ctx.Def(value);
-        const auto word = value->Type() == IrType::F32 ? Unary(state, spv::OpBitcast, TypeU32(state), native) : native;
-        const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, 0x7fffffffu));
+        const auto bits = EmitF32NanSource(state, native, value->Type() == IrType::F32).magnitude;
         magnitude = EmitMinMaxU32Value(state, magnitude, bits, true);
     };
     if (entryGuard) {
@@ -1602,8 +1613,16 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     for (std::uint32_t index = 0; index < count; ++index) anySource = anySource || mayBeNan(index);
     const auto bits = Unary(state, spv::OpBitcast, u32, result);
     const auto resultNan = isNan(bits);
-    if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, ConstantU32(state, 0xffc00000u), bits));
-    auto propagated = ConstantU32(state, 0xffc00000u);
+    const auto defaultNan = ConstantU32(state, 0xffc00000u);
+    if (!anySource) return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, defaultNan, bits));
+    const auto classifySource = [&](std::uint32_t index) -> F32NanSource& {
+        const auto* source = inst.Argument(3u + index)->Resolve();
+        if (source->HasImmediate()) return EmitF32NanSource(state, ConstantU32(state, source->ImmediateU32()), false);
+        const bool hasBits = source->Opcode() == IrOpcode::BitCastF32U32;
+        const auto value = hasBits ? ctx.Def(source->Argument(0)) : sources[index];
+        return EmitF32NanSource(state, value, !hasBits);
+    };
+    auto propagated = defaultNan;
     const bool guardedAddend = count == 3u && !(inst.Argument(2)->Resolve()->HasImmediate() && !inst.Argument(2)->Resolve()->ImmediateBool());
     const auto repeatsEarlier = [&](std::uint32_t index) {
         for (std::uint32_t earlier = 0; earlier < index; ++earlier) {
@@ -1613,11 +1632,11 @@ std::uint32_t EmitNanPropagateF32(SpirvValueEmitContext& ctx, const IrValue& ins
     };
     for (auto index = count; index-- > 0u;) {
         if (!mayBeNan(index) || repeatsEarlier(index)) continue;
-        const IrValue* source = inst.Argument(3u + index)->Resolve();
-        const auto sourceBits = source->HasImmediate() ? ConstantU32(state, source->ImmediateU32()) : Unary(state, spv::OpBitcast, u32, sources[index]);
-        auto selected = isNan(sourceBits);
+        auto& source = classifySource(index);
+        auto selected = EmitF32NanPredicate(state, source);
         if (guardedAddend && index == 2u) selected = Binary(state, spv::OpLogicalAnd, boolean, selected, Unary(state, spv::OpLogicalNot, boolean, invalid));
-        propagated = Select(state, u32, selected, sourceBits, propagated);
+        propagated = selected == source.nan && propagated == defaultNan ? EmitF32NanDefaultPayload(state, source)
+                                                                         : Select(state, u32, selected, source.bits, propagated);
     }
     if (quiet) propagated = Binary(state, spv::OpBitwiseOr, u32, propagated, ConstantU32(state, 0x00400000u));
     return Unary(state, spv::OpBitcast, TypeF32(state), Select(state, u32, resultNan, propagated, bits));
