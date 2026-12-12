@@ -336,7 +336,7 @@ static void RequireDefaultFloatingPointTermination(bool segvFirst, void (*raise)
     const pid_t child = fork();
     Require(child >= 0);
     if (child == 0) {
-        struct rlimit limit{};
+        const rlimit limit{1, 1};
         setrlimit(RLIMIT_CORE, &limit);
         GuestSigaction plain{};
         plain.handler = reinterpret_cast<std::uintptr_t>(&PlainFpeHandler);

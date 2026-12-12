@@ -1563,7 +1563,7 @@ extern "C" {
 
 int APS5_VABI X509_STORE_load_locations_nid_postfix(LibreSslX509Store* store, const char* file, const char* directory) {
     if (!file && !directory) return 0;
-    if (!store) throw std::invalid_argument(std::string(__func__) + ": null store");
+    if (!store) GuestFault_nid_no_patch(__func__);
     if (file) {
         if (!X509_STORE_add_lookup_nid_postfix(store, X509_LOOKUP_file_nid_postfix())) return 0;
         if (LoadCertificateFile(store, file) == 0) return 0;

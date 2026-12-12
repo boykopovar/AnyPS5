@@ -40,6 +40,7 @@ struct Mapping {
 };
 
 struct sigaction g_previous[std::size(FatalSignals)]{};
+std::atomic<bool> g_oneShotClaimed[std::size(FatalSignals)]{};
 Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
@@ -361,7 +362,14 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     errno = savedErrno;
     std::size_t slot = 0;
     while (slot < std::size(FatalSignals) && FatalSignals[slot] != signal) ++slot;
-    const struct sigaction& previous = g_previous[slot];
+    struct sigaction previous = g_previous[slot];
+    if ((previous.sa_flags & SA_RESETHAND) != 0) {
+        struct sigaction reset{};
+        reset.sa_handler = SIG_DFL;
+        sigemptyset(&reset.sa_mask);
+        if (g_oneShotClaimed[slot].exchange(true, std::memory_order_acq_rel)) previous = reset;
+        else sigaction(signal, &reset, nullptr);
+    }
     if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
         previous.sa_sigaction(signal, info, context);
         return;
@@ -601,7 +609,7 @@ const bool g_installed = [] {
         if (previous.sa_handler == SIG_IGN) continue;
         struct sigaction action{};
         action.sa_sigaction = OnFatalSignal;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER | SA_RESETHAND));
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER));
         action.sa_mask = previous.sa_mask;
         if (sigaction(FatalSignals[slot], &action, nullptr) != 0) {
             constexpr char message[] = "[libc] crash report: cannot install signal handler\n";
