@@ -5817,7 +5817,18 @@ void verifyGuardedTableOffset() {
                 }
                 return false;
             };
-            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent() && counter != carried && increments(counter), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header");
+            const auto startsAtZero = [&](const IrValue* phi) {
+                if (phi->PhiBlockCount() != phi->ArgumentCount()) return false;
+                bool entered = false;
+                for (std::size_t operand = 0; operand < phi->ArgumentCount(); operand++) {
+                    if (position(phi->PhiBlock(operand)) >= position(phi->Parent())) continue;
+                    const IrValue* start = phi->Argument(operand)->Resolve();
+                    if (!start->HasImmediate() || start->Type() != IrType::U32 || start->ImmediateU32() != 0u) return false;
+                    entered = true;
+                }
+                return entered;
+            };
+            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent() && counter != carried && increments(counter) && startsAtZero(counter), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header, which enters the loop as 0 and adds 1 per iteration");
         }
     });
     attempt("the loop compile", [&] { compiles(loopRequest, "guarded table offset: the guarded loop table did not compile"); });
