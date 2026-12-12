@@ -4610,6 +4610,33 @@ static void CheckTrueGammaRounding() {
             Require(errno == 37);
         }
     }
+    constexpr struct {
+        float argument;
+        std::uint32_t results[4];
+        unsigned flags;
+    } floatCases[] = {
+        {3.0f, {0x40000000u, 0x40000000u, 0x40000001u, 0x40000000u}, 0x20},
+        {6.0f, {0x42f00000u, 0x42efffffu, 0x42f00001u, 0x42f00000u}, 0x20},
+        {85.0f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.625f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.62999f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.63f, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}, 0x04},
+        {-170.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-188.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-189.5f, {0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u}, 0x30},
+    };
+    for (const auto& sample : floatCases) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            errno = 37;
+            _mm_setcsr(0x1f80u | (mode << 13));
+            const float result = tgammaf_nid_postfix(sample.argument);
+            const unsigned status = _mm_getcsr();
+            _mm_setcsr(saved);
+            Require(std::bit_cast<std::uint32_t>(result) == sample.results[mode]);
+            Require((status & 0x3fu) == sample.flags);
+            Require(errno == 37);
+        }
+    }
     errno = savedErrno;
 }
 
