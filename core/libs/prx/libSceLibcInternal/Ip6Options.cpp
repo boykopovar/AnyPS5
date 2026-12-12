@@ -275,6 +275,7 @@ extern "C" int APS5_VABI inet6_opt_append_nid_postfix(void* extbuf, std::uint32_
 }
 
 extern "C" int APS5_VABI inet6_opt_finish_nid_postfix(void* extbuf, std::uint32_t extlen, int offset) {
+    if (offset < 0) return -1;
     const int updatelen = offset > 0 ? (1 + ((offset - 1) | 7)) : 0;
     if (extbuf) {
         const int padlen = updatelen - offset;

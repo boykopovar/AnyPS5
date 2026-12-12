@@ -54,6 +54,11 @@ int main() {
     Require(inet6_opt_set_val_nid_postfix(data, 0, const_cast<std::uint8_t*>(value), 2) == 2);
     Require(inet6_opt_finish_nid_postfix(extbuf, 8, 6) == 8);
     Require(extbuf[6] == 0x01 && extbuf[7] == 0x00);
+    std::uint8_t guarded[16];
+    std::memset(guarded, 0xee, sizeof(guarded));
+    Require(inet6_opt_finish_nid_postfix(guarded + 4, 8, -1) == -1);
+    Require(inet6_opt_finish_nid_postfix(guarded + 4, 8, -4) == -1);
+    for (const auto byte : guarded) Require(byte == 0xee);
 
     std::uint8_t type = 0;
     std::uint32_t length = 0;
