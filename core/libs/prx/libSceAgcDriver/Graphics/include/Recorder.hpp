@@ -545,7 +545,7 @@ public:
     // label's range as a pending write of the open batch (the flush hook syncs CPU reads), marked
     // as the label's own so it does not count as an overwrite of the entry.
     static constexpr std::size_t LabelTableBytes = 64;
-    void NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue);
+    void NoteLabel(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool covered = false);
     // Late rule: an entry whose stamp is not newer than the wait's submission is still the value
     // memory will hold, unless a CPU store touched the dword since it was recorded (the table
     // cannot see CPU stores; the title recycles label slots by CPU writes) or a later recorded
@@ -666,6 +666,8 @@ public:
     // when the open batch received its first label (nullopt: none pending), so the label's
     // submission can be bounded (APS5_LABEL_FLUSH_US) without taking the mutex to look;
     static std::optional<std::chrono::steady_clock::time_point> PendingLabelSince();
+    static std::optional<std::chrono::steady_clock::time_point> PendingUncoveredLabelSince();
+    static bool UncoverPendingLabels();
     // bumped by every note of a pending write into the open batch, so a poller learns that the
     // producer may have recorded the label it waits for;
     static std::uint64_t WriteGeneration();

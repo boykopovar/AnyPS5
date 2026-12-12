@@ -41,6 +41,7 @@
 #include "prx/libSceAgcDriver/Execution/include/InterlockEpilog.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DrawInputsInPlace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ReadTrapsOverHostPointerImports.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubgroupBarrier.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PipelineCacheSnapshotLock.hpp"
 #include "prx/libSceAgcDriver/Execution/include/TessellationPipelineCache.hpp"
@@ -3900,8 +3901,9 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
         return 5;
     }
     recordStore();
+    const bool covered = Graphics::LabelDemand::Arm(context, address, bytes.size());
     // The table entry and the label's own pending-write note (Recorder::NoteLabel).
-    recorder.NoteLabel(address, bytes, stamp, queue);
+    recorder.NoteLabel(address, bytes, stamp, queue, covered);
     GuestMemory::MarkWritten(address, bytes.size());
     // Debug aid: APS5_LABEL_SUBMIT_NOW=1 submits every label at once, as before.
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
