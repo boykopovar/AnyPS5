@@ -26,6 +26,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -114,25 +115,33 @@ bool SplitWaveCandidate(const ShaderRecompiler::RecompileRequest& request, std::
     return threads > 64u && threads % 64u == 0u;
 }
 
-bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address) {
+bool StartStagedBuild(const std::shared_ptr<VulkanDevice>& device, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& staged, std::uint64_t address, bool speculative) {
     if (device == nullptr) return false;
     if (const auto limit = MaxComputeSpirvWords(); limit != 0 && staged->spirv.size() > limit) return false;
     const auto ahead = device->ComputePipelineAhead(*staged);
     if (ahead != VulkanDevice::PipelineAhead::Start) return ahead == VulkanDevice::PipelineAhead::Building || ahead == VulkanDevice::PipelineAhead::Built;
     const char* form = staged->groupMultiplier > 1u && staged->windowSelects ? "split-wave and window-select" : staged->groupMultiplier > 1u ? "split-wave" : "window-select";
-    std::fprintf(stderr, "[staged-form] 0x%llx: building the %s form in the background; its dispatches run the plain form until it is built\n", static_cast<unsigned long long>(address), form);
+    const auto build = [device, staged, address, form] {
+        const auto started = std::chrono::steady_clock::now();
+        try {
+            device->PrebuildComputePipeline(*staged, address);
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+            if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), form, ms);
+            else std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was not built after %.0f ms; its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, ms);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[staged-form] 0x%llx: the %s form could not be built (%s); its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, error.what());
+        }
+    };
+    const auto announce = [&] { std::fprintf(stderr, "[staged-form] 0x%llx: building the %s form in the background; its dispatches run the plain form until it is built\n", static_cast<unsigned long long>(address), form); };
     try {
-        SubmitComputePrebuild([device, staged, address, form] {
-            const auto started = std::chrono::steady_clock::now();
-            try {
-                device->PrebuildComputePipeline(*staged, address);
-                const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
-                if (device->ComputePipelineReady(*staged)) std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was built in %.0f ms; its dispatches switch to it\n", static_cast<unsigned long long>(address), form, ms);
-                else std::fprintf(stderr, "[staged-form] 0x%llx: the %s form was not built after %.0f ms; its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, ms);
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "[staged-form] 0x%llx: the %s form could not be built (%s); its dispatches keep the plain form\n", static_cast<unsigned long long>(address), form, error.what());
-            }
-        });
+        if (!speculative) {
+            announce();
+            SubmitComputePrebuild(build);
+        } else if (TrySubmitComputePrebuild(build)) {
+            announce();
+        } else {
+            device->ReleaseComputePipelineAhead(*staged);
+        }
     } catch (...) {
         device->AbandonComputePipelineAhead(*staged);
         throw;
@@ -422,6 +431,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
     auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
     const bool resolving = resolvingAhead();
+    if (!resolving) snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
     const std::array<ShaderRecompiler::MemoryRegion, 2> memoryRegions{{{snapshot.codeAddress, std::as_bytes(std::span(snapshot.code))}, {snapshot.headerAddress, snapshot.header}}};
     const auto memory = std::span(memoryRegions).first(snapshot.header.empty() ? 1u : 2u);
 
@@ -799,7 +809,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("capture_resources");
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             if ((compiledResult->groupMultiplier > 1u || compiledResult->windowSelects) && !localDevice->ComputePipelineReady(*compiledResult)) {
-                stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
+                stagedPlain = StartStagedBuild(localDevice, compiledResult, address, resolving);
                 request.target.windowSelects = false;
                 request.target.splitWaveGroups = false;
                 request.context.memory = memory;
@@ -867,6 +877,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
     const auto* captureLinking = linking != nullptr ? linking.get() : keepVariant != nullptr ? keepVariant->linking.get() : nullptr;
     if (resolving) {
+        snapshot.prepared->dispatched.store(true, std::memory_order_relaxed);
         auto& parked = resolvedAhead()[currentPacketOffset()];
         parked = ResolvedDispatch{};
         parked.address = address;
@@ -893,10 +904,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         bool reserved = false;
         try {
             reserved = compiledResult != nullptr && (indirectArguments == 0 || compiledResult->spirv.size() < ColdIndirectCheckWords()) && localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start;
-            if (reserved) {
-                SubmitComputePrebuild([localDevice, compiledResult, address] {
+            if (reserved && !TrySubmitComputePrebuild([localDevice, compiledResult, address] {
                     try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (...) {}
-                });
+                })) {
+                localDevice->ReleaseComputePipelineAhead(*compiledResult);
+                reserved = false;
             }
         } catch (...) {
             resolvedAhead().erase(currentPacketOffset());
@@ -1045,6 +1057,19 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const std::uint64_t prepareThreads = lateItem || recipeLess ? dispatchThreads : 0;
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
+        try {
+            if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                bool submitted = false;
+                try {
+                    submitted = TrySubmitComputePrebuild([localDevice, compiledResult, address] {
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                    });
+                } catch (const std::bad_alloc&) {
+                }
+                if (!submitted) localDevice->ReleaseComputePipelineAhead(*compiledResult);
+            }
+        } catch (const std::bad_alloc&) {
+        }
         itemCommits.fetch_add(1, std::memory_order_relaxed);
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
             DrawPipeline::FollowEpoch(epoch);
