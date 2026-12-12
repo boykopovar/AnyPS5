@@ -106,26 +106,40 @@ std::vector<std::uint32_t> Setup() {
 void DrawScissorEnableTransitions() {
     Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
-    constexpr std::array<std::uint32_t, 4> modes{2u, 0u, 2u, 0u};
+    struct Case {
+        std::uint32_t mode, rule, left, top, right, bottom;
+        std::initializer_list<std::uint32_t> rectangles;
+    };
+    const Case cases[]{
+        {2, 0xffff, 16, 4, 48, 12, {}},
+        {0, 0xffff, 8, 2, 56, 14, {}},
+        {2, 0xffff, 16, 4, 48, 12, {}},
+        {0, 0xffff, 8, 2, 56, 14, {}},
+        {0, 0xaaaa, 12, 3, 37, 14, {0x84, 0x0003000c, 0x000f0025}},
+        {0, 0xaaaa, 12, 3, 36, 14, {0x85, 0x000f0024}},
+        {2, 0x8888, 20, 4, 36, 10, {0x86, 0x00010014, 0x000a0030}},
+        {0, 0xeeee, 8, 2, 56, 14, {0x84, 0, 0x00100020, 0x00000020, 0x00100040}},
+        {0, 0x5555, 32, 2, 56, 14, {}},
+        {0, 0, 0, 0, 0, 0, {}},
+        {0, 0xffff, 8, 2, 56, 14, {}},
+    };
     std::uint32_t failedSubmissions = 0;
-    for (std::size_t index = 0; index < modes.size(); ++index) {
+    for (std::size_t index = 0; index < std::size(cases); ++index) {
+        const auto& [mode, rule, left, top, right, bottom, rectangles] = cases[index];
         Pixels.fill(Kept);
         auto commands = index == 0 ? Setup() : std::vector<std::uint32_t>{};
-        Append(commands, 0x69, {0x292, modes[index]});
+        Append(commands, 0x69, {0x292, mode});
+        if (index != 0 && rule != cases[index - 1].rule) Append(commands, 0x69, {0x83, rule});
+        if (rectangles.size() != 0) Append(commands, 0x69, rectangles);
         Append(commands, 0x2d, {static_cast<std::uint32_t>(Vertices.size()), 2});
-        const auto label = "submission " + std::to_string(index + 1) + " PA_SC_MODE_CNTL_0=" + std::to_string(modes[index]);
+        const auto label = "submission " + std::to_string(index + 1) + " PA_SC_MODE_CNTL_0=" + std::to_string(mode) + " clip rule " + std::to_string(rule);
         std::printf("BEGIN %s\n", label.c_str());
         std::fflush(stdout);
         Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, "the draw submission failed");
         AgcDriverWaitIdle_nid_postfix();
         AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Pixels.data()), Pixels.size());
-        const bool enabled = modes[index] == 2u;
-        const std::uint32_t left = enabled ? 16u : 8u;
-        const std::uint32_t right = enabled ? 48u : 56u;
-        const std::uint32_t top = enabled ? 4u : 2u;
-        const std::uint32_t bottom = enabled ? 12u : 14u;
-        const std::uint32_t expectedWrittenPixels = enabled ? 256u : 576u;
+        const auto expectedWrittenPixels = (right - left) * (bottom - top);
         std::uint32_t writtenPixels = 0;
         std::uint32_t mismatchPixels = 0;
         std::uint32_t mismatchChannels = 0;
@@ -168,7 +182,7 @@ int main() {
         }
         DrawScissorEnableTransitions();
         AgcDriverShutdown_nid_postfix();
-        std::puts("PA_SC_MODE_CNTL_0 values 2, 0, 2, 0 produced four exact readbacks");
+        std::puts("scissor enable and clip rule transitions produced exact readbacks");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
