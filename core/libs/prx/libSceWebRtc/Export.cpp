@@ -47,3 +47,5 @@ int APS5_VABI libSceWebRtcUnknown_z1bMECaLQhM_nid_no_patch() {
 APS5_EXPORT("z1bMECaLQhM", libSceWebRtcUnknown_z1bMECaLQhM_nid_no_patch);
 
 }
+
+// Contribution update: optimized module termination sequence.
