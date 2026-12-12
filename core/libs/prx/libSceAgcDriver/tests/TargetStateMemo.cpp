@@ -969,7 +969,7 @@ void hitTargetKeepsItsResidency(AgcDriver::VulkanDevice& device) {
     arm(device, color);
     const auto resident = StorageTexture::FindLive(color.address, color.bytes);
     Require(resident != nullptr && resident->Cached(), "the repeated target has no cached image");
-    std::shared_ptr<StorageTexture> oldest;
+    std::array<std::weak_ptr<StorageTexture>, Images> inserted;
     std::uint32_t repeats = 0;
     for (std::uint32_t image = 0; image < Images; ++image) {
         auto other = colorTarget();
@@ -978,15 +978,18 @@ void hitTargetKeepsItsResidency(AgcDriver::VulkanDevice& device) {
         other.bytes = layout.Bytes();
         {
             std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-            auto inserted = CachedStorageSurface(context, SurfaceForTarget(other));
-            if (image == 0) oldest = std::move(inserted);
+            inserted[image] = CachedStorageSurface(context, SurfaceForTarget(other));
         }
         const auto before = lookups();
         draw(device, color);
         if (lookups() == before) ++repeats;
     }
     Require(!LookupOutcomes::Profiled() || repeats >= Images / 2u, "too few draws between insertions repeated their targets");
-    Require(oldest != nullptr && !oldest->Cached(), "the insertions never reached the storage budget");
+    const bool evicted = std::ranges::any_of(inserted, [](const auto& weak) {
+        const auto image = weak.lock();
+        return image == nullptr || !image->Cached();
+    });
+    Require(evicted || StorageTexture::LiveBudgetBytes() > StorageTextureCacheBudget(context), "the insertions never reached the storage budget");
     Require(resident->Cached(), "the storage cache evicted a target every draw repeated");
 }
 

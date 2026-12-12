@@ -303,6 +303,7 @@ void countStorageEviction(const char* reason) {
 struct LiveImages {
     MapImportGate::LeafMutex<AgcDriver::Mutex> mutex;
     std::vector<StorageTexture*> textures;
+    std::atomic<std::uint64_t> budgetBytes{0};
 };
 
 std::atomic<void (*)()> publishHookForTest{nullptr};
@@ -2207,6 +2208,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
         auto& live = Live();
         std::lock_guard lock(live.mutex);
         live.textures.push_back(texture.get());
+        live.budgetBytes.fetch_add(texture->BudgetBytes(), std::memory_order_relaxed);
     }
     if (profile) {
         auto& totals = Profile();
@@ -5959,6 +5961,16 @@ std::uint64_t StorageTexture::storeDrawnRect(const DrawnArea& area, std::span<co
     return storedBytes;
 }
 
+bool StorageTexture::CanReclaimCompleted(const Recorder& recorder) const {
+    const auto busy = [&](std::uint64_t address, std::size_t bytes) {
+        return recorder.PendingWriteOverlaps(address, bytes) || recorder.PendingReadOverlaps(address, bytes);
+    };
+    const auto bytes = static_cast<std::size_t>(guestBytes);
+    return adoptedSources.empty() && !AnyPendingInside(descriptor.baseAddress, bytes, this) &&
+        !busy(descriptor.baseAddress, bytes) &&
+        (descriptor.dccAddress == 0 || !busy(descriptor.dccAddress, DccKeyCount(descriptor, guestBytes)));
+}
+
 void StorageTexture::Flush(const char* reason) {
     for (const auto& source : std::exchange(adoptedSources, {})) source->Flush();
     storeTrappedOverlaps(reason);
@@ -8368,6 +8380,22 @@ std::shared_ptr<StorageTexture> StorageTexture::FindLive(std::uint64_t address, 
     return nullptr;
 }
 
+std::uint64_t StorageTexture::LiveBudgetBytes() {
+    return Live().budgetBytes.load(std::memory_order_relaxed);
+}
+
+std::pair<std::size_t, std::uint64_t> StorageTexture::LiveUncached(VkDevice device) {
+    auto& live = Live();
+    std::lock_guard lock(live.mutex);
+    std::pair<std::size_t, std::uint64_t> sum{};
+    for (const auto* texture : live.textures) {
+        if (texture->Device() != device || texture->Cached()) continue;
+        ++sum.first;
+        sum.second += texture->AllocationBytes();
+    }
+    return sum;
+}
+
 bool StorageTexture::SameSurfaceShape(const StorageTexture& other) const {
     const auto& mine = descriptor;
     const auto& theirs = other.descriptor;
@@ -9637,7 +9665,7 @@ StorageTexture::~StorageTexture() {
     {
         auto& live = Live();
         std::lock_guard lock(live.mutex);
-        std::erase(live.textures, this);
+        if (std::erase(live.textures, this) != 0) live.budgetBytes.fetch_sub(BudgetBytes(), std::memory_order_relaxed);
     }
     // Cache eviction flushes first; anything still pending here is being torn down with the device.
     {
