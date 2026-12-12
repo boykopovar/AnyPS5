@@ -2237,7 +2237,7 @@ MultisampleColorSnapshot ReadMultisampleTargetColorSnapshot_nid_no_patch(const C
     return snapshotTarget(context, target)->ColorSnapshot();
 }
 
-void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const ColorTarget& target) {
+static void publishTargetColor(const Context& context, const ColorTarget& target, bool retireChanged) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     const auto owner = snapshotTarget(context, target);
     const auto retireReusedOwner = [&] {
@@ -2246,6 +2246,7 @@ void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const Co
         const auto bytes = static_cast<std::size_t>(colorBytes);
         const auto used = owner->use->writes.load(std::memory_order_acquire);
         if (!owner->use->claimed.load(std::memory_order_acquire) && (used == 0 || !GuestMemory::Watched(target.address, bytes) || (GuestMemory::UnchangedSinceCollected(target.address, bytes, used) && !GuestMemory::StoredOver(target.address, bytes, used)))) return false;
+        if (!retireChanged) return true;
         {
             std::unique_lock lock(guardedMutex());
             owner->active->store(false, std::memory_order_release);
@@ -2283,7 +2284,11 @@ void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const Co
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
-static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping);
+void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const ColorTarget& target) {
+    publishTargetColor(context, target, true);
+}
+
+static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping, bool retireChanged);
 
 void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0u) return;
@@ -2302,11 +2307,11 @@ void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::s
     Require(!targetsMutexHeld, "native multisample publication while holding the target list lock is not implemented");
     std::lock_guard gpu(GuestMemory::GpuMutex());
     Require(!Recorder::InCompletion(), "native multisample publication during a recorder completion is not implemented");
-    publishColorOwners(overlapping);
+    publishColorOwners(overlapping, true);
     RequireNoMultisampleTarget(address, bytes, "a CPU read");
 }
 
-static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping) {
+static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping, bool retireChanged) {
     std::vector<std::shared_ptr<MultisampleTarget>> owners;
     {
         std::lock_guard lock(targetsMutex());
@@ -2316,7 +2321,7 @@ static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<boo
         }
     }
     for (const auto& owner : owners) {
-        if (owner->CanPublishColor()) PublishMultisampleTargetColor_nid_no_patch(owner->context, owner->target);
+        if (owner->CanPublishColor()) publishTargetColor(owner->context, owner->target, retireChanged);
     }
 }
 
@@ -2335,7 +2340,7 @@ void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std
     if (overlapping.empty()) return;
     std::lock_guard gpu(GuestMemory::GpuMutex());
     try {
-        publishColorOwners(overlapping);
+        publishColorOwners(overlapping, false);
     } catch (const std::runtime_error&) {
     }
 }
