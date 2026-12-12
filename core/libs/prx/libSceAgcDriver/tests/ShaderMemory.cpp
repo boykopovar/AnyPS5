@@ -2479,6 +2479,37 @@ void verifyTypeZeroImageMaterialization() {
         AgcDriver::ShaderMemory badVMemory({}, multiPending, nullptr, hookWaits);
         expectFailure([&] { static_cast<void>(badVMemory.Capture(request)); }, "buffer descriptor uses an unsupported type",
                       "genuinely invalid V# did not throw after force-sync retry");
+
+        auto goodV = outputV;
+        goodV[3] = (outputV[3] & 0x00000fffu) | 0xf007f000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(goodV.begin(), goodV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory indexedVMemory({}, multiPending, nullptr, hookWaits);
+        const auto indexedVCapture = indexedVMemory.Capture(request);
+        require(!indexedVCapture->snapshot.buffers.empty() && std::equal(goodV.begin(), goodV.end(), indexedVCapture->snapshot.buffers[0].dwords.begin()),
+                "indexed V# (type 3) capture did not publish the descriptor");
+
+        auto swizzledV = goodV;
+        swizzledV[1] |= 0x80000000u;
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(swizzledV.begin(), swizzledV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory swizzledVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(swizzledVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "swizzled indexed V# did not throw");
+
+        auto strideOobV = goodV;
+        strideOobV[3] &= ~(1u << 29u);
+        srt.fill(0u);
+        std::copy(oldT.begin(), oldT.end(), srt.begin());
+        std::copy(strideOobV.begin(), strideOobV.end(), srt.begin() + 16u);
+        srt[20] = 1u;
+        AgcDriver::ShaderMemory strideOobVMemory({}, multiPending, nullptr, hookWaits);
+        expectFailure([&] { static_cast<void>(strideOobVMemory.Capture(request)); }, "indexed shader buffer addressing is not implemented for this descriptor",
+                      "indexed V# with stride-style OOB_SELECT did not throw");
     }
 
     {
@@ -3107,7 +3138,8 @@ void verifyUnsetFormatImageMaterialization() {
     expectInvalidType(15u, "an unimplemented TYPE 15 T# with an unset format was accepted as a null image");
 }
 
-void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, bool faultBuffer = true) {
+template <class TAction>
+void WithDescriptorWebRequest(const std::vector<std::uint32_t>& code, std::uint32_t address, TAction action) {
     using namespace ShaderRecompiler;
     constexpr std::uint32_t Format8888UNorm = 56;
     constexpr std::uint32_t Type2D = 9;
@@ -3145,13 +3177,33 @@ void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t 
     request.target.bdaAbiVersion = BdaAbi::Version;
     request.target.fragmentShaderBarycentricEnabled = false;
     request.layout.pushConstantSizeBytes = 128;
-    const auto plan = GetResourcePlan(request);
-    require(plan->info.usesFaultBuffer == faultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
-    AgcDriver::ShaderMemory memory({});
-    const auto capture = memory.Capture(request);
-    const auto memoryRegions = memory.Regions();
-    request.context.memory = memoryRegions;
-    static_cast<void>(Recompile(request, *capture));
+    action(request);
+}
+
+void RefuseDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* expected, const char* message) {
+    expectFailure([&] {
+        WithDescriptorWebRequest(code, address, [](ShaderRecompiler::RecompileRequest& request) {
+            static_cast<void>(ShaderRecompiler::GetResourcePlan(request));
+            AgcDriver::ShaderMemory memory({});
+            const auto capture = memory.Capture(request);
+            const auto memoryRegions = memory.Regions();
+            request.context.memory = memoryRegions;
+            static_cast<void>(ShaderRecompiler::Recompile(request, *capture));
+        });
+    }, expected, message);
+}
+
+void CompileDescriptorWeb(const std::vector<std::uint32_t>& code, std::uint32_t address, const char* message, std::ptrdiff_t optionalImages = 2, bool faultBuffer = true) {
+    using namespace ShaderRecompiler;
+    WithDescriptorWebRequest(code, address, [&](RecompileRequest& request) {
+        const auto plan = GetResourcePlan(request);
+        require(plan->info.usesFaultBuffer == faultBuffer && plan->info.images.size() >= 2u && std::ranges::count_if(plan->info.images, [](const ImageResource& image) { return image.optionalDescriptor; }) >= optionalImages, message);
+        AgcDriver::ShaderMemory memory({});
+        const auto capture = memory.Capture(request);
+        const auto memoryRegions = memory.Regions();
+        request.context.memory = memoryRegions;
+        static_cast<void>(Recompile(request, *capture));
+    });
 }
 
 
@@ -3180,6 +3232,26 @@ void verifyDescriptorWebDeepDwordChain() {
         0x80080881u, 0x80080881u, 0x80080881u, 0x80080881u,
         0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
     CompileDescriptorWeb(code, 0x27000u, "descriptor web deep dword chain: a uniform dword chain longer than the phi search bound was folded into a faulting arm instead of rebuilt", 0, false);
+}
+
+void verifyDescriptorWebLaneInvariantDword() {
+    const std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u,
+        0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u, 0x7e14021cu, 0x02041408u, 0xbf068010u, 0xbf85000au,
+        0x7d880088u, 0x7e1c0220u, 0x020c1c0cu, 0x7e1e0221u, 0x020e1e0du, 0x7e200222u, 0x0210200eu, 0x7e220223u,
+        0x0212220fu, 0xbf820004u, 0x7e0c020cu, 0x7e0e020du, 0x7e10020eu, 0x7e12020fu, 0x7e100502u, 0x7e180506u,
+        0x7e1a0507u, 0x7e1c0508u, 0x7e1e0509u, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u,
+        0xbf810000u};
+    CompileDescriptorWeb(code, 0x28000u, "descriptor web lane-invariant dword: an SRT dword beside a per-lane selection was not replicated into both arms");
+}
+
+void verifyDescriptorWebLaneVariantRefusal() {
+    const std::vector<std::uint32_t> code{
+        0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xf40c0200u, 0xfa000000u,
+        0xf40c0700u, 0xfa000060u, 0xbf8cc07fu, 0x7d880090u, 0x7e14021cu, 0x02041408u, 0x7e100502u, 0xbf068010u,
+        0xbf850003u, 0xd7650003u, 0x000100c1u, 0x7e120503u, 0xbf820002u, 0xd7650004u, 0x000100c1u, 0x7e120504u,
+        0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    RefuseDescriptorWeb(code, 0x29000u, "GetImageResource dword 0 is not a valid runtime value", "descriptor web lane variant: a descriptor with a per-lane dword that is not the selection was folded instead of refused");
 }
 
 void verifyDescriptorWebSelectOrder() {
@@ -14565,16 +14637,50 @@ void verifyShortCubeMode() {
     const auto modes = ResourceMaterializer::RuntimeImageModes(image);
     require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a sampled cube with five slices did not select a cube runtime mode");
     image.sampledOnly = false;
-    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices was accepted");
+    require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with five slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
+    image.shortCubeCompatible = false;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)); }, "fewer than six slices is implemented only for sampling", "a cube with five slices loaded at a mip was accepted");
+    image.shortCubeCompatible = true;
     for (const auto range : {0u, 5u, 5u | (5u << 16u), 6u}) {
         descriptor.dwords[4] = range;
         require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a loaded cube with six faces or more was rejected");
     }
     image.sampledOnly = true;
+    descriptor.dwords[4] = 4u;
+    image.table = 0u;
+    const auto tableSampledModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(tableSampledModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, tableSampledModes)].cube, "a sampled cube with five slices selected through an image table did not select a cube runtime mode");
+    image.sampledOnly = false;
+    expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a loaded cube with five slices selected through an image table was accepted");
+    image.sampledOnly = true;
+    image.table = NoTable;
+    const auto directModes = ResourceMaterializer::RuntimeImageModes(image);
+    require(directModes[ResourceMaterializer::RuntimeImageMode(image, descriptor, directModes)].cube, "a direct sampled cube with five slices did not select a cube runtime mode");
     image.resourceClass = ImageResourceClass::Storage;
     image.written = true;
     descriptor.dwords[4] = 3u | (1u << 16u);
     expectFailure([&] { static_cast<void>(ResourceMaterializer::RuntimeImageMode(image, descriptor, ResourceMaterializer::RuntimeImageModes(image))); }, "fewer than six slices is implemented only for sampling", "a stored cube with three slices was accepted");
+}
+
+void verifyShortCubeQueryMode() {
+    using namespace ShaderRecompiler;
+    ImageResource image{};
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.sampledOnly = false;
+    image.dimensionQueryOnly = true;
+    image.cubeFaceCompatible = false;
+    DescriptorValue descriptor{{0x02143930u, 71u << 20u, 0u, 0xb1b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+    const auto selected = modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)];
+    require(selected.cube && selected.dimension == RdnaImageDimension::Dim2DArray, "a query-only 2D image of a cube with five slices did not select a cube runtime mode");
+    require(ResourceMaterializer::ShortCubeFaceLimit(descriptor) == 5u, "a cube with five slices reported a face limit other than 5");
+    descriptor.dwords[4] = 5u;
+    require(modes[ResourceMaterializer::RuntimeImageMode(image, descriptor, modes)].cube, "a query-only 2D image of a cube with six faces did not select a cube runtime mode");
+    const DescriptorValue plane{{0x02143930u, 71u << 20u, 0u, 0x91b00facu, 4u, 0u, 0u, 0u}, 8u};
+    const auto plain = modes[ResourceMaterializer::RuntimeImageMode(image, plane, modes)];
+    require(!plain.cube && plain.dimension == RdnaImageDimension::Dim2D, "a query-only 2D image of a 2D descriptor did not select the 2D runtime mode");
 }
 
 void verifyVolumeArrayLoadMode() {
@@ -15428,6 +15534,8 @@ int main(int argc, char** argv) {
         verifyDescriptorWebTexelFold();
         verifyDescriptorWebDeepDwordChain();
         verifyDescriptorWebSelectOrder();
+        verifyDescriptorWebLaneInvariantDword();
+        verifyDescriptorWebLaneVariantRefusal();
         verifySignedMinimum();
         verifyMayEvaluate();
         verifyMayDecideSharedConditions();
@@ -15508,6 +15616,7 @@ int main(int argc, char** argv) {
         verifyFmaskImageMode();
         verifyCubeDepthCompareMode();
         verifyShortCubeMode();
+        verifyShortCubeQueryMode();
         verifyVolumeArrayLoadMode();
         verifyArrayVolumeStoreMode();
         verifyPlaneVolumeStoreMode();

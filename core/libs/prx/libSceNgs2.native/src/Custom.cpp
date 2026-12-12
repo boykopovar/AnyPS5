@@ -174,7 +174,8 @@ int Ngs2CheckCustomRack(std::uint32_t rackId, const Ngs2CustomRackOption& option
         for (std::uint32_t m = 0; m < option.num_modules; m++) {
             const auto moduleId = option.module[m].module_id;
             if (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_GAIN && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_USER_FX && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_REVERB &&
-                moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_FILTER) {
+                moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER && moduleId != SCE_NGS2_CUSTOM_MODULE_ID_FILTER &&
+                (moduleId != SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION || option.module[m].extra_buffer_id != 0)) {
                 throw std::runtime_error("NGS2: custom module id " + Ngs2Hex(moduleId) + " in a submixer with multiple custom buffers is not implemented");
             }
         }
@@ -432,6 +433,7 @@ bool Ngs2MasteringOutputUnbound(const Ngs2Voice& voice, std::uint32_t numBuffers
 }
 
 int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id) {
+    if (id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN) return PS4_LIBRARY ? SCE_NGS2_ERROR_PS4_INVALID_VOICE_CONTROL_ID : SCE_NGS2_ERROR_INVALID_VOICE_CONTROL_ID;
     if (rack.numModules == 0) return SCE_NGS2_OK;
     if ((id & 0xffff00e0u) == 0x40000000u) {
         const auto index = id & 0x1fu;
@@ -624,8 +626,16 @@ static void ProcessDelay(Ngs2Voice& voice, std::size_t module, std::uint32_t gra
 
 static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32_t grain) {
     if (module >= voice.customConvolution.size()) return;
+    const auto& info = voice.rack->customModules[module];
     auto& conv = voice.customConvolution[module];
-    if (!conv.configured || conv.impulse.empty() || grain == 0) return;
+    if (!conv.configured || conv.impulse.empty() || grain == 0) {
+        CopyCustomBuffer(voice, info.source_buffer_id, info.dest_buffer_id);
+        RefreshHasSamples(voice);
+        return;
+    }
+    const auto& source = voice.Samples(info.source_buffer_id);
+    auto& dest = voice.Samples(info.dest_buffer_id);
+    if (source.size() != dest.size()) throw std::runtime_error("NGS2: custom buffers of different sizes are not implemented");
     EnsureConvolutionPrepared(conv, voice.channels, grain);
     const std::size_t fftSize = conv.fftSize;
     const std::size_t partSize = conv.partitionSize;
@@ -633,12 +643,14 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
     auto& accumReal = conv.accumReal;
     auto& accumImag = conv.accumImag;
     for (std::uint32_t c = 0; c < voice.channels; ++c) {
-        float* chData = voice.samples.data() + static_cast<std::size_t>(c) * grain;
+        const auto channelOffset = static_cast<std::size_t>(c) * grain;
+        const float* input = source.data() + channelOffset;
+        float* output = dest.data() + channelOffset;
         auto& slotReal = conv.fdlReal[c][conv.fdlCursor];
         auto& slotImag = conv.fdlImag[c][conv.fdlCursor];
         std::fill(slotReal.begin(), slotReal.end(), 0.0f);
         std::fill(slotImag.begin(), slotImag.end(), 0.0f);
-        for (std::uint32_t i = 0; i < grain; ++i) slotReal[i] = chData[i];
+        for (std::uint32_t i = 0; i < grain; ++i) slotReal[i] = input[i];
         Radix2Fft(slotReal, slotImag, false);
 
         std::fill(accumReal.begin(), accumReal.end(), 0.0f);
@@ -657,9 +669,9 @@ static void ProcessConvolution(Ngs2Voice& voice, std::size_t module, std::uint32
         Radix2Fft(accumReal, accumImag, true);
         auto& overlap = conv.overlap[c];
         for (std::uint32_t i = 0; i < grain; ++i) {
-            const float dry = chData[i];
+            const float dry = input[i];
             const float wet = accumReal[i] + overlap[i];
-            chData[i] = dry * conv.dryLevel + wet * conv.wetLevel;
+            output[i] = dry * conv.dryLevel + wet * conv.wetLevel;
         }
         for (std::size_t i = 0; i < partSize; ++i) {
             overlap[i] = accumReal[i + partSize];

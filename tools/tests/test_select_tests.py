@@ -925,6 +925,30 @@ class BuildErrorTests(unittest.TestCase):
             data = json.loads(result.stdout)
             self.assertEqual(data["tests"], ["unit"])
 
+    def test_explain_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "graph.json"
+            changed = Path(directory) / "changed.txt"
+            graph.write_text(json.dumps({"tests": {"unit": {"target": "tests/unit", "arguments": [], "registered": [],
+                                                            "sets": [], "requires": [], "depends": []}},
+                                         "closures": {"tests/unit": ["src/main.c"]}}), encoding="utf-8")
+            changed.write_text("src/main.c\n", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), "explain", str(graph), str(changed)],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
+
 
 class ChangedPathParsingTests(unittest.TestCase):
     def test_preserves_non_newline_separators_in_paths(self):

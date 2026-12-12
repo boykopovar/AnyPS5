@@ -83,13 +83,19 @@ static void APS5_VABI Free_nid_no_patch(void* pointer) {
     std::free(pointer);
 }
 
+static void* APS5_VABI Calloc_nid_no_patch(std::size_t count, std::size_t size) {
+    if (failAllocation) return nullptr;
+    ++liveAllocations;
+    return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
+}
+
 static void* APS5_VABI Unexpected_nid_no_patch() {
     throw std::runtime_error("unexpected allocator call");
 }
 
 static void InitializeHeap() {
     static const std::array<void*, 10> api{
-        reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch), reinterpret_cast<void*>(Unexpected_nid_no_patch),
+        reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch), reinterpret_cast<void*>(Calloc_nid_no_patch),
         reinterpret_cast<void*>(Unexpected_nid_no_patch), reinterpret_cast<void*>(Unexpected_nid_no_patch), reinterpret_cast<void*>(Unexpected_nid_no_patch),
         reinterpret_cast<void*>(Unexpected_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -287,10 +293,10 @@ static void TestNullInternal() {
     RequireFault([&] { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "X25519"); }, "SSL_CTX_set1_groups_list_nid_postfix");
 }
 
-static bool TestAddedGroupNames() {
-    bool passed = true;
-    for (const auto& test : std::array<std::array<const char*, 2>, 3>{{
-        {"prime256v1", "unrelated long name"}, {"P-256", "unrelated long name"}, {nullptr, "P-256"}
+static void TestAddedGroupNames() {
+    for (const auto& test : std::array<std::array<const char*, 3>, 5>{{
+        {"prime256v1", "unrelated long name", "prime256v1"}, {"P-256", "unrelated long name", "P-256"}, {nullptr, "P-256", "P-256"},
+        {nullptr, "K-571", "X25519:K-571"}, {"unrelated short name", "B-163", "B-163:X25519"}
     }}) {
         Fixture fixture;
         Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "X25519") == 1);
@@ -300,31 +306,28 @@ static bool TestAddedGroupNames() {
         ERR_clear_error_nid_postfix();
         const int nid = OBJ_create_nid_postfix("1.2.3.4", test[0], test[1]);
         Require(nid >= 956);
-        bool correct = false;
-        const char* name = test[0] ? test[0] : test[1];
-        if (test[0]) Require(OBJ_sn2nid_nid_postfix(name) == nid);
+        if (test[0]) Require(OBJ_sn2nid_nid_postfix(test[0]) == nid);
         const int guest = liveAllocations;
         const int host = liveHostAllocations;
-        if (test[0]) {
-            correct = SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), name) == 0;
-        } else {
-            try { SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), name); }
-            catch (const std::runtime_error& error) {
-                const std::string text = error.what();
-                const char* function = "SSL_CTX_set1_groups_list";
-                correct = text.find(function) != std::string::npos && text.find("not implemented") != std::string::npos;
-            }
-        }
+        Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), test[2]) == 0);
+        Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 92, 0, const_cast<char*>(test[2])) == 0);
+        Require(ERR_get_error_nid_postfix() == 0);
         Require(liveAllocations == guest);
         Require(!hostAllocationsTracked || liveHostAllocations == host);
         OBJ_cleanup_nid_postfix();
-        ERR_clear_error_nid_postfix();
-        if (!correct) std::fprintf(stderr, "registered group name %s is incorrectly accepted\n", name);
-        passed &= correct;
-        if (correct) {
-            Require(fixture.GroupList() == kept);
-            fixture.RequireGroups({29});
-        }
+        Require(fixture.GroupList() == kept);
+        fixture.RequireGroups({29});
+        Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), test[2]) == 1);
+    }
+    {
+        Fixture fixture;
+        OBJ_cleanup_nid_postfix();
+        Require(OBJ_create_nid_postfix("1.2.3.4", nullptr, "P-384") >= 956);
+        Require(OBJ_create_nid_postfix("1.2.3.5", "secp384r1", "P-256") >= 956);
+        for (const char* list : {"P-384", "P-256", "secp384r1"}) Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), list) == 0);
+        Require(SSL_CTX_set1_groups_list_nid_postfix(fixture.Context(), "P-521:prime256v1") == 1);
+        OBJ_cleanup_nid_postfix();
+        fixture.RequireGroups({25, 23});
     }
     {
         Fixture fixture;
@@ -338,7 +341,54 @@ static bool TestAddedGroupNames() {
         Require(result == 1);
         fixture.RequireGroups({23});
     }
-    return passed;
+}
+
+static void TestCtrlGroups() {
+    Fixture fixture;
+    const int base = liveAllocations;
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 92, 0, const_cast<char*>("X25519:P-256:secp384r1")) == 1);
+    fixture.RequireGroups({29, 23, 24});
+    const int curves[] = {721, 722, 723, 724, 725, 726, 727, 728, 729, 730, 731, 732, 733, 734, 708, 709,
+        710, 711, 409, 712, 713, 714, 415, 715, 716, 928, 932, 934, 950};
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 29, const_cast<int*>(curves)) == 1);
+    fixture.RequireGroups({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29});
+    Require(liveAllocations == base + 1);
+    int repeated[] = {950, 415, 950, 6};
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 3, repeated) == 1);
+    fixture.RequireGroups({29, 23, 29});
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 1, repeated + 1) == 1);
+    fixture.RequireGroups({23});
+    Require(liveAllocations == base + 1);
+
+    const std::uint16_t* kept = fixture.GroupList();
+    const std::vector<std::vector<int>> rejected = {{0}, {6}, {-1}, {956}, {735}, {950, 415, 6}, {415, 929}, {933, 950}};
+    for (const std::vector<int>& groups : rejected) {
+        Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, static_cast<std::int64_t>(groups.size()), const_cast<int*>(groups.data())) == 0);
+        Require(fixture.GroupList() == kept);
+        Require(liveAllocations == base + 1);
+        fixture.RequireGroups({23});
+    }
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 92, 0, const_cast<char*>("P-256:rsaEncryption")) == 0);
+    fixture.RequireGroups({23});
+    failAllocation = true;
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 1, repeated) == 0);
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 92, 0, const_cast<char*>("X25519")) == 0);
+    failAllocation = false;
+    Require(fixture.GroupList() == kept);
+    fixture.RequireGroups({23});
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, -1, repeated) == 0);
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, -1, nullptr) == 0);
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, INT64_MIN, nullptr) == 0);
+    fixture.RequireGroups({23});
+    RequireFault([&] { SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 1, nullptr); }, "LibreSslSetCtxGroups_nid_no_patch");
+    RequireFault([&] { SSL_CTX_ctrl_nid_postfix(fixture.Context(), 92, 0, nullptr); }, "SSL_CTX_set1_groups_list_nid_postfix");
+    Require(liveAllocations == base + 1);
+    fixture.RequireGroups({23});
+
+    Require(SSL_CTX_ctrl_nid_postfix(fixture.Context(), 91, 0, nullptr) == 1);
+    Require(fixture.GroupList() != nullptr && fixture.GroupList() != kept);
+    Require(Load<std::uint64_t>(fixture.internal, GroupsLength) == 0);
+    Require(liveAllocations == base + 1);
 }
 
 int main() {
@@ -347,8 +397,9 @@ int main() {
     TestGroups();
     TestGroupsHostAllocationFailure();
     TestNullInternal();
-    const bool addedNames = TestAddedGroupNames();
+    TestAddedGroupNames();
+    TestCtrlGroups();
     Require(liveAllocations == 0);
     std::puts("LibreSSL SSL_CTX ALPN and group list checks passed");
-    return addedNames ? 0 : 1;
+    return 0;
 }
