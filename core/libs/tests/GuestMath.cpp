@@ -4575,6 +4575,28 @@ static void CheckLongDoubleFunctions() {
     Require(std::isnan(y0f_nid_postfix(-1.0f)));
 }
 
+static void CheckLgammaNanFlags() {
+    static constexpr std::uint64_t Quiet = 0x0008000000000000ull;
+    for (const std::uint64_t bits : {0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0xfff8000000000123ull, 0x7ff0000000000123ull, 0xfff0000000000123ull}) {
+        const volatile double input = std::bit_cast<double>(bits);
+        for (int entry = 0; entry < 3; ++entry) {
+            int sign = 7;
+            signgam_nid_postfix = 7;
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            const double result = entry == 0 ? lgamma_nid_postfix(input) : entry == 1 ? gamma_nid_postfix(input) : lgamma_r_nid_postfix(input, &sign);
+            const unsigned flags = (_mm_getcsr() | X87StatusWord()) & 0x3f;
+            Require(std::bit_cast<std::uint64_t>(result) == (bits | Quiet));
+            Require(flags == ((bits & Quiet) != 0 ? 0u : 0x01u));
+            Require(*__error_nid_postfix() == 0);
+            Require((entry == 2 ? sign : signgam_nid_postfix) == 1);
+        }
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
 static void CheckTrueGammaRounding() {
     struct Case {
         std::uint64_t argument;
@@ -5642,6 +5664,7 @@ int main() {
     Require(lgamma_nid_postfix(1.) == 0. && lgamma_nid_postfix(2.) == 0. && std::isinf(lgamma_nid_postfix(0.)));
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
+    CheckLgammaNanFlags();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
     Require(std::abs(tgamma_nid_postfix(0.5) - 1.7724538509055160) < 1e-15);
