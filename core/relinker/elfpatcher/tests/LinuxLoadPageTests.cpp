@@ -201,6 +201,30 @@ void EmptyLoadInsideSharedPagePreservesAlignment() {
     Require(MaximumAlignment(output) == 0x8000, "zero-file-size segment lost the original base alignment");
 }
 
+void EmptyLoadInsideABssPage() {
+    auto source = Fixture(0x3000);
+    std::fill(source.begin() + 0x1000, source.begin() + 0x2000, std::uint8_t{0x5A});
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1000, 0x2000, 0x10, 0x800, 6),
+        Load(0x1900, 0x2900, 0, 0, 6),
+    };
+    const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+    RequireImage(output, source, headers, "empty segment inside the zero-fill of another segment");
+}
+
+void EmptyIncongruentLoad() {
+    auto source = Fixture(0x3000);
+    std::fill(source.begin() + 0x1000, source.begin() + 0x1800, std::uint8_t{0x5A});
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1000, 0x2000, 0x800, 0x800, 6),
+        Load(0x1234, 0x4800, 0, 0, 6),
+    };
+    const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+    RequireImage(output, source, headers, "empty segment whose offset differs within its page");
+}
+
 void DataBelowASegmentWithoutFileBytes() {
     auto source = Fixture(0x3000);
     std::fill(source.begin() + 0x1000, source.begin() + 0x1800, std::uint8_t{0xAA});
@@ -511,6 +535,8 @@ int main() {
         IncongruentSegmentWithoutFileBytes();
         ZeroPageBelowASegmentWithoutFileBytesStaysInPlace();
         EmptyLoadInsideSharedPagePreservesAlignment();
+        EmptyLoadInsideABssPage();
+        EmptyIncongruentLoad();
         TrampolineDisplacementAcrossInt64Max();
         TrampolineDisplacementBeyondInt64Range();
         IncongruentSegmentAtPageStart();
