@@ -47,6 +47,25 @@ alignas(256) constexpr std::array<std::uint32_t, 54> Code{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 35> AtomicCode{
+    0x34020082u, 0x34040086u, 0x34060088u, 0x4a080081u, 0x3a0a0008u, 0x340a0a82u, 0x7e1202ffu, 0xcafef00du,
+    0xd8340000u, 0x00000301u,
+    0xd8340200u, 0x00000301u,
+    0xbf8c0070u, 0xbf8a0000u,
+    0xbe9604ebu, 0x7e5c0301u, 0x7e5e0217u,
+    0xdcc90000u, 0x067d042eu,
+    0xbf8c0070u,
+    0xd8d80000u, 0x07000005u,
+    0xbf8c0070u, 0xbf8a0000u,
+    0x4a5c02ffu, 0x00000200u,
+    0xdcc90000u, 0x087d042eu,
+    0xbf8c0070u,
+    0xd8340200u, 0x00000905u,
+    0xbf8c0070u,
+    0xe0781000u, 0x80010602u,
+    0xbf810000u,
+};
+
 constexpr std::array<std::uint32_t, 32> Loads{
     0u, 4u, 1u, 2u, 3u, 4092u, 4093u, 4094u, 4095u, 4096u, 4097u, 4100u, 8188u, 8192u, 65532u, 65536u,
     0x10004u, 0xfffffffcu, 0x80000000u, 4090u, 4088u, 6u, 5u, 7u, 0x1000u, 0x3ffcu, 0xfffcu, 0x7ffffffcu, 0x100000u, 12u, 16u, 20u,
@@ -148,15 +167,51 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRe
     }
 }
 
+void RunAtomic(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, const ShaderRecompiler::SpirvTarget& target, const std::string& run) {
+    Output.fill(0xdeadbeefu);
+    std::vector<std::uint32_t> userData(12, 0u);
+    const auto output = BufferDescriptor(Output.data(), waveSize * Results * 4u);
+    std::copy(output.begin(), output.end(), userData.begin() + 4);
+    userData[8] = waveSize / 2u;
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(AtomicCode.data()), std::as_bytes(std::span{AtomicCode})}}};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{waveSize, 1, 1}, LdsBytes / 4u, {false, false, false}, false, 1};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(AtomicCode.data()), AtomicCode, 0, {}},
+        {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
+        target,
+        {0, 0, 0, 128}
+    };
+    request.useCache = false;
+    const auto result = ShaderRecompiler::Recompile(request);
+    device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(AtomicCode.data()));
+    device.WaitIdle();
+    constexpr const char* names[3] = {"flat_atomic_add return", "ds_read_b32 of the partner lane after the flat atomic", "flat_atomic_add return before the partner lane writes the dword"};
+    for (std::uint32_t lane = 0; lane < waveSize; ++lane) {
+        const auto other = lane ^ (waveSize / 2u);
+        const std::array<std::uint32_t, 3> expected{lane << 8u, (other << 8u) + other + 1u, lane << 8u};
+        for (std::uint32_t index = 0; index < 3u; ++index) {
+            const auto actual = Output[lane * Results + index];
+            if (actual != expected[index]) Mismatches.push_back(run + " atomic lane " + std::to_string(lane) + ": " + names[index] + " is " + Hex(actual) + ", expected " + Hex(expected[index]));
+        }
+    }
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (device->Target().subgroupSize < 32) {
+            std::printf("skipped, subgroup size %u cannot hold a wave32\n", device->Target().subgroupSize);
+            return VulkanTestSkipped;
+        }
         Run(*device, 32, device->Target(), "wave32");
         Run(*device, 64, device->Target(), "wave64");
         Run(*device, 64, device->ComputeTarget(32), "wave64 split");
+        RunAtomic(*device, 32, device->Target(), "wave32");
+        RunAtomic(*device, 64, device->Target(), "wave64");
+        RunAtomic(*device, 64, device->ComputeTarget(32), "wave64 split");
         for (const auto& mismatch : Mismatches) std::cerr << mismatch << '\n';
         Require(Mismatches.empty(), std::to_string(Mismatches.size()) + " flat LDS aperture bound mismatches");
         std::puts("flat aperture LDS bound tests passed");

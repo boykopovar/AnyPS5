@@ -16,6 +16,7 @@ import performance_bisect
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
             "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+PERFORMANCE_BISECT_TEST_SHARDS = 4
 
 
 class RecipeTests(unittest.TestCase):
@@ -210,6 +211,24 @@ class MeasurementStabilityTests(unittest.TestCase):
         self.assertEqual(result["median_fps"], 60.0)
         self.assertAlmostEqual(result["spread_pct"], 200 / 60)
 
+    def test_accepts_decimal_spread_at_the_limit(self):
+        cases = (((39.4, 40.0, 40.6), 40.0), ((39.4, 40.6), 40.0),
+                 ((10.49025, 10.6, 10.7, 10.80975), 10.65))
+        for values, median in cases:
+            with self.subTest(values=values):
+                samples = [{"fps": value, "identity": IDENTITY} for value in values]
+                result = performance_bisect.summarize(samples, 3.0)
+                self.assertAlmostEqual(result["median_fps"], median)
+                self.assertAlmostEqual(result["spread_pct"], 3.0)
+                with self.assertRaisesRegex(ValueError, "exceeds"):
+                    performance_bisect.summarize(samples, math.nextafter(3.0, 0.0))
+
+    def test_rejects_decimal_spread_just_above_the_limit(self):
+        samples = [{"fps": value, "identity": IDENTITY}
+                   for value in (39.4, 40.0, math.nextafter(40.6, math.inf))]
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            performance_bisect.summarize(samples, 3.0)
+
     def test_rejects_noisy_samples_and_identity_drift(self):
         for samples, limit in (([], 5), ([{"fps": value, "identity": IDENTITY} for value in (50, 60, 70)], 5),
                                ([{"fps": 60, "identity": IDENTITY}, {"fps": 60, "identity": dict(IDENTITY, gpu="Other")}], 5)):
@@ -363,8 +382,11 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")), {"result": "first bad"})
 
     def test_report_falls_back_to_replace_when_hardlinks_are_unavailable(self):
-        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(), OSError(errno.ENOTSUP, "unsupported")):
-            with self.subTest(failure=type(failure).__name__):
+        windows_unsupported = OSError(errno.EINVAL, "Windows hard links are unsupported")
+        windows_unsupported.winerror = 50
+        for failure in (PermissionError(errno.EACCES, "denied"), NotImplementedError(),
+                        OSError(errno.ENOTSUP, "unsupported"), windows_unsupported):
+            with self.subTest(failure=failure):
                 with tempfile.TemporaryDirectory() as directory:
                     path = Path(directory) / "nested" / "report.json"
                     with patch("os.link", side_effect=failure):
@@ -1161,6 +1183,28 @@ class CheckpointTests(GitHistoryCase):
         self.assertEqual(resumed["first_bad"]["commit"], self.interrupted)
         self.assertEqual(resumed["previous_good"]["commit"], self.commits[3])
 
+    def test_resume_writes_report_elsewhere_after_output_failure(self):
+        self.interrupt = False
+        local_report = self.output
+        unavailable = self.root / "unavailable"
+        unavailable.write_bytes(b"existing file")
+        self.output = unavailable / "report.json"
+        with self.assertRaises(OSError):
+            self.run_bisect()
+
+        checkpoint = json.loads(self.checkpoint.read_text(encoding="utf-8"))
+        self.assertEqual(set(checkpoint["measurements"]), set(self.samples))
+        self.assertGreater(len(checkpoint["measurements"]), 2)
+        self.assertEqual(unavailable.read_bytes(), b"existing file")
+
+        self.output = local_report
+        self.samples.clear()
+        report = self.run_bisect(resume=True)
+        self.assertEqual(self.samples, [self.good])
+        self.assertEqual(report["first_bad"]["commit"], self.interrupted)
+        self.assertEqual(report["previous_good"]["commit"], self.commits[3])
+        self.assertEqual(json.loads(local_report.read_text(encoding="utf-8")), report)
+
     def test_resume_rejects_changed_inputs_and_host_identity(self):
         with self.assertRaises(KeyboardInterrupt):
             self.run_bisect()
@@ -1244,5 +1288,48 @@ class CheckpointFileTests(unittest.TestCase):
                 self.assertTrue(path.with_name(path.name + ".lock").exists())
 
 
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def performance_bisect_test_shard(shard, shard_count=PERFORMANCE_BISECT_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)
+                   for test in iter_test_cases(performance_bisect_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(performance_bisect_test_shard(shard)))) > 0
+                            for shard in range(PERFORMANCE_BISECT_TEST_SHARDS)))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_performance_bisect.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = performance_bisect_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

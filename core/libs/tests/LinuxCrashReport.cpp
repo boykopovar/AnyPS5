@@ -80,6 +80,15 @@ void Load() {
     asm volatile("ud2");
 }
 
+[[gnu::noinline]] void SignalAtClwb() {
+    long result = 0;
+    asm volatile("syscall\n\t.byte 0x66, 0x0f, 0xae, 0x30"
+                 : "=a"(result)
+                 : "0"(static_cast<long>(SYS_tgkill)), "D"(static_cast<long>(getpid())), "S"(static_cast<long>(syscall(SYS_gettid))), "d"(static_cast<long>(SIGILL))
+                 : "rcx", "r11", "memory");
+    static_cast<void>(result);
+}
+
 [[gnu::noinline]] int ExhaustStack(unsigned depth) {
     volatile unsigned char bytes[8192];
     bytes[0] = static_cast<unsigned char>(depth);
@@ -170,6 +179,17 @@ void HangScenario(const std::string& name) {
 
 void Scenario(const std::string& name) {
     if (name.rfind("hang-", 0) == 0) return HangScenario(name);
+    if (name == "oneshot-clwb") {
+        expectReset = 1;
+        InstallHandler(false, SA_RESETHAND);
+        Load();
+        SignalAtClwb();
+        SignalAtClwb();
+        Text("clwb emulation completed\n");
+        raise(SIGILL);
+        raise(SIGILL);
+        return;
+    }
     if (name == "simple" || name == "siginfo" || name == "nodefer" || name == "oneshot" || name == "recover" || name == "caller-stack") {
         expectNodefer = name == "nodefer";
         expectReset = name == "oneshot";
@@ -242,6 +262,14 @@ void Scenario(const std::string& name) {
     }
     if (name == "near-null" || name == "logged" || name == "redirected") WriteNearNull();
     if (name == "trap") Trap();
+    if (name == "hint") {
+        void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+        Check(handle != nullptr, "cannot reopen the library for the crash hint\n");
+        auto set = reinterpret_cast<void (*)(const char*)>(dlsym(handle, "LibcSetCrashHint_nid_no_patch"));
+        Check(set != nullptr, "crash hint setter missing\n");
+        set("fixture crash hint");
+        WriteNearNull();
+    }
     if (name == "locked-monitorx") asm volatile(".byte 0xf0, 0x0f, 0x01, 0xfa");
     if (name == "guest-abort") asm volatile("int $0x45");
     if (name == "guest-assert") asm volatile("int $0x41");
@@ -450,6 +478,7 @@ int main(int argc, char** argv) {
         const auto redirected = run("redirected", SIGSEGV);
         Expect(Has(redirected, "[libc] fatal SIGSEGV (code 1) at address 0x0000000000000018") && Has(redirected, "  stack words that point at code, from rsp:"), "report did not reach the kept host standard error after a redirect");
         Expect(Has(run("divide", SIGFPE), "[libc] fatal SIGFPE"), "divide report missing");
+        Expect(Has(run("hint", SIGSEGV), "  note: fixture crash hint"), "crash hint missing from the report");
         Expect(Has(run("bus", SIGBUS), "[libc] fatal SIGBUS"), "bus report missing");
         Expect(Has(run("sent", SIGSEGV), "[libc] fatal SIGSEGV (code 0)"), "sent signal report missing");
         Expect(Has(run("overflow", SIGSEGV), "[libc] fatal SIGSEGV"), "alternate-stack overflow report missing");
@@ -467,6 +496,10 @@ int main(int argc, char** argv) {
         const auto once = run("oneshot", SIGILL);
         Expect(Count(once.output, "simple handler reached") == 1, "one-shot handler ran more than once");
         Expect(Count(once.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset");
+        const auto onceAfterClwb = run("oneshot-clwb", SIGILL);
+        Expect(Has(onceAfterClwb, "clwb emulation completed"), "an emulated CLWB consumed the one-shot handler");
+        Expect(Count(onceAfterClwb.output, "simple handler reached") == 1, "one-shot handler did not run exactly once after emulated CLWBs");
+        Expect(Count(onceAfterClwb.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset after emulated CLWBs");
         for (const char* name : {"stack-failure", "stack-query-failure"}) {
             const auto result = run(name, 0);
             Expect(Has(result, "crash report: cannot ") && Has(result, "simple handler reached"), std::string(name) + ": failure not handled");

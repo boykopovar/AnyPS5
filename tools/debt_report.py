@@ -1,4 +1,5 @@
 import argparse
+import errno
 import json
 import os
 import re
@@ -9,7 +10,8 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_conventions import DEBT, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
+from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
+from debt_fold import FoldError, debt_file, fold, parse
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -79,11 +81,38 @@ def debt_files(root, libraries=None):
     return [path for path in files if path.is_file() and (not libraries or path.stem in libraries)]
 
 
+def _undecodable(root):
+    fragments = sorted((root / DEBT_CHANGES).glob("*.md"))
+    for path in fragments:
+        try:
+            path.read_text(encoding="utf-8-sig")
+        except UnicodeError:
+            return path
+    for path in fragments:
+        for operation in parse(path, root):
+            target = root / debt_file(operation.library)
+            try:
+                target.read_text(encoding="utf-8")
+            except UnicodeError:
+                return target
+    return None
+
+
 def entries(root, libraries=None):
+    try:
+        folded, _ = fold(root, write=False)
+    except FoldError as error:
+        raise ValueError(str(error)) from error
+    except UnicodeError as error:
+        path = _undecodable(root)
+        if path is None:
+            raise
+        raise ValueError(f"{path}: {error}") from error
     found = []
     for path in debt_files(root, libraries):
+        text = folded.get(path.stem)
         try:
-            text = path.read_text(encoding="utf-8")
+            text = path.read_text(encoding="utf-8") if text is None else text
         except UnicodeError as error:
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
@@ -296,14 +325,28 @@ def main(argv=None):
         rows = [row for row in report(ROOT, set(args.libraries) or None) if all(label in row["labels"] for label in args.label)]
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if args.json:
-        print(json.dumps(rows, indent=2))
+    try:
+        if args.json:
+            print(json.dumps(rows, indent=2))
+            sys.stdout.flush()
+            return 0
+        for row in rows:
+            reason = f" ({row['reason']})" if row["reason"] else ""
+            print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
+        counts = Counter(label for row in rows for label in row["labels"])
+        print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
+        sys.stdout.flush()
+    except OSError as exc:
+        if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
         return 0
-    for row in rows:
-        reason = f" ({row['reason']})" if row["reason"] else ""
-        print(f"{row['file']}:{row['line']}: {', '.join(row['names'][:3]) or '-'}: {', '.join(row['labels'])}{reason}")
-    counts = Counter(label for row in rows for label in row["labels"])
-    print(f"{len(rows)} entries: " + ", ".join(f"{count} {label}" for label, count in counts.most_common()))
     return 0
 
 

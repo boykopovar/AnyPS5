@@ -70,7 +70,7 @@ bool GuestWriteWatchAvailable_nid_postfix() {
     return true;
 }
 
-bool GuestWriteWatchUnregister_nid_postfix(const void*, std::size_t) {
+bool GuestWriteWatchUnregister_nid_postfix(const void*, std::size_t, bool) {
     return true;
 }
 

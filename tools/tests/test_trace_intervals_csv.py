@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -95,6 +96,18 @@ class IntervalCsvTests(unittest.TestCase):
             self.assertEqual(dropped.returncode, 2, dropped.stderr)
             self.assertEqual(dropped.stdout, b"")
 
+    def test_cli_handles_a_reader_that_closes_before_the_csv_header(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            path.write_bytes(b"")
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            with os.fdopen(write_end, "wb") as output:
+                completed = subprocess.run([sys.executable, trace_intervals_csv.__file__, str(path)],
+                                           stdout=output, stderr=subprocess.PIPE, timeout=10)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stderr, b"")
+
     def test_actual_cli_and_empty_input(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"
@@ -146,6 +159,24 @@ class IntervalCsvTests(unittest.TestCase):
             same = subprocess.run(command, capture_output=True)
             self.assertEqual(same.returncode, 0, same.stderr)
             self.assertEqual(len(list(csv.DictReader(io.StringIO(same.stdout.decode(), newline="")))), 2)
+
+    def test_require_complete_rejects_gaps_and_overlaps_in_present_numbers(self):
+        first = interval_line(0, 30, 20, 5)
+        second = interval_line(30, 60, 20, 5)
+        expected = first["window"]["first_present"] + first["presents"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.jsonl"
+            command = [sys.executable, trace_intervals_csv.__file__, str(path)]
+            for start in (expected - 1, expected + 1):
+                with self.subTest(start=start):
+                    second["window"]["first_present"] = start
+                    path.write_text("\n".join(map(json.dumps, (first, second))), encoding="utf-8")
+                    regular = subprocess.run(command, capture_output=True)
+                    self.assertEqual(regular.returncode, 0, regular.stderr)
+                    strict = subprocess.run([*command, "--require-complete"], capture_output=True)
+                    self.assertEqual(strict.returncode, 2, strict.stderr)
+                    self.assertEqual(strict.stdout, b"")
+                    self.assertIn(f"starts at present {start}; expected present {expected}".encode(), strict.stderr)
 
     def test_unusable_input_is_a_cli_error(self):
         with tempfile.TemporaryDirectory() as directory:
