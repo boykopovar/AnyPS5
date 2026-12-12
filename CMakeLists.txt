@@ -453,6 +453,8 @@ if(BUILD_TESTING)
         add_test(NAME run_report_summary COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_report_summary.py)
         set_tests_properties(run_report_summary PROPERTIES TIMEOUT 30)
+        add_test(NAME investigate_runs COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_investigate.py)
         add_test(NAME frame_timing_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_timing_report.py)
         set_tests_properties(frame_timing_report PROPERTIES TIMEOUT 30)
