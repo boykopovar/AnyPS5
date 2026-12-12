@@ -1137,6 +1137,54 @@ void releasedTests(Context context) {
     std::puts("resource cache released texture tests passed");
 }
 
+void resourceCacheReclaimTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    ClearCachedTextures(context.device);
+    auto& cache = SharedResourceCache();
+    cache.Clear();
+    try {
+        Block block(context);
+        auto pinned = ImageResources(context, block, 0, 1, true);
+        Require(pinned->SampledTextures().size() == 1 && !pinned->SampledTextures().front()->ViewsStorageImage(), "the resource-cache reclaim fixture does not hold a sampled snapshot");
+        const auto pinnedBytes = pinned->SampledTextures().front()->AllocationBytes();
+        const std::weak_ptr<Texture> pinnedTexture = pinned->SampledTextures().front();
+        const std::weak_ptr<ShaderResources> pinnedSet = pinned;
+        cache.Insert({1}, pinned);
+        Require(cache.Find({1}) == pinned, "the resource cache rejected the sampled descriptor set before reclaim");
+        pinned.reset();
+        auto callerHeld = Sampled(context, block.Surface(1));
+        const auto reclaimed = ReleaseTextureCaches(pinnedBytes, true);
+        Require(reclaimed == pinnedBytes && pinnedSet.expired() && pinnedTexture.expired(), "ReleaseTextureCaches did not reclaim a sampled texture pinned only by the resource cache");
+        Require(Sampled(context, block.Surface(1)) == callerHeld, "ReleaseTextureCaches removed a direct caller-held texture while reclaiming resource-cache entries");
+        callerHeld.reset();
+
+        ClearCachedTextures(context.device);
+        cache.Clear();
+        auto releasedPinned = ImageResources(context, block, 0, 1, true);
+        const auto releasedBytes = releasedPinned->SampledTextures().front()->AllocationBytes();
+        const std::weak_ptr<Texture> releasedTexture = releasedPinned->SampledTextures().front();
+        const std::weak_ptr<ShaderResources> releasedSet = releasedPinned;
+        cache.Insert({2}, releasedPinned);
+        releasedPinned.reset();
+        ClearCachedTextures(context.device);
+        auto extra = Sampled(context, block.Surface(1));
+        extra.reset();
+        Require(!releasedTexture.expired() && releasedTexture.lock()->Released(), "the resource cache did not keep the released texture pinned before ReleaseTextureCaches");
+        const auto droppedBytes = ReleaseTextureCaches(releasedBytes, true);
+        Require(droppedBytes == releasedBytes && releasedSet.expired() && releasedTexture.expired(), "ReleaseTextureCaches did not stop after dropping released resource-cache entries");
+    } catch (...) {
+        cache.Clear();
+        ClearCachedTextures(context.device);
+        throw;
+    }
+    cache.Clear();
+    ClearCachedTextures(context.device);
+    std::puts("resource cache reclaim tests passed");
+}
+
 void rescanTests(const Context& context) {
     constexpr std::uint32_t SmallSide = 128;
     constexpr std::size_t SmallBytes = std::size_t{SmallSide} * SmallSide * 4u;
@@ -1675,6 +1723,57 @@ void recoveryTests(Context context, const std::string& mode) {
         Require(made != nullptr && released.expired(), "sampled allocation recovery did not release its own oldest unused texture");
         Require(Sampled(context, block.Surface(1)) == held, "sampled allocation recovery removed a texture still held by its caller");
         Require(recovery.released == allocated, "sampled allocation recovery counted memory still held by its caller");
+        Require(recovery.requests == 1 && recovery.failures >= 1 && recovery.failures <= 2, "image allocation recovery was skipped or retried without a bound");
+        held.reset();
+        made.reset();
+        ClearCachedTextures(context.device);
+        SharedResourceCache().Clear();
+        PlaceholderImages placeholders(context);
+        context.placeholderImages = &placeholders;
+        TextureCache textures(context);
+        context.textureCache = &textures;
+        try {
+            auto pinned = ImageResources(context, block, 0, 1, true);
+            Require(pinned->SampledTextures().size() == 1 && !pinned->SampledTextures().front()->ViewsStorageImage(), "the resource-cache recovery fixture does not hold a sampled snapshot");
+            const auto pinnedBytes = pinned->SampledTextures().front()->AllocationBytes();
+            const std::weak_ptr<Texture> pinnedTexture = pinned->SampledTextures().front();
+            const std::weak_ptr<ShaderResources> pinnedSet = pinned;
+            SharedResourceCache().Insert({1}, pinned);
+            Require(SharedResourceCache().Find({1}) == pinned, "the resource cache rejected the sampled descriptor set before recovery");
+            pinned.reset();
+            auto callerHeld = Sampled(context, block.Surface(1));
+            recovery.released = 0;
+            recovery.requests = 0;
+            recovery.failures = 0;
+            recovery.pressure = true;
+            auto recovered = Sampled(context, block.Surface(2));
+            recovery.pressure = false;
+            Require(recovered != nullptr && pinnedSet.expired() && pinnedTexture.expired(), "sampled allocation recovery did not reclaim a texture pinned only by the resource cache");
+            Require(Sampled(context, block.Surface(1)) == callerHeld, "sampled allocation recovery removed a direct caller-held texture while reclaiming resource-cache entries");
+            Require(recovery.released == pinnedBytes, "sampled allocation recovery did not count the reclaimed resource-cache texture memory");
+            Require(recovery.requests == 1 && recovery.failures >= 1 && recovery.failures <= 2, "image allocation recovery was skipped or retried without a bound");
+            callerHeld.reset();
+            recovered.reset();
+            ClearCachedTextures(context.device);
+            SharedResourceCache().Clear();
+            auto releasedPinned = ImageResources(context, block, 0, 1, true);
+            const auto releasedBytes = releasedPinned->SampledTextures().front()->AllocationBytes();
+            const std::weak_ptr<Texture> releasedTexture = releasedPinned->SampledTextures().front();
+            const std::weak_ptr<ShaderResources> releasedSet = releasedPinned;
+            SharedResourceCache().Insert({2}, releasedPinned);
+            releasedPinned.reset();
+            ClearCachedTextures(context.device);
+            Require(!releasedTexture.expired() && releasedTexture.lock()->Released(), "the resource cache did not keep the released texture pinned before recovery");
+            const auto droppedBytes = ReleaseTextureCaches(releasedBytes, true);
+            Require(releasedSet.expired() && releasedTexture.expired(), "ReleaseTextureCaches did not drop a released texture pinned by the resource cache");
+            Require(droppedBytes == releasedBytes, "ReleaseTextureCaches did not count memory freed by dropping released resource-cache entries");
+        } catch (...) {
+            SharedResourceCache().Clear();
+            ClearCachedTextures(context.device);
+            throw;
+        }
+        SharedResourceCache().Clear();
+        ClearCachedTextures(context.device);
     } else {
         const bool srgb = mode == "recover-srgb";
         if (srgb) {
@@ -2258,6 +2357,7 @@ int main(int argc, char** argv) {
             digestFootprintTests(context);
             heldTests(context);
             releasedTests(context);
+            resourceCacheReclaimTests(context);
             rescanTests(context);
             viewEvictionTests(context);
             viewTests(context);

@@ -103,7 +103,9 @@ static bool CustomMasteringHasModules(std::uint32_t rackId, const Ngs2RackOption
     return reinterpret_cast<const Ngs2CustomRackOption*>(option)->num_modules != 0;
 }
 
-static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option, RackOptions& options) {
+enum class RackOperation { Query, Create };
+
+static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option, RackOptions& options, RackOperation operation) {
     const auto size = RackOptionSize(rackId);
     if (option == nullptr) {
         options = DefaultRackOption(rackId);
@@ -135,6 +137,10 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
         if (options.common.max_voices == 0) return SCE_NGS2_ERROR_INVALID_MAX_VOICES;
     }
     if (options.common.max_voices == 0 || maxChannels == 0) throw std::invalid_argument("NGS2: invalid rack voice or channel count");
+    if (!PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING && operation == RackOperation::Create) {
+        if (options.common.max_ports != 0) return SCE_NGS2_ERROR_INVALID_MAX_PORTS;
+        if (options.common.max_matrices != 0) return SCE_NGS2_ERROR_INVALID_MAX_MATRICES;
+    }
     int result = SCE_NGS2_OK;
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) result = Ngs2CheckCustomRack(rackId, options.customSampler.custom_rack_option, 0);
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) result = Ngs2CheckCustomRack(rackId, options.customSubmixer.custom_rack_option, options.customSubmixer.max_inputs);
@@ -271,7 +277,7 @@ extern "C" {
 int APS5_VABI sceNgs2RackQueryBufferSize(uint32_t rack_id, const Ngs2RackOption* option, Ngs2ContextBufferInfo* buffer_info) {
     if (buffer_info == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     RackOptions options{};
-    const int result = CheckedRackOption(rack_id, option, options);
+    const int result = CheckedRackOption(rack_id, option, options, RackOperation::Query);
     const bool measuredModuleError = rack_id == SCE_NGS2_RACK_ID_CUSTOM_MASTERING &&
         (result == SCE_NGS2_ERROR_INVALID_STATE_SIZE || result == SCE_NGS2_ERROR_INVALID_STATE_OFFSET || result == SCE_NGS2_ERROR_INVALID_PEAK_METER_BLOCKS);
     if (result == SCE_NGS2_ERROR_INVALID_NUM_WAVEFORM_BLOCKS || measuredModuleError) return result;
@@ -288,7 +294,7 @@ int APS5_VABI sceNgs2RackCreate(uintptr_t system_handle, uint32_t rack_id, const
     if (!ReadGuest(buffer_info, localBufferInfo) || localBufferInfo.host_buffer == nullptr) return SCE_NGS2_ERROR_INVALID_BUFFER_INFO;
     if (handle == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     RackOptions options{};
-    const int result = CheckedRackOption(rack_id, option, options);
+    const int result = CheckedRackOption(rack_id, option, options, RackOperation::Create);
     if (result != SCE_NGS2_OK) return result;
     const Ngs2Lock lock;
     return CreateRack(system_handle, rack_id, options, localBufferInfo, {}, handle);
@@ -300,7 +306,7 @@ int APS5_VABI sceNgs2RackCreateWithAllocator(uintptr_t system_handle, uint32_t r
     if (!ReadGuest(allocator, localAllocator) || localAllocator.alloc_handler == nullptr) return SCE_NGS2_ERROR_INVALID_BUFFER_ALLOCATOR;
     if (handle == nullptr) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     RackOptions options{};
-    const int checked = CheckedRackOption(rack_id, option, options);
+    const int checked = CheckedRackOption(rack_id, option, options, RackOperation::Create);
     if (checked != SCE_NGS2_OK) return checked;
     const Ngs2Lock lock;
     if (Ngs2FindSystem(system_handle) == nullptr) return SCE_NGS2_ERROR_INVALID_SYSTEM_HANDLE;

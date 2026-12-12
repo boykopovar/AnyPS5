@@ -100,6 +100,7 @@ public:
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static std::uint32_t ShortCubeFaceLimit(const DescriptorValue& descriptor);
     static void PrepareImageModes(ShaderInfo& info);
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
