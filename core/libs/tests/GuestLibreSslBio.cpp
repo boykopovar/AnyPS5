@@ -583,7 +583,30 @@ void TestUnsupported() {
     bio->initialized = 1;
     Require(bio->method->write(bio, nullptr, 1) == -1, "reject null raw write source");
     RequireError(0x20fff073);
+    Require(bio->method->write(bio, nullptr, -1) == -1, "null source is checked before a negative raw write size");
+    RequireError(0x20fff073);
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -1) == -1 && (bio->flags & 0xf) == 0 && bio->bytesWritten == 0,
+        "negative raw write on an empty BIO fails and clears retry flags");
+    RequireError(0x07fff041);
+    RequireData(bio, "");
+    Require(BIO_puts_nid_postfix(bio, "abc") == 3, "fill before negative raw writes");
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -4) == -1 && (bio->flags & 0xf) == 0, "negative raw write below the buffered length fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(bio->method->write(bio, "a", std::numeric_limits<int>::min()) == -1, "INT_MIN raw write fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(BIO_write_nid_postfix(bio, "a", -1) == 0, "BIO_write returns 0 for a negative size before dispatch");
+    RequireError(0);
+    RequireData(bio, "abc");
     Require(BIO_free_nid_postfix(bio) == 1, "free after method errors");
+    bio = BIO_new_mem_buf_nid_postfix("ab", 2);
+    Require(bio->method->write(bio, "a", -1) == -1, "read-only is checked before a negative raw write size");
+    RequireError(0x20fff07e);
+    RequireData(bio, "ab");
+    Require(BIO_free_nid_postfix(bio) == 1, "free read-only BIO after negative raw write");
 }
 
 #ifndef ANYPS5_BIO_DYNAMIC

@@ -11,7 +11,6 @@
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <string>
 #include <unordered_map>
 
 using namespace FreeType;
@@ -48,7 +47,7 @@ FT_Library ReadGuestLibrary(GuestLibrary* library, const char* function) {
     const int saved = errno;
     const bool read = GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host));
     errno = saved;
-    if (!read) throw std::invalid_argument(std::string(function) + ": unreadable library handle");
+    if (!read) GuestFault_nid_no_patch(function);
     return host;
 }
 
@@ -57,7 +56,7 @@ GuestBitmap ReadGuestBitmap(const GuestBitmap* bitmap, const char* function) {
     const int saved = errno;
     const bool read = GuestCopyIn_nid_no_patch(&record, bitmap, sizeof(record));
     errno = saved;
-    if (!read) throw std::invalid_argument(std::string(function) + ": unreadable bitmap");
+    if (!read) GuestFault_nid_no_patch(function);
     return record;
 }
 
@@ -66,14 +65,37 @@ void RequireWritableBitmap(GuestBitmap* bitmap, const char* function) {
     const GuestArena::HostWrite guard(bitmap, sizeof(*bitmap));
     const bool writable = guard.Open() && GuestWritable_nid_no_patch(bitmap, sizeof(*bitmap));
     errno = saved;
-    if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable bitmap");
+    if (!writable) GuestFault_nid_no_patch(function);
+}
+
+bool ConvertsFrom(unsigned char mode) {
+    switch (mode) {
+    case FT_PIXEL_MODE_MONO:
+    case FT_PIXEL_MODE_GRAY:
+    case FT_PIXEL_MODE_GRAY2:
+    case FT_PIXEL_MODE_GRAY4:
+    case FT_PIXEL_MODE_LCD:
+    case FT_PIXEL_MODE_LCD_V:
+    case FT_PIXEL_MODE_BGRA:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool EmboldenWrites(unsigned char mode) {
+    return mode != FT_PIXEL_MODE_BGRA && ConvertsFrom(mode);
+}
+
+FT_Int RoundedPixels(std::int64_t strength) {
+    return static_cast<FT_Int>((static_cast<FT_Pos>(strength) + 32) & ~FT_Pos{63}) >> 6;
 }
 
 void WriteGuestBitmap(GuestBitmap* guest, const FT_Bitmap& bitmap, const char* function) {
     const int saved = errno;
     const bool written = FreeTypeSyncBitmap_nid_no_patch(guest, bitmap);
     errno = saved;
-    if (!written) throw std::invalid_argument(std::string(function) + ": unwritable bitmap");
+    if (!written) GuestFault_nid_no_patch(function);
 }
 
 }
@@ -108,19 +130,22 @@ void APS5_VABI FT_Bitmap_New_nid_postfix(GuestBitmap* bitmap) {
 }
 
 void APS5_VABI FT_Bitmap_Init_nid_postfix(GuestBitmap* bitmap) {
-    FT_Bitmap_New_nid_postfix(bitmap);
+    if (bitmap) WriteGuestBitmap(bitmap, {}, __func__);
 }
 
 int APS5_VABI FT_Bitmap_Copy_nid_postfix(GuestLibrary* library, const GuestBitmap* source, GuestBitmap* target) {
     if (!library) return FT_Err_Invalid_Library_Handle;
     if (!source || !target) return FT_Err_Invalid_Argument;
-    const FT_Library host = ReadGuestLibrary(library, __func__);
-    const GuestBitmap sourceRecord = ReadGuestBitmap(source, __func__);
     if (source == target) {
-        WriteGuestBitmap(target, NativeBitmap(sourceRecord), __func__);
+        GuestBitmap record{};
+        const int saved = errno;
+        if (GuestCopyIn_nid_no_patch(&record, source, sizeof(record))) SyncOwner(target, NativeBitmap(record));
+        errno = saved;
         return 0;
     }
+    const GuestBitmap sourceRecord = ReadGuestBitmap(source, __func__);
     const GuestBitmap targetRecord = ReadGuestBitmap(target, __func__);
+    const FT_Library host = ReadGuestLibrary(library, __func__);
     if (sourceRecord.buffer && sourceRecord.buffer == targetRecord.buffer) {
         throw std::runtime_error("FT_Bitmap_Copy: overlapping source and target buffers are not implemented");
     }
@@ -138,6 +163,7 @@ int APS5_VABI FT_Bitmap_Convert_nid_postfix(GuestLibrary* library, const GuestBi
     const FT_Library host = ReadGuestLibrary(library, __func__);
     const GuestBitmap sourceRecord = ReadGuestBitmap(source, __func__);
     const GuestBitmap targetRecord = source == target ? sourceRecord : ReadGuestBitmap(target, __func__);
+    if (!ConvertsFrom(sourceRecord.pixel_mode)) return FT_Err_Invalid_Argument;
     if (source == target || (sourceRecord.buffer && sourceRecord.buffer == targetRecord.buffer)) {
         throw std::runtime_error("FT_Bitmap_Convert: overlapping source and target buffers are not implemented");
     }
@@ -152,6 +178,8 @@ int APS5_VABI FT_Bitmap_Convert_nid_postfix(GuestLibrary* library, const GuestBi
 int APS5_VABI FT_Bitmap_Embolden_nid_postfix(GuestLibrary* library, GuestBitmap* bitmap, std::int64_t xStrength, std::int64_t yStrength) {
     if (!library) return FT_Err_Invalid_Library_Handle;
     if (!bitmap) return FT_Err_Invalid_Argument;
+    const GuestBitmap record = ReadGuestBitmap(bitmap, __func__);
+    if (!record.buffer) return FT_Err_Invalid_Argument;
     for (const std::int64_t strength : {xStrength, yStrength}) {
         if (strength < std::numeric_limits<FT_Pos>::min() || strength > std::numeric_limits<FT_Pos>::max()) {
             throw std::runtime_error("FT_Bitmap_Embolden: a strength outside the host FT_Pos range is not implemented");
@@ -161,8 +189,14 @@ int APS5_VABI FT_Bitmap_Embolden_nid_postfix(GuestLibrary* library, GuestBitmap*
         constexpr std::int64_t maximumRounded = static_cast<std::int64_t>(std::numeric_limits<FT_Int>::max()) * 64 + 31;
         if (strength < minimumRounded || strength > maximumRounded) return FT_Err_Invalid_Argument;
     }
+    const FT_Int xPixels = RoundedPixels(xStrength);
+    const FT_Int yPixels = RoundedPixels(yStrength);
+    if (xPixels == 0 && yPixels == 0) return 0;
+    if (xPixels < 0 || yPixels < 0) return FT_Err_Invalid_Argument;
+    if (record.pixel_mode == FT_PIXEL_MODE_BGRA) return 0;
     const FT_Library host = ReadGuestLibrary(library, __func__);
-    FT_Bitmap native = NativeBitmap(ReadGuestBitmap(bitmap, __func__));
+    FT_Bitmap native = NativeBitmap(record);
+    if (!EmboldenWrites(record.pixel_mode)) return FT_Bitmap_Embolden(host, &native, static_cast<FT_Pos>(xStrength), static_cast<FT_Pos>(yStrength));
     RequireWritableBitmap(bitmap, __func__);
     const FT_Error error = FT_Bitmap_Embolden(host, &native, static_cast<FT_Pos>(xStrength), static_cast<FT_Pos>(yStrength));
     WriteGuestBitmap(bitmap, native, __func__);
