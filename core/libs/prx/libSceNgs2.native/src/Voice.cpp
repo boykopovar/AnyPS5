@@ -408,8 +408,9 @@ static Ngs2SamplerShape CurrentShape(const Ngs2Voice& voice) {
     const bool jobs = voice.rack->system != nullptr && voice.rack->system->jobsExecuting;
     const bool rendering = jobs || (voice.rack->system != nullptr && voice.rack->system->processingVoices);
     const auto count = std::atomic_ref<std::uint32_t>(voice.queuedBlocks).load(std::memory_order_acquire);
-    const bool pcmStarted = voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
-                            (rendering ? count != 0 : !voice.blocks.empty() && voice.blocks.front().started);
+    const bool pcmStarted = !PS4_LIBRARY && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
+                            (rendering ? std::atomic_ref<bool>(voice.pcmCursorPossible).load(std::memory_order_acquire)
+                                       : !voice.blocks.empty() && voice.blocks.front().started);
     return {voice.channels, voice.waveformType, {voice.atrac9.frameSamples, voice.atrac9.framesInSuperframe, voice.atrac9.superframeBytes},
             count, voice.acceptsBlocks, voice.queuedTailEnd, voice.queuedTailUserData,
             jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes, pcmStarted};
@@ -530,8 +531,15 @@ static bool AdvanceSetup(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& par
 
 static Ngs2SamplerShape PendingShape(const Ngs2Voice& voice) {
     auto shape = CurrentShape(voice);
+    bool restart = false;
     for (const auto& control : voice.pendingControls) {
+        if (const auto* event = std::get_if<std::uint32_t>(&control)) {
+            if (*event == SCE_NGS2_VOICE_EVENT_PLAY) restart = true;
+            else if (*event == SCE_NGS2_VOICE_EVENT_KILL) restart = false;
+            continue;
+        }
         const auto* value = std::get_if<Ngs2ParamControl>(&control);
+        if (restart && (value != nullptr || std::holds_alternative<Ngs2ConvolutionControl>(control))) shape.pcmStarted = false;
         if (value == nullptr) continue;
         const auto& param = PendingParam(*value);
         if (AdvanceSetup(voice, param, shape.channels)) {
@@ -547,6 +555,7 @@ static Ngs2SamplerShape PendingShape(const Ngs2Voice& voice) {
             QueueBlocks(shape, blocks, voice.rack->maxWaveformBlocks);
         }
     }
+    if (restart) shape.pcmStarted = false;
     return shape;
 }
 

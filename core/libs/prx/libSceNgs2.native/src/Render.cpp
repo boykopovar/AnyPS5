@@ -117,6 +117,9 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
         }
         if (voice.pcmRemaining == 0) Ngs2FinishBlock(voice);
     }
+    if (!PS4_LIBRARY && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+        std::atomic_ref<bool>(voice.pcmCursorPossible).store(!voice.blocks.empty() && voice.blocks.front().started, std::memory_order_release);
+    }
     return written;
 }
 
@@ -742,6 +745,11 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
         for (auto& voice : rack->voices) {
             voice.ApplyPendingControls();
             voice.decodePendingAtGrain = Ngs2DecodePending(voice);
+            if (!PS4_LIBRARY && voice.IsSampler() && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+                const bool frozen = voice.state == Ngs2PlayState::Paused && voice.pausedAfterDecode;
+                const bool mayStart = ScheduledVoice(voice) && !frozen && voice.outputTransition != Ngs2VoiceTransition::Kill;
+                voice.pcmCursorPossible = !voice.blocks.empty() && (voice.blocks.front().started || mayStart);
+            }
             voice.rendered = false;
             Ngs2PublishSamplerState(voice);
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) voice.publishedMasteringChannelPeaks = voice.masteringChannelPeaks;
