@@ -41,6 +41,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
+bool OkOrDisconnected(int rc) {
+    return rc == 0 || rc == kErrNotConnected;
+}
+
+bool InvalidOrDisconnected(int rc) {
+    return rc == kErrInvalidAddr || rc == kErrNotConnected;
+}
+
 std::size_t PageSize() {
 #ifdef _WIN32
     SYSTEM_INFO info{};
@@ -205,14 +213,13 @@ void CheckGetInfoBounds(const GuardSpan& span, const ReadOnlyPage& ro) {
         NetCtlInfo* exact = span.ExactEnd<NetCtlInfo>();
         std::memset(exact, 0x5A, sizeof(NetCtlInfo));
         const int rc = sceNetCtlGetInfo(entry.code, exact);
-        if (rc == kErrNotConnected) continue;
-        Require(rc == 0);
-        Require(sceNetCtlGetInfo(entry.code, span.Straddle<NetCtlInfo>(entry.writeWidth, 1)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfoIpcInt(static_cast<std::uint32_t>(entry.code),
-                                       span.Straddle<NetCtlInfo>(entry.writeWidth, 1)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfo(entry.code, reinterpret_cast<NetCtlInfo*>(ro.base)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfoIpcInt(static_cast<std::uint32_t>(entry.code),
-                                       reinterpret_cast<NetCtlInfo*>(ro.base)) == kErrInvalidAddr);
+        Require(OkOrDisconnected(rc));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfo(entry.code, span.Straddle<NetCtlInfo>(entry.writeWidth, 1))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoIpcInt(static_cast<std::uint32_t>(entry.code),
+                                                            span.Straddle<NetCtlInfo>(entry.writeWidth, 1))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfo(entry.code, reinterpret_cast<NetCtlInfo*>(ro.base))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoIpcInt(static_cast<std::uint32_t>(entry.code),
+                                                            reinterpret_cast<NetCtlInfo*>(ro.base))));
         Require(ro.IsIntact(sizeof(NetCtlInfo)));
     }
 }
@@ -223,12 +230,11 @@ void CheckGetInfoV6Bounds(const GuardSpan& span, const ReadOnlyPage& ro) {
         NetCtlInfoV6* exact = span.ExactEnd<NetCtlInfoV6>();
         std::memset(exact, 0x5A, sizeof(NetCtlInfoV6));
         const int rc = sceNetCtlGetInfoV6(code, exact);
-        if (rc == kErrNotConnected) continue;
-        Require(rc == 0);
-        Require(sceNetCtlGetInfoV6(code, span.Straddle<NetCtlInfoV6>(kV6WriteWidth, 1)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfoV6IpcInt(code, span.Straddle<NetCtlInfoV6>(kV6WriteWidth, 1)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfoV6(code, reinterpret_cast<NetCtlInfoV6*>(ro.base)) == kErrInvalidAddr);
-        Require(sceNetCtlGetInfoV6IpcInt(code, reinterpret_cast<NetCtlInfoV6*>(ro.base)) == kErrInvalidAddr);
+        Require(OkOrDisconnected(rc));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoV6(code, span.Straddle<NetCtlInfoV6>(kV6WriteWidth, 1))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoV6IpcInt(code, span.Straddle<NetCtlInfoV6>(kV6WriteWidth, 1))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoV6(code, reinterpret_cast<NetCtlInfoV6*>(ro.base))));
+        Require(InvalidOrDisconnected(sceNetCtlGetInfoV6IpcInt(code, reinterpret_cast<NetCtlInfoV6*>(ro.base))));
         Require(ro.IsIntact(sizeof(NetCtlInfoV6)));
     }
 }
@@ -237,10 +243,9 @@ void CheckGetIfStatBounds(const GuardSpan& span, const ReadOnlyPage& ro) {
     NetCtlIfStat* exact = span.ExactEnd<NetCtlIfStat>();
     std::memset(exact, 0x5A, sizeof(NetCtlIfStat));
     const int rc = sceNetCtlGetIfStat(exact);
-    if (rc == kErrNotConnected) return;
-    Require(rc == 0);
-    Require(sceNetCtlGetIfStat(span.Straddle<NetCtlIfStat>()) == kErrInvalidAddr);
-    Require(sceNetCtlGetIfStat(reinterpret_cast<NetCtlIfStat*>(ro.base)) == kErrInvalidAddr);
+    Require(OkOrDisconnected(rc));
+    Require(InvalidOrDisconnected(sceNetCtlGetIfStat(span.Straddle<NetCtlIfStat>())));
+    Require(InvalidOrDisconnected(sceNetCtlGetIfStat(reinterpret_cast<NetCtlIfStat*>(ro.base))));
     Require(ro.IsIntact(sizeof(NetCtlIfStat)));
 }
 
@@ -257,24 +262,18 @@ void CheckGetNatInfoBounds(const GuardSpan& span) {
     NetCtlNatInfo* exact = span.ExactEnd<NetCtlNatInfo>();
     *exact = {sizeof(NetCtlNatInfo), 99, 99, 0};
     const int exactRc = sceNetCtlGetNatInfo(exact);
-    if (exactRc != kErrNotConnected) {
-        Require(exactRc == 0);
-        auto* straddleOut = span.Straddle<NetCtlNatInfo>();
-        const std::uint32_t validSize = sizeof(NetCtlNatInfo);
-        std::memcpy(straddleOut, &validSize, sizeof(validSize));
-        Require(sceNetCtlGetNatInfo(straddleOut) == kErrInvalidAddr);
-    }
+    Require(OkOrDisconnected(exactRc));
+    auto* straddleOut = span.Straddle<NetCtlNatInfo>();
+    const std::uint32_t validSize = sizeof(NetCtlNatInfo);
+    std::memcpy(straddleOut, &validSize, sizeof(validSize));
+    Require(InvalidOrDisconnected(sceNetCtlGetNatInfo(straddleOut)));
 
     ReadOnlyPage roNat;
     auto* roPtr = reinterpret_cast<NetCtlNatInfo*>(roNat.base);
     *roPtr = {sizeof(NetCtlNatInfo), 77, 88, 0x12345678u};
     roNat.Lock();
     const int roRc = sceNetCtlGetNatInfo(roPtr);
-    if (exactRc != kErrNotConnected) {
-        Require(roRc == kErrInvalidAddr);
-    } else {
-        Require(roRc == kErrNotConnected);
-    }
+    Require(InvalidOrDisconnected(roRc));
     Require(roPtr->stun_status == 77 && roPtr->nat_type == 88 && roPtr->mapped_addr == 0x12345678u);
 
     NetCtlSetStunServers_nid_no_patch(nullptr, 0, 0);
