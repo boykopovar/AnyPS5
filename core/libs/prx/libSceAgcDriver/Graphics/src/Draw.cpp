@@ -4390,13 +4390,34 @@ void noteAttachments(AttachmentEvent event) {
     AgcDriver::ProfilePrint_nid_no_patch("[pass-attachments] 10 s: %llu hits; misses: %llu no memo, %llu pass, %llu serials, %llu targets, %llu images, %llu depth; %llu stored, %llu ineligible; verify %llu checked, %llu differed\n", taken[0], taken[1], taken[2], taken[3], taken[4], taken[5], taken[6], taken[7], taken[8], taken[9], taken[10]);
 }
 
+std::uint64_t attachmentProofStamp(const State& state) {
+    auto stamp = GuestMemory::ProofStamp(0, 0);
+    for (const auto& color : state.colors) {
+        stamp += GuestMemory::ProofStamp(color.MemoryAddress(), static_cast<std::size_t>(color.bytes));
+        if (color.dccAddress != 0) stamp += GuestMemory::ProofStamp(color.dccAddress, DccKeyBytes(color.bytes));
+        if (color.cmaskAddress != 0) stamp += GuestMemory::ProofStamp(color.cmaskAddress, static_cast<std::size_t>(color.cmaskBytes));
+    }
+    if (state.depth) {
+        const auto slices = static_cast<std::size_t>(state.depth->lastSlice) + 1u;
+        const auto pixels = static_cast<std::size_t>(state.depth->extent.width) * state.depth->extent.height * std::max<std::uint32_t>(state.depth->samples, 1u) * slices;
+        const auto depthBytes = std::max<std::size_t>(pixels * 4u, 65536u);
+        if (state.depth->address != 0) stamp += GuestMemory::ProofStamp(state.depth->address, depthBytes);
+        if (state.depth->stencilAddress != 0) stamp += GuestMemory::ProofStamp(state.depth->stencilAddress, std::max<std::size_t>(pixels, 65536u));
+        if (state.depth->htileAddress != 0) {
+            const auto htileBytes = std::max<std::size_t>(((static_cast<std::size_t>(state.depth->extent.width) + 7u) / 8u) * ((static_cast<std::size_t>(state.depth->extent.height) + 7u) / 8u) * 4u * slices, 65536u);
+            stamp += GuestMemory::ProofStamp(state.depth->htileAddress, htileBytes);
+        }
+    }
+    return stamp;
+}
+
 bool matchAttachmentMemo(const Context& context, const State& state, InlineList<std::shared_ptr<StorageTexture>, 8>& residents, std::span<const VkImageView> expectedViews) {
     const auto& memo = attachmentMemo();
     const auto miss = [](AttachmentEvent why) { noteAttachments(why); return false; };
     if (!memo.valid || memo.device != context.device) return miss(AttachmentEvent::NoMemo);
     const auto* recorder = Recorder::Active();
     if (recorder == nullptr || recorder->Id() != memo.recorder || !recorder->RenderPassOpen() || recorder->RenderPassGeneration() != memo.generation) return miss(AttachmentEvent::Pass);
-    if (GuestMemory::CollectEpoch() != memo.epoch || GuestMemory::ProofSerial() != memo.proof || StorageTexture::PendingSerial() != memo.pending) return miss(AttachmentEvent::Serials);
+    if (GuestMemory::CollectEpoch() != memo.epoch || attachmentProofStamp(state) != memo.proof || StorageTexture::PendingSerial() != memo.pending) return miss(AttachmentEvent::Serials);
     if (state.colors.size() != memo.colors.size()) return miss(AttachmentEvent::Targets);
     for (std::size_t index = 0; index < state.colors.size(); ++index) {
         if (!sameColorTarget(state.colors[index], memo.colors[index])) return miss(AttachmentEvent::Targets);
@@ -4464,7 +4485,7 @@ void storeAttachmentMemoHeader(AttachmentMemo& memo, const Context& context, con
     memo.recorder = recorder.Id();
     memo.generation = recorder.RenderPassGeneration();
     memo.epoch = epoch;
-    memo.proof = GuestMemory::ProofSerial();
+    memo.proof = attachmentProofStamp(state);
     memo.pending = StorageTexture::PendingSerial();
     memo.depthSerial = DepthSurfacesSerial();
     memo.depthReleased = DepthSurfacesReleased();

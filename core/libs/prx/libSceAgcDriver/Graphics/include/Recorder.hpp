@@ -853,6 +853,47 @@ private:
         std::uint64_t batch = 0;
     };
     static_assert(std::is_nothrow_move_constructible_v<SampleSegment> && std::is_nothrow_move_assignable_v<SampleSegment>);
+    struct SpatialMask {
+        std::array<std::uint64_t, 4> words{};
+        bool empty = true;
+        static constexpr std::uint64_t BlockShift = 16;
+        static constexpr std::uint64_t MaxBlocks = 256;
+
+        static std::uint32_t bitFor(std::uint64_t block) {
+            return static_cast<std::uint32_t>((block ^ (block >> 8)) & 255u);
+        }
+
+        void add(std::uint64_t begin, std::uint64_t end) {
+            if (end <= begin) return;
+            empty = false;
+            const auto first = begin >> BlockShift;
+            const auto last = (end - 1) >> BlockShift;
+            if (last - first >= MaxBlocks) {
+                words.fill(~std::uint64_t{0});
+                return;
+            }
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                words[bit >> 6] |= std::uint64_t{1} << (bit & 63u);
+            }
+        }
+
+        bool mayOverlap(std::uint64_t begin, std::uint64_t end) const {
+            if (empty || end <= begin) return false;
+            const auto first = begin >> BlockShift;
+            const auto last = (end - 1) >> BlockShift;
+            if (first == last) {
+                const auto bit = bitFor(first);
+                return ((words[bit >> 6] >> (bit & 63u)) & 1u) != 0;
+            }
+            if (last - first >= MaxBlocks) return true;
+            for (auto block = first; block <= last; ++block) {
+                const auto bit = bitFor(block);
+                if (((words[bit >> 6] >> (bit & 63u)) & 1u) != 0) return true;
+            }
+            return false;
+        }
+    };
     struct Batch {
         std::uint64_t sampleBatch = 0;
         std::vector<SampleSegment> foldedSamples;
@@ -868,6 +909,7 @@ private:
         std::uint32_t validationCount = 0;
         std::vector<std::function<void()>> discards;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> writes;
+        SpatialMask writeMask;
         std::vector<std::uint64_t> writeNotes;
         std::vector<std::uint64_t> stampedNotes;
         std::vector<std::int16_t> writeValues;
@@ -1237,6 +1279,7 @@ private:
     struct DrawSnapshot {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
+        std::uint64_t forgetStamp;
         std::list<DrawSnapshotKey>::iterator recent;
         std::shared_ptr<Buffer> buffer;
         std::uint32_t derived;
@@ -1268,6 +1311,7 @@ private:
     struct IndexRange {
         std::uint64_t generation;
         std::uint64_t registryGeneration;
+        std::uint64_t forgetStamp;
         std::list<DrawSnapshotKey>::iterator recent;
         std::optional<std::uint32_t> highest;
         std::uint32_t lowest;

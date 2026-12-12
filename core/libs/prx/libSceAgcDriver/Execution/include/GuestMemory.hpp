@@ -184,8 +184,10 @@ std::uint64_t CollectSince();
 std::uint64_t SteadyNanoseconds();
 void AdoptLatestCollectEpoch();
 std::uint64_t ProofSerial();
+std::uint64_t ProofStamp(std::uint64_t address, std::size_t bytes);
 std::uint64_t OwnProofBreaks();
 void BreakProofs();
+void BreakProofsRange(std::uint64_t address, std::size_t bytes);
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
@@ -217,6 +219,7 @@ void SetObservationHookForTest(void (*hook)(int point));
 std::uint64_t TrackerGeneration();
 void AdvanceTrackerGenerationForTest(std::uint64_t generation);
 std::uint64_t NewestStamp(std::uint64_t address, std::size_t bytes);
+std::uint64_t MaxBlockStamp(std::uint64_t address, std::size_t bytes);
 std::uint64_t UntrackedHint(std::uint64_t address, std::size_t bytes);
 // Whether no CPU write touched the range since `generation`: an uncached resetting collect of the
 // range's pages first (a game store not collected yet becomes a block stamp), then the compare over
