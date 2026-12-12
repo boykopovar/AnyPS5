@@ -43,6 +43,86 @@ const std::uint8_t OPUS_NARROWBAND[] = {
     10, 0, 0x08, 0x85, 0x89, 0x9D, 0x73, 0x0F, 0xC2, 0xB1, 0xE2, 0x48,
 };
 
+void CheckContextWords() {
+    std::array<std::uint32_t, 0x290 / sizeof(std::uint32_t)> state{};
+    state[0x88 / 4] = 0x81234567;
+    state[0x90 / 4] = 0xfedcba98;
+    std::array<std::uint32_t, 4> result{11, 22, 33, 44};
+    Require(sceOpusDecGetAjmContext(state.data(), &result[1]) == 0);
+    Require(sceOpusMultistreamDecGetAjmContext(state.data(), &result[2]) == 0);
+    Require(result == std::array<std::uint32_t, 4>{11, 0x81234567, 0xfedcba98, 44});
+    for (const auto get : {sceOpusDecGetAjmContext, sceOpusMultistreamDecGetAjmContext}) {
+        auto* inaccessible = reinterpret_cast<std::uint32_t*>(0x10);
+        Require(get(nullptr, nullptr) == static_cast<int>(0x81740000u));
+        Require(get(inaccessible, nullptr) == 0);
+        errno = 71;
+        RequireThrows([&] { get(inaccessible, &result[0]); });
+        Require(errno == 71 && result[0] == 11);
+        RequireThrows([&] { get(reinterpret_cast<void*>(UINTPTR_MAX - 1), &result[0]); });
+        RequireThrows([&] { get(state.data(), inaccessible); });
+    }
+}
+
+void CheckDecoderContext(bool multistream) {
+    const auto init = multistream ? sceOpusMultistreamDecInitialize : sceOpusDecInitialize;
+    const auto get = multistream ? sceOpusMultistreamDecGetAjmContext : sceOpusDecGetAjmContext;
+    const auto destroy = multistream ? sceOpusMultistreamDecDestroy : sceOpusDecDestroy;
+    const auto terminate = multistream ? sceOpusMultistreamDecTerminate : sceOpusDecTerminate;
+    const auto create = [&](const std::uint32_t* context, void* state) {
+        if (multistream) return sceOpusMultistreamDecCreateEx(context, state, 48000, 2, 0, 1, 1);
+        return sceOpusDecCreateEx(context, state, 48000, 2);
+    };
+    const auto createImplicit = [&](void* state) {
+        if (multistream) return sceOpusMultistreamDecCreate(state, 8000, 1, 0, 1, 0);
+        return sceOpusDecCreate(state, 8000, 1);
+    };
+
+    std::array<std::uint32_t, 0x290 / sizeof(std::uint32_t)> state;
+    state.fill(0xabababab);
+    const auto index = (multistream ? 0x90 : 0x88) / sizeof(std::uint32_t);
+    std::uint32_t first = 0, second = 0, value = 0;
+    Require(init(&first) == 0 && init(&second) == 0 && first != second);
+    auto* inaccessible = reinterpret_cast<void*>(0x10);
+    if (!multistream) {
+        RequireThrows([&] { create(static_cast<const std::uint32_t*>(inaccessible), state.data()); });
+        Require(state[index] == 0xabababab);
+    }
+    RequireThrows([&] { create(&first, inaccessible); });
+    Require(destroy(inaccessible) == static_cast<int>(0x81740001u));
+    Require(create(&first, state.data()) == 0);
+    Require(state[index - 1] == 0xabababab && state[index] == first && state[index + 1] == 0xabababab);
+    Require(get(state.data(), &value) == 0 && value == first);
+    RequireThrows([&] { create(&second, state.data()); });
+    Require(state[index] == first);
+    state[index] = 0xf1234567;
+    Require(get(state.data(), &value) == 0 && value == 0xf1234567);
+    std::array<std::int16_t, 1920> pcm{};
+    const int bytes = multistream
+        ? sceOpusMultistreamDecDecode(state.data(), OPUS_STEREO + 2, OPUS_STEREO[0], pcm.data(), sizeof(pcm))
+        : sceOpusDecDecode(state.data(), OPUS_STEREO + 2, OPUS_STEREO[0], pcm.data(), sizeof(pcm));
+    Require(bytes == sizeof(pcm) && std::any_of(pcm.begin(), pcm.end(), [](auto sample) { return sample != 0; }));
+    RequireThrows([&] { terminate(&first); });
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&first) == 0);
+    Require(create(&second, state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value == second);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&second) == 0);
+
+    std::uint32_t module = 0;
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &module) == 0 && module != 0 && module != second);
+    Require(destroy(state.data()) == 0);
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value == module);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&module) == 0);
+    Require(createImplicit(state.data()) == 0);
+    Require(get(state.data(), &value) == 0 && value != 0);
+    Require(destroy(state.data()) == 0);
+    Require(terminate(&value) == 0);
+}
+
 void CheckReference(int rate, int channels) {
     std::uint32_t context = 0;
     std::array<std::uint8_t, 640> state{};
@@ -94,6 +174,9 @@ void CheckReference(int rate, int channels) {
 } // namespace
 
 int main() {
+    CheckContextWords();
+    CheckDecoderContext(false);
+    CheckDecoderContext(true);
     constexpr std::uint32_t errorBase = 0x81740000u;
     Require(sceOpusDecInitialize(nullptr) == static_cast<int>(errorBase + 13));
     errno = 71;
