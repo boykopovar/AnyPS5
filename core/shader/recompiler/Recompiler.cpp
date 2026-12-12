@@ -513,6 +513,12 @@ constexpr std::size_t ResultMemoSets = 64;
 constexpr std::size_t ResultMemoWays = 16;
 using ResultMemoTable = std::array<ResultMemoEntry, ResultMemoSets * ResultMemoWays>;
 
+struct MemoResultRef {
+    std::uint32_t count = 0;
+    std::uint32_t maskedCount = 0;
+    std::uint64_t bytes = 0;
+};
+
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
     // The code the entry was built for: the key carries only a hash of it, so a candidate entry is
@@ -537,6 +543,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
+    std::unordered_map<const RecompileResult*, MemoResultRef> resultRefs;
 };
 
 namespace {
@@ -2357,6 +2364,46 @@ std::function<void()>& resultMemoTrimHook() {
     return hook;
 }
 
+void attachMemoEntry(SourceEntry& source, ResultMemoEntry& slot, std::uint64_t variantId, std::uint64_t key, std::shared_ptr<const RecompileResult> shared, std::shared_ptr<const MemoPatch> recipe, std::uint64_t resultByteCount, ResultMemoCounters& counters) {
+    const auto patchByteCount = recipe != nullptr ? patchBytes(*recipe) : 0u;
+    auto& ref = source.resultRefs[shared.get()];
+    if (ref.count == 0u) {
+        ref.bytes = resultByteCount;
+        counters.heldBytes.fetch_add(resultByteCount, std::memory_order_relaxed);
+    }
+    ++ref.count;
+    if (recipe != nullptr) ++ref.maskedCount;
+    if (patchByteCount != 0u) counters.heldBytes.fetch_add(patchByteCount, std::memory_order_relaxed);
+    counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
+    slot = {variantId, key, std::move(shared), nextMemoUse(), std::move(recipe), patchByteCount};
+}
+
+void detachMemoEntry(SourceEntry& source, ResultMemoEntry& slot, ResultMemoCounters& counters) {
+    if (slot.result == nullptr) return;
+    if (slot.bytes != 0u) counters.heldBytes.fetch_sub(slot.bytes, std::memory_order_relaxed);
+    if (const auto found = source.resultRefs.find(slot.result.get()); found != source.resultRefs.end()) {
+        if (slot.patch != nullptr) --found->second.maskedCount;
+        if (--found->second.count == 0u) {
+            counters.heldBytes.fetch_sub(found->second.bytes, std::memory_order_relaxed);
+            source.resultRefs.erase(found);
+        }
+    }
+    counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
+    slot = {};
+}
+
+bool pinnedByMaskedDonor(const SourceEntry& source, const ResultMemoEntry& entry) {
+    if (entry.patch != nullptr) return false;
+    const auto found = source.resultRefs.find(entry.result.get());
+    return found != source.resultRefs.end() && found->second.maskedCount != 0u;
+}
+
+std::uint64_t freeableEntryBytes(const SourceEntry& source, const ResultMemoEntry& entry) {
+    auto total = entry.bytes;
+    if (const auto found = source.resultRefs.find(entry.result.get()); found != source.resultRefs.end()) total += found->second.bytes / found->second.count;
+    return total;
+}
+
 void trimResultMemo() {
     std::lock_guard trim(resultMemoTrimMutex());
     auto& counters = resultMemoCounters();
@@ -2374,44 +2421,53 @@ void trimResultMemo() {
                 if (auto source = weak.lock()) sources.push_back(std::move(source));
             }
         }
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> stamps;
-        for (const auto& source : sources) {
-            std::lock_guard lock(source->mutex);
-            for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
+        const auto trimPass = [&](bool masked) {
+            const auto currentHeld = counters.heldBytes.load(std::memory_order_relaxed);
+            if (currentHeld <= budget) return std::uint64_t{0};
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> stamps;
+            std::uint64_t totalFreeable = 0;
+            for (const auto& source : sources) {
+                std::lock_guard lock(source->mutex);
+                const auto* table = masked ? source->maskedMemo.get() : source->memo.get();
                 if (table == nullptr) continue;
                 for (const auto& entry : *table) {
-                    if (entry.result != nullptr) stamps.emplace_back(entry.used, entry.bytes);
+                    if (entry.result == nullptr || pinnedByMaskedDonor(*source, entry)) continue;
+                    const auto freeable = freeableEntryBytes(*source, entry);
+                    stamps.emplace_back(entry.used, freeable);
+                    totalFreeable += freeable;
                 }
             }
-        }
-        if (stamps.empty()) return;
-        std::sort(stamps.begin(), stamps.end());
-        const auto excess = held - budget / 4u * 3u;
-        std::uint64_t freed = 0;
-        std::uint64_t threshold = 0;
-        for (const auto& [used, bytes] : stamps) {
-            threshold = used;
-            freed += bytes;
-            if (freed >= excess) break;
-        }
-        std::uint64_t dropped = 0;
-        for (const auto& source : sources) {
-            std::lock_guard lock(source->mutex);
-            for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
+            if (stamps.empty()) return std::uint64_t{0};
+            const auto excess = currentHeld - budget / 4u * 3u;
+            std::uint64_t threshold = std::numeric_limits<std::uint64_t>::max();
+            if (totalFreeable >= excess) {
+                std::sort(stamps.begin(), stamps.end());
+                std::uint64_t freed = 0;
+                threshold = 0;
+                for (const auto& [used, bytes] : stamps) {
+                    threshold = used;
+                    freed += bytes;
+                    if (freed >= excess) break;
+                }
+            }
+            std::uint64_t dropped = 0;
+            for (const auto& source : sources) {
+                std::lock_guard lock(source->mutex);
+                auto* table = masked ? source->maskedMemo.get() : source->memo.get();
                 if (table == nullptr) continue;
-                const bool masked = table == source->maskedMemo.get();
                 for (auto& entry : *table) {
-                    if (entry.result == nullptr || entry.used > threshold) continue;
+                    if (entry.result == nullptr || entry.used > threshold || pinnedByMaskedDonor(*source, entry)) continue;
                     rememberTrimmedResult({entry.variantId, entry.hash, masked});
-                    counters.heldBytes.fetch_sub(entry.bytes, std::memory_order_relaxed);
-                    counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
+                    detachMemoEntry(*source, entry, counters);
                     counters.trimmed.fetch_add(1, std::memory_order_relaxed);
-                    entry = {};
                     ++dropped;
                 }
             }
-        }
-        if (dropped == 0) return;
+            return dropped;
+        };
+        const auto droppedUnmasked = trimPass(false);
+        const auto droppedMasked = counters.heldBytes.load(std::memory_order_relaxed) > budget ? trimPass(true) : std::uint64_t{0};
+        if (droppedUnmasked == 0 && droppedMasked == 0) return;
     }
 }
 
@@ -2686,13 +2742,9 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
         if (victim->result != nullptr) {
             if (count) counters.evictions.fetch_add(1, std::memory_order_relaxed);
-            counters.heldBytes.fetch_sub(victim->bytes, std::memory_order_relaxed);
-            counters.heldEntries.fetch_sub(1, std::memory_order_relaxed);
+            detachMemoEntry(source, *victim, counters);
         }
-        const auto held = bytes + (recipe != nullptr ? patchBytes(*recipe) : 0u);
-        *victim = {variantId, key, shared, nextMemoUse(), std::move(recipe), held};
-        counters.heldBytes.fetch_add(held, std::memory_order_relaxed);
-        counters.heldEntries.fetch_add(1, std::memory_order_relaxed);
+        attachMemoEntry(source, *victim, variantId, key, shared, std::move(recipe), bytes, counters);
         return shared;
     };
     {

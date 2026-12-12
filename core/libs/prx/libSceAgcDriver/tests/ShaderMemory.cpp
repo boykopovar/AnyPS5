@@ -646,6 +646,25 @@ void verifyResultMemoMaskedWays() {
         expectPatched(0x10000200u, colliding[i], true, "result memo masked ways: inserting a 17th masked donor evicted a newer entry than the LRU one");
     }
     expectPatched(0x10000200u, colliding[0], false, "result memo masked ways: the 17th masked donor in one set did not evict the least recently used entry");
+    SetResultMemoBudget(1u);
+    SetResultMemoBudget(0u);
+    for (std::size_t i = 0; i < 16u; ++i) {
+        require(!compileResultMemoBuffer(0x10000000u, colliding[i]), "result memo trim order: an unseen masked snapshot hit the memo");
+    }
+    const auto bytes16 = ResultMemoBytes();
+    require(!compileResultMemoBuffer(0x10000000u, colliding[16]), "result memo trim order: the 17th masked snapshot hit the memo");
+    const auto bytes17 = ResultMemoBytes();
+    require(bytes17 > bytes16, "result memo trim order: the 17th masked snapshot did not grow held bytes");
+    require(compileResultMemoBuffer(0x10000000u, colliding[0]), "result memo trim order: the evicted masked donor did not remain in the unmasked memo");
+    SetResultMemoBudget(bytes16);
+    require(ResultMemoBytes() <= bytes16, "result memo trim order: trimming did not bring held bytes within budget");
+    for (std::size_t i = 1; i < 17u; ++i) {
+        require(compileResultMemoBuffer(0x10000000u, colliding[i]), "result memo trim order: trimming dropped an unmasked entry whose result a masked donor still holds");
+    }
+    for (std::size_t i = 1; i < 17u; ++i) {
+        expectPatched(0x10000300u, colliding[i], true, "result memo trim order: trimming dropped a live masked donor before unmasked entries");
+    }
+    SetResultMemoBudget(0u);
 }
 
 std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
