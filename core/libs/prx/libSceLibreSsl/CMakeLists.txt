@@ -25,6 +25,7 @@ endif()
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Asn1.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/ExData.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509NamePrintEx.cpp)
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/RsaKeygen.cpp)
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/PemReadBioX509.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/PemPrivateKey.cpp)
+target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/SslCtxIdentity.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_libressl_bn_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibreSslBn.cpp)
@@ -180,6 +181,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl_ssl_bio_callback_control PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl_ssl_bio_callback_control PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
+    endif()
+
+    add_test_executable(guest_libressl_ssl_ctx_identity_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/GuestLibreSslSslCtxIdentity.cpp)
+    target_include_directories(guest_libressl_ssl_ctx_identity_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl_ssl_ctx_identity_tests PRIVATE libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl_ssl_ctx_identity_tests)
+    add_test(NAME guest_libressl_ssl_ctx_identity COMMAND guest_libressl_ssl_ctx_identity_tests)
+    set_tests_properties(guest_libressl_ssl_ctx_identity PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_libressl_ssl_ctx_identity PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl>")
     endif()
 

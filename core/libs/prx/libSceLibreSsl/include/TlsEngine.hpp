@@ -53,6 +53,7 @@ public:
     void SetVerifyMode(int sslVerifyMode);
     void TrustCertificates(const unsigned char* pem, std::size_t size);
     void UseCertificate(const unsigned char* certificatePem, std::size_t certificateSize, const unsigned char* keyPem, std::size_t keySize);
+    void UseCertificateDer(const unsigned char* certificateDer, std::size_t certificateSize, const unsigned char* privateKeyDer, std::size_t privateKeySize);
 
     Result Handshake();
     Result Read(void* buffer, std::size_t size, std::size_t& transferred, bool peek);

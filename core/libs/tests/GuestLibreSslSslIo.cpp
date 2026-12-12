@@ -53,6 +53,110 @@ SAAf1h0V3ZLc0KDO5WssIVOUSQBIu/Uy/OoDlRpO/isEDkpDDnV8MZHT
 -----END PRIVATE KEY-----
 )";
 
+const std::array<unsigned char, 799> ClientIdentityCertificateDer = {
+    0x30, 0x82, 0x03, 0x1b, 0x30, 0x82, 0x02, 0x03, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x43,
+    0x80, 0xda, 0x79, 0x3b, 0x85, 0x4e, 0x90, 0x1c, 0xd3, 0x55, 0xbf, 0x33, 0xa7, 0x52, 0x63, 0xe1,
+    0x71, 0xfa, 0x72, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+    0x05, 0x00, 0x30, 0x1c, 0x31, 0x1a, 0x30, 0x18, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x11, 0x61,
+    0x6e, 0x79, 0x70, 0x73, 0x35, 0x2d, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x2d, 0x61,
+    0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32, 0x30, 0x37, 0x31, 0x33, 0x32, 0x32, 0x33, 0x31,
+    0x5a, 0x18, 0x0f, 0x32, 0x30, 0x35, 0x34, 0x30, 0x34, 0x32, 0x33, 0x31, 0x33, 0x32, 0x32, 0x33,
+    0x31, 0x5a, 0x30, 0x1c, 0x31, 0x1a, 0x30, 0x18, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x11, 0x61,
+    0x6e, 0x79, 0x70, 0x73, 0x35, 0x2d, 0x69, 0x64, 0x65, 0x6e, 0x74, 0x69, 0x74, 0x79, 0x2d, 0x61,
+    0x30, 0x82, 0x01, 0x22, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01,
+    0x01, 0x05, 0x00, 0x03, 0x82, 0x01, 0x0f, 0x00, 0x30, 0x82, 0x01, 0x0a, 0x02, 0x82, 0x01, 0x01,
+    0x00, 0xe5, 0xae, 0x65, 0xa7, 0xfb, 0x14, 0x39, 0xce, 0xd7, 0xef, 0x00, 0xf3, 0x2b, 0xc5, 0xf5,
+    0x36, 0xcb, 0x89, 0xa0, 0xde, 0xfd, 0x5a, 0x59, 0xe9, 0x05, 0xb5, 0x1f, 0xa6, 0x73, 0x3e, 0x76,
+    0x5b, 0xfb, 0x64, 0xde, 0x00, 0x7e, 0x4f, 0xe9, 0xeb, 0x70, 0x83, 0x68, 0x8a, 0x9b, 0x85, 0xa1,
+    0xe5, 0x97, 0xd2, 0x82, 0xd2, 0x21, 0x07, 0xcd, 0x30, 0x08, 0xb6, 0xd6, 0x71, 0x97, 0xa5, 0x72,
+    0xe1, 0xd0, 0x57, 0x85, 0xa5, 0x0b, 0xc7, 0x62, 0xa7, 0x46, 0x13, 0x00, 0x0e, 0x9b, 0xc5, 0x0b,
+    0xb7, 0xd2, 0x3d, 0xa4, 0x90, 0xb4, 0x93, 0x3b, 0x6a, 0x72, 0x3f, 0xc9, 0x30, 0x65, 0x7d, 0xb8,
+    0x76, 0xe1, 0x3a, 0x87, 0x49, 0xef, 0xe7, 0x2d, 0xc5, 0xc1, 0x60, 0x05, 0xa0, 0xfe, 0x6a, 0x95,
+    0x55, 0x91, 0x61, 0x3f, 0x0f, 0xec, 0x98, 0x4d, 0x23, 0xa9, 0x05, 0xa3, 0xb0, 0x67, 0x51, 0xb5,
+    0xad, 0x63, 0xfb, 0x4d, 0x5e, 0x5c, 0xbf, 0x90, 0x66, 0xd2, 0xc3, 0xbc, 0xda, 0x51, 0x45, 0x5d,
+    0xa4, 0x24, 0x2f, 0x37, 0x53, 0x5e, 0xd1, 0x91, 0x55, 0xba, 0x3e, 0x03, 0xf2, 0xfc, 0x57, 0xaa,
+    0xd7, 0x71, 0xdb, 0x9b, 0x46, 0xf5, 0x15, 0x20, 0xb2, 0x3d, 0x74, 0x42, 0xe7, 0x02, 0xda, 0x23,
+    0xeb, 0xab, 0xa9, 0x5e, 0x5e, 0xcd, 0x11, 0xde, 0xc4, 0x58, 0xa9, 0x33, 0xdf, 0xea, 0xfb, 0x7f,
+    0x9c, 0xda, 0x49, 0xfb, 0x1d, 0x17, 0x6c, 0xed, 0x57, 0xe0, 0x2b, 0x0c, 0x1c, 0x57, 0x3f, 0x4d,
+    0xf2, 0x05, 0x43, 0x50, 0x58, 0xe4, 0x5c, 0xc9, 0x3e, 0x30, 0xe7, 0x2f, 0x06, 0xa8, 0x09, 0xfc,
+    0xca, 0xec, 0x84, 0x72, 0x0e, 0xd5, 0x6c, 0x4b, 0xad, 0xc2, 0xd1, 0xcf, 0x71, 0x2d, 0xb9, 0x94,
+    0x6b, 0xfb, 0x33, 0xc2, 0xb6, 0x8c, 0x8e, 0x26, 0xb9, 0x17, 0x80, 0x9a, 0xe7, 0xce, 0x3e, 0x7e,
+    0x51, 0x02, 0x03, 0x01, 0x00, 0x01, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06, 0x03, 0x55, 0x1d,
+    0x0e, 0x04, 0x16, 0x04, 0x14, 0x4a, 0x7e, 0xb3, 0xc0, 0x48, 0x0a, 0xad, 0x6a, 0x91, 0x21, 0x6c,
+    0xb3, 0x9b, 0x57, 0x2f, 0x08, 0xb1, 0x6d, 0x0e, 0xda, 0x30, 0x1f, 0x06, 0x03, 0x55, 0x1d, 0x23,
+    0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x4a, 0x7e, 0xb3, 0xc0, 0x48, 0x0a, 0xad, 0x6a, 0x91, 0x21,
+    0x6c, 0xb3, 0x9b, 0x57, 0x2f, 0x08, 0xb1, 0x6d, 0x0e, 0xda, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d,
+    0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0d, 0x06, 0x09, 0x2a,
+    0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00, 0x03, 0x82, 0x01, 0x01, 0x00, 0xad,
+    0x49, 0x05, 0x7e, 0x87, 0xdf, 0xe2, 0x39, 0xfd, 0xf1, 0x8e, 0x39, 0x9c, 0x4e, 0xe8, 0x15, 0xba,
+    0x9c, 0x6f, 0x2c, 0x88, 0x3a, 0x43, 0x4c, 0x88, 0xdc, 0xd8, 0x64, 0xa2, 0x83, 0x48, 0x10, 0xc4,
+    0xfe, 0xc3, 0xe3, 0x55, 0xd7, 0x62, 0x23, 0x4c, 0x95, 0x91, 0x74, 0x29, 0x81, 0x4e, 0xd1, 0xd9,
+    0x1e, 0x46, 0x98, 0x88, 0xc0, 0x72, 0x2c, 0x7c, 0x8d, 0x37, 0xa0, 0x4a, 0xa0, 0x15, 0x9c, 0x71,
+    0xb8, 0xea, 0xf9, 0x98, 0x7a, 0x2a, 0xca, 0x21, 0x88, 0x22, 0x00, 0xe6, 0xeb, 0x13, 0xc0, 0xff,
+    0x10, 0x4d, 0x78, 0x75, 0x90, 0x01, 0xee, 0xa7, 0x03, 0xea, 0x37, 0x89, 0x74, 0xa9, 0x54, 0xdb,
+    0x18, 0xd1, 0x21, 0x89, 0xed, 0xa7, 0xe8, 0x19, 0x60, 0xc5, 0x23, 0xea, 0x27, 0x0d, 0xf3, 0x26,
+    0x8e, 0x45, 0x4b, 0x2a, 0xcf, 0x12, 0x2e, 0x0f, 0x76, 0x28, 0x9d, 0xd1, 0xc6, 0xd1, 0x79, 0xeb,
+    0xbb, 0x2e, 0x33, 0x12, 0x4c, 0xf2, 0x19, 0x6a, 0x02, 0xea, 0xf1, 0x1f, 0x22, 0x03, 0x5e, 0x27,
+    0xc4, 0x28, 0xff, 0x5f, 0x5d, 0x47, 0x85, 0xa6, 0x04, 0xd5, 0x7b, 0x87, 0x23, 0x19, 0xb1, 0x83,
+    0x3c, 0x7c, 0x00, 0xf5, 0x5b, 0x3b, 0x2b, 0xf3, 0x54, 0x05, 0xfa, 0x72, 0x63, 0x78, 0xb0, 0xbc,
+    0xb1, 0xaa, 0x4d, 0x9f, 0x84, 0x45, 0x2b, 0xa7, 0x62, 0x33, 0x25, 0x96, 0xaf, 0x48, 0x7c, 0x78,
+    0xae, 0xcb, 0x8a, 0xd4, 0x53, 0x2b, 0x63, 0xdf, 0x89, 0xff, 0xb8, 0xd7, 0x02, 0xe8, 0xdd, 0x1c,
+    0xb1, 0x43, 0x8a, 0x9e, 0xcc, 0x20, 0xbc, 0x8e, 0x19, 0x62, 0x5b, 0x78, 0x14, 0x0a, 0xf7, 0x03,
+    0x16, 0x6a, 0x3d, 0x70, 0x01, 0xb3, 0x91, 0xcf, 0x62, 0x4b, 0x94, 0xab, 0xdc, 0x37, 0x35, 0x1a,
+    0x0d, 0xdb, 0x39, 0x25, 0xce, 0x58, 0x00, 0x1d, 0xa8, 0x44, 0x82, 0x39, 0x88, 0xd2, 0x70
+};
+
+constexpr char ClientIdentityCertificatePem[] = R"(
+-----BEGIN CERTIFICATE-----
+MIIDGzCCAgOgAwIBAgIUQ4DaeTuFTpAc01W/M6dSY+Fx+nIwDQYJKoZIhvcNAQEL
+BQAwHDEaMBgGA1UEAwwRYW55cHM1LWlkZW50aXR5LWEwIBcNMjYxMjA3MTMyMjMx
+WhgPMjA1NDA0MjMxMzIyMzFaMBwxGjAYBgNVBAMMEWFueXBzNS1pZGVudGl0eS1h
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA5a5lp/sUOc7X7wDzK8X1
+NsuJoN79WlnpBbUfpnM+dlv7ZN4Afk/p63CDaIqbhaHll9KC0iEHzTAIttZxl6Vy
+4dBXhaULx2KnRhMADpvFC7fSPaSQtJM7anI/yTBlfbh24TqHSe/nLcXBYAWg/mqV
+VZFhPw/smE0jqQWjsGdRta1j+01eXL+QZtLDvNpRRV2kJC83U17RkVW6PgPy/Feq
+13Hbm0b1FSCyPXRC5wLaI+urqV5ezRHexFipM9/q+3+c2kn7HRds7VfgKwwcVz9N
+8gVDUFjkXMk+MOcvBqgJ/MrshHIO1WxLrcLRz3EtuZRr+zPCtoyOJrkXgJrnzj5+
+UQIDAQABo1MwUTAdBgNVHQ4EFgQUSn6zwEgKrWqRIWyzm1cvCLFtDtowHwYDVR0j
+BBgwFoAUSn6zwEgKrWqRIWyzm1cvCLFtDtowDwYDVR0TAQH/BAUwAwEB/zANBgkq
+hkiG9w0BAQsFAAOCAQEArUkFfoff4jn98Y45nE7oFbqcbyyIOkNMiNzYZKKDSBDE
+/sPjVddiI0yVkXQpgU7R2R5GmIjAcix8jTegSqAVnHG46vmYeirKIYgiAObrE8D/
+EE14dZAB7qcD6jeJdKlU2xjRIYntp+gZYMUj6icN8yaORUsqzxIuD3YondHG0Xnr
+uy4zEkzyGWoC6vEfIgNeJ8Qo/19dR4WmBNV7hyMZsYM8fAD1Wzsr81QF+nJjeLC8
+sapNn4RFK6diMyWWr0h8eK7LitRTK2Pfif+41wLo3RyxQ4qezCC8jhliW3gUCvcD
+Fmo9cAGzkc9iS5Sr3Dc1Gg3bOSXOWAAdqESCOYjScA==
+-----END CERTIFICATE-----
+)";
+
+constexpr char ClientIdentityKey[] = R"(-----BEGIN PRIVATE KEY-----
+MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDlrmWn+xQ5ztfv
+APMrxfU2y4mg3v1aWekFtR+mcz52W/tk3gB+T+nrcINoipuFoeWX0oLSIQfNMAi2
+1nGXpXLh0FeFpQvHYqdGEwAOm8ULt9I9pJC0kztqcj/JMGV9uHbhOodJ7+ctxcFg
+BaD+apVVkWE/D+yYTSOpBaOwZ1G1rWP7TV5cv5Bm0sO82lFFXaQkLzdTXtGRVbo+
+A/L8V6rXcdubRvUVILI9dELnAtoj66upXl7NEd7EWKkz3+r7f5zaSfsdF2ztV+Ar
+DBxXP03yBUNQWORcyT4w5y8GqAn8yuyEcg7VbEutwtHPcS25lGv7M8K2jI4muReA
+mufOPn5RAgMBAAECggEALIx8hC3zeNjxUha9k750NvoYij7mJimtRGGir27H7T4f
+DyvuLZHDfdqXamYED1HdDesTW71zXW2VKx2B79dz5m+6Ih5mn/g3GKTjzHGTMRgo
+67LpLFUoX5ekXpoH/XATgtEO35zsGpkyTjUZSm+S4oNtuMUWb1367jQ9USBhHVsT
+m5uofBRBywtlveamZFH6tstZ+29SCr61wxPnPl9r2P9puEBqhR45Ndp9xJpCd6Yn
+ZAp7vYmZeQQTPFN2Yn9ZIVEccpjl11FpGTK3a5H8WtBgvr4R9IaJJV5Ih37bPiUb
+ujTgtEpxnq3iOWr5XRV9vMHHY2apbp9Cd8Wz5XgohwKBgQD7FAsl51QkKn0sElef
+xckWXtk5N5TOu2ERMC4UOQ4uVW2lzhhNBvzomknwZBd39RifDM2he9WvgPr162iP
+CXHdaVZ0J6QKsDJ5rdOuf2MfdXjN0u3cCejrVSiGbbzsN050Gr0niloFVgoy2rYI
+Z+b3f9X6HmckrvZFYl4cuPaUYwKBgQDqLvqvH9fVvTYrYaOLbPv6aqMzbnb1Ebvl
+1BfHiWdO4lEq+8BjfZC5aeUztN/Sey4Oxcr/Ju+TIZ8q/iNss8Ih6KJKS5G5icLC
+kEaf9skpXXgY06sKhu0jiwxZCBlzr3eJ8BLVsCrbRRehNy/Bo4GYZ8KtomLMvQ5p
+X45AzbmeuwKBgD/t75S8HRmEVBDXrsX4x2XRyr+d3l7xKRsGSIVPrcOwbtXL7zYV
+tGnJd1AlPDCIELfWu7kFXfhs//mD8kCRaBO3UZML0OID0SZYU1DYELYe5B6MOZJQ
+V6UsLsBjyrnerzQy5rzdpmQ7bydZtwXW5uFYBHTGLv8RKZWrIUlw8x//AoGAYhZP
+Va6mvpXD7KO21p1NZXPo64/nL3rAEuGlHCSHKtlMWg6cZI+hYKfkIqYt4YFKp1Fd
+V0W9rwi0HFPaDpu0QnOoFipU3TvAYbIAgtvhIfxOY0e1KnGdPfftshTcZEIodZQi
+r3JcYP8tiI8O57JOg8FiH0wWyd6d/LDTan1AtCUCgYEAlS58uVuf9ylwd30hdPpX
+u8O4h4uEVaiKgrRlfkMAk1DlswuhNd7b6RtWEQ18tBGUAhtm210owNCQltYrhr/n
+F0SE6Y0jTWrT300t7+CgKgMzKAvQCzOIBakn5GApNIy8opJ2xCuCWTXIL89dfTVK
+J1QeLBBou7ZZa5zALm62mv8=
+-----END PRIVATE KEY-----)";
+
 constexpr char AuthorityCertificate[] = R"(-----BEGIN CERTIFICATE-----
 MIIBSzCB8qADAgECAgkA+yeZEntfclswCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwN
 YW55cHM1LXRscy1jYTAgFw0yNjEwMjkwNTA4MjJaGA8yMTI2MTAwNTA1MDgyMlow
@@ -353,10 +457,36 @@ struct Gate {
     }
 };
 
+struct IdentityFixture {
+    LibreSslX509 x509 {};
+    LibreSslX509CertInfo info {};
+    std::vector<unsigned char> der;
+
+    IdentityFixture() {
+        der.assign(ClientIdentityCertificateDer.begin(), ClientIdentityCertificateDer.end());
+        info.enc.enc = der.data();
+        info.enc.len = static_cast<std::int64_t>(der.size());
+        x509.certificateInfo = &info;
+        x509.valid = 1;
+        x509.references = 2;
+    }
+};
+
+void* LoadIdentityKey() {
+    auto* bio = BIO_new_mem_buf_nid_postfix(ClientIdentityKey, static_cast<int>(std::strlen(ClientIdentityKey)));
+    Require(bio != nullptr, "identity key BIO");
+    void* key = PEM_read_bio_PrivateKey_nid_postfix(bio, nullptr, nullptr, nullptr);
+    BIO_free_nid_postfix(bio);
+    Require(key != nullptr, "identity key");
+    return key;
+}
+
 struct Scenario {
     const char* certificate = SelfCertificate;
     const char* key = SelfKey;
     bool handshake = true;
+    const char* clientTrust = nullptr;
+    bool requireClientCertificate = false;
     std::function<void(Tls&, int)> server = [](Tls&, int) {};
     int serverReceiveBuffer = 0;
     int clientSendBuffer = 0;
@@ -374,6 +504,10 @@ void Serve(const Scenario& scenario, const std::function<void(int)>& client) {
                 tls.SetSocket(fd);
                 tls.UseCertificate(reinterpret_cast<const unsigned char*>(scenario.certificate), std::strlen(scenario.certificate),
                     reinterpret_cast<const unsigned char*>(scenario.key), std::strlen(scenario.key));
+                if (scenario.clientTrust)
+                    tls.TrustCertificates(reinterpret_cast<const unsigned char*>(scenario.clientTrust), std::strlen(scenario.clientTrust));
+                if (scenario.requireClientCertificate)
+                    tls.SetVerifyMode(LibreSslTls::SslVerifyPeer | LibreSslTls::SslVerifyFailIfNoPeerCert);
                 if (scenario.handshake) {
                     Require(Handshake(tls) == EngineResult::Done);
                     Require(tls.PeerServerName() == Host);
@@ -1028,6 +1162,121 @@ void TestAcceptWithoutCertificateFailsLikeLibreSsl() {
 }
 
 
+void TestClientIdentityIsPresentedWhenRequested() {
+    Scenario scenario;
+    scenario.clientTrust = ClientIdentityCertificatePem;
+    scenario.requireClientCertificate = true;
+    scenario.server = [](Tls& tls, int) {
+        Require(tls.PeerChain() == LibreSslTls::ChainShape::SelfSignedLeaf, "the server saw the client certificate");
+    };
+    Serve(scenario, [](int fd) {
+        IdentityFixture certificate;
+        void* key = LoadIdentityKey();
+        LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(ctx != nullptr);
+        Require(SSL_CTX_use_certificate_nid_postfix(ctx, &certificate.x509) == 1, "install the client certificate");
+        Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, key) == 1, "install the client key");
+        LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+        Require(ssl != nullptr);
+        Require(SSL_set_fd_nid_postfix(ssl, fd) == 1);
+        char name[sizeof(Host)];
+        std::memcpy(name, Host, sizeof(Host));
+        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
+        Require(SSL_connect_nid_postfix(ssl) == 1, "the handshake presented the installed identity");
+        SSL_free_nid_postfix(ssl);
+        SSL_CTX_free_nid_postfix(ctx);
+        EVP_PKEY_free_nid_postfix(key);
+    });
+}
+
+void TestRequiredClientCertificateFailsWithoutIdentity() {
+    Scenario scenario;
+    scenario.handshake = false;
+    scenario.clientTrust = ClientIdentityCertificatePem;
+    scenario.requireClientCertificate = true;
+    scenario.server = [](Tls& tls, int) {
+        Require(Handshake(tls) != EngineResult::Done, "a client without an identity must not satisfy a required certificate");
+    };
+    Serve(scenario, [](int fd) {
+        Client client(fd);
+        client.NameHost();
+        Require(SSL_connect_nid_postfix(client.ssl) == -1, "the required-certificate handshake failed");
+    });
+}
+
+void TestServerIdentityIsServedFromTheInstalledPair() {
+    RunAccepting(
+        [](Tls& tls, Gate& gate) {
+            tls.TrustCertificates(reinterpret_cast<const unsigned char*>(ClientIdentityCertificatePem), std::strlen(ClientIdentityCertificatePem));
+            tls.SetVerifyMode(LibreSslTls::SslVerifyPeer);
+            gate.Wait();
+            Require(Handshake(tls) == EngineResult::Done, "the client verified the served certificate");
+            Require(tls.PeerChain() == LibreSslTls::ChainShape::SelfSignedLeaf, "the client saw the server certificate");
+        },
+        [](int fd, Gate& gate) {
+            MakeNonBlocking(fd);
+            IdentityFixture certificate;
+            void* key = LoadIdentityKey();
+            LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(SSLv23_server_method_nid_postfix());
+            Require(ctx != nullptr);
+            Require(SSL_CTX_use_certificate_nid_postfix(ctx, &certificate.x509) == 1, "install the server certificate");
+            Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, key) == 1, "install the server key");
+            LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+            Require(ssl != nullptr);
+            Require(SSL_set_fd_nid_postfix(ssl, fd) == 1);
+            gate.Open();
+            int result = -1;
+            for (int round = 0; round < WaitRounds; ++round) {
+                result = SSL_accept_nid_postfix(ssl);
+                if (result != -1 || SSL_get_error_nid_postfix(ssl, result) != SslErrorWantRead) break;
+                Settle();
+            }
+            Require(result == 1, "the accept completed");
+            SSL_free_nid_postfix(ssl);
+            SSL_CTX_free_nid_postfix(ctx);
+            EVP_PKEY_free_nid_postfix(key);
+        });
+}
+
+void TestHalfInstalledIdentityIsNotModelled() {
+    Scenario scenario;
+    scenario.handshake = false;
+    scenario.server = [](Tls& tls, int) {
+        Require(Handshake(tls) != EngineResult::Done, "the peer never completed a handshake");
+    };
+    Serve(scenario, [](int fd) {
+        IdentityFixture certificate;
+        LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(ctx != nullptr);
+        Require(SSL_CTX_use_certificate_nid_postfix(ctx, &certificate.x509) == 1, "install the certificate");
+        LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+        Require(ssl != nullptr);
+        Require(SSL_set_fd_nid_postfix(ssl, fd) == 1);
+        char name[sizeof(Host)];
+        std::memcpy(name, Host, sizeof(Host));
+        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
+        RequireThrows([&] { SSL_connect_nid_postfix(ssl); });
+        SSL_free_nid_postfix(ssl);
+        SSL_CTX_free_nid_postfix(ctx);
+    });
+    Serve(scenario, [](int fd) {
+        void* key = LoadIdentityKey();
+        LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
+        Require(ctx != nullptr);
+        Require(SSL_CTX_use_PrivateKey_nid_postfix(ctx, key) == 1, "install the key");
+        LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
+        Require(ssl != nullptr);
+        Require(SSL_set_fd_nid_postfix(ssl, fd) == 1);
+        char name[sizeof(Host)];
+        std::memcpy(name, Host, sizeof(Host));
+        Require(SSL_ctrl_nid_postfix(ssl, CtrlSetTlsExtHostName, 0, name) == 1);
+        RequireThrows([&] { SSL_connect_nid_postfix(ssl); });
+        SSL_free_nid_postfix(ssl);
+        SSL_CTX_free_nid_postfix(ctx);
+        EVP_PKEY_free_nid_postfix(key);
+    });
+}
+
 void TestBlockingSocketWaitsForData() {
     Gate release;
     Scenario scenario;
@@ -1554,6 +1803,10 @@ int main(int argc, char** argv) {
         Run(TestUninitializedAndInvalidCalls);
         Run(TestHostnameControl);
         Run(TestAcceptWithoutCertificateFailsLikeLibreSsl);
+        Run(TestClientIdentityIsPresentedWhenRequested);
+        Run(TestRequiredClientCertificateFailsWithoutIdentity);
+        Run(TestServerIdentityIsServedFromTheInstalledPair);
+        Run(TestHalfInstalledIdentityIsNotModelled);
     }
     if (data) {
         Run(TestEchoBothWays);

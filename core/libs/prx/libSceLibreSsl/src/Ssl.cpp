@@ -329,14 +329,6 @@ int APS5_VABI SSL_version_nid_postfix(const LibreSslSsl* ssl) {
     return Connection(ssl, __func__).version;
 }
 
-int APS5_VABI SSL_check_private_key_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl) {
-        LibreSslPutError_nid_no_patch(20, 0xfff, 67);
-        return 0;
-    }
-    NotImplemented_nid_no_patch(__func__);
-}
-
 std::int64_t APS5_VABI SSL_get_verify_result_nid_postfix(const LibreSslSsl* ssl) {
     return Connection(ssl, __func__).verifyResult;
 }

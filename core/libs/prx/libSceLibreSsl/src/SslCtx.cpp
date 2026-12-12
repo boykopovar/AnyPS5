@@ -264,14 +264,6 @@ void PutSslError(int reason) {
 
 extern "C" {
 
-int APS5_VABI SSL_CTX_use_certificate_nid_postfix(LibreSslCtx* ctx, void* certificate) {
-    if (certificate == nullptr) {
-        PutSslError(67);
-        return 0;
-    }
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI SSL_CTX_get_verify_mode_nid_postfix(LibreSslCtx* ctx) {
     return Context(ctx, __func__).verifyMode;
 }
@@ -441,18 +433,6 @@ std::int64_t APS5_VABI SSL_CTX_callback_ctrl_nid_postfix(LibreSslCtx* ctx, int c
     case SetTlsextTicketKeyCb: internal.tlsextTicketKeyCb = callback; return 1;
     default: return 0;
     }
-}
-
-int APS5_VABI SSL_CTX_check_private_key_nid_postfix(const LibreSslCtx* ctx) {
-    if (!ctx) {
-        PutSslError(NoCertificateAssigned);
-        return 0;
-    }
-    if (!ReadField(GuestInternal(ctx, __func__), &LibreSslCtxInternal::cert, __func__)) {
-        PutSslError(NoCertificateAssigned);
-        return 0;
-    }
-    NotImplemented_nid_no_patch(__func__);
 }
 
 void APS5_VABI SSL_CTX_set_msg_callback_nid_postfix(LibreSslCtx* ctx, void* callback) {
