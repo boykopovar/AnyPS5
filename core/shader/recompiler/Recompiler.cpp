@@ -511,7 +511,23 @@ struct EmissionFailure {
 
 constexpr std::size_t ResultMemoSets = 64;
 constexpr std::size_t ResultMemoWays = 16;
-using ResultMemoTable = std::array<ResultMemoEntry, ResultMemoSets * ResultMemoWays>;
+std::atomic<std::uint64_t>& resultMemoTableBytes() {
+    static std::atomic<std::uint64_t> bytes{0};
+    return bytes;
+}
+
+struct ResultMemoTable {
+    std::vector<ResultMemoEntry> entries = std::vector<ResultMemoEntry>(ResultMemoWays);
+    std::size_t sets = 1;
+    ResultMemoTable() { resultMemoTableBytes().fetch_add(entries.size() * sizeof(ResultMemoEntry), std::memory_order_relaxed); }
+    ResultMemoTable(const ResultMemoTable&) = delete;
+    ResultMemoTable& operator=(const ResultMemoTable&) = delete;
+    ~ResultMemoTable() { resultMemoTableBytes().fetch_sub(entries.size() * sizeof(ResultMemoEntry), std::memory_order_relaxed); }
+    auto begin() { return entries.begin(); }
+    auto end() { return entries.end(); }
+    auto begin() const { return entries.begin(); }
+    auto end() const { return entries.end(); }
+};
 
 struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::mutex mutex;
@@ -2122,9 +2138,27 @@ bool VerifyMaskedResultMemo() {
     return verify;
 }
 
+std::size_t memoSetOf(std::uint64_t index, std::size_t sets) {
+    return static_cast<std::size_t>((index ^ (index >> 32u)) % sets);
+}
+
 ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uint64_t index) {
     if (table == nullptr) return nullptr;
-    return table->data() + static_cast<std::size_t>((index ^ (index >> 32u)) % ResultMemoSets) * ResultMemoWays;
+    return table->entries.data() + memoSetOf(index, table->sets) * ResultMemoWays;
+}
+
+void growMemoTable(ResultMemoTable& table) {
+    const auto sets = table.sets * 2u;
+    std::vector<ResultMemoEntry> entries(sets * ResultMemoWays);
+    for (auto& entry : table.entries) {
+        if (entry.result == nullptr) continue;
+        auto* set = entries.data() + memoSetOf((entry.variantId * 0x9e3779b97f4a7c15ull) ^ entry.hash, sets) * ResultMemoWays;
+        auto* slot = std::find_if(set, set + ResultMemoWays, [](const ResultMemoEntry& candidate) { return candidate.result == nullptr; });
+        *slot = std::move(entry);
+    }
+    resultMemoTableBytes().fetch_add((entries.size() - table.entries.size()) * sizeof(ResultMemoEntry), std::memory_order_relaxed);
+    table.entries = std::move(entries);
+    table.sets = sets;
 }
 
 struct ResultMemoCounters {
@@ -2676,13 +2710,19 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         }
         auto* set = memoSet(table, at);
         auto* victim = set;
-        for (std::size_t way = 0; way < ResultMemoWays; ++way) {
-            auto& entry = set[way];
-            if (entry.result != nullptr && entry.variantId == variantId && entry.hash == key) {
-                entry.used = nextMemoUse();
-                return entry.result;
+        for (;;) {
+            victim = set;
+            for (std::size_t way = 0; way < ResultMemoWays; ++way) {
+                auto& entry = set[way];
+                if (entry.result != nullptr && entry.variantId == variantId && entry.hash == key) {
+                    entry.used = nextMemoUse();
+                    return entry.result;
+                }
+                if (entry.used < victim->used) victim = &entry;
             }
-            if (entry.used < victim->used) victim = &entry;
+            if (victim->result == nullptr || table->sets >= ResultMemoSets) break;
+            growMemoTable(*table);
+            set = memoSet(table, at);
         }
         if (victim->result != nullptr) {
             if (count) counters.evictions.fetch_add(1, std::memory_order_relaxed);
@@ -3078,6 +3118,10 @@ void SetResultMemoTrimHook(std::function<void()> hook) {
 
 std::uint64_t ResultMemoBytes() {
     return resultMemoCounters().heldBytes.load(std::memory_order_relaxed);
+}
+
+std::uint64_t ResultMemoTableBytes() {
+    return resultMemoTableBytes().load(std::memory_order_relaxed);
 }
 
 std::uint64_t ResultMemoBudget() {
