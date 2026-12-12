@@ -420,6 +420,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE ServiceClassIds.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_service_class_ids_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ServiceClassIds.cpp)
+    target_include_directories(guest_icu_service_class_ids_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_service_class_ids_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_service_class_ids_tests)
+    add_test(NAME guest_icu_service_class_ids COMMAND guest_icu_service_class_ids_tests)
+    set_tests_properties(guest_icu_service_class_ids PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_service_class_ids PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_space_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Space.cpp)
     target_include_directories(guest_icu_space_tests PRIVATE ${LIBS_INCLUDE_DIR})
