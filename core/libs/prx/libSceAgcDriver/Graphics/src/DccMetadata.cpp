@@ -672,6 +672,16 @@ std::optional<std::uint8_t> LandedUniformMetadataByte(std::uint64_t address, std
     return data[0];
 }
 
+void RequireDccKeysWritable(std::uint64_t metaAddress, std::uint64_t surfaceBytes, std::size_t keyCount) {
+    const auto keys = DccKeyBytes(surfaceBytes);
+    Require(keyCount >= keys, "a DCC key range covers fewer keys than one per 256 surface bytes");
+    if (metaAddress == 0 || keyCount == 0) return;
+    if (GuestMemory::Accessible(reinterpret_cast<const void*>(metaAddress), keyCount, true)) return;
+    char message[256];
+    std::snprintf(message, sizeof(message), "AGC graphics: DCC metadata 0x%llx is not writable over its 0x%zx key bytes, so a fast clear cannot be materialized into the surface texels with its keys replaced", static_cast<unsigned long long>(metaAddress), keyCount);
+    throw std::runtime_error(message);
+}
+
 void MarkDccUncompressed(std::uint64_t metaAddress, std::uint64_t surfaceBytes) {
     MarkDccUncompressed(metaAddress, surfaceBytes, DccKeyBytes(surfaceBytes));
 }

@@ -373,6 +373,7 @@ public:
     void WriteBack();
     // Deferred write-back (APS5_EAGER_WRITEBACK=1 stores at once instead).
     void MarkDirty();
+    void RequireDccKeysWritableForFirstWrite() const;
     void MarkWholeWritten();
     void MarkUnitsWritten(const std::vector<bool>& units);
     std::vector<VkRect2D> UnitRects(const std::vector<bool>& units) const;

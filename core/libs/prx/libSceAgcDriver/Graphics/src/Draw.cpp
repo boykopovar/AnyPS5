@@ -515,6 +515,7 @@ void storeClearTexels(const Context& context, const ColorTarget& color, const st
     StorageTexture::FlushPending(color.address, color.bytes, nullptr, "fast-clear materialization");
     const auto keys = ReadDccKeys(color.dccAddress, color.bytes);
     if (!IsDccClear(keys)) return;
+    RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
     writeTexels(color, keys == DccKeys::ClearRegister ? texel : clearTexel(color, keys));
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
@@ -523,6 +524,7 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     Require(!ColorTileModeIsLinear(color.tileMode), "comp-to-single DCC keys of a linear color target");
     const ColorTargetLayout surface(color.extent.width, color.extent.height, color.tileMode, color.elementBytes, color.pipeBankXor);
     Require(surface.Bytes() == color.bytes, "comp-to-single DCC keys over a color target whose layout differs from its surface");
+    RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
     StorageTexture::FlushPending(color.address, color.bytes, nullptr, "comp-to-single expansion");
     std::vector<std::byte> texels(color.bytes);
     GuestMemory::Read(color.address, texels, surface.Alignment());
@@ -541,6 +543,7 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
     if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
     if (ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof()) != DccKeys::ClearRegister) return;
+    RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool pendingKeysKnown = KnownPendingDccKeys(color.dccAddress, color.bytes) == DccKeys::ClearRegister;
@@ -2854,6 +2857,7 @@ bool materializeMipClear(const Context& context, const ColorTarget& color, std::
         verified = true;
     }
     if (!IsDccClear(keys) || keys == DccKeys::ClearSingle || (keys == DccKeys::ClearRegister && color.elementBytes > 8u)) return false;
+    RequireDccKeysWritable(color.dccAddress, color.bytes, keyCount);
     const auto texel = clearTexel(color, keys);
     if (resident != nullptr) {
         const char* refusal = nullptr;
@@ -2875,7 +2879,10 @@ std::shared_ptr<StorageTexture> refreshResidentTarget(const Context& context, co
     std::shared_ptr<StorageTexture> resident;
     try {
         resident = lookup();
-        if (resident != nullptr) materializeRegisterClear(context, color, *resident);
+        if (resident != nullptr) {
+            resident->RequireDccKeysWritableForFirstWrite();
+            materializeRegisterClear(context, color, *resident);
+        }
     } catch (const std::exception& error) {
         resident = nullptr;
         static AgcDriver::Mutex reportMutex;
@@ -4894,6 +4901,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         }
         targetsUsed = true;
         targetViews.clear();
+        for (const auto& color : state.colors) {
+            if (color.samples != 1u || color.dccAddress == 0) continue;
+            const auto keyCount = colorKeyCount(color, color.bytes);
+            if (GuestMemory::Accessible(reinterpret_cast<const void*>(color.dccAddress), keyCount, true)) continue;
+            const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
+            if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, keyCount);
+        }
         for (std::size_t index = 0; index < state.colors.size(); ++index) {
             auto& binding = targets[index];
             binding.color = state.colors[index];
@@ -5007,6 +5021,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             // A fast-cleared DCC target holds its clear value wherever the draw does not write.
             if (color.dccAddress != 0 && !CurrentRenderOverride().disableDcc) {
                 const auto keys = CurrentDccKeys(color.dccAddress, colorLayout.Bytes());
+                if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, colorLayout.Bytes(), colorKeyCount(color, colorLayout.Bytes()));
                 if (IsDccClear(keys)) {
                     const auto pixels = binding.gpuTiling ? binding.tiled->Bytes() : binding.transfer->Bytes();
                     if (keys == DccKeys::ClearRegister) {
@@ -5421,6 +5436,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     auto* recorder = prepared.recorder;
     auto& resolved = prepared.resolved;
     auto& resources = resolved.resources;
+    if (resources != nullptr) resources->RequireStorageDccKeysWritable();
     const auto& contentKey = resolved.contentKey;
     const bool cacheable = resolved.cacheable;
     auto& indirect = prepared.indirect;
@@ -6163,6 +6179,7 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         timer.phase(PhaseLookup);
         return miss(DrawRecipeMiss::Proof);
     }
+    resources->RequireStorageDccKeysWritable();
     const auto moved = resources->MovedReadOnlyBuffers(shaders, *recorder, &state.color);
     if (!moved.has_value()) return miss(DrawRecipeMiss::Buffers);
     if (multisampled) {
@@ -6265,12 +6282,18 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         Require(!ColorTileModeIsLinear(destination.tileMode) && context.detiler != nullptr, "CB resolve into a target without a resident image is not implemented");
         const auto resident = CachedStorageSurface(context, SurfaceForTarget(destination));
         Require(resident->Attachable(), "storage format cannot be a color attachment");
+        resident->RequireDccKeysWritableForFirstWrite();
         ResolveMultisampleTarget(context, *pass.source, *resident, destination.format, destination.mip);
         return;
     }
     if (pass.mode == ColorMetadataPass::Mode::FmaskDecompress) {
         for (const auto& color : pass.targets) MaterializeMultisampleTargetClear(context, color);
         return;
+    }
+    for (const auto& color : pass.targets) {
+        if (color.samples != 1u || color.dccAddress == 0) continue;
+        const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
+        if (IsDccClear(keys) || keys == DccKeys::ClearSingle) RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
     }
     for (const auto& color : pass.targets) {
         if (color.samples != 1u) {
@@ -6292,6 +6315,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             continue;
         }
         Require(IsDccClear(keys), std::string("CB metadata pass over DCC keys that are ") + DccKeysName(keys) + " (per-block metadata is not modeled)");
+        RequireDccKeysWritable(color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
         const auto texel = clearTexel(color, keys);
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
