@@ -2334,7 +2334,10 @@ void Publication(AgcDriver::VulkanDevice& device, bool automatic = false) {
                     else if (profile == 1u) AgcDriver::GuestMemory::ReadCommitted(block.Address(), read);
                     else AgcDriver::GuestMemory::ReadCommittedUnsynced(block.Address(), read);
                 } else {
-                    PublishMultisampleTargetColor_nid_no_patch(context, color);
+                    if (profile == 2u) {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address() + colorBytes / 2u, 64u);
+                    } else PublishMultisampleTargetColor_nid_no_patch(context, color);
                     AgcDriver::GuestMemory::Read(block.Address(), read);
                 }
                 RequireNoMultisampleTarget(block.Address(), colorBytes, "after explicit publication");

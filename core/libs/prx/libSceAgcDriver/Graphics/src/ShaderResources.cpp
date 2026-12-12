@@ -1134,6 +1134,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return native;
     }
     CaptureTrace::Log("sampled-lookup address=%llx width=%u height=%u dcc=%llx", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, static_cast<unsigned long long>(resource.dccAddress));
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(resource.baseAddress, guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : 1u);
     RequireNoMultisampleTarget(resource.baseAddress, guestBytes != 0 ? static_cast<std::size_t>(guestBytes) : 1u, "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     Require(!layerRows || !DepthSurfaceAt(resource.baseAddress), "sampling a native depth surface as a 1D array past maxImageArrayLayers is not implemented");
@@ -1584,6 +1585,7 @@ std::shared_ptr<Texture> provedSampledLookup(const Context& context, SampledLook
         if (StorageTexture::AnyPendingOverlaps(range) || StorageTexture::PendingSerial() != serial) return nullptr;
         proof.pendingSerial = serial;
     }
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
     if (GuestMemory::CollectWrites(address, bytes) == 0 || !GuestMemory::UnchangedSince(address, bytes, proof.record.generation)) return nullptr;
     RequireNoMultisampleTarget(address, bytes, "a texture read");
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
@@ -5312,6 +5314,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     for (const auto& range : describedRanges) {
         if (!range.imageTable) {
             if (range.storedWords) claimStoredMultisampleMemory(context, DecodeTextureResource(*range.storedWords), range.bytes, range.storedMip);
+            PublishMultisampleColorUnderGpuRead_nid_no_patch(range.address, static_cast<std::size_t>(range.bytes));
             RequireNoMultisampleColorTarget(range.address, static_cast<std::size_t>(range.bytes), "a cached image access");
         }
         if (!cpuWriters) continue;
@@ -6912,6 +6915,7 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     // between the stages marks them uncompressed).
     const auto address = record.resource.baseAddress;
     const auto bytes = static_cast<std::size_t>(record.guestBytes);
+    PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes != 0 ? bytes : 1u);
     RequireNoMultisampleColorTarget(address, bytes != 0 ? bytes : 1u, "a texture read");
     if (DepthSurfaceAt(address) || !FlushDepthPlanes(address, bytes).empty()) return nullptr;
     if (GuestMemory::CollectWrites(address, bytes) == 0) return nullptr;
@@ -8849,6 +8853,7 @@ void ShaderResources::requireGuestBuffers(std::span<const MovedBuffer> moved) co
         const auto address = override != moved.end() ? override->address : item.address;
         const auto bytes = override != moved.end() ? override->size : item.size;
         RequireNoResidentDepthRead_nid_no_patch(address, bytes, htileClear, true, item.written ? DepthReadCause::Write : DepthReadCause::Access);
+        PublishMultisampleColorUnderGpuRead_nid_no_patch(address, bytes);
         RequireNoMultisampleColorTarget(address, bytes, "a shader buffer access");
     }
 }
