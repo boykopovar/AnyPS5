@@ -215,7 +215,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t 
     return DecodeTarget(block.Address(), block.bytes, samples);
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool alphaToCoverage, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, bool dithered = false, bool sampleMaskExport = false, std::uint8_t ditheredSamples = 8, ShaderRecompiler::SingleSampleDither singleSample = ShaderRecompiler::SingleSampleDither::None) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, bool alphaToCoverage, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, bool dithered = false, bool sampleMaskExport = false, std::uint8_t ditheredSamples = 8, ShaderRecompiler::SingleSampleDither singleSample = ShaderRecompiler::SingleSampleDither::None, std::uint8_t pixelOrder = 0xe4) {
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = 0xf;
     const auto target = device.Target();
@@ -254,6 +254,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     state.ditheredAlphaToCoverage = dithered;
     state.ditheredAlphaSamples = ditheredSamples;
     state.singleSampleDither = singleSample;
+    state.ditheredAlphaPixelOrder = pixelOrder;
     state.samples = color.samples;
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
@@ -264,6 +265,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     prepared.ditheredAlphaToCoverage = dithered;
     prepared.ditheredAlphaSamples = ditheredSamples;
     prepared.singleSampleDither = singleSample;
+    prepared.ditheredAlphaPixelOrder = pixelOrder;
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, pixelCode, 0, {}},
         {waveSize, 0, {}, std::nullopt, prepared, std::nullopt, pixelMemory},
@@ -279,6 +281,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     fragment.context.pixel->ditheredAlphaToCoverage = state.ditheredAlphaToCoverage;
     fragment.context.pixel->ditheredAlphaSamples = state.ditheredAlphaSamples;
     fragment.context.pixel->singleSampleDither = state.singleSampleDither;
+    fragment.context.pixel->ditheredAlphaPixelOrder = state.ditheredAlphaPixelOrder;
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto materialize = [&](const ShaderRecompiler::RecompileRequest& request) {
         const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request);
@@ -490,7 +493,20 @@ constexpr std::array<DitherCase, 48> SingleRoundedCases{{
     {0xff812345u, Float32Export, {0u, 0u, 0u, 0u}},
 }};
 
-void SingleSampleDitheredCoverage(AgcDriver::VulkanDevice& device, ShaderRecompiler::SingleSampleDither mode, std::uint32_t format) {
+std::uint32_t QuadOffset(std::uint32_t word, std::uint32_t x, std::uint32_t y) {
+    return (word >> (8u + 2u * ((x & 1u) + 2u * (y & 1u)))) & 3u;
+}
+
+std::array<std::uint32_t, 2> MeasuredPixelWithOffset(std::uint32_t word, std::uint32_t x, std::uint32_t y) {
+    for (std::uint32_t sy = 0; sy < 2u; ++sy) {
+        for (std::uint32_t sx = 0; sx < 2u; ++sx) {
+            if (QuadOffset(0x18701u, sx, sy) == QuadOffset(word, x, y)) return {sx, sy};
+        }
+    }
+    throw std::runtime_error("no measured quad pixel has this offset");
+}
+
+void SingleSampleDitheredCoverage(AgcDriver::VulkanDevice& device, ShaderRecompiler::SingleSampleDither mode, std::uint32_t format, std::uint32_t word = 0x18701u, std::uint8_t order = 0xe4) {
     const auto cases = mode == ShaderRecompiler::SingleSampleDither::E701 ? std::span<const DitherCase>(SingleE701Cases) : std::span<const DitherCase>(SingleRoundedCases);
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
@@ -503,11 +519,12 @@ void SingleSampleDitheredCoverage(AgcDriver::VulkanDevice& device, ShaderRecompi
         Draw(device, target, false, Float32Export, Program(Color{1, 0, 0, 1}, Float32Export));
         const auto alpha = format == Float32Export ? std::bit_cast<float>(test.bits) : 0.0f;
         const auto half = format == Float16Export ? std::optional<std::uint16_t>(static_cast<std::uint16_t>(test.bits)) : std::nullopt;
-        Draw(device, target, true, format, Program(Color{0, 0, 0, alpha}, format, std::nullopt, half), true, false, 1u, mode);
+        Draw(device, target, true, format, Program(Color{0, 0, 0, alpha}, format, std::nullopt, half), true, false, 1u, mode, order);
         const auto stored = ReadBack(device, block);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
-                const auto covered = test.masks[(x & 1u) + 2u * (y & 1u)];
+                const auto source = mode == ShaderRecompiler::SingleSampleDither::E701 ? std::array{x & 1u, y & 1u} : MeasuredPixelWithOffset(word, x, y);
+                const auto covered = test.masks[source[0] + 2u * source[1]];
                 const auto expected = x < ScissorWidth ? 1.0f - static_cast<float>(covered) : 0.0f;
                 const auto actual = FromHalf(stored[layout.Offset(x, y) / 2u]);
                 if (actual == expected) continue;
@@ -520,7 +537,7 @@ void SingleSampleDitheredCoverage(AgcDriver::VulkanDevice& device, ShaderRecompi
     }
 }
 
-void DitheredCoverage(AgcDriver::VulkanDevice& device, std::uint32_t samples, std::span<const DitherCase> cases) {
+void DitheredCoverage(AgcDriver::VulkanDevice& device, std::uint32_t samples, std::span<const DitherCase> cases, std::uint32_t word = 0x18701u, std::uint8_t order = 0xe4) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 8);
     std::vector<std::unique_ptr<Block>> blocks;
     for (const auto& test : cases) {
@@ -535,7 +552,7 @@ void DitheredCoverage(AgcDriver::VulkanDevice& device, std::uint32_t samples, st
         const auto alpha = test.format == Float32Export ? std::bit_cast<float>(test.bits) : 0.0f;
         const Color color{0, 0, 0, alpha};
         const auto half = test.format == Float16Export ? std::optional<std::uint16_t>(static_cast<std::uint16_t>(test.bits)) : std::nullopt;
-        Draw(device, multisampled, true, test.format, Program(color, test.format, std::nullopt, half), true, false, static_cast<std::uint8_t>(samples));
+        Draw(device, multisampled, true, test.format, Program(color, test.format, std::nullopt, half), true, false, static_cast<std::uint8_t>(samples), ShaderRecompiler::SingleSampleDither::None, order);
         blocks.push_back(std::make_unique<Block>(layout.Bytes()));
         auto& resolved = *blocks.back();
         std::memset(resolved.data, 0, resolved.bytes);
@@ -547,7 +564,8 @@ void DitheredCoverage(AgcDriver::VulkanDevice& device, std::uint32_t samples, st
         const auto stored = ReadBack(device, resolved);
         for (std::uint32_t y = 0; y < Height; ++y) {
             for (std::uint32_t x = 0; x < Width; ++x) {
-                const auto mask = test.masks[2u * (x & 1u) + (y & 1u)];
+                const auto source = samples == 8u ? MeasuredPixelWithOffset(word, x, y) : std::array{x & 1u, y & 1u};
+                const auto mask = test.masks[2u * source[0] + source[1]];
                 const auto expected = x < ScissorWidth ? static_cast<float>((1u << samples) - 1u - mask) / static_cast<float>((1u << (samples - 1u)) * samples) : 0.0f;
                 const auto actual = FromHalf(stored[layout.Offset(x, y) / 2u]);
                 if (actual == expected) continue;
@@ -1884,17 +1902,19 @@ int main(int argc, char** argv) {
             const std::string_view arg(argv[1]);
             const bool first = arg == "--single-e701-f16" || arg == "--single-e701-f32";
             const bool rounded = arg == "--single-rounded-f16" || arg == "--single-rounded-f32";
-            if (first || rounded) {
+            const bool permuted = arg == "--single-rounded-16c01-f16" || arg == "--single-rounded-16c01-f32";
+            if (first || rounded || permuted) {
                 const auto format = arg.ends_with("f16") ? Float16Export : Float32Export;
                 const auto mode = first ? ShaderRecompiler::SingleSampleDither::E701 : ShaderRecompiler::SingleSampleDither::Rounded18701;
-                SingleSampleDitheredCoverage(*device, mode, format);
+                SingleSampleDitheredCoverage(*device, mode, format, permuted ? 0x16c01u : 0x18701u, permuted ? 0x8du : 0xe4u);
                 std::puts("single-sample dithered alpha-to-coverage tests passed");
                 return 0;
             }
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--dithered8") {
+        if (argc == 2 && (std::string_view(argv[1]) == "--dithered8" || std::string_view(argv[1]) == "--dithered8-16c01")) {
             try {
-                DitheredCoverage(*device, 8, EightSampleDitherCases);
+                const bool measured = std::string_view(argv[1]) == "--dithered8";
+                DitheredCoverage(*device, 8, EightSampleDitherCases, measured ? 0x18701u : 0x16c01u, measured ? 0xe4u : 0x8du);
             } catch (const std::runtime_error& error) {
                 if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
                 std::printf("skipped, the device lacks eight-sample color attachments: %s\n", error.what());

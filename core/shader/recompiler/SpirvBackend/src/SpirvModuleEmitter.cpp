@@ -780,8 +780,14 @@ void StoreDitheredAlphaCoverage(SpirvEmitterState& state, std::uint32_t color) {
     const auto positive = Select(state, TypeF32(state), Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), alpha, ConstantF32Value(state, 0.0f)), alpha, ConstantF32Value(state, 0.0f));
     const auto bounded = Select(state, TypeF32(state), Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), positive, ConstantF32Value(state, (levels - 1.0f) / levels)), ConstantF32Value(state, (levels - 1.0f) / levels), positive);
     const auto index = Unary(state, spv::OpConvertFToU, TypeU32(state), Binary(state, spv::OpFMul, TypeF32(state), bounded, ConstantF32Value(state, levels)));
+    const auto order = state.inputInfo.pixel->psDitheredAlphaPixelOrder;
+    const auto reorder = [order](std::uint32_t packed) {
+        std::uint32_t result = 0;
+        for (std::uint32_t pixel = 0; pixel < 4u; ++pixel) result |= ((packed >> (((order >> (pixel * 2u)) & 3u) * 8u)) & 0xffu) << (pixel * 8u);
+        return result;
+    };
     std::vector<std::uint32_t> words(masks.size());
-    for (std::size_t i = 0; i < words.size(); ++i) words[i] = ConstantU32(state, masks[i]);
+    for (std::size_t i = 0; i < words.size(); ++i) words[i] = ConstantU32(state, reorder(masks[i]));
     const auto array = state.module.Type(spv::OpTypeArray, TypeU32(state), ConstantU32(state, static_cast<std::uint32_t>(words.size())));
     const auto table = state.module.DefineGlobalVariable(TypePointer(state, spv::StorageClassPrivate, array), spv::StorageClassPrivate);
     state.module.AddFunction(spv::OpStore, table, state.module.Constant(spv::OpConstantComposite, array, std::span<const std::uint32_t>(words)));
