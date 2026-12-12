@@ -107,6 +107,9 @@ constexpr std::uint32_t GetOwnerRequest = 0x4004667b;
 constexpr std::uint32_t DeviceTypeRequest = 0x4004667a;
 constexpr std::uint32_t DeviceNameRequest = 0x80106678;
 constexpr std::uint32_t ReadableRequest = 0x4004667f;
+constexpr std::uint32_t SetGroupRequest = 0x80047476;
+constexpr std::uint32_t GetGroupRequest = 0x40047477;
+constexpr int GuestEsrch = 3;
 constexpr std::uint32_t RequestIn = 0x80000000u;
 constexpr std::uint32_t RequestOut = 0x40000000u;
 constexpr std::uint32_t RequestVoid = 0x20000000u;
@@ -266,6 +269,7 @@ std::int64_t LockOffset(int fd, Kind kind) {
 
 std::int64_t LockFileSize(int fd, Kind kind) {
     if (kind == Kind::Directory) Unsupported("fcntl", "a record lock from the end", kind, fd);
+    if (kind == Kind::RandomDevice || File::IsNullDevice(fd)) return 0;
     const auto size = ::_filelengthi64(fd);
     if (size < 0) throw std::runtime_error("fcntl: cannot read the size of descriptor " + std::to_string(fd) + ", errno=" + std::to_string(errno));
     return size;
@@ -445,7 +449,10 @@ int RecordLock(int fd, int command, std::intptr_t argument) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return Fail(GuestEinval);
     const auto kind = Classify(fd, "fcntl");
     if (!kind || *kind == Kind::Pipe || *kind == Kind::Socket) return Fail(GuestEbadf);
-    if (*kind != Kind::File && *kind != Kind::Directory) Unsupported("fcntl", "a record lock", *kind, fd);
+    const bool device = *kind == Kind::RandomDevice || File::IsNullDevice(fd);
+    if (*kind != Kind::File && *kind != Kind::Directory && !device) Unsupported("fcntl", "a record lock", *kind, fd);
+    if (*kind == Kind::RandomDevice && lock.whence == FromCurrent && (current != GetLock || lock.type == ReadLock || lock.type == WriteLock || lock.type == Unlock))
+        Unsupported("fcntl", "a record lock from the current offset", *kind, fd);
 #ifdef _WIN32
     return ProcessRecordLock(fd, *kind, current, lock, pointer, size);
 #else
@@ -493,6 +500,30 @@ int ReadAheadControl(int fd, int command, std::intptr_t argument) {
     return 0;
 }
 
+int& PipeOwner(int fd) {
+    auto& owner = Materialize(fd).owner;
+    if (!owner) owner = std::make_shared<int>(0);
+    return *owner;
+}
+
+}
+
+int File::PipeProcessGroup(int fd) {
+    std::lock_guard lock(g_mutex);
+    return static_cast<int>(0U - static_cast<std::uint32_t>(PipeOwner(fd)));
+}
+
+static int SetPipeOwner(int fd, int owner) {
+    const int process = getpid_nid_postfix();
+    if (owner != 0 && owner != process && owner != -process) return Fail(GuestEsrch);
+    std::lock_guard lock(g_mutex);
+    PipeOwner(fd) = owner;
+    return 0;
+}
+
+int File::SetPipeProcessGroup(int fd, int group) {
+    if (group == std::numeric_limits<int>::min()) return Fail(GuestEsrch);
+    return SetPipeOwner(fd, -group);
 }
 
 namespace File {
@@ -641,6 +672,18 @@ int Ioctl(int fd, std::uint64_t request, void* argument) {
         if (!GuestCopyOut_nid_no_patch(argument, &type, sizeof(type))) return Fail(GuestEfault);
         return 0;
     }
+    if (*kind == Kind::Pipe && fd > 2) {
+        if (command == SetGroupRequest) {
+            int value = 0;
+            std::memcpy(&value, input.data(), sizeof(value));
+            return File::SetPipeProcessGroup(fd, value);
+        }
+        if (command == GetGroupRequest) {
+            const int value = File::PipeProcessGroup(fd);
+            if (!GuestCopyOut_nid_no_patch(argument, &value, sizeof(value))) return Fail(GuestEfault);
+            return 0;
+        }
+    }
     if (((command >> 8) & 0xff) == TerminalGroup) return Fail(GuestEnotty);
     if (*kind == Kind::Pipe && fd > 2 && (command == SetOwnerRequest || command == GetOwnerRequest)) {
         int value = 0;
@@ -683,7 +726,7 @@ void ShareDescriptor(int from, int to) {
     File::ShareArchivedFile(from, to);
     std::lock_guard lock(g_mutex);
     auto& source = Materialize(from);
-    if (source.pipe && !source.owner) source.owner = std::make_shared<int>(0);
+    if (!source.owner) source.owner = std::make_shared<int>(0);
     auto copy = source;
     copy.closeOnExec = false;
     g_entries[to] = std::move(copy);

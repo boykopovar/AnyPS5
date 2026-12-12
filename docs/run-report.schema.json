@@ -85,6 +85,7 @@
             "p99": { "type": "number", "minimum": 0, "maximum": 1000000000 }
           }
         },
+        "longestFrameMs": { "type": ["number", "null"], "minimum": 0, "maximum": 1000000000 },
         "recovered": { "type": "boolean" },
         "incomplete": { "type": "boolean" }
       },
