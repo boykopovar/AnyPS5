@@ -656,5 +656,43 @@ int main() {
         return true;
     });
 
+    passed &= run("clamped FMA, MAD, transcendentals, and min/max drop upstream NaN payload selects", [] {
+        for (const auto opcode : {IrOpcode::FPFma32, IrOpcode::FPMad32}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& fused = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired), &b.f32(b.unknown()), &b.f32(b.unknown())}));
+            b.keep(b.saturate(fused));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        for (const auto opcode : {IrOpcode::FPRecip32, IrOpcode::FPRecipIFlag32, IrOpcode::FPRecipSqrt32, IrOpcode::FPSin, IrOpcode::FPCos, IrOpcode::FPLog2}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& unary = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired)}));
+            b.keep(b.saturate(unary));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        for (const auto opcode : {IrOpcode::FPMin32, IrOpcode::FPMax32}) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& reduced = b.bits(b.emit(opcode, IrType::F32, {&b.f32(repaired), &b.f32(b.unknown())}));
+            b.keep(b.saturate(reduced));
+            b.eliminate();
+            if (repaired.Argument(0)->Opcode() == IrOpcode::NanPropagateF32) return false;
+        }
+        return true;
+    });
+
+    passed &= run("extracting a lane from a composite keeps payload tracking per lane", [] {
+        Builder b;
+        auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+        auto& packed = b.emit(IrOpcode::CompositeConstructU32x4, IrType::U32x4, {&repaired, &b.unknown(), &b.unknown(), &b.unknown()});
+        auto& extracted = b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&packed, &b.constant(0u)});
+        b.keep(b.saturate(extracted));
+        b.eliminate();
+        return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+    });
+
     return passed ? 0 : 1;
 }

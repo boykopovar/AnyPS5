@@ -1905,17 +1905,18 @@ std::uint32_t EmitMinMaxF32Value(SpirvEmitterState& state, std::uint32_t lhs, st
         const auto positive = Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), rhs, lhs);
         return Select(state, TypeF32(state), positive, rhs, lhs);
     }
-    const auto lhsClass = EmitClassifyF32(state, lhs);
-    const auto rhsClass = EmitClassifyF32(state, rhs);
-
-    const auto numericCond = Binary(state, maxValue ? spv::OpFOrdGreaterThanEqual : spv::OpFOrdLessThan, TypeBool(state), lhs, rhs);
-    const auto orderedBits = Select(state, TypeU32(state), numericCond, lhsClass.bits, rhsClass.bits);
-
-    const auto bothZero = Binary(state, spv::OpLogicalAnd, TypeBool(state), lhsClass.zero, rhsClass.zero);
-    const auto zeroBits = Binary(state, maxValue ? spv::OpBitwiseAnd : spv::OpBitwiseOr, TypeU32(state), lhsClass.bits, rhsClass.bits);
-    const auto numericBits = Select(state, TypeU32(state), bothZero, zeroBits, orderedBits);
-
-    const auto resultBits = Select(state, TypeU32(state), rhsClass.nan, lhsClass.bits, numericBits);
+    const auto u32 = TypeU32(state);
+    const auto boolean = TypeBool(state);
+    const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhs);
+    const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhs);
+    const auto numericCond = Binary(state, maxValue ? spv::OpFOrdGreaterThanEqual : spv::OpFOrdLessThan, boolean, lhs, rhs);
+    const auto orderedBits = Select(state, u32, numericCond, lhsBits, rhsBits);
+    const auto either = Binary(state, spv::OpBitwiseOr, u32, lhsBits, rhsBits);
+    const auto bothZero = EmitCompareU32Constant(state, spv::OpIEqual, EmitAndConstant(state, either, 0x7fffffffu), 0u);
+    const auto zeroBits = maxValue ? Binary(state, spv::OpBitwiseAnd, u32, lhsBits, rhsBits) : either;
+    const auto numericBits = Select(state, u32, bothZero, zeroBits, orderedBits);
+    const auto rhsNan = EmitCompareU32Constant(state, spv::OpUGreaterThan, EmitAndConstant(state, rhsBits, 0x7fffffffu), 0x7f800000u);
+    const auto resultBits = Select(state, u32, rhsNan, lhsBits, numericBits);
     return Unary(state, spv::OpBitcast, TypeF32(state), resultBits);
 }
 
@@ -2013,6 +2014,34 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineDot2F32F16Function(state);
     DefineIntegerFloat64Functions(state);
     DefineTranscendentalFunctions(state);
+    {
+        std::size_t totalInstructions = 0u;
+        bool hasBarrierOrWave = false;
+        for (const IrBlock* block : program.BlockOrder()) {
+            totalInstructions += block->Instructions().size();
+            if (!state.spannedWave || hasBarrierOrWave) continue;
+            for (const IrValue* inst : block->Instructions()) {
+                const auto op = inst->Opcode();
+                if (op == IrOpcode::Barrier || op == IrOpcode::ReadFirstLane || op == IrOpcode::ReadLane || op == IrOpcode::Ballot || op == IrOpcode::SwizzleU32 || SharedAccessOf(op) != SharedAccess::None) {
+                    hasBarrierOrWave = true;
+                    break;
+                }
+            }
+            if (!hasBarrierOrWave) {
+                for (const auto& info : program.Metadata().blockInfo) {
+                    if (info.terminator.kind == TerminatorKind::ConditionalBranch && (info.terminator.condition == BranchCondition::ExecZero || info.terminator.condition == BranchCondition::ExecNonZero || info.terminator.condition == BranchCondition::VccZero || info.terminator.condition == BranchCondition::VccNonZero)) {
+                        hasBarrierOrWave = true;
+                        break;
+                    }
+                }
+            }
+        }
+        state.nanRegionBudget = totalInstructions <= 8192u ? 64u : 0u;
+        const auto* wg = ShaderWorkgroupInputFor(state);
+        const bool singleWave = wg != nullptr && (state.splitWaves > 1u || std::max(wg->threadsNum[0], 1u) * std::max(wg->threadsNum[1], 1u) * std::max(wg->threadsNum[2], 1u) == 64u);
+        state.spannedUniformScalarBranches = state.spannedWave && singleWave && hasBarrierOrWave;
+        PlanSpannedUniformBranches(state);
+    }
     for (const IrBlock* block : program.BlockOrder()) {
         const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
             return inst->Opcode() == IrOpcode::SwizzleU32;
@@ -2067,6 +2096,23 @@ void EmitProgram(SpirvEmitterState& state) {
         auto& lane = half == 0u ? ctx : high;
         if (lane.scratchU32Variable != 0u) {
             state.module.AddFunction(spv::OpVariable, TypePointer(state, spv::StorageClassFunction, TypeU32(state)), lane.scratchU32Variable, spv::StorageClassFunction);
+        }
+    }
+    if (!HostSubgroupSingleLane(state) && state.subgroupLocalInvocationIdVariable != 0u) {
+        const auto invocation = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, TypeU32(state), invocation, state.subgroupLocalInvocationIdVariable);
+        state.cachedSubgroupLocalInvocationId = invocation;
+        if (state.spannedWave && !state.spannedAnySubgroup && state.subgroupIdVariable != 0u) {
+            const auto subgroup = state.module.AllocateId();
+            state.module.AddFunction(spv::OpLoad, TypeU32(state), subgroup, state.subgroupIdVariable);
+            state.cachedLocalInvocationIndex = EmitAddU32(state, EmitBinaryU32(state, spv::OpShiftLeftLogical, subgroup, ConstantU32(state, 5u)), invocation);
+            state.cachedSpannedLane = EmitBinaryU32(state, spv::OpBitwiseAnd, state.cachedLocalInvocationIndex, ConstantU32(state, 63u));
+            state.cachedSpannedHalf = EmitBinaryU32(state, spv::OpShiftRightLogical, state.cachedSpannedLane, ConstantU32(state, 5u));
+            if (MeshWindowInvocations(state) > 64u) {
+                const auto wave = EmitBinaryU32(state, spv::OpShiftRightLogical, state.cachedLocalInvocationIndex, ConstantU32(state, 6u));
+                state.cachedSpannedWaveBase2 = EmitBinaryU32(state, spv::OpShiftLeftLogical, wave, ConstantU32(state, 2u));
+                state.cachedSpannedWaveBase6 = EmitBinaryU32(state, spv::OpShiftLeftLogical, wave, ConstantU32(state, 6u));
+            }
         }
     }
     if (state.splitState) {
@@ -2199,6 +2245,12 @@ void EmitProgram(SpirvEmitterState& state) {
         EmitControlFlow(ctx, functionState, program);
     }
     state.module.AddFunction(spv::OpFunctionEnd);
+    state.cachedSubgroupLocalInvocationId = 0u;
+    state.cachedLocalInvocationIndex = 0u;
+    state.cachedSpannedLane = 0u;
+    state.cachedSpannedHalf = 0u;
+    state.cachedSpannedWaveBase2 = 0u;
+    state.cachedSpannedWaveBase6 = 0u;
     if (state.pixelGuestFunc != 0u) EmitPixelEntryPoint(state);
     if (state.program.Resources().stage == IrShaderStage::Mesh) {
         EmitMeshEntryPoint(state);

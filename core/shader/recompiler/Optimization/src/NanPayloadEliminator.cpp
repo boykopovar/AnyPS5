@@ -321,6 +321,7 @@ std::uint8_t propagatesNanMask(const IrValue& user, std::size_t operand, NanKind
             case IrOpcode::FPSin:
             case IrOpcode::FPCos:
             case IrOpcode::FPRecip32:
+            case IrOpcode::FPRecipIFlag32:
             case IrOpcode::FPRecipSqrt32:
                 return nanBit(NanKind::F32);
             case IrOpcode::BitwiseAnd32:
@@ -400,8 +401,10 @@ bool keepsNanPayloadDifferenceF32(IrOpcode opcode) {
         case IrOpcode::Identity: case IrOpcode::Phi: case IrOpcode::BitCastU32F32: case IrOpcode::BitCastF32U32:
         case IrOpcode::FPAbs32: case IrOpcode::FPNeg32: case IrOpcode::FPAdd32: case IrOpcode::FPSub32: case IrOpcode::FPMul32:
         case IrOpcode::FPFma32: case IrOpcode::FPMad32:
+        case IrOpcode::FPMin32: case IrOpcode::FPMax32: case IrOpcode::FPMinTri32: case IrOpcode::FPMaxTri32: case IrOpcode::FPMedTri32:
         case IrOpcode::FPFract32: case IrOpcode::FPFloor32: case IrOpcode::FPCeil32: case IrOpcode::FPTrunc32: case IrOpcode::FPRoundEven32:
-        case IrOpcode::FPSqrt: case IrOpcode::FPExp2:
+        case IrOpcode::FPRecip32: case IrOpcode::FPRecipIFlag32: case IrOpcode::FPRecipSqrt32:
+        case IrOpcode::FPSqrt: case IrOpcode::FPSin: case IrOpcode::FPCos: case IrOpcode::FPExp2: case IrOpcode::FPLog2:
         case IrOpcode::CompositeConstructU32x2: case IrOpcode::CompositeConstructU32x3: case IrOpcode::CompositeConstructU32x4: case IrOpcode::CompositeConstructF32x2:
             return true;
         default:
@@ -577,12 +580,37 @@ public:
         return tieSets.back();
     }
 
-    [[nodiscard]] std::vector<IrValue*> Removable(const std::vector<Candidate>& candidates, bool& exhausted) {
+    [[nodiscard]] std::vector<IrValue*> Removable(const IrProgram& program, const std::vector<Candidate>& candidates, bool& exhausted) {
         std::size_t remaining = 0;
         for (const Candidate& candidate : candidates) {
             if (sourceFlags.at(candidate.value->Id()) == 0u) ++remaining;
             sourceFlags.at(candidate.value->Id()) = candidate.flag;
         }
+        const auto isFloatSampleAddress = [&](const IrValue& address, std::size_t operand) {
+            if (!address.HasUses()) return false;
+            for (const IrUse& addrUse : address.OperandUses()) {
+                const IrValue* img = addrUse.user;
+                const IrOpcode iop = img->Opcode();
+                if (iop != IrOpcode::ImageSampleRaw && iop != IrOpcode::ImageGatherRaw && iop != IrOpcode::ImageQueryLod) return false;
+                const auto& mem = program.Resources().memoryInfo.at(img->Flags<MemoryFlags>().index);
+                if ((mem.imageSampleFlags & RdnaImageSampleFlagA16) != 0u) return false;
+                if ((mem.imageSampleFlags & RdnaImageSampleFlagOffset) != 0u && operand == 0u) return false;
+            }
+            return true;
+        };
+        const auto isLaneTransfer = [](const IrValue& user, std::size_t operand) {
+            switch (user.Opcode()) {
+                case IrOpcode::ReadFirstLane:
+                case IrOpcode::ReadLane:
+                case IrOpcode::DppMoveU32:
+                    return operand == 0u;
+                case IrOpcode::DppUpdateU32:
+                case IrOpcode::Permlane16U32:
+                    return operand == 0u || operand == 1u;
+                default:
+                    return false;
+            }
+        };
         std::size_t steps = 0;
         for (std::size_t iteration = 0; iteration < MaxIterations && remaining != 0u; ++iteration) {
             std::fill(states.begin(), states.end(), Difference::Equal);
@@ -606,11 +634,18 @@ public:
                         return {};
                     }
                     const IrValue* user = use.user;
-                    if (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode())) {
+                    if (user->Opcode() == IrOpcode::MakeImageAddress) {
+                        const auto argSt = stateOf(user->Argument(use.operand));
+                        if (argSt == Difference::NanPayloadF32 && isFloatSampleAddress(*user, use.operand)) continue;
+                        if (argSt != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
+                        continue;
+                    }
+                    const bool laneOp = isLaneTransfer(*user, use.operand);
+                    if (!laneOp && (user->Type() == IrType::Void || user->MayHaveSideEffects() || !pureOperation(user->Opcode()))) {
                         if (stateOf(user->Argument(use.operand)) != Difference::Equal) observed.push_back(user->Argument(use.operand)->Resolve());
                         continue;
                     }
-                    auto [state, cause] = sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user);
+                    auto [state, cause] = laneOp ? std::pair<Difference, NanCause>{stateOf(user->Argument(use.operand)), {}} : (sourceFlags.at(user->Id()) != 0u ? sourceTransfer(*user) : transfer(*user));
                     const Difference old = states.at(user->Id());
                     const Difference merged = join(old, state);
                     bool changed = merged != old;
@@ -1103,6 +1138,9 @@ private:
             }
             return {Difference::Arbitrary, single};
         }
+        if (worst == Difference::NanPayloadF32 && (opcode == IrOpcode::CompositeExtractU32x2 || opcode == IrOpcode::CompositeExtractU32x3 || opcode == IrOpcode::CompositeExtractU32x4)) {
+            return {Difference::NanPayloadF32, {}};
+        }
         if (worst == Difference::NanPayloadF32 && keepsNanPayloadDifferenceF32(opcode)) return {Difference::NanPayloadF32, single};
         return {Difference::Arbitrary, single};
     }
@@ -1295,7 +1333,7 @@ NanPayloadEliminationStats NanPayloadEliminator::Eliminate(IrProgram& program) c
             }
         }
         bool exhausted = false;
-        removable = analysis.Removable(candidates, exhausted);
+        removable = analysis.Removable(program, candidates, exhausted);
         if (exhausted) ++stats.budgetExhausted;
     } catch (const std::out_of_range&) {
         ++stats.budgetExhausted;

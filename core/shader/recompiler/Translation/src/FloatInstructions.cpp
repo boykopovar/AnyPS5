@@ -816,10 +816,11 @@ bool TranslationContext::floatBinary(const RdnaInstruction& inst, IrOpcode opcod
 
 bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opcode, bool accumulator, bool mix) {
     std::array<IrValue*, 3> args{};
+    const bool skipMixNanPayload = opcode == IrOpcode::FPFma32 && (nanFast || ExactF32Arithmetic());
     for (std::uint32_t index = 0u; index < args.size(); ++index) {
         const RdnaOperand& operand = accumulator && index == 2u ? accumulatorOperand(inst) : sourceAt(inst, index);
         const IrType type = IrOpcodeArgumentType(opcode, index);
-        args[index] = type == IrType::F32 && mix ? &readMixF32(operand).Value() : readOperand(operand, type);
+        args[index] = type == IrType::F32 && mix ? &readMixF32(operand, skipMixNanPayload).Value() : readOperand(operand, type);
     }
     const bool flushSeparateMad = opcode == IrOpcode::FPMad32 && (f32DenormalFlush & 2u) != 0u;
     IrValue* result = nullptr;
@@ -831,6 +832,14 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
     }
     if (opcode == IrOpcode::FPFma32) result = &flushTinyProduct(args[0], args[1], result, args[2]).Value();
     const bool f32Sources = !mix || !(sourceAt(inst, 0u).opSelHi || sourceAt(inst, 1u).opSelHi || (!accumulator && sourceAt(inst, 2u).opSelHi));
+    const auto mayBeNanF32 = [](const IrValue* value) {
+        const IrValue* resolved = value->Resolve();
+        if (resolved->HasImmediate()) return (resolved->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
+        if (resolved->Opcode() == IrOpcode::BitCastF32U32 && resolved->Argument(0)->Resolve()->HasImmediate()) {
+            return (resolved->Argument(0)->Resolve()->ImmediateU32() & 0x7fffffffu) > 0x7f800000u;
+        }
+        return true;
+    };
     if (opcode == IrOpcode::FPFma32 && !f32Sources && nanFast) {
         noteNan(ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {result}), *result, NanCheckWord);
     } else if (opcode == IrOpcode::FPFma32 && !f32Sources && !ExactF32Arithmetic()) {
@@ -839,13 +848,17 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
         IrValue& invalid = invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1]));
         result = &ir.BitCastF32(ir.Select(ir.LogicalAnd(nan, invalid), ir.Constant(0xffc00000u), bits));
     } else if (opcode == IrOpcode::FPMad32 && accumulator && (accumulatorOperand(inst).absolute || accumulatorOperand(inst).negate)) {
-        result = nanResultF32({args[0], args[1], args[2]}, result, &invalidProductF32(args[0], args[1], true));
+        IrValue* invalid = ExactF32Arithmetic() && !nanFast && mayBeNanF32(args[2]) && args[2] != args[0] && args[2] != args[1] ? &invalidProductF32(args[0], args[1], true) : nullptr;
+        result = nanResultF32({args[0], args[1], args[2]}, result, invalid);
     } else if (opcode == IrOpcode::FPFma32 || flushSeparateMad) {
         std::array<IrValue*, 3> sources = args;
-        for (std::uint32_t index = 0u; opcode == IrOpcode::FPFma32 && mix && index < (accumulator ? 2u : 3u); ++index) {
-            sources[index] = &mixNanSourceF32(sourceAt(inst, index), IrF32(*args[index])).Value();
+        if (ExactF32Arithmetic() && !nanFast) {
+            for (std::uint32_t index = 0u; opcode == IrOpcode::FPFma32 && mix && index < (accumulator ? 2u : 3u); ++index) {
+                sources[index] = &mixNanSourceF32(sourceAt(inst, index), IrF32(*args[index])).Value();
+            }
         }
-        result = nanResultF32({sources[0], sources[1], sources[2]}, result, &invalidProductF32(args[0], args[1]));
+        IrValue* invalid = ExactF32Arithmetic() && !nanFast && mayBeNanF32(sources[2]) && sources[2] != sources[0] && sources[2] != sources[1] ? &invalidProductF32(args[0], args[1]) : nullptr;
+        result = nanResultF32({sources[0], sources[1], sources[2]}, result, invalid);
     }
     RdnaOperand destination = inst.destination;
     if (opcode == IrOpcode::FPMad32 && destination.omod != 0u && !ieeeMode) {

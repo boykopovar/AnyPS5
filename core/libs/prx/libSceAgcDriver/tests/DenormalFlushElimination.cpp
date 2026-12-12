@@ -70,8 +70,8 @@ struct Builder {
         (void)emit(IrOpcode::ReferenceU32, IrType::Void, {&value});
     }
 
-    std::uint32_t eliminate() {
-        return DenormalFlushEliminator{}.Eliminate(program).removedFlushes;
+    std::uint32_t eliminate(bool float32FlushToZero = false) {
+        return DenormalFlushEliminator{}.Eliminate(program, float32FlushToZero).removedFlushes;
     }
 };
 
@@ -454,6 +454,32 @@ int main() {
         const auto masks = ExponentMasks(Recompiled(code));
         if (masks != 1u) std::fprintf(stderr, "  %zu f32 exponent masks, expected 1\n", masks);
         return masks == 1u;
+    });
+
+    passed &= run("hardware f32 flush-to-zero drops redundant flushes after add, sub, mul, fma and mad", [] {
+        for (const bool ftz : {false, true}) {
+            Builder b;
+            auto& x = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            auto& y = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            auto& z = b.emit(IrOpcode::BitCastF32U32, IrType::F32, {&b.unknown()});
+            const auto flushed = [&](IrOpcode opcode, std::initializer_list<IrValue*> args) -> IrValue& {
+                return b.flush(b.emit(IrOpcode::BitCastU32F32, IrType::U32, {&b.emit(opcode, IrType::F32, args)}));
+            };
+            IrValue* ops[] = {
+                &flushed(IrOpcode::FPAdd32, {&x, &y}),
+                &flushed(IrOpcode::FPSub32, {&x, &y}),
+                &flushed(IrOpcode::FPMul32, {&x, &y}),
+                &flushed(IrOpcode::FPFma32, {&x, &y, &z}),
+                &flushed(IrOpcode::FPMad32, {&x, &y, &z}),
+            };
+            for (auto* op : ops) b.keep(*op);
+            const auto removed = b.eliminate(ftz);
+            if (removed != (ftz ? 5u : 0u)) return false;
+            for (auto* op : ops) {
+                if (op->HasUses() == ftz) return false;
+            }
+        }
+        return true;
     });
 
     return passed ? 0 : 1;

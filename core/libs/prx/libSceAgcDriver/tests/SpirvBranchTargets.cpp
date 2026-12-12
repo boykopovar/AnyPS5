@@ -1,3 +1,4 @@
+#define SPV_ENABLE_UTILITY_CODE
 #include "Recompiler.hpp"
 #include "IntermediateRepresentation/IrBuilder.hpp"
 #include "SpirvBackend/SpirvEmitter.hpp"
@@ -318,6 +319,171 @@ void requireCrossRegionNan(bool conjunct, bool certified = false, bool unproved 
 }
 #endif
 
+void requireNanPropagateAndRegionBudget() {
+    IrProgram program;
+    program.SetWaveSize(32);
+    program.Resources().stage = IrShaderStage::Compute;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    program.BlockOrder().push_back(&block);
+    program.Metadata().blockInfo.emplace_back();
+    const auto constantU32 = [&](std::uint32_t word) {
+        auto& value = program.CreateValue(IrOpcode::Void, IrType::U32);
+        value.SetImmediateU32(word);
+        return &value;
+    };
+    const auto constantBool = [&](bool flag) {
+        auto& value = program.CreateValue(IrOpcode::Void, IrType::Bool);
+        value.SetImmediateBool(flag);
+        return &value;
+    };
+    const auto emit = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments) {
+        auto& value = program.CreateValue(opcode, type);
+        for (auto* argument : arguments) value.AddArgument(argument);
+        block.AppendInstruction(&value);
+        return &value;
+    };
+    MemoryInfo lds;
+    lds.kind = ResourceKind::Lds;
+    program.Resources().memoryInfo.push_back(lds);
+    auto* zero = constantU32(0u);
+    auto* lane = emit(IrOpcode::LaneId, IrType::U32, {});
+    auto* acc = emit(IrOpcode::BitCastF32U32, IrType::F32, {lane});
+    auto* mask = constantU32(4u);
+    auto* quiet = constantBool(false);
+    for (std::size_t i = 0; i < 20u; ++i) {
+        auto* next = emit(IrOpcode::FPAdd32, IrType::F32, {acc, acc});
+        acc = emit(IrOpcode::NanPropagateF32, IrType::F32, {next, mask, quiet, acc, next, acc});
+    }
+    auto* bits = emit(IrOpcode::BitCastU32F32, IrType::U32, {acc});
+    emit(IrOpcode::WriteSharedU32, IrType::Void, {zero, bits, constantBool(true)});
+    ShaderComputeInputInfo compute;
+    compute.threadsNum[0] = 32;
+    compute.threadsNum[1] = 1;
+    compute.threadsNum[2] = 1;
+    compute.hostSubgroupSize = 32;
+    compute.waveSize = 32;
+    compute.ldsSizeDwords = 1;
+    ShaderStageInputInfo inputs;
+    inputs.compute = &compute;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00403000u;
+    target.spirvVersion = 0x00010600u;
+    target.subgroupSize = 32;
+    const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
+    std::size_t functions = 0u;
+    std::size_t calls = 0u;
+    for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+        const auto opcode = words[cursor] & 0xffffu;
+        if (opcode == spv::OpFunction) ++functions;
+        if (opcode == spv::OpFunctionCall) ++calls;
+    }
+    require(functions == 1u && calls == 0u, "NanPropagateF32 should emit inline without helper call barriers");
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    std::string diagnostics;
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+    validator.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+        if (message != nullptr) diagnostics += std::string(message) + '\n';
+    });
+    require(validator.Validate(words.data(), words.size()), "inline NanPropagateF32 module failed SPIR-V validation:\n" + diagnostics);
+#endif
+}
+
+void requireRegionSourceFromEarlierRegion() {
+    IrProgram program;
+    program.SetWaveSize(32);
+    program.Resources().stage = IrShaderStage::Compute;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    program.BlockOrder().push_back(&block);
+    program.Metadata().blockInfo.emplace_back();
+    const auto constantU32 = [&](std::uint32_t word) {
+        auto& value = program.CreateValue(IrOpcode::Void, IrType::U32);
+        value.SetImmediateU32(word);
+        return &value;
+    };
+    const auto constantBool = [&](bool flag) {
+        auto& value = program.CreateValue(IrOpcode::Void, IrType::Bool);
+        value.SetImmediateBool(flag);
+        return &value;
+    };
+    const auto emit = [&](IrOpcode opcode, IrType type, std::initializer_list<IrValue*> arguments) {
+        auto& value = program.CreateValue(opcode, type);
+        for (auto* argument : arguments) value.AddArgument(argument);
+        block.AppendInstruction(&value);
+        return &value;
+    };
+    MemoryInfo lds;
+    lds.kind = ResourceKind::Lds;
+    program.Resources().memoryInfo.push_back(lds);
+    auto* zero = constantU32(0u);
+    auto* nan = constantU32(0x7fc12345u);
+    auto* lane = emit(IrOpcode::LaneId, IrType::U32, {});
+    const auto isNan = [&](IrValue* value) {
+        auto* magnitude = emit(IrOpcode::BitwiseAnd32, IrType::U32, {value, constantU32(0x7fffffffu)});
+        return emit(IrOpcode::UGreaterThan32, IrType::Bool, {magnitude, constantU32(0x7f800000u)});
+    };
+    const auto select = [&](IrValue* condition) { return emit(IrOpcode::SelectU32, IrType::U32, {condition, nan, zero}); };
+    auto* a = select(isNan(lane));
+    auto* b = select(isNan(a));
+    auto* magB = emit(IrOpcode::BitwiseAnd32, IrType::U32, {b, constantU32(0x7fffffffu)});
+    emit(IrOpcode::ControlNop, IrType::Void, {});
+    auto* c = select(emit(IrOpcode::UGreaterThan32, IrType::Bool, {magB, constantU32(0x7f800000u)}));
+    auto* d = select(isNan(c));
+    emit(IrOpcode::WriteSharedU32, IrType::Void, {zero, d, constantBool(true)});
+    ShaderComputeInputInfo compute;
+    compute.threadsNum[0] = 32;
+    compute.threadsNum[1] = 1;
+    compute.threadsNum[2] = 1;
+    compute.hostSubgroupSize = 32;
+    compute.waveSize = 32;
+    compute.ldsSizeDwords = 1;
+    ShaderStageInputInfo inputs;
+    inputs.compute = &compute;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00403000u;
+    target.spirvVersion = 0x00010600u;
+    target.subgroupSize = 32;
+    const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
+    std::unordered_set<std::uint32_t> defined;
+    for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+        const auto opcode = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        bool hasResult = false;
+        bool hasType = false;
+        spv::HasResultAndType(opcode, &hasResult, &hasType);
+        if (hasResult) defined.insert(words[cursor + (hasType ? 2u : 1u)]);
+    }
+    for (std::size_t cursor = 5; cursor < words.size(); cursor += words[cursor] >> 16u) {
+        const auto count = words[cursor] >> 16u;
+        const auto opcode = static_cast<spv::Op>(words[cursor] & 0xffffu);
+        if (opcode == spv::OpBitwiseAnd || opcode == spv::OpUGreaterThan || opcode == spv::OpSelect || opcode == spv::OpBitcast) {
+            for (std::size_t op = 3u; op < count; ++op) {
+                require(defined.contains(words[cursor + op]), "a NaN region source from an earlier region referenced an undefined SPIR-V id");
+            }
+        }
+    }
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+    std::string diagnostics;
+    spvtools::SpirvTools validator(SPV_ENV_VULKAN_1_3);
+    validator.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+        if (message != nullptr) diagnostics += std::string(message) + '\n';
+    });
+    require(validator.Validate(words.data(), words.size()), "cross-region NaN source module failed SPIR-V validation:\n" + diagnostics);
+#endif
+}
+
 }
 
 int main() {
@@ -327,6 +493,8 @@ int main() {
         requireUniformSampleSelection(SampleSelection::Arithmetic);
         requireUniformSampleSelection(SampleSelection::EntryLoop);
         requireUniformSampleSelection(SampleSelection::Loop);
+        requireNanPropagateAndRegionBudget();
+        requireRegionSourceFromEarlierRegion();
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};
         requireDistinctTargets("s_cbranch_scc0 to the next instruction", zeroOffsetBranch);
         constexpr std::array<std::uint32_t, 4> unalignedStore{0x7e020281u, 0xe0700000u, 0x80020100u, 0xbf810000u};
