@@ -5734,6 +5734,29 @@ void StorageTexture::reconcilePending() {
     BumpPendingSerial();
 }
 
+void StorageTexture::NoteWholeFillInGuest() {
+    {
+        auto& pending = Pending();
+        std::lock_guard lock(pending.mutex);
+        for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+            layerPending[layer] = false;
+            layerOriginal[layer] = false;
+            cancelStoredSave(layer);
+            forgetKeptAtUnwatch(layer);
+        }
+        releaseUnheldOriginal();
+        generationBaseline.clear();
+        std::fill(baselineDue.begin(), baselineDue.end(), false);
+        anyBaselineDue.store(false, std::memory_order_relaxed);
+        forgetUnwatchHash(0, trackedLayers);
+    }
+    reconcilePending();
+    releaseReadTraps(false);
+    const auto now = GuestMemory::CollectWritesUncached(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+    for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) layerGeneration[layer] = collectedLayerGeneration(layer, now, true);
+    refreshGeneration();
+}
+
 bool StorageTexture::Dirty() const {
     auto& pending = Pending();
     std::lock_guard lock(pending.mutex);
@@ -6810,6 +6833,21 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     return true;
 }
 #endif
+
+bool StorageTexture::SetReadTrappedForTest(bool value) {
+#if defined(__APPLE__) || defined(__linux__) || defined(_WIN32)
+    if (value) labelTrapsSet.store(true, std::memory_order_relaxed);
+    readTrapped.store(value, std::memory_order_release);
+    return readTrapped.load(std::memory_order_acquire);
+#else
+    static_cast<void>(value);
+    return false;
+#endif
+}
+
+bool StorageTexture::ReadTrappedForTest() const {
+    return readTrapped.load(std::memory_order_acquire);
+}
 
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
