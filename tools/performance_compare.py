@@ -120,7 +120,7 @@ def check_finite_json(record):
             raise ValueError("summary contains a non-finite JSON number")
 
 
-def load_summary(path, trace=None):
+def load_summary(path, trace=None, *, summary_line=None):
     selected = None
     count = 0
     try:
@@ -134,17 +134,23 @@ def load_summary(path, trace=None):
                         raise ValueError("summary must be an object")
                 except (ValueError, RecursionError) as error:
                     raise ValueError(f"{path}:{line_number}: {error}") from error
-                if trace is None or record.get("trace") == trace:
+                if summary_line is not None:
+                    matches = line_number == summary_line
+                else:
+                    matches = trace is None or record.get("trace") == trace
+                if matches:
                     count += 1
                     if count == 1:
                         selected = (line_number, record)
     except UnicodeDecodeError as error:
         raise ValueError(f"{path}: {error}") from error
     if count != 1:
+        if summary_line is not None:
+            raise ValueError(f"{path}:{summary_line}: expected a summary on this line")
         selection = f" matching trace {trace!r}" if trace is not None else ""
         raise ValueError(f"{path}: expected one summary{selection}, found {count}; "
                          "select a unique trace with --baseline-trace/--candidate-trace "
-                         "or provide a file containing one summary line")
+                         "or select a line with --baseline-line/--candidate-line")
     line_number, record = selected
     try:
         validate(record)
@@ -289,6 +295,21 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
+def positive_line_number(value):
+    line = int(value)
+    if line < 1:
+        raise argparse.ArgumentTypeError("line number must be a positive integer")
+    return line
+
+
+def add_summary_selectors(parser):
+    for side in ("baseline", "candidate"):
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(f"--{side}-trace", help=f"exact trace field to select in the {side} JSONL")
+        group.add_argument(f"--{side}-line", type=positive_line_number,
+                           help=f"one-based file line in the {side} JSONL, counting blank lines")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -299,12 +320,13 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path, help="Candidate summary JSONL file")
     parser.add_argument("--require-matching-context", action="store_true",
                         help="reject differences in recorded configuration, including optional machine/title metadata; scene identity is not checked")
-    parser.add_argument("--baseline-trace", help="Exact trace field to select in the baseline file")
-    parser.add_argument("--candidate-trace", help="Exact trace field to select in the candidate file")
+    add_summary_selectors(parser)
     parser.add_argument("--json", action="store_true", help="Write JSON instead of Markdown")
     args = parser.parse_args(argv)
     try:
-        report = compare(load_summary(args.baseline, args.baseline_trace), load_summary(args.candidate, args.candidate_trace))
+        baseline = load_summary(args.baseline, args.baseline_trace, summary_line=args.baseline_line)
+        candidate = load_summary(args.candidate, args.candidate_trace, summary_line=args.candidate_line)
+        report = compare(baseline, candidate)
         if args.require_matching_context and report["configuration_differences"]:
             raise ValueError("recorded configuration differs: " + ", ".join(report["configuration_differences"]))
         if args.json:

@@ -469,7 +469,22 @@ static void CheckSecureCharacterCapacities() {
             "suppressed character fields keep width and consume no capacity argument");
 }
 
+static void CheckPercentAtEnd() {
+    int value = -7;
+    int count = -7;
+    Require(swscanf_nid_postfix(u"%", u"%%%d", &value) == 0 && value == -7, "swscanf %% counts as a conversion before an input failure");
+    Require(swscanf_nid_postfix(u" %", u"%%%d", &value) == 0 && value == -7, "swscanf %% skips white space and counts as a conversion");
+    Require(swscanf_nid_postfix(u"", u"%5%%d", &value) == EOF, "swscanf %% with a width at end of input");
+    Require(swscanf_nid_postfix(u" ", u"%3%") == EOF, "swscanf %% with a width at end of white space");
+    for (const char16_t* format : {u"%5%%d", u"%*%%d", u"%l%%d", u"%*5%%d"}) {
+        value = -7;
+        Require(swscanf_nid_postfix(u"%5", format, &value) == 1 && value == 5, "swscanf %% with a width, * or length modifier");
+    }
+    Require(swscanf_nid_postfix(u"%", u"%%%n%d", &count, &value) == 0 && count == 1, "swscanf %n after %% before an input failure");
+}
+
 int main() {
+    CheckPercentAtEnd();
     CheckZeroCapacityCharacterFields();
     CheckSecureCharacterCapacities();
     CheckShortCharacterFields();
