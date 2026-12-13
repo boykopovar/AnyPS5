@@ -8,10 +8,13 @@
 #include FT_GASP_H
 #include FT_CID_H
 #include FT_SIZES_H
+#include FT_MODULE_H
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -63,6 +66,9 @@ void FinalizeFace(void* object) {
     SyncSizePointer_nid_no_patch(*face);
     if (face->rec.generic.finalizer) face->rec.generic.finalizer(&face->rec);
     face->finalized = true;
+    auto& faces = face->library->faces;
+    const auto entry = std::find_if(faces.begin(), faces.end(), [face](const auto& candidate) { return candidate.get() == face; });
+    if (entry != faces.end()) faces.erase(entry);
 }
 
 void PublishFace(GuestLibrary* library, std::unique_ptr<GuestFace> face, FT_Face host, GuestFaceRec** aface) {
@@ -116,11 +122,49 @@ void WriteBackOutline(GuestFace& face) {
     outline.flags = guest.flags;
 }
 
+static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const auto preserved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = preserved;
+    return ok;
+}
+
 static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = preserved;
     return ok;
+}
+
+void* GuestAlloc(FT_Memory memory, long size) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    return guest->alloc(guest, size);
+}
+
+void GuestFree(FT_Memory memory, void* block) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    guest->free(guest, block);
+}
+
+void* GuestRealloc(FT_Memory memory, long current, long size, void* block) {
+    auto* guest = static_cast<GuestMemoryRec*>(memory->user);
+    return guest->realloc(guest, current, size, block);
+}
+
+bool BindGuestStream(GuestStreamBridge& bridge, GuestStreamRec* guest) {
+    if (guest->size > std::numeric_limits<FT_ULong>::max() || guest->pos > std::numeric_limits<FT_ULong>::max()) return false;
+    if (!guest->read && !guest->base && guest->size != 0) {
+        throw std::runtime_error("FreeType: a guest stream with no read callback, a null base and a nonzero size is not implemented");
+    }
+    bridge.guest = guest;
+    bridge.host.base = guest->base;
+    bridge.host.size = static_cast<FT_ULong>(guest->size);
+    bridge.host.pos = static_cast<FT_ULong>(guest->pos);
+    bridge.host.descriptor.pointer = &bridge;
+    bridge.host.pathname.pointer = guest->pathname;
+    bridge.host.read = guest->read ? StreamRead : nullptr;
+    bridge.host.close = StreamClose;
+    return true;
 }
 
 }
@@ -134,14 +178,56 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
     if (error != 0) return error;
     std::unique_ptr<FT_LibraryRec_, decltype(&FT_Done_FreeType)> native(library->host, &FT_Done_FreeType);
     GuestLibrary* result = library.get();
-    if (!CopyGuestOut(alibrary, &result, sizeof(result))) return FT_Err_Invalid_Argument;
+    if (!RegisterCacheLibrary_nid_no_patch(result)) return FT_Err_Out_Of_Memory;
+    if (!CopyGuestOut(alibrary, &result, sizeof(result))) {
+        DestroyCacheManagers_nid_no_patch(result);
+        return FT_Err_Invalid_Argument;
+    }
     native.release();
     library.release();
     return 0;
 }
 
+int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
+    if (!memory || !alibrary) return FT_Err_Invalid_Argument;
+    GuestMemoryRec record{};
+    if (!CopyGuestIn(&record, memory, sizeof(record))) GuestFault_nid_no_patch("FT_New_Library");
+    if (!record.alloc || !record.free || !record.realloc) {
+        throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
+    }
+    auto library = std::make_unique<GuestLibrary>();
+    library->memory = std::make_unique<FT_MemoryRec_>(FT_MemoryRec_{memory, GuestAlloc, GuestFree, GuestRealloc});
+    const FT_Error error = FT_New_Library(library->memory.get(), &library->host);
+    if (error != 0) return error;
+    std::unique_ptr<FT_LibraryRec_, decltype(&FT_Done_Library)> native(library->host, &FT_Done_Library);
+    library->guestMemory = memory;
+    GuestLibrary* result = library.get();
+    if (!RegisterCacheLibrary_nid_no_patch(result)) return FT_Err_Out_Of_Memory;
+    if (!CopyGuestOut(alibrary, &result, sizeof(result))) {
+        DestroyCacheManagers_nid_no_patch(result);
+        return FT_Err_Invalid_Argument;
+    }
+    native.release();
+    library.release();
+    return 0;
+}
+
+int APS5_VABI FreeTypeReferenceLibrary_nid_no_patch(GuestLibrary* library) {
+    const FT_Error error = FT_Reference_Library(library ? library->host : nullptr);
+    if (error == 0) ++library->references;
+    return error;
+}
+
 int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
-    const FT_Error error = FT_Done_FreeType(library ? library->host : nullptr);
+    if (!library) return FT_Done_FreeType(nullptr);
+    if (library->references > 1) {
+        const FT_Error error = FT_Done_Library(library->host);
+        if (error == 0) --library->references;
+        return error;
+    }
+    if (library->guestMemory) NotImplemented_nid_no_patch("FT_Done_FreeType");
+    if (!DestroyCacheManagers_nid_no_patch(library)) return FT_Err_Invalid_Library_Handle;
+    const FT_Error error = FT_Done_FreeType(library->host);
     if (error == 0) delete library;
     return error;
 }
@@ -186,6 +272,9 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
 int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!args) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
+    GuestOpenArgs guestArgs{};
+    if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
+    args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & (FT_OPEN_DRIVER | FT_OPEN_PARAMS)) {
         throw std::runtime_error("FT_Open_Face: opening with a driver or parameters is not implemented");
@@ -197,25 +286,18 @@ int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArg
             throw std::runtime_error("FT_Open_Face: mixed stream and other source flags are not implemented");
         }
         if (!args->stream) return FT_Err_Invalid_Argument;
-        auto* guest = static_cast<GuestStreamRec*>(args->stream);
-        if (guest->size > std::numeric_limits<FT_ULong>::max() || guest->pos > std::numeric_limits<FT_ULong>::max()) {
+        face->stream = std::make_unique<GuestStreamBridge>();
+        if (!BindGuestStream(*face->stream, static_cast<GuestStreamRec*>(args->stream))) {
             throw std::runtime_error("FT_Open_Face: a guest stream outside the host FT_ULong range is not implemented");
         }
-        face->stream = std::make_unique<GuestStreamBridge>();
-        auto& bridge = *face->stream;
-        bridge.guest = guest;
-        bridge.host.base = guest->base;
-        bridge.host.size = static_cast<FT_ULong>(guest->size);
-        bridge.host.pos = static_cast<FT_ULong>(guest->pos);
-        bridge.host.descriptor.pointer = &bridge;
-        bridge.host.pathname.pointer = guest->pathname;
-        bridge.host.read = guest->read ? StreamRead : nullptr;
-        bridge.host.close = StreamClose;
         native.flags = FT_OPEN_STREAM;
-        native.stream = &bridge.host;
+        native.stream = &face->stream->host;
     } else if (args->flags & FT_OPEN_MEMORY) {
         if (args->memory_size < std::numeric_limits<FT_Long>::min() || args->memory_size > std::numeric_limits<FT_Long>::max()) {
             throw std::runtime_error("FT_Open_Face: a font buffer size outside the host FT_Long range is not implemented");
+        }
+        if (!args->memory_base && args->memory_size != 0) {
+            throw std::runtime_error("FT_Open_Face: a memory source with a null base and a nonzero size is not implemented");
         }
         native.flags = FT_OPEN_MEMORY;
         native.memory_base = args->memory_base;
@@ -250,7 +332,58 @@ int APS5_VABI FT_Attach_File_nid_postfix(GuestFaceRec* face, const char* filepat
     native.flags = FT_OPEN_MEMORY;
     native.memory_base = bytes.data();
     native.memory_size = static_cast<FT_Long>(bytes.size());
-    return FT_Attach_Stream(owner->host, &native);
+    const FT_Face host = owner->host;
+    const FT_Error error = FT_Attach_Stream(host, &native);
+    if (error == 0) {
+        face->face_flags = host->face_flags;
+        face->bbox = {host->bbox.xMin, host->bbox.yMin, host->bbox.xMax, host->bbox.yMax};
+        face->ascender = host->ascender;
+        face->descender = host->descender;
+    }
+    return error;
+}
+
+int APS5_VABI FreeTypeAttachStream_nid_no_patch(GuestFaceRec* face, const GuestOpenArgs* parameters) {
+    GuestFace* owner = FaceOf(face);
+    if (!owner) return FT_Attach_Stream(nullptr, nullptr);
+    if (!parameters) return FT_Attach_Stream(owner->host, nullptr);
+    GuestOpenArgs args{};
+    if (!CopyGuestIn(&args, parameters, sizeof(args))) GuestFault_nid_no_patch("FT_Attach_Stream");
+    const std::uint32_t mode = args.flags & (FT_OPEN_MEMORY | FT_OPEN_STREAM | FT_OPEN_PATHNAME);
+    auto* guestStream = static_cast<GuestStreamRec*>(args.stream);
+    if (mode != FT_OPEN_MEMORY && mode != FT_OPEN_PATHNAME && (mode != FT_OPEN_STREAM || !guestStream)) {
+        if ((args.flags & FT_OPEN_STREAM) && guestStream && guestStream->close) guestStream->close(guestStream);
+        return FT_Err_Invalid_Argument;
+    }
+    FT_Open_Args native{};
+    std::vector<unsigned char> bytes;
+    GuestStreamBridge bridge;
+    if (mode == FT_OPEN_MEMORY) {
+        if (args.memory_size < std::numeric_limits<FT_Long>::min() || args.memory_size > std::numeric_limits<FT_Long>::max()) {
+            NotImplemented_nid_no_patch("FT_Attach_Stream");
+        }
+        if (!args.memory_base && args.memory_size != 0) {
+            throw std::runtime_error("FT_Attach_Stream: a memory source with a null base and a nonzero size is not implemented");
+        }
+        native.flags = FT_OPEN_MEMORY;
+        native.memory_base = args.memory_base;
+        native.memory_size = static_cast<FT_Long>(args.memory_size);
+    } else if (mode == FT_OPEN_PATHNAME) {
+        if (!args.pathname) NotImplemented_nid_no_patch("FT_Attach_Stream");
+        if (!ReadFontFile(args.pathname, bytes)) return FT_Err_Cannot_Open_Resource;
+        if (bytes.empty()) return FT_Err_Cannot_Open_Stream;
+        if (bytes.size() > static_cast<std::size_t>(std::numeric_limits<FT_Long>::max())) NotImplemented_nid_no_patch("FT_Attach_Stream");
+        native.flags = FT_OPEN_MEMORY;
+        native.memory_base = bytes.data();
+        native.memory_size = static_cast<FT_Long>(bytes.size());
+    } else {
+        if (!BindGuestStream(bridge, guestStream)) NotImplemented_nid_no_patch("FT_Attach_Stream");
+        native.flags = FT_OPEN_STREAM;
+        native.stream = &bridge.host;
+    }
+    const FT_Error error = FT_Attach_Stream(owner->host, &native);
+    SyncFaceMetrics(*owner);
+    return error;
 }
 
 int APS5_VABI FT_Reference_Face_nid_postfix(GuestFaceRec* face) {
@@ -260,9 +393,7 @@ int APS5_VABI FT_Reference_Face_nid_postfix(GuestFaceRec* face) {
 
 int APS5_VABI FT_Done_Face_nid_postfix(GuestFaceRec* face) {
     GuestFace* owner = FaceOf(face);
-    const FT_Error error = FT_Done_Face(owner ? owner->host : nullptr);
-    if (error == 0 && owner->finalized) owner->library->faces.remove_if([owner](const auto& entry) { return entry.get() == owner; });
-    return error;
+    return FT_Done_Face(owner ? owner->host : nullptr);
 }
 
 int APS5_VABI FT_New_Size_nid_postfix(GuestFaceRec* face, GuestSizeRec** asize) {
@@ -273,7 +404,8 @@ int APS5_VABI FT_New_Size_nid_postfix(GuestFaceRec* face, GuestSizeRec** asize) 
         return FT_New_Size(hostFace, asize ? &unused : nullptr);
     }
     const bool activates = asize == &owner->rec.size;
-    *asize = nullptr;
+    GuestSizeRec* nullSize = nullptr;
+    if (!CopyGuestOut(asize, &nullSize, sizeof(nullSize))) return FT_Err_Invalid_Argument;
     if (activates) hostFace->size = nullptr;
     try {
         owner->sizes.emplace_back();
@@ -292,20 +424,30 @@ int APS5_VABI FT_New_Size_nid_postfix(GuestFaceRec* face, GuestSizeRec** asize) 
     entry->host = host;
     SyncSizeRecord_nid_no_patch(*owner, entry->rec, host);
     host->generic = {&entry->rec, FinalizeSize};
-    *asize = &entry->rec;
+    GuestSizeRec* created = &entry->rec;
+    if (!CopyGuestOut(asize, &created, sizeof(created))) {
+        FT_Done_Size(host);
+        owner->sizes.erase(entry);
+        SyncSizePointer_nid_no_patch(*owner);
+        return FT_Err_Invalid_Argument;
+    }
     SyncSizePointer_nid_no_patch(*owner);
     return 0;
 }
 
 int APS5_VABI FT_Activate_Size_nid_postfix(GuestSizeRec* size) {
-    FT_Size host = size ? static_cast<FT_Size>(size->internal) : nullptr;
+    GuestSizeRec guestSize{};
+    if (size && !CopyGuestIn(&guestSize, size, sizeof(guestSize))) return FT_Err_Invalid_Size_Handle;
+    FT_Size host = size ? static_cast<FT_Size>(guestSize.internal) : nullptr;
     const FT_Error error = FT_Activate_Size(host);
     if (error == 0) SyncSize(*static_cast<GuestFace*>(host->face->generic.data));
     return error;
 }
 
 int APS5_VABI FT_Done_Size_nid_postfix(GuestSizeRec* size) {
-    FT_Size host = size ? static_cast<FT_Size>(size->internal) : nullptr;
+    GuestSizeRec guestSize{};
+    if (size && !CopyGuestIn(&guestSize, size, sizeof(guestSize))) return FT_Err_Invalid_Size_Handle;
+    FT_Size host = size ? static_cast<FT_Size>(guestSize.internal) : nullptr;
     auto* owner = host && host->face ? static_cast<GuestFace*>(host->face->generic.data) : nullptr;
     const FT_Error error = FT_Done_Size(host);
     if (error != 0) return error;
@@ -505,6 +647,10 @@ std::uint64_t APS5_VABI FT_Get_Next_Char_nid_postfix(GuestFaceRec* face, std::ui
 void APS5_VABI FT_Set_Transform_nid_postfix(GuestFaceRec* face, const GuestMatrix* matrix, const GuestVector* delta) {
     GuestFace* owner = FaceOf(face);
     if (!owner) return;
+    GuestMatrix guestMatrix{};
+    GuestVector guestDelta{};
+    if (matrix && !CopyGuestIn(&guestMatrix, matrix, sizeof(guestMatrix))) return;
+    if (delta && !CopyGuestIn(&guestDelta, delta, sizeof(guestDelta))) return;
     const auto component = [](std::int64_t value) {
         if (value < std::numeric_limits<FT_Long>::min() || value > std::numeric_limits<FT_Long>::max()) {
             throw std::runtime_error("FT_Set_Transform: a component outside the host FT_Long range is not implemented");
@@ -513,8 +659,8 @@ void APS5_VABI FT_Set_Transform_nid_postfix(GuestFaceRec* face, const GuestMatri
     };
     FT_Matrix nativeMatrix{};
     FT_Vector nativeDelta{};
-    if (matrix) nativeMatrix = {component(matrix->xx), component(matrix->xy), component(matrix->yx), component(matrix->yy)};
-    if (delta) nativeDelta = {component(delta->x), component(delta->y)};
+    if (matrix) nativeMatrix = {component(guestMatrix.xx), component(guestMatrix.xy), component(guestMatrix.yx), component(guestMatrix.yy)};
+    if (delta) nativeDelta = {component(guestDelta.x), component(guestDelta.y)};
     FT_Set_Transform(owner->host, matrix ? &nativeMatrix : nullptr, delta ? &nativeDelta : nullptr);
 }
 

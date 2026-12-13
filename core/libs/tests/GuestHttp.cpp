@@ -178,6 +178,32 @@ static void CheckUriParseAsMeasured() {
     }
 }
 
+static void CheckUriParseSmallPoolAsMeasured() {
+    constexpr int outOfMemory = static_cast<int>(0x80431022);
+    constexpr unsigned char fill = 0xA5;
+    struct SmallPoolCase {
+        std::size_t prepare;
+        int written;
+    };
+    constexpr SmallPoolCase cases[] = {{16, 16}, {8, 5}, {1, 0}, {0, 0}};
+    for (const bool withRequire : {true, false}) {
+        for (const auto& row : cases) {
+            unsigned char area[512];
+            std::memset(area, fill, sizeof(area));
+            unsigned char* const pool = area + 64;
+            SceHttpUriElement element{};
+            std::size_t required = 0xAAAA;
+            Require(sceHttpUriParse(&element, "http://user@host:81/p?q#f", pool, withRequire ? &required : nullptr, row.prepare) == outOfMemory);
+            Require(!withRequire || required == 0xAAAA);
+            int changed = 0;
+            for (std::size_t i = 0; i < row.prepare; ++i) changed += pool[i] != fill;
+            Require(changed == row.written);
+            for (std::size_t i = 0; i < 64; ++i) Require(area[i] == fill);
+            for (std::size_t i = 64 + row.prepare; i < sizeof(area); ++i) Require(area[i] == fill);
+        }
+    }
+}
+
 struct UriMergeCase {
     const char* base;
     const char* relative;
@@ -251,8 +277,9 @@ static void CheckUriEscapeBytes() {
         std::size_t required = 0;
         Require(sceHttpUriEscape(nullptr, &required, 0, input) == 0 && required == size);
         char output[5] = {'Z', 'Z', 'Z', 'Z', 'Z'};
-        Require(sceHttpUriEscape(output, &required, size - 1, input) == static_cast<int>(0x80431022));
-        for (char byte : output) Require(byte == 'Z');
+        required = 77;
+        Require(sceHttpUriEscape(output, &required, size - 1, input) == static_cast<int>(0x80431022) && required == 77);
+        Require(output[size - 1] == 'Z' && output[4] == 'Z' && (size != 2 || output[0] == input[0]));
         Require(sceHttpUriEscape(output, &required, size, input) == 0 && required == size);
         Require(Equal(output, expected) && output[size] == 'Z');
     }
@@ -562,6 +589,7 @@ int main(int argc, char** argv) {
     Require(sceHttpUriParse(nullptr, "http://[::1/", nullptr, &required, 0) == invalidUrl);
     Require(sceHttpUriParse(nullptr, "http://host:80?q", nullptr, &required, 0) == invalidUrl);
     CheckUriParseAsMeasured();
+    CheckUriParseSmallPoolAsMeasured();
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), nullptr, buildAll) == invalidUrl);
     Require(sceHttpUriBuild(nullptr, nullptr, 0, &element, buildAll) == invalidValue);
 
@@ -596,6 +624,18 @@ int main(int argc, char** argv) {
     Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), "a b/~\xC3\xA9") == 0);
     Require(Equal(escaped, "a%20b%2F~%C3%A9"));
     Require(sceHttpUriEscape(escaped, nullptr, sizeof(escaped), nullptr) == invalidValue);
+    std::memset(escaped, 'Z', sizeof(escaped));
+    required = 123;
+    Require(sceHttpUriEscape(escaped, &required, 4, "hello world") == outOfMemory && required == 123);
+    Require(std::memcmp(escaped, "hellZ", 5) == 0);
+    const char* const partial[] = {"", "a", "a", "a", "a%20", "a%20b"};
+    for (std::size_t prepare = 0; prepare < 6; ++prepare) {
+        std::memset(escaped, 'Z', sizeof(escaped));
+        required = 123;
+        Require(sceHttpUriEscape(escaped, &required, prepare, "a b") == outOfMemory && required == 123);
+        const std::size_t length = std::strlen(partial[prepare]);
+        Require(std::memcmp(escaped, partial[prepare], length) == 0 && escaped[length] == 'Z');
+    }
     const std::string previousCtype = std::setlocale(LC_CTYPE, nullptr);
     Require(std::setlocale(LC_CTYPE, "C") != nullptr);
     CheckUriEscapeBytes();

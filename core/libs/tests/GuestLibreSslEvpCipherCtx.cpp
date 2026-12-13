@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -11,6 +12,7 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -151,13 +153,22 @@ template<typename TAction> static void RequireThrows(TAction action, std::source
     Require(false, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
 static void TestInit() {
     unsigned char memory[ContextBytes + 16];
     std::memset(memory, 0xAA, sizeof(memory));
     EVP_CIPHER_CTX_init_nid_postfix(Context(memory));
     for (std::size_t index = 0; index < ContextBytes; ++index) Require(memory[index] == 0);
     for (std::size_t index = ContextBytes; index < sizeof(memory); ++index) Require(memory[index] == 0xAA);
-    RequireThrows([] { EVP_CIPHER_CTX_init_nid_postfix(nullptr); });
+    RequireFault([] { EVP_CIPHER_CTX_init_nid_postfix(nullptr); }, "EVP_CIPHER_CTX_init_nid_postfix");
 }
 
 static void TestNew() {
@@ -186,7 +197,7 @@ static void TestSetPadding() {
     for (std::size_t index = 0; index < ContextBytes; ++index) {
         if (index < FlagsOffset || index >= FlagsOffset + 8) Require(context[index] == 0);
     }
-    RequireThrows([] { EVP_CIPHER_CTX_set_padding_nid_postfix(nullptr, 0); });
+    RequireFault([] { EVP_CIPHER_CTX_set_padding_nid_postfix(nullptr, 0); }, "EVP_CIPHER_CTX_set_padding_nid_postfix");
 }
 
 static int APS5_VABI RecordCleanup(unsigned char* context) {
@@ -258,7 +269,7 @@ static void TestCleanup() {
     PrepareContext(context, &cipher, data);
     RequireThrows([&] { EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)); });
     free_nid_postfix(data);
-    RequireThrows([] { EVP_CIPHER_CTX_cleanup_nid_postfix(nullptr); });
+    RequireFault([] { EVP_CIPHER_CTX_cleanup_nid_postfix(nullptr); }, "EVP_CIPHER_CTX_cleanup_nid_postfix");
 }
 
 static void TestFree() {
@@ -294,7 +305,7 @@ static void TestCtrl() {
     }
     Require(calls.controls == 5 && calls.controlContext == context && calls.controlType == 0x11);
     Require(calls.controlArg == -3 && calls.controlPointer == &value);
-    RequireThrows([&] { EVP_CIPHER_CTX_ctrl_nid_postfix(nullptr, 0, 0, &value); });
+    RequireFault([&] { EVP_CIPHER_CTX_ctrl_nid_postfix(nullptr, 0, 0, &value); }, "EVP_CIPHER_CTX_ctrl_nid_postfix");
 }
 
 using Update = int (APS5_VABI*)(LibreSslEvpCipherCtx*, unsigned char*, int*, const unsigned char*, int);
@@ -737,7 +748,7 @@ static void TestInitFields() {
     Require(EVP_EncryptInit_ex_nid_postfix(Context(context), EvpCipher(&cipher), nullptr, nullptr, nullptr) == 0);
     Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
     Require(EVP_EncryptInit_ex_nid_postfix(Context(context), nullptr, nullptr, XorKey, nullptr) == 0);
-    RequireThrows([] { EVP_CipherInit_ex_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr, 1); });
+    RequireFault([] { EVP_CipherInit_ex_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr, 1); }, "EVP_CipherInit_ex_nid_postfix");
 }
 
 static void TestStreamCipher() {
@@ -863,6 +874,20 @@ static void RequireThreeForms(const Cipher* cipher, const Bytes& key, const Byte
     Require(Process(context, EVP_EncryptUpdate_nid_postfix, EVP_EncryptFinal_ex_nid_postfix, plain, 5, output) == 1);
     Require(output == encrypted);
     Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+}
+
+static void TestNullContextFaults() {
+    unsigned char out[32] = {};
+    const unsigned char in[16] = {};
+    int length = 0;
+    RequireFault([&] { EVP_EncryptInit_ex_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr); }, "EVP_CipherInit_ex_nid_postfix");
+    RequireFault([&] { EVP_DecryptInit_ex_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr); }, "EVP_CipherInit_ex_nid_postfix");
+    RequireFault([&] { EVP_CipherUpdate_nid_postfix(nullptr, out, &length, in, 16); }, "EVP_CipherUpdate_nid_postfix");
+    RequireFault([&] { EVP_EncryptUpdate_nid_postfix(nullptr, out, &length, in, 16); }, "EVP_EncryptUpdate_nid_postfix");
+    RequireFault([&] { EVP_DecryptUpdate_nid_postfix(nullptr, out, &length, in, 16); }, "EVP_DecryptUpdate_nid_postfix");
+    RequireFault([&] { EVP_CipherFinal_ex_nid_postfix(nullptr, out, &length); }, "EVP_CipherFinal_ex_nid_postfix");
+    RequireFault([&] { EVP_EncryptFinal_ex_nid_postfix(nullptr, out, &length); }, "EVP_EncryptFinal_ex_nid_postfix");
+    RequireFault([&] { EVP_DecryptFinal_ex_nid_postfix(nullptr, out, &length); }, "EVP_DecryptFinal_ex_nid_postfix");
 }
 
 static void TestAesCbc() {
@@ -1472,7 +1497,26 @@ template<typename TCall> static void RejectsPreservingErrno(TCall call, std::sou
     Require(rejected, location);
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestGuestPointers() {
+    const ScopedHostWriteHook hostWriteHook;
     const auto* cbc = EvpCipher(EVP_aes_128_cbc_nid_postfix());
     const auto key = Hex(Sp80038aKey128);
     const auto iv = Hex("000102030405060708090a0b0c0d0e0f");
@@ -1483,9 +1527,15 @@ static void TestGuestPointers() {
     int outl = 0x1234;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_init_nid_postfix(unmapped); });
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_set_padding_nid_postfix(unmapped, 0); });
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_cleanup_nid_postfix(unmapped); });
+    Require(g_expectedHostWriteHits == 1);
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_ctrl_nid_postfix(unmapped, 0, 0, nullptr); });
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CipherInit_ex_nid_postfix(unmapped, cbc, nullptr, key.data(), iv.data(), 1); });
+    Require(g_expectedHostWriteHits == 1);
     RejectsPreservingErrno([&] { EVP_CipherUpdate_nid_postfix(unmapped, out, &outl, key.data(), 16); });
     RejectsPreservingErrno([&] { EVP_CipherFinal_ex_nid_postfix(unmapped, out, &outl); });
     Require(outl == 0x1234);
@@ -1497,6 +1547,16 @@ static void TestGuestPointers() {
     Require(Load<const void*>(context, CipherOffset) == cbc);
     unsigned char zeroIv[16] {};
     Require(std::memcmp(context + OivOffset, zeroIv, sizeof(zeroIv)) == 0 && std::memcmp(context + IvOffset, zeroIv, sizeof(zeroIv)) == 0);
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(context);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+    Require(errno == EBUSY && g_expectedHostWriteHits == 2);
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    Require(EVP_CipherInit_ex_nid_postfix(Context(context), cbc, nullptr, key.data(), iv.data(), 1) == 1);
+    Require(errno == EBUSY && g_expectedHostWriteHits == 1);
     Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
 
 #ifdef _WIN32
@@ -1522,8 +1582,14 @@ static void TestGuestPointers() {
 #endif
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_init_nid_postfix(Context(readOnly)); });
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_set_padding_nid_postfix(Context(readOnly), 0); });
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_cleanup_nid_postfix(Context(readOnly)); });
+    Require(g_expectedHostWriteHits == 1);
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CipherInit_ex_nid_postfix(Context(readOnly), cbc, nullptr, key.data(), iv.data(), 0); });
+    Require(g_expectedHostWriteHits == 1);
     Require(std::memcmp(snapshot, readOnly, sizeof(snapshot)) == 0);
 #ifdef _WIN32
     Require(VirtualProtect(page, pageSize, PAGE_READWRITE, &previous) != 0);
@@ -1559,6 +1625,7 @@ int main() {
     TestStreamCipher();
     TestCustomCipher();
     TestUpdateArguments();
+    TestNullContextFaults();
     TestAesCbc();
     TestAesCfb8();
     TestAesCtr();

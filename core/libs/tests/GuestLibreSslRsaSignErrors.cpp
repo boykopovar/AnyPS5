@@ -8,6 +8,8 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -24,6 +26,8 @@ constexpr std::uint64_t Sentinel = (8u << 24) | (0xfffu << 12) | 123u;
 int CallbackResult = 0;
 int CallbackReason = 0;
 int CallbackCalls = 0;
+bool RecordInput = false;
+std::vector<unsigned char> Input;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -54,7 +58,9 @@ int APS5_VABI PrivateEncrypt(int length, const unsigned char* from, unsigned cha
     ++CallbackCalls;
     Require(padding == 1);
     Require(length > 0 && from != nullptr);
-    if (length == 51) {
+    if (RecordInput) {
+        Input.assign(from, from + length);
+    } else if (length == 51) {
         const unsigned char header[] {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20};
         Require(std::memcmp(from, header, sizeof(header)) == 0);
         for (int index = sizeof(header); index < length; ++index) Require(from[index] == 0);
@@ -157,21 +163,116 @@ void TestCustomSign(LibreSslRsa& rsa) {
     rsa.flags = 0;
 }
 
-void TestUnsupported(LibreSslRsa& rsa) {
-    unsigned char signature[128];
-    std::memset(signature, 0xa5, sizeof(signature));
-    unsigned int written = UntouchedLength;
-    SeedError();
-    bool threw = false;
-    try {
-        RSA_sign_nid_postfix(1, nullptr, 0, signature, &written, &rsa);
-    } catch (const std::exception&) {
-        threw = true;
+std::vector<unsigned char> Der(unsigned char tag, const std::vector<unsigned char>& content) {
+    std::vector<unsigned char> encoded {tag};
+    if (content.size() < 0x80) {
+        encoded.push_back(static_cast<unsigned char>(content.size()));
+    } else {
+        encoded.insert(encoded.end(), {0x81, static_cast<unsigned char>(content.size())});
     }
-    Require(threw);
-    Require(written == UntouchedLength);
-    for (auto byte : signature) Require(byte == 0xa5);
+    encoded.insert(encoded.end(), content.begin(), content.end());
+    return encoded;
+}
+
+std::vector<unsigned char> DigestInfo(const std::vector<unsigned char>& object, const std::vector<unsigned char>* digest) {
+    auto algorithm = Der(0x06, object);
+    algorithm.insert(algorithm.end(), {0x05, 0x00});
+    auto content = Der(0x30, algorithm);
+    if (digest) {
+        const auto field = Der(0x04, *digest);
+        content.insert(content.end(), field.begin(), field.end());
+    }
+    return Der(0x30, content);
+}
+
+void RequireSigned(LibreSslRsa& rsa, int type, const unsigned char* digest, unsigned int length, const std::vector<unsigned char>& expected) {
+    std::array<unsigned char, 256> signature;
+    signature.fill(0xa5);
+    unsigned int written = UntouchedLength;
+    CallbackResult = 64;
+    CallbackReason = 0;
+    CallbackCalls = 0;
+    RecordInput = true;
+    SeedError();
+    Require(RSA_sign_nid_postfix(type, digest, length, signature.data(), &written, &rsa) == 1);
+    RecordInput = false;
+    Require(CallbackCalls == 1 && written == 64 && signature[0] == 0x42);
+    Require(Input == expected);
     CheckErrors(0);
+}
+
+void RequireRefused(LibreSslRsa& rsa, int type, unsigned int length, int reason, bool objectError = false) {
+    std::array<unsigned char, 256> signature;
+    signature.fill(0xa5);
+    unsigned int written = UntouchedLength;
+    CallbackCalls = 0;
+    SeedError();
+    Require(RSA_sign_nid_postfix(type, nullptr, length, signature.data(), &written, &rsa) == 0);
+    Require(written == UntouchedLength && CallbackCalls == 0);
+    Require(std::all_of(signature.begin(), signature.end(), [](auto byte) { return byte == 0xa5; }));
+    CheckErrors(reason, objectError);
+}
+
+void RequireFault(LibreSslRsa& rsa, int type, unsigned int length) {
+    std::array<unsigned char, 256> signature;
+    signature.fill(0xa5);
+    unsigned int written = UntouchedLength;
+    CallbackCalls = 0;
+    SeedError();
+    bool faulted = false;
+    try {
+        RSA_sign_nid_postfix(type, nullptr, length, signature.data(), &written, &rsa);
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        faulted = message.starts_with("RSA_sign_nid_postfix") && message.find("faults on") != std::string::npos;
+    }
+    Require(faulted);
+    Require(written == UntouchedLength && CallbackCalls == 0);
+    Require(std::all_of(signature.begin(), signature.end(), [](auto byte) { return byte == 0xa5; }));
+    CheckErrors(0);
+}
+
+void TestAnyObject(LibreSslRsa& rsa) {
+    const std::vector<unsigned char> digest(32, 0x5c);
+    RequireSigned(rsa, 1, digest.data(), 32, DigestInfo({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d}, &digest));
+    const std::vector<unsigned char> shortDigest(20, 0x3c);
+    RequireSigned(rsa, 6, shortDigest.data(), 20, DigestInfo({0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01}, &shortDigest));
+    RequireRefused(rsa, 102, 32, 117, true);
+    RequireRefused(rsa, 956, 32, 117);
+    RequireRefused(rsa, 33, 32, 116);
+    const std::string arcs = "1.3.6.1.4.1.55555";
+    std::string text = arcs;
+    std::vector<unsigned char> object {0x2b, 0x06, 0x01, 0x04, 0x01, 0x83, 0xb2, 0x03};
+    for (int arc = 0; arc < 125; ++arc) {
+        text += ".7";
+        object.push_back(0x07);
+    }
+    const int nid = OBJ_create_nid_postfix(text.c_str(), "rsaSignLong", "RSA sign long object");
+    Require(nid >= 956);
+    std::uint64_t words[32];
+    std::fill(std::begin(words), std::end(words), UINT64_MAX);
+    TestBignum modulus {words, 32, 32, 0, 2};
+    auto* const previous = rsa.n;
+    rsa.n = &modulus;
+    RequireSigned(rsa, nid, digest.data(), 32, DigestInfo(object, &digest));
+    RequireRefused(rsa, nid + 1, 32, 117, true);
+    RequireRefused(rsa, -5, 32, 117, true);
+    rsa.n = previous;
+    OBJ_cleanup_nid_postfix();
+    RequireRefused(rsa, nid, 32, 117);
+}
+
+void TestDigestLength(LibreSslRsa& rsa) {
+    const std::vector<unsigned char> sha256 {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
+    RequireSigned(rsa, 672, nullptr, UINT32_MAX, DigestInfo(sha256, nullptr));
+    for (unsigned int length : {UINT32_MAX - 1, UINT32_MAX - 2, 0x80000000u, 0x7fffffffu, 0x7fffffffu - 26}) RequireFault(rsa, 672, length);
+    RequireRefused(rsa, 672, 0x7fffffffu - 27, 112);
+    RequireRefused(rsa, 672, 0x7fffffffu - 100, 112);
+    RequireRefused(rsa, 114, UINT32_MAX, 131);
+    static_cast<TestBignum*>(rsa.n)->top = 1;
+    for (unsigned int length : {UINT32_MAX, UINT32_MAX - 1, UINT32_MAX - 2}) RequireRefused(rsa, 672, length, 112);
+    RequireFault(rsa, 672, 0x80000000u);
+    static_cast<TestBignum*>(rsa.n)->top = 8;
 }
 
 } // namespace
@@ -195,5 +296,6 @@ int main(int argc, char** argv) {
     TestEarlyFailures(rsa);
     TestPrivateEncrypt(rsa);
     TestCustomSign(rsa);
-    TestUnsupported(rsa);
+    TestAnyObject(rsa);
+    TestDigestLength(rsa);
 }
