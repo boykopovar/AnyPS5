@@ -718,7 +718,6 @@ int APS5_VABI sceIcuLegacyUnknown_KIthnNHYOFc_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_KKuSC7kIBKM_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix();
 int APS5_VABI _ZN6icu_687UVector5sortiER10UErrorCode_nid_postfix();
-int APS5_VABI ucln_registerCleanup_nid_postfix();
 std::uint16_t APS5_VABI ucnv_countStandards_nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC1ERKNS_13UnicodeStringER11UParseErrorR10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6817CharacterIterator12firstPostIncEv_nid_postfix();
@@ -982,7 +981,6 @@ int APS5_VABI _ZN6icu_6814ResourceBundle15getWithFallbackEPKcR10UErrorCode_nid_p
 int APS5_VABI _ZNK6icu_6816LocaleKeyFactory12handleCreateERKNS_6LocaleEiPKNS_10ICUServiceER10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_T0Ky0xdCxAo_nid_no_patch();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKDs_nid_postfix();
-int APS5_VABI ucln_cleanupOne_nid_postfix();
 int APS5_VABI _ZN6icu_6811LocaleBased12setLocaleIDsERKNS_6LocaleES3__nid_postfix();
 int APS5_VABI _ZN6icu_6828FilteredBreakIteratorBuilderD2Ev_nid_postfix();
 int APS5_VABI ucnv_setSubstString_nid_postfix();
