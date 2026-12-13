@@ -620,6 +620,22 @@ void SetPipelineInputsReadLimitForTest(std::size_t bytes) {
     readHoldLimit.store(bytes, std::memory_order_relaxed);
 }
 
+std::size_t PipelineInputsReadHoldLimit() {
+    return readHoldLimit.load(std::memory_order_relaxed);
+}
+
+std::size_t PipelineInputMetadataHeldBytes(const PipelineInputRequest& request) {
+    return RecordBookkeepingBytes + heldRequestBytes(request) - request.request.size();
+}
+
+std::size_t PipelineInputMetadataHeldBytes(const PipelineInputCompute&) {
+    return RecordBookkeepingBytes;
+}
+
+std::size_t PipelineInputMetadataHeldBytes(const PipelineInputGraphics& graphics) {
+    return RecordBookkeepingBytes + heldGraphicsBytes(graphics);
+}
+
 std::vector<std::byte> EncodePipelineInputsHeader() {
     Bytes bytes;
     bytes.Raw(CurrentHeader);
@@ -818,6 +834,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     contents.format = scan.format;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
+    contents.heldBytes = heldBytes;
     if (scan.oversizedRecord) badRecord("unreadable: the encoded pipeline input record exceeds 128 MiB");
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
     if (scan.checksumMismatch) badRecord("unreadable: record checksum mismatch");
