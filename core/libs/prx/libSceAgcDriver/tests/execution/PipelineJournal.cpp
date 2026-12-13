@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "../../tools/PipelineInputsCheck.hpp"
+#include "../../tools/PipelineRetranslate.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -1241,6 +1242,43 @@ void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory
 }
 #endif
 
+int RetranslateReadLimitTest(const std::filesystem::path& source) {
+    using namespace AgcDriver::Graphics;
+    using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    {
+        const auto probe = OpenVulkanTestDevice();
+        if (!probe) return VulkanTestSkipped;
+        probe->WaitForPipelineJournalReplay();
+    }
+    const auto sourcePath = std::filesystem::canonical(source);
+    const auto captured = ReadPipelineInputs(sourcePath, {}, {}, PipelineInputReadMode::Metadata);
+    Require(captured.headerValid && captured.validBytes == captured.bytes && captured.compute.size() == 1, "the read-limit fixture does not hold one compute input");
+    const auto target = PipelineInputsPath();
+    Require(!std::filesystem::exists(target), "the read-limit target store already exists");
+    AgcDriver::VulkanDevice device(CompileOnly{CompileOnly::Warm::Build});
+    const auto retranslate = [&] { return AgcDriver::Tools::RetranslatePipelineInputs(captured, sourcePath, device, 1, 64, [] { return false; }); };
+    Require(retranslate().verified == 1, "the unlimited retranslation did not verify the compute input");
+    const auto carriedHeld = ReadPipelineInputs(target, {}, {}, PipelineInputReadMode::Metadata).heldBytes;
+    Require(carriedHeld != 0 && std::filesystem::remove(target), "the unlimited retranslation wrote no target store");
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld - 1u));
+    std::string refusal;
+    try {
+        static_cast<void>(retranslate());
+    } catch (const std::runtime_error& error) {
+        refusal = error.what();
+    }
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld));
+    Require(refusal == "the target pipeline input store reached the size a read holds in memory" && !std::filesystem::exists(target),
+            "the carry wrote a target store that a read cannot hold: '" + refusal + "'");
+    const auto report = retranslate();
+    const auto carried = ReadPipelineInputs(target, {}, {}, PipelineInputReadMode::Metadata);
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(report.verified == 1 && carried.headerValid && !carried.recordErrors && carried.compute.size() == 1 && carried.heldBytes == carriedHeld,
+            "the carry under an exact read limit did not write a store the read holds");
+    std::puts("pipeline retranslation read limit passed");
+    return 0;
+}
+
 int CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
@@ -1345,6 +1383,26 @@ int CompileOnlyReplayTests() {
             refusal = error.what();
         }
         Require(heapSets == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u || refusal.find("descriptor heap") != std::string::npos, "a heap capture neither carried the descriptor heap's set nor named the missing heap: " + refusal);
+        using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+        constexpr std::uint32_t OpCapability = 17u;
+        constexpr std::uint32_t KernelCapability = 6u;
+        auto newer = shader;
+        auto words = shader.spirv.Copy();
+        words[1] = warm.Target().spirvVersion + 0x100u;
+        newer.spirv = words;
+        const auto version = warm.BuildRetranslatedCompute(newer, push, {});
+        Require(version.outcome == Outcome::Refused && version.reason == "the re-translated SPIR-V version exceeds enabled device support",
+                "a re-translated module with a newer SPIR-V version than the device enables was not refused: " + version.reason);
+        auto kernel = shader;
+        words = shader.spirv.Copy();
+        std::size_t cursor = 5;
+        while (cursor < words.size() && (words[cursor] & 0xffffu) != OpCapability) cursor += words[cursor] >> 16u;
+        Require(cursor + 1u < words.size(), "the compiled module declares no capability");
+        words[cursor + 1u] = KernelCapability;
+        kernel.spirv = words;
+        const auto capability = warm.BuildRetranslatedCompute(kernel, push, {});
+        Require(capability.outcome == Outcome::Refused && capability.reason == "the re-translated SPIR-V capability is not enabled",
+                "a re-translated module with a capability the device does not enable was not refused: " + capability.reason);
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
@@ -1716,7 +1774,8 @@ int main(int argc, char** argv) {
         const bool graphicsInput = stageRetry || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input");
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
         const bool verifyGraphics = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-graphics";
-        const bool externalDirectory = argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics);
+        const bool readLimit = argc == 4 && std::string_view(argv[1]) == "--retranslate-read-limit";
+        const bool externalDirectory = (argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics)) || readLimit;
         const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
             std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
@@ -1742,6 +1801,7 @@ int main(int argc, char** argv) {
             }
         } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
+        if (readLimit) return RetranslateReadLimitTest(argv[3]);
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
             {
                 const auto device = OpenVulkanTestDevice();
@@ -2112,12 +2172,15 @@ int main(int argc, char** argv) {
                 {
                     auto foreign = input;
                     ++foreign.sourceVersion;
+                    const auto writerStamp = std::filesystem::last_write_time(path);
                     std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
                     for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
                         rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                     }
                     rewritten.close();
                     Require(rewritten.good(), "could not rewrite the input store with another source version's request");
+                    Require(std::filesystem::file_size(path) == recovered.bytes, "the rewritten input store does not keep the size the writer last saw");
+                    std::filesystem::last_write_time(path, writerStamp + std::chrono::seconds(1));
                 }
                 static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
                 FlushPipelineInputs();
