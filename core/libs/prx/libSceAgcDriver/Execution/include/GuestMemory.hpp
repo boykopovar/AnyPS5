@@ -124,6 +124,8 @@ struct UnchangedQuery {
     std::uint64_t generation;
 };
 bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+bool AliasTracking();
+void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
 std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 std::uint64_t WriteGeneration();

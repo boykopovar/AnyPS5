@@ -5545,6 +5545,7 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
     const auto base = descriptor.baseAddress;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> guarded;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> aliased;
     std::vector<std::byte> now;
     std::uint64_t exact = 0, paged = 0;
     const auto guard = [&](std::uint64_t from, std::uint64_t to) {
@@ -5574,6 +5575,12 @@ void StorageTexture::keepGuestNewer(const std::vector<bool>& layers, std::vector
                 }
                 at = stop;
             }
+        }
+        aliased.clear();
+        GuestMemory::AliasWrittenRanges(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)), gpuWrittenAt[layer], aliased);
+        for (const auto& [begin, end] : aliased) {
+            guard(begin, end);
+            paged += end - begin;
         }
     }
     if (guarded.empty()) return;
