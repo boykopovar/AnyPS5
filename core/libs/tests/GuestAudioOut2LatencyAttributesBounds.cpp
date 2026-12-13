@@ -5,8 +5,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -150,12 +160,49 @@ void TestAudioOut2ContextGuestRecords() {
 
 } // namespace
 
+void TestAudioOut2ContextQueryMemoryReadsParams() {
+    AudioOut2ContextParam ctxParams{};
+    Require(sceAudioOut2ContextResetParam(&ctxParams) == 0);
+    ctxParams.max_ports = 3;
+    size_t memorySize = 0;
+    Require(sceAudioOut2ContextQueryMemory(&ctxParams, &memorySize) == 0);
+    Require(memorySize == 61196 + 2912 * 3);
+    auto* const unmapped = reinterpret_cast<const AudioOut2ContextParam*>(std::uintptr_t{0x10});
+    Require(sceAudioOut2ContextQueryMemory(unmapped, &memorySize) == audioOut2ErrorInvalidArgument);
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    auto* const page = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(page != nullptr);
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+    void* const mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* const page = static_cast<std::uint8_t*>(mapping);
+#endif
+    std::memcpy(page, &ctxParams, sizeof(ctxParams));
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, pageSize, PROT_READ) == 0);
+#endif
+    size_t readOnlySize = 0;
+    Require(sceAudioOut2ContextQueryMemory(reinterpret_cast<const AudioOut2ContextParam*>(page), &readOnlySize) == 0);
+    Require(readOnlySize == memorySize);
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(mapping, pageSize);
+#endif
+}
+
 int main() {
     Require(sceAudioOut2Initialize() == 0 || sceAudioOut2Initialize() == static_cast<int>(0x80268004));
 
     TestAudioOut2Set3DLatencyValidation();
     TestAudioOut2LoPortSetAttributesExAndPortAttributes();
     TestAudioOut2ContextGuestRecords();
+    TestAudioOut2ContextQueryMemoryReadsParams();
 
     LibcRunShutdown_nid_postfix();
     return 0;
