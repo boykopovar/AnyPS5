@@ -456,6 +456,9 @@ if(BUILD_TESTING)
         add_test(NAME frame_timing_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_timing_report.py)
         set_tests_properties(frame_timing_report PROPERTIES TIMEOUT 30)
+        add_test(NAME shader_stutter COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_shader_stutter.py)
+        set_tests_properties(shader_stutter PROPERTIES TIMEOUT 30)
         set_tests_properties(tools_nid_name_audit PROPERTIES TIMEOUT 20)
         add_test(NAME tools_library_oracle COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/library-oracle/test_library_oracle.py)
