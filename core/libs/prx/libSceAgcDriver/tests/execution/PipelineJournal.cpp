@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "../../tools/PipelineInputsCheck.hpp"
+#include "../../tools/PipelineRetranslate.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
@@ -1161,6 +1162,43 @@ void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory
 }
 #endif
 
+int RetranslateReadLimitTest(const std::filesystem::path& source) {
+    using namespace AgcDriver::Graphics;
+    using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    {
+        const auto probe = OpenVulkanTestDevice();
+        if (!probe) return VulkanTestSkipped;
+        probe->WaitForPipelineJournalReplay();
+    }
+    const auto sourcePath = std::filesystem::canonical(source);
+    const auto captured = ReadPipelineInputs(sourcePath, {}, PipelineInputReadMode::Metadata);
+    Require(captured.headerValid && captured.validBytes == captured.bytes && captured.compute.size() == 1, "the read-limit fixture does not hold one compute input");
+    const auto target = PipelineInputsPath();
+    Require(!std::filesystem::exists(target), "the read-limit target store already exists");
+    AgcDriver::VulkanDevice device(CompileOnly{CompileOnly::Warm::Build});
+    const auto retranslate = [&] { return AgcDriver::Tools::RetranslateComputeInputs(captured, sourcePath, device, 1, [] { return false; }); };
+    Require(retranslate().verified == 1, "the unlimited retranslation did not verify the compute input");
+    const auto carriedHeld = ReadPipelineInputs(target, {}, PipelineInputReadMode::Metadata).heldBytes;
+    Require(carriedHeld != 0 && std::filesystem::remove(target), "the unlimited retranslation wrote no target store");
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld - 1u));
+    std::string refusal;
+    try {
+        static_cast<void>(retranslate());
+    } catch (const std::runtime_error& error) {
+        refusal = error.what();
+    }
+    SetPipelineInputsReadLimitForTest(static_cast<std::size_t>(carriedHeld));
+    Require(refusal == "the target pipeline input store reached the size a read holds in memory" && !std::filesystem::exists(target),
+            "the carry wrote a target store that a read cannot hold: '" + refusal + "'");
+    const auto report = retranslate();
+    const auto carried = ReadPipelineInputs(target, {}, PipelineInputReadMode::Metadata);
+    SetPipelineInputsReadLimitForTest(std::size_t{512} << 20u);
+    Require(report.verified == 1 && carried.headerValid && !carried.recordErrors && carried.compute.size() == 1 && carried.heldBytes == carriedHeld,
+            "the carry under an exact read limit did not write a store the read holds");
+    std::puts("pipeline retranslation read limit passed");
+    return 0;
+}
+
 int CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
@@ -1624,7 +1662,8 @@ int main(int argc, char** argv) {
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
-        const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation;
+        const bool readLimit = argc == 4 && std::string_view(argv[1]) == "--retranslate-read-limit";
+        const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation || readLimit;
         const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
             std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
@@ -1648,6 +1687,7 @@ int main(int argc, char** argv) {
             }
         } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
+        if (readLimit) return RetranslateReadLimitTest(argv[3]);
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
             {
                 const auto device = OpenVulkanTestDevice();

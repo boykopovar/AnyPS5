@@ -186,14 +186,18 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
     try {
         const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
                                     std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        const std::uint64_t holdLimit = Graphics::PipelineInputsReadHoldLimit();
         auto bytes = existing.validBytes;
-        const auto write = [&](const std::vector<std::byte>& record) {
+        auto held = existing.heldBytes;
+        const auto write = [&](const std::vector<std::byte>& record, std::size_t recordHeld) {
             if (bytes > limit || record.size() > limit - bytes) throw std::runtime_error("the target pipeline input store reached its size limit");
+            if (held > holdLimit || recordHeld > holdLimit - held) throw std::runtime_error("the target pipeline input store reached the size a read holds in memory");
             out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
             if (!out) throw std::runtime_error("could not append to the target pipeline input store");
             bytes += record.size();
+            held += recordHeld;
         };
-        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader());
+        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(), 0u);
         for (const auto& recipe : recipes) {
             const auto& [identity, pushConstants] = recipe.key;
             if (storedRequests.insert(recipe.translation->input->id).second) {
@@ -201,13 +205,13 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
                 request.output = identity;
                 request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
                 request.sourceVersion = sourceVersion;
-                write(Graphics::EncodePipelineInputRequest(request));
+                write(Graphics::EncodePipelineInputRequest(request), Graphics::PipelineInputMetadataHeldBytes(request));
             }
             if (storedRecipes.emplace(recipe.input->id, recipe.key).second) {
                 auto input = *recipe.input;
                 input.output = identity;
                 input.pushConstants = pushConstants;
-                write(Graphics::EncodePipelineInputCompute(input));
+                write(Graphics::EncodePipelineInputCompute(input), Graphics::PipelineInputMetadataHeldBytes(input));
             }
         }
         out.close();
