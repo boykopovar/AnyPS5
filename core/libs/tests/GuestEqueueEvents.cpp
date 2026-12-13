@@ -2,6 +2,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
 #include "SceTypes.hpp"
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +20,17 @@ static bool RejectsNull(TResult (APS5_VABI *accessor)(const KernelEvent*)) {
         accessor(nullptr);
     } catch (const std::runtime_error&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TResult>
+static bool RejectsUnreadable(TResult (APS5_VABI *accessor)(const KernelEvent*)) {
+    errno = 71;
+    try {
+        accessor(reinterpret_cast<const KernelEvent*>(1));
+    } catch (const std::runtime_error&) {
+        return errno == 71;
     }
     return false;
 }
@@ -708,6 +720,21 @@ int main() {
     Require(RejectsNull(sceKernelGetEventFilter));
     Require(RejectsNull(sceKernelGetEventId));
     Require(RejectsNull(sceKernelGetEventUserData));
+
+    Require(RejectsUnreadable(sceKernelGetEventData));
+    Require(RejectsUnreadable(sceKernelGetEventError));
+    Require(RejectsUnreadable(sceKernelGetEventFflags));
+    Require(RejectsUnreadable(sceKernelGetEventFilter));
+    Require(RejectsUnreadable(sceKernelGetEventId));
+    Require(RejectsUnreadable(sceKernelGetEventUserData));
+
+    errno = 71;
+    Require(sceKernelGetEventData(&rawEvent) == 9 && errno == 71);
+    Require(sceKernelGetEventError(&rawEvent) == static_cast<int>(0x8002FFFF) && errno == 71);
+    Require(sceKernelGetEventFflags(&rawEvent) == 0xFFFF && errno == 71);
+    Require(sceKernelGetEventFilter(&rawEvent) == INT16_MIN && errno == 71);
+    Require(sceKernelGetEventId(&rawEvent) == UINTPTR_MAX && errno == 71);
+    Require(sceKernelGetEventUserData(&rawEvent) == nullptr && errno == 71);
 
     KernelEqueue closedEq = 0;
     Require(sceKernelCreateEqueue(&closedEq, "closed") == SCE_OK);
