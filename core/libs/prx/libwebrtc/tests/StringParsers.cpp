@@ -1,5 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "tests/GuardedBuffer.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -111,6 +112,20 @@ void TestUnreadableView() {
     RequireGuestFault([&] {
         _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(
             "1", huge);
+    });
+    RequireGuestFault([&] {
+        _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(
+            nullptr, 1);
+    });
+    GuardedBuffer buffer;
+    char* text = buffer.At<char>(4000);
+    std::memset(text, '7', 4000);
+    RequireGuestFault([&] {
+        _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(text, 4001, 10);
+    });
+    RequireGuestFault([&] {
+        _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(
+            text, 10000);
     });
 }
 
