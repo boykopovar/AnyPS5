@@ -15,6 +15,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #ifdef _WIN32
@@ -321,6 +322,21 @@ private:
     std::size_t _size = 0;
 };
 
+void LongList() {
+    MappedContext context;
+    const std::size_t before = liveAllocations;
+    std::string list;
+    while (list.size() <= (std::size_t{1} << 21)) list += "TLS_AES_128_CCM_SHA256:";
+    list += "TLS_AES_256_GCM_SHA384";
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(context.Get(), list.c_str()) == 1);
+    Require(liveAllocations == before + 2);
+    const auto* stack = Stored(context.Ref());
+    Require(stack != nullptr && stack->num == 1 && StoredId(stack, 0) == 0x03001302u);
+    RequireNoError();
+    sk_free_nid_postfix(Stored(context.Ref()));
+    Require(liveAllocations == before);
+}
+
 void UnreadableList() {
     MappedContext context;
     errno = 71;
@@ -345,11 +361,18 @@ void UnreadableAndReadOnlyContext() {
     }
     Require(thrown);
     Require(liveAllocations == 0);
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(reinterpret_cast<LibreSsl3SslCtx*>(std::uintptr_t{1}), "BOGUS") == 0);
+    RequireNoCipherMatch();
+    Require(liveAllocations == 0);
 
     LibreSsl3SslCtx sentinelPrototype{};
     std::memset(&sentinelPrototype, 0xa5, sizeof(sentinelPrototype));
     const ReadOnlyPage sentinelPage(&sentinelPrototype, sizeof(sentinelPrototype));
     auto* const sentinelCtx = sentinelPage.As<LibreSsl3SslCtx>();
+    Require(SSL_CTX_set_ciphersuites_nid_postfix(sentinelCtx, "BOGUS") == 0);
+    RequireNoCipherMatch();
+    Require(std::memcmp(sentinelPage.As<void>(), &sentinelPrototype, sizeof(sentinelPrototype)) == 0);
+    Require(liveAllocations == 0);
     g_cipherHostWriteAddr = reinterpret_cast<std::uintptr_t>(&sentinelCtx->cipherListTls13);
     g_cipherHostWriteHits = 0;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CipherHostWriteHook);
@@ -429,6 +452,7 @@ int main() {
     AliasNames();
     NullArguments();
     ReallocationFailure();
+    LongList();
     UnreadableList();
     UnreadableAndReadOnlyContext();
     Require(liveAllocations == 0);

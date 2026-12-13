@@ -10,12 +10,17 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_sysmodule_tests)
     set(guestSysmoduleRun ${CMAKE_CURRENT_BINARY_DIR}/guest_sysmodule)
     file(MAKE_DIRECTORY ${guestSysmoduleRun}/libs)
+    if(WIN32)
+        set(guestSysmoduleLibcLink copy_if_different)
+    else()
+        set(guestSysmoduleLibcLink create_symlink)
+    endif()
     add_custom_target(guest_sysmodule_runtime
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:libSceFiber>" "${guestSysmoduleRun}/libs/libSceFiber.prx"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:libSceAudioPropagation>" "${guestSysmoduleRun}/libs/libSceAudioPropagation.prx"
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            COMMAND "${CMAKE_COMMAND}" -E ${guestSysmoduleLibcLink}
             "$<TARGET_FILE:libc>" "${guestSysmoduleRun}/libs/libc.prx"
             VERBATIM
     )

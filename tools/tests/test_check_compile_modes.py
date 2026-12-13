@@ -397,7 +397,7 @@ class CheckCompileModeTests(unittest.TestCase):
         self.check_missing_values(("-I", "-L", "-include"))
 
     def test_missing_language_and_output_values_fail_before_a_syntax_flag_is_injected(self):
-        self.check_missing_values(("-x", "-o", "-MF"))
+        self.check_missing_values(("-x", "-o", "--output", "--output=", "-MF"))
 
     def check_missing_values(self, options):
         for compiler in self.compilers():

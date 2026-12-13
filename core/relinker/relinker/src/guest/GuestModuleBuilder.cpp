@@ -126,20 +126,24 @@ std::string ModuleStem(std::string name, const bool windows) {
 
 }
 
-std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames) const {
+std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, const bool windows, const bool macos, const bool toIntel, const Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, const bool lazyBinding, const bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, const bool functionSymbolRoots, const std::set<std::string>& executableModuleNames, const bool rosettaReportHostFeatures) const {
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, GuestImage> discovered;
+    const auto normalizedInput = Io::NormalizePath(inputPath);
+    const auto normalizedOutput = Io::NormalizePath(outputPath);
     progress.Report({Domain::ProgressStage::Modules, {}, 0, modules.size()});
     for (auto& module : modules) {
-        const auto path = module.Path.lexically_normal();
-        if (path == inputPath.lexically_normal()) throw Domain::RelinkerException("Module path collides with the input executable: " + Io::Utf8Path(path));
-        if (path == outputPath.lexically_normal()) throw Domain::RelinkerException("Executable output would overwrite an input module: " + Io::Utf8Path(path));
+        const auto path = Io::NormalizePath(module.Path);
+        if (path == normalizedInput) throw Domain::RelinkerException("Module path collides with the input executable: " + Io::Utf8Path(path));
+        if (path == normalizedOutput) throw Domain::RelinkerException("Executable output would overwrite an input module: " + Io::Utf8Path(path));
         const auto relative = path.lexically_relative(root);
         if (relative.empty() || relative.has_root_path() || *relative.begin() == "..") throw Domain::RelinkerException("Module is outside module root: " + Io::Utf8Path(path));
         if (excludedModules.contains(Io::Utf8Path(path.filename()))) throw Domain::RelinkerException("Excluded module supplied to converter: " + Io::Utf8Path(path));
         if (discovered.contains(path)) throw Domain::RelinkerException("Duplicate module path: " + Io::Utf8Path(path));
         paths.push_back(path);
         auto image = GuestImageReader().Read(path, std::move(module.Bytes), windows, functionSymbolRoots);
+        if ((windows || macos) && image.HasTlsDescriptors)
+            throw Domain::RelinkerException("TLS descriptors in guest modules require Linux output: " + Io::Utf8Path(path));
         image.PatchedRanges = std::move(module.PatchedRanges);
         discovered.emplace(path, std::move(image));
     }
@@ -318,6 +322,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (declaresHost(executableModules[offset / 24])) continue;
         const auto shared = sharedExports.find(base);
         std::size_t needed = 0;
+        std::size_t neededProvider = images.size();
         if (shared != sharedExports.end()) {
             for (const auto provider : shared->second) {
                 const auto& file = images[provider].SourcePath.filename().string();
@@ -325,6 +330,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (std::find(neededNames.begin(), neededNames.end(), file) == neededNames.end() &&
                     (soname.empty() || std::find(neededNames.begin(), neededNames.end(), soname) == neededNames.end())) continue;
                 if (++needed > 1) break;
+                neededProvider = provider;
             }
         }
         const auto declared = windows || executableModules[offset / 24].empty() ? guestNames.end() : findGuest(executableModules[offset / 24]);
@@ -335,6 +341,21 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (candidate != found->second.end()) declaredProvider = &*candidate;
         }
         if (needed != 1 && declaredProvider == nullptr) rejectSharedImport(base, Io::Utf8Path(inputPath));
+        if (windows && (dynamic.DynSymData[offset + 4] & 15) == 6 && executableReferences[offset / 24]) {
+            const auto& library = executableModules[offset / 24];
+            const auto guest = library.empty() ? guestNames.end() : findGuest(library);
+            const GuestExport* provider = nullptr;
+            if (found != exports.end()) {
+                for (const auto& candidate : found->second) {
+                    if (!library.empty() && (guest == guestNames.end() || guest->second != candidate.Provider)) continue;
+                    if (provider != nullptr) throw Domain::RelinkerException("Ambiguous guest import after stripping #: " + name);
+                    provider = &candidate;
+                }
+            }
+            if (provider == nullptr) throw Domain::RelinkerException("Windows executable TLS import requires a guest TLS export: " + name);
+            if (provider->Type != 6) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
+            dynamic.GuestTlsImportSymbols.insert(offset / 24);
+        }
         if (!windows && found != exports.end() && (declared == guestNames.end() || declaredProvider != nullptr)) {
             if (declaredProvider != nullptr) {
                 const auto type = dynamic.DynSymData[offset + 4] & 15;
@@ -346,6 +367,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (executableReferences[offset / 24]) {
                 if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
                 else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
+                else if (needed == 1)
+                    for (const auto& candidate : found->second)
+                        if (candidate.Provider == neededProvider) rejectHostInvisible(candidate, name, Io::Utf8Path(inputPath));
                 if (declaredProvider != nullptr) executableProviders.insert(declared->second);
                 else if (found->second.size() == 1) executableProviders.insert(found->second.front().Provider);
             }
@@ -362,12 +386,12 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         }
     }
     const auto standardDirectory = [&](const std::size_t index) {
-        const auto directory = images[index].SourcePath.parent_path().lexically_normal();
-        return directory == (root / "sce_module").lexically_normal() || directory == (root / "sce_modules").lexically_normal() || directory == (root / "prx").lexically_normal();
+        const auto directory = Io::NormalizePath(images[index].SourcePath.parent_path());
+        return directory == Io::NormalizePath(root / "sce_module") || directory == Io::NormalizePath(root / "sce_modules") || directory == Io::NormalizePath(root / "prx");
     };
     const auto isRuntime = [&](const std::size_t index) {
         return (executableLoadsModules && standardDirectory(index)) ||
-            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), images[index].SourcePath.parent_path().lexically_normal()) != runtimeDirectories.end();
+            std::find(runtimeDirectories.begin(), runtimeDirectories.end(), Io::NormalizePath(images[index].SourcePath.parent_path())) != runtimeDirectories.end();
     };
     std::vector<std::set<std::size_t>> importScopes(images.size());
     for (std::size_t index = 0; index < images.size(); ++index) {
@@ -431,8 +455,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (macos && scopedImport) rejectSharedImport(symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (windows && symbol.Library.empty() && !scopedImport)
                     images[index].Symbols[symbolIndex].Library = Io::Utf8Path(images[provider->Provider].SourcePath.filename());
-                if ((symbol.Info & 15) != 0 && (symbol.Info & 15) != provider->Type) throw Domain::RelinkerException("Guest import/export type mismatch: " + symbol.Name);
-                if (provider->Type == 6 && (symbol.Info & 15) == 0 && referencedSymbols.contains(symbolIndex)) throw Domain::RelinkerException("Non-TLS relocation against guest TLS export: " + symbol.Name);
+                const auto type = symbol.Info & 15;
+                if (type != 0 && type != provider->Type && (provider->Type != 0 || type == 6)) throw Domain::RelinkerException("Guest import/export type mismatch: " + symbol.Name);
+                if (provider->Type == 6 && type == 0 && referencedSymbols.contains(symbolIndex)) throw Domain::RelinkerException("Non-TLS relocation against guest TLS export: " + symbol.Name);
                 if (referencedSymbols.contains(symbolIndex)) rejectHostInvisible(*provider, symbol.Name, Io::Utf8Path(images[index].SourcePath));
                 if (provider->Provider != index && referencedSymbols.contains(symbolIndex)) dependencies[index].insert(provider->Provider);
                 if (!windows && sharedExports.contains(symbol.Name))
@@ -596,7 +621,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (component != "$ORIGIN" && !component.starts_with("$ORIGIN/") && !component.starts_with('/')) throw Domain::RelinkerException("Guest run path must be absolute or begin with $ORIGIN");
         begin = end + 1;
     }
-    const auto outputDirectory = outputPath.parent_path().lexically_normal();
+    const auto outputDirectory = Io::NormalizePath(outputPath.parent_path());
     std::vector<GuestArtifact> artifacts;
     for (const auto index : order) {
         auto& image = images[index];
@@ -610,8 +635,12 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         auto loweredData = dataTables;
         if (toIntel)
             for (const auto& range : SceTrailingDataRanges(image.Bytes, image.Headers, unwindFunctions, image.Got, image.Dynamic.RelaPltData.size())) loweredData.push_back(range);
+        std::vector<Domain::CodeRange> unwindRanges;
+        if (sceImage)
+            for (const auto& function : unwindFunctions)
+                if (function.End > function.Begin) unwindRanges.push_back({function.Begin, function.End});
         const auto loweringTarget = toIntel ? target : Codegen::Amd64OnlyTarget::FlushOnly;
-        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos)->Convert(std::move(image.Bytes), image.Headers, loweredData);
+        auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { progress.Report({Domain::ProgressStage::Lowering, Io::Utf8Path(image.SourcePath), completed, total}); }, windows || macos, rosettaReportHostFeatures)->Convert(std::move(image.Bytes), image.Headers, loweredData, unwindRanges);
         image.Trampolines = std::move(converted.Trampolines);
         image.Bytes = std::move(converted.Bytes);
         if (!image.PatchedRanges.empty()) GamePatch::CheckOverlaps(Io::Utf8Path(image.SourcePath), image.PatchedRanges, {.Reports = converted.Reports, .Trampolines = image.Trampolines});
@@ -706,7 +735,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
         }
         const auto relativeDirectory = appDirectory(image);
-        const auto destination = outputDirectory / relativeDirectory;
+        const auto destination = outputDirectory / Io::NativePath(relativeDirectory).make_preferred();
         const auto target = destination / image.OutputName;
         if (target.lexically_normal() == outputPath.lexically_normal()) throw Domain::RelinkerException("Guest output collides with the executable output");
         Domain::GuestRuntime runtime;
@@ -728,7 +757,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (windows) output = Elfpatcher::GuestModuleWriter().WriteWindows(image, runtime, message);
         else {
             std::string guestRunPath = runPath;
-            const auto relativeRoot = outputDirectory.lexically_relative(destination.lexically_normal()).generic_string();
+            const auto relativeRoot = outputDirectory.lexically_relative(Io::NormalizePath(destination)).generic_string();
             for (std::size_t position = 0; (position = guestRunPath.find("$ORIGIN", position)) != std::string::npos;) {
                 position += 7;
                 if (position != guestRunPath.size() && guestRunPath[position] != '/' && guestRunPath[position] != ':') continue;

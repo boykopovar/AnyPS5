@@ -1,10 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEOPUSDEC_INCLUDE_OPUSDECODEVARIANTS_HPP
 #define CORE_LIBS_PRX_LIBSCEOPUSDEC_INCLUDE_OPUSDECODEVARIANTS_HPP
 
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
-#include <vector>
 #include "prx/libc/include/General.hpp"
 
 namespace {
@@ -27,19 +24,8 @@ template <typename TLibrary>
 int OpusDecodeVariant(TLibrary& library, std::uint32_t errorBase, void* state, const std::uint8_t* data, int bytes, void* pcm,
                       int capacity, int priority, bool asFloat) {
     if (const int check = OpusCheckVariant(errorBase, state, data, bytes, pcm, capacity, priority)) return check;
-    auto* samples = static_cast<std::int16_t*>(pcm);
-    if (!asFloat) return library.Decode(state, data, bytes, samples, capacity);
-    const int result = library.Decode(state, data, bytes, samples, capacity / 4 * 2);
-    if (result < 0) return result;
-    const auto count = static_cast<std::size_t>(result / 2);
-    std::vector<std::int16_t> decoded(count);
-    std::memcpy(decoded.data(), pcm, count * 2);
-    auto* output = static_cast<std::uint8_t*>(pcm);
-    for (std::size_t index = 0; index < count; ++index) {
-        const float value = decoded[index] > 0 ? decoded[index] / 32767.0f : decoded[index] / 32768.0f;
-        std::memcpy(output + index * 4, &value, 4);
-    }
-    return result * 2;
+    if (asFloat) return library.Decode(state, data, bytes, static_cast<float*>(pcm), capacity);
+    return library.Decode(state, data, bytes, static_cast<std::int16_t*>(pcm), capacity);
 }
 
 template <typename TLibrary>
