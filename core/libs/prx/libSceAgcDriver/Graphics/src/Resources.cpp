@@ -124,7 +124,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             return;
         }
         if (useSlab) {
-            const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable);
+            const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
             memory = slot.memory;
             offset = slot.offset;
             slab = true;
@@ -138,7 +138,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             ready = true;
             return;
         }
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
+        memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer", std::nullopt, nullptr, false, requirements.memoryTypeBits);
         PerformanceTrace::Allocated(AllocationPool::BufferPool, allocationBytes);
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, 0), "vkBindBufferMemory");
         initializeAddress(usage);
@@ -237,7 +237,7 @@ DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsa
         allocation.memoryTypeIndex = context.DeviceMemoryType(requirements.memoryTypeBits, allocation.allocationSize, "device buffer");
         const auto deviceType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         std::uint32_t allocatedType = allocation.memoryTypeIndex;
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory device buffer", context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType);
+        memory = cache->AllocateMemory(allocation, "vkAllocateMemory device buffer", context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType, false, requirements.memoryTypeBits);
         memoryType = allocatedType;
         PerformanceTrace::Allocated(AllocationPool::BufferPool, allocationBytes);
         hostPlaced = allocatedType != deviceType;

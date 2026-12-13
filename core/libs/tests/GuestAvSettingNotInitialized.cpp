@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -50,6 +51,16 @@ void RequireFirstByteUntouched(void* memory, const char* message) {
 void RequireSixteenBytesUntouched(void* memory, const char* message) {
     const unsigned char* bytes = reinterpret_cast<const unsigned char*>(memory);
     for (int i = 0; i < 16; ++i) Require(bytes[i] == 0x5A, message);
+}
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
 }
 
 void Expect(int result, int expected, const char* message) {
@@ -249,6 +260,9 @@ void CheckNidBound(void* buffer) {
     Expect(libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(3, Word(0)), Error0002, "ftQASJeHi6M refuses selector 3");
     Expect(libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(2, Word(3)), Error0002, "ftQASJeHi6M checks the value it reads");
     Expect(libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(1, Word(2)), NotInitialized, "ftQASJeHi6M reports not initialized");
+    const void* unreadable = reinterpret_cast<const void*>(std::uintptr_t{16});
+    Require(Faults([&] { libSceAvSettingUnknown_JUxonNYB9xk_nid_no_patch(unreadable); }), "JUxonNYB9xk faults on an unreadable pointer");
+    Require(Faults([&] { libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(1, unreadable); }), "ftQASJeHi6M faults on an unreadable pointer");
 }
 
 } // namespace
