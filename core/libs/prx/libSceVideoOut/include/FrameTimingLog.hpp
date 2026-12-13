@@ -33,6 +33,7 @@ public:
     ~FrameTimingLog() {
         {
             std::lock_guard lock(mutex);
+            closed = true;
             worker.request_stop();
         }
         changed.notify_one();
@@ -43,7 +44,7 @@ public:
         {
             std::lock_guard lock(mutex);
             if (failure != nullptr) std::rethrow_exception(failure);
-            if (worker.get_stop_token().stop_requested()) throw std::runtime_error("frame timing log is closed");
+            if (closed) throw std::runtime_error("frame timing log is closed");
             if (pending.size() == maxReports) throw std::runtime_error("frame timing log queue is full");
             pending.push_back(std::move(report));
         }
@@ -54,6 +55,7 @@ public:
         std::lock_guard finishLock(finishMutex);
         {
             std::lock_guard lock(mutex);
+            closed = true;
             worker.request_stop();
         }
         changed.notify_one();
@@ -84,9 +86,11 @@ private:
                     reports.swap(pending);
                     stopping = token.stop_requested();
                 }
-                for (const auto& report : reports) report(file);
+                for (const auto& report : reports) {
+                    report(file);
+                    requireGood();
+                }
                 reports.clear();
-                requireGood();
                 if (stopping) break;
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= flushAt) {
@@ -117,6 +121,7 @@ private:
     std::condition_variable changed;
     std::vector<Report> pending;
     std::exception_ptr failure;
+    bool closed = false;
     std::jthread worker;
 };
 
