@@ -23,6 +23,15 @@ class LifetimeTests(unittest.TestCase):
         self.assertEqual(result["groups"]["guest"]["peak_bytes"], 256)
         self.assertEqual(result["groups"]["guest"]["end_bytes"], 0)
 
+    def test_disordered_ranges(self):
+        result = subject.analyze_lifetimes(self.trace(
+            "map anon 0x60+0x20", "reserve 0x0+0x20", "map anon 0x30+0x20",
+            "map file 0x10+0x60", "unmap 0x20+0x40"))
+        self.assertEqual([(a, b, line) for a, b, _, line in result["live_ranges"]],
+                         [(0, 16, 2), (16, 32, 4), (96, 112, 4), (112, 128, 1)])
+        self.assertEqual(sorted(w["previous"] for w in result["warnings"]), [1, 3])
+        self.assertEqual(result["groups"]["guest"]["end_bytes"], 64)
+
     def test_split(self):
         result = subject.analyze_lifetimes(self.trace("map anon 0x0+0x100", "unmap 0x10+0x20",
                                                      "unmap 0x10+0x20"), start=1)

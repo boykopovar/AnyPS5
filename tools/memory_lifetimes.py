@@ -9,6 +9,7 @@ Unmatched releases may predate capture. Growth alone cannot prove a leak.
 
 import argparse
 import json
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -48,12 +49,13 @@ def analyze_lifetimes(events, resources=(), start=0, end=None):
         if not event.size or (op != "reserve" and not op.startswith(("map ", "unmap", "remap "))):
             continue
         lo, hi = event.address, event.address + event.size
+        first = bisect_left(ranges, (lo,))
+        if first and ranges[first - 1][1] > lo:
+            first -= 1
+        stop = bisect_left(ranges, (hi,), first)
         kept = []
         covered = 0
-        for a, b, site, born in ranges:
-            if b <= lo or a >= hi:
-                kept.append((a, b, site, born))
-                continue
+        for a, b, site, born in ranges[first:stop]:
             if op.startswith("map ") and site != "reserve":
                 warnings.append(dict(line=event.line, issue="overlapping map", previous=born))
             covered += min(b, hi) - max(a, lo)
@@ -70,7 +72,7 @@ def analyze_lifetimes(events, resources=(), start=0, end=None):
             kept.append((lo, hi, op, event.line))
             counts["guest"]["maps"] += 1
             change("guest", event.size - covered, event.line)
-        ranges = kept
+        ranges[first:stop] = sorted(kept)
 
     last = 0
     for item in resources:
