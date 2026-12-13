@@ -44,6 +44,40 @@ bool EmptyPrivacyDefinitionKey(const char* key) {
     return copied && first == '\0';
 }
 
+struct PreserveErrno {
+    int saved{errno};
+    PreserveErrno() = default;
+    PreserveErrno(const PreserveErrno&) = delete;
+    PreserveErrno& operator=(const PreserveErrno&) = delete;
+    ~PreserveErrno() { errno = saved; }
+};
+
+template <typename T>
+bool CopyTwoGuestOutputs(T* first, T firstValue, T* second, T secondValue) {
+    if (second != nullptr) {
+        T previousSecond{};
+        if (!GuestCopyIn_nid_no_patch(&previousSecond, second, sizeof(previousSecond)) ||
+            !GuestCopyOut_nid_no_patch(second, &previousSecond, sizeof(previousSecond))) {
+            return false;
+        }
+    }
+    T previousFirst{};
+    bool hasPreviousFirst = false;
+    if (first != nullptr) {
+        hasPreviousFirst = GuestCopyIn_nid_no_patch(&previousFirst, first, sizeof(previousFirst));
+        if (!GuestCopyOut_nid_no_patch(first, &firstValue, sizeof(firstValue))) {
+            return false;
+        }
+    }
+    if (second != nullptr && !GuestCopyOut_nid_no_patch(second, &secondValue, sizeof(secondValue))) {
+        if (hasPreviousFirst) {
+            GuestCopyOut_nid_no_patch(first, &previousFirst, sizeof(previousFirst));
+        }
+        return false;
+    }
+    return true;
+}
+
 }
 
 static_assert(sizeof(ShellCoreErrorDialogParam) == 24);
@@ -502,33 +536,27 @@ int APS5_VABI sceShellCoreUtilActivateAbort(std::intptr_t handle) {
 }
 
 int APS5_VABI sceShellCoreUtilActivateGetStatus(std::intptr_t handle, std::int32_t* status, std::int32_t* result) {
+    PreserveErrno preserveErrno;
     if (status == nullptr || result == nullptr) return ShellCoreInvalidArgument;
-    const std::int32_t localStatus = ActivationStatus;
-    const std::int32_t localResult = 0;
-    const bool copied = GuestCopyOut_nid_no_patch(status, &localStatus, sizeof(localStatus)) && GuestCopyOut_nid_no_patch(result, &localResult, sizeof(localResult));
-    if (!copied) return ShellCoreInvalidArgument;
+    if (!CopyTwoGuestOutputs(status, ActivationStatus, result, std::int32_t{0})) return ShellCoreInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceShellCoreUtilActivateInit(std::int32_t type, std::intptr_t* handle) {
+    PreserveErrno preserveErrno;
     if (handle == nullptr) return ShellCoreInvalidArgument;
     const std::intptr_t cleared = 0;
-    const int savedErrno = errno;
-    const bool writable = GuestCopyOut_nid_no_patch(handle, &cleared, sizeof(cleared));
-    errno = savedErrno;
-    if (!writable) return ShellCoreInvalidArgument;
+    if (!GuestCopyOut_nid_no_patch(handle, &cleared, sizeof(cleared))) return ShellCoreInvalidArgument;
     const std::intptr_t localHandle = nextActivationHandle.fetch_add(ActivationHandleStep);
-    const bool copied = GuestCopyOut_nid_no_patch(handle, &localHandle, sizeof(localHandle));
-    errno = savedErrno;
-    if (!copied) return ShellCoreInvalidArgument;
+    if (!GuestCopyOut_nid_no_patch(handle, &localHandle, sizeof(localHandle))) return ShellCoreInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceShellCoreUtilActivateIsActivated(std::int32_t type, bool* activated) {
+    PreserveErrno preserveErrno;
     if (activated == nullptr) return ShellCoreInvalidArgument;
     const bool localActivated = true;
-    const bool copied = GuestCopyOut_nid_no_patch(activated, &localActivated, sizeof(localActivated));
-    if (!copied) return ShellCoreInvalidArgument;
+    if (!GuestCopyOut_nid_no_patch(activated, &localActivated, sizeof(localActivated))) return ShellCoreInvalidArgument;
     return 0;
 }
 
@@ -808,23 +836,11 @@ std::uint64_t APS5_VABI sceShellCoreUtilGetFreeSizeOfAvContentsTmp() {
 }
 
 int APS5_VABI sceShellCoreUtilGetFreeSizeOfUserPartition(std::uint64_t* freeSize, std::uint64_t* totalSize) {
+    PreserveErrno preserveErrno;
     const std::filesystem::space_info space = HostSpace();
-    const int savedErrno = errno;
-    if (freeSize != nullptr) {
-        const std::uint64_t localFree = space.available;
-        if (!GuestCopyOut_nid_no_patch(freeSize, &localFree, sizeof(localFree))) {
-            errno = savedErrno;
-            return static_cast<int>(0x80e30005);
-        }
+    if (!CopyTwoGuestOutputs(freeSize, static_cast<std::uint64_t>(space.available), totalSize, static_cast<std::uint64_t>(space.capacity))) {
+        return ShellCoreInvalidArgument;
     }
-    if (totalSize != nullptr) {
-        const std::uint64_t localTotal = space.capacity;
-        if (!GuestCopyOut_nid_no_patch(totalSize, &localTotal, sizeof(localTotal))) {
-            errno = savedErrno;
-            return static_cast<int>(0x80e30005);
-        }
-    }
-    errno = savedErrno;
     return 0;
 }
 
