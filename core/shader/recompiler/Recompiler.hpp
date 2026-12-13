@@ -180,6 +180,31 @@ inline constexpr std::uint32_t One = 3u;
 
 }
 
+namespace Packed4444Blend {
+
+inline constexpr std::uint32_t Enabled = 1u << 30u;
+inline constexpr std::uint32_t EquationMask = 0x7ffu;
+inline constexpr std::uint32_t AlphaShift = 11u;
+inline constexpr std::uint32_t MappingShift = 22u;
+
+constexpr std::uint32_t EncodeEquation(std::uint32_t source, std::uint32_t destination, std::uint32_t operation) {
+    return source | (destination << 4u) | (operation << 8u);
+}
+
+constexpr std::uint32_t Encode(std::uint32_t mapping, std::uint32_t color, std::uint32_t alpha) {
+    return Enabled | (mapping << MappingShift) | (alpha << AlphaShift) | color;
+}
+
+constexpr bool SupportsFactor(std::uint32_t factor) {
+    return factor <= 9u || factor == 14u;
+}
+
+constexpr bool ValidEquation(std::uint32_t equation) {
+    return SupportsFactor(equation & 0xfu) && SupportsFactor((equation >> 4u) & 0xfu) && (equation >> 8u) <= 4u;
+}
+
+}
+
 struct TargetBlend {
     bool enabled = false;
     bool snorm = false;
@@ -353,6 +378,36 @@ struct TessellationTargetLimits {
     std::uint32_t maxEvaluationOutputComponents;
 };
 
+struct DescriptorTargetLimits {
+    std::uint32_t stageResources = 0;
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageSampledImages = 0;
+    std::uint32_t stageStorageImages = 0;
+    std::uint32_t stageSamplers = 0;
+    std::uint32_t setStorageBuffers = 0;
+    std::uint32_t setSampledImages = 0;
+    std::uint32_t setStorageImages = 0;
+    std::uint32_t setSamplers = 0;
+    std::uint32_t imageTable = 0;
+    std::uint32_t storageTable = 0;
+    std::uint32_t samplerTable = 0;
+    std::uint32_t heapSamplers = 0;
+    std::uint32_t heapSampledImages = 0;
+    std::uint32_t heapStorageImages = 0;
+    std::uint32_t afterBindStageResources = 0;
+    std::uint32_t afterBindStageStorageBuffers = 0;
+    std::uint32_t afterBindStageSampledImages = 0;
+    std::uint32_t afterBindStageStorageImages = 0;
+    std::uint32_t afterBindStageSamplers = 0;
+    std::uint32_t afterBindSetStorageBuffers = 0;
+    std::uint32_t afterBindSetSampledImages = 0;
+    std::uint32_t afterBindSetStorageImages = 0;
+    std::uint32_t afterBindSetSamplers = 0;
+    std::uint64_t missingPlaceholderHeaps = 0;
+
+    bool operator==(const DescriptorTargetLimits& other) const = default;
+};
+
 struct SpirvTarget {
     std::uint32_t vulkanVersion;
     std::uint32_t spirvVersion;
@@ -411,6 +466,7 @@ struct SpirvTarget {
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
+    std::optional<DescriptorTargetLimits> descriptorLimits;
     bool allowBdaLookupUnroll = false;
 };
 

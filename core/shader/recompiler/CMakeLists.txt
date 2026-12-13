@@ -310,11 +310,14 @@ function(add_shader_recompiler target runtimeTarget)
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
+            PipelineSpecialization::IsPipelineAddress
+            PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
             PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
@@ -361,6 +364,7 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::EntryDirectory
             ShaderDiskCache::MappedBytes
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail

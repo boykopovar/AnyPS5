@@ -1,3 +1,5 @@
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "ImageTableAbi.hpp"
@@ -92,15 +94,41 @@ int main(int argc, char** argv) {
     try {
         const bool heap = argc == 2 && std::string_view(argv[1]) == "--heap";
         if (argc != 1 && !heap) throw std::invalid_argument("expected --heap");
+        if (heap) {
+            const char* setting = std::getenv("APS5_BINDLESS_IMAGES");
+            Require(setting != nullptr && std::string_view(setting) == "1", "--heap requires APS5_BINDLESS_IMAGES=1");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (heap && !device->BindlessImagesEnabled()) {
-            std::cout << "bindless images: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap\n";
+            const auto reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "the device did not start the requested bindless heap");
+            Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "bindless images: the required heap is unavailable: " + std::string(reason));
+            std::cout << "bindless images: skipped, " << reason << '\n';
             return VulkanTestSkipped;
         }
         if (heap && device->DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
             std::cout << "bindless images: skipped, unproven on CPU Vulkan (llvmpipe): it faults on a raw-address load that no invocation takes (issue #29543)\n";
             return VulkanTestSkipped;
+        }
+        if (heap) {
+            using AgcDriver::Graphics::DescriptorHeap;
+            const auto context = device->graphicsContext();
+            auto& live = context.bindlessTable->Heap();
+            DescriptorHeap layouts(context, DescriptorHeap::DeviceCapacities(context), DescriptorHeap::LayoutsOnly{});
+            Require(layouts.Held() == live.Held(), "layout-only mode changed the heap capacities");
+            for (const auto stages : {VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
+                const auto layout = layouts.Layout(stages);
+                Require(layout != VK_NULL_HANDLE && layouts.Layout(stages) == layout, "layout-only mode did not reuse the descriptor layout");
+            }
+            Require(layouts.EmptyLayout() != VK_NULL_HANDLE, "layout-only mode could not create an empty descriptor layout");
+            bool refused = false;
+            try {
+                static_cast<void>(layouts.Set(VK_SHADER_STAGE_COMPUTE_BIT));
+            } catch (const std::runtime_error&) {
+                refused = true;
+            }
+            Require(refused, "layout-only mode returned a descriptor set");
         }
         Run(*device, heap);
         std::cout << "bindless image materialization tests passed\n";

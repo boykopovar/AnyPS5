@@ -45,6 +45,7 @@ struct DescriptorBindingPlan {
     std::vector<PreparedImageMetadata> imageMetadata;
     std::vector<PipelineSpecializationConstant> specialization;
     std::vector<std::uint32_t> runtimeState;
+    std::vector<std::uint32_t> sampledImageState;
     bool storageData = false;
 };
 
