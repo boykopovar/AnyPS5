@@ -321,6 +321,7 @@ void vertexPointListTests() {
         Require(state.pointSize == 0.0f && state.pointSizeMin == 0.0f && state.pointSizeMax == 4.0f, "a vertex point size refused a zero register size or a zero clamp minimum");
         static_cast<void>(AgcDriver::Graphics::DecodeState(pointState(0, 0x00080008u, 0)));
     }
+    constexpr std::array<std::uint8_t, 8> spriteExports{0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u};
     for (const auto sprite : {1u << 17u, 1u << 23u}) {
         auto queue = pointState(0x01210000u, 0x00080008u, 0x00080008u);
         queue.context[0x1b5] = 0x486bu;
@@ -337,11 +338,22 @@ void vertexPointListTests() {
             }
             Require(std::ranges::any_of(reads, [](const auto& read) { return read.bank == AgcDriver::Graphics::RegisterBank::Context && read.offset == 0x1b5u; }), "the point sprite decode did not record its SPI_INTERP_CONTROL_0 read");
             for (const auto read : reads) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a register the point sprite decode reads: " + std::to_string(read.offset));
+            Require(AgcDriver::Graphics::PointSpriteControl(state.pointSpriteControl, AgcDriver::Graphics::DecodePixelStageInfo(queue.context, spriteExports)) == 0x486au, "a PT_SPRITE_TEX input lost the point sprite fields");
             queue.context[0x192] = 0;
-            Require(AgcDriver::Graphics::DecodeState(queue).pointSpriteControl == 0u, "point sprite fields were kept without a PT_SPRITE_TEX input");
+            Require(AgcDriver::Graphics::PointSpriteControl(state.pointSpriteControl, AgcDriver::Graphics::DecodePixelStageInfo(queue.context, spriteExports)) == 0u, "point sprite fields were kept without a PT_SPRITE_TEX input");
+            queue.context[0x1b6] = 1;
+            queue.context[0x193] = sprite;
+            std::vector<std::byte> header(sizeof(Shader));
+            Shader shader{};
+            shader.num_input_semantics = 3;
+            std::memcpy(header.data(), &shader, sizeof(shader));
+            const auto declared = AgcDriver::Graphics::DecodePixelStageInfo(queue.context, spriteExports, false, header);
+            Require(AgcDriver::Graphics::PointSpriteControl(state.pointSpriteControl, declared) == 0x486au, "a PT_SPRITE_TEX input the shader header declares lost the point sprite fields");
+            queue.context.erase(0x193);
+            queue.context[0x1b6] = 2;
             queue.context[0x192] = sprite;
         } else {
-            expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "point sprite texture coordinates of a 16-bit input's second half (SPI_PS_INPUT_CNTL PT_SPRITE_TEX_ATTR1) are not implemented");
+            expectFailure([&] { AgcDriver::Graphics::PointSpriteControl(AgcDriver::Graphics::DecodeState(queue).pointSpriteControl, AgcDriver::Graphics::DecodePixelStageInfo(queue.context, spriteExports)); }, "point sprite texture coordinates of a 16-bit input's second half (SPI_PS_INPUT_CNTL PT_SPRITE_TEX_ATTR1) are not implemented");
         }
         queue.context[0x1b5] = 0x4869u;
         const auto off = AgcDriver::Graphics::DecodeState(queue);
@@ -1944,6 +1956,13 @@ void UnexportedPixelInputTests() {
     const std::array<std::uint32_t, 5> all{0u, 1u, 2u, 4u, 5u};
     const auto unchanged = AgcDriver::Graphics::DefaultUnexportedInputs(pixel, all);
     Require(std::ranges::equal(unchanged.interpolatorSettings, pixel.interpolatorSettings), "inputs of exported parameters were changed");
+    ShaderRecompiler::ShaderPixelStageInfo sprite{};
+    sprite.interpolatorCount = 1;
+    sprite.interpolatorSettings[0] = 0x20000u;
+    sprite.pointSpriteControl = 0x086au;
+    Require(AgcDriver::Graphics::DefaultUnexportedInputs(sprite, {}).interpolatorSettings[0] == 0x20000u, "a sprite input replaced by S, T, 0 and 1 was given its default value");
+    sprite.pointSpriteControl = 0x206au;
+    Require(AgcDriver::Graphics::DefaultUnexportedInputs(sprite, {}).interpolatorSettings[0] == 0x20020u, "a sprite input that keeps an attribute component (SEL_NONE) was not given its default value");
 }
 
 void ShaderDeclaredPixelInputTests() {

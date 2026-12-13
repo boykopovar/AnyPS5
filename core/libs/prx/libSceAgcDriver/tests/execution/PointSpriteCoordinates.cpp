@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -94,6 +95,8 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t waveSize, bool barycentr
     };
     fragment.useCache = false;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    const bool replaced = sprite.control != 0u && std::ranges::none_of(sprite.selects, [](Select select) { return select == None; });
+    Require(pixelResult.fragmentParameters.empty() == replaced, std::string(sprite.name) + ": the pixel shader's parameter inputs do not match whether the sprite replaces every component");
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {Extent, Extent}, VK_FORMAT_R32G32B32A32_SFLOAT, sizeof(Pixels), 0xe4u, AgcDriver::Graphics::ColorTileMode::Linear, 16u};

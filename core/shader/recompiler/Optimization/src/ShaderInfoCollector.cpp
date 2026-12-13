@@ -333,7 +333,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
     slotInterpolation.fill(unassigned);
     std::array<bool, 32> slotPerVertex {};
     for (std::uint32_t input = 0; input < pixel->inputNum; input++) {
-        if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input])) {
+        if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input]) || pixel->InputIsWholePointSprite(input)) {
             continue;
         }
         const auto slot = pixel->InputSlot(input);
@@ -362,7 +362,7 @@ void CollectPixelInputs(const IrProgram& program, const ShaderPixelInputInfo* pi
     bool smooth = false;
     bool noPerspective = false;
     for (std::uint32_t input = 0; input < pixel->inputNum; input++) {
-        if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input])) {
+        if (!read[input] || (pixel->InputIsDefault(input) && !halfRead[input]) || pixel->InputIsWholePointSprite(input)) {
             continue;
         }
         const bool flatAlias = program.Metadata().barycentricEmulation &&

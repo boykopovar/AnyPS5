@@ -12,6 +12,7 @@ namespace AgcDriver::Graphics {
 
 ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& context, const std::array<std::uint8_t, 8>& exportMappings, bool nullProgram = false, std::span<const std::byte> shaderHeader = {});
 bool PixelEarlyZ(std::uint32_t shaderControl);
+std::uint32_t PointSpriteControl(std::uint32_t control, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
 ShaderRecompiler::ShaderPixelStageInfo DefaultUnexportedInputs(ShaderRecompiler::ShaderPixelStageInfo pixel, std::span<const std::uint32_t> parameterExports);
 ShaderRecompiler::ShaderComputeStageInfo DecodeComputeStageInfo(const Registers& shader, std::span<const std::byte> header);
 // A guest range DecodeVertexStageInfo read (an attribute word, a vertex V#) with the bytes as read:

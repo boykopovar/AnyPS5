@@ -263,6 +263,10 @@ struct ShaderPixelInputInfo {
         return (pointSpriteControl >> (2u + 3u * (component & 3u))) & 0x7u;
     }
 
+    [[nodiscard]] bool InputIsWholePointSprite(std::uint32_t input) const {
+        return InputIsPointSprite(input) && PointSpriteSelect(0) != 4u && PointSpriteSelect(1) != 4u && PointSpriteSelect(2) != 4u && PointSpriteSelect(3) != 4u;
+    }
+
     [[nodiscard]] bool PointSpriteTopOne() const {
         return (pointSpriteControl & 0x4000u) != 0u;
     }
