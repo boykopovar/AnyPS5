@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -65,15 +66,19 @@ bool CopyOut(void* destination, const void* source, std::size_t bytes) {
 }
 
 std::int32_t ReadStatus(const std::int32_t* status, const char* caller) {
-    Icu::RequireStatus(status);
     std::int32_t value = 0;
-    if (!CopyIn(&value, status, sizeof(value))) NotImplemented_nid_no_patch(caller);
+    if (!status || !CopyIn(&value, status, sizeof(value))) GuestFault_nid_no_patch(caller);
     return value;
 }
 
 void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
     if (outgoing == incoming) return;
-    if (!CopyOut(status, &outgoing, sizeof(outgoing))) NotImplemented_nid_no_patch(caller);
+    if (!CopyOut(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
+}
+
+void WriteFormattedStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    if (outgoing == incoming && outgoing != StringNotTerminatedWarning) return;
+    if (!CopyOut(status, &outgoing, sizeof(outgoing))) GuestFault_nid_no_patch(caller);
 }
 
 bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char* caller) {
@@ -102,15 +107,15 @@ bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char
 void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                          std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
-    if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
+    if (outgoingStatus > 0) return;
     std::int32_t toCopy = 0;
-    if (outgoingStatus == BufferOverflowError || outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
+    if (outgoingStatus == StringNotTerminatedWarning || length >= capacity) {
         toCopy = capacity;
     } else if (length >= 0) {
         toCopy = length + 1;
     }
     if (toCopy > 0 && !CopyOut(destination, hostBuffer, static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     }
 }
 
@@ -169,7 +174,7 @@ extern "C" {
 void APS5_VABI ureldatefmt_close_nid_postfix(URelativeDateTimeFormatter* reldatefmt) {
     if (!reldatefmt) return;
     auto slot = UnregisterFormatter(reldatefmt);
-    if (!slot) NotImplemented_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_close: invalid formatter");
     std::lock_guard slotLock(slot->mutex);
 }
 
@@ -182,8 +187,9 @@ std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFor
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
+    if (!formatter) GuestFault_nid_no_patch(__func__);
     const auto slot = AcquireFormatter(formatter);
-    if (!slot) NotImplemented_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_format: invalid formatter");
 
     std::int32_t outgoing = incoming;
     std::int32_t len = 0;
@@ -195,7 +201,7 @@ std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFor
                                         slot->handle, offset, unit, buf, cap, st);
                                 });
     }
-    WriteStatus(status, incoming, outgoing, __func__);
+    WriteFormattedStatus(status, incoming, outgoing, __func__);
     return len;
 }
 
@@ -208,8 +214,9 @@ std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDate
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
+    if (!formatter) GuestFault_nid_no_patch(__func__);
     const auto slot = AcquireFormatter(formatter);
-    if (!slot) NotImplemented_nid_no_patch(__func__);
+    if (!slot) throw std::invalid_argument("ureldatefmt_formatNumeric: invalid formatter");
 
     std::int32_t outgoing = incoming;
     std::int32_t len = 0;
@@ -221,7 +228,7 @@ std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDate
                                         slot->handle, offset, unit, buf, cap, st);
                                 });
     }
-    WriteStatus(status, incoming, outgoing, __func__);
+    WriteFormattedStatus(status, incoming, outgoing, __func__);
     return len;
 }
 
