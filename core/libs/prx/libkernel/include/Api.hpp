@@ -6,11 +6,8 @@
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "SceTypes.hpp"
-#include <mutex>
-#include <condition_variable>
-#include <atomic>
-#include <thread>
-#include <string>
+#include <cstddef>
+#include <cstdint>
 
 struct KernelIovec {
     void* base;
@@ -115,24 +112,9 @@ struct GuestStack {
     int flags;
 };
 
-struct PthreadBarrierPrivate {
-    std::mutex mutex;
-    std::condition_variable changed;
-    unsigned count;
-    unsigned arrived = 0;
-    unsigned active = 0;
-    std::uint64_t generation = 0;
-    std::string name;
-    bool named = false;
-};
-
-struct PthreadBarrierattrPrivate {
-    int pshared = 0;
-};
-
-struct PthreadSpinlockPrivate {
-    std::atomic<std::thread::id> owner{};
-};
+struct PthreadBarrierPrivate;
+struct PthreadBarrierattrPrivate;
+struct PthreadSpinlockPrivate;
 
 struct SceKernelProsperoSystemSwVersion {
     std::uint64_t size;
