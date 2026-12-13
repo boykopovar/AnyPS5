@@ -6,6 +6,7 @@
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestErrno.hpp"
+#include <atomic>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -52,6 +53,7 @@ constexpr std::int64_t DefaultMessages = 10;
 constexpr std::int64_t DefaultMessageSize = 1024;
 constexpr unsigned PriorityMax = 64;
 constexpr std::size_t NameBytes = 256;
+constexpr std::int64_t MaxQueues = 100;
 constexpr std::size_t StackMessageBytes = 1024;
 constexpr std::size_t DirectOpenLimit = 4096;
 
@@ -67,7 +69,11 @@ struct Message {
     std::unique_ptr<char[]> data;
 };
 
+std::atomic<std::int64_t> g_liveQueues{0};
+
 struct Queue {
+    Queue() { ++g_liveQueues; }
+    ~Queue() { --g_liveQueues; }
     std::mutex lock;
     TimedWait::Condition readable;
     TimedWait::Condition writable;
@@ -268,6 +274,7 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
     const bool exists = found != g_queues.end() && found->first == name;
     if (!exists) {
         if (!create) return Fail(GuestEnoent);
+        if (g_liveQueues.load() >= MaxQueues) return Fail(GuestEnfile);
         queue = std::make_shared<Queue>();
         if (attr != nullptr) {
             queue->maxmsg = localAttr.maxmsg;

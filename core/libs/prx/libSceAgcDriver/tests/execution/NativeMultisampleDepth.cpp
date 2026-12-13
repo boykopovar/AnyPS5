@@ -870,7 +870,9 @@ public:
                 for (std::uint32_t x = 0u; x < extent.width; ++x) {
                     const float value = depth(x, y, sample);
                     context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, shared->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 4u, &value);
-                    state.SetScissor(context, VkRect2D{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {1u, 1u}});
+                    const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), 1.0f, 1.0f, 0.0f, 1.0f};
+                    state.SetViewport(context, viewport);
+                    state.SetScissor(context, VkRect2D{{0, 0}, extent});
                     state.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, reference(x, y, sample));
                     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3u, 1u, 0u, 0u);
                 }
@@ -896,8 +898,9 @@ public:
             for (std::uint32_t row = extent.height; row-- > 0u;) {
                 for (std::uint32_t column = extent.width; column-- > 0u;) {
                     const auto x = column, y = row;
-                    const VkRect2D scissor{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {1u, 1u}};
-                    state.SetScissor(context, scissor);
+                    const VkViewport viewport{static_cast<float>(column), static_cast<float>(row), 1.0f, 1.0f, 0.0f, 1.0f};
+                    state.SetViewport(context, viewport);
+                    state.SetScissor(context, VkRect2D{{0, 0}, extent});
                     state.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, reference(x, y, sample));
                     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3u, 1u, 0u, 0u);
                 }
@@ -965,9 +968,9 @@ private:
                 depth.front = depth.back = {VK_STENCIL_OP_KEEP, stencil->pass, VK_STENCIL_OP_KEEP, stencil->compare, 0xffu, 0xffu, 0u};
             }
             VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-            constexpr std::array<VkDynamicState, 2> dynamicStates{VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_SCISSOR};
+            constexpr std::array<VkDynamicState, 3> dynamicStates{VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT};
             VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-            dynamic.dynamicStateCount = perPixel ? 2u : 1u;
+            dynamic.dynamicStateCount = perPixel ? 3u : 1u;
             dynamic.pDynamicStates = dynamicStates.data();
             VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             info.pDynamicState = &dynamic;
@@ -2643,7 +2646,7 @@ void CheckStencilTarget(Context context, std::uint32_t fragments, bool one, bool
     std::printf("Native depth-stencil samples=%u clear=%u fill=%u: imported, stencil-tested, sampled%s\n", fragments, one, filling, filling ? " and refilled three times" : "");
 }
 
-enum class PlaneFault { None, StencilByte, StencilWrite, UnwatchedStencil, HtileWord, PartialStencilFill, UnmappedPartialStencilFill, StencilFillPattern, StencilFillUnstored, StencilFillCpuWrite, StencilFillStoredFirst, StencilSameValueStore, StencilOtherValueStore, UnmappedPartialHtileFill };
+enum class PlaneFault { None, StencilByte, StencilWrite, UnwatchedStencil, HtileWord, PartialStencilFill, UnmappedPartialStencilFill, StencilFillPattern, StencilFillUnstored, StencilFillCpuWrite, StencilFillStoredFirst, StencilSameValueStore, StencilOtherValueStore, UnmappedPartialHtileFill, ReleasedStencil };
 enum class PlaneFill { None, Htile, Stencil, Both };
 
 void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool one, PlaneFill fill, PlaneFault fault = PlaneFault::None, bool pipeAligned = true) {
@@ -2743,6 +2746,37 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
         sample(fetch, nullptr, 0.0f, 0.25f);
         NoteDepthMetadataFill(target.htileAddress, metadataBytes, clearWord);
         Require(CachedSampledTexture(context, words) == texture, "a whole fill over an unmapped HTILE plane replaced the sampled view");
+        sample(fetch, nullptr, 0.0f, 0.25f);
+        sample(bareFetch, nullptr, 0.0f, 0.25f);
+    }
+    if (fault == PlaneFault::ReleasedStencil) {
+        struct Released {
+            void* pointer;
+            std::size_t bytes;
+            Released(void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes) {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                Require(VirtualProtect(pointer, bytes, PAGE_NOACCESS, &previous) != 0, "cannot protect the released stencil plane");
+#else
+                Require(mprotect(pointer, bytes, PROT_NONE) == 0, "cannot protect the released stencil plane");
+#endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+            }
+            ~Released() {
+#ifdef _WIN32
+                DWORD previous = 0u;
+                VirtualProtect(pointer, bytes, PAGE_READWRITE, &previous);
+#else
+                mprotect(pointer, bytes, PROT_READ | PROT_WRITE);
+#endif
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+            }
+        };
+        RetireUnmappedDepth_nid_no_patch(stencil.Address(), stencilBytes);
+        const Released released(stencil.Data(), stencilBytes);
+        Require(!AgcDriver::GuestMemory::Accessible(stencil.Data(), stencilBytes) && AgcDriver::GuestMemory::Watched(stencil.Address(), stencilBytes), "a released stencil plane fixture must stay watched and become inaccessible");
+        Require(DepthSurfaceAt(target.address), "a released stencil plane retired the native depth owner");
+        Require(CachedSampledTexture(context, words) == texture, "a released stencil plane replaced the sampled view");
         sample(fetch, nullptr, 0.0f, 0.25f);
         sample(bareFetch, nullptr, 0.0f, 0.25f);
     }
@@ -4228,7 +4262,7 @@ void CheckUnevenPlaneWithoutHtile(Context context, std::uint32_t samples) {
     for (std::size_t index = 0u; index < outsideWords.size(); ++index) outside[firstOutside + index] = std::bit_cast<float>(outsideWords[index]);
     store(outside);
     const bool detiles = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
-    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT);
+    const bool copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && MultisampleDepthCopyWorks(context, VK_FORMAT_D32_SFLOAT, samples);
     const bool draws = detiles && context.sampleRateShading;
     std::string outsideResult = "refused";
     if (!copies) {
@@ -4280,7 +4314,7 @@ UnevenPlaneImport UnevenPlaneImports(const Context& context, VkExtent2D extent, 
     const bool writes = context.storageImageMultisample && context.storageImageWriteWithoutFormat;
     const bool detiles = writes && offers(VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_STORAGE_BIT, 0u);
     UnevenPlaneImport imports;
-    imports.copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sampleFlags);
+    imports.copies = detiles && context.depthRangeUnrestricted && DirectDepthCopy(context, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_FORMAT_R32_SFLOAT) && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, sampleFlags) && MultisampleDepthCopyWorks(context, VK_FORMAT_D32_SFLOAT_S8_UINT, samples);
     imports.depth = imports.copies || (detiles && context.sampleRateShading && offers(VK_FORMAT_R32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, sampleFlags));
     imports.stencil = writes && context.sampleRateShading && offers(VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0u) && (context.limits.framebufferStencilSampleCounts & samples) != 0u;
     return imports;
@@ -7227,6 +7261,8 @@ int main(int argc, char** argv) {
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped stencil plane");
             CheckSeparateStencilTarget(context, 4u, true, PlaneFill::None, PlaneFault::UnmappedPartialHtileFill, false);
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped HTILE");
+            for (const bool pipeAligned : {true, false}) CheckSeparateStencilTarget(context, 4u, true, PlaneFill::None, PlaneFault::ReleasedStencil, pipeAligned);
+            std::puts("Native depth with a separate stencil plane stayed sampled after the guest released its stencil plane");
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!supported(samples)) { unavailable += 4u; continue; }
                 for (const auto path : {GhostFill::Stored, GhostFill::QueuedAfterNote, GhostFill::QueuedBeforeNote, GhostFill::QueuedNotedTwice}) { CheckGhostSequence(context, samples, path); ++checked; }

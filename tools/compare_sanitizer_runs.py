@@ -53,8 +53,10 @@ def load_report(path):
                     raise ValueError(f"{name}: {field} must be a string or null")
             if test["known_reason"] is not None and not test["known_reason"].strip():
                 raise ValueError(f"{name}: known_reason cannot be empty")
-            expected = test["outcome"] == "failed" and test["known_reason"] is None
-            if type(test.get("unexpected")) is not bool or test["unexpected"] != expected:
+            unexpected = test.get("unexpected")
+            failed = test["outcome"] == "failed"
+            if (type(unexpected) is not bool or (unexpected and not failed)
+                    or (failed and not unexpected and test["known_reason"] is None)):
                 raise ValueError(f"{name}: unexpected disagrees with outcome and known_reason")
             tests[name] = test
         if data["unexpected_failure"] != any(test["unexpected"] for test in tests.values()):
@@ -68,7 +70,7 @@ def compare(baseline, current):
     previous_title, before = baseline
     current_title, after = current
     groups = {key: [] for key, _ in GROUPS}
-    for name in sorted(set(before) | set(after)):
+    for name in before.keys() | after.keys():
         old, new = before.get(name), after.get(name)
         group = None
         if new and new["unexpected"]:
@@ -82,6 +84,8 @@ def compare(baseline, current):
             groups[group].append({"name": name, "before": old["outcome"] if old else None,
                                   "after": new["outcome"] if new else None,
                                   "known_reason": context["known_reason"], "report": context["report"]})
+    for rows in groups.values():
+        rows.sort(key=lambda row: row["name"])
     return {"format": 1, "baseline": previous_title, "current": current_title,
             "new_unexpected_failure": bool(groups["new_unexpected"]), **groups}
 

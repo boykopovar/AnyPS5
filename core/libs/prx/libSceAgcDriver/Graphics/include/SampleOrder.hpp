@@ -70,7 +70,10 @@ void RecordSampleOrder(const Context& context, CommandState& recording, const Sa
 void RecordDepthSampleLocations(const Context& context, VkCommandBuffer commands, const DepthSampleLocations& depth);
 void RecordDepthSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept);
 void RecordStencilSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept);
-std::array<std::span<const std::uint32_t>, 9> SampleOrderShaderModules();
+std::string MaskedDepthRestoreRefusal(const Context& context, const State& state);
+std::shared_ptr<void> RecordMaskedDepthSave(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent);
+void RecordMaskedDepthRestore(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent, std::uint8_t quadPixelMask, const std::shared_ptr<void>& saved, std::vector<std::shared_ptr<void>>& kept);
+std::array<std::span<const std::uint32_t>, 12> SampleOrderShaderModules();
 void ClearSampleOrders(VkDevice device);
 
 }

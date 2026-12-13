@@ -911,6 +911,8 @@ void TestSignedAndEnveloped() {
     RequireInteger(signer->issuerAndSerial->serial, SignerSerial, 1);
     RequireOctets(signer->encDigest, SignerDigest, 4);
     RequireEncContent(data->encData);
+    const_cast<LibreSsl3Pkcs7SignerInfo*>(signer)->pkey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(signer->pkey != nullptr);
     PKCS7_free_nid_postfix(pkcs7);
     Require(allocations.empty());
 }
