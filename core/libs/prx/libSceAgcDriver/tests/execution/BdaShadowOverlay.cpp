@@ -593,6 +593,67 @@ int main() {
             SyncRecorder();
         }
 
+        {
+            constexpr std::size_t CrossSlabBytes = 16u << 20u;
+            GuestBlock crossSlabGuest(CrossSlabBytes);
+            const HostImport* crossImport = nullptr;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                crossImport = HostImportFor(context, crossSlabGuest.Address(), crossSlabGuest.Bytes(), ImportRequester::Access);
+            }
+            if (crossImport != nullptr && crossImport->address != 0 && AgcDriver::GuestMemory::Watched(crossSlabGuest.Address(), crossSlabGuest.Bytes())) {
+                const auto boundary = SlabBoundary(*crossImport, crossSlabGuest.Address());
+                if (boundary > crossSlabGuest.Address() && boundary + Unit <= crossSlabGuest.Address() + crossSlabGuest.Bytes()) {
+                    const auto leftUnit = boundary - Unit;
+                    const auto rightUnit = boundary;
+                    const auto leftWordOffset = static_cast<std::size_t>((leftUnit - crossSlabGuest.Address()) / 4u);
+                    const auto rightWordOffset = static_cast<std::size_t>((rightUnit - crossSlabGuest.Address()) / 4u);
+                    std::fill(crossSlabGuest.Words() + leftWordOffset, crossSlabGuest.Words() + leftWordOffset + Unit / 4u, InitialUnit1);
+                    std::fill(crossSlabGuest.Words() + rightWordOffset, crossSlabGuest.Words() + rightWordOffset + Unit / 4u, InitialUnit2);
+                    AgcDriver::GuestMemory::CollectWritesUncached(leftUnit, 2 * Unit);
+                    ShadowFillRange(context, *crossImport, leftUnit, Unit, ShadowUnit1);
+                    ShadowFillRange(context, *crossImport, rightUnit, Unit, ShadowUnit2);
+
+                    const bool savedNoCache = RuntimeSwitches::Set(RuntimeSwitch::NoShadowOverlayCache);
+                    struct RestoreCrossSwitch {
+                        bool previous;
+                        ~RestoreCrossSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, previous); }
+                    } restoreCrossSwitch{savedNoCache};
+                    RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+
+                    std::vector<ShadowBdaOverlay> initialCross;
+                    std::vector<ShadowBdaOverlay> cachedCross;
+                    {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        initialCross = CollectShadowBdaOverlays(context.device, crossSlabGuest.Address(), crossSlabGuest.Bytes(), false);
+                        cachedCross = CollectShadowBdaOverlays(context.device, crossSlabGuest.Address(), crossSlabGuest.Bytes(), false);
+                    }
+                    Require(initialCross.size() == 2 && cachedCross.size() == 2 && cachedCross[0].begin == leftUnit && cachedCross[0].end == boundary && cachedCross[1].begin == rightUnit && cachedCross[1].end == rightUnit + Unit, "BDA shadow overlay cache: cross-slab units were not cached across slab boundary");
+
+                    crossSlabGuest.Words()[leftWordOffset] = BdaWrite1;
+                    AgcDriver::GuestMemory::Unwatch(rightUnit, Unit);
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                    std::vector<ShadowBdaOverlay> afterCrossFail;
+                    {
+                        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                        afterCrossFail = CollectShadowBdaOverlays(context.device, crossSlabGuest.Address(), crossSlabGuest.Bytes(), false);
+                    }
+                    Require(afterCrossFail.empty(), "BDA shadow overlay cache: cross-slab failed CollectWrites returned a stale shadow for the left slab");
+
+                    output.Data()[0] = 0u;
+                    output.Data()[1] = 0u;
+                    {
+                        const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(leftUnit, leftUnit, output));
+                        device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+                        device->WaitIdle();
+                    }
+                    Require(output.Data()[0] == BdaWrite1, "BDA shadow overlay cache: BDA read after cross-slab failed CollectWrites missed CPU write");
+                    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> rewatchRange{{{rightUnit, rightUnit + Unit}}};
+                    AgcDriver::GuestMemory::Rewatch(rewatchRange);
+                }
+            }
+        }
+
         std::puts("BDA shadow overlay tests passed");
         return 0;
     } catch (const std::exception& error) {
