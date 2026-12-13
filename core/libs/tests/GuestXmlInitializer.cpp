@@ -397,6 +397,8 @@ void TestInitializerAllocatorFault() {
         threwDeallocate = true;
     }
     Require(threwDeallocate, "a deallocator fault propagates out of terminate");
+    Require(stuck.impl == nullptr, "a throwing terminate retires the initializer handle");
+    Require(terminating.log == "a32 a16 a200 f2 ", "the throwing terminate attempts to release only the engine block it reached");
 
     TestAllocator afterAllocator{};
     afterAllocator.base.vtable = &g_testVtable;
@@ -406,9 +408,26 @@ void TestInitializerAllocatorFault() {
     XmlHandle afterTerminateFault{nullptr};
     Require(Initialize(&afterTerminateFault, &afterParameter) == 0 && afterTerminateFault.impl != nullptr, "an initialize after a deallocator fault succeeds");
     Require(afterAllocator.log == "a32 a16 a200 ", "the initialize after a deallocator fault allocates the wrapper and the engine block");
+    Require(Terminate(&stuck, &terminatingParameter) == static_cast<int>(0x80850002), "a retired handle does not terminate after another initializer starts");
+    Require(terminating.log == "a32 a16 a200 f2 ", "a retired handle releases nothing of the initializer that follows");
+    _ZN3sce3Xml11InitializerD1Ev(&stuck);
+    Require(terminating.log == "a32 a16 a200 f2 ", "the destructor of a retired handle releases nothing of the initializer that follows");
     Require(Terminate(&afterTerminateFault, &afterParameter) == 0, "the initializer after a deallocator fault terminates");
     Require(afterAllocator.log == "a32 a16 a200 f2 f1 f0 ", "the initializer after a deallocator fault frees its own blocks");
     for (void* block : afterAllocator.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    TestAllocator finalAllocator{};
+    finalAllocator.base.vtable = &g_testVtable;
+    void* const finalUserData = reinterpret_cast<void*>(0x1357);
+    finalAllocator.expectedUserData = finalUserData;
+    const XmlInitParameter finalParameter{&finalAllocator.base, finalUserData, {0x10000, 0x7777}};
+    XmlHandle afterRetiredHandle{nullptr};
+    Require(Initialize(&afterRetiredHandle, &finalParameter) == 0 && afterRetiredHandle.impl != nullptr, "an initialize after a retired handle succeeds");
+    Require(finalAllocator.log == "a32 a16 a200 ", "the initialize after a retired handle allocates the wrapper and the engine block");
+    Require(Terminate(&afterRetiredHandle, &finalParameter) == 0, "the initializer after a retired handle terminates");
+    Require(finalAllocator.log == "a32 a16 a200 f2 f1 f0 ", "the initializer after a retired handle frees its own blocks");
+    for (void* block : finalAllocator.blocks) {
         if (block != nullptr) std::free(block);
     }
     for (void* block : terminating.blocks) {

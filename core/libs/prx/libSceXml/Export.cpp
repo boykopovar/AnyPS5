@@ -156,12 +156,17 @@ void XmlTerminate(XmlHandle* self) {
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
-    XmlEngineRelease();
-    if (g_xmlAllocatorWrapper != nullptr) {
-        XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
-        g_xmlAllocatorWrapper = nullptr;
+    try {
+        XmlEngineRelease();
+        if (g_xmlAllocatorWrapper != nullptr) {
+            XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
+            g_xmlAllocatorWrapper = nullptr;
+        }
+        XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
+    } catch (...) {
+        ClearHandle(self);
+        throw;
     }
-    XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     localSelf.impl = nullptr;
     CopyOutGuest(self, localSelf);
 }
