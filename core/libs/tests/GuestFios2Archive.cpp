@@ -346,7 +346,7 @@ int main() {
     lzmaBytes[10] = 'm';
     lzmaBytes[11] = 'a';
     const std::filesystem::path lzmaPath = tempRoot / "lzma.psarc";
-    WriteFileBytes(lzmaPath, lzmaBytes);
+    WriteFile(lzmaPath, lzmaBytes);
     const std::string lzma = lzmaPath.generic_string();
     bool lzmaSizeThrew = false;
     try {
@@ -371,7 +371,7 @@ int main() {
     unknownBytes[10] = 'g';
     unknownBytes[11] = 'u';
     const std::filesystem::path unknownPath = tempRoot / "unknown.psarc";
-    WriteFileBytes(unknownPath, unknownBytes);
+    WriteFile(unknownPath, unknownBytes);
     const std::string unknown = unknownPath.generic_string();
     REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, unknown.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_ARCHIVE);
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, unknown.c_str(), "/unknown", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
