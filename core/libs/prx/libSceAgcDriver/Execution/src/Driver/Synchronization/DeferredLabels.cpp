@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelDeadlines.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
@@ -239,6 +240,13 @@ void Driver::runCaptureCheckHook() {
 
 bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
     if (Recapturing::Get()) return false;
+    if (DrawPipeline::HoldsKnownStores() && compared.empty()) {
+        auto& pipeline = DrawPipeline::Queue0();
+        const auto answered = [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && pipeline.Overlaps(region.guestAddress, region.bytes.size()) && pipeline.LeavesBytes(region.guestAddress, region.bytes); };
+        if (std::any_of(regions.begin(), regions.end(), answered)) {
+            return std::any_of(regions.begin(), regions.end(), [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && !answered(region) && GuestMemory::CompareMapped(region.guestAddress, region.bytes) == GuestMemory::Compare::Differs; });
+        }
+    }
     const bool mark = compared.size() == regions.size();
     std::vector<VouchedRegions> vouched;
     if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);
