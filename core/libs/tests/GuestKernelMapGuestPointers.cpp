@@ -11,6 +11,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include "prx/libc/include/GuestArena.hpp"
 #include <windows.h>
 #else
 #include <sys/mman.h>
@@ -130,6 +131,44 @@ void CheckDirect() {
     Require(sceKernelReleaseDirectMemory(physical, GuestPageSize) == 0);
 }
 
+#ifdef _WIN32
+void CheckWatchedMapSlots() {
+    constexpr std::size_t bytes = 0x10000;
+    auto** slots = static_cast<void**>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, bytes));
+    Require(slots != nullptr);
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
+    Require(section != nullptr);
+    GuestArena::GuestArenaMap_nid_postfix(slots, bytes, section, 0, PAGE_READWRITE);
+    const auto collect = [slots] {
+        void* page = nullptr;
+        std::size_t count = 1;
+        Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(slots), 0x1000, &page, &count, true));
+        return count;
+    };
+    const auto requireArmed = [slots] {
+        MEMORY_BASIC_INFORMATION memory{};
+        Require(VirtualQuery(slots, &memory, sizeof(memory)) == sizeof(memory) && memory.Protect == PAGE_READONLY);
+    };
+    collect();
+    requireArmed();
+    Require(sceKernelMapNamedSystemFlexibleMemory(slots, GuestPageSize, ReadWrite, 0, "system") == 0);
+    Require(slots[0] != nullptr && collect() == 1);
+    Unmap(slots[0]);
+
+    std::int64_t physical = -1;
+    Require(sceKernelAllocateDirectMemory(0, static_cast<std::int64_t>(sceKernelGetDirectMemorySize()), GuestPageSize, GuestPageSize, 0, &physical) == 0);
+    requireArmed();
+    Require(sceKernelMapNamedDirectMemory(slots + 1, GuestPageSize, ReadWrite, 0, physical, 0, "direct") == 0);
+    Require(slots[1] != nullptr && collect() == 1);
+    Unmap(slots[1]);
+    Require(sceKernelReleaseDirectMemory(physical, GuestPageSize) == 0);
+    GuestArena::GuestArenaReset_nid_postfix(slots, bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    Require(CloseHandle(section) != 0);
+    GuestArena::GuestArenaRelease_nid_postfix(slots, bytes);
+}
+#endif
+
 void CheckReserve() {
     void** unmapped = UnmappedSlot();
     void** readOnly = ReadOnlySlot(nullptr);
@@ -149,6 +188,9 @@ void CheckReserve() {
 int main() {
     CheckFlexible();
     CheckDirect();
+#ifdef _WIN32
+    CheckWatchedMapSlots();
+#endif
     CheckReserve();
     return 0;
 }
