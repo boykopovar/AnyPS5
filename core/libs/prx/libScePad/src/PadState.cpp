@@ -439,7 +439,8 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
         }
         writer.emplace(path);
     }
-    static const bool active = player.Active() || writer->Active();
+    static const bool reported = !writer->Active() && LibcRunReportEnabled_nid_no_patch();
+    static const bool active = player.Active() || writer->Active() || reported;
     if (!active) return;
     if (const auto replayed = player.At(now); replayed && (data.buttons & kInterceptedButton) == 0) {
         data.buttons = replayed->buttons;
@@ -454,7 +455,6 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
     recordedAt = now;
     const Pad::RecordedState state{data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}, {data.analog_buttons_l2, data.analog_buttons_r2}};
     if (writer->Active()) writer->Record(now, state);
-    static const bool reported = !writer->Active() && LibcRunReportEnabled_nid_no_patch();
     if (!reported) return;
     static Pad::RecordingClock reportClock;
     static bool headerSent = false;
