@@ -267,7 +267,7 @@ LibreSslX509Lookup* FindLookup(const Stack* guestStack, const LibreSslX509Lookup
         CopyGuestBytes(lookups, stack.data + first, static_cast<std::size_t>(count) * sizeof(char*), function);
         for (int index = 0; index < count; ++index) {
             auto* lookup = reinterpret_cast<LibreSslX509Lookup*>(lookups[index]);
-            if (!lookup) throw std::invalid_argument(std::string(function) + ": listed lookup is null");
+            if (!lookup) GuestFault_nid_no_patch(function);
             if (CopyGuestRecord(&lookup->method, function) == method) return lookup;
         }
         first += count;
@@ -373,10 +373,10 @@ LibreSslX509LookupMethod* APS5_VABI X509_LOOKUP_file_nid_postfix(void) {
 }
 
 LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Store* store, LibreSslX509LookupMethod* method) {
-    if (!store) throw std::invalid_argument(std::string(__func__) + ": null store");
+    if (!store) GuestFault_nid_no_patch(__func__);
     auto* lookupMethods = static_cast<Stack*>(CopyGuestRecord(store, __func__).lookupMethods);
     if (auto* existing = FindLookup(lookupMethods, method, __func__)) return existing;
-    if (!method) throw std::invalid_argument(std::string(__func__) + ": null method");
+    if (!method) GuestFault_nid_no_patch(__func__);
     const auto guestMethod = CopyGuestRecord(method, __func__);
     auto* lookup = static_cast<LibreSslX509Lookup*>(malloc_nid_postfix(sizeof(LibreSslX509Lookup)));
     if (!lookup) return nullptr;
@@ -433,7 +433,7 @@ int APS5_VABI X509_VERIFY_PARAM_set1_host_nid_postfix(LibreSslX509VerifyParam* p
 
 int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate) {
     if (!certificate) return 0;
-    if (!store) throw std::invalid_argument("X509_STORE_add_cert: null store");
+    if (!store) GuestFault_nid_no_patch(__func__);
     auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
     if (!objects) throw std::invalid_argument("X509_STORE_add_cert: null store objects");
     CopyGuestRecord(certificate, __func__);

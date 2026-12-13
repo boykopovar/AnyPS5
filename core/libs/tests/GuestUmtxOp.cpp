@@ -1185,6 +1185,26 @@ static void MutexWakeReleasesAWaiterOnAnOwnerDeadMutex() {
     waiter.join();
 }
 
+static void MutexWake2ReleasesAWaiterOnAnUnrecoverableOwner(std::uint32_t unlockedOwner, int error) {
+    Umutex mutex;
+    mutex.flags = ROBUST;
+    mutex.owner = 123456;
+    std::atomic<int> state{0};
+    std::thread waiter([&] {
+        state.store(1);
+        KernelTimespec failsafe = FailsafeTimeout();
+        Require(FailsWith(Umtx(&mutex, UMTX_OP_MUTEX_LOCK, 0, SizeOf(sizeof(failsafe)), &failsafe), error));
+        state.store(2);
+    });
+    AwaitCount(state, 1);
+    std::this_thread::sleep_for(SETTLE);
+    Require(state.load() == 1 && std::atomic_ref<std::uint32_t>(mutex.owner).load() == (CONTESTED | 123456));
+    std::atomic_ref<std::uint32_t>(mutex.owner).store(unlockedOwner);
+    Require(Umtx(&mutex, UMTX_OP_MUTEX_WAKE2, ROBUST) == 0);
+    AwaitCount(state, 2);
+    waiter.join();
+}
+
 static void ExitDoesNotReleaseANonRobustMutex() {
     Umutex plain;
     Umutex robust;
@@ -1277,6 +1297,8 @@ int main() {
     RobustPriorityInheritingMutexOfAnExitedOwnerIsRecoverable();
     RobustMutexWaiterGetsOwnerDeadWhenTheOwnerExits();
     MutexWakeReleasesAWaiterOnAnOwnerDeadMutex();
+    MutexWake2ReleasesAWaiterOnAnUnrecoverableOwner(RB_OWNERDEAD, GUEST_EOWNERDEAD);
+    MutexWake2ReleasesAWaiterOnAnUnrecoverableOwner(RB_NOTRECOV, GUEST_ENOTRECOVERABLE);
     ExitDoesNotReleaseANonRobustMutex();
     ExitStopsAtAMisalignedRobustEntry();
 }

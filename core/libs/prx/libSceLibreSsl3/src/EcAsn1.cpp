@@ -614,6 +614,8 @@ constexpr int InvalidField = 103;
 constexpr int BooleanIsWrongLength = 106;
 constexpr int PointIsNotOnCurve = 107;
 constexpr int BnNoInverse = 108;
+constexpr int BnPIsNotPrime = 112;
+constexpr int BnTooManyIterations = 113;
 constexpr int InvalidCompressionBit = 109;
 constexpr int InvalidCompressedPoint = 110;
 constexpr int D2iEcpkParametersFailure = 117;
@@ -638,6 +640,7 @@ constexpr int UnknownCofactor = 164;
 constexpr int WrongTag = 168;
 constexpr int NestedAsn1String = 197;
 constexpr int BmpStringIsWrongLength = 214;
+constexpr int InvalidTimeFormat = 132;
 constexpr int UniversalStringIsWrongLength = 215;
 constexpr int InvalidObjectEncoding = 216;
 constexpr int InvalidBitStringBitsLeft = 220;
@@ -671,7 +674,8 @@ constexpr unsigned char CharacteristicTwoField[] = {0x2a, 0x86, 0x48, 0xce, 0x3d
 constexpr unsigned char OnBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x01};
 constexpr unsigned char TpBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x02};
 constexpr unsigned char PpBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x03};
-constexpr int SupportedCurves[] = {409, 415, 711, 712, 713, 714, 715, 716, 928, 932, 934};
+constexpr int FirstNamedCurve = 409;
+constexpr int LastNamedCurve = 936;
 
 using Bytes = std::span<const unsigned char>;
 
@@ -1039,6 +1043,40 @@ bool LongContent(Bytes content) {
     return true;
 }
 
+bool TimeDigits(Bytes& content, int& value) {
+    if (content.size() < 2 || content[0] < '0' || content[0] > '9' || content[1] < '0' || content[1] > '9') return false;
+    value = (content[0] - '0') * 10 + (content[1] - '0');
+    content = content.subspan(2);
+    return true;
+}
+
+bool ValidTime(Bytes content, bool generalized) {
+    int year;
+    int part;
+    if (!TimeDigits(content, part)) return false;
+    if (generalized) {
+        year = part * 100;
+        if (!TimeDigits(content, part)) return false;
+        year += part;
+    } else {
+        year = 1900 + part;
+        if (year < 1950) year += 100;
+    }
+    int month;
+    int day;
+    int hour;
+    int minute;
+    int second;
+    if (!TimeDigits(content, month) || month < 1 || month > 12) return false;
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const int days = month == 2 ? (leap ? 29 : 28) : (month == 4 || month == 6 || month == 9 || month == 11) ? 30 : 31;
+    if (!TimeDigits(content, day) || day < 1 || day > days) return false;
+    if (!TimeDigits(content, hour) || hour > 23) return false;
+    if (!TimeDigits(content, minute) || minute > 59) return false;
+    if (!TimeDigits(content, second) || second > 59) return false;
+    return content.size() == 1 && content[0] == 'Z';
+}
+
 bool AnyContent(int type, Bytes content) {
     switch (type) {
     case ObjectTag:
@@ -1058,7 +1096,9 @@ bool AnyContent(int type, Bytes content) {
     }
     case UtcTimeTag:
     case GeneralizedTimeTag:
-        NotImplemented_nid_no_patch("d2i_ECParameters: a time value in an ANY field of explicit curve parameters");
+        if (ValidTime(content, type == GeneralizedTimeTag)) return true;
+        PutAsn1Error(InvalidTimeFormat);
+        return false;
     case BmpStringTag:
         if ((content.size() & 1) == 0) return true;
         PutAsn1Error(BmpStringIsWrongLength);
@@ -1269,10 +1309,12 @@ std::optional<Parameters> DecodeParameters(Bytes input) {
     return parameters;
 }
 
+EcGroup* NewNamedGroup(int nid);
+
 EcGroup* NamedCurveGroup(Bytes object) {
     const LibreSslAsn1Object decoded{nullptr, nullptr, 0, static_cast<std::int32_t>(object.size()), object.data(), 0};
     const int nid = LibreSsl3::ObjectNid(&decoded);
-    if (LibreSsl3::IsNamedCurve(nid)) return EC_GROUP_new_by_curve_name_nid_postfix(nid);
+    if (LibreSsl3::IsNamedCurve(nid)) return NewNamedGroup(nid);
     if (nid > 0) PutError(UnknownGroup);
     return nullptr;
 }
@@ -1335,55 +1377,6 @@ void CurveRightSide(Mpi& result, const Mpi& x, const Mpi& a, const Mpi& b, const
     Check(mbedtls_mpi_mod_mpi(result.get(), result.get(), p.get()));
 }
 
-bool SquareRoot(Mpi& root, const Mpi& radicand, const Mpi& p) {
-    if (IsZero(radicand)) {
-        Check(mbedtls_mpi_lset(root.get(), 0));
-        return true;
-    }
-    Mpi pMinusOne;
-    Mpi half;
-    Mpi power;
-    Check(mbedtls_mpi_sub_int(pMinusOne.get(), p.get(), 1));
-    Check(mbedtls_mpi_copy(half.get(), pMinusOne.get()));
-    Check(mbedtls_mpi_shift_r(half.get(), 1));
-    Check(mbedtls_mpi_exp_mod(power.get(), radicand.get(), half.get(), p.get(), nullptr));
-    if (mbedtls_mpi_cmp_int(power.get(), 1) != 0) return false;
-    Mpi odd;
-    Check(mbedtls_mpi_copy(odd.get(), pMinusOne.get()));
-    std::size_t twos = mbedtls_mpi_lsb(odd.get());
-    Check(mbedtls_mpi_shift_r(odd.get(), twos));
-    Mpi exponent;
-    Check(mbedtls_mpi_add_int(exponent.get(), odd.get(), 1));
-    Check(mbedtls_mpi_shift_r(exponent.get(), 1));
-    Check(mbedtls_mpi_exp_mod(root.get(), radicand.get(), exponent.get(), p.get(), nullptr));
-    if (twos == 1) return true;
-    Mpi nonResidue;
-    Check(mbedtls_mpi_lset(nonResidue.get(), 2));
-    for (;;) {
-        Check(mbedtls_mpi_exp_mod(power.get(), nonResidue.get(), half.get(), p.get(), nullptr));
-        if (mbedtls_mpi_cmp_mpi(power.get(), pMinusOne.get()) == 0) break;
-        Check(mbedtls_mpi_add_int(nonResidue.get(), nonResidue.get(), 1));
-    }
-    Mpi correction;
-    Mpi remainder;
-    Check(mbedtls_mpi_exp_mod(correction.get(), nonResidue.get(), odd.get(), p.get(), nullptr));
-    Check(mbedtls_mpi_exp_mod(remainder.get(), radicand.get(), odd.get(), p.get(), nullptr));
-    while (mbedtls_mpi_cmp_int(remainder.get(), 1) != 0) {
-        std::size_t order = 0;
-        Check(mbedtls_mpi_copy(power.get(), remainder.get()));
-        while (mbedtls_mpi_cmp_int(power.get(), 1) != 0) {
-            MultiplyMod(power, power, power, p);
-            if (++order == twos) throw std::runtime_error("d2i_ECParameters: the square root did not converge");
-        }
-        Check(mbedtls_mpi_copy(power.get(), correction.get()));
-        for (std::size_t step = order + 1; step < twos; ++step) MultiplyMod(power, power, power, p);
-        twos = order;
-        MultiplyMod(correction, power, power, p);
-        MultiplyMod(remainder, remainder, correction, p);
-        MultiplyMod(root, root, power, p);
-    }
-    return true;
-}
 
 struct BasePoint {
     bool infinity = false;
@@ -1391,7 +1384,7 @@ struct BasePoint {
     Mpi y;
 };
 
-bool DecodeBasePoint(Bytes base, const Mpi& p, const Mpi& a, const Mpi& b, bool knownPrime, BasePoint& point) {
+bool DecodeBasePoint(Bytes base, const Mpi& p, const Mpi& a, const Mpi& b, BasePoint& point) {
     if (base.empty()) {
         PutError(BufferTooSmall);
         return false;
@@ -1423,10 +1416,21 @@ bool DecodeBasePoint(Bytes base, const Mpi& p, const Mpi& a, const Mpi& b, bool 
     Mpi rightSide;
     if (form == 2) {
         ERR_clear_error_nid_postfix();
-        if (!knownPrime) NotImplemented_nid_no_patch("d2i_ECParameters: a compressed base point over a field that no supported curve uses");
         CurveRightSide(rightSide, point.x, a, b, p);
-        if (!SquareRoot(point.y, rightSide, p)) {
+        switch (EcModSqrt_nid_no_patch(*point.y.get(), *rightSide.get(), *p.get())) {
+        case EcRootResult::Found:
+            break;
+        case EcRootResult::NotASquare:
+            ERR_clear_error_nid_postfix();
             PutError(InvalidCompressedPoint);
+            return false;
+        case EcRootResult::PIsNotPrime:
+            LibreSslPutError_nid_no_patch(BnLibrary, AnyFunction, BnPIsNotPrime);
+            PutError(BnLibraryFailure);
+            return false;
+        case EcRootResult::TooManyIterations:
+            LibreSslPutError_nid_no_patch(BnLibrary, AnyFunction, BnTooManyIterations);
+            PutError(BnLibraryFailure);
             return false;
         }
         if ((IsOdd(point.y) ? 1u : 0u) != yBit) {
@@ -1455,8 +1459,9 @@ bool DecodeBasePoint(Bytes base, const Mpi& p, const Mpi& a, const Mpi& b, bool 
 
 std::vector<GroupPointer> CurvesOverPrime(const Mpi& p) {
     std::vector<GroupPointer> curves;
-    for (const int nid : SupportedCurves) {
-        GroupPointer group(EC_GROUP_new_by_curve_name_nid_postfix(nid));
+    for (int nid = FirstNamedCurve; nid <= LastNamedCurve; ++nid) {
+        if (!LibreSsl3::IsNamedCurve(nid)) continue;
+        GroupPointer group(NewNamedGroup(nid));
         if (!group) throw std::runtime_error("d2i_ECParameters: a supported curve could not be loaded");
         if (mbedtls_mpi_cmp_mpi(&group->group.P, p.get()) == 0) curves.push_back(std::move(group));
     }
@@ -1464,7 +1469,7 @@ std::vector<GroupPointer> CurvesOverPrime(const Mpi& p) {
 }
 
 bool SameCurve(const EcGroup& curve, const Mpi& p, const Mpi& a, const Mpi& b, const BasePoint& point, const Mpi& order, const Mpi& cofactor) {
-    if (point.infinity || mbedtls_mpi_cmp_int(cofactor.get(), 1) != 0) return false;
+    if (point.infinity || mbedtls_mpi_cmp_mpi(cofactor.get(), &curve.cofactor) != 0) return false;
     const mbedtls_ecp_group& group = curve.group;
     Mpi curveA;
     if (mbedtls_ecp_group_a_is_minus_3(&group)) Check(mbedtls_mpi_sub_int(curveA.get(), p.get(), 3));
@@ -1479,6 +1484,49 @@ bool SameCurve(const EcGroup& curve, const Mpi& p, const Mpi& a, const Mpi& b, c
     Check(mbedtls_mpi_write_binary(point.x.get(), encoded.data() + 1, fieldLength));
     Check(mbedtls_mpi_write_binary(point.y.get(), encoded.data() + 1 + fieldLength, fieldLength));
     return written == encoded.size() && generator == encoded;
+}
+
+struct GroupParameters {
+    GroupParameters() {
+        mbedtls_ecp_group_init(&value);
+    }
+
+    ~GroupParameters() {
+        mbedtls_ecp_group_free(&value);
+    }
+
+    GroupParameters(const GroupParameters&) = delete;
+    GroupParameters& operator=(const GroupParameters&) = delete;
+
+    mbedtls_ecp_group value;
+};
+
+GroupPointer CustomGroup(const Mpi& p, const Mpi& a, const Mpi& b, const BasePoint& point, const Mpi& order, const Mpi& cofactor) {
+    GroupParameters parameters;
+    mbedtls_ecp_group& group = parameters.value;
+    Check(mbedtls_mpi_copy(&group.P, p.get()));
+    Check(mbedtls_mpi_copy(&group.A, a.get()));
+    Check(mbedtls_mpi_copy(&group.B, b.get()));
+    Check(mbedtls_mpi_copy(&group.N, order.get()));
+    group.pbits = mbedtls_mpi_bitlen(p.get());
+    group.nbits = mbedtls_mpi_bitlen(order.get());
+    Check(mbedtls_ecp_set_zero(&group.G));
+    if (!point.infinity) {
+        const std::size_t fieldLength = mbedtls_mpi_size(p.get());
+        std::vector<unsigned char> encoded(1 + 2 * fieldLength);
+        encoded[0] = 0x04;
+        Check(mbedtls_mpi_write_binary(point.x.get(), encoded.data() + 1, fieldLength));
+        Check(mbedtls_mpi_write_binary(point.y.get(), encoded.data() + 1 + fieldLength, fieldLength));
+        Check(mbedtls_ecp_point_read_binary(&group, &group.G, encoded.data(), encoded.size()));
+    }
+    const NamedCurve curve{0, MBEDTLS_ECP_DP_NONE, ExplicitCurveSerial_nid_no_patch(&group, cofactor.get())};
+    GroupPointer result(NewEcGroup_nid_no_patch(curve, group, *cofactor.get()));
+    result->asn1Flag = ExplicitCurveFlag;
+    return result;
+}
+
+EcGroup* NewNamedGroup(int nid) {
+    return EC_GROUP_new_by_curve_name_nid_postfix(nid);
 }
 
 GroupPointer ExplicitGroup(const ExplicitParameters& parameters) {
@@ -1520,7 +1568,7 @@ GroupPointer ExplicitGroup(const ExplicitParameters& parameters) {
     Check(mbedtls_mpi_mod_mpi(b.get(), b.get(), p.get()));
     std::vector<GroupPointer> curves = CurvesOverPrime(p);
     BasePoint point;
-    if (!DecodeBasePoint(parameters.base, p, a, b, !curves.empty(), point)) {
+    if (!DecodeBasePoint(parameters.base, p, a, b, point)) {
         PutError(EcLibrary);
         return nullptr;
     }
@@ -1564,7 +1612,7 @@ GroupPointer ExplicitGroup(const ExplicitParameters& parameters) {
         curve->asn1Flag = ExplicitCurveFlag;
         return std::move(curve);
     }
-    NotImplemented_nid_no_patch("d2i_ECParameters: explicit curve parameters that match no supported named curve");
+    return CustomGroup(p, a, b, point, order, cofactor);
 }
 
 constexpr std::int64_t MaxEncodedBytes = 4096;
@@ -1719,7 +1767,7 @@ EcKey* APS5_VABI o2i_ECPublicKey_nid_postfix(EcKey** key, const unsigned char** 
     }
     const unsigned char* const next = cursor + bytes.size();
     if (!GuestPtr<const unsigned char*>(in).CopyOut(next)) APS5_INVALID_ARG_EX;
-    if (result->publicKey != nullptr && result->publicKey->curve.nid == result->group->curve.nid) {
+    if (result->publicKey != nullptr && result->publicKey->curve == result->group->curve) {
         std::swap(result->publicKey->point, decoded->point);
     } else {
         EC_POINT_free_nid_postfix(result->publicKey);

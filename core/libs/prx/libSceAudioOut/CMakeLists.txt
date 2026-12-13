@@ -237,11 +237,10 @@ if(BUILD_TESTING)
     configure_windows_unwind(audio_out_ex_tests)
     add_test(NAME audio_out_ex COMMAND audio_out_ex_tests)
     add_test(NAME audio_out_ex_foreign_shutdown COMMAND audio_out_ex_tests --foreign-shutdown)
-    set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES TIMEOUT 10)
+    add_test(NAME audio_out_ex_late_shutdown COMMAND audio_out_ex_tests --late-shutdown)
+    set_tests_properties(audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES TIMEOUT 10)
     if(WIN32)
-        set_tests_properties(audio_out_ex PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
-        set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(audio_out_ex audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
