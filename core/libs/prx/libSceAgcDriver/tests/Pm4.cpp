@@ -3750,11 +3750,6 @@ int main(int argc, char** argv) {
             std::puts("PM4 CONTEXT_REG_RMW test passed");
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "file-view-residency") {
-            testFileViewResidency();
-            std::puts("PM4 file view residency test passed");
-            return 0;
-        }
         if (argc == 2 && std::string_view(argv[1]) == "rewind-call") {
             testRewindInCalledBuffer();
             LibcRunShutdown_nid_postfix();
@@ -3764,6 +3759,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "failure") {
             testAsyncMemoryFailure();
             std::puts("PM4 asynchronous memory failure propagated to idle, suspend, submit and shutdown");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "file-view-residency") {
+            testFileViewResidency();
+            std::puts("PM4 file view residency test passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "priority-refused") {
