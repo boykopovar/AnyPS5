@@ -1,14 +1,16 @@
 /* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a) src/lib/libcrypto/pem/pem_lib.c
  * (pem_lib.c,v 1.56), src/lib/libcrypto/pem/pem_pkey.c (pem_pkey.c,v 1.28),
  * src/lib/libcrypto/pem/pem_all.c (pem_all.c,v 1.21), src/lib/libcrypto/pem/pem_oth.c (pem_oth.c,v 1.9),
- * src/lib/libcrypto/pem/pem_pk8.c (pem_pk8.c,v 1.14) and
- * src/lib/libcrypto/evp/evp_encode.c (evp_encode.c,v 1.3) */
+ * src/lib/libcrypto/pem/pem_pk8.c (pem_pk8.c,v 1.14),
+ * src/lib/libcrypto/evp/evp_encode.c (evp_encode.c,v 1.3) and
+ * src/lib/libcrypto/evp/evp_key.c (evp_key.c,v 1.36) */
 /* $OpenBSD: pem_lib.c,v 1.56 2024-02-18 15:44:10 tb Exp $ */
 /* $OpenBSD: pem_pkey.c,v 1.28 2023-11-19 15:46:10 tb Exp $ */
 /* $OpenBSD: pem_all.c,v 1.21 2023-07-07 13:40:44 beck Exp $ */
 /* $OpenBSD: pem_oth.c,v 1.9 2023-07-07 13:40:44 beck Exp $ */
 /* $OpenBSD: pem_pk8.c,v 1.14 2023-07-07 13:40:44 beck Exp $ */
 /* $OpenBSD: evp_encode.c,v 1.3 2024-04-09 13:52:41 beck Exp $ */
+/* $OpenBSD: evp_key.c,v 1.36 2024/04/09 13:52:41 beck Exp $ */
 /* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
  * All rights reserved.
  *
@@ -127,6 +129,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <mbedtls/aes.h>
+#include <mbedtls/des.h>
+#include <mbedtls/md5.h>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -152,7 +158,14 @@ constexpr int ErrRMallocFailure = 65;
 
 constexpr int PemBadBase64Decode = 100;
 constexpr int PemBadEndLine = 102;
+constexpr int PemBadDecrypt = 101;
+constexpr int PemBadIvChars = 103;
+constexpr int PemBadPasswordRead = 104;
 constexpr int PemNotDekInfo = 105;
+constexpr int PemUnsupportedEncryption = 114;
+constexpr int EvpLibrary = 6;
+constexpr int EvpBadDecrypt = 100;
+constexpr int EvpWrongFinalBlockLength = 109;
 constexpr int PemNotEncrypted = 106;
 constexpr int PemNotProcType = 107;
 constexpr int PemNoStartLine = 108;
@@ -731,7 +744,79 @@ bool CheckPem(const std::string& found, const char* wanted) {
     return ameth != nullptr && ameth->oldPrivDecode;
 }
 
-bool GetCipherInfo(const std::string& headerText) {
+enum class PemMode { AesCbc, AesCfb128, AesCfb8, AesOfb, AesCtr, DesCbc, Des2Cbc, Des3Cbc };
+
+struct PemCipher {
+    const char* name;
+    PemMode mode;
+    int keyLength;
+};
+
+constexpr PemCipher PemCiphers[] = {
+    {"AES-128-CBC", PemMode::AesCbc, 16}, {"AES-128-CFB", PemMode::AesCfb128, 16}, {"AES-128-CFB8", PemMode::AesCfb8, 16},
+    {"AES-128-CTR", PemMode::AesCtr, 16}, {"AES-128-OFB", PemMode::AesOfb, 16}, {"AES-192-CBC", PemMode::AesCbc, 24},
+    {"AES-192-CFB", PemMode::AesCfb128, 24}, {"AES-192-CFB8", PemMode::AesCfb8, 24}, {"AES-192-CTR", PemMode::AesCtr, 24},
+    {"AES-192-OFB", PemMode::AesOfb, 24}, {"AES-256-CBC", PemMode::AesCbc, 32}, {"AES-256-CFB", PemMode::AesCfb128, 32},
+    {"AES-256-CFB8", PemMode::AesCfb8, 32}, {"AES-256-CTR", PemMode::AesCtr, 32}, {"AES-256-OFB", PemMode::AesOfb, 32},
+    {"AES128", PemMode::AesCbc, 16}, {"AES192", PemMode::AesCbc, 24}, {"AES256", PemMode::AesCbc, 32},
+    {"DES", PemMode::DesCbc, 8}, {"DES-CBC", PemMode::DesCbc, 8}, {"DES-EDE-CBC", PemMode::Des2Cbc, 16},
+    {"DES-EDE3-CBC", PemMode::Des3Cbc, 24}, {"DES3", PemMode::Des3Cbc, 24},
+};
+
+constexpr const char* UnportedPemCiphers[] = {
+    "AES-128-CFB1", "AES-128-ECB", "AES-128-XTS", "AES-192-CFB1", "AES-192-ECB", "AES-256-CFB1", "AES-256-ECB",
+    "AES-256-XTS", "BF", "BF-CBC", "BF-CFB", "BF-ECB", "BF-OFB", "CAMELLIA-128-CBC", "CAMELLIA-128-CFB",
+    "CAMELLIA-128-CFB1", "CAMELLIA-128-CFB8", "CAMELLIA-128-ECB", "CAMELLIA-128-OFB", "CAMELLIA-192-CBC",
+    "CAMELLIA-192-CFB", "CAMELLIA-192-CFB1", "CAMELLIA-192-CFB8", "CAMELLIA-192-ECB", "CAMELLIA-192-OFB",
+    "CAMELLIA-256-CBC", "CAMELLIA-256-CFB", "CAMELLIA-256-CFB1", "CAMELLIA-256-CFB8", "CAMELLIA-256-ECB",
+    "CAMELLIA-256-OFB", "CAMELLIA128", "CAMELLIA192", "CAMELLIA256", "CAST", "CAST5-CBC", "CAST5-CFB", "CAST5-ECB",
+    "CAST5-OFB", "DES-CFB", "DES-CFB1", "DES-CFB8", "DES-ECB", "DES-EDE", "DES-EDE-CFB", "DES-EDE-OFB", "DES-EDE3",
+    "DES-EDE3-CFB", "DES-EDE3-CFB1", "DES-EDE3-CFB8", "DES-EDE3-OFB", "DES-OFB", "DESX", "DESX-CBC", "IDEA",
+    "IDEA-CBC", "IDEA-CFB", "IDEA-ECB", "IDEA-OFB", "RC2", "RC2-40-CBC", "RC2-64-CBC", "RC2-CBC", "RC2-CFB",
+    "RC2-ECB", "RC2-OFB", "RC4", "RC4-40", "SM4", "SM4-CBC", "SM4-CFB", "SM4-CTR", "SM4-ECB", "SM4-OFB",
+};
+
+struct PemCipherInfo {
+    const PemCipher* cipher = nullptr;
+    std::array<unsigned char, 16> iv {};
+};
+
+int PemIvLength(const PemCipher& cipher) {
+    return cipher.mode == PemMode::DesCbc || cipher.mode == PemMode::Des2Cbc || cipher.mode == PemMode::Des3Cbc ? 8 : 16;
+}
+
+int PemBlockSize(const PemCipher& cipher) {
+    if (cipher.mode == PemMode::AesCbc) return 16;
+    return cipher.mode == PemMode::DesCbc || cipher.mode == PemMode::Des2Cbc || cipher.mode == PemMode::Des3Cbc ? 8 : 1;
+}
+
+const PemCipher* FindPemCipher(const std::string& name) {
+    for (const PemCipher& cipher : PemCiphers) {
+        if (name == cipher.name) return &cipher;
+    }
+    for (const char* unported : UnportedPemCiphers) {
+        if (name == unported) NotImplemented_nid_no_patch(("PEM_get_EVP_CIPHER_INFO: the " + name + " cipher").c_str());
+    }
+    return nullptr;
+}
+
+bool LoadIv(const char*& from, unsigned char* to, int count) {
+    for (int index = 0; index < count * 2; ++index) {
+        int value = 0;
+        if (*from >= '0' && *from <= '9') value = *from - '0';
+        else if (*from >= 'A' && *from <= 'F') value = *from - 'A' + 10;
+        else if (*from >= 'a' && *from <= 'f') value = *from - 'a' + 10;
+        else {
+            PutPemError(PemBadIvChars);
+            return false;
+        }
+        ++from;
+        to[index / 2] |= static_cast<unsigned char>(value << ((index & 1) ? 0 : 4));
+    }
+    return true;
+}
+
+bool GetCipherInfo(const std::string& headerText, PemCipherInfo& info) {
     const char* header = headerText.c_str();
     if (*header == '\0' || *header == '\n') return true;
     if (std::strncmp(header, "Proc-Type: ", 11) != 0) {
@@ -758,18 +843,157 @@ bool GetCipherInfo(const std::string& headerText) {
         PutPemError(PemNotDekInfo);
         return false;
     }
-    EncryptedPrivateKeyUnsupported();
+    header += 10;
+    const char* name = header;
+    while ((*header >= 'A' && *header <= 'Z') || *header == '-' || (*header >= '0' && *header <= '9'))
+        ++header;
+    info.cipher = FindPemCipher(std::string(name, header));
+    if (info.cipher == nullptr) {
+        PutPemError(PemUnsupportedEncryption);
+        return false;
+    }
+    if (*header != '\0') ++header;
+    return LoadIv(header, info.iv.data(), PemIvLength(*info.cipher));
+}
+
+struct WipeOnExit {
+    void* data;
+    std::size_t size;
+    ~WipeOnExit() { ClearBytes(data, size); }
+};
+
+int DefaultPassword(char* buffer, int size, void* userData) {
+    if (userData == nullptr) NotImplemented_nid_no_patch("PEM_def_callback: reading a pass phrase from the terminal");
+    const auto* text = static_cast<const char*>(userData);
+    int length = 0;
+    for (;; ++length) {
+        char character = 0;
+        if (!GuestCopyIn_nid_no_patch(&character, text + length, 1)) GuestFault_nid_no_patch("PEM_def_callback");
+        if (character == '\0') break;
+        if (length < size) buffer[length] = character;
+    }
+    return std::min(length, size);
+}
+
+void DeriveMd5Key(const unsigned char* password, int passwordLength, const unsigned char* salt, unsigned char* key,
+    int keyLength) {
+    unsigned char digest[16] {};
+    const WipeOnExit wipeDigest {digest, sizeof(digest)};
+    bool first = true;
+    while (keyLength > 0) {
+        mbedtls_md5_context context;
+        mbedtls_md5_init(&context);
+        const bool ok = mbedtls_md5_starts(&context) == 0 && (first || mbedtls_md5_update(&context, digest, sizeof(digest)) == 0) &&
+            mbedtls_md5_update(&context, password, static_cast<std::size_t>(passwordLength)) == 0 &&
+            mbedtls_md5_update(&context, salt, 8) == 0 && mbedtls_md5_finish(&context, digest) == 0;
+        mbedtls_md5_free(&context);
+        if (!ok) throw std::runtime_error("PEM_do_header: MD5 failed");
+        first = false;
+        const int take = std::min(keyLength, static_cast<int>(sizeof(digest)));
+        std::memcpy(key, digest, static_cast<std::size_t>(take));
+        key += take;
+        keyLength -= take;
+    }
+}
+
+bool RunCipher(const PemCipher& cipher, const unsigned char* key, unsigned char* iv, unsigned char* data, std::size_t length) {
+    if (cipher.mode == PemMode::DesCbc) {
+        mbedtls_des_context context;
+        mbedtls_des_init(&context);
+        const bool ok = mbedtls_des_setkey_dec(&context, key) == 0 &&
+            mbedtls_des_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, length, iv, data, data) == 0;
+        mbedtls_des_free(&context);
+        return ok;
+    }
+    if (cipher.mode == PemMode::Des2Cbc || cipher.mode == PemMode::Des3Cbc) {
+        mbedtls_des3_context context;
+        mbedtls_des3_init(&context);
+        const int keyed = cipher.mode == PemMode::Des2Cbc ? mbedtls_des3_set2key_dec(&context, key) : mbedtls_des3_set3key_dec(&context, key);
+        const bool ok = keyed == 0 && mbedtls_des3_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, length, iv, data, data) == 0;
+        mbedtls_des3_free(&context);
+        return ok;
+    }
+    mbedtls_aes_context context;
+    mbedtls_aes_init(&context);
+    const auto bits = static_cast<unsigned int>(cipher.keyLength * 8);
+    const bool decryptKey = cipher.mode == PemMode::AesCbc;
+    bool ok = (decryptKey ? mbedtls_aes_setkey_dec(&context, key, bits) : mbedtls_aes_setkey_enc(&context, key, bits)) == 0;
+    std::size_t offset = 0;
+    unsigned char stream[16] {};
+    if (ok) {
+        switch (cipher.mode) {
+        case PemMode::AesCbc:
+            ok = mbedtls_aes_crypt_cbc(&context, MBEDTLS_AES_DECRYPT, length, iv, data, data) == 0;
+            break;
+        case PemMode::AesCfb128:
+            ok = mbedtls_aes_crypt_cfb128(&context, MBEDTLS_AES_DECRYPT, length, &offset, iv, data, data) == 0;
+            break;
+        case PemMode::AesCfb8:
+            ok = mbedtls_aes_crypt_cfb8(&context, MBEDTLS_AES_DECRYPT, length, iv, data, data) == 0;
+            break;
+        case PemMode::AesOfb:
+            ok = mbedtls_aes_crypt_ofb(&context, length, &offset, iv, data, data) == 0;
+            break;
+        default:
+            ok = mbedtls_aes_crypt_ctr(&context, length, &offset, iv, stream, data, data) == 0;
+            break;
+        }
+    }
+    ClearBytes(stream, sizeof(stream));
+    mbedtls_aes_free(&context);
+    return ok;
+}
+
+bool DecryptPem(const PemCipherInfo& info, std::vector<unsigned char>& data, int& length,
+    LibreSslPemPasswordCallback passwordCallback, void* userData) {
+    if (info.cipher == nullptr) return true;
+    char password[PemBufferSize] {};
+    const WipeOnExit wipePassword {password, sizeof(password)};
+    const int passwordLength = passwordCallback != nullptr ? passwordCallback(password, PemBufferSize, 0, userData)
+                                                           : DefaultPassword(password, PemBufferSize, userData);
+    if (passwordLength <= 0) {
+        PutPemError(PemBadPasswordRead);
+        return false;
+    }
+    if (passwordLength > PemBufferSize) NotImplemented_nid_no_patch("PEM_do_header: a pass phrase longer than its buffer");
+    unsigned char key[32] {};
+    const WipeOnExit wipeKey {key, sizeof(key)};
+    DeriveMd5Key(reinterpret_cast<const unsigned char*>(password), passwordLength, info.iv.data(), key, info.cipher->keyLength);
+    std::array<unsigned char, 16> iv = info.iv;
+    const int blockSize = PemBlockSize(*info.cipher);
+    if (blockSize > 1 && (length == 0 || length % blockSize != 0)) {
+        LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, EvpWrongFinalBlockLength);
+        PutPemError(PemBadDecrypt);
+        return false;
+    }
+    if (!RunCipher(*info.cipher, key, iv.data(), data.data(), static_cast<std::size_t>(length)))
+        throw std::runtime_error("PEM_do_header: the cipher failed");
+    if (blockSize > 1) {
+        const int padding = data[static_cast<std::size_t>(length - 1)];
+        bool valid = padding != 0 && padding <= blockSize;
+        for (int index = 1; valid && index <= padding; ++index)
+            valid = data[static_cast<std::size_t>(length - index)] == padding;
+        if (!valid) {
+            LibreSslPutError_nid_no_patch(EvpLibrary, AnyFunction, EvpBadDecrypt);
+            PutPemError(PemBadDecrypt);
+            return false;
+        }
+        length -= padding;
+    }
+    return true;
 }
 
 bool ReadKeyBytes(LibreSsl::Bio* bio, const char* label, std::string& name, std::vector<unsigned char>& data,
-    int& length) {
+    int& length, LibreSslPemPasswordCallback passwordCallback, void* userData) {
     std::string header;
     for (;;) {
         if (!ReadPem(bio, name, header, data, length)) return false;
         if (CheckPem(name, label)) break;
         ClearBytes(data.data(), data.size());
     }
-    return GetCipherInfo(header);
+    PemCipherInfo info;
+    if (!GetCipherInfo(header, info)) return false;
+    return DecryptPem(info, data, length, passwordCallback, userData);
 }
 
 int WriteBytes(LibreSsl::Bio* bio, const char* text, int count) {
@@ -869,13 +1093,11 @@ extern "C" {
 
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(LibreSsl::Bio* bio,
     LibreSsl3EvpPkey** key, LibreSslPemPasswordCallback passwordCallback, void* userData) {
-    static_cast<void>(passwordCallback);
-    static_cast<void>(userData);
     std::string name;
     std::vector<unsigned char> data;
     const ClearOnExit clearData{data};
     int length = 0;
-    if (!ReadKeyBytes(bio, AnyPrivateKeyLabel, name, data, length)) return nullptr;
+    if (!ReadKeyBytes(bio, AnyPrivateKeyLabel, name, data, length, passwordCallback, userData)) return nullptr;
 
     const unsigned char* cursor = data.data();
     std::unique_ptr<LibreSsl3EvpPkey, decltype(&EVP_PKEY_free_nid_disambig1_nid_postfix)> ret(
@@ -928,13 +1150,11 @@ LibreSsl3Rsa* APS5_VABI PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
 
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** key,
     LibreSslPemPasswordCallback passwordCallback, void* userData) {
-    static_cast<void>(passwordCallback);
-    static_cast<void>(userData);
     std::string name;
     std::vector<unsigned char> data;
     const ClearOnExit clearData{data};
     int length = 0;
-    if (!ReadKeyBytes(bio, PublicKeyLabel, name, data, length)) return nullptr;
+    if (!ReadKeyBytes(bio, PublicKeyLabel, name, data, length, passwordCallback, userData)) return nullptr;
 
     const unsigned char* cursor = data.data();
     std::unique_ptr<LibreSsl3EvpPkey, decltype(&EVP_PKEY_free_nid_disambig1_nid_postfix)> ret(

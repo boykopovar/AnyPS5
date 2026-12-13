@@ -6,6 +6,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <mbedtls/des.h>
+#include <mbedtls/md5.h>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -48,6 +50,13 @@ constexpr int PemBadEndLine = 102;
 constexpr int PemNoStartLine = 108;
 constexpr int ErrorReasonAsn1Library = 13;
 constexpr int PemNotDekInfo = 105;
+constexpr int PemBadDecrypt = 101;
+constexpr int PemBadIvChars = 103;
+constexpr int PemBadPasswordRead = 104;
+constexpr int PemUnsupportedEncryption = 114;
+constexpr int EvpLibrary = 6;
+constexpr int EvpBadDecrypt = 100;
+constexpr int EvpWrongFinalBlockLength = 109;
 constexpr int PemNotEncrypted = 106;
 constexpr int PemNotProcType = 107;
 constexpr int Asn1TooLong = 155;
@@ -331,7 +340,85 @@ constexpr char GarbagePkcs8RecordPem[] =
     "QUJDREVG\n"
     "-----END PRIVATE KEY-----\n";
 
+constexpr const char* EncryptedEc256Pems[] = {
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CBC,63098F04841E8104E0C2DEF8F7251E01\n"
+    "\n"
+    "qQFjG03tHbPGSmgFepm6G/uwKd1XxfGF1IpEGitJm+kAfljegvYd2GHq6R9d/kAj\n"
+    "67IFQ7E28F9jpt1mBYGjucf4SOTsdiwaL0czp8q8GnH30M4lidWCwZAaA+igwpgQ\n"
+    "A6T3WHlW314ZJWLV6q4+F6+8/eyZwSk3etVZhnfp8Ug=\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-192-CBC,BE4A71D8C179871A220B4466C3AACA38\n"
+    "\n"
+    "Td49eKFZSzHia+G4MpfN/L2hAjrluC+lBx45HVDLnDLdY8nL8ZJGFN2XryzQBUWG\n"
+    "mBpKpnw3KQHpIjvwuDuovF3BZp6zPyWznTTV9GRH6lFz1O3CgIUbz9MXOOb5bcf4\n"
+    "mjrC+/7JTs1fqnIrQHfQF/NKeAVHnNorvkbFVkkaRKc=\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-256-CBC,41AE88FD5BDFAF0F1C0E9122656C9D1D\n"
+    "\n"
+    "qvRJplbMfsMoZ9UhfUUs+gh44+apLFl5mGaxhzdL3X+tt/B1rZBd5ICbCXYQC2u3\n"
+    "UjF5Vn2wP/eETNPu7dUocMpxoEcNChc5SxdD+HJOwpN0NgO59WrxfVG38cg+LiCe\n"
+    "lrBDSJ9UsXePeAheVZyWTtCc7MH3V4rRJAIayYohicM=\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-128-CFB,F91D0D3AAD394390BEAB63E03CC6C776\n"
+    "\n"
+    "AuZWE0VW+Qu403bjbTTDKpXw25pvnmeSD6IWCNWObEb7kwPtxhMe1mU4QP2Kwb2r\n"
+    "6X2JTqJJgPTwRSMSIvXPINyzQb0Ea3ZKq+IK4Yhkm/8WayAK2OK/VDywGT2KDmBU\n"
+    "XTMiJByQGmnuuFjkcrj9iQqerrk8RQLdxA==\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-256-CFB8,45484333ACED1B40230B7B98233F25E2\n"
+    "\n"
+    "2lkm6zhXdawep1hKBER7/yDaxJ+99btUIcVXbICGI55US2PMLkZhMn33OtAP9yRl\n"
+    "iXUp4oFUmBNzkZyTYlHj3rFDowdPzaCgzEoAzs3flG094vB1Kk1E0ChZnQ7CHi6p\n"
+    "DLBXnDLs1uKF5vqoJSMBQSsZNWrjjP4qAg==\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-192-OFB,A05A24A2161DDB0B5D0C137AD88B48CC\n"
+    "\n"
+    "jleSOflESTYGZ3aE80q2q2J2ruZP0vGGNgViSKp9DTCDmuamOAOH/DZbwNAwgeUP\n"
+    "BPcIENg7hIP3Z0DuHjNdGosg3Glpv5DEIB+uExwtcnRvD1CLUlwL/IzuZOFFgP80\n"
+    "961a3Bm86R3EDI/eCJthdHBDRRmfWeqvlg==\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: AES-256-CTR,D0B2143F0DD5F6F81DA4105D6C0A6EC9\n"
+    "\n"
+    "lQT82LF5pNKklggfxt+ErP8K+lmcEzml+YaJlDmklVyMxXQD9TRjG9f9TcrsEUqE\n"
+    "bo+mxw0aQJLqg8bkRy55RDF4i69E2T4LSaY6pS2yXfzQcNXlx8UOlZtgilFlM5di\n"
+    "Uv8F4IsZBCtrzRbaOZvzOUAYZ+nq83VZ+g==\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: DES-EDE3-CBC,4794A12BF9A6A6FA\n"
+    "\n"
+    "3DUeXe89Tnqedh629142DAo5u79MdYLfevqq1aSeotmdRn+4uly0oR1FX+PpSVUA\n"
+    "7frN71Iu3LLwV/Kbx4MqSFp7/Me2EcCH9ES8FkpKNaTAVtDL9gMcxNoZHXrkcASE\n"
+    "7gyPncJpBT8rUQUYlGyy7vZPyeqE6J4FDEjQLo+7Fcc=\n"
+    "-----END EC PRIVATE KEY-----\n",
+    "-----BEGIN EC PRIVATE KEY-----\n"
+    "Proc-Type: 4,ENCRYPTED\n"
+    "DEK-Info: DES-EDE-CBC,16A2D9F0546DD1EF\n"
+    "\n"
+    "juBor9V/eDefq5p7WE3NbvPTb38m5J1RuLsbZzwBfO6eOmi8QBaZITkYgZnALL5b\n"
+    "mRKwMOYx0Oxnu5JmPAiFBtSuVfxbzpdnEFXRVck735+OfianXltCs3nxD5fwAS8V\n"
+    "zfJbrG2zyAJVXow3HfQnbomubiC2mif1g6osYM4O7Oc=\n"
+    "-----END EC PRIVATE KEY-----\n",
+};
+
 int passwordCallbackCalls = 0;
+int passwordCallbackSize = 0;
+int passwordCallbackFlag = -1;
+void* passwordCallbackData = nullptr;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -345,6 +432,22 @@ int APS5_VABI CountingPasswordCallback(char* buffer, int size, int readFlag, voi
     static_cast<void>(userData);
     ++passwordCallbackCalls;
     return size;
+}
+
+int APS5_VABI SecretPasswordCallback(char* buffer, int size, int readFlag, void* userData) {
+    ++passwordCallbackCalls;
+    passwordCallbackSize = size;
+    passwordCallbackFlag = readFlag;
+    passwordCallbackData = userData;
+    const char* text = userData != nullptr ? static_cast<const char*>(userData) : "secret";
+    const int length = static_cast<int>(std::strlen(text));
+    std::memcpy(buffer, text, static_cast<std::size_t>(length));
+    return length;
+}
+
+int APS5_VABI EmptyPasswordCallback(char*, int, int, void*) {
+    ++passwordCallbackCalls;
+    return 0;
 }
 
 std::vector<unsigned char> BytesOf(const char* text) {
@@ -770,14 +873,6 @@ void TestEncryptedRejected() {
     Require(thrown);
 
     thrown = false;
-    try {
-        ReadPrivateKey(BytesOf(EncryptedHeaderPem), nullptr, CountingPasswordCallback, nullptr);
-    } catch (const std::runtime_error&) {
-        thrown = true;
-    }
-    Require(thrown);
-
-    thrown = false;
     auto* key = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
     const void* cipher = EVP_aes_256_cbc_nid_postfix();
     Require(cipher != nullptr);
@@ -789,6 +884,114 @@ void TestEncryptedRejected() {
     Require(thrown);
     Require(passwordCallbackCalls == 0);
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+}
+
+std::string EncryptedRecord(const char* dekInfo, const std::string& body) {
+    return std::string("-----BEGIN EC PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: ") + dekInfo + "\n\n" + body +
+        "-----END EC PRIVATE KEY-----\n";
+}
+
+void RequireThrowsRead(const std::string& record, LibreSslPemPasswordCallback callback, void* userData) {
+    bool thrown = false;
+    try {
+        ReadPrivateKey(BytesOf(record.c_str()), nullptr, callback, userData);
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    Require(thrown);
+}
+
+std::string DesCbcRecord(const char* password) {
+    const std::vector<unsigned char> plain = BodyBytes(BytesOf(Ec256TraditionalPem));
+    const unsigned char salt[8] {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+    unsigned char key[16] {};
+    mbedtls_md5_context md5;
+    mbedtls_md5_init(&md5);
+    Require(mbedtls_md5_starts(&md5) == 0);
+    Require(mbedtls_md5_update(&md5, reinterpret_cast<const unsigned char*>(password), std::strlen(password)) == 0);
+    Require(mbedtls_md5_update(&md5, salt, sizeof(salt)) == 0);
+    Require(mbedtls_md5_finish(&md5, key) == 0);
+    mbedtls_md5_free(&md5);
+    std::vector<unsigned char> data = plain;
+    const std::size_t padding = 8 - data.size() % 8;
+    data.insert(data.end(), padding, static_cast<unsigned char>(padding));
+    unsigned char iv[8];
+    std::memcpy(iv, salt, sizeof(iv));
+    mbedtls_des_context des;
+    mbedtls_des_init(&des);
+    Require(mbedtls_des_setkey_enc(&des, key) == 0);
+    Require(mbedtls_des_crypt_cbc(&des, MBEDTLS_DES_ENCRYPT, data.size(), iv, data.data(), data.data()) == 0);
+    mbedtls_des_free(&des);
+    const std::vector<unsigned char> pem = EncodePemRecord("EC PRIVATE KEY", data);
+    std::string text(pem.begin(), pem.end());
+    const std::size_t bodyStart = text.find('\n') + 1;
+    return text.substr(0, bodyStart) + "Proc-Type: 4,ENCRYPTED\nDEK-Info: DES-CBC,1032547698BADCFE\n\n" + text.substr(bodyStart);
+}
+
+void TestEncryptedTraditional() {
+    auto* plain = ReadPrivateKey(BytesOf(Ec256TraditionalPem), nullptr, nullptr, nullptr);
+    Require(plain != nullptr);
+    const auto* plainEc = static_cast<const EcKey*>(plain->key);
+    char secret[] = "secret";
+    std::vector<std::string> records(std::begin(EncryptedEc256Pems), std::end(EncryptedEc256Pems));
+    records.push_back(DesCbcRecord("secret"));
+    for (const std::string& record : records) {
+        passwordCallbackCalls = 0;
+        ERR_clear_error_nid_postfix();
+        auto* key = ReadPrivateKey(BytesOf(record.c_str()), nullptr, SecretPasswordCallback, nullptr);
+        Require(key != nullptr && passwordCallbackCalls == 1 && passwordCallbackSize == 1024 && passwordCallbackFlag == 0 &&
+            passwordCallbackData == nullptr);
+        CompareEc(static_cast<const EcKey*>(key->key), plainEc, 415, true);
+        ExpectEmptyQueue();
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+
+        key = ReadPrivateKey(BytesOf(record.c_str()), nullptr, nullptr, secret);
+        Require(key != nullptr);
+        CompareEc(static_cast<const EcKey*>(key->key), plainEc, 415, true);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    }
+
+    char longer[] = "secretsecret";
+    for (const char* record : {EncryptedEc256Pems[0], EncryptedEc256Pems[7]}) {
+        ERR_clear_error_nid_postfix();
+        Require(ReadPrivateKey(BytesOf(record), nullptr, SecretPasswordCallback, longer) == nullptr);
+        ExpectErrorSequence({{EvpLibrary, EvpBadDecrypt}, {PemLibrary, PemBadDecrypt}});
+    }
+
+    passwordCallbackCalls = 0;
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedEc256Pems[0]), nullptr, EmptyPasswordCallback, nullptr) == nullptr);
+    Require(passwordCallbackCalls == 1);
+    ExpectErrorSequence({{PemLibrary, PemBadPasswordRead}});
+
+    char empty[] = "";
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedEc256Pems[0]), nullptr, nullptr, empty) == nullptr);
+    ExpectErrorSequence({{PemLibrary, PemBadPasswordRead}});
+
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedRecord("AES-128-CBC,00112233445566778899AABBCCDDEEFF", "QUJDREVG\n").c_str()), nullptr,
+        SecretPasswordCallback, nullptr) == nullptr);
+    ExpectErrorSequence({{EvpLibrary, EvpWrongFinalBlockLength}, {PemLibrary, PemBadDecrypt}});
+
+    passwordCallbackCalls = 0;
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedRecord("FOO-CBC,0011", "QUJDREVG\n").c_str()), nullptr, SecretPasswordCallback, nullptr) ==
+        nullptr);
+    ExpectErrorSequence({{PemLibrary, PemUnsupportedEncryption}});
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedRecord("AES-128-CBC,00112233445566778899AABBCCDDEEFG", "QUJDREVG\n").c_str()), nullptr,
+        SecretPasswordCallback, nullptr) == nullptr);
+    ExpectErrorSequence({{PemLibrary, PemBadIvChars}});
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(EncryptedRecord("AES-128-CBC,0011", "QUJDREVG\n").c_str()), nullptr, SecretPasswordCallback,
+        nullptr) == nullptr);
+    ExpectErrorSequence({{PemLibrary, PemBadIvChars}});
+    Require(passwordCallbackCalls == 0);
+
+    RequireThrowsRead(EncryptedRecord("DES-EDE3-CFB,0011223344556677", "QUJDREVG\n"), SecretPasswordCallback, nullptr);
+    RequireThrowsRead(EncryptedEc256Pems[0], nullptr, nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(plain);
 }
 
 void TestErrors() {
@@ -1269,7 +1472,6 @@ int APS5_VABI CountingRsaFilePasswordCallback(char*, int, int, void* userData) {
 }
 
 void TestRsaPrivateFile() {
-    constexpr int EvpLibrary = 6;
     constexpr int EvpRExpectingAnRsaKey = 127;
 
     auto* rsaReferencePkey = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
@@ -1452,7 +1654,6 @@ void TestRsaPrivateFile() {
 }
 
 void TestRsaPrivateFileSequential() {
-    constexpr int EvpLibrary = 6;
     constexpr int EvpRExpectingAnRsaKey = 127;
 
     auto* rsaReferencePkey = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
@@ -1790,6 +1991,7 @@ int main() {
     TestOutputReplacement();
     TestPasswordCallbackNotCalled();
     TestEncryptedRejected();
+    TestEncryptedTraditional();
     TestHeaders();
     TestLabels();
     TestCorruptTraditionalEc();
