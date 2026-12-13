@@ -1456,7 +1456,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
     }
     if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
     if (!instance.opusPending.empty()) {
-        const std::size_t bytes = std::min(instance.opusPending.size(), pcmOutputs.Room());
+        const std::size_t bytes = std::min(instance.opusPending.size(), pcmOutputs.Room() / frameBytes * frameBytes);
         pcmOutputs.Emit(instance.opusPending.data(), bytes);
         instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(bytes));
     }

@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 #include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
@@ -706,12 +707,20 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 }
 
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!filename || !mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+    [[maybe_unused]] const int callerErrno = errno;
     const auto parsed = ParseFileMode(mode);
     if (!parsed) {
         errno = EINVAL;
         return nullptr;
     }
+    if (!filename) return nullptr;
+    std::string guestName;
+    if (const int error = CopyGuestPath_nid_no_patch(filename, guestName)) {
+        errno = error;
+        return nullptr;
+    }
+    filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
         if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
@@ -733,8 +742,11 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
         const int hostError = errno;
 #ifdef _WIN32
         std::error_code status;
-        if (!parsed->writes && GuestErrnoFromHost_nid_no_patch(hostError) == 13 && std::filesystem::is_directory(fpath, status))
-            return OpenDirectoryStream(fpath);
+        if (!parsed->writes && GuestErrnoFromHost_nid_no_patch(hostError) == 13 && std::filesystem::is_directory(fpath, status)) {
+            FileStream* directory = OpenDirectoryStream(fpath);
+            if (directory) errno = callerErrno;
+            return directory;
+        }
 #endif
         errno = OpenFailure(fpath, parsed->writes, hostError);
         if (errno == 2) errno = NotFoundError_nid_no_patch(fpath);
@@ -1272,10 +1284,10 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
     if (size * count == 0) return 0;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return 0; }
-    auto* handle = GetNativeStream(stream);
+    auto* handle = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!buffer) throw std::runtime_error("fwrite: null buffer");
-    if (count > std::numeric_limits<std::size_t>::max() / size) throw std::overflow_error("fwrite: buffer size overflow");
+    if (count > std::numeric_limits<std::size_t>::max() / size) return 0;
     const auto bytes = size * count;
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(buffer)) throw std::overflow_error("fwrite: buffer address overflow");
     if (!stream->SwitchToWriting()) return 0;
@@ -1435,10 +1447,10 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 }
 
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
-    if (!str) throw std::runtime_error("fputs: null string");
+    if (!str) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (*str != '\0' && !stream->SwitchToWriting()) return -1;
     const int previousError = errno;
@@ -1701,16 +1713,16 @@ int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_
 void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t count,
     size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (count == 0) return nullptr;
-    if (!base || !compare)
+    if (!compare)
         throw std::invalid_argument("bsearch: invalid arguments");
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size)
         throw std::overflow_error("bsearch: array size overflow");
-    const auto* bytes = static_cast<const unsigned char*>(base);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
     size_t first = 0;
     while (count != 0) {
         const size_t half = count / 2;
         const size_t middle = first + half;
-        const auto* element = bytes + middle * size;
+        const auto* element = reinterpret_cast<const unsigned char*>(address + middle * size);
         const int result = compare(key, element);
         if (result == 0) return const_cast<unsigned char*>(element);
         if (result < 0) count = half;
@@ -1728,13 +1740,13 @@ void* APS5_VABI lfind_nid_postfix(const void* key, const void* base, size_t* cou
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("lfind: unreadable element count");
     if (elements == 0 || size == 0) return nullptr;
-    if (!base || !compare)
+    if (!compare)
         throw std::invalid_argument("lfind: invalid arguments");
     if (elements > std::numeric_limits<size_t>::max() / size)
         throw std::overflow_error("lfind: array size overflow");
-    const auto* bytes = static_cast<const unsigned char*>(base);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
     for (size_t index = 0; index < elements; ++index) {
-        const auto* element = bytes + index * size;
+        const auto* element = reinterpret_cast<const unsigned char*>(address + index * size);
         if (compare(key, element) == 0) return const_cast<unsigned char*>(element);
     }
     return nullptr;
@@ -1751,15 +1763,21 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     errno = savedErrno;
     if (!readable) throw std::invalid_argument("lsearch: unreadable element count");
     auto* bytes = static_cast<unsigned char*>(base);
+    std::vector<unsigned char> element;
     if (size != 0) {
         if (elements > std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: array size overflow");
         for (size_t index = 0; index < elements; ++index) {
-            auto* element = bytes + index * size;
-            if (compare(key, element) == 0) return element;
+            auto* candidate = bytes + index * size;
+            if (compare(key, candidate) == 0) return candidate;
         }
         if (elements >= std::numeric_limits<size_t>::max() / size)
             throw std::overflow_error("lsearch: append capacity overflow");
+        element.resize(size);
+        const int keyErrno = errno;
+        const bool readable = CopyGuestRange(element.data(), key, size);
+        errno = keyErrno;
+        if (!readable) throw std::invalid_argument("lsearch: unreadable key");
     }
     const size_t appended = elements + 1;
     const int appendErrno = errno;
@@ -1768,13 +1786,25 @@ void* APS5_VABI lsearch_nid_postfix(const void* key, void* base, size_t* count,
     if (!writable) throw std::invalid_argument("lsearch: unwritable element count");
     if (size == 0) return base;
     auto* tail = bytes + elements * size;
-    std::memcpy(tail, key, size);
+    for (size_t offset = 0; offset < size;) {
+        const size_t step = std::min<size_t>(4096, size - offset);
+        const int copyErrno = errno;
+        bool written = false;
+        try {
+            written = GuestCopyOut_nid_no_patch(tail + offset, element.data() + offset, step);
+        } catch (...) {
+            written = false;
+        }
+        errno = copyErrno;
+        if (!written) throw std::invalid_argument("lsearch: unwritable element");
+        offset += step;
+    }
     return tail;
 }
 
 void APS5_VABI qsort_nid_postfix(void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*)) {
     if (!base || !compare) return;
-    if (size == 0 && count >= 33) throw std::invalid_argument("qsort: zero element size");
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
     if (size != 0 && count > std::numeric_limits<size_t>::max() / size) throw std::overflow_error("qsort: array size overflow");
     SortElements(static_cast<unsigned char*>(base), count, count, size, compare);
 }
@@ -1786,7 +1816,7 @@ int APS5_VABI qsort_s_nid_postfix(void* base, size_t count, size_t size, GuestCo
         return 22;
     }
     if (count == 0) return 0;
-    if (size == 0 && count >= 33) throw std::invalid_argument("qsort_s: zero element size");
+    if (size == 0 && count >= 33) GuestFault_nid_no_patch(__func__);
     auto withContext = [compare, context](const void* left, const void* right) { return compare(left, right, context); };
     SortElements(static_cast<unsigned char*>(base), count, count, size, withContext);
     return 0;
@@ -1794,7 +1824,7 @@ int APS5_VABI qsort_s_nid_postfix(void* base, size_t count, size_t size, GuestCo
 
 void APS5_VABI qsort_r_nid_postfix(void* base, size_t count, size_t size, void* thunk, int (APS5_VABI *compare)(void*, const void*, const void*)) {
     if (count <= 1 || (size == 0 && count < 7)) return;
-    if (!compare) throw std::invalid_argument("qsort_r: null comparator");
+    if (!compare) GuestFault_nid_no_patch(__func__);
     if (size == 0) throw std::invalid_argument("qsort_r: zero element size");
     if (!base) throw std::invalid_argument("qsort_r: null base");
     if (count > std::numeric_limits<size_t>::max() / size) throw std::overflow_error("qsort_r: array size overflow");

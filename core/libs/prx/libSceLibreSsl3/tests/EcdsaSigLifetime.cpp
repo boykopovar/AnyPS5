@@ -186,6 +186,9 @@ void SignatureSet() {
     Require(signature->r == r2 && signature->s == s2);
     Require(allocations.size() == 1 + 2 + 2);
 
+    Require(ECDSA_SIG_set0_nid_postfix(nullptr, nullptr, s2) == 0);
+    Require(ECDSA_SIG_set0_nid_postfix(nullptr, r2, nullptr) == 0);
+    Require(ECDSA_SIG_set0_nid_postfix(reinterpret_cast<LibreSsl3EcdsaSig*>(0x10), nullptr, nullptr) == 0);
     bool threw = false;
     try {
         ECDSA_SIG_set0_nid_postfix(nullptr, r2, s2);

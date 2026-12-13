@@ -23,7 +23,6 @@ static constexpr std::uint32_t COMMAND_PORT_VOLUME = 6;
 static constexpr std::uint32_t COMMAND_PORT_MATRIX = 7;
 static constexpr float MAX_PORT_VOLUME = 32.0f;
 static constexpr float MAX_PS4_PORT_VOLUME = 4.0f;
-static constexpr std::size_t DEFAULT_MAX_PORTS = 8;
 static constexpr std::uint64_t PS4_MAX_FILTER_LOCATIONS = 18;
 static constexpr std::uint32_t PS4_FIRST_UNFILTERED_TYPE = 11;
 static constexpr std::uint8_t COMMAND_TYPE_FLOAT = 1;
@@ -167,6 +166,7 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
                 }
                 if (IsSampler()) {
                     Ngs2ReplaySampler(*this);
+                    pausedAfterDecode = false;
                     Ngs2ResetFilterHistory(*this);
                 }
                 if (Ngs2HasPitchShift(*this) || IsSampler() || IsMixer()) {
@@ -292,6 +292,7 @@ void Ngs2Voice::ResetSetup() {
     callbackData = 0;
     callbackFlags = 0;
     peakMeterHistory.clear();
+    masteringChannelPeaks.clear();
     peakMeterMode = 0;
     peakMeterCount = 0;
     peakMeterCursor = 0;
@@ -371,6 +372,7 @@ struct Ngs2SamplerShape {
     std::uintptr_t lastUserData;
     bool decodePending;
     std::uint32_t tailBytes;
+    bool pcmStarted = false;
 };
 
 static bool IsAddBlocks(const Ngs2Voice& voice, std::uint32_t id) {
@@ -404,9 +406,14 @@ void Ngs2PublishBlockQueue(Ngs2Voice& voice) {
 
 static Ngs2SamplerShape CurrentShape(const Ngs2Voice& voice) {
     const bool jobs = voice.rack->system != nullptr && voice.rack->system->jobsExecuting;
+    const bool rendering = jobs || (voice.rack->system != nullptr && voice.rack->system->processingVoices);
+    const auto count = std::atomic_ref<std::uint32_t>(voice.queuedBlocks).load(std::memory_order_acquire);
+    const bool pcmStarted = !PS4_LIBRARY && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
+                            (rendering ? std::atomic_ref<bool>(voice.pcmCursorPossible).load(std::memory_order_acquire)
+                                       : !voice.blocks.empty() && voice.blocks.front().started);
     return {voice.channels, voice.waveformType, {voice.atrac9.frameSamples, voice.atrac9.framesInSuperframe, voice.atrac9.superframeBytes},
-            std::atomic_ref<std::uint32_t>(voice.queuedBlocks).load(std::memory_order_acquire), voice.acceptsBlocks, voice.queuedTailEnd, voice.queuedTailUserData,
-            jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes};
+            count, voice.acceptsBlocks, voice.queuedTailEnd, voice.queuedTailUserData,
+            jobs ? voice.decodePendingAtGrain : Ngs2DecodePending(voice), voice.queuedTailBytes, pcmStarted};
 }
 
 static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& blocks, std::uint32_t maxBlocks) {
@@ -431,12 +438,32 @@ static bool QueueBlocks(Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformB
         lastUserData = block.user_data;
     }
     if (size > std::max(1u, maxBlocks)) return false;
+    if (reset && (size == 0 || (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_APPEND) != 0)) shape.pcmStarted = false;
     shape.blocks = size;
     shape.accepts = (blocks.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE) != 0;
     shape.end = end;
     shape.lastUserData = lastUserData;
     shape.tailBytes = tailBytes;
     return true;
+}
+
+static bool CanLoopPcmPastData(const Ngs2SamplerVoiceWaveformBlocksParam& param, std::uint32_t index, std::size_t frameBytes, bool preservePcm) {
+    const auto& block = param.blocks[index];
+    if (block.num_repeats <= 1 || block.num_skip_samples != 0 || block.data_size < frameBytes || block.data_size % frameBytes != 0) return false;
+    const auto nonempty = [](const Ngs2WaveformBlock& entry) { return entry.num_samples != 0 || entry.data_size != 0; };
+    const auto* end = param.blocks + param.num_blocks;
+    const auto* next = std::find_if(param.blocks + index + 1, end, nonempty);
+    if (block.num_repeats == UINT32_MAX) {
+        return next != end || std::any_of(param.blocks, param.blocks + index, [&](const Ngs2WaveformBlock& previous) {
+            return previous.num_repeats == UINT32_MAX && nonempty(previous);
+        });
+    }
+    if (PS4_LIBRARY || next == end || next->num_samples == 0 || next->data_size % frameBytes != 0) return false;
+    if (preservePcm && std::none_of(param.blocks, param.blocks + index, nonempty)) return false;
+    const auto nextSamples = static_cast<std::uint64_t>(next->num_skip_samples) + next->num_samples;
+    const auto frames = block.data_size / frameBytes;
+    const auto passes = 1 + (block.num_samples - 1) / frames;
+    return nextSamples * frameBytes <= next->data_size && block.num_repeats % passes == 0;
 }
 
 static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWaveformBlocksParam& param) {
@@ -476,10 +503,7 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
         const bool streaming = block.num_samples != 0 && bytes > block.data_size && streamablePcm &&
                                block.num_skip_samples == 0 && block.num_repeats == 0 && block.data_size >= frameBytes && block.data_size % frameBytes == 0;
         const bool compressedStream = atrac9 && accepts && block.num_repeats == 0;
-        const bool loopsPastData = bytes > block.data_size && !compressed && block.num_repeats == UINT32_MAX && block.num_skip_samples == 0 &&
-                                   block.data_size >= frameBytes && block.data_size % frameBytes == 0 &&
-                                   (std::any_of(param.blocks + i + 1, param.blocks + param.num_blocks, [](const Ngs2WaveformBlock& next) { return next.num_samples != 0 || next.data_size != 0; }) ||
-                                    std::any_of(param.blocks, param.blocks + i, [](const Ngs2WaveformBlock& previous) { return previous.num_repeats == UINT32_MAX && (previous.num_samples != 0 || previous.data_size != 0); }));
+        const bool loopsPastData = !compressed && bytes > block.data_size && CanLoopPcmPastData(param, i, frameBytes, reset && shape.pcmStarted);
         if (block.num_samples == 0 || (bytes > block.data_size && !streaming && !compressedStream && !loopsPastData)) {
             throw std::invalid_argument("NGS2: waveform block " + std::to_string(i) + " does not fit its data");
         }
@@ -507,8 +531,15 @@ static bool AdvanceSetup(const Ngs2Voice& voice, const Ngs2VoiceParamHeader& par
 
 static Ngs2SamplerShape PendingShape(const Ngs2Voice& voice) {
     auto shape = CurrentShape(voice);
+    bool restart = false;
     for (const auto& control : voice.pendingControls) {
+        if (const auto* event = std::get_if<std::uint32_t>(&control)) {
+            if (*event == SCE_NGS2_VOICE_EVENT_PLAY) restart = true;
+            else if (*event == SCE_NGS2_VOICE_EVENT_KILL) restart = false;
+            continue;
+        }
         const auto* value = std::get_if<Ngs2ParamControl>(&control);
+        if (restart && (value != nullptr || std::holds_alternative<Ngs2ConvolutionControl>(control))) shape.pcmStarted = false;
         if (value == nullptr) continue;
         const auto& param = PendingParam(*value);
         if (AdvanceSetup(voice, param, shape.channels)) {
@@ -524,6 +555,7 @@ static Ngs2SamplerShape PendingShape(const Ngs2Voice& voice) {
             QueueBlocks(shape, blocks, voice.rack->maxWaveformBlocks);
         }
     }
+    if (restart) shape.pcmStarted = false;
     return shape;
 }
 
@@ -1092,10 +1124,11 @@ void Ngs2PublishSamplerState(Ngs2Voice& voice) {
     state.waveform_data = voice.WaveformData();
 }
 
-static void SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType) {
+void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType) {
     if (detectType > 2) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PEAK_METER_MODE};
     if (voice.peakMeterMode != detectType) {
         voice.peakMeterHistory.clear();
+        voice.masteringChannelPeaks.clear();
         voice.peakMeterCount = 0;
         voice.peakMeterCursor = 0;
         voice.peakHeight = 0.0f;
@@ -1129,7 +1162,7 @@ static void ApplySamplerParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& para
             break;
         }
         case SCE_NGS2_SAMPLER_VOICE_PARAM_FILTER: Ngs2SetFilter(voice, SamplerFilterParam(param)); break;
-        case SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER: SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); break;
+        case SCE_NGS2_SAMPLER_VOICE_PARAM_PEAK_METER: Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); break;
         default: throw std::runtime_error("NGS2: sampler voice param " + Ngs2Hex(param.id) + " is not implemented");
     }
 }
@@ -1165,7 +1198,7 @@ static void ApplyParam(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
         case SCE_NGS2_RACK_ID_CUSTOM_SAMPLER: ApplySamplerParam(voice, param); return;
         case SCE_NGS2_RACK_ID_SUBMIXER:
             if (param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_PEAK_METER) {
-                SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type);
+                Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type);
                 return;
             }
             if (param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_FILTER) {
@@ -1277,7 +1310,7 @@ int APS5_VABI sceNgs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamHe
                 if (index >= modules.size() || modules[index] != ((param->id >> 8) & 0xffu)) return SCE_NGS2_ERROR_INVALID_PARAM_ID;
             }
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING &&
-                (!PS4_LIBRARY || Ngs2IsMasteringModuleParam(voice, param->id))) {
+                (!PS4_LIBRARY || param->id == SCE_NGS2_CUSTOM_MASTERING_VOICE_PARAM_GAIN || Ngs2IsMasteringModuleParam(voice, param->id))) {
                 const int result = Ngs2CheckMasteringParamId(*voice.rack, param->id);
                 if (result != SCE_NGS2_OK) return result;
             }
@@ -1335,9 +1368,12 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
         const bool copied = GuestCopyIn_nid_no_patch(localCommands.data(), commands, localCommands.size() * sizeof(Ngs2VoiceCommand));
         errno = savedErrno;
         if (!copied) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-        const auto isVolume = [](const Ngs2VoiceCommand& command) { return (command.id & 0xffffff) == COMMAND_PORT_VOLUME; };
-        const auto badPort = [&](const Ngs2VoiceCommand& command) { return isVolume(command) && (command.id >> 24) >= voice.ports.size(); };
-        if (voice.ports.size() == DEFAULT_MAX_PORTS && std::any_of(localCommands.begin(), localCommands.end(), badPort) && std::all_of(localCommands.begin(), localCommands.end(), isVolume)) return SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX;
+        const auto isPort = [](const Ngs2VoiceCommand& command) {
+            const auto id = command.id & 0xffffff;
+            return id == COMMAND_PORT_VOLUME || id == COMMAND_PORT_MATRIX;
+        };
+        const auto badPort = [&](const Ngs2VoiceCommand& command) { return isPort(command) && (command.id >> 24) >= voice.ports.size(); };
+        if (std::any_of(localCommands.begin(), localCommands.end(), badPort)) return SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX;
         if (DeferringControls(voice)) {
             if (num_commands > voice.pendingControls.max_size() - voice.pendingControls.size()) throw std::length_error("NGS2: too many buffered voice commands");
             std::vector<Ngs2PendingControl> captured;
@@ -1451,19 +1487,52 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_CUSTOM_MASTERING: {
-            const bool meter = Ngs2HasCustomModule(*voice.rack, SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER);
-            if (state_size != sizeof(Ngs2VoiceState) && !(meter && state_size >= SCE_NGS2_CUSTOM_PEAK_METER_VOICE_STATE_SIZE)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
-            if (state_size > sizeof(Ngs2VoiceState) && voice.peakMeterMode != 0) throw std::runtime_error("NGS2: the peak meter module state of mode " + std::to_string(voice.peakMeterMode) + " is not implemented");
+            const auto& modules = voice.rack->customModules;
+            const auto meter = std::find_if(modules.begin(), modules.end(), [](const auto& module) {
+                return module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER;
+            });
             Ngs2VoiceState common{};
             common.state_flags = QueriedStateFlags(voice);
+            if (state_size == sizeof(common)) {
+                return WriteGuest(state, common) ? SCE_NGS2_OK : SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            }
+            if (meter == modules.end() || state_size < SCE_NGS2_CUSTOM_PEAK_METER_VOICE_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
+            struct MeterState {
+                std::array<float, 38> levels;
+                std::uint32_t channelCount;
+            };
+            static_assert(sizeof(MeterState) == SCE_NGS2_CUSTOM_PEAK_METER_STATE_SIZE);
+            const bool active = voice.peakMeterMode != 0;
+            const auto offset = static_cast<std::size_t>(voice.rack->masteringMeterStateOffset);
+            MeterState output{};
+            if (active) {
+                if (meter->state_size == 0) throw std::runtime_error("NGS2: active custom mastering meter has no state mapping");
+                if (offset > state_size || state_size - offset < sizeof(output)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
+                const auto* system = voice.rack->system;
+                const auto& levels = system != nullptr && system->jobsExecuting ? voice.publishedMasteringChannelPeaks : voice.masteringChannelPeaks;
+                if (levels.size() >= output.levels.size()) {
+                    throw std::runtime_error("NGS2: custom mastering peak meter state exceeds its channel capacity");
+                }
+                std::copy(levels.begin(), levels.end(), output.levels.begin());
+                if (!levels.empty()) output.levels[levels.size()] = *std::max_element(levels.begin(), levels.end());
+                output.channelCount = static_cast<std::uint32_t>(levels.size());
+            }
             if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-            static constexpr std::array<std::uint8_t, 4096> zeros{};
-            auto* tail = reinterpret_cast<std::uint8_t*>(state) + sizeof(common);
-            for (std::size_t left = state_size - sizeof(common); left != 0;) {
-                const auto chunk = std::min(left, zeros.size());
-                if (!WriteGuestBytes(tail, zeros.data(), chunk)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
-                tail += chunk;
-                left -= chunk;
+            auto* bytes = reinterpret_cast<std::uint8_t*>(state);
+            const auto zero = [&](std::size_t start, std::size_t end) {
+                static constexpr std::array<std::uint8_t, 4096> zeros{};
+                while (start < end) {
+                    const auto chunk = std::min(end - start, zeros.size());
+                    if (!WriteGuestBytes(bytes + start, zeros.data(), chunk)) return false;
+                    start += chunk;
+                }
+                return true;
+            };
+            if (active) {
+                if (!zero(sizeof(common), offset) || !WriteGuestBytes(bytes + offset, &output, sizeof(output)) ||
+                    !zero(offset + sizeof(output), state_size)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            } else if (!zero(sizeof(common), state_size)) {
+                return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             }
             return SCE_NGS2_OK;
         }

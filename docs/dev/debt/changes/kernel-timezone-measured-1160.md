@@ -1,0 +1,5 @@
+# libkernel
+
+## add Functional
+
+- [sceKernelConvertUtcToLocaltime, sceKernelConvertLocaltimeToUtc and sceKernelGettimezone](../../../core/libs/prx/libkernel/Time/Time.cpp) (libkernel) - a payload process on a PS5 (firmware 11.60, Central European time, 2026-11-07 01:50 UTC) returned 0 with errno 0 from all three calls, for the instants 0, 1000000000, 1767225600, 1782864000 and 2147483647, and differs from AnyPS5 in two fields. The first 8 bytes of the block of both Convert calls hold the zone's last transition at or before the instant, where AnyPS5 writes the instant. The last argument of `sceKernelConvertUtcToLocaltime` was 3600 at all five instants, where AnyPS5 writes the daylight saving in effect, 0 in winter; that of `sceKernelConvertLocaltimeToUtc` was 3600 except at 0 (0). As in the firmware 13.60 measurement in this file, block bytes 8 to 11 held 3600 and bytes 12 to 15 held 3600 only in summer. `sceKernelGettimezone` wrote 60 and 0 in winter time. A title process and other zones were not measured.
