@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/ListFormatterBackend.hpp"
+#include "prx/libSceIcu/ListFormatterInternal.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -149,6 +150,19 @@ HostStrings ReadGuestStrings(const char16_t* const strings[], const std::int32_t
         if (stringLengths) host.lengths[idx] = static_cast<std::int32_t>(host.storage.back().size());
     }
     return host;
+}
+
+}
+
+namespace Icu {
+
+bool IsFormattedListValue(const void* value) {
+    std::lock_guard lock(g_listFormattersMutex);
+    for (const void* result : g_openFormattedLists) {
+        std::int32_t status = 0;
+        if (ListFormatterBackend::ResultAsValue(result, &status) == value) return true;
+    }
+    return false;
 }
 
 }
