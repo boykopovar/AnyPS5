@@ -6767,6 +6767,34 @@ void verifyImageTableKeyBounds() {
     }
 }
 
+void verifyImageTableRegistrationResult() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const std::vector<std::uint32_t> loadCode{0xf4080100u, 0xfa000000u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf0000f08u, 0x00050200u, 0xf800180fu, 0x05040302u, 0xbf810000u};
+    ShaderPixelStageInfo pixel{};
+    pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+    pixel.hasPerspectiveCenterVgpr = true;
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    auto request = TableRequest(loadCode, userData);
+    request.shader.stage = ShaderStage::Fragment;
+    request.context.compute.reset();
+    request.context.pixel = pixel;
+    request.target.registrationModules = true;
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table != NoTable, "image table registration result: the pixel program does not read its T# through a table");
+    const auto handle = PrepareShader(request);
+    const auto registration = RegistrationResult(request, *handle);
+    require(registration != nullptr && !registration->spirv.empty(), "image table registration result: a pixel shader with an image table has no registration result");
+    const auto drawn = CompileTable(request);
+    require(drawn.result->spirv == registration->spirv, "image table registration result: the draw does not use the module built at registration");
+}
+
 void verifyImageTableRegistration() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -11911,6 +11939,32 @@ void verifyUnnormalizedSamplers() {
         const auto masks = sampleMasks(recompile(computed, userData(normalized), 0u, true).spirv.Words());
         require(!masks.empty() && std::ranges::all_of(masks, [](std::uint32_t mask) { return (mask & spv::ImageOperandsOffsetMask) != 0u; }), "unnormalized texel offsets: a normalized computed offset lost its Offset operand");
     }
+    const auto offsetOperands = [](std::span<const std::uint32_t> words) {
+        std::uint32_t accesses = 0u;
+        std::uint32_t offsets = 0u;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "cube texel offsets: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            const std::size_t mask = op == spv::OpImageSampleExplicitLod ? 5u : op == spv::OpImageGather ? 6u : 0u;
+            if (mask != 0u) {
+                ++accesses;
+                if (count > mask && (words[cursor + mask] & (spv::ImageOperandsOffsetMask | spv::ImageOperandsConstOffsetMask)) != 0u) ++offsets;
+            }
+            cursor += count;
+        }
+        return std::pair{accesses, offsets};
+    };
+    const auto cubeSample = offsetProgram(0xf0dc0f18u, 0x100u, 0u);
+    const auto cube = recompile(cubeSample, imageData(normalized, TypeCube, Format8888UNorm, 5u));
+    const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
+    require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
+    expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
+    auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
+    lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
+    for (const auto& sampler : {normalized, unnormalized}) {
+        expectFailure([&] { static_cast<void>(recompile(lineSampleGather, imageData(sampler, Type1D, Format8888UNorm, 0u))); }, "texel offset that is not a constant", "cube texel offsets: a computed offset through a 1D T#, whose S# also serves a gather, was accepted without maintenance8");
+    }
 
     const auto gradient = program(0xf0880f08u);
     const auto gradientAddress = nextAddress += 0x1000u;
@@ -15353,6 +15407,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--empty-table-resolution") {
             verifyEmptyImageTableResolution();
             std::cout << "Empty image table resolutions preserve errors and survive their resolving threads\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-registration-result") {
+            verifyImageTableRegistrationResult();
+            std::cout << "A pixel shader with an image table has a registration result with the module its draw uses\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-runtime-image-modes") {
