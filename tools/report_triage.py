@@ -91,7 +91,7 @@ def annotate(rows, db):
         for path in nid_names.source_files(nid_names.PRX):
             for nid, name in nid_names.source_aliases(path.read_text(encoding="utf-8")):
                 canonical = re.sub(r"_nid_no_patch(?:_cut)?$", "", nid_names.strip_nid_postfix(name))
-                for key in (name, canonical):
+                for key in (name, canonical, nid):
                     if key in names:
                         aliases.setdefault(key, nid)
     for row in rows:
@@ -116,7 +116,8 @@ def annotate(rows, db):
             lines = debt.read_text(encoding="utf-8").splitlines()
         except (OSError, RuntimeError):
             continue
-        row["debt_lines"] = [i for i, line in enumerate(lines, 1) if row["symbol"] in line]
+        pattern = re.compile(r"(?<!\w)" + re.escape(row["symbol"]) + r"(?!\w)")
+        row["debt_lines"] = [i for i, line in enumerate(lines, 1) if pattern.search(line)]
 
 
 def analyze(reports, stacks):

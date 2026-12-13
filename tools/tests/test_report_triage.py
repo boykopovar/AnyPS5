@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import json
 import sys
 import unittest
@@ -15,14 +16,26 @@ class ReportTests(unittest.TestCase):
                            ("stop-" + name + ".json")).read_text(encoding="utf-8"))
 
     def annotation_tree(self):
-        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        root = Path(stack.enter_context(TemporaryDirectory())).resolve()
         prx = root / "core/libs/prx"
         prx.mkdir(parents=True)
         debt = root / "docs/dev/debt"
         debt.mkdir(parents=True)
-        self.enterContext(patch.object(subject.nid_names, "ROOT", root))
-        self.enterContext(patch.object(subject.nid_names, "PRX", prx))
+        stack.enter_context(patch.object(subject.nid_names, "ROOT", root))
+        stack.enter_context(patch.object(subject.nid_names, "PRX", prx))
         return prx, debt
+
+    def test_identifiers(self):
+        prx, debt = self.annotation_tree()
+        nid = "0ihbCSHhEcA"
+        (prx / "exports.cpp").write_text(f'APS5_EXPORT("{nid}", unknown_nid_no_patch);', encoding="utf-8")
+        (debt / "libTest.md").write_text("sceTestArray\n`sceTest`", encoding="utf-8")
+        rows = [dict(library="libTest", function=f) for f in (nid, "sceTest")]
+        subject.annotate(rows, {})
+        self.assertEqual(rows[0]["nid"], nid)
+        self.assertEqual(rows[1]["debt_lines"], [2])
 
     def test_debt_labels(self):
         _, debt = self.annotation_tree()
