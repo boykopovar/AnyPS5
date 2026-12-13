@@ -84,8 +84,16 @@ def report_ninja_steps(build_dir, previous, phase):
 def build_targets(build_dir, batches, phase):
     previous = ninja_log_entries(build_dir)
     try:
-        for batch in batches:
-            subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+        for index, batch in enumerate(batches, 1):
+            if len(batches) > 1:
+                label = f"{phase} batch {index}/{len(batches)}"
+                detail = f"requested_targets={len(batch)}"
+                started = phase_start(label, detail)
+            try:
+                subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+            finally:
+                if len(batches) > 1:
+                    phase_report(label, started, detail)
     finally:
         report_ninja_steps(build_dir, previous, phase)
 
