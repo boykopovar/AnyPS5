@@ -58,6 +58,65 @@
  *
  */
 /* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/ocsp/ocsp_asn.c */
+/* $OpenBSD: ocsp_asn.c,v 1.12 2024/07/08 14:53:11 beck Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 2000.
+ */
+/* ====================================================================
+ * Copyright (c) 2000 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
  * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_ncons.c */
 /* $OpenBSD: x509_ncons.c,v 1.11 2024/07/13 15:08:58 tb Exp $ */
 /* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
@@ -201,6 +260,7 @@ enum class Decoder {
     GeneralNames,
     PrecertSctList,
     CertSctList,
+    CrlId,
     NameConstraints,
     IpAddrBlocks,
     AuthorityInfoAccess,
@@ -241,7 +301,7 @@ constexpr Method Methods[] = {
     {290, Decoder::IpAddrBlocks},
     {291, Decoder::Unsupported},
     {366, Decoder::OcspNonce},
-    {367, Decoder::Unsupported},
+    {367, Decoder::CrlId},
     {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
     {371, Decoder::Unsupported},
@@ -2215,6 +2275,64 @@ bool ReadSctSignature(SctValue& sct, std::span<const unsigned char> input) {
     return true;
 }
 
+struct CrlIdValue {
+    Asn1String* url;
+    Asn1String* number;
+    Asn1String* time;
+};
+
+static_assert(sizeof(CrlIdValue) == 24 && offsetof(CrlIdValue, time) == 16);
+
+void FreeCrlId(CrlIdValue* id) {
+    ASN1_OCTET_STRING_free_nid_postfix(id->url);
+    ASN1_INTEGER_free_nid_postfix(id->number);
+    ASN1_OCTET_STRING_free_nid_postfix(id->time);
+    free_nid_postfix(id);
+}
+
+Asn1String* NewCrlIdField(std::uint32_t tag, std::span<const unsigned char> element) {
+    std::vector<unsigned char> collected;
+    if (tag == 1) return static_cast<Asn1String*>(NewInteger(element));
+    const auto content = Content(element, tag == 0 ? Ia5StringTag : GeneralizedTimeTag, &collected);
+    if (!content) return nullptr;
+    if (tag == 0) return NewString(Ia5StringType, *content);
+    return static_cast<Asn1String*>(NewGeneralizedTime(*content));
+}
+
+bool ReadCrlIdField(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& field) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (!header.constructed) {
+        PutError(ExplicitTagNotConstructed);
+        return false;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_CRLID indefinite explicit tag");
+    const std::span<const unsigned char> element = body.first(header.length);
+    body = body.subspan(header.length);
+    std::span<const unsigned char> rest = element;
+    Header inner;
+    const bool readable = ReadIdentifier(rest, inner) && ReadLength(rest, inner);
+    if (readable && inner.indefinite && inner.constructed) NotImplemented_nid_no_patch("OCSP_CRLID indefinite field");
+    field = NewCrlIdField(tag, element);
+    if (!field) {
+        PutNestedErrors(2);
+        return false;
+    }
+    if (!inner.constructed && rest.size() != inner.length) {
+        PutError(SequenceLengthMismatch);
+        return false;
+    }
+    return true;
+}
+
 SctValue* NewSct(std::span<const unsigned char> input) {
     auto* allocated = static_cast<SctValue*>(calloc_nid_postfix(1, sizeof(SctValue)));
     if (!allocated) {
@@ -2287,6 +2405,28 @@ void* NewSctList(std::span<const unsigned char> value, std::int32_t source) {
         sct->entryType = source == SctSourceX509V3Extension ? SctEntryTypePrecert : SctEntryTypeX509;
     }
     return scts.release();
+}
+
+void* NewCrlId(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_CRLID indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<CrlIdValue*>(calloc_nid_postfix(1, sizeof(CrlIdValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<CrlIdValue, void (*)(CrlIdValue*)> id(allocated, FreeCrlId);
+    Asn1String** const fields[] = {&id->url, &id->number, &id->time};
+    for (std::uint32_t tag = 0; tag < 3; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return id.release();
+        if (!ReadCrlIdField(body, tag, tag != 2, *fields[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return id.release();
 }
 
 struct GeneralSubtreeValue {
@@ -2800,6 +2940,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewSctList(value, SctSourceX509V3Extension);
     case Decoder::CertSctList:
         return NewSctList(value, SctSourceOcspStapledResponse);
+    case Decoder::CrlId:
+        return NewCrlId(value);
     case Decoder::NameConstraints:
         return NewNameConstraints(value);
     case Decoder::IpAddrBlocks:
