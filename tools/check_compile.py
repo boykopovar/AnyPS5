@@ -136,7 +136,7 @@ def compilation_database(text, source, skip_empty_commands=False):
     return commands
 
 
-def ninja_build(build):
+def read_build_cache(build):
     try:
         lines = (build / "CMakeCache.txt").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
@@ -145,8 +145,15 @@ def ninja_build(build):
     for line in lines:
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
-        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES"):
+        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES",
+                                  "CMAKE_EXPORT_COMPILE_COMMANDS"):
             values[name] = value
+    return values
+
+
+def ninja_build(build, values=None):
+    if values is None:
+        values = read_build_cache(build)
     generator = values.get("CMAKE_GENERATOR")
     program = values.get("CMAKE_MAKE_PROGRAM", "")
     executable = None
@@ -177,9 +184,13 @@ def entries(build):
     if not build.is_dir():
         raise ValueError(f"{build} is not a directory; configure the build first")
     manifest = build / "compile_commands.json"
-    if manifest.is_file():
+    values = read_build_cache(build)
+    export = values.get("CMAKE_EXPORT_COMPILE_COMMANDS", "ON").upper()
+    ninja_generator = values.get("CMAKE_GENERATOR") in ("Ninja", "Ninja Multi-Config")
+    export_disabled = export in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND") or export.endswith("-NOTFOUND")
+    if manifest.is_file() and not (ninja_generator and export_disabled):
         return compilation_database(manifest.read_text(encoding="utf-8-sig"), manifest)
-    ninja, manifests = ninja_build(build)
+    ninja, manifests = ninja_build(build, values)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
     encoding = ninja_encoding(ninja)

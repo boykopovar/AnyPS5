@@ -252,19 +252,19 @@ void TestReadFileRejections() {
     buffer = {Apr::BufferType::Generic, 0xffff, 0xffffffff, 0xffffffff, 0, nullptr};
     Require(sceAmprAprCommandBufferReadFile(&buffer, nullptr, nullptr, 0, nullptr, 1, 0) == permissionDenied);
     Require(sceAmprAprCommandBufferReadFile(nullptr, nullptr, nullptr, 0, nullptr, 1, 0) == invalidArgument);
-    const auto requireThrow = [](Apr::CommandBufferObject* object) {
-        bool threw = false;
+    const auto requireFault = [](Apr::CommandBufferObject* object) {
+        bool faulted = false;
         try {
             sceAmprAprCommandBufferReadFile(object, nullptr, nullptr, 0, nullptr, 1, 0);
-        } catch (const std::exception&) {
-            threw = true;
+        } catch (const std::exception& error) {
+            faulted = std::string(error.what()).find("faults on") != std::string::npos;
         }
-        Require(threw);
+        Require(faulted);
     };
-    requireThrow(reinterpret_cast<Apr::CommandBufferObject*>(1));
+    requireFault(reinterpret_cast<Apr::CommandBufferObject*>(1));
     buffer = {Apr::BufferType::Generic, 0, 0, 0, 20, reinterpret_cast<std::uint8_t*>(1)};
     const auto inaccessible = buffer;
-    requireThrow(&buffer);
+    requireFault(&buffer);
     Require(std::memcmp(&buffer, &inaccessible, sizeof(buffer)) == 0);
 }
 

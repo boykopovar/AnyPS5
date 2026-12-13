@@ -9,6 +9,12 @@
 .app-list li{padding:8px 0;border-top:1px solid var(--line)}
 .app-list strong,.app-list span{display:block;overflow-wrap:anywhere}
 .app-list strong{color:var(--text)}
+#patch-options label{color:var(--text);font-weight:600}
+.patch-actions{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px;margin:8px 0}
+#patch{max-width:100%;font-size:13px}
+#patch::file-selector-button{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:8px 12px;margin-inline-end:10px}
+#patch:enabled::file-selector-button{cursor:pointer}
+#patch:enabled:hover::file-selector-button{background:var(--bg)}
 .warnings li{overflow-wrap:anywhere}
 
 :root[dir=rtl] h1,:root[dir=rtl] .eyebrow{letter-spacing:normal}

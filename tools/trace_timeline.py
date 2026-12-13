@@ -5,7 +5,7 @@ import math
 import re
 import sys
 import zlib
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 
 import trace_digest
@@ -33,6 +33,15 @@ def iter_window_slices(trace, start_us, end_us, threads=None):
         name = trace.name(tid)
         if threads and name not in threads:
             continue
+        if slices and slices[-1][0] >= end_us:
+            lower, upper = 0, len(slices)
+            while lower < upper:
+                middle = (lower + upper) // 2
+                if slices[middle][0] < end_us:
+                    lower = middle + 1
+                else:
+                    upper = middle
+            slices = islice(slices, lower)
         for ts, dur, slice_name, depth, _ in slices:
             begin = max(ts, start_us)
             end = min(ts + dur, end_us)
@@ -151,16 +160,18 @@ def main(arguments=None):
     parser.add_argument("--width", type=pixel_width, default=1000, help="width of the time axis in pixels (default 1000)")
     options = parser.parse_args(arguments)
     trace = trace_digest.load_trace(options.trace)
-    end_of_trace = max(chain(
-        (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
-        trace.frame_boundaries(),
-        (ts for counters in trace.folded.values() for ts, _ in counters),
-        (ts for _, ts, _ in trace.losses),
-    ), default=0.0)
+    start_us = options.from_ms * 1000.0
+    if options.to_ms is None:
+        end_us = max(chain(
+            (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
+            trace.frame_boundaries(),
+            (ts for counters in trace.folded.values() for ts, _ in counters),
+            (ts for _, ts, _ in trace.losses),
+        ), default=0.0)
+    else:
+        end_us = options.to_ms * 1000.0
     if options.thread:
         trace.select_threads(options.thread)
-    start_us = options.from_ms * 1000.0
-    end_us = end_of_trace if options.to_ms is None else options.to_ms * 1000.0
     if end_us < start_us:
         raise ValueError("window end must be at or after its start")
     slices = iter_window_slices(trace, start_us, end_us, options.thread)
