@@ -11,7 +11,6 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/LibcxxThreadForwards.hpp"
 
-#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <memory>
@@ -45,9 +44,28 @@ StateRegistry& Registry() {
     return *registry;
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ErrnoGuard() = default;
+    ~ErrnoGuard() { errno = saved; }
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+};
+
+bool CopyGuestThreadStructIn(GuestThreadStruct& guest, const void* self) {
+    ErrnoGuard guard;
+    return GuestCopyIn_nid_no_patch(&guest, self, sizeof(guest));
+}
+
+bool CopyGuestThreadStructOut(void* self, const GuestThreadStruct& guest) {
+    ErrnoGuard guard;
+    return GuestCopyOut_nid_no_patch(self, &guest, sizeof(guest));
+}
+
 std::mutex keyMutex;
-std::atomic<const LibcxxThreadForwards_nid_no_patch*> registeredForwards{nullptr};
+decltype(LibcxxThreadForwards_nid_no_patch::keyCreate) keyCreate = nullptr;
 PthreadKey threadKey = 0;
+bool threadKeyCreated = false;
 
 void APS5_VABI AtThreadExit(void* object) {
     _ZNSt3__115__thread_structD1Ev_nid_postfix(object);
@@ -60,8 +78,9 @@ extern "C" {
 
 void RegisterLibcxxThreadForwards_nid_no_patch(const LibcxxThreadForwards_nid_no_patch* forwards) {
     std::lock_guard lock(keyMutex);
-    registeredForwards.store(forwards, std::memory_order_release);
+    keyCreate = forwards ? forwards->keyCreate : nullptr;
     threadKey = 0;
+    threadKeyCreated = false;
 }
 
 void APS5_VABI _ZNSt3__115__thread_structC1Ev_nid_postfix(void* self) {
@@ -73,7 +92,7 @@ void APS5_VABI _ZNSt3__115__thread_structC1Ev_nid_postfix(void* self) {
         registry.states.insert(state.get());
     }
     const GuestThreadStruct guest{state.get()};
-    if (!GuestCopyOut_nid_no_patch(self, &guest, sizeof(guest))) {
+    if (!CopyGuestThreadStructOut(self, guest)) {
         auto& registry = Registry();
         std::lock_guard lock(registry.mutex);
         registry.states.erase(state.get());
@@ -84,7 +103,7 @@ void APS5_VABI _ZNSt3__115__thread_structC1Ev_nid_postfix(void* self) {
 
 void APS5_VABI _ZNSt3__115__thread_structD1Ev_nid_postfix(void* self) {
     GuestThreadStruct guest{};
-    if (!GuestCopyIn_nid_no_patch(&guest, self, sizeof(guest)))
+    if (!CopyGuestThreadStructIn(guest, self))
         throw std::invalid_argument("libc++ thread struct: unreadable object");
     auto* state = static_cast<ThreadState*>(guest.implementation);
     {
@@ -94,7 +113,7 @@ void APS5_VABI _ZNSt3__115__thread_structD1Ev_nid_postfix(void* self) {
             throw std::invalid_argument("libc++ thread struct: unknown state");
     }
     const GuestThreadStruct empty{};
-    if (!GuestCopyOut_nid_no_patch(self, &empty, sizeof(empty))) {
+    if (!CopyGuestThreadStructOut(self, empty)) {
         auto& registry = Registry();
         std::lock_guard lock(registry.mutex);
         registry.states.insert(state);
@@ -105,13 +124,13 @@ void APS5_VABI _ZNSt3__115__thread_structD1Ev_nid_postfix(void* self) {
 
 PthreadKey* APS5_VABI _ZNSt3__119__thread_local_dataEv_nid_postfix() {
     std::lock_guard lock(keyMutex);
-    const auto* forwards = registeredForwards.load(std::memory_order_acquire);
-    if (forwards == nullptr) throw std::runtime_error("libc++ thread-local data: libkernel pthread calls are not registered");
-    if (threadKey == 0) {
+    if (keyCreate == nullptr) throw std::runtime_error("libc++ thread-local data: libkernel pthread calls are not registered");
+    if (!threadKeyCreated) {
         PthreadKey created = 0;
-        const int error = forwards->keyCreate(&created, reinterpret_cast<pthread_key_destructor_func_t>(AtThreadExit));
+        const int error = keyCreate(&created, reinterpret_cast<pthread_key_destructor_func_t>(AtThreadExit));
         if (error != 0) throw std::system_error(error, std::generic_category(), "libc++ thread-local data: key creation failed");
         threadKey = created;
+        threadKeyCreated = true;
     }
     return &threadKey;
 }
