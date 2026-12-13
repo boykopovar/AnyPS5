@@ -1,6 +1,9 @@
 #include "prx/libSceLibreSsl3/include/ExtraDigests.hpp"
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 
+#ifndef MBEDTLS_ALLOW_PRIVATE_ACCESS
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#endif
 #include <mbedtls/ripemd160.h>
 #include <mbedtls/sha3.h>
 
@@ -113,6 +116,8 @@ int APS5_VABI Ripemd160Init(EvpMdContext* context) {
 
 int APS5_VABI Ripemd160Update(EvpMdContext* context, const void* data, std::size_t length) {
     auto& state = State<mbedtls_ripemd160_context>(context, "EVP_ripemd160");
+    if (length == 0) return 1;
+    if (!data) throw std::invalid_argument("EVP_ripemd160: null data");
     return mbedtls_ripemd160_update(&state, static_cast<const unsigned char*>(data), length) == 0 ? 1 : 0;
 }
 
@@ -333,6 +338,23 @@ constexpr std::size_t Sha3Length() {
 }
 
 template <mbedtls_sha3_id TId>
+constexpr std::size_t Sha3BlockSize() {
+    if constexpr (TId == MBEDTLS_SHA3_224) return 144;
+    else if constexpr (TId == MBEDTLS_SHA3_256) return 136;
+    else if constexpr (TId == MBEDTLS_SHA3_384) return 104;
+    else return 72;
+}
+
+template <mbedtls_sha3_id TId>
+void RequireSha3State(const mbedtls_sha3_context& state) {
+    if (static_cast<std::size_t>(state.max_block_size) != Sha3BlockSize<TId>() ||
+        state.index >= state.max_block_size ||
+        static_cast<std::size_t>(state.olen) != Sha3Length<TId>()) {
+        throw std::invalid_argument(std::string(Sha3Name<TId>()) + ": corrupt digest state");
+    }
+}
+
+template <mbedtls_sha3_id TId>
 int APS5_VABI Sha3Init(EvpMdContext* context) {
     auto& state = State<mbedtls_sha3_context>(context, Sha3Name<TId>());
     mbedtls_sha3_init(&state);
@@ -342,6 +364,9 @@ int APS5_VABI Sha3Init(EvpMdContext* context) {
 template <mbedtls_sha3_id TId>
 int APS5_VABI Sha3Update(EvpMdContext* context, const void* data, std::size_t length) {
     auto& state = State<mbedtls_sha3_context>(context, Sha3Name<TId>());
+    RequireSha3State<TId>(state);
+    if (length == 0) return 1;
+    if (!data) throw std::invalid_argument(std::string(Sha3Name<TId>()) + ": null data");
     return mbedtls_sha3_update(&state, static_cast<const std::uint8_t*>(data), length) == 0 ? 1 : 0;
 }
 
@@ -349,6 +374,7 @@ template <mbedtls_sha3_id TId>
 int APS5_VABI Sha3Final(EvpMdContext* context, unsigned char* digest) {
     RequireOutput(digest, Sha3Name<TId>());
     auto& state = State<mbedtls_sha3_context>(context, Sha3Name<TId>());
+    RequireSha3State<TId>(state);
     return mbedtls_sha3_finish(&state, digest, Sha3Length<TId>()) == 0 ? 1 : 0;
 }
 
