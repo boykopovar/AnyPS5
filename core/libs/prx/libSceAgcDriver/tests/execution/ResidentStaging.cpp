@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/LabelDemand.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -583,6 +584,46 @@ std::string CpuReadsBetweenSubmits(const Scene& scene) {
     scene.Release();
     const auto counts = delta.Now();
     return Join({TargetMismatches(scene.targetA), TargetMismatches(scene.targetB), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
+std::string CpuReadsAfterEveryLabel(const Scene& scene) {
+    if (!scene.resident || !scene.traps || !scene.CountsChecked()) return {};
+    namespace ReadbackRings = AgcDriver::Graphics::ReadbackRings;
+    struct Restore {
+        bool rings = RuntimeSwitches::Set(RuntimeSwitch::ReadbackRings);
+        ~Restore() {
+            ReadbackRings::ResetForTests();
+            ReadbackRings::SetProbeIntervalForTests(0);
+            RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, rings);
+        }
+    } restore;
+    RuntimeSwitches::Assign(RuntimeSwitch::ReadbackRings, true);
+    ReadbackRings::ResetForTests();
+    ReadbackRings::SetProbeIntervalForTests(1000);
+    constexpr int Trapped = 3;
+    constexpr int Frames = 6;
+    std::string failure;
+    std::uint64_t resolves = 0;
+    for (int frame = 0; frame < Frames && failure.empty(); ++frame) {
+        scene.Reset();
+        const bool marked = frame % 2 == 1;
+        const Delta delta;
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, scene.targetA.Address(), scene.nodes.Address(), marked ? MarkedStorePixelCode.data() : StorePixelCode.data());
+        failure = scene.Wait(commands);
+        const auto afterLabel = delta.Now();
+        const auto when = "frame " + std::to_string(frame) + ": ";
+        if (failure.empty() && frame < Trapped && (afterLabel.trapped != 1 || afterLabel.landedLabel != 0 || afterLabel.owed != 1)) failure = when + "the label did not keep the owed shadow behind a read trap before the promotion: " + Describe(afterLabel);
+        if (failure.empty() && frame >= Trapped && (afterLabel.trapped != 0 || afterLabel.landedLabel != 1 || afterLabel.owed != 0)) failure = when + "the label did not copy the promoted shadow back: " + Describe(afterLabel);
+        if (frame == Trapped) resolves = ReadbackRings::Counts().resolves;
+        if (failure.empty()) failure = NodeMismatches(scene.nodes, !marked, marked);
+        if (!failure.empty() && failure.rfind("frame ", 0) != 0) failure = when + failure;
+    }
+    const auto counts = ReadbackRings::Counts();
+    if (failure.empty() && counts.promoted == 0) failure = "no range was promoted, though the CPU read the owed shadow after every label";
+    if (failure.empty() && counts.resolves != resolves) failure = "reads of the promoted shadow still resolved " + std::to_string(counts.resolves - resolves) + " read traps";
+    scene.Release();
+    return Join({failure, NothingLeftOwed()});
 }
 
 std::string CpuStoresBetweenSubmits(const Scene& scene) {
@@ -1519,6 +1560,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"an address-based dispatch reading a range after a CPU store into it", AddressReadAfterCpuStore},
         {"a plain CPU read right after a device wait", ReadAfterDeviceWait},
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
+        {"a CPU read after every label", CpuReadsAfterEveryLabel},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
         {"draws after each copy-back of an unchanged range", LandedShadowRejoins},

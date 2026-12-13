@@ -65,6 +65,7 @@ constexpr std::array<const char*, SwitchCount> SwitchNames{
     "APS5_NO_PARALLEL_TABLE_COMPARE",
     "APS5_NO_TABLE_COMPARE_SKIP",
     "APS5_RESIDENT_STAGING",
+    "APS5_READBACK_RINGS",
 };
 
 struct SwitchValues {
@@ -120,6 +121,11 @@ struct SwitchValues {
             std::getenv("APS5_NO_TABLE_COMPARE_SKIP") != nullptr,
 #ifdef _WIN32
             std::getenv("APS5_RESIDENT_STAGING") != nullptr,
+#else
+            false,
+#endif
+#ifdef _WIN32
+            std::getenv("APS5_READBACK_RINGS") != nullptr,
 #else
             false,
 #endif

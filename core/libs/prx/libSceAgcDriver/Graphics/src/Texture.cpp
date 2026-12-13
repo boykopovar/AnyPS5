@@ -39,6 +39,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/QueueSubmitter.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
 #include "prx/libc/include/GuestArena.hpp"
@@ -6392,6 +6393,7 @@ void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
         LabelDemand::Resolve(begin, end);
         return;
     }
+    ReadbackRings::Hit(begin, end, StorageTexture::FlipSerial());
     const auto bytes = static_cast<std::size_t>(end - begin);
     GuestMemory::FlushGpuWrites(begin, bytes);
     while (LabelTrapResolveWaits(begin, bytes)) {
@@ -7245,8 +7247,13 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     if (std::any_of(pending.textures.begin(), pending.textures.end(), sharesStored) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares) || ResidentTrapsShareBlocks(first, span)) return false;
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
-    if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
-    if (!TrapTextureReads(address, bytes)) return false;
+    const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
+    if (!trapped && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
+    if (ReadbackRings::AtLabel(address, address + bytes, trapped, FlipSerial()) == ReadbackRings::Decision::Store) return false;
+    if (!TrapTextureReads(address, bytes)) {
+        ReadbackRings::Disarm(address, address + bytes);
+        return false;
+    }
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7263,7 +7270,10 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
         if (std::any_of(pending.textures.begin(), pending.textures.end(), shares) || std::any_of(pending.flushing.begin(), pending.flushing.end(), shares)) return false;
     }
     if (DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(address), bytes)) return false;
-    return TrapTextureReads(address, bytes);
+    if (ReadbackRings::AtLabel(address, address + bytes, false, FlipSerial()) == ReadbackRings::Decision::Store) return false;
+    if (TrapTextureReads(address, bytes)) return true;
+    ReadbackRings::Disarm(address, address + bytes);
+    return false;
 #else
     static_cast<void>(address);
     static_cast<void>(bytes);
@@ -7272,6 +7282,7 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
 }
 
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
+    ReadbackRings::ReportProfile();
 #ifdef _WIN32
     SettleResidentShadowsAtLabel(LabelTrapsEnabled() ? &StorageTexture::trapResidentReads : nullptr, device);
 #else
@@ -7369,12 +7380,19 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && !ResidentTrapsShareBlocks(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes)) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
-                    texture->readTrapped.store(true, std::memory_order_release);
-                    texture->readTrapGeneration = generation;
-                    continue;
+                const auto begin = texture->descriptor.baseAddress;
+                const auto end = begin + texture->guestBytes;
+                const bool eligible = !blocks && !sharesPage(texture) && !ResidentTrapsShareBlocks(begin, static_cast<std::size_t>(texture->guestBytes)) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(begin), static_cast<std::size_t>(texture->guestBytes))));
+                const bool eager = eligible && ReadbackRings::AtLabel(begin, end, trapped, FlipSerial()) == ReadbackRings::Decision::Store;
+                if (eligible && !eager) {
+                    if (TrapTextureReads(begin, static_cast<std::size_t>(texture->guestBytes))) {
+                        texture->readTrapped.store(true, std::memory_order_release);
+                        texture->readTrapGeneration = generation;
+                        continue;
+                    }
+                    ReadbackRings::Disarm(begin, end);
                 }
-                if (trapped) settled = false;
+                if (trapped && !eager) settled = false;
             }
 #endif
             ranges.emplace_back(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes));
