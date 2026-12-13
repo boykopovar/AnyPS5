@@ -3452,6 +3452,9 @@ void testFileViewResidency() {
     check(after.releases == before.releases + 1 && after.bytes == before.bytes + FileBytes - 128, "a file view release was not counted");
     const auto released = residentViewBytes(view, FileBytes);
     check(released.has_value() && *released <= 64 * 1024, ("the released file view stayed in the working set: " + (released ? std::to_string(*released) : std::string("unknown")) + " bytes").c_str());
+    const auto cleanBefore = AgcDriver::Graphics::FileBackedReleases();
+    check(AgcDriver::Graphics::ReleaseFileBackedPages(bytes.subspan(64, FileBytes - 128)) == FileBytes - 128, "a file view whose pages had left the working set was refused");
+    check(AgcDriver::Graphics::FileBackedReleases().releases == cleanBefore.releases + 1, "a release of a file view whose pages had left the working set was not counted");
     check(std::to_integer<std::uint32_t>(bytes[4]) == 0xb1u && std::to_integer<std::uint32_t>(bytes[FileBytes - 4]) == (static_cast<std::uint32_t>((FileBytes / 4 - 1) * 2654435761u) & 0xffu), "a released file view did not read its file again");
 
     std::vector<std::uint32_t> heap(FileBytes / sizeof(std::uint32_t));
@@ -3459,6 +3462,48 @@ void testFileViewResidency() {
     check(AgcDriver::Graphics::ReleaseFileBackedPages(std::as_bytes(std::span(heap))) == 0, "private memory was released as a file view");
     check(AgcDriver::Graphics::FileBackedReleases().refused == after.refused + 1, "a refused release of private memory was not counted");
     for (std::size_t index = 0; index < heap.size(); ++index) check(heap[index] == static_cast<std::uint32_t>(index * 40503u + 7u), "releasing private memory as a file view changed its contents");
+
+    const auto refuses = [](std::span<const std::byte> anonymous, const char* what) {
+        const auto refusedBefore = AgcDriver::Graphics::FileBackedReleases();
+        check(AgcDriver::Graphics::ReleaseFileBackedPages(anonymous) == 0, (std::string(what) + " was released as a file view").c_str());
+        const auto refusedAfter = AgcDriver::Graphics::FileBackedReleases();
+        check(refusedAfter.refused == refusedBefore.refused + 1 && refusedAfter.releases == refusedBefore.releases && refusedAfter.bytes == refusedBefore.bytes, (std::string("the refused release of ") + what + " was not counted as a refusal").c_str());
+    };
+#ifdef _WIN32
+    const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, static_cast<DWORD>(FileBytes), nullptr);
+    check(section != nullptr, "an anonymous section could not be created");
+    auto* shared = static_cast<std::uint32_t*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, FileBytes));
+    CloseHandle(section);
+    check(shared != nullptr, "an anonymous section could not be mapped");
+    struct UnmapShared {
+        void* view;
+        ~UnmapShared() { UnmapViewOfFile(view); }
+    } unmapShared{shared};
+    auto* untouched = static_cast<std::byte*>(VirtualAlloc(nullptr, FileBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    check(untouched != nullptr, "untouched private memory could not be allocated");
+    struct FreeUntouched {
+        void* memory;
+        ~FreeUntouched() { VirtualFree(memory, 0, MEM_RELEASE); }
+    } freeUntouched{untouched};
+#else
+    auto* untouched = static_cast<std::byte*>(mmap(nullptr, FileBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    check(untouched != MAP_FAILED, "an untouched private anonymous mapping could not be created");
+    struct UnmapUntouched {
+        void* memory;
+        ~UnmapUntouched() { munmap(memory, FileBytes); }
+    } unmapUntouched{untouched};
+    auto* sharedMapping = mmap(nullptr, FileBytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check(sharedMapping != MAP_FAILED, "a shared anonymous mapping could not be created");
+    auto* shared = static_cast<std::uint32_t*>(sharedMapping);
+    struct UnmapShared {
+        void* view;
+        ~UnmapShared() { munmap(view, FileBytes); }
+    } unmapShared{shared};
+#endif
+    refuses(std::span<const std::byte>(untouched, FileBytes), "untouched private anonymous memory");
+    for (std::size_t index = 0; index < FileBytes / sizeof(std::uint32_t); ++index) shared[index] = static_cast<std::uint32_t>(index * 69069u + 1u);
+    refuses(std::as_bytes(std::span<const std::uint32_t>(shared, FileBytes / sizeof(std::uint32_t))), "written shared anonymous memory");
+    for (std::size_t index = 0; index < FileBytes / sizeof(std::uint32_t); ++index) check(shared[index] == static_cast<std::uint32_t>(index * 69069u + 1u), "releasing shared anonymous memory as a file view changed its contents");
 }
 
 }

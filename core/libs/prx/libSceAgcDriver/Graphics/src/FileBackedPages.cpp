@@ -2,13 +2,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #else
+#include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -23,6 +27,36 @@ std::atomic<std::uint64_t> releasedBytes{0};
 std::atomic<std::uint64_t> refused{0};
 
 #ifndef _WIN32
+bool onlyFileMappings(std::uintptr_t begin, std::uintptr_t end) noexcept {
+    std::FILE* maps = std::fopen("/proc/self/maps", "re");
+    if (maps == nullptr) return false;
+    constexpr std::string_view Deleted = " (deleted)";
+    std::array<char, 8192> line{};
+    auto covered = begin;
+    bool continuation = false;
+    while (covered < end && std::fgets(line.data(), static_cast<int>(line.size()), maps) != nullptr) {
+        const auto length = std::strlen(line.data());
+        const bool whole = length != 0 && line[length - 1] == '\n';
+        const bool fragment = continuation;
+        continuation = !whole;
+        if (fragment) continue;
+        unsigned long long first = 0, last = 0, offset = 0, inode = 0;
+        char permissions[8]{};
+        char device[32]{};
+        int nameAt = 0;
+        if (std::sscanf(line.data(), "%llx-%llx %7s %llx %31s %llu %n", &first, &last, permissions, &offset, device, &inode, &nameAt) < 6) break;
+        if (last <= covered) continue;
+        if (first > covered || !whole) break;
+        const auto nameBegin = static_cast<std::size_t>(nameAt);
+        if (inode == 0 || nameBegin + 1 >= length) break;
+        const std::string_view name(line.data() + nameBegin, length - 1 - nameBegin);
+        if (!name.starts_with('/') || name.ends_with(Deleted)) break;
+        covered = static_cast<std::uintptr_t>(last);
+    }
+    std::fclose(maps);
+    return covered >= end;
+}
+
 bool onlyFilePages(std::uintptr_t begin, std::uintptr_t end, std::uintptr_t page) noexcept {
     static const int pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
     if (pagemap < 0) return false;
@@ -51,7 +85,8 @@ std::uint64_t ReleaseFileBackedPages(std::span<const std::byte> bytes) noexcept 
     if (bytes.empty()) return 0;
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION info{};
-    if (VirtualQuery(bytes.data(), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || info.Type != MEM_MAPPED) {
+    std::array<wchar_t, 1024> backing{};
+    if (VirtualQuery(bytes.data(), &info, sizeof(info)) == 0 || info.State != MEM_COMMIT || info.Type != MEM_MAPPED || K32GetMappedFileNameW(GetCurrentProcess(), const_cast<std::byte*>(bytes.data()), backing.data(), static_cast<DWORD>(backing.size())) == 0) {
         refused.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
@@ -69,7 +104,7 @@ std::uint64_t ReleaseFileBackedPages(std::span<const std::byte> bytes) noexcept 
     const auto first = reinterpret_cast<std::uintptr_t>(bytes.data());
     const auto begin = first / page * page;
     const auto end = ((first + bytes.size() - 1) / page + 1) * page;
-    if (!onlyFilePages(begin, end, page) || madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED) != 0) {
+    if (!onlyFileMappings(begin, end) || !onlyFilePages(begin, end, page) || madvise(reinterpret_cast<void*>(begin), end - begin, MADV_DONTNEED) != 0) {
         refused.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
