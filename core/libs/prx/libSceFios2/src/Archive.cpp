@@ -21,6 +21,7 @@ namespace {
 
 constexpr std::uint32_t PsarcMagic = 0x50534152u;
 constexpr std::uint32_t PsarcCompressionZlib = 0x7a6c6962u;
+constexpr std::uint32_t PsarcCompressionLzma = 0x6c7a6d61u;
 constexpr std::uint32_t PsarcHeaderBytes = 32u;
 constexpr std::uint32_t PsarcMinEntryBytes = 30u;
 constexpr std::uint32_t PsarcFlagIgnoreCase = 1u;
@@ -120,13 +121,14 @@ bool ParseHeader(const std::uint8_t* raw, PsarcHeader& header) {
     header.blockSize = ReadBe32(raw + 24);
     header.flags = ReadBe32(raw + 28);
     if (header.majorVersion != 1) return false;
-    if (header.compression != PsarcCompressionZlib) return false;
+    if (header.compression != PsarcCompressionZlib && header.compression != PsarcCompressionLzma) return false;
     if (header.tocLength < PsarcHeaderBytes || header.tocLength > MaxTocBytes) return false;
     if (header.tocEntrySize < PsarcMinEntryBytes) return false;
     if (header.tocEntries == 0) return false;
     if (header.blockSize == 0 || header.blockSize > MaxBlockSize) return false;
     const std::uint64_t entriesBytes = static_cast<std::uint64_t>(header.tocEntries) * header.tocEntrySize;
     if (entriesBytes > header.tocLength - PsarcHeaderBytes) return false;
+    if (header.compression == PsarcCompressionLzma) NotImplemented_nid_no_patch(__func__);
     return true;
 }
 
@@ -316,32 +318,31 @@ std::int32_t ArchiveQueryMountBufferSize(const std::string& archivePath, std::in
 
 std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mountPath, std::uint64_t bufferSize, std::uint32_t order, SceFiosFH& outHandle) {
     if (order > MaxMountOrder) return SCE_FIOS_ERROR_BAD_ORDER;
-    const int descriptor = sceKernelOpen(archivePath.c_str(), SCE_KERNEL_O_RDONLY, 0);
-    if (descriptor < 0) return FromKernelError(descriptor);
+    struct ScopedDescriptor {
+        int fd = -1;
+        ~ScopedDescriptor() {
+            if (fd >= 0) sceKernelClose(fd);
+        }
+        int Release() {
+            const int out = fd;
+            fd = -1;
+            return out;
+        }
+    };
+    ScopedDescriptor descriptor{sceKernelOpen(archivePath.c_str(), SCE_KERNEL_O_RDONLY, 0)};
+    if (descriptor.fd < 0) return FromKernelError(descriptor.fd);
 
     std::array<std::uint8_t, PsarcHeaderBytes> rawHeader{};
-    if (!ReadExactKernel(descriptor, rawHeader.data(), rawHeader.size(), 0)) {
-        sceKernelClose(descriptor);
-        return SCE_FIOS_ERROR_BAD_ARCHIVE;
-    }
+    if (!ReadExactKernel(descriptor.fd, rawHeader.data(), rawHeader.size(), 0)) return SCE_FIOS_ERROR_BAD_ARCHIVE;
     PsarcHeader header{};
-    if (!ParseHeader(rawHeader.data(), header)) {
-        sceKernelClose(descriptor);
-        return SCE_FIOS_ERROR_BAD_ARCHIVE;
-    }
-    if (bufferSize < header.tocLength) {
-        sceKernelClose(descriptor);
-        return SCE_FIOS_ERROR_BAD_SIZE;
-    }
+    if (!ParseHeader(rawHeader.data(), header)) return SCE_FIOS_ERROR_BAD_ARCHIVE;
+    if (bufferSize < header.tocLength) return SCE_FIOS_ERROR_BAD_SIZE;
 
     std::vector<std::uint8_t> toc(header.tocLength);
-    if (!ReadExactKernel(descriptor, toc.data(), toc.size(), 0)) {
-        sceKernelClose(descriptor);
-        return SCE_FIOS_ERROR_BAD_ARCHIVE;
-    }
+    if (!ReadExactKernel(descriptor.fd, toc.data(), toc.size(), 0)) return SCE_FIOS_ERROR_BAD_ARCHIVE;
 
     auto archive = std::make_shared<MountedArchive>();
-    archive->descriptor = descriptor;
+    archive->descriptor = descriptor.Release();
     archive->order = order;
     archive->mountPath = CleanPath(mountPath);
     if (archive->mountPath.empty()) archive->mountPath = "/";

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -338,6 +339,42 @@ int main() {
     std::vector<std::uint8_t> corruptBuf(static_cast<std::size_t>(corruptSize));
     SceFiosFH corruptArchive = 0;
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &corruptArchive, corrupt.c_str(), "/bad", corruptBuf.data(), corruptBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+
+    std::vector<std::uint8_t> lzmaBytes = BuildPsarc({{"alpha.txt", {'o', 'k'}, false}}, 65536, 0);
+    lzmaBytes[8] = 'l';
+    lzmaBytes[9] = 'z';
+    lzmaBytes[10] = 'm';
+    lzmaBytes[11] = 'a';
+    const std::filesystem::path lzmaPath = tempRoot / "lzma.psarc";
+    WriteFileBytes(lzmaPath, lzmaBytes);
+    const std::string lzma = lzmaPath.generic_string();
+    bool lzmaSizeThrew = false;
+    try {
+        (void)sceFiosArchiveGetMountBufferSizeSync(nullptr, lzma.c_str(), nullptr);
+    } catch (const std::exception&) {
+        lzmaSizeThrew = true;
+    }
+    REQUIRE(lzmaSizeThrew);
+    bool lzmaMountThrew = false;
+    SceFiosFH lzmaArchive = 0;
+    std::vector<std::uint8_t> lzmaBuf(256);
+    try {
+        (void)sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, lzma.c_str(), "/lzma", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0);
+    } catch (const std::exception&) {
+        lzmaMountThrew = true;
+    }
+    REQUIRE(lzmaMountThrew);
+
+    std::vector<std::uint8_t> unknownBytes = lzmaBytes;
+    unknownBytes[8] = 'b';
+    unknownBytes[9] = 'o';
+    unknownBytes[10] = 'g';
+    unknownBytes[11] = 'u';
+    const std::filesystem::path unknownPath = tempRoot / "unknown.psarc";
+    WriteFileBytes(unknownPath, unknownBytes);
+    const std::string unknown = unknownPath.generic_string();
+    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, unknown.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_ARCHIVE);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, unknown.c_str(), "/unknown", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
     sceFiosTerminate();
     std::filesystem::remove_all(tempRoot);
