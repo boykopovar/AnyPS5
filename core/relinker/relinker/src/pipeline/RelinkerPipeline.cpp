@@ -46,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool rejectDuplicateExecutableExports)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -57,6 +57,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
     , lazyBinding(lazyBinding)
+    , rejectDuplicateExecutableExports(rejectDuplicateExecutableExports)
     , knownDataTables(std::move(dataTables))
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
@@ -960,6 +961,8 @@ RelinkResult RelinkerPipeline::Relink() {
             if (!inserted) {
                 if (std::memcmp(previous->second + 4, symbol + 4, symEntSize - 4) != 0)
                     throw RelinkerException("Conflicting executable exports after stripping #: " + name, entryOffset);
+                if (rejectDuplicateExecutableExports)
+                    throw RelinkerException("Duplicate Mach-O export: " + name, entryOffset);
                 continue;
             }
             std::uint64_t value = 0;
