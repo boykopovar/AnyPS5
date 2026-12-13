@@ -1,5 +1,7 @@
+#include "prx/libScePad/include/ControllerAssignment.hpp"
 #include "prx/libScePad/include/InputCommandFile.hpp"
 #include "prx/libScePad/include/PadAudioHapticQueue.hpp"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -37,6 +39,85 @@ void operator delete(void* memory, std::size_t) noexcept {
 
 void Check(bool condition) {
     if (!condition) throw std::runtime_error("input command assertion failed");
+}
+
+template <typename Exception, typename Fn>
+void CheckThrows(Fn&& fn) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const Exception&) {
+        threw = true;
+    }
+    Check(threw);
+}
+
+void CheckControllerAssignment() {
+    const std::array<bool, Pad::ControllerAssignmentSlots> allFalse{};
+    {
+        Pad::ControllerAssignment assignment;
+        Check(assignment.SelectSlot("", allFalse) == 0);
+        assignment.Connect(0, "");
+        Check(assignment.SelectSlot("", allFalse) == 1);
+        Check(assignment.SelectSlot("ser-2", allFalse) == 1);
+
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(0, "ser-1"); });
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(0, ""); });
+        Check(assignment.SelectSlot("", allFalse) == 1);
+
+        assignment.Connect(1, "");
+        Check(assignment.SelectSlot("", allFalse) == 2);
+        assignment.Disconnect(0);
+        Check(assignment.SelectSlot("", allFalse) == 0);
+        Check(assignment.SelectSlot("ser-2", allFalse) == 0);
+        assignment.Disconnect(1);
+    }
+    {
+        Pad::ControllerAssignment assignment;
+        assignment.Connect(0, "ser-1");
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(0, "ser-2"); });
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(1, "ser-1"); });
+        Check(assignment.SelectSlot("ser-1", allFalse) == -1);
+        Check(assignment.SelectSlot("ser-2", allFalse) == 1);
+
+        assignment.Connect(1, "ser-2");
+        Check(assignment.SelectSlot("ser-2", allFalse) == -1);
+        assignment.Disconnect(0);
+        Check(assignment.SelectSlot("ser-1", allFalse) == 0);
+        assignment.Connect(0, "ser-1");
+        assignment.Disconnect(1);
+        Check(assignment.SelectSlot("ser-2", allFalse) == 1);
+    }
+    {
+        Pad::ControllerSerials configured{};
+        configured[1] = "reserved-1";
+        Pad::ControllerAssignment assignment(configured);
+
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(1, "wrong-serial"); });
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(1, ""); });
+        Check(assignment.SelectSlot("reserved-1", allFalse) == 1);
+
+        CheckThrows<std::runtime_error>([&]() { assignment.Connect(0, "reserved-1"); });
+        Check(assignment.SelectSlot("reserved-1", allFalse) == 1);
+        Check(assignment.SelectSlot("other", allFalse) == 0);
+
+        assignment.Connect(1, "reserved-1");
+        Check(assignment.SelectSlot("reserved-1", allFalse) == -1);
+        assignment.Disconnect(1);
+        Check(assignment.SelectSlot("reserved-1", allFalse) == 1);
+        assignment.Connect(1, "reserved-1");
+        Check(assignment.SelectSlot("reserved-1", allFalse) == -1);
+    }
+    {
+        Pad::ControllerAssignment assignment;
+        CheckThrows<std::out_of_range>([&]() { assignment.Connect(-1, "ser-1"); });
+        CheckThrows<std::out_of_range>([&]() {
+            assignment.Connect(static_cast<int>(Pad::ControllerAssignmentSlots), "ser-1");
+        });
+        assignment.Disconnect(-1);
+        assignment.Disconnect(static_cast<int>(Pad::ControllerAssignmentSlots));
+        Check(assignment.SelectSlot("ser-1", allFalse) == 0);
+    }
 }
 
 #ifndef _WIN32
@@ -268,6 +349,7 @@ int main() {
 #ifndef _WIN32
         CheckReadAllocationFailure(path);
 #endif
+        CheckControllerAssignment();
         std::filesystem::remove(path);
         std::cout << "Controller timeline runtime cases passed\n";
         return 0;
