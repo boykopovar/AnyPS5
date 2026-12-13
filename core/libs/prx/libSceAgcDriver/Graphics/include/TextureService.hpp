@@ -96,6 +96,7 @@ class TextureService {
 public:
     static constexpr std::uint64_t PageBytes = 4096u;
     static constexpr std::size_t MaxRejectionDetails = 64u;
+    static constexpr std::uint32_t ForegroundTableCommits = 4u;
 
     struct Options {
         bool lazy = false;
@@ -240,7 +241,7 @@ private:
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
-    void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
+    void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit, bool keepMovedRead = false);
     void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool gpuDerived = false);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock);

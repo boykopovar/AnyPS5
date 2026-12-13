@@ -486,6 +486,10 @@ public:
         std::lock_guard lock(mutex);
         reads += words.size();
         if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
+        if (movingReads != 0u) {
+            --movingReads;
+            ++mapping;
+        }
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
@@ -534,6 +538,14 @@ public:
         std::lock_guard lock(mutex);
         failRead = true;
     }
+    void MoveMappingOnReads(std::uint32_t count) {
+        std::lock_guard lock(mutex);
+        movingReads = count;
+    }
+    std::uint32_t MovingReads() {
+        std::lock_guard lock(mutex);
+        return movingReads;
+    }
     void HoldReadsAt(std::uint64_t address) {
         std::lock_guard gate(gateMutex);
         heldAddress = address;
@@ -564,6 +576,7 @@ private:
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
     bool failRead = false;
+    std::uint32_t movingReads = 0;
     std::mutex gateMutex;
     std::condition_variable gateChanged;
     std::uint64_t heldAddress = 0;
@@ -1678,6 +1691,27 @@ void stateConsistencyTests(const Device& device) {
         const std::array served{id};
         service.Serve(served, recorder);
         Require(service.Find(fixture.Key(1u)).has_value(), "the worker's retry of a failed foreground read did not install the record");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        constexpr std::uint32_t Moving = 1000u;
+        fixture.memory->MoveMappingOnReads(Moving);
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        const auto reads = Moving - fixture.memory->MovingReads();
+        Require(reads <= TextureService::ForegroundTableCommits, "Serve kept reading a table while the mapping moved on every read");
+        Require(service.Primed(served[0]) && service.Find(fixture.Key(0u)).has_value(), "Serve did not commit the table after the bounded rereads");
+        fixture.memory->MoveMappingOnReads(0u);
+        service.Serve(served, recorder);
+        Require(service.Find(fixture.Key(0u)).has_value(), "the record committed from a moved read was lost after the mapping settled");
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
