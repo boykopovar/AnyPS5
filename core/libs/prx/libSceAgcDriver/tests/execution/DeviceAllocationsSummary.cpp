@@ -279,6 +279,7 @@ int Window() {
     { Graphics::Buffer primer(context, 7 * MiB, Usage); }
     { Graphics::DeviceBuffer devicePrimer(context, 16 * MiB, Usage); }
     { Graphics::Buffer smallPrimer(context, 256 * KiB, Usage); }
+    Graphics::ClearHostImports(device->Device());
     const auto pool = Graphics::GetBufferPool(context);
     const auto blocks = pool->SlabBlocks();
     std::vector<std::unique_ptr<Graphics::Buffer>> filled;
