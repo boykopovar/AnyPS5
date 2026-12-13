@@ -1,10 +1,12 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -142,7 +144,7 @@ private:
         std::memcpy(&arr, raw + 24, sizeof(arr));
         if (!arr) return;
         auto* cnt = reinterpret_cast<std::int32_t*>(arr) - 1;
-        if (--(*cnt) == 0) uprv_free_nid_postfix(cnt);
+        if (__atomic_fetch_sub(cnt, 1, __ATOMIC_ACQ_REL) == 1) uprv_free_nid_postfix(cnt);
     }
 };
 
@@ -511,10 +513,23 @@ void TestNormalizerStatic() {
         ExpectInt(err, Success, "Normalizer::normalize aliasing err");
         src.ExpectEq(u"\uFB01le e\u0301", "Normalizer::normalize aliasing NFD");
 
+        GuestUnicodeString postU32(u"\u3250");
+        _ZN6icu_6810Normalizer9normalizeERKNS_13UnicodeStringE18UNormalizationModeiRS1_R10UErrorCode_nid_postfix(
+            postU32.Ptr(), ModeNfkc, 0, out.Ptr(), &err);
+        ExpectInt(err, Success, "Normalizer::normalize NFKC without U32 err");
+        out.ExpectEq(u"PTE", "Normalizer::normalize NFKC expands U+3250");
+
+        _ZN6icu_6810Normalizer9normalizeERKNS_13UnicodeStringE18UNormalizationModeiRS1_R10UErrorCode_nid_postfix(
+            postU32.Ptr(), ModeNfkc, Unicode32Option, out.Ptr(), &err);
+        ExpectInt(err, Success, "Normalizer::normalize NFKC+U32 err");
+        out.ExpectEq(u"\u3250", "Normalizer::normalize NFKC+U32 preserves U+3250");
+
         GuestUnicodeString u32(u"\u1E9B\u0323");
         _ZN6icu_6810Normalizer9normalizeERKNS_13UnicodeStringE18UNormalizationModeiRS1_R10UErrorCode_nid_postfix(
             u32.Ptr(), ModeNone, Unicode32Option, out.Ptr(), &err);
         ExpectInt(err, Success, "Normalizer::normalize NONE+U32 err");
+        out.ExpectEq(u"\u1E9B\u0323", "Normalizer::normalize NONE+U32 unchanged");
+
         _ZN6icu_6810Normalizer9normalizeERKNS_13UnicodeStringE18UNormalizationModeiRS1_R10UErrorCode_nid_postfix(
             u32.Ptr(), ModeFcd, 0, out.Ptr(), &err);
         ExpectInt(err, Success, "Normalizer::normalize FCD err");
@@ -610,6 +625,130 @@ void TestHeapGrowthNormalization() {
     dst.ExpectEq(std::u16string(40, u'\u00E9'), "long heap string compose result");
 }
 
+void* APS5_VABI PassAllocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI FailAllocate(const void*, std::size_t) {
+    return nullptr;
+}
+
+void* APS5_VABI PassReallocate(const void*, void* ptr, std::size_t size) {
+    return std::realloc(ptr, size);
+}
+
+void APS5_VABI PassFree(const void*, void* ptr) {
+    std::free(ptr);
+}
+
+void TestGuestAllocationFailure() {
+    const auto* nfc = NfcImpl();
+    const std::u16string longInput(40, u'\u00E9');
+    GuestUnicodeString src(longInput);
+    std::int32_t setupErr = Success;
+    u_setMemoryFunctions_nid_postfix(nullptr, FailAllocate, PassReallocate, PassFree, &setupErr);
+    ExpectInt(setupErr, Success, "install failing allocator");
+
+    {
+        GuestUnicodeString dst;
+        std::int32_t err = Success;
+        _ZN6icu_6810Normalizer7composeERKNS_13UnicodeStringEaiRS1_R10UErrorCode_nid_postfix(
+            src.Ptr(), 0, 0, dst.Ptr(), &err);
+        ExpectInt(err, MemoryAllocationError, "compose overflow propagates allocation error");
+        Expect(dst.IsBogusState(), "compose overflow marks destination bogus");
+    }
+
+    {
+        GuestUnicodeString dst;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dst.Ptr(), &err);
+        ExpectInt(err, Success, "C1 on stack fits");
+        const std::u16string twentySeven(27, u'a');
+        ExpectInt(_ZN6icu_6816ReorderingBuffer12appendZeroCCEPKDsS2_R10UErrorCode_nid_postfix(
+                      buf.Ptr(), twentySeven.data(), twentySeven.data() + twentySeven.size(), &err),
+                  1, "fill 27 stack units");
+        ExpectInt(_ZN6icu_6816ReorderingBuffer12appendZeroCCEiR10UErrorCode_nid_postfix(buf.Ptr(), u'b', &err), 0,
+                  "scalar appendZeroCC returns false on guest OOM");
+        ExpectInt(err, MemoryAllocationError, "scalar appendZeroCC sets allocation error");
+        Expect(buf.raw.start == nullptr, "failed Sync clears buffer start");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+        Expect(dst.IsBogusState(), "failed Sync marks destination bogus");
+    }
+
+    {
+        GuestUnicodeString dst;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dst.Ptr(), &err);
+        ExpectInt(err, Success, "C1 on stack for decomposeShort");
+        const std::u16string forty(40, u'x');
+        const char16_t* pos =
+            _ZNK6icu_6815Normalizer2Impl14decomposeShortEPKDsS2_aaRNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+                nfc, forty.data(), forty.data() + forty.size(), 0, 0, buf.Ptr(), &err);
+        Expect(pos == nullptr, "decomposeShort returns null on guest OOM");
+        ExpectInt(err, MemoryAllocationError, "decomposeShort sets allocation error");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+    }
+
+    {
+        GuestUnicodeString dst;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dst.Ptr(), &err);
+        const std::u16string forty(40, u'x');
+        const char16_t* pos =
+            _ZNK6icu_6815Normalizer2Impl9decomposeEPKDsS2_PNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+                nfc, forty.data(), forty.data() + forty.size(), buf.Ptr(), &err);
+        Expect(pos == forty.data(), "decompose returns src cursor on guest OOM");
+        ExpectInt(err, MemoryAllocationError, "decompose sets allocation error");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+    }
+
+    u_setMemoryFunctions_nid_postfix(nullptr, PassAllocate, PassReallocate, PassFree, &setupErr);
+    ExpectInt(setupErr, Success, "restore allocator");
+}
+
+void TestSharedRefCountConcurrentRelease() {
+    const std::u16string initial(32, u'e');
+    const std::size_t bytes = sizeof(std::int32_t) + (initial.size() + 1) * sizeof(char16_t);
+    auto* mem = static_cast<std::int32_t*>(uprv_malloc_nid_postfix(bytes));
+    Expect(mem != nullptr, "alloc shared array");
+    __atomic_store_n(mem, std::int32_t{2}, __ATOMIC_RELEASE);
+    auto* arr = reinterpret_cast<char16_t*>(mem + 1);
+    std::memcpy(arr, initial.data(), initial.size() * sizeof(char16_t));
+
+    GuestUnicodeString copyA;
+    GuestUnicodeString copyB;
+    const std::int32_t len = static_cast<std::int32_t>(initial.size());
+    const auto flags = static_cast<std::int16_t>(RefCounted | (len << LengthShift));
+    for (GuestUnicodeString* copy : {&copyA, &copyB}) {
+        std::memcpy(copy->raw + 8, &flags, sizeof(flags));
+        std::memcpy(copy->raw + 16, &len, sizeof(len));
+        std::memcpy(copy->raw + 24, &arr, sizeof(arr));
+    }
+
+    GuestUnicodeString src(u"x");
+    std::atomic<int> ready{0};
+    auto worker = [&](GuestUnicodeString* target) {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (ready.load(std::memory_order_acquire) < 2) {
+        }
+        std::int32_t err = Success;
+        _ZN6icu_6810Normalizer7composeERKNS_13UnicodeStringEaiRS1_R10UErrorCode_nid_postfix(
+            src.Ptr(), 0, 0, target->Ptr(), &err);
+        ExpectInt(err, Success, "concurrent shared write err");
+        target->ExpectEq(u"x", "concurrent shared write result");
+    };
+    std::thread t1(worker, &copyA);
+    std::thread t2(worker, &copyB);
+    t1.join();
+    t2.join();
+}
+
 }
 
 int main() {
@@ -617,6 +756,8 @@ int main() {
     TestNormalizer2ImplMethods();
     TestNormalizerStatic();
     TestHeapGrowthNormalization();
+    TestGuestAllocationFailure();
+    TestSharedRefCountConcurrentRelease();
     std::printf("ok\n");
     return 0;
 }

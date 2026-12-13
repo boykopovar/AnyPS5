@@ -268,7 +268,7 @@ public:
     }
 
     const T* Guest(const T* host) const {
-        return origin + (host - units.data());
+        return host ? origin + (host - units.data()) : nullptr;
     }
 
 private:
@@ -349,12 +349,25 @@ std::int32_t* GuestRefCountPtr(const GuestStringRaw& raw) {
     return reinterpret_cast<std::int32_t*>(StringArray(raw)) - 1;
 }
 
+std::int32_t* ValidatedRefCountPtr(const GuestStringRaw& raw, const char* caller) {
+    std::int32_t* countPtr = GuestRefCountPtr(raw);
+    if (!countPtr || Address(countPtr) % alignof(std::int32_t) != 0 ||
+        !GuestReadable_nid_no_patch(countPtr, sizeof(*countPtr)) ||
+        !GuestWritable_nid_no_patch(countPtr, sizeof(*countPtr))) {
+        Invalid(caller, "invalid string refcount");
+    }
+    return countPtr;
+}
+
+std::int32_t AtomicLoadRefCount(const GuestStringRaw& raw, const char* caller) {
+    return __atomic_load_n(ValidatedRefCountPtr(raw, caller), __ATOMIC_ACQUIRE);
+}
+
 void ReleaseGuestArray(const GuestStringRaw& raw, const char* caller) {
     if (!(StringFlags(raw) & RefCounted)) return;
-    std::int32_t* countPtr = GuestRefCountPtr(raw);
-    const std::int32_t count = ReadValue<std::int32_t>(countPtr, caller, "unreadable string refcount") - 1;
-    WriteValue(countPtr, count, caller, "unwritable string refcount");
-    if (count == 0) uprv_free_nid_postfix(countPtr);
+    std::int32_t* countPtr = ValidatedRefCountPtr(raw, caller);
+    const std::int32_t previous = __atomic_fetch_sub(countPtr, 1, __ATOMIC_ACQ_REL);
+    if (previous == 1) uprv_free_nid_postfix(countPtr);
 }
 
 std::vector<char16_t> ReadGuestStringUnits(const GuestStringRaw& raw, std::int32_t length, const char* caller) {
@@ -408,7 +421,11 @@ bool AllocateGuestStringBuffer(GuestStringRaw& raw, std::int32_t capacity, const
         bytes = (bytes + 15) & ~std::size_t{15};
         auto* memory = static_cast<std::int32_t*>(uprv_malloc_nid_postfix(bytes));
         if (memory) {
-            WriteValue(memory, std::int32_t{1}, caller, "unwritable string allocation");
+            if (Address(memory) % alignof(std::int32_t) != 0 ||
+                !GuestWritable_nid_no_patch(memory, sizeof(std::int32_t))) {
+                Invalid(caller, "unwritable string allocation");
+            }
+            __atomic_store_n(memory, std::int32_t{1}, __ATOMIC_RELEASE);
             SetField(raw, ArrayOffset, reinterpret_cast<char16_t*>(memory + 1));
             SetField(raw, CapacityOffset,
                      static_cast<std::int32_t>((bytes - sizeof(std::int32_t)) / sizeof(char16_t)));
@@ -442,18 +459,17 @@ icu::UnicodeString ReadGuestString(const Icu::UnicodeString* guestString, const 
     return result;
 }
 
-void WriteGuestString(Icu::UnicodeString* guestString, const icu::UnicodeString& source, const char* caller) {
+bool WriteGuestString(Icu::UnicodeString* guestString, const icu::UnicodeString& source, const char* caller) {
     auto raw = ReadValue<GuestStringRaw>(guestString, caller, "unreadable string");
     if (source.isBogus()) {
         SetGuestRawBogus(raw, caller);
         WriteValue(guestString, raw, caller, "unwritable string");
-        return;
+        return true;
     }
     const std::int32_t length = source.length();
     const std::int16_t flags = StringFlags(raw);
     const bool writable = !(flags & (OpenGetBuffer | IsBogus | BufferIsReadonly)) &&
-                          (!(flags & RefCounted) ||
-                           ReadValue<std::int32_t>(GuestRefCountPtr(raw), caller, "unreadable string refcount") == 1);
+                          (!(flags & RefCounted) || AtomicLoadRefCount(raw, caller) == 1);
     if (!writable || length > StringCapacity(raw)) {
         const GuestStringRaw saved = raw;
         if (AllocateGuestStringBuffer(raw, length, caller)) {
@@ -462,12 +478,13 @@ void WriteGuestString(Icu::UnicodeString* guestString, const icu::UnicodeString&
             raw = saved;
             SetGuestRawBogus(raw, caller);
             WriteValue(guestString, raw, caller, "unwritable string");
-            return;
+            return false;
         }
     }
     WriteGuestStringUnits(raw, source.getBuffer(), length, caller);
     SetStringLength(raw, length);
     WriteValue(guestString, raw, caller, "unwritable string");
+    return true;
 }
 
 char16_t* OpenGuestStringBuffer(Icu::UnicodeString* guestString, std::int32_t minCapacity, bool preserveUnits,
@@ -484,8 +501,7 @@ char16_t* OpenGuestStringBuffer(Icu::UnicodeString* guestString, std::int32_t mi
     if (existingLength < 0) Invalid(caller, "negative string length");
     const std::int32_t targetCapacity = std::max(requested, existingLength);
     const bool writable = !(flags & BufferIsReadonly) &&
-                          (!(flags & RefCounted) ||
-                           ReadValue<std::int32_t>(GuestRefCountPtr(raw), caller, "unreadable string refcount") == 1);
+                          (!(flags & RefCounted) || AtomicLoadRefCount(raw, caller) == 1);
     if (!writable || targetCapacity > StringCapacity(raw)) {
         const std::vector<char16_t> existing =
             existingLength > 0 ? ReadGuestStringUnits(raw, existingLength, caller) : std::vector<char16_t>{};
@@ -563,6 +579,7 @@ public:
             if (guestLength > 0 && !CopyIn(hostStart, layout.start, static_cast<std::size_t>(guestLength) * sizeof(char16_t))) {
                 Invalid(caller, "unreadable reordering contents");
             }
+            initialHostStart = hostStart;
             hostBuf.emplace(nativeImpl, hostStr);
             (*hostBuf).*Get(RbStart{}) = hostStart;
             (*hostBuf).*Get(RbLimit{}) = hostStart + guestLength;
@@ -586,7 +603,7 @@ public:
         return *hostBuf;
     }
 
-    void Sync(bool preserveRemainingCapacity = false) {
+    [[nodiscard]] bool Sync(bool preserveRemainingCapacity = false) {
         char16_t* hostStart = (*hostBuf).*Get(RbStart{});
         if (!hostStart) {
             if (layout.start) {
@@ -599,15 +616,16 @@ public:
             layout.codePointStart = nullptr;
             layout.codePointLimit = nullptr;
             WriteValue(guest, layout, name, "unwritable reordering buffer");
-            return;
+            return false;
         }
         const std::ptrdiff_t newLenDiff = (*hostBuf).*Get(RbLimit{}) - hostStart;
         const std::ptrdiff_t reorderDiff = (*hostBuf).*Get(RbReorderStart{}) - hostStart;
         const std::int32_t hostRem = (*hostBuf).*Get(RbRemainingCapacity{});
         const std::int32_t newLen = static_cast<std::int32_t>(newLenDiff);
-        const std::int32_t targetCap = preserveRemainingCapacity ? std::max(newLen, guestCapacity)
-                                                                 : std::max(newLen, newLen + hostRem);
-        if (!layout.start || targetCap > guestCapacity) {
+        const bool hostResized = hostStart != initialHostStart || newLen > guestCapacity;
+        if (!layout.start || hostResized) {
+            const std::int32_t targetCap = preserveRemainingCapacity ? std::max(newLen, guestCapacity)
+                                                                     : std::max(newLen, newLen + hostRem);
             if (layout.start) {
                 ReleaseGuestStringBuffer(layout.str, 0, name);
             }
@@ -619,8 +637,10 @@ public:
                 layout.reorderStart = nullptr;
                 layout.limit = nullptr;
                 layout.remainingCapacity = 0;
+                layout.codePointStart = nullptr;
+                layout.codePointLimit = nullptr;
                 WriteValue(guest, layout, name, "unwritable reordering buffer");
-                return;
+                return false;
             }
             layout.start = newGuestStart;
             guestCapacity = allocatedCap;
@@ -639,6 +659,7 @@ public:
         layout.codePointLimit =
             const_cast<char16_t*>(MapHostToGuestPtr((*hostBuf).*Get(RbCodePointLimit{}), hostStart, newLen, layout.start));
         WriteValue(guest, layout, name, "unwritable reordering buffer");
+        return true;
     }
 
 private:
@@ -655,9 +676,42 @@ private:
     GuestReorderingLayout layout{};
     std::int32_t guestLength = 0;
     std::int32_t guestCapacity = 0;
+    char16_t* initialHostStart = nullptr;
     icu::UnicodeString hostStr;
     std::optional<icu::ReorderingBuffer> hostBuf;
 };
+
+std::int8_t SyncBridgeResult(GuestReorderingBridge& bridge, UBool ok, Icu::Normalizer2Guest::Status& status) {
+    if (!bridge.Sync()) {
+        if (U_SUCCESS(status.Native())) status.Native() = U_MEMORY_ALLOCATION_ERROR;
+        ok = false;
+    }
+    status.Store();
+    return static_cast<std::int8_t>(ok);
+}
+
+bool SyncBridgeStatus(GuestReorderingBridge& bridge, Icu::Normalizer2Guest::Status& status) {
+    const bool ok = bridge.Sync();
+    if (!ok && U_SUCCESS(status.Native())) status.Native() = U_MEMORY_ALLOCATION_ERROR;
+    status.Store();
+    return ok;
+}
+
+template <typename TOp>
+bool ApplyWithOptions(const icu::Normalizer2* normalizer, std::int32_t options, UErrorCode& status, TOp&& op) {
+    if (!(options & UNORM_UNICODE_3_2)) {
+        op(*normalizer);
+        return true;
+    }
+    const icu::UnicodeSet* filter = icu::uniset_getUnicode32Instance(status);
+    if (U_FAILURE(status) || !filter) {
+        if (U_SUCCESS(status)) status = U_MEMORY_ALLOCATION_ERROR;
+        return false;
+    }
+    const icu::FilteredNormalizer2 filtered(*normalizer, *filter);
+    op(filtered);
+    return true;
+}
 
 void ConstructReorderingBuffer(Icu::ReorderingBuffer* buffer, const Icu::Normalizer2Impl* impl,
                                Icu::UnicodeString* dest, std::int32_t* status, const char* caller) {
@@ -706,14 +760,16 @@ void RunNormalizerMode(const Icu::UnicodeString* source, std::int32_t mode, std:
             icu::Normalizer2Factory::getInstance(static_cast<UNormalizationMode>(mode), guestStatus.Native());
         if (U_SUCCESS(guestStatus.Native())) {
             icu::UnicodeString hostDest;
-            if (options & UNORM_UNICODE_3_2) {
-                icu::FilteredNormalizer2(*normalizer, *icu::uniset_getUnicode32Instance(guestStatus.Native()))
-                    .normalize(hostSource, hostDest, guestStatus.Native());
-            } else {
-                normalizer->normalize(hostSource, hostDest, guestStatus.Native());
-            }
-            if (U_SUCCESS(guestStatus.Native()) || hostDest.isBogus()) {
-                WriteGuestString(result, hostDest, caller);
+            const bool applied = ApplyWithOptions(normalizer, options, guestStatus.Native(),
+                                                  [&](const icu::Normalizer2& norm) {
+                                                      norm.normalize(hostSource, hostDest, guestStatus.Native());
+                                                  });
+            if (!applied) {
+                SetGuestStringBogus(result, caller);
+            } else if (U_SUCCESS(guestStatus.Native()) || hostDest.isBogus()) {
+                if (!WriteGuestString(result, hostDest, caller) && U_SUCCESS(guestStatus.Native())) {
+                    guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+                }
             }
         }
     }
@@ -783,9 +839,7 @@ std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer4initEiR10UErrorCode_nid_postf
         }
     }
     hostBuf.*Get(RbReorderStart{}) = hostBuf.*Get(RbCodePointLimit{});
-    bridge.Sync();
-    guestStatus.Store();
-    return 1;
+    return static_cast<std::int8_t>(SyncBridgeStatus(bridge, guestStatus));
 }
 
 std::int8_t APS5_VABI _ZNK6icu_6816ReorderingBuffer6equalsEPKDsS2__nid_postfix(
@@ -807,9 +861,7 @@ std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer19appendSupplementaryEihR10UEr
     Icu::Normalizer2Guest::Status guestStatus(status, __func__);
     GuestReorderingBridge bridge(buffer, __func__);
     const UBool ok = (bridge.Native().*Get(RbAppendSupplementary{}))(codePoint, cc, guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer6appendEPKDsiahhR10UErrorCode_nid_postfix(
@@ -820,9 +872,7 @@ std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer6appendEPKDsiahhR10UErrorCode_
     GuestReorderingBridge bridge(buffer, __func__);
     const GuestText<char16_t> text(s, static_cast<std::size_t>(length), __func__);
     const UBool ok = bridge.Native().append(text.Begin(), length, isNfc != 0, leadCC, trailCC, guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer12appendZeroCCEiR10UErrorCode_nid_postfix(
@@ -830,9 +880,7 @@ std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer12appendZeroCCEiR10UErrorCode_
     Icu::Normalizer2Guest::Status guestStatus(status, __func__);
     GuestReorderingBridge bridge(buffer, __func__);
     const UBool ok = bridge.Native().appendZeroCC(codePoint, guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer12appendZeroCCEPKDsS2_R10UErrorCode_nid_postfix(
@@ -841,22 +889,20 @@ std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer12appendZeroCCEPKDsS2_R10UErro
     GuestReorderingBridge bridge(buffer, __func__);
     const auto text = ReadRange(start, limit, __func__);
     const UBool ok = bridge.Native().appendZeroCC(text.Begin(), text.End(), guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 void APS5_VABI _ZN6icu_6816ReorderingBuffer6removeEv_nid_postfix(Icu::ReorderingBuffer* buffer) {
     GuestReorderingBridge bridge(buffer, __func__);
     bridge.Native().remove();
-    bridge.Sync();
+    (void)bridge.Sync();
 }
 
 void APS5_VABI _ZN6icu_6816ReorderingBuffer12removeSuffixEi_nid_postfix(
     Icu::ReorderingBuffer* buffer, std::int32_t suffixLength) {
     GuestReorderingBridge bridge(buffer, __func__);
     bridge.Native().removeSuffix(suffixLength);
-    bridge.Sync();
+    (void)bridge.Sync();
 }
 
 std::int8_t APS5_VABI _ZN6icu_6816ReorderingBuffer6resizeEiR10UErrorCode_nid_postfix(
@@ -917,7 +963,7 @@ void APS5_VABI _ZN6icu_6816ReorderingBuffer12skipPreviousEv_nid_postfix(Icu::Reo
         Invalid(__func__, "invalid iterator position");
     }
     (hostBuf.*Get(RbSkipPrevious{}))();
-    bridge.Sync();
+    (void)bridge.Sync();
 }
 
 std::uint8_t APS5_VABI _ZN6icu_6816ReorderingBuffer10previousCCEv_nid_postfix(Icu::ReorderingBuffer* buffer) {
@@ -927,7 +973,7 @@ std::uint8_t APS5_VABI _ZN6icu_6816ReorderingBuffer10previousCCEv_nid_postfix(Ic
         Invalid(__func__, "invalid iterator position");
     }
     const std::uint8_t cc = (hostBuf.*Get(RbPreviousCC{}))();
-    bridge.Sync();
+    (void)bridge.Sync();
     return cc;
 }
 
@@ -941,7 +987,7 @@ void APS5_VABI _ZN6icu_6816ReorderingBuffer6insertEih_nid_postfix(
         Invalid(__func__, "invalid insert state");
     }
     (hostBuf.*Get(RbInsert{}))(codePoint, cc);
-    bridge.Sync(true);
+    (void)bridge.Sync(true);
 }
 
 Icu::UnicodeString* APS5_VABI _ZNK6icu_6815Normalizer2Impl9decomposeERKNS_13UnicodeStringERS1_R10UErrorCode_nid_postfix(
@@ -956,7 +1002,9 @@ Icu::UnicodeString* APS5_VABI _ZNK6icu_6815Normalizer2Impl9decomposeERKNS_13Unic
         SetGuestStringBogus(dest, __func__);
     } else {
         native.decompose(hostSrc, hostDest, guestStatus.Native());
-        WriteGuestString(dest, hostDest, __func__);
+        if (!WriteGuestString(dest, hostDest, __func__) && U_SUCCESS(guestStatus.Native())) {
+            guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+        }
     }
     guestStatus.Store();
     return dest;
@@ -971,7 +1019,9 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl9decomposeEPKDsS2_RNS_13UnicodeString
     const auto text = ReadSource16(src, limit, __func__);
     icu::UnicodeString hostDest = ReadGuestString(dest, __func__);
     native.decompose(text.Begin(), limit ? text.End() : nullptr, hostDest, destLengthEstimate, guestStatus.Native());
-    WriteGuestString(dest, hostDest, __func__);
+    if (!WriteGuestString(dest, hostDest, __func__) && U_SUCCESS(guestStatus.Native())) {
+        guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+    }
     guestStatus.Store();
 }
 
@@ -985,8 +1035,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl9decomposeEPKDsS2_PNS_16Re
     if (buffer) bridge.emplace(buffer, __func__);
     const char16_t* result = native.decompose(text.Begin(), limit ? text.End() : nullptr,
                                               bridge ? &bridge->Native() : nullptr, guestStatus.Native());
-    if (bridge) bridge->Sync();
-    guestStatus.Store();
+    if (bridge && !SyncBridgeStatus(*bridge, guestStatus)) return src;
+    if (!bridge) guestStatus.Store();
     return text.Guest(result);
 }
 
@@ -1001,9 +1051,10 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl18decomposeAndAppendEPKDsS2_aRNS_13Un
     GuestReorderingBridge bridge(buffer, __func__);
     native.decomposeAndAppend(text.Begin(), limit ? text.End() : nullptr, doDecompose != 0, hostMiddle, bridge.Native(),
                               guestStatus.Native());
-    WriteGuestString(safeMiddle, hostMiddle, __func__);
-    bridge.Sync();
-    guestStatus.Store();
+    if (!WriteGuestString(safeMiddle, hostMiddle, __func__) && U_SUCCESS(guestStatus.Native())) {
+        guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+    }
+    (void)SyncBridgeStatus(bridge, guestStatus);
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl14decomposeShortEPKDsS2_aaRNS_16ReorderingBufferER10UErrorCode_nid_postfix(
@@ -1016,8 +1067,7 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl14decomposeShortEPKDsS2_aa
     GuestReorderingBridge bridge(buffer, __func__);
     const char16_t* result = (native.*Get(ImplDecomposeShort16{}))(
         text.Begin(), text.End(), stopAtCompBoundary != 0, onlyContiguous != 0, bridge.Native(), guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
+    if (!SyncBridgeStatus(bridge, guestStatus)) return nullptr;
     return text.Guest(result);
 }
 
@@ -1032,8 +1082,7 @@ const std::uint8_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl14decomposeShortEPKhS2
     const std::uint8_t* result = Get(ImplDecomposeShort8{})(
         native, text.Begin(), text.End(), stopAtCompBoundary, onlyContiguous != 0, bridge.Native(),
         guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
+    if (!SyncBridgeStatus(bridge, guestStatus)) return nullptr;
     return text.Guest(result);
 }
 
@@ -1045,9 +1094,7 @@ std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl9decomposeEitRNS_16ReorderingB
     Icu::Normalizer2Guest::Status guestStatus(status, __func__);
     GuestReorderingBridge bridge(buffer, __func__);
     const UBool ok = (native.*Get(ImplDecomposeChar{}))(c, norm16, bridge.Native(), guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl7composeEPKDsS2_aaRNS_16ReorderingBufferER10UErrorCode_nid_postfix(
@@ -1060,9 +1107,7 @@ std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl7composeEPKDsS2_aaRNS_16Reorde
     GuestReorderingBridge bridge(buffer, __func__);
     const UBool ok = native.compose(text.Begin(), limit ? text.End() : nullptr, onlyContiguous != 0,
                                     doCompose != 0, bridge.Native(), guestStatus.Native());
-    bridge.Sync();
-    guestStatus.Store();
-    return static_cast<std::int8_t>(ok);
+    return SyncBridgeResult(bridge, ok, guestStatus);
 }
 
 void APS5_VABI _ZNK6icu_6815Normalizer2Impl16composeAndAppendEPKDsS2_aaRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode_nid_postfix(
@@ -1077,9 +1122,10 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl16composeAndAppendEPKDsS2_aaRNS_13Uni
     GuestReorderingBridge bridge(buffer, __func__);
     native.composeAndAppend(text.Begin(), limit ? text.End() : nullptr, doCompose != 0, onlyContiguous != 0,
                             hostMiddle, bridge.Native(), guestStatus.Native());
-    WriteGuestString(safeMiddle, hostMiddle, __func__);
-    bridge.Sync();
-    guestStatus.Store();
+    if (!WriteGuestString(safeMiddle, hostMiddle, __func__) && U_SUCCESS(guestStatus.Native())) {
+        guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+    }
+    (void)SyncBridgeStatus(bridge, guestStatus);
 }
 
 void APS5_VABI _ZNK6icu_6815Normalizer2Impl9recomposeERNS_16ReorderingBufferEia_nid_postfix(
@@ -1092,7 +1138,7 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl9recomposeERNS_16ReorderingBufferEia_
         Invalid(__func__, "recompose start index out of range");
     }
     (native.*Get(ImplRecompose{}))(bridge.Native(), recomposeStartIndex, onlyContiguous != 0);
-    bridge.Sync();
+    (void)bridge.Sync();
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl7makeFCDEPKDsS2_PNS_16ReorderingBufferER10UErrorCode_nid_postfix(
@@ -1105,8 +1151,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl7makeFCDEPKDsS2_PNS_16Reor
     if (buffer) bridge.emplace(buffer, __func__);
     const char16_t* result = native.makeFCD(text.Begin(), limit ? text.End() : nullptr,
                                             bridge ? &bridge->Native() : nullptr, guestStatus.Native());
-    if (bridge) bridge->Sync();
-    guestStatus.Store();
+    if (bridge && !SyncBridgeStatus(*bridge, guestStatus)) return src;
+    if (!bridge) guestStatus.Store();
     return text.Guest(result);
 }
 
@@ -1121,9 +1167,10 @@ void APS5_VABI _ZNK6icu_6815Normalizer2Impl16makeFCDAndAppendEPKDsS2_aRNS_13Unic
     GuestReorderingBridge bridge(buffer, __func__);
     native.makeFCDAndAppend(text.Begin(), limit ? text.End() : nullptr, doMakeFCD != 0, hostMiddle, bridge.Native(),
                             guestStatus.Native());
-    WriteGuestString(safeMiddle, hostMiddle, __func__);
-    bridge.Sync();
-    guestStatus.Store();
+    if (!WriteGuestString(safeMiddle, hostMiddle, __func__) && U_SUCCESS(guestStatus.Native())) {
+        guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
+    }
+    (void)SyncBridgeStatus(bridge, guestStatus);
 }
 
 const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl30copyLowPrefixFromNulTerminatedEPKDsiPNS_16ReorderingBufferER10UErrorCode_nid_postfix(
@@ -1136,8 +1183,8 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl30copyLowPrefixFromNulTerm
     if (buffer) bridge.emplace(buffer, __func__);
     const char16_t* result = (native.*Get(ImplCopyLowPrefix{}))(
         text.Begin(), minNoMaybeCP, bridge ? &bridge->Native() : nullptr, guestStatus.Native());
-    if (bridge) bridge->Sync();
-    guestStatus.Store();
+    if (bridge && !SyncBridgeStatus(*bridge, guestStatus)) return src;
+    if (!bridge) guestStatus.Store();
     return text.Guest(result);
 }
 
@@ -1184,15 +1231,19 @@ Icu::UnicodeString* APS5_VABI _ZN6icu_6810Normalizer11concatenateERKNS_13Unicode
         const icu::Normalizer2* normalizer =
             icu::Normalizer2Factory::getInstance(static_cast<UNormalizationMode>(mode), guestStatus.Native());
         if (U_SUCCESS(guestStatus.Native())) {
-            if (options & UNORM_UNICODE_3_2) {
-                icu::FilteredNormalizer2(*normalizer, *icu::uniset_getUnicode32Instance(guestStatus.Native()))
-                    .append(hostResult, hostRight, guestStatus.Native());
-            } else {
-                normalizer->append(hostResult, hostRight, guestStatus.Native());
+            const bool applied = ApplyWithOptions(normalizer, options, guestStatus.Native(),
+                                                  [&](const icu::Normalizer2& norm) {
+                                                      norm.append(hostResult, hostRight, guestStatus.Native());
+                                                  });
+            if (!applied) {
+                SetGuestStringBogus(result, __func__);
+                guestStatus.Store();
+                return result;
             }
         }
-        if (U_SUCCESS(guestStatus.Native()) || result != right || hostResult.isBogus()) {
-            WriteGuestString(result, hostResult, __func__);
+        if ((U_SUCCESS(guestStatus.Native()) || result != right || hostResult.isBogus()) &&
+            !WriteGuestString(result, hostResult, __func__) && U_SUCCESS(guestStatus.Native())) {
+            guestStatus.Native() = U_MEMORY_ALLOCATION_ERROR;
         }
     }
     guestStatus.Store();
