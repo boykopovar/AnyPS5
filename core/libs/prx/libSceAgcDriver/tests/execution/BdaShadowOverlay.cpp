@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -495,6 +496,102 @@ int main() {
             Require(!AgcDriver::GuestMemory::CpuUnchangedSinceLastCollect(unit0Begin, Unit, baseline), "BDA shadow overlay scenario 5: CPU write consumed by Fresh MarkPossiblyWritten was not reported by CpuUnchangedSinceLastCollect");
         }
 #endif
+
+        {
+            const auto unit5Begin = guest.Address() + 5 * Unit;
+            const auto unit6Begin = guest.Address() + 6 * Unit;
+            const bool savedNoCache = RuntimeSwitches::Set(RuntimeSwitch::NoShadowOverlayCache);
+            struct RestoreSwitch {
+                bool previous;
+                ~RestoreSwitch() { RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, previous); }
+            } restoreSwitch{savedNoCache};
+
+            const auto sameOverlays = [](const std::vector<ShadowBdaOverlay>& a, const std::vector<ShadowBdaOverlay>& b) {
+                if (a.size() != b.size()) return false;
+                for (std::size_t i = 0; i < a.size(); ++i) {
+                    if (a[i].begin != b[i].begin || a[i].end != b[i].end || a[i].deviceAddress != b[i].deviceAddress || a[i].importBase != b[i].importBase || a[i].importAddress != b[i].importAddress || a[i].generation != b[i].generation) return false;
+                }
+                return true;
+            };
+
+            static_cast<void>(StorageTexture::PublishShadowsOnly(guest.Address(), guest.Bytes(), PublishScope::Whole, "memory access"));
+            SyncRecorder();
+            std::fill(guest.Words() + (5 * Unit) / 4u, guest.Words() + (7 * Unit) / 4u, InitialUnit1);
+            AgcDriver::GuestMemory::CollectWritesUncached(unit5Begin, 2 * Unit);
+            ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+            static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit6Begin, 4u));
+            ShadowFillRange(context, *import, unit6Begin, Unit, ShadowUnit2);
+
+            RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+            std::vector<ShadowBdaOverlay> cachedFirst;
+            std::vector<ShadowBdaOverlay> cachedSecond;
+            std::vector<ShadowBdaOverlay> uncached;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                cachedFirst = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), true);
+                cachedSecond = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), true);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, true);
+                uncached = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), true);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+            }
+            Require(cachedFirst.size() == 1 && cachedFirst.front().begin == unit5Begin && cachedFirst.front().end == unit6Begin + Unit, "BDA shadow overlay cache: mixed-generation slab did not merge units 5 and 6");
+            Require(sameOverlays(cachedFirst, cachedSecond) && sameOverlays(cachedFirst, uncached), "BDA shadow overlay cache: cached fast path diverged from uncached overlays");
+
+            static_cast<void>(AgcDriver::GuestMemory::MarkWritten(unit5Begin + 16u, 4u));
+            std::vector<ShadowBdaOverlay> afterDriverWrite;
+            std::vector<ShadowBdaOverlay> afterDriverWriteUncached;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                afterDriverWrite = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, true);
+                afterDriverWriteUncached = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+            }
+            Require(afterDriverWrite.size() == 1 && afterDriverWrite.front().begin == unit6Begin && afterDriverWrite.front().end == unit6Begin + Unit, "BDA shadow overlay cache: driver write did not drop only unit 5");
+            Require(sameOverlays(afterDriverWrite, afterDriverWriteUncached), "BDA shadow overlay cache: post-driver-write overlays diverged from uncached");
+
+            guest.Words()[(6 * Unit) / 4u] = BdaWrite2;
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            std::vector<ShadowBdaOverlay> afterCpuWrite;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                afterCpuWrite = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+            }
+            Require(afterCpuWrite.empty(), "BDA shadow overlay cache: CPU write did not drop unit 6 on cached fast path");
+            output.Data()[0] = 0u;
+            output.Data()[1] = 0u;
+            {
+                const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(unit6Begin, unit6Begin, output));
+                device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+                device->WaitIdle();
+            }
+            Require(output.Data()[0] == BdaWrite2, "BDA shadow overlay cache: BDA read missed CPU write after cached slab invalidation");
+
+            ShadowFillRange(context, *import, unit5Begin, Unit, ShadowUnit1);
+            ShadowFillRange(context, *import, unit6Begin, Unit, ShadowUnit2);
+            std::vector<ShadowBdaOverlay> clippedCached;
+            std::vector<ShadowBdaOverlay> clippedUncached;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                clippedCached = CollectShadowBdaOverlays(context.device, unit5Begin, Unit, false);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, true);
+                clippedUncached = CollectShadowBdaOverlays(context.device, unit5Begin, Unit, false);
+                RuntimeSwitches::Assign(RuntimeSwitch::NoShadowOverlayCache, false);
+            }
+            Require(clippedCached.size() == 1 && clippedCached.front().begin == unit5Begin && clippedCached.front().end == unit5Begin + Unit, "BDA shadow overlay cache: clipped query returned wrong span");
+            Require(sameOverlays(clippedCached, clippedUncached), "BDA shadow overlay cache: clipped query diverged from uncached");
+
+            Require(StorageTexture::PublishShadowsOnly(unit5Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay cache: publish of unit 5 failed");
+            SyncRecorder();
+            std::vector<ShadowBdaOverlay> afterPublish;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                afterPublish = CollectShadowBdaOverlays(context.device, guest.Address(), guest.Bytes(), false);
+            }
+            Require(afterPublish.size() == 1 && afterPublish.front().begin == unit6Begin && afterPublish.front().end == unit6Begin + Unit, "BDA shadow overlay cache: PublishShadowsOnly did not invalidate unit 5 in slab cache");
+            Require(StorageTexture::PublishShadowsOnly(unit6Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay cache: publish of unit 6 failed");
+            SyncRecorder();
+        }
 
         std::puts("BDA shadow overlay tests passed");
         return 0;
