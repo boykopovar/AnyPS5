@@ -289,6 +289,8 @@ class Window:
             self.evidence_rows = []
             self.populate()
             self.display(self.details, {})
+            self.display(self.overview, {})
+            self.display(self.raw, {})
         self.temp = tempfile.TemporaryDirectory()
         self.signal = Path(self.temp.name) / "cancel"
         if command == "capture":

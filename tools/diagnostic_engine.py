@@ -350,11 +350,16 @@ def trace_data(item, data, options, summary):
     limit = sys.maxsize if options.full else options.top
     import bisect
 
-    bounds = trace.frame_boundaries()
-    work = 0
+    frames = trace.frames(end)
+    work = len(trace.losses) * len(frames)
+    if work > 2000000:
+        raise ValueError("too many frame and loss marker pairs, try a shorter capture")
+    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:limit]
+    starts = sorted(frame[1] for frame in ranked)
+    ends = sorted(frame[2] for frame in ranked)
     for rows in trace.slices.values():
         for start, duration, *_ in rows:
-            work += max(1, bisect.bisect_left(bounds, start + duration) - bisect.bisect_right(bounds, start) + 1)
+            work += max(0, bisect.bisect_left(starts, start + duration) - bisect.bisect_right(ends, start))
             if work > 2000000:
                 raise ValueError("too many frame and slice overlaps, try a shorter capture or filter threads")
     result = digest.digest(trace, summary=summary, worst=limit, top=limit)
@@ -520,7 +525,21 @@ def analyze_capture(path, options):
                                 item["quality"]["warnings"].append("Multiple matching summaries")
                         except (OSError, ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
                             item["quality"]["warnings"].append("Cannot use optional aps5-summary.jsonl")
-                    trace_data(item, data, options, summaries.get(file.name))
+                    summary = summaries.get(file.name)
+                    if file.name in summaries and summary is None:
+                        item["quality"]["warnings"].append("Multiple matching summaries")
+                    if summary:
+                        try:
+                            digest.validate_device_allocations(summary)
+                            digest.submits_per_present(summary)
+                            digest.gpu_write_waits_per_present(summary)
+                            digest.validate_cpu(summary)
+                            if not math.isfinite(summary["window"]["ms"] * 1000.0):
+                                raise ValueError("invalid window duration")
+                        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError, RecursionError):
+                            item["quality"]["warnings"].append("Cannot use optional summary")
+                            summary = None
+                    trace_data(item, data, options, summary)
                 del data
             items.append(item)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError, EOFError, zlib.error,
@@ -585,8 +604,17 @@ def compare_captures(before, after):
         row["comparability"] = "incomparable" if changes else "unverified"
         first, second = map(comparison_metrics, (left, right))
         row["metrics"] = {key: performance.delta(first.get(key), second.get(key)) for key in sorted(first.keys() | second.keys())}
-        old, new = ({f["category"] + "/" + f["subject"] for f in x["findings"]} for x in (left, right))
-        row.update(new=sorted(new - old), no_longer_observed=sorted(old - new))
+        old, new = {}, {}
+        for artifact, entries in ((left, old), (right, new)):
+            for entry in artifact["findings"]:
+                category = entry["category"]
+                evidence = entry["evidence"]
+                key = (category, entry["subject"])
+                if category == "missing":
+                    key = (category, evidence["library"], evidence["name"])
+                entries[key] = category + "/" + entry["subject"]
+        row.update(new=sorted(new[k] for k in new.keys() - old.keys()),
+                   no_longer_observed=sorted(old[k] for k in old.keys() - new.keys()))
         results.append(row)
     if not results:
         raise ValueError("captures have no common artifact type")
@@ -601,6 +629,9 @@ def capture_plan(options):
     if not exe.is_file() or not cwd.is_dir() or (os.name == "nt" and exe.suffix.lower() != ".exe"):
         raise ValueError("expected an executable and a working directory")
     folder = options.output.absolute()
+    for part in (folder, *folder.parents):
+        if part.is_symlink() or (os.path.lexists(part) and getattr(part.lstat(), "st_file_attributes", 0) & 0x400):
+            raise ValueError("capture directory cannot contain links or reparse points")
     kind = "frames" if options.profile == "frames" else "seconds"
     window = (options.delay, options.duration)
     env, removed = capture.clean_environment(os.environ, {}, folder, kind, window)
@@ -615,9 +646,6 @@ def check_readiness(options):
         raise ValueError("cannot execute file or enter working directory")
     if os.path.lexists(folder):
         raise ValueError("choose a new capture directory")
-    for part in folder.parents:
-        if part.is_symlink() or (os.path.lexists(part) and getattr(part.lstat(), "st_file_attributes", 0) & 0x400):
-            raise ValueError("capture directory cannot contain links or reparse points")
     parent = next((path for path in folder.parents if os.path.lexists(path)), None)
     if parent is None or not parent.is_dir() or not os.access(parent, os.W_OK | os.X_OK):
         raise ValueError("output parent must be a writable directory")
@@ -682,6 +710,11 @@ def launch_capture(options):
                 if not worker.is_alive():
                     break
                 worker.join(.1)
+            if options.cancel_file and options.cancel_file.exists():
+                raise DiagnosticError(6, "cancelled, launched process stopped")
+            code = child.poll()
+            if code:
+                raise DiagnosticError(5, f"launched process exited with {code}, see stderr.log")
             state = result.get_nowait()
             if isinstance(state, Exception):
                 raise state
@@ -728,18 +761,38 @@ SENSITIVE = re.compile(r"token|password|secret|authorization|credential|api.?key
 PRIVATE = re.compile(r"(?i)(?:[a-z]:[\\/]|/|\\\\|bearer\s|[\w.+-]+@|gh[pousr]_|github_pat_|sk-)[^\n]*")
 
 
-def sanitize(value):
+def sanitize(value, *, report=True):
     if isinstance(value, dict):
         result = {}
         for key, child in value.items():
+            if report and key == "omitted" and isinstance(child, dict):
+                continue
             sensitive = SENSITIVE.search(key) or key == "id" and len(str(child)) == 32
             label = key if re.fullmatch(r"[a-zA-Z_]+", key) else sanitize(key)
             if label in result:
                 label = "redacted-" + identifier(key)
-            result[label] = "[redacted]" if sensitive else sanitize(child)
+            result[label] = "[redacted]" if sensitive else sanitize(child, report=False)
+        if report and isinstance(value.get("omitted"), dict):
+            paths = {}
+            for pointer, count in value["omitted"].items():
+                if not isinstance(pointer, str) or not pointer.startswith("/") or type(count) is not int:
+                    continue
+                node = result
+                for part in pointer[1:].split("/"):
+                    key = part.replace("~1", "/").replace("~0", "~")
+                    if isinstance(node, dict) and key in node:
+                        node = node[key]
+                    elif isinstance(node, list) and key.isascii() and key.isdigit() and len(key) < 10 and int(key) < len(node):
+                        node = node[int(key)]
+                    else:
+                        break
+                else:
+                    if isinstance(node, list):
+                        paths[pointer] = count
+            result["omitted"] = paths
         return result
     if isinstance(value, list):
-        return [sanitize(v) for v in value]
+        return [sanitize(v, report=False) for v in value]
     if isinstance(value, str):
         if SENSITIVE.search(value):
             return "[redacted]"

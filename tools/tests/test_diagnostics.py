@@ -152,6 +152,42 @@ class DiagnosticsTests(unittest.TestCase):
         else:
             self.assertIn("frame_diagnostics", str(data["quality"]["unavailable"]))
 
+    def test_sanitized_paths(self):
+        data = engine.bounded({"items": [{"values": [1, 2], "secret": [1, 2]}], "other": [3, 4]}, 1)
+        safe = engine.sanitize(data)
+        self.assertEqual(safe["omitted"], {"/items/0/values": 1, "/other": 1})
+        self.assertEqual(safe["items"][0]["secret"], "[redacted]")
+
+    def test_missing_identity(self):
+        before = dict(kind="log", artifact="before", findings=[])
+        after = dict(kind="log", artifact="after", findings=[])
+        for item, library, name in ((before, "lib!a", "b"), (after, "lib", "a!b")):
+            item["findings"].append(dict(category="missing", subject="lib!a!b",
+                                         evidence=dict(library=library, name=name)))
+        result = engine.compare_captures(dict(artifacts=[before], errors=[], status="complete"),
+                                         dict(artifacts=[after], errors=[], status="complete"))
+        self.assertEqual(result["comparisons"][0]["new"], ["missing/lib!a!b"])
+
+    def test_trace_limits(self):
+        presents = [dict(name="present", ph="i", ts=i * 10, tid=1, args=dict(present=i)) for i in range(1500)]
+        slices = [dict(name="work", ph="X", ts=0, dur=15000, tid=1) for _ in range(1500)]
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + slices).encode()))
+        self.cli("analyze", self.trace, "--top", "1")
+        self.cli("analyze", self.trace, "--full", code=3)
+        marker = dict(name="trace buffer full", ph="i", ts=1500, tid=1, args=dict(events_lost=1))
+        self.trace.write_bytes(gzip.compress(json.dumps(presents + [marker] * 1500).encode()))
+        self.cli("analyze", self.trace, code=3)
+
+    def test_summary_companions(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text((json.dumps(SUMMARY) + "\n") * 2, encoding="utf8")
+        result = self.cli("analyze", self.folder, code=7)
+        trace = next(item for item in result["artifacts"] if item["kind"] == "trace")
+        self.assertIn("Multiple matching summaries", trace["quality"]["warnings"])
+        path.write_text(json.dumps(SUMMARY), encoding="utf8")
+        result = self.cli("analyze", self.trace)
+        self.assertEqual(result["artifacts"][0]["metadata"]["summary"]["trace"], self.trace.name)
+
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [marker]).encode()))
@@ -241,6 +277,17 @@ class DiagnosticsTests(unittest.TestCase):
         self.cli(*args, code=3)
         self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=raise SystemExit(8)",
                  "--output", self.folder / "failed", code=5)
+
+    def test_capture_links(self):
+        linked = self.folder / "linked"
+        target = self.folder / "target"
+        target.mkdir()
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", linked, target], check=True, capture_output=True)
+        else:
+            linked.symlink_to(target, target_is_directory=True)
+        self.cli("capture", "--exe", sys.executable, "--output", linked / "result", "--arg=-V", code=3)
+        self.assertFalse((target / "result").exists())
 
     def test_native_window(self):
         from test_performance_capture import CaptureFixture
@@ -341,6 +388,8 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
         with mock.patch.object(diagnostics_gui.subprocess, "Popen", side_effect=OSError("failed")):
             window.analyze()
         self.assertIsNone(window.analyzed)
+        for viewer in (window.overview, window.raw):
+            self.assertEqual(json.loads(viewer.get("1.0", "end")), {})
         window.report["omitted"] = {"/findings": 5}
         with mock.patch.object(window, "start") as start:
             window.summary()
