@@ -22,7 +22,7 @@ class DiagnosticsTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.folder = Path(directory.name) / "tracé folder"
+        self.folder = Path(directory.name).resolve() / "tracé folder"
         self.folder.mkdir()
         self.trace = self.folder / SUMMARY["trace"]
         self.trace.write_bytes(gzip.compress(json.dumps({"traceEvents": EVENTS, "future": 42}).encode()))
