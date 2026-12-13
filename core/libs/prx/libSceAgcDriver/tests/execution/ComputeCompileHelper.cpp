@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -53,6 +54,10 @@ int FailAsHelper(const char* capturePath) {
     const auto marker = std::filesystem::path(capturePath).string() + ".ran";
     const bool ranBefore = std::filesystem::exists(marker);
     std::ofstream(marker, std::ios::binary) << "ran";
+    if (mode == "sleep") {
+        std::this_thread::sleep_for(30s);
+        return 0;
+    }
     if (mode == "silent-once") return ranBefore ? 0 : 1;
     if (mode == "silent") return 1;
     if (mode == "message-once") {
@@ -100,7 +105,7 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
         const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, [&] {
             ++waits;
             if (waits == 2) std::this_thread::sleep_for(20ms);
-            return room;
+            return AgcDriver::ComputeHelperMemory::Admission{room, waits == 2 || !room};
         }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines.push_back(line); });
         std::error_code ignored;
         std::filesystem::remove_all(directory, ignored);
@@ -118,7 +123,7 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
         const auto at = line.find("the helper's second run starts after waiting ");
         return line.find("0x1234 (5 SPIR-V words)") != std::string::npos && at != std::string::npos && std::strtoll(line.c_str() + at + std::strlen("the helper's second run starts after waiting "), nullptr, 10) >= 20;
     }), "the log does not say when the helper's second run started and how long it waited for host memory");
-    Require(!logged("the helper starts"), "the log reported a wait before a first run that did not wait");
+    Require(!logged("the helper starts"), "the log reported a wait before a first run that was admitted without waiting");
     ran = run("silent", runs, error);
     Require(!ran && runs == 2 && error.find("failed twice") != std::string::npos, "a helper that failed silently twice was run " + std::to_string(runs) + " times or did not say so: " + error);
     ran = run("message-once", runs, error);
@@ -128,6 +133,53 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     ran = run("silent-once", runs, error);
     Require(ran && runs == 2 && logged("the helper starts after waiting") && logged("still had no room"), "a helper that started without host memory room was not reported as starting anyway");
     std::cout << "compute compile helper runs once more after a silent exit\n";
+    return 0;
+}
+
+int CheckHelperStops(const char* self) {
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-stop-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::ofstream(capture, std::ios::binary) << "sleep\n";
+    std::string error;
+    auto started = std::chrono::steady_clock::now();
+    const bool timedOut = !AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "timeout.vkcache", error, 300ms);
+    const auto timeoutTook = std::chrono::steady_clock::now() - started;
+    const auto timeoutError = error;
+    started = std::chrono::steady_clock::now();
+    unsigned runs = 0;
+    error.clear();
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "cancel.vkcache", error, runs, {}, {}, "0x1234 (5 SPIR-V words)", [](const std::string&) {}, [&] { return std::chrono::steady_clock::now() - started >= 200ms; });
+    const auto cancelTook = std::chrono::steady_clock::now() - started;
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(timedOut && timeoutError.find("did not finish in 300 ms and was stopped") != std::string::npos, "a helper that ran past its time limit was not stopped: " + timeoutError);
+    Require(timeoutTook < 20s, "stopping a helper that ran past its time limit did not return in bounded time");
+    Require(!ran && runs == 1u && error.find("cancelled") != std::string::npos, "a helper whose build was cancelled was not stopped or ran again (" + std::to_string(runs) + " runs): " + error);
+    Require(cancelTook < 20s, "stopping a helper whose build was cancelled did not return in bounded time");
+    std::cout << "compute compile helper stops: " << timeoutError << "; " << error << '\n';
+    return 0;
+}
+
+int CheckPrivateHelperDirectory() {
+    std::error_code error;
+    const auto first = AgcDriver::VulkanDevice::CreateComputeCompileHelperDirectory(error);
+    Require(!error && !first.empty() && std::filesystem::is_directory(first), "the helper directory was not created: " + error.message());
+    const auto second = AgcDriver::VulkanDevice::CreateComputeCompileHelperDirectory(error);
+    const bool distinct = !error && !second.empty() && std::filesystem::is_directory(second) && first != second;
+#ifndef _WIN32
+    const auto permissions = std::filesystem::status(first).permissions();
+    const bool ownerOnly = (permissions & (std::filesystem::perms::group_all | std::filesystem::perms::others_all)) == std::filesystem::perms::none && (permissions & std::filesystem::perms::owner_all) == std::filesystem::perms::owner_all;
+#else
+    const bool ownerOnly = true;
+#endif
+    std::error_code ignored;
+    std::filesystem::remove_all(first, ignored);
+    if (!second.empty()) std::filesystem::remove_all(second, ignored);
+    Require(distinct, "two helper builds shared one helper directory");
+    Require(ownerOnly, "the helper directory is reachable by other users");
+    std::cout << "compute compile helper directory is private: " << first.string() << '\n';
     return 0;
 }
 
@@ -172,33 +224,76 @@ int CheckHelperScheduler() {
     replay.join();
     Require(order.size() == 3u && order[0] == ComputeHelperSlots::Need::AtUse && order[1] == ComputeHelperSlots::Need::Ahead && order[2] == ComputeHelperSlots::Need::Replay, "helper slots did not prioritize AtUse before Ahead before Replay");
 
+    std::atomic<bool> cancelSlot{false};
+    std::atomic<bool> slotCancelled{false};
+    {
+        const auto held = slots.Take(ComputeHelperSlots::Need::AtUse, [] { return 1u; });
+        std::thread waiter([&] {
+            try {
+                const auto never = slots.Take(ComputeHelperSlots::Need::Replay, [] { return 1u; }, [&] { return cancelSlot.load(); });
+            } catch (const AgcDriver::ComputeHelperCancelled&) {
+                slotCancelled = true;
+            }
+        });
+        while (slots.Waiting(ComputeHelperSlots::Need::Replay) != 1u) std::this_thread::sleep_for(1ms);
+        cancelSlot = true;
+        waiter.join();
+    }
+    Require(slotCancelled && slots.Waiting(ComputeHelperSlots::Need::Replay) == 0u && slots.Active() == 0u, "a cancelled build kept waiting for a helper slot");
+
     constexpr std::uint64_t Reserve = 1u * GiB;
     constexpr std::uint64_t Cost = 2u * GiB;
-    std::atomic<std::uint64_t> headroom{Reserve + 2u * Cost};
+    std::atomic<std::uint64_t> headroom{Reserve + Cost * 3u / 2u};
     ComputeHelperMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, Reserve, 1ms);
     {
         ComputeHelperMemory::Scope first(memory, Cost);
-        Require(first.AwaitRoom(50ms), "first helper build did not fit with headroom above reserve");
+        ComputeHelperMemory::Scope second(memory, Cost);
+        Require(memory.ChargedBytes() == 0u, "helper builds were charged for host memory before they were admitted");
+        const auto admitted = first.Admit(50ms);
+        Require(admitted.room && !admitted.waited, "a helper build did not fit although only a build that was not admitted yet competed for the memory");
+        const auto refused = second.Admit(20ms);
+        Require(!refused.room && refused.waited, "a second helper build fit although the first one held the memory");
+        Require(memory.ChargedBytes() == 2u * Cost, "a helper build that started without room was not charged");
+    }
+    Require(memory.ChargedBytes() == 0u, "helper memory charge leaked after scopes ended");
+    headroom = Reserve + 2u * Cost;
+    {
+        ComputeHelperMemory::Scope first(memory, Cost);
+        Require(first.Admit(50ms).room, "first helper build did not fit with headroom above reserve");
         const std::uint64_t used = Cost * 3u / 4u;
         headroom = Reserve + 2u * Cost - used;
         ComputeHelperMemory::Scope second(memory, Cost);
-        Require(!memory.AwaitRoom(20ms), "second helper fit before first helper reported its private bytes");
+        Require(!second.Admit(20ms).room, "second helper fit before first helper reported its private bytes");
         first.NoteUsed(used);
-        Require(memory.AwaitRoom(50ms), "second helper did not fit after first helper reported its private bytes");
+        Require(second.Admit(50ms).room, "second helper did not fit after first helper reported its private bytes");
+        Require(memory.ChargedBytes() == Cost + Cost - used, "a helper build admitted twice was charged twice");
     }
     Require(memory.ChargedBytes() == 0u, "helper memory charge leaked after scopes ended");
     {
         headroom = Reserve + Cost / 2u;
         ComputeHelperMemory::Scope waiting(memory, Cost);
-        Require(!waiting.AwaitRoom(20ms), "AwaitRoom reported room when host memory was short");
+        Require(!waiting.Admit(20ms).room, "a helper build was admitted when host memory was short");
         std::thread grow([&] {
             std::this_thread::sleep_for(20ms);
             headroom = Reserve + Cost;
         });
-        const bool found = waiting.AwaitRoom(5s);
+        const auto found = waiting.Admit(5s);
         grow.join();
-        Require(found, "AwaitRoom did not wake when host memory returned");
+        Require(found.room && found.waited, "a waiting helper build was not admitted when host memory returned");
     }
+    {
+        headroom = Reserve;
+        ComputeHelperMemory::Scope waiting(memory, Cost);
+        const auto started = std::chrono::steady_clock::now();
+        bool memoryCancelled = false;
+        try {
+            static_cast<void>(waiting.Admit(60s, [&] { return std::chrono::steady_clock::now() - started >= 20ms; }));
+        } catch (const AgcDriver::ComputeHelperCancelled&) {
+            memoryCancelled = true;
+        }
+        Require(memoryCancelled && std::chrono::steady_clock::now() - started < 10s, "a cancelled build kept waiting for host memory");
+    }
+    Require(memory.ChargedBytes() == 0u, "a cancelled helper build left host memory charged");
     std::cout << "compute compile helper scheduler tests passed\n";
     return 0;
 }
@@ -213,7 +308,18 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--silent-helper") == 0) return CheckSilentHelperRunsOnceMore(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--scheduler") == 0) return CheckHelperScheduler();
-        auto device = OpenVulkanTestDevice();
+        if (argc == 2 && std::strcmp(argv[1], "--stops") == 0) return CheckHelperStops(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--private-directory") == 0) return CheckPrivateHelperDirectory();
+        const char* statisticsEnv = std::getenv("APS5_PIPELINE_STATS");
+        const bool statistics = statisticsEnv != nullptr && std::string_view(statisticsEnv) == "1";
+        std::unique_ptr<AgcDriver::VulkanDevice> device;
+        try {
+            device = OpenVulkanTestDevice();
+        } catch (const std::exception& error) {
+            if (!statistics || std::string_view(error.what()).find("APS5_PIPELINE_STATS requires") == std::string_view::npos) throw;
+            std::printf("skipped, the device lacks pipeline executable statistics: %s\n", error.what());
+            return VulkanTestSkipped;
+        }
         if (!device) return VulkanTestSkipped;
         const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
         WriterCode[4] = salt;
@@ -251,18 +357,31 @@ int main(int argc, char** argv) {
         const std::string_view helperValue = helperEnv != nullptr ? std::string_view(helperEnv) : std::string_view{};
         const bool helperDisabled = helperValue == "0" || helperValue == "off" || helperValue == "none";
         const auto helperCount = device->ComputePipelinesCompiledByHelper();
-        if (helperDisabled) {
-            Require(helperCount == 0u, "APS5_COMPUTE_COMPILE_HELPER was disabled but a pipeline was compiled by the helper");
-        } else {
-            Require(helperCount >= 1u, "compute compile helper was configured or auto-discovered but no pipeline was compiled by the helper");
-        }
+        const bool cacheControl = device->PipelineCreationCacheControl();
         AgcDriver::VulkanDevice compiler(AgcDriver::VulkanDevice::CompileOnly{});
         const auto capture = compiler.DescribeComputePipeline(compiled, true);
         const auto first = compiler.ReplayComputePipeline(capture, {}, false, true, true);
-        Require(first.cache.size() >= 32u, "replay did not export a pipeline cache");
-        const auto second = compiler.ReplayComputePipeline(capture, first.cache, false, false, true);
-        Require(second.initialCacheBytes == first.cache.size(), "replay did not import the exported pipeline cache");
+        const bool cacheHeader = first.cache.size() >= 32u;
+        if (cacheHeader) {
+            const auto second = compiler.ReplayComputePipeline(capture, first.cache, false, false, true);
+            Require(second.initialCacheBytes == first.cache.size(), "replay did not import the exported pipeline cache");
+        }
+        if (helperDisabled) {
+            Require(helperCount == 0u, "APS5_COMPUTE_COMPILE_HELPER was disabled but a pipeline was compiled by the helper");
+        } else if (statistics) {
+            Require(helperCount == 0u, "a pipeline that captures statistics was compiled by the helper, which cannot capture them");
+        } else if (cacheControl && cacheHeader) {
+            Require(helperCount >= 1u, "compute compile helper was configured or auto-discovered but no pipeline was compiled by the helper");
+        }
         std::cout << "compute compile helper test passed (helper builds: " << helperCount << ", cache bytes: " << first.cache.size() << ")\n";
+        if (!helperDisabled && !statistics && !cacheControl) {
+            std::puts("skipped, the device lacks pipelineCreationCacheControl, so no build was offered to the helper and the helper builds were not checked");
+            return VulkanTestSkipped;
+        }
+        if (!cacheHeader) {
+            std::puts("skipped, the device does not export a pipeline cache with a valid Vulkan header, so the helper builds and the cache import were not checked");
+            return VulkanTestSkipped;
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "compute compile helper test: " << error.what() << '\n';

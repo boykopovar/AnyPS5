@@ -9,6 +9,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace AgcDriver {
@@ -23,6 +24,11 @@ inline std::uint32_t ComputeHelperSlotLimitFor(std::uint32_t configuredJobs, uns
     const auto byMemory = static_cast<std::uint32_t>((availableBytes - reserveBytes) / helperEstimateBytes);
     return std::clamp(byMemory, 1u, maxJobs);
 }
+
+class ComputeHelperCancelled : public std::runtime_error {
+public:
+    ComputeHelperCancelled() : std::runtime_error("the compute helper build was cancelled") {}
+};
 
 class ComputeHelperSlots {
 public:
@@ -50,7 +56,7 @@ public:
         ComputeHelperSlots* slots;
     };
 
-    Slot Take(Need need, const std::function<std::uint32_t()>& limit) {
+    Slot Take(Need need, const std::function<std::uint32_t()>& limit, const std::function<bool()>& cancelled = {}) {
         std::unique_lock lock(mutex);
         const auto level = static_cast<std::size_t>(need);
         ++waiting[level];
@@ -63,6 +69,7 @@ public:
         };
         try {
             while (!readyNow()) {
+                if (cancelled && cancelled()) throw ComputeHelperCancelled();
                 ready.wait_for(lock, RecheckInterval);
             }
         } catch (...) {
@@ -103,17 +110,21 @@ public:
 
     using Headroom = std::function<std::optional<std::uint64_t>()>;
 
+    struct Admission {
+        bool room = true;
+        bool waited = false;
+    };
+
     class Scope {
     public:
-        Scope(ComputeHelperMemory& memory, std::uint64_t estimate) : memory(memory), estimate(estimate), charged(estimate) {
-            std::lock_guard lock(memory.mutex);
-            memory.chargedBytes += charged;
-        }
+        Scope(ComputeHelperMemory& memory, std::uint64_t estimate) : memory(memory), estimate(estimate) {}
 
         ~Scope() {
             {
                 std::lock_guard lock(memory.mutex);
                 memory.chargedBytes -= charged;
+                charged = 0;
+                admitted = false;
             }
             memory.changed.notify_all();
         }
@@ -122,24 +133,26 @@ public:
         Scope& operator=(const Scope&) = delete;
 
         void NoteUsed(std::uint64_t used) {
-            const auto remaining = estimate - std::min(estimate, used);
             {
                 std::lock_guard lock(memory.mutex);
+                if (!admitted) return;
+                const auto remaining = estimate - std::min(estimate, used);
                 memory.chargedBytes = memory.chargedBytes - charged + remaining;
                 charged = remaining;
             }
             memory.changed.notify_all();
         }
 
-        bool AwaitRoom(std::chrono::milliseconds limit) {
-            NoteUsed(0);
-            return memory.AwaitRoom(limit);
+        Admission Admit(std::chrono::milliseconds limit, const std::function<bool()>& cancelled = {}) {
+            return memory.admit(*this, limit, cancelled);
         }
 
     private:
+        friend class ComputeHelperMemory;
         ComputeHelperMemory& memory;
         std::uint64_t estimate;
-        std::uint64_t charged;
+        std::uint64_t charged = 0;
+        bool admitted = false;
     };
 
     ComputeHelperMemory(Headroom headroom, std::uint64_t reserve, std::chrono::milliseconds poll = DefaultPoll, std::uint64_t buildBytes = DefaultBuildBytes, std::uint64_t bytesPerSpirvByte = DefaultBytesPerSpirvByte)
@@ -149,29 +162,44 @@ public:
         return buildBytes + bytesPerSpirvByte * static_cast<std::uint64_t>(spirvBytes);
     }
 
-    bool AwaitRoom(std::chrono::milliseconds limit) {
-        std::unique_lock lock(mutex);
-        const auto fits = [&] {
-            const auto available = headroom ? headroom() : std::nullopt;
-            if (!available.has_value()) return true;
-            const auto host = *available - std::min(*available, reserve);
-            return chargedBytes <= host;
-        };
-        const auto deadline = std::chrono::steady_clock::now() + limit;
-        while (!fits()) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) return false;
-            changed.wait_for(lock, std::min<std::chrono::steady_clock::duration>(poll, deadline - now));
-        }
-        return true;
-    }
-
     std::uint64_t ChargedBytes() const {
         std::lock_guard lock(mutex);
         return chargedBytes;
     }
 
 private:
+    Admission admit(Scope& scope, std::chrono::milliseconds limit, const std::function<bool()>& cancelled) {
+        std::unique_lock lock(mutex);
+        if (scope.admitted) {
+            chargedBytes -= scope.charged;
+            scope.charged = 0;
+            scope.admitted = false;
+            changed.notify_all();
+        }
+        const auto fits = [&] {
+            const auto available = headroom ? headroom() : std::nullopt;
+            if (!available.has_value()) return true;
+            const auto host = *available - std::min(*available, reserve);
+            return chargedBytes <= host && scope.estimate <= host - chargedBytes;
+        };
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        Admission result;
+        while (!fits()) {
+            if (cancelled && cancelled()) throw ComputeHelperCancelled();
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                result.room = false;
+                break;
+            }
+            result.waited = true;
+            changed.wait_for(lock, std::min<std::chrono::steady_clock::duration>(poll, deadline - now));
+        }
+        scope.charged = scope.estimate;
+        scope.admitted = true;
+        chargedBytes += scope.charged;
+        return result;
+    }
+
     mutable std::mutex mutex;
     std::condition_variable changed;
     Headroom headroom;

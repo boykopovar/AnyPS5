@@ -101,6 +101,7 @@
 #include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -113,6 +114,7 @@ extern char** environ;
 #include <future>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -588,6 +590,7 @@ constexpr std::size_t MaxReplayPipelineCacheBytes = std::size_t{4} << 30u;
 constexpr std::chrono::seconds ComputeCompileHelperTimeout{600};
 constexpr std::chrono::milliseconds ComputeCompileHelperSample{250};
 constexpr std::chrono::seconds ComputeCompileHelperRetryWait{120};
+constexpr std::chrono::seconds ComputeCompileHelperStopWait{10};
 
 void ValidateReplayPipelineCache(std::span<const std::byte> data, const VkPhysicalDeviceProperties& properties) {
     require(data.size() <= MaxReplayPipelineCacheBytes, "replay pipeline cache exceeds 4 GiB");
@@ -765,8 +768,15 @@ std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
 }
 #endif
 
-bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, const std::function<void(std::uint64_t)>& observe = {}) {
+std::string ComputeCompileHelperLimitText(std::chrono::milliseconds timeout) {
+    return timeout.count() % 1000 == 0 ? std::to_string(timeout.count() / 1000) + " s" : std::to_string(timeout.count()) + " ms";
+}
+
+bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, const std::function<void(std::uint64_t)>& observe = {}, const std::function<bool()>& cancelled = {}, std::chrono::milliseconds timeout = ComputeCompileHelperTimeout) {
     const auto errorPath = ComputeCompileHelperErrorPath(cacheOutPath);
+    const auto stoppedBecause = [&](bool stop) {
+        return stop ? std::string("helper was stopped because its build was cancelled") : "helper did not finish in " + ComputeCompileHelperLimitText(timeout) + " and was stopped";
+    };
 #ifdef _WIN32
     const auto quote = [](const std::wstring& value) {
         std::wstring out(1, L'"');
@@ -818,9 +828,12 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         error = "CreateProcessW failed with error " + std::to_string(GetLastError());
         return false;
     }
-    const auto deadline = std::chrono::steady_clock::now() + ComputeCompileHelperTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     bool finished = false;
+    bool stop = false;
     for (;;) {
+        stop = cancelled && cancelled();
+        if (stop) break;
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         if (left.count() <= 0) break;
         if (WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::min(left, ComputeCompileHelperSample).count())) == WAIT_OBJECT_0) {
@@ -833,52 +846,61 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         if (K32GetProcessMemoryInfo(process.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) != 0) observe(static_cast<std::uint64_t>(counters.PrivateUsage));
     }
     if (!finished) {
-        TerminateProcess(process.hProcess, 1);
-        WaitForSingleObject(process.hProcess, INFINITE);
+        const BOOL terminated = TerminateProcess(process.hProcess, 1);
+        const DWORD terminateError = terminated ? 0u : GetLastError();
+        const bool exited = WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(ComputeCompileHelperStopWait).count())) == WAIT_OBJECT_0;
+        DWORD exitCode = 1;
+        if (exited) GetExitCodeProcess(process.hProcess, &exitCode);
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        auto reason = stoppedBecause(stop);
+        if (!terminated) reason += "; TerminateProcess failed with error " + std::to_string(terminateError);
+        reason += exited ? " (exit code " + HexCode(exitCode) + ")" : "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later and was left running";
+        error = WithComputeCompileHelperStderr(reason, errorPath);
+        return false;
     }
     DWORD exitCode = 1;
     GetExitCodeProcess(process.hProcess, &exitCode);
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
-    if (!finished) {
-        error = WithComputeCompileHelperStderr("helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped (exit code " + HexCode(exitCode) + ")", errorPath);
-        return false;
-    }
     if (exitCode != 0) {
         error = WithComputeCompileHelperStderr("helper exited with code " + HexCode(exitCode), errorPath);
         return false;
     }
     return true;
 #else
-    const std::string errorStr = errorPath.string();
-    const pid_t child = fork();
-    if (child < 0) {
-        error = "fork failed";
+    std::string helperText = helper.string();
+    std::string captureText = capturePath.string();
+    std::string cacheOutText = cacheOutPath.string();
+    char flagCacheOut[] = "--cache-out";
+    char flagNoValidate[] = "--no-validate";
+    char flagExactSpecialization[] = "--exact-specialization";
+    char* const arguments[] = {helperText.data(), captureText.data(), flagCacheOut, cacheOutText.data(), flagNoValidate, flagExactSpecialization, nullptr};
+    std::vector<char*> environment;
+    for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
+        const std::string_view text(*entry);
+        if (text.starts_with("APS5_COMPUTE_COMPILE_HELPER=") || text.starts_with("APS5_PIPELINE_STATS=")) continue;
+        environment.push_back(*entry);
+    }
+    environment.push_back(nullptr);
+    int output = open(errorPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    const bool outputIsErrorFile = output >= 0;
+    if (!outputIsErrorFile) output = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    posix_spawn_file_actions_t actions;
+    int spawned = posix_spawn_file_actions_init(&actions);
+    if (spawned == 0 && output >= 0) {
+        spawned = posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO);
+        if (spawned == 0 && outputIsErrorFile) spawned = posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO);
+    }
+    pid_t child = -1;
+    if (spawned == 0) spawned = posix_spawn(&child, helperText.c_str(), &actions, nullptr, arguments, environment.data());
+    posix_spawn_file_actions_destroy(&actions);
+    if (output >= 0) close(output);
+    if (spawned != 0) {
+        error = "posix_spawn failed: " + std::string(std::strerror(spawned));
         return false;
     }
-    if (child == 0) {
-        unsetenv("APS5_COMPUTE_COMPILE_HELPER");
-        unsetenv("APS5_PIPELINE_STATS");
-        const int errorOut = open(errorStr.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (errorOut >= 0) {
-            dup2(errorOut, STDOUT_FILENO);
-            dup2(errorOut, STDERR_FILENO);
-            close(errorOut);
-        } else if (const int devNull = open("/dev/null", O_WRONLY); devNull >= 0) {
-            dup2(devNull, STDOUT_FILENO);
-            close(devNull);
-        }
-        std::string helperStr = helper.string();
-        std::string captureStr = capturePath.string();
-        std::string cacheOutStr = cacheOutPath.string();
-        char flagCacheOut[] = "--cache-out";
-        char flagNoValidate[] = "--no-validate";
-        char flagExactSpec[] = "--exact-specialization";
-        char* argv[] = {helperStr.data(), captureStr.data(), flagCacheOut, cacheOutStr.data(), flagNoValidate, flagExactSpec, nullptr};
-        execv(helperStr.c_str(), argv);
-        _exit(127);
-    }
-    const auto deadline = std::chrono::steady_clock::now() + ComputeCompileHelperTimeout;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     auto sampled = std::chrono::steady_clock::now();
     int status = 0;
     for (;;) {
@@ -889,13 +911,34 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         const pid_t reaped = waitpid(child, &status, WNOHANG);
         if (reaped == child) break;
         if (reaped < 0 && errno != EINTR) {
-            error = "waitpid failed";
+            error = "waitpid failed: " + std::string(std::strerror(errno));
             return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            kill(child, SIGKILL);
-            while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-            error = WithComputeCompileHelperStderr("helper did not finish in " + std::to_string(ComputeCompileHelperTimeout.count()) + " s and was stopped (wait status " + HexCode(static_cast<unsigned>(status)) + ")", errorPath);
+        const bool stop = cancelled && cancelled();
+        if (stop || std::chrono::steady_clock::now() >= deadline) {
+            auto reason = stoppedBecause(stop);
+            if (kill(child, SIGKILL) != 0) reason += "; SIGKILL failed: " + std::string(std::strerror(errno));
+            const auto stopDeadline = std::chrono::steady_clock::now() + ComputeCompileHelperStopWait;
+            bool exited = false;
+            for (;;) {
+                const pid_t gone = waitpid(child, &status, WNOHANG);
+                if (gone == child || (gone < 0 && errno != EINTR)) {
+                    exited = true;
+                    break;
+                }
+                if (std::chrono::steady_clock::now() >= stopDeadline) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (exited) {
+                reason += " (wait status " + HexCode(static_cast<unsigned>(status)) + ")";
+            } else {
+                reason += "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later and is reaped in the background";
+                Libc::StartHostThread([child] {
+                    int ignored = 0;
+                    while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {}
+                }).detach();
+            }
+            error = WithComputeCompileHelperStderr(reason, errorPath);
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1373,6 +1416,7 @@ struct VulkanDevice::State {
     std::uint32_t computeCompileHelperJobs = 0u;
     ComputeHelperSlots computeHelperSlots;
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
+    std::atomic<bool> computeHelperJournalCancelled{false};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
     Graphics::VertexBufferFormats vertexFormats;
@@ -1808,6 +1852,7 @@ struct VulkanDevice::State {
 
     ~State() {
         if (journalReplay != nullptr) {
+            computeHelperJournalCancelled.store(true, std::memory_order_release);
             journalReplay->Cancel();
             journalReplay->Wait();
             journalReplay.reset();
@@ -3740,7 +3785,7 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<bool()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log) {
+bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled) {
     const auto say = [&](const std::string& line) {
         if (log) log(line);
         else std::fprintf(stderr, "%s\n", line.c_str());
@@ -3751,16 +3796,16 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
     for (;;) {
         ++runs;
         const auto waitStarted = std::chrono::steady_clock::now();
-        const bool room = !awaitRoom || awaitRoom();
+        const auto admission = awaitRoom ? awaitRoom() : ComputeHelperMemory::Admission{};
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
+        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (admission.room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
         if (runs == 2) say("[compute-helper] " + name + ": the helper's second run starts" + held);
-        else if (waited > 0 || !room) say("[compute-helper] " + name + ": the helper starts" + held);
+        else if (admission.waited || !admission.room) say("[compute-helper] " + name + ": the helper starts" + held);
         std::error_code ignored;
         std::filesystem::remove(cacheOutPath, ignored);
-        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe)) return true;
+        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe, cancelled)) return true;
         const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
-        if (runs >= 2 || !silent) {
+        if (runs >= 2 || !silent || (cancelled && cancelled())) {
             if (!first.empty()) error = "the helper failed twice: " + error + "; the first run: " + first;
             return false;
         }
@@ -3769,8 +3814,36 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
     }
 }
 
-bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error) {
-    return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error);
+bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, std::chrono::milliseconds timeout) {
+    return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, {}, {}, timeout);
+}
+
+std::filesystem::path VulkanDevice::CreateComputeCompileHelperDirectory(std::error_code& error) {
+    const auto base = std::filesystem::temp_directory_path(error);
+    if (error) return {};
+#ifdef _WIN32
+    static std::atomic<std::uint64_t> sequence{0};
+    std::random_device random;
+    const auto prefix = "aps5-compute-helper-" + std::to_string(GetCurrentProcessId()) + "-";
+    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+        const auto candidate = base / (prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + "-" + HexCode((static_cast<std::uint64_t>(random()) << 32u) | random()));
+        if (std::filesystem::create_directory(candidate, error)) return candidate;
+        if (error) return {};
+    }
+    error = std::make_error_code(std::errc::file_exists);
+    return {};
+#else
+    auto pattern = (base / "aps5-compute-helper-XXXXXX").string();
+    if (mkdtemp(pattern.data()) == nullptr) {
+        error = std::error_code(errno, std::generic_category());
+        return {};
+    }
+    return std::filesystem::path(pattern);
+#endif
+}
+
+bool VulkanDevice::PipelineCreationCacheControl() const {
+    return state->pipelineCreationCacheControl;
 }
 
 bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
@@ -3790,11 +3863,15 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
     }
     std::shared_ptr<ComputePipelineObjects> objects;
     std::exception_ptr error;
+    bool cancelled = false;
     try {
         const auto context = graphicsContext();
         const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
         objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
+    } catch (const ComputeHelperCancelled&) {
+        error = std::current_exception();
+        cancelled = true;
     } catch (...) {
         error = std::current_exception();
     }
@@ -3811,6 +3888,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
     }
     if (error != nullptr) {
         building.set_exception(error);
+        if (cancelled) return false;
         std::rethrow_exception(error);
     }
     building.set_value(std::move(objects));
@@ -3966,9 +4044,11 @@ void VulkanDevice::PrepareForReplacement() {
     require(state->recorder != nullptr && Graphics::Recorder::Active() == state->recorder.get(), "device replacement requires its active recorder");
     state->journalReplayPending.store(false, std::memory_order_release);
     if (state->journalReplay != nullptr) {
+        state->computeHelperJournalCancelled.store(true, std::memory_order_release);
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
         state->journalReplay.reset();
+        state->computeHelperJournalCancelled.store(false, std::memory_order_release);
     }
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
@@ -3986,9 +4066,11 @@ void VulkanDevice::PrepareForReplacement() {
 void VulkanDevice::DropGraphicsPipelines() {
     GuestMemory::AssertGpuLockHeld("VulkanDevice::DropGraphicsPipelines");
     if (state->journalReplay != nullptr) {
+        state->computeHelperJournalCancelled.store(true, std::memory_order_release);
         state->journalReplay->Cancel();
         state->journalReplay->Wait();
         state->journalReplay.reset();
+        state->computeHelperJournalCancelled.store(false, std::memory_order_release);
     }
     WaitIdle();
     Graphics::ClearCachedPipelines(state->device);
@@ -7304,7 +7386,10 @@ void VulkanDevice::recordSplitSelect(const Graphics::Context& context, VkCommand
         pipelineInfo.stage.module = module;
         pipelineInfo.stage.pName = "main";
         pipelineInfo.layout = state->splitSelectLayout;
-        const auto created = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &pipelineInfo, nullptr, &state->splitSelectPipeline);
+        const auto created = [&] {
+            const auto pipelineCacheLock = context.LockPipelineCacheForUse();
+            return context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &pipelineInfo, nullptr, &state->splitSelectPipeline);
+        }();
         context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         Graphics::Check(created, "vkCreateComputePipelines split select");
     }
@@ -7854,7 +7939,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const auto createPipelines = state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines");
     bool built = false;
     bool viaHelper = false;
-    if (!state->computeCompileHelper.empty() && !state->compileOnly && !state->probingFloatControls && state->pipelineCreationCacheControl && context.pipelineCache != VK_NULL_HANDLE && state->pipelineCache != nullptr && context.descriptorCache != nullptr && shader.spirv.size() >= state->computeCompileHelperMinWords) {
+    if (!state->computeCompileHelper.empty() && !state->compileOnly && !state->probingFloatControls && state->pipelineCreationCacheControl && (pipelineFlags & VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR) == 0 && context.pipelineCache != VK_NULL_HANDLE && state->pipelineCache != nullptr && context.descriptorCache != nullptr && shader.spirv.size() >= state->computeCompileHelperMinWords) {
         const VkResult probe = TryCreateComputePipeline(state->device, createPipelines, context.pipelineCache, objects->module, objects->layout, pipelineFlags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
         if (probe == VK_SUCCESS) {
             built = true;
@@ -7865,30 +7950,19 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     if (!ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id)) continue;
                     constant.value = static_cast<std::uint32_t>(context.atomicLockTable >> (32u * (constant.id - ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase)));
                 }
-                static std::atomic<std::uint64_t> helperSequence{0};
-                const auto sequence = helperSequence.fetch_add(1, std::memory_order_relaxed);
-#ifdef _WIN32
-                const auto pid = static_cast<std::uint64_t>(GetCurrentProcessId());
-#else
-                const auto pid = static_cast<std::uint64_t>(getpid());
-#endif
+                const auto cancelled = [this, origin] { return origin == ComputeBuildOrigin::JournalReplay && state->computeHelperJournalCancelled.load(std::memory_order_acquire); };
                 std::error_code tempError;
-                const auto tempDir = std::filesystem::temp_directory_path(tempError);
+                const auto tempDir = CreateComputeCompileHelperDirectory(tempError);
                 if (!tempError) {
-                    const auto stem = "aps5-compute-helper-" + std::to_string(pid) + "-" + std::to_string(sequence);
-                    const auto capturePath = tempDir / (stem + ".aps5cp");
-                    const auto cacheOutPath = tempDir / (stem + ".vkcache");
-                    struct TempFiles {
-                        std::filesystem::path captureFile;
-                        std::filesystem::path cacheFile;
-                        std::filesystem::path errorFile;
-                        ~TempFiles() {
+                    struct TempDirectory {
+                        std::filesystem::path path;
+                        ~TempDirectory() {
                             std::error_code ignored;
-                            std::filesystem::remove(captureFile, ignored);
-                            std::filesystem::remove(cacheFile, ignored);
-                            std::filesystem::remove(errorFile, ignored);
+                            std::filesystem::remove_all(path, ignored);
                         }
-                    } tempFiles{capturePath, cacheOutPath, ComputeCompileHelperErrorPath(cacheOutPath)};
+                    } tempDirectory{tempDir};
+                    const auto capturePath = tempDir / "pipeline.aps5cp";
+                    const auto cacheOutPath = tempDir / "pipeline.vkcache";
                     const auto encoded = capture.Encode();
                     std::ofstream captureStream(capturePath, std::ios::binary | std::ios::trunc);
                     captureStream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
@@ -7900,22 +7974,30 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                             const auto need = origin == ComputeBuildOrigin::AtUse ? ComputeHelperSlots::Need::AtUse : origin == ComputeBuildOrigin::Ahead ? ComputeHelperSlots::Need::Ahead : ComputeHelperSlots::Need::Replay;
                             const auto configuredJobs = state->computeCompileHelperJobs;
                             const auto spirvWords = shader.spirv.size();
-                            const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, spirvWords] { return ComputeHelperSlotLimit(configuredJobs, spirvWords); });
+                            const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, spirvWords] { return ComputeHelperSlotLimit(configuredJobs, spirvWords); }, cancelled);
                             auto& helperMemory = ComputeCompileHelperMemory();
                             ComputeHelperMemory::Scope memoryScope(helperMemory, helperMemory.Estimate(spirvWords * sizeof(std::uint32_t)));
                             unsigned runs = 0;
                             char label[96];
                             std::snprintf(label, sizeof(label), "0x%llx (%zu SPIR-V words)", static_cast<unsigned long long>(programAddress), spirvWords);
-                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, [&] { return memoryScope.AwaitRoom(ComputeCompileHelperRetryWait); }, label);
+                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, [&] { return memoryScope.Admit(ComputeCompileHelperRetryWait, cancelled); }, label, {}, cancelled);
                         }
+                        if (!ran && cancelled()) throw ComputeHelperCancelled();
                         if (ran) {
                             std::error_code sizeError;
                             const auto cacheBytes = std::filesystem::file_size(cacheOutPath, sizeError);
                             if (!sizeError && cacheBytes >= 32u && cacheBytes <= MaxReplayPipelineCacheBytes) {
-                                std::vector<std::byte> helperCache(static_cast<std::size_t>(cacheBytes));
-                                std::ifstream cacheStream(cacheOutPath, std::ios::binary);
-                                cacheStream.read(reinterpret_cast<char*>(helperCache.data()), static_cast<std::streamsize>(helperCache.size()));
-                                if (cacheStream) {
+                                std::vector<std::byte> helperCache;
+                                bool read = false;
+                                try {
+                                    helperCache.resize(static_cast<std::size_t>(cacheBytes));
+                                    std::ifstream cacheStream(cacheOutPath, std::ios::binary);
+                                    cacheStream.read(reinterpret_cast<char*>(helperCache.data()), static_cast<std::streamsize>(helperCache.size()));
+                                    read = static_cast<bool>(cacheStream);
+                                } catch (const std::bad_alloc&) {
+                                    std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): the host cannot allocate the helper's %llu-byte pipeline cache; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), static_cast<unsigned long long>(cacheBytes));
+                                }
+                                if (read) {
                                     const auto createCache = state->DeviceFunction<PFN_vkCreatePipelineCache>("vkCreatePipelineCache");
                                     const auto destroyCache = state->DeviceFunction<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache");
                                     VkPipelineCacheCreateInfo cacheInfo{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
@@ -7930,13 +8012,15 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                                             ~DestroyTempCache() { destroy(device, cache, nullptr); }
                                         } destroyTemp{state->device, destroyCache, tempCache};
                                         const VkResult fromHelper = TryCreateComputePipeline(state->device, createPipelines, tempCache, objects->module, objects->layout, pipelineFlags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_EXT, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, nullptr);
-                                        static_cast<void>(state->pipelineCache->MergeCache(tempCache));
                                         if (fromHelper == VK_SUCCESS) {
+                                            static_cast<void>(state->pipelineCache->MergeCache(tempCache));
                                             built = true;
                                             viaHelper = true;
                                             state->computePipelinesCompiledByHelper.fetch_add(1, std::memory_order_relaxed);
-                                        } else if (fromHelper != VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+                                        } else if (fromHelper == VK_ERROR_DEVICE_LOST) {
                                             check(fromHelper, "vkCreateComputePipelines helper");
+                                        } else if (fromHelper != VK_PIPELINE_COMPILE_REQUIRED_EXT) {
+                                            std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): creating the pipeline from the helper's cache returned %d; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), static_cast<int>(fromHelper));
                                         }
                                     }
                                 }

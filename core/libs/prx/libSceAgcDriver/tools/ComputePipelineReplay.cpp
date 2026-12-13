@@ -4,9 +4,15 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -24,13 +30,19 @@ struct Options {
     bool exactSpecialization = false;
 };
 
-Options Parse(int argc, char** argv) {
+std::string OptionText(const std::filesystem::path& argument) {
+    std::string text;
+    for (const auto unit : argument.native()) text.push_back(static_cast<unsigned>(unit) < 0x80u ? static_cast<char>(unit) : '\x7f');
+    return text;
+}
+
+Options Parse(std::span<const std::filesystem::path> arguments) {
     Options result;
-    for (int index = 1; index < argc; ++index) {
-        const std::string_view argument(argv[index]);
+    for (std::size_t index = 1; index < arguments.size(); ++index) {
+        const auto argument = OptionText(arguments[index]);
         const auto value = [&](std::filesystem::path& destination) {
-            if (!destination.empty() || ++index == argc || *argv[index] == '\0') throw std::runtime_error("missing or repeated option: " + std::string(argument));
-            destination = argv[index];
+            if (!destination.empty() || ++index == arguments.size() || arguments[index].empty()) throw std::runtime_error("missing or repeated option: " + argument);
+            destination = arguments[index];
         };
         if (argument == "--cache-in") value(result.cacheIn);
         else if (argument == "--cache-out") value(result.cacheOut);
@@ -40,8 +52,8 @@ Options Parse(int argc, char** argv) {
         else if (argument == "--inspect" && !result.inspect) result.inspect = true;
         else if (argument == "--no-validate" && result.validateSpirv) result.validateSpirv = false;
         else if (argument == "--exact-specialization" && !result.exactSpecialization) result.exactSpecialization = true;
-        else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + std::string(argument));
-        else result.source = argument;
+        else if (argument.starts_with("--") || !result.source.empty()) throw std::runtime_error("unknown or repeated argument: " + argument);
+        else result.source = arguments[index];
     }
     const auto sources = static_cast<int>(!result.source.empty()) + static_cast<int>(result.fixture) + static_cast<int>(!result.fixtureDirectory.empty());
     if (sources != 1) throw std::runtime_error("select a capture file, --fixture, or --write-fixture DIRECTORY");
@@ -137,7 +149,19 @@ std::string Report(const Options& options, const AgcDriver::ComputePipelineCaptu
 }
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+#ifdef _WIN32
+    int wideCount = 0;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &wideCount);
+    if (wide == nullptr) {
+        std::cerr << "compute pipeline replay: cannot read the command line\n";
+        return 1;
+    }
+    const std::vector<std::filesystem::path> arguments(wide, wide + wideCount);
+    LocalFree(wide);
+#else
+    const std::vector<std::filesystem::path> arguments(argv, argv + argc);
+#endif
+    if (arguments.size() == 2 && OptionText(arguments[1]) == "--help") {
         std::cout << "agc_compute_pipeline_replay CAPTURE|--fixture [--cache-in FILE] [--cache-out FILE] [--output FILE] [--inspect] [--no-validate] [--exact-specialization]\n"
                      "agc_compute_pipeline_replay --write-fixture DIRECTORY\n"
                      "--inspect requires APS5_PIPELINE_STATS=1, prints executable counters to stderr and omits benchmark timings.\n"
@@ -145,7 +169,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     try {
-        const auto options = Parse(argc, argv);
+        const auto options = Parse(arguments);
         if (!options.fixtureDirectory.empty()) {
             std::cout << AgcDriver::ComputePipelineFixture().Write(options.fixtureDirectory).string() << '\n';
             return 0;
