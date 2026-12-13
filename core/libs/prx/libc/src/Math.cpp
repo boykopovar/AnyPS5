@@ -1779,7 +1779,6 @@ double APS5_VABI exp_nid_postfix(double x) {
     static constexpr double halF[2] = {0.5, -0.5};
     static constexpr double ln2HI[2] = {6.93147180369123816490e-01, -6.93147180369123816490e-01};
     static constexpr double ln2LO[2] = {1.90821492927058770002e-10, -1.90821492927058770002e-10};
-    static volatile double huge = 1.0e+300;
     static volatile double twom1000 = 9.33263618503218878990e-302;
     const double invln2 = 1.44269504088896338700e+00;
     const double P1 = 1.66666666666666019037e-01;
@@ -1802,13 +1801,11 @@ double APS5_VABI exp_nid_postfix(double x) {
             return xsb == 0 ? x : 0.0;
         }
         if (x > 7.09782712893383973096e+02) {
-            errno = ERANGE;
-            volatile double overflow = huge * huge;
-            (void)overflow;
+            _Feraise_nid_postfix(0x08);
             return std::numeric_limits<double>::infinity();
         }
         if (x < -7.45133219101941108420e+02) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x10);
             return twom1000 * twom1000;
         }
     }
@@ -2412,6 +2409,13 @@ double APS5_VABI erf_nid_postfix(double x) {
     return hx >= 0 ? 1.0 - r / magnitude : r / magnitude - 1.0;
 }
 
+static double ErfcSaturated() {
+    const volatile double tiny = 1.0e-300;
+    const volatile double rounded = 2.0 - tiny;
+    static_cast<void>(rounded);
+    return 2.0;
+}
+
 double APS5_VABI erfc_nid_postfix(double x) {
     const double erx = 8.45062911510467529297e-01;
     const std::int32_t hx = static_cast<std::int32_t>(std::bit_cast<std::uint64_t>(x) >> 32);
@@ -2442,10 +2446,7 @@ double APS5_VABI erfc_nid_postfix(double x) {
         if (hx > 0) return 0.0;
         return 2.0;
     }
-    if (hx < 0 && ix >= 0x40180000) {
-        std::feraiseexcept(FE_INEXACT);
-        return 2.0;
-    }
+    if (hx < 0 && ix >= 0x40180000) return ErfcSaturated();
     const double magnitude = std::fabs(x);
     const double r = ErfTail(magnitude, ix < 0x4006db6d);
     return hx > 0 ? r / magnitude : 2.0 - r / magnitude;
@@ -3893,7 +3894,7 @@ double APS5_VABI sinh_nid_postfix(double x) {
         const double t = h * w;
         return t * w;
     }
-    errno = ERANGE;
+    _Feraise_nid_postfix(0x08);
     return x * shuge;
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_cosh.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_cosh.c */
@@ -3908,7 +3909,6 @@ double APS5_VABI sinh_nid_postfix(double x) {
  * ====================================================
  */
 double APS5_VABI cosh_nid_postfix(double x) {
-    static volatile double huge = 1.0e+300;
     const std::uint32_t ix = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(x) >> 32) & 0x7fffffffu;
     if (ix >= 0x7ff00000u) return x * x;
     const double absolute = std::fabs(x);
@@ -3923,18 +3923,13 @@ double APS5_VABI cosh_nid_postfix(double x) {
         return 0.5 * t + 0.5 / t;
     }
     if (ix < 0x40862e42u) return 0.5 * exp_nid_postfix(absolute);
-    double result;
     const std::uint32_t lx = static_cast<std::uint32_t>(std::bit_cast<std::uint64_t>(x));
     if (ix < 0x408633ceu || (ix == 0x408633ceu && lx <= 0x8fb9f87du)) {
         const double w = exp_nid_postfix(0.5 * absolute);
-        result = 0.5 * w * w;
-    } else {
-        volatile double overflow = huge * huge;
-        (void)overflow;
-        result = std::numeric_limits<double>::infinity();
+        return 0.5 * w * w;
     }
-    if (std::isinf(result)) errno = ERANGE;
-    return result;
+    _Feraise_nid_postfix(0x08);
+    return std::numeric_limits<double>::infinity();
 }
 float APS5_VABI coshf_nid_postfix(float x) {
     const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
@@ -4876,14 +4871,13 @@ float APS5_VABI erff_nid_postfix(float x) {
 
 float APS5_VABI erfcf_nid_postfix(float x) {
     constexpr float erx = 8.4506291151e-01f;
-    constexpr float tiny = 1e-30f;
     const std::int32_t hx = std::bit_cast<std::int32_t>(x);
     const std::int32_t ix = hx & 0x7fffffff;
     if (ix >= 0x7f800000) {
         return static_cast<float>((static_cast<std::uint32_t>(hx) >> 31) << 1) + 1.0f / x;
     }
     if (ix < 0x3f580000) {
-        if (ix < 0x23800000) {
+        if (ix < 0x24800000) {
             return 1.0f - x;
         }
         const float y = ErffSmallRatio(x * x);
@@ -4901,12 +4895,8 @@ float APS5_VABI erfcf_nid_postfix(float x) {
         }
         return 1.0f + (erx + ratio);
     }
-    if (ix >= 0x41e00000) {
-        return hx > 0 ? tiny * tiny : 2.0f - tiny;
-    }
-    if (hx < 0 && ix >= 0x40c00000) {
-        return 2.0f - tiny;
-    }
+    if (ix >= 0x41e00000) return hx > 0 ? 0.0f : 2.0f;
+    if (hx < 0 && ix >= 0x40c00000) return static_cast<float>(ErfcSaturated());
     const float magnitude = std::fabs(x);
     const float r = ErffTail(magnitude, ix < 0x4036db6d);
     return hx > 0 ? r / magnitude : 2.0f - r / magnitude;
