@@ -3,6 +3,7 @@
 #include <array>
 #include <cerrno>
 #include <cstdint>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -52,8 +53,16 @@ struct Request {
 std::mutex tusMutex;
 std::unordered_set<int> titleContexts;
 std::unordered_map<int, Request> requests;
-int nextTitleContext = 1;
-int nextRequest = 1;
+int nextObjectId = 1;
+
+int AllocateObjectId() {
+    while (titleContexts.contains(nextObjectId) || requests.contains(nextObjectId)) {
+        nextObjectId = nextObjectId == std::numeric_limits<int>::max() ? 1 : nextObjectId + 1;
+    }
+    const int id = nextObjectId;
+    nextObjectId = nextObjectId == std::numeric_limits<int>::max() ? 1 : nextObjectId + 1;
+    return id;
+}
 
 bool AreSlotsValid(const std::int32_t* slotIds, int arrayLen) {
     if (arrayLen <= 0) return true;
@@ -172,7 +181,7 @@ constexpr std::uint32_t INVALID_SERVICE_LABEL = 0xFFFFFFFF;
 int CreateTitleContext() {
     std::lock_guard lock(tusMutex);
     if (titleContexts.size() >= MAX_TITLE_CONTEXTS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS;
-    const int contextId = nextTitleContext++;
+    const int contextId = AllocateObjectId();
     titleContexts.insert(contextId);
     return contextId;
 }
@@ -190,7 +199,7 @@ int APS5_VABI sceNpTusCreateRequest(int titleCtxId) {
     std::lock_guard lock(tusMutex);
     if (!titleContexts.contains(titleCtxId)) return SCE_NP_COMMUNITY_ERROR_INVALID_ID;
     if (requests.size() >= MAX_REQUESTS) return SCE_NP_COMMUNITY_ERROR_TOO_MANY_OBJECTS;
-    const int reqId = nextRequest++;
+    const int reqId = AllocateObjectId();
     requests.emplace(reqId, Request{titleCtxId});
     return reqId;
 }

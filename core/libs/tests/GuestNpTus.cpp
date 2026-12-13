@@ -22,6 +22,34 @@ static void RequireFinished(int reqId, int expected) {
     Require(sceNpTusPollAsync(reqId, &result) == 0 && result == expected);
 }
 
+static void CheckDisjointContextAndRequestIds() {
+    const int ctx1 = sceNpTusCreateNpTitleCtxA(0, 1);
+    const int ctx2 = sceNpTusCreateNpTitleCtxA(0, 1);
+    Require(ctx1 > 0 && ctx2 > 0 && ctx1 != ctx2);
+    const int req = sceNpTusCreateRequest(ctx2);
+    Require(req > 0 && ctx1 != req && ctx2 != req);
+
+    Require(sceNpTusDeleteNpTitleCtx(ctx1) == 0);
+    Require(sceNpTusSetTimeout(ctx1, 0, 0, 0, 0, 0) == INVALID_ID);
+    Require(sceNpTusChangeModeForOtherSaveDataOwners(ctx1, 0) == INVALID_ID);
+    Require(sceNpTusSetTimeout(req, 0, 0, 0, 0, 0) == 0);
+    Require(sceNpTusChangeModeForOtherSaveDataOwners(req, 0) == 0);
+
+    Require(sceNpTusDeleteRequest(req) == 0);
+    Require(sceNpTusSetTimeout(req, 0, 0, 0, 0, 0) == INVALID_ID);
+    Require(sceNpTusChangeModeForOtherSaveDataOwners(req, 0) == INVALID_ID);
+    Require(sceNpTusSetTimeout(ctx2, 0, 0, 0, 0, 0) == 0);
+    Require(sceNpTusChangeModeForOtherSaveDataOwners(ctx2, 0) == 0);
+
+    const int req2 = sceNpTusCreateRequest(ctx2);
+    Require(req2 > 0 && req2 != ctx2);
+    Require(sceNpTusDeleteRequest(req2) == 0);
+    Require(sceNpTusSetTimeout(req2, 0, 0, 0, 0, 0) == INVALID_ID);
+    Require(sceNpTusChangeModeForOtherSaveDataOwners(req2, 0) == INVALID_ID);
+
+    Require(sceNpTusDeleteNpTitleCtx(ctx2) == 0);
+}
+
 static void CheckTssTitleContexts() {
     const int shared = sceNpTssCreateNpTitleCtxA(0, 1);
     Require(shared > 0);
@@ -273,6 +301,7 @@ static void CheckRequestSettings() {
 }
 
 int main() {
+    CheckDisjointContextAndRequestIds();
     CheckMultiSlotVariables();
 
     const int context = sceNpTusCreateNpTitleCtxA(0, 1);
