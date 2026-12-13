@@ -51,18 +51,20 @@ struct ThreadValues {
             for (int key = 0; key < MAX_KEYS; ++key) {
                 const ThreadValue entry = values[key];
                 if (!entry.value) continue;
-                GuestKeyDestructor destructor;
+                bool active = false;
+                GuestKeyDestructor destructor = nullptr;
                 {
                     std::lock_guard lock(g_keyLock);
-                    destructor = g_keys[key].sequence.load(std::memory_order_relaxed) == entry.sequence ? g_keys[key].destructor : nullptr;
+                    active = g_keys[key].sequence.load(std::memory_order_relaxed) == entry.sequence;
+                    if (active) destructor = g_keys[key].destructor;
                 }
-                values[key] = {};
+                if (!active || destructor) values[key] = {};
                 if (destructor) {
                     destructor(entry.value);
                     called = true;
                 }
             }
-            if (!called) return;
+            if (!called) break;
         }
         values = {};
     }
