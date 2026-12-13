@@ -176,7 +176,14 @@ void CheckClassic() {
     REQUIRE(Equal(classic, classic));
     for (GuestLocale::LibcxxLocaleId* id : classicIds) {
         REQUIRE(HasFacet(classic, *id));
-        RequireUnprovided(classic, *id);
+        if (id == &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix) {
+            const auto* const facet = UseFacet(classic, *id);
+            REQUIRE(facet != nullptr);
+            const auto* const type = reinterpret_cast<const void* const*>(facet->vtable)[-1];
+            REQUIRE(type == &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix);
+        } else {
+            RequireUnprovided(classic, *id);
+        }
     }
     REQUIRE(!HasFacet(classic, guestFacetId));
     RequireBadCast(classic, guestFacetId);

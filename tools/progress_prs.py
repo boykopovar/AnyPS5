@@ -1,4 +1,5 @@
 import argparse
+import heapq
 import json
 import os
 import subprocess
@@ -100,9 +101,15 @@ def dependency_order(pull_requests, root, base_sha, repo):
                 break
             dependencies[number].discard(dependency)
     pending = set(pull_requests) - excluded.keys()
+    dependents = {number: [] for number in pending}
+    for number in pending:
+        dependencies[number].intersection_update(pending)
+        for required in dependencies[number]:
+            dependents[required].append(number)
+    ready = [number for number in pending if not dependencies[number]]
+    heapq.heapify(ready)
     order = []
     while pending:
-        ready = sorted(number for number in pending if dependencies[number] <= (set(order) | excluded.keys()))
         if not ready:
             cycles = set()
             for start in pending:
@@ -119,11 +126,18 @@ def dependency_order(pull_requests, root, base_sha, repo):
                     reachable.extend(dependencies[number] & pending)
             for number in cycles:
                 excluded[number] = "dependency_cycle"
-            pending -= cycles
-            continue
-        number = ready[0]
-        pending.remove(number)
-        order.append(number)
+            completed = cycles
+        else:
+            number = heapq.heappop(ready)
+            order.append(number)
+            completed = {number}
+        pending.difference_update(completed)
+        for number in completed:
+            for dependent in dependents[number]:
+                if dependent in pending:
+                    dependencies[dependent].remove(number)
+                    if not dependencies[dependent]:
+                        heapq.heappush(ready, dependent)
     return order, excluded
 
 
@@ -204,6 +218,8 @@ def main(argv=None):
     parser.add_argument("--root", type=Path, default=ROOT, help="Git checkout used for fetching and scanning")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
+    if args.output.is_dir():
+        parser.error(f"--output must be a file, not a directory: {args.output}")
     result = estimate(args.repo, args.root)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

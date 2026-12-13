@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -47,14 +48,17 @@ void* CipherIdPointer(std::uint64_t id) {
     return reinterpret_cast<void*>(static_cast<std::uintptr_t>(id));
 }
 
-std::string ReadGuestText(const char* text, const char* caller) {
+bool ReadGuestText(const char* text, std::string& copied, const char* caller) {
     const int savedErrno = errno;
-    std::string copied;
-    int error = CopyGuestString_nid_no_patch(text, 65536, copied);
-    if (error == 63) error = CopyGuestString_nid_no_patch(text, 1u << 20, copied);
+    std::size_t limit = 65536;
+    int error = CopyGuestString_nid_no_patch(text, limit, copied);
+    while (error == 63 && limit <= std::numeric_limits<std::size_t>::max() / 2) {
+        limit *= 2;
+        error = CopyGuestString_nid_no_patch(text, limit, copied);
+    }
     errno = savedErrno;
-    if (error != 0) NotImplemented_nid_no_patch(caller);
-    return copied;
+    if (error == 14) GuestFault_nid_no_patch(caller);
+    return error == 0;
 }
 
 LibreSsl3SslCtx ValidateWritableContext(LibreSsl3SslCtx* context, const char* caller) {
@@ -66,7 +70,7 @@ LibreSsl3SslCtx ValidateWritableContext(LibreSsl3SslCtx* context, const char* ca
         valid = write.Open() && GuestWritable_nid_no_patch(&context->cipherListTls13, sizeof(context->cipherListTls13));
     }
     errno = savedErrno;
-    if (!valid) NotImplemented_nid_no_patch(caller);
+    if (!valid) GuestFault_nid_no_patch(caller);
     return copy;
 }
 
@@ -76,7 +80,7 @@ void WriteCipherList(LibreSsl3SslCtx* context, LibreSslStack* stack, const char*
     errno = savedErrno;
     if (!written) {
         sk_free_nid_postfix(stack);
-        NotImplemented_nid_no_patch(caller);
+        GuestFault_nid_no_patch(caller);
     }
 }
 
@@ -84,8 +88,8 @@ void WriteCipherList(LibreSsl3SslCtx* context, LibreSslStack* stack, const char*
 
 extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* context, const char* ciphersuites) {
     if (!context || !ciphersuites) return 0;
-    const LibreSsl3SslCtx guestContext = ValidateWritableContext(context, __func__);
-    const std::string guestText = ReadGuestText(ciphersuites, __func__);
+    std::string guestText;
+    if (!ReadGuestText(ciphersuites, guestText, __func__)) return NoMatch(nullptr);
     auto* const stack = sk_new_nid_postfix(nullptr);
     if (!stack) return NoMatch(nullptr);
     if (!guestText.empty()) {
@@ -98,6 +102,13 @@ extern "C" int APS5_VABI SSL_CTX_set_ciphersuites_nid_postfix(LibreSsl3SslCtx* c
             if (separator == std::string_view::npos) break;
             remaining.remove_prefix(separator + 1);
         }
+    }
+    LibreSsl3SslCtx guestContext{};
+    try {
+        guestContext = ValidateWritableContext(context, __func__);
+    } catch (...) {
+        sk_free_nid_postfix(stack);
+        throw;
     }
     WriteCipherList(context, stack, __func__);
     sk_free_nid_postfix(static_cast<LibreSslStack*>(guestContext.cipherListTls13));

@@ -204,7 +204,7 @@ int main() {
         struct MacCase {
             std::uint32_t opcode;
             Variant variant;
-            std::array<std::uint32_t, std::size(macRows)> expected;
+            std::array<std::uint32_t, sizeof(macRows) / sizeof(macRows[0])> expected;
         };
         constexpr MacCase macCases[] = {
             {0x11fu, {"v_mac_f32 abs", 4u, 0u, nullptr, nullptr},

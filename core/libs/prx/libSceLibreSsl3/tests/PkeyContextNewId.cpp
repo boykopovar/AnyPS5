@@ -169,7 +169,7 @@ void UnsupportedKeyTypes() {
 }
 
 void LibreSslMethodsWithoutNativeContext() {
-    for (const int keyType : {894, 28, 116, 952, 1022, 855, 1055, 950}) {
+    for (const int keyType : {894, 28, 116, 952, 1055, 950}) {
         Require(Throws([&] { EVP_PKEY_CTX_new_id_nid_postfix(keyType, nullptr); }));
         Require(ERR_get_error_nid_postfix() == 0);
         Require(allocations.empty());

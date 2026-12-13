@@ -46,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -58,6 +58,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , functionSymbolRoots(functionSymbolRoots)
     , lazyBinding(lazyBinding)
     , knownDataTables(std::move(dataTables))
+    , preserveExecutablePreinit(preserveExecutablePreinit)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -82,7 +83,8 @@ std::string RelinkerPipeline::relocationTypeName(std::uint32_t type) {
 }
 
 RelinkResult RelinkerPipeline::Relink() {
-    const auto inputType = elfReader->ReadHeader().Type;
+    const ElfHeader elfHeader = elfReader->ReadHeader();
+    const auto inputType = elfHeader.Type;
     if (inputType == kEtRel)
         throw RelinkerException("ET_REL relocatable inputs are not supported");
     if (inputType == kEtNone)
@@ -193,6 +195,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_PREINIT_ARRAY: name = "DT_PREINIT_ARRAY"; break;
+        case DT_PREINIT_ARRAYSZ: name = "DT_PREINIT_ARRAYSZ"; break;
         }
         std::optional<std::uint64_t> value;
         for (const auto& t : dynTags) {
@@ -311,6 +315,8 @@ RelinkResult RelinkerPipeline::Relink() {
     const std::optional<ByteCount> dynSymTabSize = hasTag(DT_OS_SYMTABSZ)
         ? std::optional<ByteCount>(getTagValue(DT_OS_SYMTABSZ)) : std::nullopt;
     std::optional<ByteCount> dynSymTabBound = dynSymTabSize;
+    std::optional<std::uint32_t> emptyGnuHashFirstSymbol;
+    std::optional<ByteCount> maxInferredSymTabBytes;
     if (hasSceDynlibData && hasTag(DT_OS_SYMTAB)) {
         if (dynSymTabOffset < sceTableBase || dynSymTabOffset - sceTableBase > sceTableSize)
             throw RelinkerException("Dynamic symbol table is outside PT_SCE_DYNLIBDATA", dynSymTabOffset);
@@ -319,6 +325,25 @@ RelinkResult RelinkerPipeline::Relink() {
             dynSymTabBound = sceSymTabSize;
     }
     if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
+        struct MappedSpan {
+            FileByteOffset offset;
+            ByteCount available;
+        };
+        const auto mappedSpanFor = [&](const VirtualAddress address) -> MappedSpan {
+            for (const auto& ph : programHeaders) {
+                if (ph.Type != PT_LOAD || address < ph.MappedAddress || address - ph.MappedAddress >= ph.FileSize)
+                    continue;
+                const auto relative = address - ph.MappedAddress;
+                if (relative > std::numeric_limits<FileByteOffset>::max() - ph.Offset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", address);
+                const auto offset = ph.Offset + relative;
+                const auto available = ph.FileSize - relative;
+                if (offset > raw.size() || available > raw.size() - offset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", offset);
+                return {offset, available};
+            }
+            throw RelinkerException("Dynamic symbol table: unmapped address", address);
+        };
         const auto readHashWord = [&](const FileByteOffset offset) {
             if (offset > raw.size() || raw.size() - offset < 4)
                 throw RelinkerException("Dynamic symbol table: unmapped address", offset);
@@ -326,38 +351,94 @@ RelinkResult RelinkerPipeline::Relink() {
             std::memcpy(&word, raw.data() + offset, sizeof(word));
             return word;
         };
+        const auto computeMaxSymTabBytes = [&]() -> ByteCount {
+            if (hasTag(DT_SYMTAB)) {
+                const auto symSpan = mappedSpanFor(getTagValue(DT_SYMTAB));
+                if (symSpan.offset != dynSymTabOffset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+                return symSpan.available;
+            }
+            if (dynSymTabOffset > raw.size())
+                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+            return raw.size() - dynSymTabOffset;
+        };
         std::uint64_t symbolCount = 0;
         if (hasTag(DT_HASH)) {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_HASH));
-            const auto bucketCount = readHashWord(table);
-            symbolCount = readHashWord(table + 4);
-            if (bucketCount == 0 || symbolCount == 0)
-                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", table);
+            const VirtualAddress hashAddress = getTagValue(DT_HASH);
+            const auto hashSpan = mappedSpanFor(hashAddress);
+            if (hashSpan.available < 8)
+                throw RelinkerException("Dynamic symbol table: unmapped address", hashAddress);
+            const auto bucketCount = readHashWord(hashSpan.offset);
+            const auto chainCount = readHashWord(hashSpan.offset + 4);
+            if (bucketCount == 0 || chainCount == 0)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", hashAddress);
+            const std::uint64_t hashSize = 8 + static_cast<std::uint64_t>(bucketCount) * 4 + static_cast<std::uint64_t>(chainCount) * 4;
+            if (hashSize > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", hashAddress);
+            if (hashSize > hashSpan.available)
+                throw RelinkerException("Dynamic symbol table: unmapped address", hashAddress);
+            for (std::uint64_t index = 0; index < bucketCount; ++index) {
+                const auto bucket = readHashWord(hashSpan.offset + 8 + index * 4);
+                if (bucket >= chainCount)
+                    throw RelinkerException("Dynamic symbol table: invalid SysV hash bucket index", hashAddress);
+            }
+            for (std::uint64_t index = 0; index < chainCount; ++index) {
+                const auto chain = readHashWord(hashSpan.offset + 8 + static_cast<std::uint64_t>(bucketCount) * 4 + index * 4);
+                if (chain >= chainCount)
+                    throw RelinkerException("Dynamic symbol table: invalid SysV hash chain index", hashAddress);
+            }
+            symbolCount = chainCount;
         } else {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_GNU_HASH));
-            const auto bucketCount = readHashWord(table);
-            const auto firstSymbol = readHashWord(table + 4);
-            const auto bloomCount = readHashWord(table + 8);
+            const VirtualAddress hashAddress = getTagValue(DT_GNU_HASH);
+            const auto hashSpan = mappedSpanFor(hashAddress);
+            if (hashSpan.available < 16)
+                throw RelinkerException("Dynamic symbol table: unmapped address", hashAddress);
+            const auto bucketCount = readHashWord(hashSpan.offset);
+            const auto firstSymbol = readHashWord(hashSpan.offset + 4);
+            const auto bloomCount = readHashWord(hashSpan.offset + 8);
             if (bucketCount == 0 || bloomCount == 0 || firstSymbol == 0)
-                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", table);
-            const std::uint64_t buckets = table + 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", hashAddress);
+            const std::uint64_t bucketOffset = 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+            const std::uint64_t chainOffset = bucketOffset + static_cast<std::uint64_t>(bucketCount) * 4;
+            if (chainOffset > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", hashAddress);
+            if (chainOffset > hashSpan.available)
+                throw RelinkerException("Dynamic symbol table: unmapped address", hashAddress);
             std::uint64_t lastBucket = 0;
             for (std::uint64_t index = 0; index < bucketCount; ++index) {
-                const auto bucket = readHashWord(buckets + index * 4);
+                const auto bucket = readHashWord(hashSpan.offset + bucketOffset + index * 4);
                 if (bucket != 0 && bucket < firstSymbol)
-                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", table);
+                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", hashAddress);
                 lastBucket = std::max<std::uint64_t>(lastBucket, bucket);
             }
-            symbolCount = firstSymbol;
             if (lastBucket != 0) {
-                const std::uint64_t chains = buckets + static_cast<std::uint64_t>(bucketCount) * 4;
                 symbolCount = lastBucket;
-                while ((readHashWord(chains + (symbolCount - firstSymbol) * 4) & 1) == 0)
+                for (;;) {
+                    if (symbolCount - firstSymbol > (std::numeric_limits<std::uint64_t>::max() - chainOffset) / 4)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    const std::uint64_t offset = chainOffset + (symbolCount - firstSymbol) * 4;
+                    if (offset > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    if (offset > hashSpan.available || hashSpan.available - offset < 4)
+                        throw RelinkerException("Dynamic symbol table: unmapped address", hashAddress + offset);
+                    const auto chain = readHashWord(hashSpan.offset + offset);
                     ++symbolCount;
-                ++symbolCount;
+                    if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > raw.size() / symEntSize)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    if ((chain & 1) != 0)
+                        break;
+                }
+            } else {
+                symbolCount = firstSymbol;
+                emptyGnuHashFirstSymbol = firstSymbol;
             }
         }
+        const ByteCount maxSymTabBytes = computeMaxSymTabBytes();
+        if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > maxSymTabBytes / symEntSize)
+            throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
         dynSymTabBound = symbolCount * symEntSize;
+        if (emptyGnuHashFirstSymbol)
+            maxInferredSymTabBytes = maxSymTabBytes;
     }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
 
@@ -418,12 +499,61 @@ RelinkResult RelinkerPipeline::Relink() {
         return relaOff + off;
     };
 
+    bool triedDynsymSectionFallback = false;
+    auto expandDynSymTabBoundFromDynsymSection = [&]() {
+        if (triedDynsymSectionFallback || !emptyGnuHashFirstSymbol || !maxInferredSymTabBytes)
+            return;
+        triedDynsymSectionFallback = true;
+        const FileByteOffset shoff = elfHeader.SectionHeaderOffset;
+        if (shoff == 0 || elfHeader.SectionHeaderEntrySize != kShdrEntrySize)
+            return;
+        std::uint64_t sectionCount = elfHeader.SectionHeaderCount;
+        if (sectionCount == 0) {
+            if (shoff > raw.size() || raw.size() - shoff < kShdrEntrySize)
+                return;
+            std::memcpy(&sectionCount, raw.data() + shoff + kShdrSizeOffset, sizeof(sectionCount));
+        }
+        if (sectionCount <= 1 || sectionCount > raw.size() / kShdrEntrySize)
+            return;
+        const ByteCount tableSize = sectionCount * kShdrEntrySize;
+        if (shoff > raw.size() || tableSize > raw.size() - shoff)
+            return;
+        for (std::uint64_t i = 1; i < sectionCount; ++i) {
+            const FileByteOffset entryOff = shoff + i * kShdrEntrySize;
+            std::uint32_t shType = 0;
+            std::memcpy(&shType, raw.data() + entryOff + kShdrTypeOffset, sizeof(shType));
+            if (shType != SHT_DYNSYM)
+                continue;
+            std::uint64_t shOffset = 0;
+            std::memcpy(&shOffset, raw.data() + entryOff + kShdrFileOffsetOffset, sizeof(shOffset));
+            if (shOffset != dynSymTabOffset)
+                continue;
+            std::uint64_t shEntSize = 0;
+            std::memcpy(&shEntSize, raw.data() + entryOff + kShdrEntSizeOffset, sizeof(shEntSize));
+            if (shEntSize != symEntSize)
+                throw RelinkerException("Invalid symbol table entry size", entryOff + kShdrEntSizeOffset);
+            std::uint64_t shSize = 0;
+            std::memcpy(&shSize, raw.data() + entryOff + kShdrSizeOffset, sizeof(shSize));
+            if (shSize % symEntSize != 0 || shSize / symEntSize < *emptyGnuHashFirstSymbol)
+                throw RelinkerException("Invalid dynamic symbol count", dynSymTabOffset);
+            const std::uint64_t count = shSize / symEntSize;
+            if (count > std::numeric_limits<std::uint32_t>::max() || count > *maxInferredSymTabBytes / symEntSize)
+                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+            dynSymTabBound = count * symEntSize;
+            return;
+        }
+    };
+
     auto symbolEntryPos = [&](const std::uint32_t symIdx) -> FileByteOffset {
         const ByteCount off = static_cast<ByteCount>(symIdx) * symEntSize;
         const FileByteOffset symOff = dynSymTabOffset + off;
-        if (symOff < dynSymTabOffset || symOff > raw.size() || raw.size() - symOff < symEntSize
-            || (dynSymTabBound && (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)))
+        if (symOff < dynSymTabOffset || symOff > raw.size() || raw.size() - symOff < symEntSize)
             throw RelinkerException("Symbol table entry out of bounds", symOff);
+        if (dynSymTabBound && (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)) {
+            expandDynSymTabBoundFromDynsymSection();
+            if (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)
+                throw RelinkerException("Symbol table entry out of bounds", symOff);
+        }
         if (symIdx == 0 && std::any_of(raw.begin() + static_cast<std::ptrdiff_t>(symOff), raw.begin() + static_cast<std::ptrdiff_t>(symOff + symEntSize),
                                        [](const std::uint8_t byte) { return byte != 0; }))
             throw RelinkerException("Dynamic symbol table entry 0 is not a null symbol entry", symOff);
@@ -452,8 +582,15 @@ RelinkResult RelinkerPipeline::Relink() {
         const auto type = raw[symOff + 4] & 15;
         if (section == SHN_UNDEF && type != STT_TLS)
             throw RelinkerException("TLS relocation names an undefined symbol that is not STT_TLS", pos);
-        if (section == SHN_UNDEF)
-            return std::nullopt;
+        if (section == SHN_UNDEF) {
+            if ((raw[symOff + 4] >> 4) != STB_LOCAL || (raw[symOff + 5] & 3) != 0) return std::nullopt;
+            std::uint32_t nameOff = 0;
+            std::uint64_t value = 0;
+            std::memcpy(&nameOff, raw.data() + symOff, sizeof(nameOff));
+            std::memcpy(&value, raw.data() + symOff + 8, sizeof(value));
+            if (value != 0 || !readCStr(nameOff).empty()) return std::nullopt;
+            return std::uint64_t{};
+        }
         if (type != STT_TLS)
             throw RelinkerException("TLS relocation names a defined symbol that is not STT_TLS", pos);
         if (section >= SHN_LORESERVE)
@@ -878,6 +1015,18 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
+    if (preserveExecutablePreinit && inputType == ET_DYN
+        && (elfHeader.OsAbi == ELFOSABI_NONE || elfHeader.OsAbi == ELFOSABI_GNU)
+        && !hasSceDynlibData) {
+        const bool hasPreinitAddress = hasTag(DT_PREINIT_ARRAY);
+        const bool hasPreinitSize = hasTag(DT_PREINIT_ARRAYSZ);
+        const auto size = hasPreinitSize ? getTagValue(DT_PREINIT_ARRAYSZ) : 0;
+        if (size != 0) {
+            if (!hasPreinitAddress)
+                throw RelinkerException("Nonzero DT_PREINIT_ARRAYSZ requires DT_PREINIT_ARRAY");
+            dynSection.PreinitArray = Domain::ExecutablePreinitArray{getTagValue(DT_PREINIT_ARRAY), size};
+        }
+    }
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
         if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
@@ -1040,10 +1189,17 @@ RelinkResult RelinkerPipeline::Relink() {
         entries.push_back(std::move(entry));
     }
 
+    std::vector<CallSiteTargetRange> callSiteTargets;
+    callSiteTargets.reserve(entries.size());
+    for (const auto& entry : entries)
+        callSiteTargets.push_back({entry.TargetOffset, 8});
+
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         const auto& segmentVAddr = std::get<1>(executableSegments[index]);
-        for (auto& entry : entries) {
-            auto segmentSites = callSiteResolver->ResolveCallSites(scanSegments[index], segmentVAddr, entry.TargetOffset, 8, segmentUnwindRanges[index]);
+        auto batchSites = callSiteResolver->ResolveCallSitesBatch(scanSegments[index], segmentVAddr, callSiteTargets, segmentUnwindRanges[index]);
+        for (std::size_t entryIndex = 0; entryIndex < entries.size(); ++entryIndex) {
+            auto& segmentSites = batchSites[entryIndex];
+            auto& entry = entries[entryIndex];
             entry.CallSites.insert(entry.CallSites.end(), segmentSites.begin(), segmentSites.end());
             entry.CallSitesResolved = !entry.CallSites.empty();
         }

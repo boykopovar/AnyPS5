@@ -580,6 +580,8 @@ def annotate(module_path, prefix, namer):
     source = Path(module_path)
     outputs = [Path(prefix + suffix) for suffix in (".imports.txt", ".exports.txt", ".asm")]
     for index, output in enumerate(outputs):
+        if output.is_dir():
+            raise ModuleError(f"annotation output must be a file: {output}")
         if same_file(output, source):
             raise ModuleError(f"annotation output must be separate from the input module: {output}")
         if any(same_file(output, previous) for previous in outputs[:index]):
