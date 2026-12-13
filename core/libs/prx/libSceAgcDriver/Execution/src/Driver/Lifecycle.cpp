@@ -397,12 +397,20 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
 }
 
 bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    return WaitSubmissionPacedFor(timeout, false);
+}
+
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     const auto paced = [&] {
         if (failure != nullptr || stopping) return true;
-        return submissionPaced();
+        if (submissionPaced()) return true;
+        if (!allowGraphicsLabelWait) return false;
+        const auto& graphicsWait = awaitedSlots[0];
+        const auto fields = blockedOn(graphicsWait, 0);
+        return fields && (fields->shape >> 32u) == 4 && parkedOnTitle() && awaitedUnchanged(graphicsWait, *fields);
     };
     ++idleWaiters;
     bool done = paced();
