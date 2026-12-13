@@ -112,8 +112,11 @@ VKAPI_ATTR VkResult VKAPI_CALL bindImageMemory(VkDevice, VkImage, VkDeviceMemory
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* view) {
+std::map<VkImageView, VkImage> viewedImages;
+
+VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
     *view = newHandle<VkImageView>();
+    viewedImages[*view] = info->image;
     return VK_SUCCESS;
 }
 
@@ -472,11 +475,45 @@ void TestCopiedHtileProvesNoClear(const Context& context) {
     clearedImages.clear();
     DepthSurfaceView(context, target);
     Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "clear words that a copy wrote into an HTILE must not fast-clear its depth surface");
+    const auto sampled = lookup(context, {target.address, FormatR32Float, extent.width, extent.height});
+    Require(sampled != nullptr && viewedImages.contains(sampled->View()) && viewedImages.at(sampled->View()) == image, "the pending depth fixture needs the attachment's own sampled image");
     NoteHtileDepthClear(htile, bytes);
+    std::array<DepthResultsQuery, 2> queries{{
+        {target.address, target.address + 4u, sampled.get()},
+        {target.address + 0x1000000u, target.address + 0x1000004u, sampled.get()},
+    }};
+    DepthSurfacesPendingResultsOverlap(queries);
+    Require(queries[0].over && !queries[1].over, "a pending HTILE clear did not protect its own sampled depth range");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     clearedImages.clear();
     DepthSurfaceView(context, target);
     Require(std::ranges::find(clearedImages, image) != clearedImages.end(), "an HTILE fill after the copy must fast-clear the depth surface");
+    ClearDepthSurfaces(context.device);
+}
+
+void TestPendingDepthClearKeepsOwnStencilView(const Context& context) {
+    ClearDepthSurfaces(context.device);
+    constexpr VkExtent2D extent{1024, 512};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xffffffffu);
+    const auto htile = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    DepthTarget target{0xc8000000, 0xc8800000, extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+    target.htileAddress = htile;
+    target.depthSwizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    DepthSurfaceView(context, target);
+    const auto stencilView = lookup(context, {target.stencilAddress, FormatR8Uint, extent.width, extent.height});
+    Require(stencilView != nullptr, "the pending clear fixture needs the surface's own stencil view");
+    const auto over = [&](std::uint64_t address, const Texture* sampled) {
+        std::array<DepthResultsQuery, 1> query{{{address, address + 4u, sampled}}};
+        DepthSurfacesPendingResultsOverlap(query);
+        return query[0].over;
+    };
+    Require(over(target.stencilAddress, nullptr) && !over(target.stencilAddress, stencilView.get()), "the pending clear fixture needs a stale stencil plane that the surface's own stencil view reads");
+    NoteHtileDepthClear(htile, bytes);
+    Require(over(target.address, stencilView.get()), "a pending HTILE depth clear did not cover its depth plane");
+    Require(!over(target.stencilAddress, stencilView.get()), "a pending depth-only clear refused the surface's own stencil view over its stale stencil plane");
+    Require(over(target.stencilAddress, nullptr), "a pending depth-only clear hid the stale stencil plane from a foreign view");
     ClearDepthSurfaces(context.device);
 }
 
@@ -1591,6 +1628,7 @@ void RunDepthSurfaceReuseTests() {
     TestD16DepthConvertEdgeCases(context);
     TestCoveringStorageOverRetiredSurfaces(context);
     TestCopiedHtileProvesNoClear(context);
+    TestPendingDepthClearKeepsOwnStencilView(context);
     TestFilledHtileAfterCopyClears(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);

@@ -17772,6 +17772,13 @@ int main(int argc, char** argv) {
         RunTextureFormatTests();
         RunTextureTilingTests();
         RunGuestTextureResourceTests();
+        ShaderRecompiler::SpirvTarget heapTarget{};
+        heapTarget.bindlessImages = true;
+        heapTarget.meshWindowBuffer = true;
+        AgcDriver::Graphics::ShaderStages meshStages;
+        Require(AgcDriver::Graphics::DrawShaderTarget(heapTarget, meshStages).bindlessImages, "an ordinary draw lost its heap target");
+        meshStages.tessellationGeometry.emplace();
+        Require(!AgcDriver::Graphics::DrawShaderTarget(heapTarget, meshStages).bindlessImages, "a tessellation mesh window kept the heap enabled across draw stages");
         RunDepthSurfaceReuseTests();
         RunGuestSamplerResourceTests();
         RunLastRecordIndicesTests();

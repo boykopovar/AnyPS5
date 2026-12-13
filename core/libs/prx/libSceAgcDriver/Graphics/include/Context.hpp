@@ -127,9 +127,23 @@ inline void ReportDeviceLost() {
     if (lock && DeviceLostHook() && !reported.exchange(true)) DeviceLostHook()();
 }
 
+class VulkanCallError : public std::runtime_error {
+public:
+    VulkanCallError(VkResult result, const char* operation)
+        : std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result)), result(result) {}
+
+    bool AllocationFailed() const {
+        return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+            result == VK_ERROR_TOO_MANY_OBJECTS;
+    }
+
+private:
+    VkResult result;
+};
+
 inline void Check(VkResult result, const char* operation) {
     if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
-    if (result != VK_SUCCESS) throw std::runtime_error(std::string("AGC graphics: ") + operation + ": Vulkan result " + std::to_string(result));
+    if (result != VK_SUCCESS) throw VulkanCallError(result, operation);
 }
 
 inline VkShaderModule CreateShaderModule(PFN_vkCreateShaderModule create, VkDevice device, bool graphicsPipelineLibrary, const std::uint32_t* code, std::size_t bytes, const char* operation) {

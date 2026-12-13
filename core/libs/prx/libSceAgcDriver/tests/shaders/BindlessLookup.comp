@@ -26,6 +26,8 @@ layout(push_constant) uniform Parameters {
     uint iterations;
     uint listMask;
     uint pc;
+    uint samplerClass;
+    uint samplerWords[4];
 } p;
 
 const uint KeyWords = 15u;
@@ -121,7 +123,8 @@ void main() {
             key[6] &= ~0xffu;
             key[8] = p.interfaceLow;
             key[9] = p.interfaceHigh;
-            for (uint word = 10u; word < KeyWords; ++word) key[word] = 0u;
+            key[10] = p.samplerClass;
+            for (uint word = 0u; word < 4u; ++word) key[11u + word] = p.samplerWords[word];
             uvec2 hit = lookup(key);
             slot = hit.x & SlotMask;
             modeWord = hit.y;

@@ -937,6 +937,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
@@ -2636,7 +2638,9 @@ private:
                 }
                 const auto memory = m_program.Resources().memoryInfo[flags.index];
                 IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                const auto stage = m_program.Resources().stage;
+                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch && stage != IrShaderStage::Mesh;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
@@ -2657,12 +2661,13 @@ private:
                 }
             }
         }
+        const auto runtime = RuntimeHeapDependencies();
         for (bool marked = true; marked;) {
             marked = false;
             for (const auto& plan : m_tableColumns) {
                 for (std::size_t index = 0; index < plan.hopReads.size(); index++) {
                     const IrValue* read = plan.hopReads[index];
-                    if (std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
+                    if (runtime.contains(read) || std::ranges::find(m_tablePlanningReads, read) != m_tablePlanningReads.end()) {
                         continue;
                     }
                     const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* pointer) {
@@ -2680,6 +2685,30 @@ private:
         }
         m_memoryUsersIndexed = false;
         m_memoryUsers.clear();
+    }
+
+    std::unordered_set<const IrValue*> RuntimeHeapDependencies() const {
+        std::unordered_set<const IrValue*> needed;
+        if (!m_bindlessHandles) {
+            return needed;
+        }
+        std::vector<const IrValue*> pending;
+        for (const auto& plan : m_tableColumns) {
+            pending.insert(pending.end(), plan.heap.begin(), plan.heap.end());
+        }
+        while (!pending.empty()) {
+            const IrValue* value = pending.back()->Resolve();
+            pending.pop_back();
+            if (!needed.insert(value).second) {
+                continue;
+            }
+            for (std::size_t argument = 0; argument < value->ArgumentCount(); argument++) {
+                if (const IrValue* operand = value->Argument(argument); operand != nullptr) {
+                    pending.push_back(operand);
+                }
+            }
+        }
+        return needed;
     }
 
     void KeepBindlessWords(IrValue& handle, const std::vector<IrValue*>& words) {
@@ -2842,12 +2871,12 @@ private:
                 continue;
             }
             image.table = next++;
-            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource);
+            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource) || m_sources[image.source].tableColumn->pointerKeyed;
         }
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
-                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource) || m_sources[sampler.source].tableColumn->pointerKeyed;
             }
         }
     }

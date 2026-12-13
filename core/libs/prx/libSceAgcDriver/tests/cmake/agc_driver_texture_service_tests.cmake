@@ -5,22 +5,36 @@ target_link_libraries(agc_driver_texture_service_tests PRIVATE libSceAgcDriver S
 set_target_properties(agc_driver_texture_service_tests PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_driver_texture_service_tests)
 
+if(BUILD_TESTING AND MINGW)
+    target_compile_definitions(agc_driver_texture_service_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
+endif()
+
 if(BUILD_TESTING)
     set_target_properties(agc_driver_texture_service_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_driver_texture_service COMMAND agc_driver_texture_service_tests)
+    add_test(NAME agc_driver_texture_service_committed COMMAND agc_driver_texture_service_tests --committed)
+    set_tests_properties(agc_driver_texture_service_committed PROPERTIES
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1"
+        ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:"
+        SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_property(TEST agc_driver_texture_service_committed APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_texture_service_driver COMMAND agc_driver_texture_service_tests --driver)
     add_test(NAME agc_driver_texture_service_flag_off COMMAND agc_driver_texture_service_tests --flag-off)
     add_test(NAME agc_driver_texture_service_flag_on COMMAND agc_driver_texture_service_tests --flag-on)
     add_test(NAME agc_driver_texture_service_per_use_gain COMMAND agc_driver_texture_service_tests --per-use-gain)
     add_test(NAME agc_driver_texture_service_one_dimensional_array COMMAND agc_driver_texture_service_tests --one-dimensional-array)
+    add_test(NAME agc_driver_texture_service_pending_producer COMMAND agc_driver_texture_service_tests --pending-producer)
+    set_tests_properties(agc_driver_texture_service_pending_producer PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_BINDLESS_IMAGES=1;APS5_BINDLESS_STATS=1" SKIP_RETURN_CODE 77 TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_pending_producer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;APS5_BINDLESS_IMAGES=unset:")
         set_tests_properties(agc_driver_texture_service_flag_on PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     else()
-        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
+        set_tests_properties(agc_driver_texture_service agc_driver_texture_service_driver agc_driver_texture_service_flag_off agc_driver_texture_service_per_use_gain agc_driver_texture_service_one_dimensional_array agc_driver_texture_service_pending_producer PROPERTIES ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
     endif()
 endif()
