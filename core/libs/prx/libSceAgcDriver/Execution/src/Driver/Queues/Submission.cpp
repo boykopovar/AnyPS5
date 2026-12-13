@@ -610,6 +610,59 @@ void Driver::waitForFlipRoom(const Submission& submission) {
     });
 }
 
+void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
+    static const std::uint64_t ahead = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{12};
+    }();
+    if (ahead == 0 || onWorkerThread()) return;
+    const auto oldestGraphics = [&] {
+        std::uint64_t oldest = queue0ExecutingSerial;
+        if (const auto found = workers.find(0); found != workers.end() && !found->second.pending.empty()) {
+            const auto front = found->second.pending.front().serial;
+            oldest = oldest == 0 ? front : std::min(oldest, front);
+        }
+        return oldest;
+    };
+    static const std::uint64_t aheadAll = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
+    }();
+    const auto oldestAny = [&] {
+        std::uint64_t oldest = 0;
+        for (const auto& [queue, worker] : workers) {
+            const std::uint64_t serials[] = {worker.executingSerial, worker.pending.empty() ? std::uint64_t{0} : worker.pending.front().serial};
+            for (const auto serial : serials) {
+                if (serial != 0 && (oldest == 0 || serial < oldest)) oldest = serial;
+            }
+        }
+        return oldest;
+    };
+    const auto graphicsFull = [&] {
+        const auto oldest = oldestGraphics();
+        return oldest != 0 && oldest != submissionRoomExpired && accepted - oldest >= ahead;
+    };
+    const auto anyFull = [&] {
+        if (aheadAll == 0 || oldestGraphics() == 0) return false;
+        const auto oldest = oldestAny();
+        return oldest != 0 && oldest != anyRoomExpired && accepted - oldest >= aheadAll;
+    };
+    const auto full = [&] { return graphicsFull() || anyFull(); };
+    if (!full()) return;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    bool expired = false;
+    const auto released = [&] {
+        if (!full() || failure != nullptr || stopping.load(std::memory_order_acquire) || shutdownToken.stop_requested() || parkedOnTitle()) return true;
+        expired = std::chrono::steady_clock::now() >= deadline;
+        return expired;
+    };
+    ++idleWaiters;
+    while (!released()) changed.wait_for(lock, std::chrono::microseconds(200));
+    --idleWaiters;
+    if (expired && graphicsFull()) submissionRoomExpired = oldestGraphics();
+    if (expired && anyFull()) anyRoomExpired = oldestAny();
+}
+
 bool Driver::awaitsTitle(std::uint64_t awaited) const {
     return runningWorkers.load(std::memory_order_acquire) == 0 && orderHolders.load(std::memory_order_acquire) == 0 && !completionsPending() && !Graphics::Recorder::SnapshotWriteOverlaps(awaited, 4);
 }
@@ -1052,6 +1105,7 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto progressDeadline = progress ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2) : std::chrono::steady_clock::time_point{};
     {
         std::unique_lock lock(mutex);
+        waitForSubmissionRoom(lock);
         if (captureHold.load(std::memory_order_relaxed)) changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
         rethrowFailure();
         checkStopping();

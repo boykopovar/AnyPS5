@@ -181,6 +181,7 @@ private:
     static void readRegisterLists(Submission& submission);
     bool refreshIndirectSegment(Submission& submission, std::size_t index);
     void waitForFlipRoom(const Submission& submission);
+    void waitForSubmissionRoom(std::unique_lock<std::mutex>& lock);
     bool holdFlipBehindWorker(const Submission& submission, bool cpuFlip);
     void holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier);
     static bool flipWorkDone(const std::shared_ptr<FlipWork>& work);
@@ -594,6 +595,9 @@ private:
     DeviceUseGate deviceReplacement;
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
+    std::uint64_t queue0ExecutingSerial = 0;
+    std::uint64_t submissionRoomExpired = 0;
+    std::uint64_t anyRoomExpired = 0;
     std::set<std::uint64_t> completedOutOfOrder;
     std::exception_ptr failure;
 
