@@ -1221,6 +1221,10 @@ static void CheckSuspension(const std::string& file) {
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second) && !sceFiosIsIdle());
     sceFiosOpRescheduleWithPriority(first, nullptr, 127);
     sceFiosOpRescheduleWithPriority(second, nullptr, -127);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
+    REQUIRE(sceFiosOpGetAttr(second)->priority == -127);
+    sceFiosOpReschedule(first, nullptr);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
     sceFiosOpReschedule(INT32_MAX, nullptr);
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second));
     REQUIRE(sceFiosOpGetError(first) == 1 && g_completed == 0);
@@ -1234,6 +1238,8 @@ static void CheckSuspension(const std::string& file) {
     resumer.join();
     REQUIRE(sceFiosOpWait(second) == SCE_FIOS_OK);
     REQUIRE(sceFiosOpIsDone(second) && sceFiosIsIdle() && g_completed == 2);
+    sceFiosOpRescheduleWithPriority(first, nullptr, 5);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
     REQUIRE(sceFiosOpGetActualCount(first) == 10 && sceFiosOpGetActualCount(second) == 10);
     sceFiosOpDelete(first);
     sceFiosOpDelete(second);
