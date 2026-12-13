@@ -184,6 +184,16 @@ class ArgumentTests(unittest.TestCase):
             with self.subTest(text=text), self.assertRaisesRegex(agc_test_split.SplitError, "line 1: unterminated"):
                 agc_test_split.commands(text)
 
+    def test_command_structure_errors_are_split_errors(self):
+        cases = (
+            ("set(A", "line 1: unterminated command"),
+            ("just text", "line 1: not a command: just text"),
+            ("set(A 1) set(B 2)", "line 1: more than one command on a line"),
+        )
+        for text, expected in cases:
+            with self.subTest(text=text), self.assertRaisesRegex(agc_test_split.SplitError, expected):
+                agc_test_split.commands(text)
+
     def test_final_line_comment_without_newline_does_not_loop(self):
         code = ("import sys; sys.path.insert(0, %r); "
                 "from agc_test_split import SplitError, commands; "

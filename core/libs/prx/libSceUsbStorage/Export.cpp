@@ -47,6 +47,7 @@ namespace {
 constexpr std::uint64_t GetdentsBufferSize = 0x8000;
 constexpr std::size_t DirentHeaderSize = 8;
 constexpr std::size_t NameLimit = 255;
+constexpr std::size_t DirectoryLimit = 0x10000;
 constexpr std::uint8_t DirectoryType = 4;
 constexpr std::uint8_t RegularType = 8;
 constexpr auto RescanInterval = std::chrono::seconds(1);
@@ -243,7 +244,11 @@ std::filesystem::path HostName(std::string_view name) {
 std::vector<std::string> DirectoryNames(const char* directory, const char* function) {
     std::vector<std::string> names;
     if (directory == nullptr) return names;
-    std::string_view text(directory);
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(function) + ": an unreadable directory is not implemented");
+    }
+    std::string_view text(copied);
     if (text.find('\\') != std::string_view::npos) throw std::runtime_error(std::string(function) + ": a directory with a backslash is not implemented");
     while (!text.empty()) {
         const auto separator = text.find('/');
@@ -575,6 +580,10 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
     if (directory == nullptr) {
         return UsbStorage::InvalidArgument;
     }
+    std::string copied;
+    if (CopyGuestString_nid_no_patch(directory, DirectoryLimit, copied) != 0) {
+        throw std::runtime_error(std::string(__func__) + ": an unreadable directory is not implemented");
+    }
     auto& service = State();
     Map removedMap;
     bool removed = false;
@@ -582,7 +591,7 @@ std::int32_t APS5_VABI sceUsbStorageRequestUnmap(std::uint32_t device, const cha
     {
         std::lock_guard lock(service.mutex);
         if (auto* found = Find(service, device)) {
-            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == directory; });
+            const auto map = std::find_if(found->maps.begin(), found->maps.end(), [&](const auto& entry) { return entry.path == copied; });
             if (map != found->maps.end()) {
                 volumeFlags = Flags(found->volume);
                 removedMap = *map;
