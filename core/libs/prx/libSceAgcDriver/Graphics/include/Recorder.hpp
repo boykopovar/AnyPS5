@@ -1075,6 +1075,13 @@ private:
     void foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t blocks = 0xffffu);
     bool segmentMode() const;
     bool encodesSegmentQueries() const;
+    struct TimingCommands {
+        VkCommandBuffer commands;
+        PFN_vkCmdWriteTimestamp writeTimestamp;
+        PFN_vkCmdResetQueryPool resetQueryPool;
+    };
+    bool encodesTimingQueries() const;
+    TimingCommands timingCommands(bool encoded);
     bool segmentSlotReady(const Batch& batch) const;
     void takeSegmentPool(Batch& batch);
     void beginSegment(Batch& batch);

@@ -16295,6 +16295,121 @@ void encoderSegmentQueryTests(const Device& device) {
     std::cout << "Command encoder occlusion segment tests passed (begin waits: encoded " << encoded.segmentBeginWaits << ", quiesced " << quiesced.segmentBeginWaits << "; all waits: encoded " << encoded.committerWaits << ", quiesced " << quiesced.committerWaits << "; committer us/draw with a 5 ms encoder: encoded " << encoded.committerMicros << ", quiesced " << quiesced.committerMicros << ")\n";
 }
 
+struct StampCall {
+    bool draw;
+    VkQueryPool pool;
+    std::uint32_t query;
+};
+std::mutex stampLogMutex;
+std::vector<StampCall> stampLog;
+PFN_vkCmdWriteTimestamp loggedWriteTimestamp = nullptr;
+PFN_vkCmdDraw loggedDraw = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL LogWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits stage, VkQueryPool pool, std::uint32_t query) {
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.push_back({false, pool, query});
+    }
+    loggedWriteTimestamp(commands, stage, pool, query);
+}
+
+VKAPI_ATTR void VKAPI_CALL LogDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.push_back({true, VK_NULL_HANDLE, 0});
+    }
+    loggedDraw(commands, vertices, instances, firstVertex, firstInstance);
+}
+
+int encoderTimingStampTests(const Device& device) {
+    if (!CommandEncoder::Enabled() || !device.Graphics() || !device.Timestamps()) {
+        std::cout << "skipped, no command encoder, graphics queue or queue timestamp queries\n";
+        return 77;
+    }
+    Require(Recorder::GpuTimingEnabled() && Recorder::BatchStampsEnabled(), "the encoded timing stamp test requires APS5_PROFILE_GPU");
+    const ReplayEncoding replay;
+    auto context = device.GetContext();
+    DeviceFunctions table;
+    FillDeviceFunctions(context, table);
+    Require(table.cmdWriteTimestamp != nullptr && table.cmdDraw != nullptr, "the device table has no vkCmdWriteTimestamp or vkCmdDraw");
+    loggedWriteTimestamp = table.cmdWriteTimestamp;
+    loggedDraw = table.cmdDraw;
+    table.cmdWriteTimestamp = &LogWriteTimestamp;
+    table.cmdDraw = &LogDraw;
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context, false, &table, context.queueFamily);
+    if (!recorder.Encodes()) {
+        std::cout << "skipped, the recorder got no command encoder\n";
+        return 77;
+    }
+    recorder.Activate();
+    context.functions = &table;
+    const bool adaptive = RuntimeSwitches::Set(RuntimeSwitch::NoAdaptiveEncoder);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, true);
+    struct Restore {
+        bool adaptive;
+        ~Restore() {
+            CommandEncoder::SetDelayForTesting({});
+            RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, adaptive);
+        }
+    } restore{adaptive};
+    CoverPass cover(context);
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.clear();
+    }
+    cover.Draw(recorder);
+    CommandEncoder::SetDelayForTesting([] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+    constexpr std::uint32_t Draws = 4;
+    std::array<std::uint32_t, Draws> ranges{};
+    const auto waitsBefore = recorder.EncoderCounts().waits;
+    for (std::uint32_t i = 0; i < Draws; ++i) {
+        ranges[i] = recorder.BeginInPassGpuTiming(Recorder::DrawTimingKey(i + 1));
+        Require(ranges[i] != Recorder::NoTiming, "a timed draw got no GPU timing range");
+        cover.DrawEncoded(recorder, context);
+        recorder.EndGpuTiming(ranges[i]);
+    }
+    const auto waited = recorder.EncoderCounts().waits - waitsBefore;
+    CommandEncoder::SetDelayForTesting({});
+    const auto serial = recorder.Submissions() + 1;
+    recorder.Submit();
+    recorder.Sync();
+    std::vector<StampCall> log;
+    {
+        const std::lock_guard lock(stampLogMutex);
+        log = stampLog;
+    }
+    const auto at = [&](std::uint32_t query) {
+        std::size_t found = log.size();
+        std::size_t seen = 0;
+        for (std::size_t index = 0; index < log.size(); ++index) {
+            if (!log[index].draw && log[index].query == query) {
+                found = index;
+                ++seen;
+            }
+        }
+        Require(seen == 1, "timing query " + std::to_string(query) + " was stamped through the encoder " + std::to_string(seen) + " times, not once; " + std::to_string(log.size()) + " calls replayed");
+        return found;
+    };
+    const auto batchStart = at(0);
+    const auto batchEnd = at(1);
+    const auto pool = log[batchStart].pool;
+    for (std::uint32_t i = 0; i < Draws; ++i) {
+        const auto begin = at(ranges[i] * 2);
+        const auto end = at(ranges[i] * 2 + 1);
+        Require(log[begin].pool == pool && log[end].pool == pool, "a draw's timing stamps went to another query pool than the batch's");
+        Require(batchStart < begin && begin < end && end < batchEnd, "draw " + std::to_string(i) + "'s timing stamps are not inside the batch's stamps in the encoder stream");
+        const auto draws = std::count_if(log.begin() + static_cast<std::ptrdiff_t>(begin), log.begin() + static_cast<std::ptrdiff_t>(end), [](const StampCall& call) { return call.draw; });
+        Require(draws == 1, "draw " + std::to_string(i) + "'s timing range holds " + std::to_string(draws) + " replayed draws, not its own");
+    }
+    Require(waited == 0, "timed draws waited for the encoder " + std::to_string(waited) + " times to record their timing stamps");
+    std::size_t missing = 0;
+    const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
+    Require(missing == 0 && batches.size() == 1 && batches.front().gpuStartNs > 0 && batches.front().gpuEndNs >= batches.front().gpuStartNs, "the batch whose stamps the encoder recorded has no GPU timings");
+    std::cout << "Command encoder timing stamp tests passed (" << log.size() << " replayed calls, " << waited << " waits)\n";
+    return 0;
+}
+
 void encoderAdaptiveSegmentWaitTests(const Device& device) {
     if (!CommandEncoder::Enabled() || !device.Graphics() || !device.GetContext().bufferDeviceAddress) return;
     auto context = device.GetContext();
@@ -22393,6 +22508,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
+        if (argc == 2 && std::string_view(argv[1]) == "--encoder-timing-stamps-only") return encoderTimingStampTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;

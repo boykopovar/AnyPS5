@@ -442,6 +442,8 @@ void install(DeviceFunctions& table) {
     APS5_PLAIN(cmdDrawIndexedIndirect);
     APS5_PLAIN(cmdBeginQuery);
     APS5_PLAIN(cmdEndQuery);
+    APS5_PLAIN(cmdWriteTimestamp);
+    APS5_PLAIN(cmdResetQueryPool);
     APS5_DIRECT(cmdCopyBufferToImage);
     APS5_DIRECT(cmdCopyImageToBuffer);
     APS5_DIRECT(cmdClearColorImage);
