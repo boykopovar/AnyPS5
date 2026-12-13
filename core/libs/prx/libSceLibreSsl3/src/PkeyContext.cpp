@@ -2173,6 +2173,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
     if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
+    if (keyType == LibreSsl3PkeyTls1Prf) return Tls1PrfPkeyMethod_nid_no_patch();
     if (keyType == LibreSsl3PkeyHmac) return &HmacMethod;
     return nullptr;
 }
@@ -2194,12 +2195,10 @@ constexpr std::int32_t PkeyCmac = 894;
 constexpr std::int32_t PkeyDh = 28;
 constexpr std::int32_t PkeyDsa = 116;
 constexpr std::int32_t PkeyEd25519 = 952;
-constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyTls1Prf,
-             PkeyX25519}) {
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyX25519}) {
         if (keyType == supported) return true;
     }
     return false;
@@ -2248,8 +2247,8 @@ LibreSsl3PkeyContext* APS5_VABI EVP_PKEY_CTX_new_id_nid_postfix(int keyType, voi
     (void) engine;
     if (keyType == -1) return nullptr;
     const auto* method = FindNativePkeyMethod_nid_no_patch(keyType);
+    if (!method) method = LibreSslOnlyPkeyMethod_nid_no_patch(keyType);
     if (!method) {
-        if (IsLibreSslOnlyPkeyMethod(keyType)) NotImplemented_nid_no_patch(__func__);
         QueueEvpError(ReasonUnsupportedAlgorithm);
         return nullptr;
     }
