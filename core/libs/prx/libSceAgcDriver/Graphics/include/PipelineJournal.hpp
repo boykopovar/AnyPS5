@@ -12,10 +12,15 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <set>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
+
+inline constexpr std::uint32_t PipelineJournalFileFormat = 22u;
 
 // What a graphics pipeline is built from besides the device: the stage results (named by their
 // run-stable identity), the vertex input layout, the descriptor set layout keys and the state
@@ -42,12 +47,13 @@ struct GraphicsPipelineRecipe {
 };
 
 [[nodiscard]] State CanonicalPipelineState(const State& state);
-[[nodiscard]] bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage);
+[[nodiscard]] bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage);
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);
 
 struct PipelineJournalCounters {
+    bool loadedHeaderValid = false;
     std::uint64_t loadedRecipes = 0;
     std::uint64_t loadedModules = 0;
     std::uint64_t loadedBytes = 0;
@@ -57,6 +63,7 @@ struct PipelineJournalCounters {
     std::uint64_t replayedCompute = 0;
     std::uint64_t replayPresent = 0;
     std::uint64_t replaySkipped = 0;
+    std::uint64_t replayMemoryRefused = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
     double replayMs = 0;
@@ -80,7 +87,17 @@ struct PipelineJournalCounters {
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
+struct JournalPipelineRecipes {
+    std::uint64_t sourceVersion = 0;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+    std::set<std::vector<std::byte>> graphics;
+};
+
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
+
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
     bool pushConstants = false;
@@ -104,10 +121,29 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Skipped };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    bool computeOnly = false;
 };
 
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    enum class Failure { Io, Contended };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure = nullptr);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
 [[nodiscard]] std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties);
 [[nodiscard]] std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks);
 

@@ -213,9 +213,11 @@ inline bool ReadWholeFile(const std::filesystem::path& path, std::vector<std::by
 }
 
 template<std::size_t Count>
-inline std::array<std::uint64_t, Count> HashBytes(std::span<const std::byte> bytes, std::array<std::uint64_t, Count> hashes) {
+inline std::array<std::uint64_t, Count> HashByteSpans(std::span<const std::span<const std::byte>> spans, std::array<std::uint64_t, Count> hashes) {
     constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
-    for (auto& hash : hashes) hash ^= static_cast<std::uint64_t>(bytes.size()) * multiplier;
+    std::uint64_t length = 0;
+    for (const auto bytes : spans) length += bytes.size();
+    for (auto& hash : hashes) hash ^= length * multiplier;
     const auto mix = [&](std::uint64_t chunk) {
         chunk *= 0xff51afd7ed558ccdull;
         chunk ^= chunk >> 32u;
@@ -224,15 +226,32 @@ inline std::array<std::uint64_t, Count> HashBytes(std::span<const std::byte> byt
             hash = (hash << 27u) | (hash >> 37u);
         }
     };
-    std::size_t index = 0;
-    for (; index + 8 <= bytes.size(); index += 8) {
-        std::uint64_t chunk;
-        std::memcpy(&chunk, bytes.data() + index, sizeof(chunk));
-        mix(chunk);
+    std::array<std::byte, sizeof(std::uint64_t)> carry{};
+    std::size_t carryBytes = 0;
+    for (auto bytes : spans) {
+        if (bytes.empty()) continue;
+        if (carryBytes != 0) {
+            const auto take = std::min(carry.size() - carryBytes, bytes.size());
+            std::memcpy(carry.data() + carryBytes, bytes.data(), take);
+            carryBytes += take;
+            bytes = bytes.subspan(take);
+            if (carryBytes != carry.size()) continue;
+            std::uint64_t chunk;
+            std::memcpy(&chunk, carry.data(), sizeof(chunk));
+            mix(chunk);
+        }
+        while (bytes.size() >= sizeof(std::uint64_t)) {
+            std::uint64_t chunk;
+            std::memcpy(&chunk, bytes.data(), sizeof(chunk));
+            mix(chunk);
+            bytes = bytes.subspan(sizeof(chunk));
+        }
+        carryBytes = bytes.size();
+        if (carryBytes != 0) std::memcpy(carry.data(), bytes.data(), carryBytes);
     }
-    if (index < bytes.size()) {
+    if (carryBytes != 0) {
         std::uint64_t chunk = 0;
-        std::memcpy(&chunk, bytes.data() + index, bytes.size() - index);
+        std::memcpy(&chunk, carry.data(), carryBytes);
         mix(chunk ^ 0x8000000000000000ull);
     }
     for (auto& hash : hashes) {
@@ -243,6 +262,12 @@ inline std::array<std::uint64_t, Count> HashBytes(std::span<const std::byte> byt
         hash ^= hash >> 33u;
     }
     return hashes;
+}
+
+template<std::size_t Count>
+inline std::array<std::uint64_t, Count> HashBytes(std::span<const std::byte> bytes, std::array<std::uint64_t, Count> hashes) {
+    const std::array spans{bytes};
+    return HashByteSpans(spans, hashes);
 }
 
 inline std::uint64_t HashBytes(std::span<const std::byte> bytes, std::uint64_t seed = 0) {
