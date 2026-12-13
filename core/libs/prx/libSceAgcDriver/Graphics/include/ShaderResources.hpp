@@ -228,7 +228,7 @@ struct TableVramImage {
     std::uint64_t allocated = 0;
     std::uint32_t format = 0;
     TableVramClass kind = TableVramClass::Other;
-    bool standalone = false;
+    std::uint64_t standalone = 0;
     bool storageCopy = false;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
@@ -240,6 +240,7 @@ struct TableVramImage {
     bool depthCompare = false;
     bool residentLevels = false;
     std::uint32_t viewedLevels = 0;
+    std::uint64_t standalonePages = standalone != 0 ? (allocated + 0xffffu) & ~std::uint64_t{0xffffu} : 0u;
 };
 TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& other);
 struct TableVramSummary {
