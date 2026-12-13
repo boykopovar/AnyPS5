@@ -58,9 +58,8 @@ static bool LibcViolation(const char* message) {
 
 static void CheckDefaultConstraintHandler(const char* executable) {
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const std::filesystem::path probe = std::filesystem::temp_directory_path() /
-        ("anyps5-guest-crt-handler-" + std::to_string(stamp) + ".txt");
-    std::string programText(executable);
+    const std::filesystem::path probe = "anyps5-guest-crt-handler-" + std::to_string(stamp) + ".txt";
+    std::string programText("guest_crt_tests");
     std::string flag = "--default-constraint-handler-child";
     std::string probePath = probe.string();
     char* arguments[] = {programText.data(), flag.data(), probePath.data(), nullptr};
