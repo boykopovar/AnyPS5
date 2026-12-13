@@ -16295,6 +16295,121 @@ void encoderSegmentQueryTests(const Device& device) {
     std::cout << "Command encoder occlusion segment tests passed (begin waits: encoded " << encoded.segmentBeginWaits << ", quiesced " << quiesced.segmentBeginWaits << "; all waits: encoded " << encoded.committerWaits << ", quiesced " << quiesced.committerWaits << "; committer us/draw with a 5 ms encoder: encoded " << encoded.committerMicros << ", quiesced " << quiesced.committerMicros << ")\n";
 }
 
+struct StampCall {
+    bool draw;
+    VkQueryPool pool;
+    std::uint32_t query;
+};
+std::mutex stampLogMutex;
+std::vector<StampCall> stampLog;
+PFN_vkCmdWriteTimestamp loggedWriteTimestamp = nullptr;
+PFN_vkCmdDraw loggedDraw = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL LogWriteTimestamp(VkCommandBuffer commands, VkPipelineStageFlagBits stage, VkQueryPool pool, std::uint32_t query) {
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.push_back({false, pool, query});
+    }
+    loggedWriteTimestamp(commands, stage, pool, query);
+}
+
+VKAPI_ATTR void VKAPI_CALL LogDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.push_back({true, VK_NULL_HANDLE, 0});
+    }
+    loggedDraw(commands, vertices, instances, firstVertex, firstInstance);
+}
+
+int encoderTimingStampTests(const Device& device) {
+    if (!CommandEncoder::Enabled() || !device.Graphics() || !device.Timestamps()) {
+        std::cout << "skipped, no command encoder, graphics queue or queue timestamp queries\n";
+        return 77;
+    }
+    Require(Recorder::GpuTimingEnabled() && Recorder::BatchStampsEnabled(), "the encoded timing stamp test requires APS5_PROFILE_GPU");
+    const ReplayEncoding replay;
+    auto context = device.GetContext();
+    DeviceFunctions table;
+    FillDeviceFunctions(context, table);
+    Require(table.cmdWriteTimestamp != nullptr && table.cmdDraw != nullptr, "the device table has no vkCmdWriteTimestamp or vkCmdDraw");
+    loggedWriteTimestamp = table.cmdWriteTimestamp;
+    loggedDraw = table.cmdDraw;
+    table.cmdWriteTimestamp = &LogWriteTimestamp;
+    table.cmdDraw = &LogDraw;
+    std::unique_lock gpu(GpuMutex());
+    Recorder recorder(context, false, &table, context.queueFamily);
+    if (!recorder.Encodes()) {
+        std::cout << "skipped, the recorder got no command encoder\n";
+        return 77;
+    }
+    recorder.Activate();
+    context.functions = &table;
+    const bool adaptive = RuntimeSwitches::Set(RuntimeSwitch::NoAdaptiveEncoder);
+    RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, true);
+    struct Restore {
+        bool adaptive;
+        ~Restore() {
+            CommandEncoder::SetDelayForTesting({});
+            RuntimeSwitches::Assign(RuntimeSwitch::NoAdaptiveEncoder, adaptive);
+        }
+    } restore{adaptive};
+    CoverPass cover(context);
+    {
+        const std::lock_guard lock(stampLogMutex);
+        stampLog.clear();
+    }
+    cover.Draw(recorder);
+    CommandEncoder::SetDelayForTesting([] { std::this_thread::sleep_for(std::chrono::milliseconds(5)); });
+    constexpr std::uint32_t Draws = 4;
+    std::array<std::uint32_t, Draws> ranges{};
+    const auto waitsBefore = recorder.EncoderCounts().waits;
+    for (std::uint32_t i = 0; i < Draws; ++i) {
+        ranges[i] = recorder.BeginInPassGpuTiming(Recorder::DrawTimingKey(i + 1));
+        Require(ranges[i] != Recorder::NoTiming, "a timed draw got no GPU timing range");
+        cover.DrawEncoded(recorder, context);
+        recorder.EndGpuTiming(ranges[i]);
+    }
+    const auto waited = recorder.EncoderCounts().waits - waitsBefore;
+    CommandEncoder::SetDelayForTesting({});
+    const auto serial = recorder.Submissions() + 1;
+    recorder.Submit();
+    recorder.Sync();
+    std::vector<StampCall> log;
+    {
+        const std::lock_guard lock(stampLogMutex);
+        log = stampLog;
+    }
+    const auto at = [&](std::uint32_t query) {
+        std::size_t found = log.size();
+        std::size_t seen = 0;
+        for (std::size_t index = 0; index < log.size(); ++index) {
+            if (!log[index].draw && log[index].query == query) {
+                found = index;
+                ++seen;
+            }
+        }
+        Require(seen == 1, "timing query " + std::to_string(query) + " was stamped through the encoder " + std::to_string(seen) + " times, not once; " + std::to_string(log.size()) + " calls replayed");
+        return found;
+    };
+    const auto batchStart = at(0);
+    const auto batchEnd = at(1);
+    const auto pool = log[batchStart].pool;
+    for (std::uint32_t i = 0; i < Draws; ++i) {
+        const auto begin = at(ranges[i] * 2);
+        const auto end = at(ranges[i] * 2 + 1);
+        Require(log[begin].pool == pool && log[end].pool == pool, "a draw's timing stamps went to another query pool than the batch's");
+        Require(batchStart < begin && begin < end && end < batchEnd, "draw " + std::to_string(i) + "'s timing stamps are not inside the batch's stamps in the encoder stream");
+        const auto draws = std::count_if(log.begin() + static_cast<std::ptrdiff_t>(begin), log.begin() + static_cast<std::ptrdiff_t>(end), [](const StampCall& call) { return call.draw; });
+        Require(draws == 1, "draw " + std::to_string(i) + "'s timing range holds " + std::to_string(draws) + " replayed draws, not its own");
+    }
+    Require(waited == 0, "timed draws waited for the encoder " + std::to_string(waited) + " times to record their timing stamps");
+    std::size_t missing = 0;
+    const auto batches = recorder.CompletedBatches(serial - 1, serial, missing);
+    Require(missing == 0 && batches.size() == 1 && batches.front().gpuStartNs > 0 && batches.front().gpuEndNs >= batches.front().gpuStartNs, "the batch whose stamps the encoder recorded has no GPU timings");
+    std::cout << "Command encoder timing stamp tests passed (" << log.size() << " replayed calls, " << waited << " waits)\n";
+    return 0;
+}
+
 void encoderAdaptiveSegmentWaitTests(const Device& device) {
     if (!CommandEncoder::Enabled() || !device.Graphics() || !device.GetContext().bufferDeviceAddress) return;
     auto context = device.GetContext();
@@ -17035,7 +17150,7 @@ bool encodedSegmentTests(const Device& device) {
     DeviceFunctions table{};
     FillDeviceFunctions(context, table);
     Recorder recorder(context, false, &table, context.queueFamily);
-    if (!recorder.Encodes()) return false;
+    if (!recorder.Encodes() || RuntimeSwitches::Set(RuntimeSwitch::NoRecordEncoder)) return false;
     struct Restore {
         bool adaptive = RuntimeSwitches::Set(RuntimeSwitch::NoAdaptiveEncoder);
         bool segments = RuntimeSwitches::Set(RuntimeSwitch::QuiescedSegments);
@@ -22398,6 +22513,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
+        if (argc == 2 && std::string_view(argv[1]) == "--encoder-timing-stamps-only") return encoderTimingStampTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;
@@ -22530,7 +22646,10 @@ int main(int argc, char** argv) {
             }
             device.UsePushDescriptors();
         }
-        Recorder recorder(device.GetContext(), false, argc == 1 ? device.UseFunctionTable() : nullptr, device.GetContext().queueFamily);
+        constexpr std::array<std::string_view, 4> SuiteParts{"--suite-reads", "--suite-write-back", "--suite-rewrites", "--suite-imports"};
+        const auto suitePart = argc == 2 ? std::ranges::find(SuiteParts, std::string_view(argv[1])) : SuiteParts.end();
+        const auto runsPart = [&](std::size_t index) { return suitePart == SuiteParts.end() || suitePart == SuiteParts.begin() + index; };
+        Recorder recorder(device.GetContext(), false, argc == 1 || suitePart != SuiteParts.end() ? device.UseFunctionTable() : nullptr, device.GetContext().queueFamily);
         recorder.Activate();
         if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
             unfinishedGuestTouchTests(device, recorder);
@@ -23096,148 +23215,156 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
-        readTrackingTests(device, recorder);
-        unfinishedGuestTouchTests(device, recorder);
-        readListTests(device, recorder);
-        overlappedRangeTests(recorder);
-        spaceWriteSyncTests(device, recorder);
-        changedCopyTests(device, recorder);
-        writeSettledTests(device, recorder);
-        completionCountTests(device, recorder);
-        writtenBackRunTests(device, recorder);
-        afterRecordedWorkTests(device, recorder);
-        directCompletionLabelTests(recorder);
-        batchStampTests(recorder);
-        labelTests(recorder);
-        lateLabelTests(recorder);
-        largeLabelTests(recorder);
-        storedBytesTests(recorder);
-        ownLabelBytesTests(recorder);
-        unlandedOwnLabelTests(recorder);
-        unlandedOwnStoreWaitTests(recorder);
-        unchangedSinceTests();
-        closeRaceTests(device, recorder);
-        keyProofTests(device, recorder);
-        targetKeyProofTests(device, recorder);
-        refreshProofTests(device, recorder);
-        resourceReadTests(device, recorder);
-        readWrittenStagingTests(device, recorder);
-        bdaStagingTests(device, recorder);
-        depthSurfaceProofTests(device, recorder);
-        multisampleGuestAccessTests(device, recorder);
-        multisampleTargetOverPendingStorageTests(device, recorder);
-        repeatStorageGuardTests(device, recorder);
-        oneFragmentFmaskGuardTests(device);
-        tiledResolveTests(device, recorder);
-        msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
-        msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
-        metadataPassOverMultisampleMemoryTests(device, recorder);
-        recipeDrawOverMultisampleMemoryTests(device, recorder);
-        misalignedSnapshotTests(device, recorder);
-        misalignedRegionTests(device, recorder);
-        pendingUploadGpuCopyTests(device, recorder);
-        pendingUploadGpuCopyBytesTests(device, recorder);
-        drawSnapshotReuseTests(device, recorder);
-        drawDescriptorWriteTests(device, recorder);
-        drawSnapshotTableSetTests(device, recorder);
-        imageTableFirstLayerRevalidateTests(device, recorder);
-        drawSnapshotCapTests(device, recorder);
-        drawSnapshotEvictionTests(device);
-        paddedVertexSnapshotTests(device);
-        growingVertexCopyTests(device);
-        grownVertexCopyShadowTests(device);
-        containingSnapshotTests(device);
-        unwrittenSnapshotTests(device);
-        drawSnapshotUploadTests(device, recorder);
-        drawInputReuseTests(device, recorder);
-        drawInputMirrorTests(device);
-        if (AgcDriver::GuestMemory::WriteWatched()) vertexWindowSeriesTests(device, recorder);
-        vertexWindowMirrorTests(device);
-        drawInputInPlaceTests(device, recorder);
-        RunResidentPresentTests(device.GetContext());
-        sliceDirtyTests(device, recorder);
-        storeRunTests(device, recorder);
-        queuedWriteGroupTests();
-        remappedImportTests(device);
-#ifdef _WIN32
-        secondMappingImportTests(device);
-#endif
-        movedMetadataTests(device, recorder);
-        viewPastLastMipTests(device, recorder);
-        keysFillTests(device, recorder);
-        clearHandOverTests(device, recorder, false);
-        clearHandOverTests(device, recorder, true);
-        integerClearTests(device);
-        denormalClearTests(device, recorder);
-        unitShadowTests(device, recorder);
-        storageRefreshTests(device, recorder, false);
-        storageRefreshTests(device, recorder, true);
-        static_cast<void>(writtenBufferOrderTests(device, recorder));
-        writeBackPaddingTests(device, recorder, false);
-        writeBackPaddingTests(device, recorder, true);
-        splitWriteBackTests(device, recorder);
-        writeBackBlockTests(device, recorder);
-        dccMipWriteBackTests(device, recorder);
-        importSegmentMemoTests(device, recorder);
-        flushWaitMipChainTests(device, recorder);
-        uploadBlockTests(device, recorder);
-        uploadShadowedSegmentTests(device, recorder);
-        singlePassTests(device, recorder, false);
-        singlePassTests(device, recorder, true);
-        unchangedCpuStampTests(device, recorder);
-        rebasedBaselineTests(device, recorder);
-        rewrittenBlockTests(device, recorder);
-        rewrittenStaleUnitTests(device, recorder);
-        repeatedNeighbourStoreTests(device, recorder);
-        keptUnitSettleTests(device, recorder);
-        settledBaselineTests(device, recorder);
-        importWatchTests(device);
-        staleGenerationTests(device, recorder);
-        pendingAfterLeavingWatchTests(device, recorder);
-        pendingUnmappedTests(device, recorder);
-        pendingPartialUnmapTests(device, recorder);
-        pendingUnitPartUnmapTests(device, recorder);
-        importWindowTests(device, recorder);
-        dataWordPositionsTests();
-        dataRefreshTests(device, recorder);
-        dataRunAccessTests(device, recorder);
-        imageMemoTests(device, recorder);
-        minLodTests(device, recorder);
-        uploadScratchReuseTests(device, recorder);
-        firstLayerViewTests(device, recorder);
-        sampledStorageBaseLevelUsageTests(device, recorder);
-        singleCubeTests(device, recorder);
-        cubeExtraSliceTests(device, recorder);
-        rotatedRepackTests(device, recorder);
-        atomicViewTests(device, recorder);
-        metadataPassTests(device, recorder);
-        cmaskPassTests(device, recorder);
-        pendingKeyStoreTests(device, recorder);
-        shadowedKeyStoreTests(device, recorder);
-        sampleDumpTests(device, recorder);
-        discardActionTests(device);
-        discardedSampleTests(device);
-        copiedDirectOrderingTests(device, recorder);
-        copiedWriteBackTests(device, recorder);
-        gpu.unlock();
-        hostImportUnmapTests(device, recorder);
-        drawSnapshotPatchTests(device);
-        drawSnapshotEpochTests(device);
-        gpu.lock();
-        encoderFailureFollowsTheBatchTests(device, recorder, gpu);
-        encoderPassEndSiteTests(device);
-        encoderPoolConstructionFailureTests(device);
-        encoderSegmentQueryTests(device);
-        encoderAdaptiveSegmentWaitTests(device);
-        encoderFailedSegmentTests(device);
-        encoderRuntimeSwitchTests(device, recorder);
-        encoderSlotFallbackTests(device);
-        recorder.Activate();
-        const auto commandsBefore = recorder.EncoderCounts().commands;
-        const bool drew = vertexTargetRangeTests(device, recorder, false);
-        Require(recorder.Encodes() == CommandEncoder::Enabled(), "the recorder suite's recorder did not follow APS5_RECORD_INLINE");
-        Require(!recorder.Encodes() || !drew || (recorder.EncoderCounts().commands != commandsBefore) != recordedInline, recordedInline ? "the recorder suite drew with APS5_NO_RECORD_ENCODER set but recorded commands through the encoder" : "the recorder suite drew but recorded no command through the encoder");
-        std::cout << "encoder recorded " << recorder.EncoderCounts().commands << " commands\n";
+        if (runsPart(0)) {
+            readTrackingTests(device, recorder);
+            unfinishedGuestTouchTests(device, recorder);
+            readListTests(device, recorder);
+            overlappedRangeTests(recorder);
+            spaceWriteSyncTests(device, recorder);
+            changedCopyTests(device, recorder);
+            writeSettledTests(device, recorder);
+            completionCountTests(device, recorder);
+            writtenBackRunTests(device, recorder);
+            afterRecordedWorkTests(device, recorder);
+            directCompletionLabelTests(recorder);
+            batchStampTests(recorder);
+            labelTests(recorder);
+            lateLabelTests(recorder);
+            largeLabelTests(recorder);
+            storedBytesTests(recorder);
+            ownLabelBytesTests(recorder);
+            unlandedOwnLabelTests(recorder);
+            unlandedOwnStoreWaitTests(recorder);
+            unchangedSinceTests();
+            closeRaceTests(device, recorder);
+            keyProofTests(device, recorder);
+            targetKeyProofTests(device, recorder);
+            refreshProofTests(device, recorder);
+            resourceReadTests(device, recorder);
+            readWrittenStagingTests(device, recorder);
+            bdaStagingTests(device, recorder);
+            depthSurfaceProofTests(device, recorder);
+            multisampleGuestAccessTests(device, recorder);
+            multisampleTargetOverPendingStorageTests(device, recorder);
+            repeatStorageGuardTests(device, recorder);
+            oneFragmentFmaskGuardTests(device);
+            tiledResolveTests(device, recorder);
+            msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
+            msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
+            metadataPassOverMultisampleMemoryTests(device, recorder);
+            recipeDrawOverMultisampleMemoryTests(device, recorder);
+            misalignedSnapshotTests(device, recorder);
+            misalignedRegionTests(device, recorder);
+            pendingUploadGpuCopyTests(device, recorder);
+            pendingUploadGpuCopyBytesTests(device, recorder);
+            drawSnapshotReuseTests(device, recorder);
+            drawDescriptorWriteTests(device, recorder);
+            drawSnapshotTableSetTests(device, recorder);
+            imageTableFirstLayerRevalidateTests(device, recorder);
+            drawSnapshotCapTests(device, recorder);
+            drawSnapshotEvictionTests(device);
+            paddedVertexSnapshotTests(device);
+            growingVertexCopyTests(device);
+            grownVertexCopyShadowTests(device);
+            containingSnapshotTests(device);
+            unwrittenSnapshotTests(device);
+            drawSnapshotUploadTests(device, recorder);
+            drawInputReuseTests(device, recorder);
+            drawInputMirrorTests(device);
+            if (AgcDriver::GuestMemory::WriteWatched()) vertexWindowSeriesTests(device, recorder);
+            vertexWindowMirrorTests(device);
+            drawInputInPlaceTests(device, recorder);
+            RunResidentPresentTests(device.GetContext());
+            sliceDirtyTests(device, recorder);
+            storeRunTests(device, recorder);
+            queuedWriteGroupTests();
+            remappedImportTests(device);
+    #ifdef _WIN32
+            secondMappingImportTests(device);
+    #endif
+            movedMetadataTests(device, recorder);
+            viewPastLastMipTests(device, recorder);
+            keysFillTests(device, recorder);
+            clearHandOverTests(device, recorder, false);
+            clearHandOverTests(device, recorder, true);
+            integerClearTests(device);
+            denormalClearTests(device, recorder);
+            unitShadowTests(device, recorder);
+            storageRefreshTests(device, recorder, false);
+            storageRefreshTests(device, recorder, true);
+            static_cast<void>(writtenBufferOrderTests(device, recorder));
+        }
+        if (runsPart(1)) {
+            writeBackPaddingTests(device, recorder, false);
+            writeBackPaddingTests(device, recorder, true);
+            splitWriteBackTests(device, recorder);
+            writeBackBlockTests(device, recorder);
+            dccMipWriteBackTests(device, recorder);
+            importSegmentMemoTests(device, recorder);
+            flushWaitMipChainTests(device, recorder);
+            uploadBlockTests(device, recorder);
+            uploadShadowedSegmentTests(device, recorder);
+        }
+        if (runsPart(2)) {
+            singlePassTests(device, recorder, false);
+            singlePassTests(device, recorder, true);
+            unchangedCpuStampTests(device, recorder);
+            rebasedBaselineTests(device, recorder);
+            rewrittenBlockTests(device, recorder);
+            rewrittenStaleUnitTests(device, recorder);
+            repeatedNeighbourStoreTests(device, recorder);
+            keptUnitSettleTests(device, recorder);
+            settledBaselineTests(device, recorder);
+        }
+        if (runsPart(3)) {
+            importWatchTests(device);
+            staleGenerationTests(device, recorder);
+            pendingAfterLeavingWatchTests(device, recorder);
+            pendingUnmappedTests(device, recorder);
+            pendingPartialUnmapTests(device, recorder);
+            pendingUnitPartUnmapTests(device, recorder);
+            importWindowTests(device, recorder);
+            dataWordPositionsTests();
+            dataRefreshTests(device, recorder);
+            dataRunAccessTests(device, recorder);
+            imageMemoTests(device, recorder);
+            minLodTests(device, recorder);
+            uploadScratchReuseTests(device, recorder);
+            firstLayerViewTests(device, recorder);
+            sampledStorageBaseLevelUsageTests(device, recorder);
+            singleCubeTests(device, recorder);
+            cubeExtraSliceTests(device, recorder);
+            rotatedRepackTests(device, recorder);
+            atomicViewTests(device, recorder);
+            metadataPassTests(device, recorder);
+            cmaskPassTests(device, recorder);
+            pendingKeyStoreTests(device, recorder);
+            shadowedKeyStoreTests(device, recorder);
+            sampleDumpTests(device, recorder);
+            discardActionTests(device);
+            discardedSampleTests(device);
+            copiedDirectOrderingTests(device, recorder);
+            copiedWriteBackTests(device, recorder);
+            gpu.unlock();
+            hostImportUnmapTests(device, recorder);
+            drawSnapshotPatchTests(device);
+            drawSnapshotEpochTests(device);
+            gpu.lock();
+            encoderFailureFollowsTheBatchTests(device, recorder, gpu);
+            encoderPassEndSiteTests(device);
+            encoderPoolConstructionFailureTests(device);
+            encoderSegmentQueryTests(device);
+            encoderAdaptiveSegmentWaitTests(device);
+            encoderFailedSegmentTests(device);
+            encoderRuntimeSwitchTests(device, recorder);
+            encoderSlotFallbackTests(device);
+            recorder.Activate();
+            const auto commandsBefore = recorder.EncoderCounts().commands;
+            const bool drew = vertexTargetRangeTests(device, recorder, false);
+            Require(recorder.Encodes() == CommandEncoder::Enabled(), "the recorder suite's recorder did not follow APS5_RECORD_INLINE");
+            Require(!recorder.Encodes() || !drew || (recorder.EncoderCounts().commands != commandsBefore) != recordedInline, recordedInline ? "the recorder suite drew with APS5_NO_RECORD_ENCODER set but recorded commands through the encoder" : "the recorder suite drew but recorded no command through the encoder");
+            std::cout << "encoder recorded " << recorder.EncoderCounts().commands << " commands\n";
+        }
         std::cout << "Recorder read tracking and label tests passed\n";
         return 0;
     }

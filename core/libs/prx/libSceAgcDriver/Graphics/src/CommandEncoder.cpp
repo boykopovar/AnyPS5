@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -56,6 +57,7 @@ struct SlotState {
     std::atomic<CommandEncoder*> encoder{nullptr};
     std::atomic<unsigned> lookups{0};
     DeviceFunctions real;
+    const DeviceFunctions* table = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     bool claimed = false;
 };
@@ -71,13 +73,16 @@ std::mutex& slotMutex() {
 }
 
 struct TestDelay {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::function<void()> delay;
     std::atomic<bool> set{false};
 };
 
 std::atomic<std::size_t> liveChunks{0};
 std::atomic<unsigned> injectedWorkerStartFailures{0};
+#ifdef APS5_ENCODER_TEST_CLOCK
+std::atomic<std::uint64_t (*)()> testClock{nullptr};
+#endif
 
 TestDelay& testDelay() {
     static TestDelay value;
@@ -87,6 +92,13 @@ TestDelay& testDelay() {
 TestDelay& testBlocked() {
     static TestDelay value;
     return value;
+}
+
+void runBlockedHook() {
+    if (auto& hook = testBlocked(); hook.set.load(std::memory_order_relaxed)) [[unlikely]] {
+        std::shared_lock hookLock(hook.mutex);
+        if (hook.delay) hook.delay();
+    }
 }
 
 bool sameSite(const CommandEncoder::WaitSite& left, const CommandEncoder::WaitSite& right) {
@@ -130,9 +142,10 @@ CommandEncoder* deferring(VkCommandBuffer commands, const char* command) {
     return nullptr;
 }
 
-void traceWait(std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point end) noexcept {
+void traceWait(std::uint64_t startNs, std::uint64_t endNs) noexcept {
     if (!PerformanceTrace::Recording()) return;
-    if (auto* thread = PerformanceTrace::Thread()) thread->Add(TraceFormat::EncoderWaitScope, nullptr, start, end);
+    const auto at = [](std::uint64_t ns) { return std::chrono::steady_clock::time_point(std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds(ns))); };
+    if (auto* thread = PerformanceTrace::Thread()) thread->Add(TraceFormat::EncoderWaitScope, nullptr, at(startNs), at(endNs));
 }
 
 template<typename Packed>
@@ -518,6 +531,8 @@ void install(DeviceFunctions& table) {
     APS5_CUSTOM(cmdClearColorImage, clearColorImage);
     APS5_PLAIN(cmdBeginQuery);
     APS5_PLAIN(cmdEndQuery);
+    APS5_PLAIN(cmdWriteTimestamp);
+    APS5_PLAIN(cmdResetQueryPool);
 #undef APS5_PLAIN
 #undef APS5_CUSTOM
 }
@@ -537,18 +552,20 @@ bool CommandEncoder::Enabled() {
     return enabled;
 }
 
-std::size_t CommandEncoder::claim() {
+std::size_t CommandEncoder::claim(const DeviceFunctions& table) {
     std::lock_guard lock(slotMutex());
+    if (std::ranges::any_of(slots(), [&](const SlotState& state) { return state.claimed && state.table == &table; })) throw std::logic_error("AGC graphics: a second command encoder was attached to a device table another encoder already patches");
     for (std::size_t index = 0; index < Slots; ++index) {
         if (slots()[index].claimed) continue;
         slots()[index].claimed = true;
+        slots()[index].table = &table;
         return index;
     }
     return Slots;
 }
 
 std::unique_ptr<CommandEncoder> CommandEncoder::Attach(VkDevice device, DeviceFunctions& table, DeviceDispatch* dispatch) {
-    const auto slot = claim();
+    const auto slot = claim(table);
     if (slot == Slots) return nullptr;
     try {
         return std::unique_ptr<CommandEncoder>(new CommandEncoder(device, table, slot, dispatch != nullptr && dispatch->patched == &table ? dispatch : nullptr));
@@ -583,7 +600,7 @@ CommandEncoder::CommandEncoder(VkDevice device, DeviceFunctions& table, std::siz
     slots()[slot].device = device;
     if (dispatch != nullptr) {
         std::lock_guard dispatchLock(dispatch->mutex);
-        if (dispatch->encoders++ == 0) dispatch->original = real;
+        dispatch->original = real;
         dispatch->active.store(dispatch->patched, std::memory_order_release);
     }
     installAt(slot, table, std::make_index_sequence<Slots>{});
@@ -596,7 +613,10 @@ CommandEncoder::~CommandEncoder() {
         slots()[slot].encoder.store(nullptr, std::memory_order_release);
     }
     auto& lookups = slots()[slot].lookups;
-    for (auto held = lookups.load(std::memory_order_acquire); held != 0; held = lookups.load(std::memory_order_acquire)) lookups.wait(held, std::memory_order_acquire);
+    for (auto held = lookups.load(std::memory_order_acquire); held != 0; held = lookups.load(std::memory_order_acquire)) {
+        runBlockedHook();
+        lookups.wait(held, std::memory_order_acquire);
+    }
     Quiesce(WaitSite{Wait::Teardown, nullptr, 0});
     stopping.store(true, std::memory_order_seq_cst);
     posted.fetch_add(1, std::memory_order_seq_cst);
@@ -607,7 +627,6 @@ CommandEncoder::~CommandEncoder() {
     freeChunks(spare);
     if (dispatch != nullptr) {
         std::lock_guard dispatchLock(dispatch->mutex);
-        --dispatch->encoders;
         dispatch->active.store(dispatch->patched, std::memory_order_release);
     }
     std::lock_guard lock(slotMutex());
@@ -777,7 +796,6 @@ void CommandEncoder::StartSpan() noexcept {
 void CommandEncoder::useTable(bool original) noexcept {
     if (dispatch == nullptr || usingOriginal == original) return;
     std::lock_guard lock(dispatch->mutex);
-    if (original && dispatch->encoders != 1) return;
     dispatch->active.store(original ? &dispatch->original : dispatch->patched, std::memory_order_release);
     usingOriginal = original;
     swapCount.fetch_add(1, std::memory_order_relaxed);
@@ -789,21 +807,21 @@ void CommandEncoder::EndInline() noexcept {
 }
 
 void CommandEncoder::startTimedWindow() noexcept {
-    policy.ChargeOutside(waitNs.load(std::memory_order_relaxed) - waitsAtWindowEnd);
+    policy.ChargeOutside(producerWaitNs.load(std::memory_order_relaxed) - waitsAtWindowEnd);
     timedWindow = true;
-    windowStart = std::chrono::steady_clock::now();
+    windowStart = clockNs();
 }
 
 void CommandEncoder::endTimedWindow() noexcept {
     timedWindow = false;
-    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - windowStart).count());
-    waitsAtWindowEnd = waitNs.load(std::memory_order_relaxed);
+    const auto ns = clockNs() - windowStart;
+    waitsAtWindowEnd = producerWaitNs.load(std::memory_order_relaxed);
     policy.Charge(ns);
 }
 
 void CommandEncoder::decide(std::source_location where) noexcept {
     if (policy.LastEncoded()) Quiesce(WaitSite::At(Wait::Open, where));
-    policy.ChargeOutside(waitNs.load(std::memory_order_relaxed) - waitsAtWindowEnd);
+    policy.ChargeOutside(producerWaitNs.load(std::memory_order_relaxed) - waitsAtWindowEnd);
     const auto decision = policy.Decide();
     (decision.encode ? encodedDecisions : inlineDecisions).fetch_add(1, std::memory_order_relaxed);
     if (!profiled) return;
@@ -840,18 +858,16 @@ void CommandEncoder::await(const WaitSite& site, bool flushed) noexcept {
         if (flushed) note(site, 0, false, true);
         return;
     }
-    if (auto& hook = testBlocked(); hook.set.load(std::memory_order_relaxed)) [[unlikely]] {
-        std::lock_guard hookLock(hook.mutex);
-        if (hook.delay) hook.delay();
-    }
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = clockNs();
+    runBlockedHook();
     if (!SpinUntil(HandoffSpinWindow(), [&] { return executed.load(std::memory_order_acquire) >= through; })) {
         for (auto seen = executed.load(std::memory_order_acquire); seen < through; seen = executed.load(std::memory_order_acquire)) executed.wait(seen, std::memory_order_acquire);
     }
-    const auto end = std::chrono::steady_clock::now();
-    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    const auto end = clockNs();
+    const auto ns = end - start;
     waitCount.fetch_add(1, std::memory_order_relaxed);
     waitNs.fetch_add(ns, std::memory_order_relaxed);
+    if (owner.load(std::memory_order_relaxed) == std::this_thread::get_id()) producerWaitNs.fetch_add(ns, std::memory_order_relaxed);
     traceWait(start, end);
     note(site, ns, true, flushed);
 }
@@ -890,17 +906,19 @@ void CommandEncoder::printSites(bool final) noexcept {
 
 void CommandEncoder::awaitSpare() noexcept {
     refuseEncoderThread();
-    const auto start = std::chrono::steady_clock::now();
+    const auto start = clockNs();
     const auto seen = executed.load(std::memory_order_acquire);
     {
         std::lock_guard lock(queueMutex);
         if (spare != nullptr) return;
     }
+    runBlockedHook();
     executed.wait(seen, std::memory_order_acquire);
-    const auto end = std::chrono::steady_clock::now();
-    const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count());
+    const auto end = clockNs();
+    const auto ns = end - start;
     waitCount.fetch_add(1, std::memory_order_relaxed);
     waitNs.fetch_add(ns, std::memory_order_relaxed);
+    producerWaitNs.fetch_add(ns, std::memory_order_relaxed);
     traceWait(start, end);
     note(WaitSite{Wait::ChunkPool, nullptr, 0}, ns, true, false);
 }
@@ -1013,6 +1031,19 @@ CommandEncoder::Chunk::~Chunk() {
 void CommandEncoder::freeChunks(Chunk*& list) noexcept {
     while (list != nullptr) delete std::exchange(list, list->next);
 }
+
+std::uint64_t CommandEncoder::clockNs() noexcept {
+#ifdef APS5_ENCODER_TEST_CLOCK
+    if (auto* clock = testClock.load(std::memory_order_relaxed)) return clock();
+#endif
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+#ifdef APS5_ENCODER_TEST_CLOCK
+void CommandEncoder::SetClockForTesting(std::uint64_t (*clock)()) {
+    testClock.store(clock, std::memory_order_release);
+}
+#endif
 
 void CommandEncoder::FailNextWorkerStartsForTest(unsigned count) {
     injectedWorkerStartFailures.store(count, std::memory_order_relaxed);

@@ -1,11 +1,19 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/CommandEncoder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "EncoderReplayGate.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 namespace AgcDriver {
@@ -16,11 +24,62 @@ struct VulkanDeviceTestAccess {
 
 }
 
+namespace {
+
+using namespace AgcDriver::Graphics;
+
+struct InjectedFailure {};
+
+bool MeshArgumentsOutliveAThrowAfterTheirKernel(const Context& context, Recorder& recorder, const Buffer& record) {
+    constexpr std::uint64_t GuestArguments = 0x7000'0000;
+    State state{};
+    state.stages.mesh = ShaderRecompiler::MeshConfiguration{4u, 32u, 96u, 96u, 32u, 128u, 2048u, 0u, 4u};
+    AgcDriver::Pm4::DrawParameters draw{};
+    draw.indexCount = 96;
+    draw.instanceCount = 1;
+    AgcDriver::Pm4::DrawParameters::IndirectDraw args{};
+    args.arguments = GuestArguments;
+    HostImport argumentImport{};
+    argumentImport.base = GuestArguments;
+    argumentImport.bytes = 4096;
+    argumentImport.address = record.DeviceAddress();
+    std::shared_ptr<Buffer> arguments;
+    std::weak_ptr<Buffer> queuedFor;
+    bool ownedWhenQueued = false;
+    bool threw = false;
+    bool observed = false;
+    std::atomic<bool> aliveAtReplay{false};
+    const auto commands = recorder.Commands();
+    {
+        EncoderReplayGate gate([&] { aliveAtReplay.store(!queuedFor.expired(), std::memory_order_release); });
+        try {
+            Recorder::EncodingWindow window(recorder);
+            Require(window.Encoded(), "the mesh argument window was not encoded");
+            const auto unwindGuard = recorder.UnwindGuard();
+            RecordMeshArgumentsForTesting(context, commands, recorder, state, draw, args, argumentImport, [&](std::uint32_t count) {
+                if (count != 2) return;
+                ownedWhenQueued = arguments != nullptr;
+                queuedFor = arguments;
+                throw InjectedFailure{};
+            }, arguments);
+        } catch (const InjectedFailure&) {
+            threw = true;
+        }
+        observed = gate.Observed();
+    }
+    recorder.Sync();
+    if (!threw) return false;
+    Require(ownedWhenQueued, "the mesh argument buffer was not owned by the caller when its kernel was queued, so a throw before the helper returned released it under the queued kernel");
+    Require(observed && aliveAtReplay.load(std::memory_order_acquire), "the mesh argument buffer was released before the encoder replayed the kernel that writes it");
+    return true;
+}
+
+}
+
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        using namespace AgcDriver::Graphics;
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         if (!context.meshShader) {
             std::printf("skipped, the device has no mesh shader support\n");
@@ -55,6 +114,7 @@ int main() {
         const auto queued = after.commands - before.commands;
         Require(queued == 6, "the mesh argument kernel bypassed the encoder window: " + std::to_string(queued) + " commands queued, expected the leading barrier plus the kernel's barrier, bind, push constants, dispatch and barrier");
         recorder->Sync();
+        Require(MeshArgumentsOutliveAThrowAfterTheirKernel(context, *recorder, record), "the mesh argument kernel was not queued on the GPU indirect path");
         std::cout << "encoded mesh arguments test passed\n";
         return 0;
     } catch (const std::exception& error) {

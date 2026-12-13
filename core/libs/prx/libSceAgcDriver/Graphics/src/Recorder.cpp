@@ -3152,11 +3152,13 @@ VkQueryPool Recorder::timingQueries(const Batch& batch, std::size_t index) {
 std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
     const bool full = open->classTimed;
     if (!full && !(key == BatchTimingKey && BatchStampsEnabled())) return NoTiming;
-    const auto commands = live();
+    std::optional<EncodingWindow> window;
+    if (encodesTimingQueries()) window.emplace(*this);
+    const auto timing = timingCommands(window.has_value() && window->Encoded());
     if (open->queries == VK_NULL_HANDLE) {
         open->queries = timingPool();
         if (open->queries == VK_NULL_HANDLE) return NoTiming;
-        function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, open->queries, 0, full ? MaxTimedRanges * 2 : 2);
+        timing.resetQueryPool(timing.commands, open->queries, 0, full ? MaxTimedRanges * 2 : 2);
     }
     const auto used = open->timedKeys.size();
     auto capacity = full ? (open->morePools.size() + 1) * MaxTimedRanges : std::size_t{1};
@@ -3166,7 +3168,7 @@ std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
         if (open->morePools.back() == VK_NULL_HANDLE) {
             open->morePools.pop_back();
         } else {
-            function(cmdResetQueryPool, "vkCmdResetQueryPool")(commands, open->morePools.back(), 0, MaxTimedRanges * 2);
+            timing.resetQueryPool(timing.commands, open->morePools.back(), 0, MaxTimedRanges * 2);
             capacity += MaxTimedRanges;
         }
     }
@@ -3179,7 +3181,7 @@ std::uint32_t Recorder::beginTiming(std::uint64_t key, bool insidePass) {
     open->timedBytes.push_back(0);
     // Both stamps wait for everything before them to complete, so the range is the timed work alone
     // (a top-of-pipe stamp is not held back by the barrier that precedes the work).
-    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timingQueries(*open, index), index % MaxTimedRanges * 2);
+    timing.writeTimestamp(timing.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timingQueries(*open, index), index % MaxTimedRanges * 2);
     return index;
 }
 
@@ -3188,7 +3190,19 @@ void Recorder::EndGpuTiming(std::uint32_t index, std::uint64_t bytes) {
     const auto pool = timingQueries(*open, index);
     if (pool == VK_NULL_HANDLE) return;
     if (index < open->timedBytes.size()) open->timedBytes[index] += bytes;
-    context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(live(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index % MaxTimedRanges * 2 + 1);
+    std::optional<EncodingWindow> window;
+    if (encodesTimingQueries()) window.emplace(*this);
+    const auto timing = timingCommands(window.has_value() && window->Encoded());
+    timing.writeTimestamp(timing.commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, index % MaxTimedRanges * 2 + 1);
+}
+
+bool Recorder::encodesTimingQueries() const {
+    return encodedQueries != nullptr && encodedQueries->cmdWriteTimestamp != nullptr && encodedQueries->cmdResetQueryPool != nullptr;
+}
+
+Recorder::TimingCommands Recorder::timingCommands(bool encoded) {
+    if (encoded) return {open->commands.Get(BatchCommands::Use::Interposed), encodedQueries->cmdWriteTimestamp, encodedQueries->cmdResetQueryPool};
+    return {live(), context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp"), function(cmdResetQueryPool, "vkCmdResetQueryPool")};
 }
 
 namespace {

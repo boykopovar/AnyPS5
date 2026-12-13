@@ -6,6 +6,7 @@
 #include <atomic>
 #include <csignal>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <optional>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -284,6 +286,7 @@ void Compare(const std::map<VkCommandBuffer, std::vector<std::string>>& expected
         Require(actual.size() == sequence.size(), std::string(scenario) + ": command buffer " + std::to_string(Raw(commands)) + " recorded " + std::to_string(actual.size()) + " commands, inline records " + std::to_string(sequence.size()));
         for (std::size_t index = 0; index < sequence.size(); ++index) Require(actual[index] == sequence[index], std::string(scenario) + ": command " + std::to_string(index) + " on command buffer " + std::to_string(Raw(commands)) + " is '" + actual[index] + "', inline records '" + sequence[index] + "'");
     }
+    for (const auto& [commands, actual] : recorded) Require(expected.contains(commands) || actual.empty(), std::string(scenario) + ": command buffer " + std::to_string(Raw(commands)) + " recorded " + std::to_string(actual.size()) + " commands, inline records none");
 }
 
 std::map<VkCommandBuffer, CommandEncoder::Recording>& Recordings() {
@@ -304,6 +307,25 @@ void Reset() {
 std::size_t Recorded(VkCommandBuffer commands) {
     std::lock_guard lock(logMutex);
     return recorded[commands].size();
+}
+
+void CompareRejectsDrawsOnOtherBuffers() {
+    const auto expected = Handle<VkCommandBuffer>(0x1c00);
+    const auto stray = Handle<VkCommandBuffer>(0x1c80);
+    Reset();
+    Log(expected, "draw 1 1 0 0");
+    Log(stray, "draw 2 1 0 0");
+    bool rejected = false;
+    try {
+        Compare({{expected, {"draw 1 1 0 0"}}}, "a stray draw");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    Require(rejected, "the comparison accepted a draw recorded on a command buffer the program never used");
+    Reset();
+    Log(expected, "draw 1 1 0 0");
+    Recorded(stray);
+    Compare({{expected, {"draw 1 1 0 0"}}}, "a command buffer that was only looked up");
 }
 
 std::unique_ptr<CommandEncoder> Attached(VkDevice device, DeviceFunctions& table) {
@@ -682,29 +704,113 @@ void ForeignLookupWhileAWindowIsOpenProceeds() {
     Compare({{commands, {"draw 1 1 0 0", "draw 2 1 0 0"}}, {own, {"draw 7 1 0 0"}}}, "a foreign lookup");
 }
 
+bool WaitFor(const std::function<bool()>& done) {
+    const auto giveUp = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= giveUp) return false;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+void RetirementWaitsForALookupInFlight() {
+    Reset();
+    auto table = FakeTable();
+    const auto device = Handle<VkDevice>(0x5c);
+    auto encoder = Attached(device, table);
+    const auto commands = Handle<VkCommandBuffer>(0x1d00);
+    struct Handshake {
+        std::thread::id retiring = std::this_thread::get_id();
+        std::atomic<bool> held{true};
+        std::atomic<bool> pinned{false};
+        std::atomic<bool> proceed{false};
+        std::atomic<bool> destroying{false};
+        std::atomic<bool> waitedForTheLookup{false};
+
+        void Proceed() {
+            proceed.store(true, std::memory_order_release);
+            proceed.notify_all();
+        }
+    };
+    const auto handshake = std::make_shared<Handshake>();
+    CommandEncoder::SetDelayForTesting([handshake] { handshake->held.wait(true, std::memory_order_acquire); });
+    CommandEncoder::SetBlockedHookForTesting([handshake] {
+        if (std::this_thread::get_id() != handshake->retiring) {
+            handshake->pinned.store(true, std::memory_order_release);
+            handshake->proceed.wait(false, std::memory_order_acquire);
+            return;
+        }
+        if (!handshake->destroying.load(std::memory_order_acquire)) return;
+        if (!handshake->proceed.load(std::memory_order_acquire)) handshake->waitedForTheLookup.store(true, std::memory_order_release);
+        handshake->Proceed();
+    });
+    encoder->Open(commands, RecordingOf(commands));
+    table.cmdDraw(commands, 1, 1, 0, 0);
+    encoder->Close();
+    std::thread lookup([device] { AgcDriver::Graphics::BeforeCommandLookup(device); });
+    const bool inFlight = WaitFor([&] { return handshake->pinned.load(std::memory_order_acquire); });
+    handshake->held.store(false, std::memory_order_release);
+    handshake->held.notify_all();
+    encoder->Quiesce();
+    handshake->destroying.store(true, std::memory_order_release);
+    if (inFlight) encoder.reset();
+    if (inFlight && !handshake->waitedForTheLookup.load(std::memory_order_acquire)) {
+        lookup.detach();
+        Require(false, "a slot was retired while a lookup that pinned it was still in flight");
+    }
+    handshake->Proceed();
+    lookup.join();
+    CommandEncoder::SetBlockedHookForTesting({});
+    CommandEncoder::SetDelayForTesting({});
+    Require(inFlight, "a lookup on another thread did not wait for the queued replay");
+}
+
 void LookupsSurviveSlotChurn() {
     Reset();
     auto table = FakeTable();
     const auto steady = Handle<VkDevice>(0x4a);
     const auto churned = Handle<VkDevice>(0x4b);
     const auto attached = Attached(steady, table);
-    std::atomic<bool> stop{false};
+    constexpr int Rounds = 100;
+    std::atomic<bool> held{true};
+    std::atomic<int> requested{0};
+    std::atomic<int> pinned{0};
+    const auto churner = std::this_thread::get_id();
+    CommandEncoder::SetDelayForTesting([&] { held.wait(true, std::memory_order_acquire); });
+    CommandEncoder::SetBlockedHookForTesting([&] {
+        if (std::this_thread::get_id() == churner) return;
+        pinned.fetch_add(1, std::memory_order_release);
+    });
     std::thread lookups([&] {
-        while (!stop.load(std::memory_order_acquire)) {
+        for (int round = 1; round <= Rounds; ++round) {
+            for (auto seen = requested.load(std::memory_order_acquire); seen < round; seen = requested.load(std::memory_order_acquire)) requested.wait(seen, std::memory_order_acquire);
             AgcDriver::Graphics::BeforeCommandLookup(steady);
             AgcDriver::Graphics::BeforeCommandLookup(churned);
         }
     });
-    for (int round = 0; round < 300; ++round) {
+    bool overlapped = true;
+    for (int round = 1; round <= Rounds && overlapped; ++round) {
         auto other = FakeTable();
         const auto encoder = Attached(churned, other);
         const auto commands = Handle<VkCommandBuffer>(0xd00);
+        held.store(true, std::memory_order_release);
         encoder->Open(commands, RecordingOf(commands));
         other.cmdDraw(commands, 1, 1, 0, 0);
         encoder->Close();
+        requested.store(round, std::memory_order_release);
+        requested.notify_all();
+        overlapped = WaitFor([&] { return pinned.load(std::memory_order_acquire) == round; });
+        held.store(false, std::memory_order_release);
+        held.notify_all();
     }
-    stop.store(true, std::memory_order_release);
+    if (!overlapped) {
+        requested.store(Rounds, std::memory_order_release);
+        requested.notify_all();
+    }
     lookups.join();
+    CommandEncoder::SetBlockedHookForTesting({});
+    CommandEncoder::SetDelayForTesting({});
+    Require(overlapped, "a lookup on another thread did not pin a churned encoder while it still had a queued replay");
 }
 
 void RawCallAfterLookupKeepsOrder() {
@@ -861,6 +967,44 @@ void WaitsAreAttributedToTheirCallSites() {
     const auto report = CommandEncoder::Report(sites, 2);
     Require(report.find("4 more sites") != std::string::npos && report.find(CommandEncoder::Describe(sites.front().site)) != std::string::npos, "the site report does not name the costliest site and the rest:" + report);
     Require(CommandEncoder::Describe(Site::At(Wait::Lookup, lookup)).find("WaitsAreAttributedToTheirCallSites:" + std::to_string(lookup.line())) != std::string::npos, "a call site is not described by its function and line: " + CommandEncoder::Describe(Site::At(Wait::Lookup, lookup)));
+}
+
+PFN_vkVoidFunction VKAPI_CALL ResolveEverything(VkDevice, const char*) {
+    return reinterpret_cast<PFN_vkVoidFunction>(&FakeDraw);
+}
+
+void ResolvedLookupsKeepTheirCallSites() {
+    using Wait = CommandEncoder::Wait;
+    using Site = CommandEncoder::WaitSite;
+    SetEnvironment("APS5_PROFILE_ENCODER", "1");
+    Reset();
+    auto table = FakeTable();
+    const auto device = Handle<VkDevice>(0x5a);
+    const auto attached = Attached(device, table);
+    auto& encoder = *attached;
+    AgcDriver::Graphics::Context context{};
+    context.device = device;
+    context.deviceProc = &ResolveEverything;
+    const auto commands = Handle<VkCommandBuffer>(0x1a00);
+    StalledReplay replay;
+    encoder.Open(commands, RecordingOf(commands));
+    const auto stalled = [&](std::uint32_t draw) {
+        table.cmdDraw(commands, draw, 1, 0, 0);
+        replay.StallNextPost();
+    };
+    stalled(1);
+    context.Resolved(&DeviceFunctions::cmdDraw, "vkCmdDraw"); const auto first = std::source_location::current();
+    stalled(2);
+    context.Resolved(&DeviceFunctions::cmdDraw, "vkCmdDraw"); const auto second = std::source_location::current();
+    stalled(3);
+    context.ComputeBinding(); const auto binding = std::source_location::current();
+    encoder.Close();
+    encoder.Quiesce();
+    const auto sites = encoder.WaitsBySite();
+    RequireSite(sites, Site::At(Wait::Lookup, first), 1, 1);
+    RequireSite(sites, Site::At(Wait::Lookup, second), 1, 1);
+    RequireSite(sites, Site::At(Wait::Lookup, binding), 1, 1);
+    Require(sites.size() == 3, "a lookup through the table fallback was attributed to a site other than its caller:" + CommandEncoder::Report(sites, sites.size()));
 }
 
 }
@@ -1126,38 +1270,37 @@ void EncoderParksBetweenSpacedPosts() {
 }
 
 void ProducerAheadOfTheChunkPoolWaits() {
+    SetEnvironment("APS5_PROFILE_ENCODER", "1");
     Reset();
     auto table = FakeTable();
     const auto device = Handle<VkDevice>(0x4e);
     const auto commands = Handle<VkCommandBuffer>(0x1400);
     constexpr std::uint32_t Windows = 64;
-    std::atomic<bool> release{false};
-    std::atomic<bool> producerDone{false};
-    bool doneWhileHeld = true;
+    std::atomic<bool> held{true};
     CommandEncoder::Statistics counts{};
-    CommandEncoder::SetDelayForTesting([&] {
-        while (!release.load()) std::this_thread::yield();
+    std::vector<CommandEncoder::SiteWaits> sites;
+    CommandEncoder::SetDelayForTesting([&] { held.wait(true, std::memory_order_acquire); });
+    CommandEncoder::SetBlockedHookForTesting([&] {
+        held.store(false, std::memory_order_release);
+        held.notify_all();
     });
     {
         const auto attached = Attached(device, table);
         auto& encoder = *attached;
-        std::thread producer([&] {
-            for (std::uint32_t index = 0; index < Windows; ++index) {
-                encoder.Open(commands, RecordingOf(commands));
-                table.cmdDraw(commands, index, 1, 0, 0);
-                encoder.Close();
-            }
-            producerDone.store(true);
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        doneWhileHeld = producerDone.load();
-        release.store(true);
-        producer.join();
+        for (std::uint32_t index = 0; index < Windows; ++index) {
+            encoder.Open(commands, RecordingOf(commands));
+            table.cmdDraw(commands, index, 1, 0, 0);
+            encoder.Close();
+        }
         encoder.Quiesce();
         counts = encoder.Counts();
+        sites = encoder.WaitsBySite();
     }
+    CommandEncoder::SetBlockedHookForTesting({});
     CommandEncoder::SetDelayForTesting({});
-    Require(!doneWhileHeld, "a producer posted " + std::to_string(Windows) + " windows ahead of a held encoder without waiting for its chunk pool");
+    SetEnvironment("APS5_PROFILE_ENCODER", "0");
+    const auto* pool = SiteOf(sites, CommandEncoder::WaitSite{CommandEncoder::Wait::ChunkPool, nullptr, 0});
+    Require(pool != nullptr && pool->waits != 0, "a producer posted " + std::to_string(Windows) + " windows ahead of a held encoder without waiting for its chunk pool; sites:" + CommandEncoder::Report(sites, sites.size()));
     Require(Recorded(commands) == Windows && counts.waits != 0, "a producer that waited for the chunk pool recorded " + std::to_string(Recorded(commands)) + " of " + std::to_string(Windows) + " commands after " + std::to_string(counts.waits) + " waits");
 }
 
@@ -1336,10 +1479,99 @@ double NanosecondsSince(std::chrono::steady_clock::time_point start) {
     return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
 }
 
+std::atomic<bool> simulated{false};
+std::atomic<std::uint64_t> simulatedNs{0};
+
+std::uint64_t SimulatedNow() {
+    return simulatedNs.load(std::memory_order_acquire);
+}
+
+void Spend(std::uint64_t ns) {
+    if (simulated.load(std::memory_order_acquire)) simulatedNs.fetch_add(ns, std::memory_order_acq_rel);
+    else BusyFor(std::chrono::nanoseconds(ns));
+}
+
+class SimulatedTime {
+public:
+    SimulatedTime(const CommandEncoder& encoder, VkCommandBuffer commands, std::uint64_t handoffNs, std::uint64_t replayDelayNs = 0) : encoder(encoder), commands(commands), handoffNs(handoffNs), replayDelayNs(replayDelayNs) {
+        simulatedNs.store(0, std::memory_order_release);
+        simulated.store(true, std::memory_order_release);
+        CommandEncoder::SetClockForTesting(&SimulatedNow);
+        CommandEncoder::SetDelayForTesting([this] { replay(); });
+        CommandEncoder::SetBlockedHookForTesting([this] { blocked(); });
+    }
+
+    SimulatedTime(const SimulatedTime&) = delete;
+    SimulatedTime& operator=(const SimulatedTime&) = delete;
+
+    ~SimulatedTime() {
+        CommandEncoder::SetBlockedHookForTesting({});
+        CommandEncoder::SetDelayForTesting({});
+        CommandEncoder::SetClockForTesting(nullptr);
+        simulated.store(false, std::memory_order_release);
+    }
+
+    void RequireReleased() const {
+        std::lock_guard lock(mutex);
+        Require(!stuck, "the encoder thread replayed a chunk that no wait released, or a wait was not met within 10 s");
+    }
+
+    std::uint64_t ForeignWaits() const {
+        std::lock_guard lock(mutex);
+        return foreignWaits;
+    }
+
+private:
+    static constexpr auto GiveUp = std::chrono::seconds(10);
+
+    void replay() {
+        {
+            std::unique_lock lock(mutex);
+            if (!release.wait_for(lock, GiveUp, [&] { return started < releasedPosts; })) stuck = true;
+            ++started;
+        }
+        Spend(replayDelayNs);
+    }
+
+    void blocked() {
+        const auto posted = encoder.Counts().posts;
+        {
+            std::lock_guard lock(mutex);
+            if (std::this_thread::get_id() != producer) ++foreignWaits;
+            if (posted > releasedPosts) {
+                releasedPosts = posted;
+                Spend(handoffNs);
+            }
+        }
+        release.notify_all();
+        const auto giveUp = std::chrono::steady_clock::now() + GiveUp;
+        while (encoder.Behind(commands)) {
+            if (std::chrono::steady_clock::now() >= giveUp) {
+                std::lock_guard lock(mutex);
+                stuck = true;
+                return;
+            }
+            std::this_thread::yield();
+        }
+    }
+
+    const CommandEncoder& encoder;
+    const VkCommandBuffer commands;
+    const std::uint64_t handoffNs;
+    const std::uint64_t replayDelayNs;
+    const std::thread::id producer = std::this_thread::get_id();
+    mutable std::mutex mutex;
+    std::condition_variable release;
+    std::uint64_t releasedPosts = 0;
+    std::uint64_t started = 0;
+    std::uint64_t foreignWaits = 0;
+    bool stuck = false;
+};
+
 std::atomic<std::uint64_t> replayNs{0};
 
 VKAPI_ATTR void VKAPI_CALL BurnDraw(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t) {
-    BusyFor(std::chrono::nanoseconds(replayNs.load(std::memory_order_relaxed)));
+    Spend(replayNs.load(std::memory_order_relaxed));
 }
 
 DeviceFunctions BurnTable() {
@@ -1355,18 +1587,21 @@ struct Pattern {
     std::uint64_t encodeNs;
     bool waitsInWindow = false;
     std::uint64_t replayDelayNs = 0;
+    std::uint64_t handoffNs = 0;
 };
 
-double RunPattern(const Pattern& pattern, CommandEncoder::Handoff handoff, std::uint32_t draws, CommandEncoder::Statistics& counts) {
+double RunPattern(const Pattern& pattern, CommandEncoder::Handoff handoff, std::uint32_t draws, CommandEncoder::Statistics& counts, bool simulate = false) {
     const auto commands = Handle<VkCommandBuffer>(0x1700);
     auto table = BurnTable();
     replayNs.store(pattern.encodeNs, std::memory_order_relaxed);
-    if (pattern.replayDelayNs != 0) CommandEncoder::SetDelayForTesting([delay = pattern.replayDelayNs] { BusyFor(std::chrono::nanoseconds(delay)); });
+    if (!simulate && pattern.replayDelayNs != 0) CommandEncoder::SetDelayForTesting([delay = pattern.replayDelayNs] { BusyFor(std::chrono::nanoseconds(delay)); });
     const auto attached = Attached(Handle<VkDevice>(0x57), table);
     auto& encoder = *attached;
+    std::optional<SimulatedTime> time;
+    if (simulate) time.emplace(encoder, commands, pattern.handoffNs, pattern.replayDelayNs);
     const auto start = std::chrono::steady_clock::now();
     for (std::uint32_t index = 0; index < draws; ++index) {
-        BusyFor(std::chrono::nanoseconds(pattern.workNs));
+        Spend(pattern.workNs);
         const bool encoded = encoder.Admit(handoff);
         if (encoded) encoder.Open(commands, RecordingOf(commands));
         table.cmdDraw(commands, 3, 1, 0, 0);
@@ -1377,6 +1612,8 @@ double RunPattern(const Pattern& pattern, CommandEncoder::Handoff handoff, std::
     }
     encoder.Quiesce();
     const double ns = NanosecondsSince(start) / draws;
+    if (time) time->RequireReleased();
+    time.reset();
     CommandEncoder::SetDelayForTesting({});
     counts = encoder.Counts();
     return ns;
@@ -1407,7 +1644,7 @@ int HandoffBench() {
 }
 
 VKAPI_ATTR void VKAPI_CALL BurnInstanceDraw(VkCommandBuffer, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t microseconds) {
-    BusyFor(std::chrono::microseconds(microseconds));
+    Spend(std::uint64_t{microseconds} * 1000);
 }
 
 void HandoffChargesTheLastProbeBlocksBacklog() {
@@ -1420,24 +1657,29 @@ void HandoffChargesTheLastProbeBlocksBacklog() {
     constexpr std::uint64_t Backlogged = 12;
     constexpr std::uint64_t Windows = 2 * CommandEncoder::ProbeWindows + CommandEncoder::SettledSpanMin + 256;
     std::uint64_t inlined = 0;
-    for (std::uint64_t index = 0; index < Windows; ++index) {
-        const bool encoded = encoder.Admit(CommandEncoder::Handoff::Adaptive);
-        const bool backlogged = index % CommandEncoder::ProbeBlock >= CommandEncoder::ProbeBlock - Backlogged;
-        if (encoded) encoder.Open(commands, RecordingOf(commands));
-        table.cmdDraw(commands, 3, 1, 0, encoded ? (backlogged ? 2000u : 0u) : 50u);
-        if (encoded) {
-            encoder.Close();
-        } else {
-            encoder.EndInline();
-            ++inlined;
+    {
+        const SimulatedTime time(encoder, commands, 0);
+        for (std::uint64_t index = 0; index < Windows; ++index) {
+            const bool encoded = encoder.Admit(CommandEncoder::Handoff::Adaptive);
+            const bool backlogged = index % CommandEncoder::ProbeBlock >= CommandEncoder::ProbeBlock - Backlogged;
+            if (encoded) encoder.Open(commands, RecordingOf(commands));
+            table.cmdDraw(commands, 3, 1, 0, encoded ? (backlogged ? 2000u : 0u) : 50u);
+            if (encoded) {
+                encoder.Close();
+            } else {
+                encoder.EndInline();
+                ++inlined;
+            }
         }
+        encoder.Quiesce();
+        time.RequireReleased();
     }
-    encoder.Quiesce();
     Require(inlined == Windows - CommandEncoder::ProbeWindows, "the adaptive hand-off recorded " + std::to_string(inlined) + " of " + std::to_string(Windows) + " windows inline, not the " + std::to_string(Windows - CommandEncoder::ProbeWindows) + " outside its encoded probe blocks, so the backlog left by a probe's last encoded block was not charged to it");
 }
 
 void HandoffPolicyFollowsItsMeasuredCost() {
     constexpr std::uint32_t Draws = 6000;
+    constexpr std::uint64_t Encoded = 3 * CommandEncoder::ProbeWindows / 2;
     CommandEncoder::Statistics counts{};
     Reset();
     RunPattern({"never", 2, 1000, 0}, CommandEncoder::Handoff::Never, Draws, counts);
@@ -1446,11 +1688,11 @@ void HandoffPolicyFollowsItsMeasuredCost() {
     RunPattern({"always", 2, 1000, 0}, CommandEncoder::Handoff::Always, Draws, counts);
     Require(counts.inlined == 0 && counts.posts == Draws, "an always-handoff draw was recorded inline");
     Reset();
-    RunPattern({"short batches", 2, 1000, 0}, CommandEncoder::Handoff::Adaptive, Draws, counts);
-    Require(counts.inlined * 10 >= static_cast<std::uint64_t>(Draws) * 7, "the adaptive hand-off kept " + std::to_string(Draws - counts.inlined) + " of " + std::to_string(Draws) + " draws on the encoder although each batch cost more to wait for than to record");
+    RunPattern({"short batches", 2, 1000, 0, false, 0, 5000}, CommandEncoder::Handoff::Adaptive, Draws, counts, true);
+    Require(counts.inlined == Draws - Encoded, "the adaptive hand-off kept " + std::to_string(Draws - counts.inlined) + " of " + std::to_string(Draws) + " draws on the encoder, not the " + std::to_string(Encoded) + " of its three probes, although each batch cost more to wait for than to record");
     Reset();
-    RunPattern({"waits in every window", 1000000, 0, 0, true, 20000}, CommandEncoder::Handoff::Adaptive, Draws, counts);
-    Require(counts.inlined * 10 >= static_cast<std::uint64_t>(Draws) * 9, "the adaptive hand-off kept " + std::to_string(Draws - counts.inlined) + " of " + std::to_string(Draws) + " draws on the encoder although every window waited for the encoder thread's own time");
+    RunPattern({"waits in every window", 1000000, 0, 0, true, 20000}, CommandEncoder::Handoff::Adaptive, Draws, counts, true);
+    Require(counts.inlined == Draws - Encoded, "the adaptive hand-off kept " + std::to_string(Draws - counts.inlined) + " of " + std::to_string(Draws) + " draws on the encoder, not the " + std::to_string(Encoded) + " of its three probes, although every window waited for the encoder thread's own time");
     Reset();
     RunPattern({"first block", 64, 0, 0}, CommandEncoder::Handoff::Adaptive, CommandEncoder::ProbeBlock, counts);
     Require(counts.inlined == 0, "the adaptive hand-off recorded " + std::to_string(counts.inlined) + " draws of its first probe block inline");
@@ -1575,6 +1817,40 @@ void HandoffPolicyDecidesFromTheCostItIsGiven() {
     }
 }
 
+void HandoffIgnoresAnotherThreadsWaits() {
+    Reset();
+    const auto device = Handle<VkDevice>(0x5b);
+    const auto commands = Handle<VkCommandBuffer>(0x1b00);
+    DeviceFunctions table{};
+    table.cmdDraw = &BurnInstanceDraw;
+    const auto attached = Attached(device, table);
+    auto& encoder = *attached;
+    constexpr std::uint32_t ForeignWaitUs = 30000;
+    constexpr std::uint64_t Windows = CommandEncoder::ProbeWindows + 600;
+    constexpr std::uint64_t EncodedProbeBlocks = CommandEncoder::ProbeWindows / CommandEncoder::ProbeBlock / 2;
+    std::uint64_t inlined = 0;
+    {
+        const SimulatedTime time(encoder, commands, 0);
+        for (std::uint64_t window = 0; window < Windows; ++window) {
+            const bool encoded = encoder.Admit(CommandEncoder::Handoff::Adaptive);
+            const bool lastOfEncodedBlock = window < CommandEncoder::ProbeWindows && encoded && window % CommandEncoder::ProbeBlock == CommandEncoder::ProbeBlock - 1;
+            if (encoded) encoder.Open(commands, RecordingOf(commands));
+            table.cmdDraw(commands, 3, 1, 0, encoded ? (lastOfEncodedBlock ? ForeignWaitUs : 0u) : 50u);
+            if (encoded) {
+                encoder.Close();
+            } else {
+                encoder.EndInline();
+                ++inlined;
+            }
+            if (lastOfEncodedBlock) std::thread([&] { AgcDriver::Graphics::BeforeCommandLookup(device); }).join();
+        }
+        encoder.Quiesce();
+        time.RequireReleased();
+        Require(time.ForeignWaits() == EncodedProbeBlocks, "lookups on another thread waited " + std::to_string(time.ForeignWaits()) + " times for the replay of the " + std::to_string(EncodedProbeBlocks) + " encoded probe blocks");
+    }
+    Require(inlined == CommandEncoder::ProbeWindows / 2, "the adaptive hand-off recorded " + std::to_string(inlined) + " of " + std::to_string(Windows) + " windows inline, not the " + std::to_string(CommandEncoder::ProbeWindows / 2) + " of its probe's inline blocks, because another thread's wait for the encoder was charged to the producer's encoded windows");
+}
+
 void InlineSpansRunOnTheOriginalTable() {
     Reset();
     auto table = FakeTable();
@@ -1634,7 +1910,7 @@ void InlineSpansRunOnTheOriginalTable() {
         Require(counts.swaps == 119, "119 changes between inline and encoded windows swapped the device table " + std::to_string(counts.swaps) + " times");
     }
     CommandEncoder::SetDelayForTesting({});
-    Require(dispatch.active.load() == &table && dispatch.encoders == 0, "the device kept the original table after its encoder was destroyed");
+    Require(dispatch.active.load() == &table, "the device kept the original table after its encoder was destroyed");
 }
 
 void SwitchFlipEndsTheInlineSpan() {
@@ -1689,22 +1965,27 @@ void UnwindAfterASpanStillSettles() {
     Require(recordedAtCatch == 2, "a guard made during an inline span skipped the unwind drain after an encoded window: " + std::to_string(recordedAtCatch) + " of 2 commands recorded");
 }
 
-void SharedTableKeepsTheEncoderEntries() {
+void SecondEncoderOnATableIsRefused() {
     Reset();
     auto table = FakeTable();
     AgcDriver::Graphics::DeviceDispatch dispatch{&table};
     auto first = CommandEncoder::Attach(Handle<VkDevice>(0x49), table, &dispatch);
-    {
-        const auto second = CommandEncoder::Attach(Handle<VkDevice>(0x49), table, &dispatch);
-        Require(first != nullptr && second != nullptr, "no command encoder slot was free");
-        Require(!first->Admit(CommandEncoder::Handoff::Never), "a window was handed off with hand-off off");
-        first->EndInline();
-        Require(dispatch.active.load() == &table && first->Counts().swaps == 0, "an encoder swapped a device table another encoder also patches");
+    Require(first != nullptr, "no command encoder slot was free");
+    const auto patched = table.cmdDraw;
+    bool refused = false;
+    try {
+        static_cast<void>(CommandEncoder::Attach(Handle<VkDevice>(0x49), table, &dispatch));
+    } catch (const std::logic_error&) {
+        refused = true;
     }
+    Require(refused, "a second encoder was attached to a device table another encoder already patches");
+    Require(table.cmdDraw == patched && dispatch.original.cmdDraw == &FakeDraw, "a refused attach changed the device table or its original entries");
     Require(!first->Admit(CommandEncoder::Handoff::Never), "a window was handed off with hand-off off");
     first->EndInline();
-    Require(dispatch.active.load() == &dispatch.original, "the last encoder on a device table did not swap it for an inline window");
-    Require(dispatch.original.cmdDraw == &FakeDraw, "the original table holds an encoder entry");
+    Require(dispatch.active.load() == &dispatch.original, "the table's encoder did not swap it for an inline window after a refused attach");
+    first.reset();
+    Require(table.cmdDraw == &FakeDraw && dispatch.active.load() == &table, "the table's encoder did not restore it after a refused attach");
+    Require(CommandEncoder::Attach(Handle<VkDevice>(0x49), table, &dispatch) != nullptr, "a device table whose encoder was destroyed did not take a new one");
 }
 
 void ForeignCallsDuringSwaps() {
@@ -1763,6 +2044,7 @@ int main(int argc, char** argv) {
         setenv("APS5_HANDOFF_SPIN_US", "150", 1);
 #endif
         for (std::uint32_t seed = 1; seed <= 6; ++seed) RandomProgramRecordsWhatInlineRecords(seed, seed % 2 == 0);
+        CompareRejectsDrawsOnOtherBuffers();
         OtherThreadsRecordDirectlyWhileAWindowIsOpen();
         HookDuringUnencodedOpsWaits();
         EveryCommandOfTheTableIsInterposed();
@@ -1776,6 +2058,7 @@ int main(int argc, char** argv) {
         OwnersOutliveTheUnwindDrain();
         ForeignThreadCannotProduceIntoAnOpenWindow();
         ForeignLookupWhileAWindowIsOpenProceeds();
+        RetirementWaitsForALookupInFlight();
         LookupsSurviveSlotChurn();
         RawCallAfterLookupKeepsOrder();
         FailedReplayStaysWithItsRecording();
@@ -1790,14 +2073,16 @@ int main(int argc, char** argv) {
         EncoderParksBetweenSpacedPosts();
         ReplayFailureNeedsNoAllocation();
         WaitsAreAttributedToTheirCallSites();
+        ResolvedLookupsKeepTheirCallSites();
         SitesAreCountedOnlyWhenProfiled();
         HandoffPolicyFollowsItsMeasuredCost();
         HandoffChargesTheLastProbeBlocksBacklog();
         HandoffPolicyDecidesFromTheCostItIsGiven();
+        HandoffIgnoresAnotherThreadsWaits();
         InlineSpansRunOnTheOriginalTable();
         SwitchFlipEndsTheInlineSpan();
         UnwindAfterASpanStillSettles();
-        SharedTableKeepsTheEncoderEntries();
+        SecondEncoderOnATableIsRefused();
         ForeignCallsDuringSwaps();
         std::cout << "command encoder tests passed\n";
         return 0;
