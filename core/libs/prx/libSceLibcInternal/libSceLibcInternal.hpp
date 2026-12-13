@@ -18,6 +18,7 @@
 #include "prx/libSceLibcInternal/include/StreamDestructors.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
 #include "prx/libSceLibcInternal/include/Moneypunct.hpp"
+#include "prx/libSceLibcInternal/include/MoneyPut.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "prx/libSceLibcInternal/include/MultiPrecision.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports.hpp"
