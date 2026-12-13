@@ -2737,9 +2737,6 @@ int APS5_VABI sceIcuLegacyUnknown_INbKhQczj9s_nid_no_patch() {
 }
 APS5_EXPORT("INbKhQczj9s", sceIcuLegacyUnknown_INbKhQczj9s_nid_no_patch);
 
-int APS5_VABI _ZNK6icu_689ErrorCode13handleFailureEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator7hasNextEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -5271,9 +5268,6 @@ int APS5_VABI _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_689ErrorCodeD2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZN6icu_689BytesTrie8nextImplEPKhi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -5347,9 +5341,6 @@ int APS5_VABI _ZN6icu_6813UnicodeFilter7setDataEPKNS_23TransliterationRuleDataE_
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI sceIcuLegacyUnknown_e7ZvEjJf4To_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -5406,9 +5397,6 @@ int APS5_VABI _ZNK6icu_686Locale18getDisplayLanguageERNS_13UnicodeStringE_nid_po
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_689ErrorCode5resetEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZNK6icu_6810UnicodeSet11getRangeEndEi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -6547,9 +6535,6 @@ int APS5_VABI sceIcuLegacyUnknown_mzAC0wC2Ntc_nid_no_patch() {
 }
 APS5_EXPORT("mzAC0wC2Ntc", sceIcuLegacyUnknown_mzAC0wC2Ntc_nid_no_patch);
 
-int APS5_VABI _ZN6icu_689ErrorCodeD0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI _ZNK6icu_6810ICUService15getDisplayNamesERNS_7UVectorERKNS_6LocaleEPKNS_13UnicodeStringER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -6787,9 +6772,6 @@ int APS5_VABI sceIcuLegacyUnknown_osoom0ghhoE_nid_no_patch() {
 }
 APS5_EXPORT("osoom0ghhoE", sceIcuLegacyUnknown_osoom0ghhoE_nid_no_patch);
 
-int APS5_VABI _ZNK6icu_689ErrorCode13assertSuccessEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 void APS5_VABI uprv_tzname_clear_cache_nid_postfix() {
     uprv_tzname_clear_cache();
@@ -7689,9 +7671,6 @@ int APS5_VABI _ZN6icu_6813LocaleBuilder18copyExtensionsFromERKNS_6LocaleER10UErr
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_689ErrorCodeD1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
 
 int APS5_VABI sceIcuLegacyUnknown_wOPixgiIoJ8_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
