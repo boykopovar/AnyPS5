@@ -5255,7 +5255,7 @@ void RunAddressCopyCapTests(const Context& context, const BdaTestAccess& access,
     std::cout << (remembered ? "an address-based build answered from a remembered budget refusal evicts instead of copying a partly unwatched heap past the cap\n" : "an address-based build serves a partly unwatched heap whose import is over the budget\n");
 }
 
-void RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& access) {
+bool RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& access) {
     constexpr std::size_t block = 65536;
     constexpr std::size_t heapBytes = 32 * block;
     constexpr std::size_t idleBytes = 16 * block;
@@ -5263,7 +5263,7 @@ void RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& 
 #ifdef _WIN32
     if (!GuestArena::GuestArenaAvailable_nid_postfix()) {
         std::cout << "guest arena unavailable: the last-resort import not tested\n";
-        return;
+        return false;
     }
 #endif
     struct Piece {
@@ -5351,6 +5351,7 @@ void RunAddressCopyLastResortTests(const Context& context, const BdaTestAccess& 
 #endif
     }
     std::cout << "a build under a full import budget evicts imports this frame used before copying past the cap, and copies past it instead of stopping\n";
+    return true;
 }
 
 void RunAddressCopyCapMirrorTests(const Context& context, const BdaTestAccess& access, int frames) {

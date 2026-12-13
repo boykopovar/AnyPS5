@@ -17416,9 +17416,9 @@ int main(int argc, char** argv) {
                 {},
                 {}
             };
-            RunAddressCopyLastResortTests(context, access);
+            const bool tested = RunAddressCopyLastResortTests(context, access);
             Require(mock.live == 0, "the last-resort import test leaked Vulkan objects");
-            return 0;
+            return tested ? 0 : 77;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--address-copy-cap" || std::string_view(argv[1]) == "--address-copy-cap-remembered" || std::string_view(argv[1]) == "--address-copy-cap-mirror" || std::string_view(argv[1]) == "--unwatched-mirror-import")) {
 #ifdef _WIN32
@@ -17450,6 +17450,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--host-import-idle") {
+#ifdef _WIN32
+            _putenv_s("APS5_HOST_IMPORT_IDLE_MS", "0");
+#else
+            setenv("APS5_HOST_IMPORT_IDLE_MS", "0", 1);
+#endif
             mock = MockVulkan{};
             auto context = mockContext();
             context.bufferDeviceAddress = true;
