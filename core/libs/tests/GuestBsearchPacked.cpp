@@ -43,6 +43,14 @@ static int APS5_VABI CountingNonDereferencingCompare(const void* left, const voi
     return (a > b) - (a < b);
 }
 
+static int g_recordedAnswer = 0;
+static std::vector<std::uintptr_t> g_recordedElements;
+
+static int APS5_VABI RecordingCompare(const void*, const void* element) {
+    g_recordedElements.push_back(reinterpret_cast<std::uintptr_t>(element));
+    return g_recordedAnswer;
+}
+
 static int APS5_VABI CompareUint32(const void* left, const void* right) {
     std::uint32_t a = 0;
     std::uint32_t b = 0;
@@ -85,8 +93,21 @@ int main() {
         } catch (const std::invalid_argument&) {
         }
     };
-    expectInvalidArgument(&sample, nullptr, keys.size(), sizeof(unsigned char), Compare);
     expectInvalidArgument(&sample, keys.data(), keys.size(), sizeof(unsigned char), nullptr);
+
+    g_recordedAnswer = -1;
+    g_recordedElements.clear();
+    Require(bsearch_nid_postfix(&sample, nullptr, keys.size(), sizeof(unsigned char), RecordingCompare) == nullptr);
+    Require((g_recordedElements == std::vector<std::uintptr_t>{4, 2, 1, 0}));
+    g_recordedAnswer = 1;
+    g_recordedElements.clear();
+    Require(bsearch_nid_postfix(&sample, nullptr, keys.size(), sizeof(unsigned char), RecordingCompare) == nullptr);
+    Require((g_recordedElements == std::vector<std::uintptr_t>{4, 7, 8}));
+    g_recordedAnswer = 0;
+    g_recordedElements.clear();
+    Require(bsearch_nid_postfix(&sample, nullptr, keys.size(), sizeof(unsigned char), RecordingCompare) ==
+            reinterpret_cast<void*>(4));
+    Require((g_recordedElements == std::vector<std::uintptr_t>{4}));
 
     bool overflowed = false;
     try {

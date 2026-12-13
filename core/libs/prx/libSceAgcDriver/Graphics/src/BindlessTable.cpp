@@ -156,6 +156,7 @@ void BindlessTable::Publish(Recorder& recorder) {
         const auto bytes = words.size() * sizeof(std::uint32_t);
         if (grown) {
             Require(table == nullptr || recorder.KeepWithOutstanding(table), "could not keep the previous bindless key table alive");
+            if (table != nullptr) recorder.KeepBytes(table.get(), static_cast<std::size_t>(tableBuckets) * Abi::BucketBytes);
             table = std::make_shared<Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             tableBuckets = keys.Buckets();
         }
@@ -163,7 +164,7 @@ void BindlessTable::Publish(Recorder& recorder) {
             auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             std::memcpy(staging->Bytes().data(), words.data(), bytes);
             const VkBufferCopy region{0, 0, bytes};
-            recorder.Keep(staging);
+            recorder.Keep(staging, bytes);
             context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
             ++totals.uploads;
         } else {

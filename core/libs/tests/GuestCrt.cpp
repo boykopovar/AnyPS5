@@ -6,6 +6,19 @@
 #include <cfenv>
 #include <climits>
 #include <cerrno>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -44,7 +57,40 @@ static bool LibcViolation(const char* message) {
     return matched;
 }
 
-int main() {
+static void CheckDefaultConstraintHandler(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probe = "anyps5-guest-crt-handler-" + std::to_string(stamp) + ".txt";
+    std::string programText("guest_crt_tests");
+    std::string flag = "--default-constraint-handler-child";
+    std::string probePath = probe.string();
+    char* arguments[] = {programText.data(), flag.data(), probePath.data(), nullptr};
+#ifdef _WIN32
+    Require(_spawnv(_P_WAIT, executable, arguments) == 0);
+#else
+    pid_t child = 0;
+    Require(::posix_spawn(&child, executable, nullptr, nullptr, arguments, environ) == 0);
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+    std::ifstream stream(probe, std::ios::binary);
+    const std::string content{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+    stream.close();
+    std::filesystem::remove(probe);
+    Require(content == "constraint text\n\n");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--default-constraint-handler-child") == 0) {
+        if (freopen_nid_postfix(argv[2], "w", __stderrp_nid_postfix) != __stderrp_nid_postfix) return 2;
+        SonyDefaultConstraintHandler("constraint text", nullptr, 0);
+        SonyDefaultConstraintHandler(nullptr, nullptr, 0);
+        FileStream* saved = __stderrp_nid_postfix;
+        __stderrp_nid_postfix = nullptr;
+        SonyDefaultConstraintHandler("suppressed", nullptr, 0);
+        __stderrp_nid_postfix = saved;
+        Require(fflush_nid_postfix(__stderrp_nid_postfix) == 0);
+        return 0;
+    }
     Require(sceAmprFpclassifyd(std::numeric_limits<double>::quiet_NaN()) == 2);
     Require(sceAmprFpclassifyd(std::numeric_limits<double>::infinity()) == 1);
     Require(sceAmprFpclassifyd(0.0) == 0);
@@ -370,4 +416,5 @@ int main() {
         for (int draw = 0; draw < 8; ++draw) randomChanged |= random() != firstRandom;
         Require(randomChanged);
     }
+    CheckDefaultConstraintHandler(argv[0]);
 }
