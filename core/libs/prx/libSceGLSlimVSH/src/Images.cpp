@@ -505,7 +505,7 @@ void APS5_VABI glClear_nid_postfix(GLenum mask) {
         Image* image = c.framebuffer ? c.framebuffer->attachments[component].Get() : &Thread().draw->image;
         if (!image) continue;
         std::int64_t x0 = 0, y0 = 0, x1 = image->width, y1 = image->height;
-        if (c.enabled.contains(0x0c11)) {
+        if ((c.enabledMask & (1u << CapabilityBit_nid_no_patch(0x0c11))) != 0) {
             auto& box = c.state[0x0c10];
             x0 = std::max<std::int64_t>(0, box[0]); y0 = std::max<std::int64_t>(0, box[1]);
             x1 = std::min<std::int64_t>(x1, std::int64_t(box[0]) + std::int64_t(box[2]));

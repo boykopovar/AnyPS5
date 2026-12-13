@@ -1,17 +1,26 @@
 #include "prx/libSceVideoOut/include/MouseInput.hpp"
 #include "prx/libSceMouse/include/MouseState.hpp"
 #include "prx/libSceIme/include/ModalDialog.hpp"
+#include "prx/libSceIme/include/ImeInput.hpp"
 
 #include "SDL_mouse.h"
 #include "SDL_video.h"
 #include <cmath>
 #include <cstdio>
 
+namespace {
+
+bool DialogCapturesInput() {
+    return ModalDialogCapturesInput_nid_postfix() || ImeCapturesHostText_nid_postfix();
+}
+
+}
+
 void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
     MouseInputEvent input{};
     switch (event.type) {
         case SDL_MOUSEMOTION:
-            if (event.motion.windowID != windowId || !focused || padOwnsMouse || ModalDialogCapturesInput_nid_postfix()) return;
+            if (event.motion.windowID != windowId || !focused || padOwnsMouse || DialogCapturesInput()) return;
             input.x = scaled(event.motion.xrel, scaleX, remainderX);
             input.y = scaled(event.motion.yrel, scaleY, remainderY);
             input.countsX = event.motion.xrel;
@@ -21,7 +30,7 @@ void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
         case SDL_MOUSEBUTTONUP:
             if (event.button.windowID != windowId || !focused) return;
             if (padOwnsMouse && event.type == SDL_MOUSEBUTTONDOWN) return;
-            if (ModalDialogCapturesInput_nid_postfix()) {
+            if (DialogCapturesInput()) {
                 if (suspended) return;
                 suspended = true;
                 input.resetButtons = true;
@@ -37,7 +46,7 @@ void MouseInput::HandleEvent(const SDL_Event& event, unsigned windowId) {
             input.pressed = event.type == SDL_MOUSEBUTTONDOWN;
             break;
         case SDL_MOUSEWHEEL:
-            if (event.wheel.windowID != windowId || !focused || padOwnsMouse || ModalDialogCapturesInput_nid_postfix()) return;
+            if (event.wheel.windowID != windowId || !focused || padOwnsMouse || DialogCapturesInput()) return;
             input.wheel = event.wheel.y;
             input.tilt = event.wheel.x;
             if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {

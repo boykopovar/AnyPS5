@@ -6,11 +6,11 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -98,6 +98,11 @@ struct Surface {
     GLint mipmapLevel = 0;
 };
 
+struct QueryValues {
+    std::array<double, 16> data{};
+    std::size_t count = 0;
+};
+
 struct Context {
     bool deleted = false;
     bool bound = false;
@@ -105,7 +110,7 @@ struct Context {
     std::shared_ptr<ShareGroup> share = std::make_shared<ShareGroup>();
     GLenum error = 0;
     std::map<GLenum, std::vector<double>> state;
-    std::set<GLenum> enabled{0x0bd0};
+    std::uint16_t enabledMask = 1u << 2;
     std::array<Attribute, 8> attributes;
     std::shared_ptr<Buffer> arrayBuffer;
     std::shared_ptr<Buffer> elementBuffer;
@@ -139,8 +144,22 @@ void Error_nid_no_patch(GLenum error);
 EGLBoolean EglError_nid_no_patch(EGLint error);
 bool Display_nid_no_patch(EGLDisplay display);
 bool Config_nid_no_patch(EGLConfig config);
-bool Capability_nid_no_patch(GLenum cap);
-bool Query_nid_no_patch(GLenum name, std::vector<double>& result);
+constexpr int CapabilityBit_nid_no_patch(GLenum cap) {
+    switch (cap) {
+    case 0x0b44: return 0;
+    case 0x0be2: return 1;
+    case 0x0bd0: return 2;
+    case 0x0b71: return 3;
+    case 0x0b90: return 4;
+    case 0x0c11: return 5;
+    case 0x8037: return 6;
+    case 0x809e: return 7;
+    case 0x80a0: return 8;
+    default: return -1;
+    }
+}
+constexpr bool Capability_nid_no_patch(GLenum cap) { return CapabilityBit_nid_no_patch(cap) >= 0; }
+bool Query_nid_no_patch(GLenum name, QueryValues& result);
 GLenum Complete_nid_no_patch(Context& context);
 Image* Color_nid_no_patch(Context& context, bool read);
 float Clamp_nid_no_patch(float value);

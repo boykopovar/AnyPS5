@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 struct TestCertKey {
     void* x509;
@@ -46,8 +47,12 @@ static void Require(bool condition, std::source_location location = std::source_
     std::abort();
 }
 
-template<typename TAction> static void RequireThrows(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::exception&) { return; }
+template<typename TAction> static void RequireFault(TAction action, const char* function, std::source_location location = std::source_location::current()) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        Require(message.starts_with(function) && message.find("faults on") != std::string::npos, location);
+        return;
+    }
     Require(false, location);
 }
 
@@ -55,7 +60,7 @@ static void TestGetSession() {
     TestSession session {};
     TestCert cert {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_session_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_session_nid_postfix(nullptr); }, "SSL_get_session_nid_postfix");
     Require(SSL_get_session_nid_postfix(Connection(&ssl)) == nullptr);
     ssl.cert = &cert;
     ssl.session = &session;
@@ -66,7 +71,7 @@ static void TestCurrentCipher() {
     int cipher = 0;
     TestSession session {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_current_cipher_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_current_cipher_nid_postfix(nullptr); }, "SSL_get_current_cipher_nid_postfix");
     Require(SSL_get_current_cipher_nid_postfix(Connection(&ssl)) == nullptr);
     ssl.session = &session;
     Require(SSL_get_current_cipher_nid_postfix(Connection(&ssl)) == nullptr);
@@ -80,10 +85,10 @@ static void TestGetCertificate() {
     int key = 0;
     TestCert cert {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_certificate_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_certificate_nid_postfix(nullptr); }, "SSL_get_certificate_nid_postfix");
     Require(SSL_get_certificate_nid_postfix(Connection(&ssl)) == nullptr);
     ssl.cert = &cert;
-    RequireThrows([&] { SSL_get_certificate_nid_postfix(Connection(&ssl)); });
+    RequireFault([&] { SSL_get_certificate_nid_postfix(Connection(&ssl)); }, "SSL_get_certificate_nid_postfix");
     cert.pkeys[0].x509 = &other;
     cert.pkeys[2].x509 = &x509;
     cert.pkeys[2].privatekey = &key;
@@ -99,10 +104,10 @@ static void TestGetPrivateKey() {
     int other = 0;
     TestCert cert {};
     TestSsl ssl {};
-    RequireThrows([] { SSL_get_privatekey_nid_postfix(nullptr); });
+    RequireFault([] { SSL_get_privatekey_nid_postfix(nullptr); }, "SSL_get_privatekey_nid_postfix");
     Require(SSL_get_privatekey_nid_postfix(Connection(&ssl)) == nullptr);
     ssl.cert = &cert;
-    RequireThrows([&] { SSL_get_privatekey_nid_postfix(Connection(&ssl)); });
+    RequireFault([&] { SSL_get_privatekey_nid_postfix(Connection(&ssl)); }, "SSL_get_privatekey_nid_postfix");
     cert.pkeys[0].privatekey = &other;
     cert.pkeys[3].x509 = &x509;
     cert.pkeys[3].privatekey = &key;
