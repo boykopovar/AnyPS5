@@ -23,13 +23,102 @@ namespace {
 
 constexpr std::uint32_t AAC_SAMPLE_RATES[13] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
 
-void writeSample(float value, std::int32_t wordSize, std::uint8_t* out) {
-    if (wordSize == WORD_SIZE_FLOAT) {
-        std::memcpy(out, &value, sizeof(value));
+void convertFltpToS16(const float* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    const auto toS16 = [](float v) {
+        return static_cast<std::int16_t>(std::clamp<long>(std::lrint(static_cast<double>(v) * 32768.0), -32768L, 32767L));
+    };
+    if (channels == 1) {
+        const float* ch0 = src[0];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const std::int16_t sample = toS16(ch0[s]);
+            std::memcpy(out + s * sizeof(sample), &sample, sizeof(sample));
+        }
         return;
     }
-    const auto sample = static_cast<std::int16_t>(std::clamp(std::lrint(value * 32768.0), -32768L, 32767L));
-    std::memcpy(out, &sample, sizeof(sample));
+    if (channels == 2) {
+        const float* ch0 = src[0];
+        const float* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const std::int16_t s0 = toS16(ch0[s]);
+            const std::int16_t s1 = toS16(ch1[s]);
+            std::memcpy(out + (s * 2) * sizeof(s0), &s0, sizeof(s0));
+            std::memcpy(out + (s * 2 + 1) * sizeof(s1), &s1, sizeof(s1));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            const std::int16_t sample = toS16(src[c][s]);
+            std::memcpy(out, &sample, sizeof(sample));
+            out += sizeof(sample);
+        }
+    }
+}
+
+void convertS16pToF32(const std::int16_t* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    constexpr float invScale = 1.0f / 32768.0f;
+    if (channels == 1) {
+        const std::int16_t* ch0 = src[0];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const float sample = static_cast<float>(ch0[s]) * invScale;
+            std::memcpy(out + s * sizeof(sample), &sample, sizeof(sample));
+        }
+        return;
+    }
+    if (channels == 2) {
+        const std::int16_t* ch0 = src[0];
+        const std::int16_t* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            const float s0 = static_cast<float>(ch0[s]) * invScale;
+            const float s1 = static_cast<float>(ch1[s]) * invScale;
+            std::memcpy(out + (s * 2) * sizeof(s0), &s0, sizeof(s0));
+            std::memcpy(out + (s * 2 + 1) * sizeof(s1), &s1, sizeof(s1));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            const float sample = static_cast<float>(src[c][s]) * invScale;
+            std::memcpy(out, &sample, sizeof(sample));
+            out += sizeof(sample);
+        }
+    }
+}
+
+template<typename T>
+void interleavePlanarSameWidth(const T* const* src, std::size_t channels, std::size_t samples, std::uint8_t* out) {
+    if (channels == 1) {
+        std::memcpy(out, src[0], samples * sizeof(T));
+        return;
+    }
+    if (channels == 2) {
+        const T* ch0 = src[0];
+        const T* ch1 = src[1];
+        for (std::size_t s = 0; s < samples; ++s) {
+            std::memcpy(out + (s * 2) * sizeof(T), &ch0[s], sizeof(T));
+            std::memcpy(out + (s * 2 + 1) * sizeof(T), &ch1[s], sizeof(T));
+        }
+        return;
+    }
+    for (std::size_t s = 0; s < samples; ++s) {
+        for (std::size_t c = 0; c < channels; ++c) {
+            std::memcpy(out, &src[c][s], sizeof(T));
+            out += sizeof(T);
+        }
+    }
+}
+
+void convertFrameSamples(const AVFrame* frame, AVSampleFormat format, std::size_t channels, std::size_t samples,
+                         std::int32_t wordSize, std::uint8_t* out) {
+    if (format == AV_SAMPLE_FMT_FLTP) {
+        const auto* const* src = reinterpret_cast<const float* const*>(frame->extended_data);
+        if (wordSize == WORD_SIZE_FLOAT) interleavePlanarSameWidth(src, channels, samples, out);
+        else convertFltpToS16(src, channels, samples, out);
+        return;
+    }
+    const auto* const* src = reinterpret_cast<const std::int16_t* const*>(frame->extended_data);
+    if (wordSize == WORD_SIZE_FLOAT) convertS16pToF32(src, channels, samples, out);
+    else interleavePlanarSameWidth(src, channels, samples, out);
 }
 
 struct PacketDeleter {
@@ -40,11 +129,23 @@ struct FrameDeleter {
     void operator()(AVFrame* frame) const { av_frame_free(&frame); }
 };
 
+struct DecodeScratchGuard {
+    AVPacket* packet;
+    AVFrame* frame;
+    ~DecodeScratchGuard() {
+        av_packet_unref(packet);
+        av_frame_unref(frame);
+    }
+};
+
 class FfmpegDecoder : public Decoder {
 public:
     FfmpegDecoder(AVCodecID id, std::int32_t wordSize, std::vector<std::uint8_t> extradata = {}) : wordSize(wordSize), extradata(std::move(extradata)), id(id) {
         static const bool quiet = (av_log_set_level(AV_LOG_QUIET), true);
         (void)quiet;
+        packet.reset(av_packet_alloc());
+        frame.reset(av_frame_alloc());
+        if (!packet || !frame) throw std::bad_alloc();
         open();
     }
 
@@ -57,9 +158,7 @@ public:
 protected:
     DecodeResult decodePacket(const std::uint8_t* data, std::size_t size, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
         if (!context) return {DecodeStatus::InvalidData};
-        const std::unique_ptr<AVPacket, PacketDeleter> packet(av_packet_alloc());
-        const std::unique_ptr<AVFrame, FrameDeleter> frame(av_frame_alloc());
-        if (!packet || !frame) throw std::bad_alloc();
+        DecodeScratchGuard scratchGuard{packet.get(), frame.get()};
         packet->data = const_cast<std::uint8_t*>(data);
         packet->size = static_cast<int>(size);
         DecodeResult result{};
@@ -76,14 +175,8 @@ protected:
             } else {
                 const std::size_t frameBytes = samples * channels * sampleBytes;
                 pcm.resize(result.produced + frameBytes);
-                for (std::size_t sample = 0; sample < samples; ++sample) {
-                    for (std::size_t channel = 0; channel < channels; ++channel) {
-                        const float value = format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(frame->extended_data[channel])[sample]
-                                                                         : reinterpret_cast<const std::int16_t*>(frame->extended_data[channel])[sample] / 32768.0f;
-                        writeSample(value, wordSize, pcm.data() + result.produced);
-                        result.produced += sampleBytes;
-                    }
-                }
+                convertFrameSamples(frame.get(), format, channels, samples, wordSize, pcm.data() + result.produced);
+                result.produced += frameBytes;
             }
             result.channels = static_cast<std::uint32_t>(channels);
             result.sampleRate = static_cast<std::uint32_t>(frame->sample_rate);
@@ -136,6 +229,8 @@ private:
     std::vector<std::uint8_t> extradata;
     AVCodecID id;
     AVCodecContext* context = nullptr;
+    std::unique_ptr<AVPacket, PacketDeleter> packet;
+    std::unique_ptr<AVFrame, FrameDeleter> frame;
 };
 
 class Mp3Decoder final : public FfmpegDecoder {

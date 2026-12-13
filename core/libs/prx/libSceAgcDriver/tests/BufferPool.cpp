@@ -357,6 +357,42 @@ void RefusedDevicePlacement() {
     Expect(mock.liveBuffers.size() <= live, "a failed device buffer left its VkBuffer alive");
 }
 
+void SpillStaysInAcceptedTypes() {
+    const auto setSpill = [](bool enabled) {
+#ifdef _WIN32
+        _putenv_s("APS5_SPILL_ALL_HOST", enabled ? "1" : "");
+#else
+        if (enabled) setenv("APS5_SPILL_ALL_HOST", "1", 1);
+        else unsetenv("APS5_SPILL_ALL_HOST");
+#endif
+    };
+    mock = MockDevice{};
+    auto context = budgetContext();
+    context.memory.memoryTypeCount = 3;
+    context.memory.memoryTypes[2] = context.memory.memoryTypes[1];
+    const auto pool = GetBufferPool(context);
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = MiB;
+    allocation.memoryTypeIndex = 0;
+    setSpill(true);
+    mock.traceAttempts = true;
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    std::uint32_t type = 0;
+    const auto memory = pool->AllocateMemory(allocation, "vkAllocateMemory test spill", std::nullopt, &type, false, 0b101u);
+    Expect(type == 2 && mock.attemptedTypes == std::vector<std::uint32_t>{0, 2}, "the spill used a memory type the resource does not accept");
+    mockFreeMemory(VK_NULL_HANDLE, memory, nullptr);
+    mock.attemptedTypes.clear();
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    bool threw = false;
+    try {
+        static_cast<void>(pool->AllocateMemory(allocation, "vkAllocateMemory test spill", std::nullopt, nullptr, false, 0b001u));
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    setSpill(false);
+    Expect(threw && mock.attemptedTypes == std::vector<std::uint32_t>{0}, "an allocation with no accepted host type was spilled");
+}
+
 void DeviceRefusalKeepsHostSlots() {
     mock = MockDevice{};
     auto context = budgetContext();
@@ -2265,6 +2301,7 @@ int main(int argc, char** argv) {
         HostPlacement();
         HostSlotBeforeCacheRelease();
         RefusedDevicePlacement();
+        SpillStaysInAcceptedTypes();
         DeviceRefusalKeepsHostSlots();
         DeviceRefusalRetriesAfterKeepingHostSlots();
         DeviceRefusalKeepsHostSlabBlock();
