@@ -293,6 +293,44 @@ class DatabaseCacheTests(unittest.TestCase):
                 self.assertEqual(nid_names.load_db(cache), {"AAAAAAAAAAA": "sceExisting"})
                 download.assert_not_called()
 
+    def test_offline_missing_database_is_a_usage_error_without_downloading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for database in (Path(directory) / "missing.csv", Path(directory)):
+                with self.subTest(database=database.name), \
+                        patch.object(nid_names.urllib.request, "urlopen") as download, \
+                        contextlib.redirect_stdout(io.StringIO()) as output, \
+                        contextlib.redirect_stderr(io.StringIO()) as error, \
+                        self.assertRaises(SystemExit) as exited:
+                    nid_names.main(["--offline", "--db", str(database), "--nid", "AAAAAAAAAAA"])
+                self.assertEqual(exited.exception.code, 2)
+                self.assertEqual(output.getvalue(), "")
+                self.assertIn(f"offline database is not a file: {database}", error.getvalue())
+                download.assert_not_called()
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_offline_existing_database_resolves_without_downloading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "aerolib.csv"
+            nid = nid_names.compute_nid("sceExample")
+            database.write_text(f"{nid} sceExample\n", encoding="utf-8")
+            with patch.object(nid_names.urllib.request, "urlopen") as download, \
+                    patch.object(nid_names, "collect_real_names", return_value=set()), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(nid_names.main(["--offline", "--db", str(database), "--nid", nid, "--json"]), 0)
+            download.assert_not_called()
+            self.assertEqual(json.loads(output.getvalue()), {"db_entries": 1, "rows": [
+                {"nid": nid, "stub": "<cli>", "suggestion": "sceExample", "status": "rename-ready"}]})
+
+    def test_offline_without_nids_needs_no_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "missing.csv"
+            with contextlib.redirect_stdout(io.StringIO()) as output, \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
+                code = nid_names.main(["--offline", "--db", str(database), "--nid", "--json"])
+            self.assertEqual(code, 0, error.getvalue())
+            self.assertEqual(json.loads(output.getvalue()), {"db_entries": 0, "rows": []})
+            self.assertFalse(database.exists())
+
     def test_utf8_bom_does_not_change_the_first_nid(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "aerolib.csv"
