@@ -297,7 +297,6 @@ int APS5_VABI _ZNK6icu_6816ICULocaleService19getAvailableLocalesEv_nid_postfix()
 int APS5_VABI _ZN6icu_6814UnicodeFunctorD1Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6812PatternProps12isIdentifierEPKDsi_nid_postfix();
 int APS5_VABI _ZN6icu_6810AppendableD1Ev_nid_postfix();
-int APS5_VABI _ZN6icu_6811ReplaceableD0Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_77xMg_plus_CSeHs_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_7AhaW9gPUnM_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_7Al54_minus_CaiIQ_nid_no_patch();
@@ -315,7 +314,6 @@ int APS5_VABI _ZNK6icu_6810UnicodeSet9getStringEi_nid_postfix();
 int APS5_VABI _ZN6icu_6810NormalizerC1ERKS0__nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC2EPNS_14RBBIDataHeaderER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeString9getBufferEi_nid_postfix();
-int APS5_VABI _ZNK6icu_6811Replaceable11hasMetaDataEv_nid_postfix();
 int APS5_VABI _ZN6icu_688ByteSink5FlushEv_nid_postfix();
 int APS5_VABI _ZN6icu_689BytesTrie10branchNextEPKhii_nid_postfix();
 int APS5_VABI _ZN6icu_686Locale9getTaiwanEv_nid_postfix();
@@ -496,7 +494,6 @@ int APS5_VABI _ZNK6icu_686LocaleeqERKS0__nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_DArdMok4CAM_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_DCVdYpWxC1I_nid_no_patch();
 int APS5_VABI ucurr_unregister_nid_postfix();
-int APS5_VABI _ZN6icu_6811SymbolTableD0Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator9adoptTextEPNS_17CharacterIteratorE_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_DQwurb1sT0M_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_DRijPfVa8KE_nid_no_patch();
@@ -828,7 +825,6 @@ int APS5_VABI sceIcuLegacyUnknown_OEDiYHbBsBw_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_OGsAG9sZH5s_nid_no_patch();
 int APS5_VABI _ZN6icu_686Locale12canonicalizeER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_686Locale19getAvailableLocalesERi_nid_postfix();
-int APS5_VABI _ZNK6icu_6811Replaceable5cloneEv_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_OIl3XSM6Vv8_nid_no_patch();
 int APS5_VABI _ZN6icu_6812PatternProps20isSyntaxOrWhiteSpaceEi_nid_postfix();
 int APS5_VABI _ZN6icu_686Locale10getEnglishEv_nid_postfix();
@@ -864,7 +860,6 @@ int APS5_VABI _ZNK6icu_6816ICULocaleService3getERKNS_6LocaleEiPS1_R10UErrorCode_
 int APS5_VABI sceIcuLegacyUnknown_PXd75hGLMcY_nid_no_patch();
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator9followingEi_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeString8doAppendERKS0_ii_nid_postfix();
-int APS5_VABI _ZN6icu_6811ReplaceableD1Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_PctbuBEKWXE_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_PdtW_plus_bHNlcU_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_Pe_minus_ta4h9VJ0_nid_no_patch();
@@ -1373,7 +1368,6 @@ int APS5_VABI ucnv_convert_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC1ERKS0__nid_postfix();
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE13orphanOrCloneEiRi_nid_postfix();
 int APS5_VABI _ZNK6icu_6810ICUService12getTimestampEv_nid_postfix();
-int APS5_VABI _ZN6icu_6811SymbolTableD1Ev_nid_postfix();
 int APS5_VABI _ZN6icu_687UVectorC2EPFvPvEPFa8UElementS4_ER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813ICUServiceKeyD2Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_hNM0CNS6Gx4_nid_no_patch();
@@ -1709,7 +1703,6 @@ std::int32_t APS5_VABI uloc_getDisplayKeywordValue_nid_postfix(
     std::int32_t* status);
 std::int32_t APS5_VABI ures_countArrayItems_nid_postfix(
     const UResourceBundle* resourceBundle, const char* resourceKey, std::int32_t* status);
-int APS5_VABI _ZN6icu_6811ReplaceableD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6810UnicodeSetC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_svSitLIoR0M_nid_no_patch();
 int APS5_VABI _ZN6icu_6812ByteSinkUtil12appendChangeEiPKDsiRNS_8ByteSinkEPNS_5EditsER10UErrorCode_nid_postfix();
@@ -1873,7 +1866,6 @@ int APS5_VABI _ZN6icu_6810UnicodeSetC2EPKtiNS0_14ESerializationER10UErrorCode_ni
 Icu::Converter* APS5_VABI ucnv_openPackage_nid_postfix(const char* packageName, const char* converterName,
                                                        std::int32_t* error);
 int APS5_VABI _ZN6icu_6810NormalizerC2ENS_14ConstChar16PtrEi18UNormalizationMode_nid_postfix();
-int APS5_VABI _ZN6icu_6811SymbolTableD2Ev_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_y7ep3yHJDpU_nid_no_patch();
 int APS5_VABI _ZN6icu_6834SimpleFilteredBreakIteratorBuilder20unsuppressBreakAfterERKNS_13UnicodeStringER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC1EPKci_nid_postfix();
