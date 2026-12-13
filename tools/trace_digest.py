@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import zlib
-from io import TextIOWrapper
+from io import BufferedReader, TextIOWrapper
 from pathlib import Path
 
 from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
@@ -19,7 +19,8 @@ from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, un
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
 thread, the largest slices per frame, the longest waits, the largest GPU batches with the CPU slices that
-recorded them (when the trace carries batch ids) and, with --stacks, the hottest functions of an
+recorded them (when the trace carries batch ids), the GPU time per command class of the batches that carry class ranges
+(APS5_PROFILE_GPU or APS5_PROFILE_GPU_EVERY), per present they were recorded in, and, with --stacks, the hottest functions of an
 APS5_SAMPLE_WORKER collapsed-stack file. The summary line is read from aps5-summary.jsonl next to the trace
 unless --summary names another file.
 
@@ -182,12 +183,14 @@ def _event_args(event, index):
 
 
 class Trace:
-    def __init__(self, document):
+    def __init__(self, document, *, include_batches=True):
         self.threads = {}
         self.slices = collections.defaultdict(list)
         self.presents = []
+        self.window_end = None
         self.folded = collections.defaultdict(list)
         self.batched = []
+        self.first_batches = []
         self.losses = []
         if not isinstance(document, (list, dict)):
             raise ValueError("trace must be an event array or object")
@@ -221,9 +224,16 @@ class Trace:
                     batch = args["batch"]
                     if isinstance(batch, bool) or not isinstance(batch, (int, str)):
                         raise ValueError(f"trace event {index}: args.batch must be an integer or a string")
-                    self.batched.append((tid, ts, dur, name, batch))
+                    if include_batches:
+                        self.batched.append((tid, ts, dur, name, batch))
             elif phase == "i" and event.get("name") == "present":
-                self.presents.append((_event_number(event, "ts", index), _event_args(event, index).get("present")))
+                args = _event_args(event, index)
+                self.presents.append((_event_number(event, "ts", index), args.get("present")))
+                if "first_batch" in args:
+                    first = args["first_batch"]
+                    if isinstance(first, bool) or not isinstance(first, int) or first < 1:
+                        raise ValueError(f"trace event {index}: args.first_batch must be a positive integer")
+                    self.first_batches.append(first)
             elif phase == "i" and event.get("name") == "trace buffer full":
                 tid = _event_tid(event, index)
                 ts = _event_number(event, "ts", index)
@@ -236,6 +246,8 @@ class Trace:
                 tid = _event_tid(event, index)
                 self.folded[tid].append((_event_number(event, "ts", index),
                     sum(_event_value(value, "args value", index) for value in _event_args(event, index).values())))
+            elif phase == "i" and event.get("name") == "present window end":
+                self.window_end = _event_number(event, "ts", index)
         self.presents.sort(key=lambda present: present[0])
         for slices in self.slices.values():
             slices.sort(key=lambda entry: (entry[0], -entry[1]))
@@ -263,25 +275,37 @@ class Trace:
     def name(self, tid):
         return self.threads.get(tid, f"tid {tid}")
 
+    def frame_boundaries(self):
+        bounds = [ts for ts, _ in self.presents]
+        if self.window_end is not None:
+            bounds.append(self.window_end)
+        return bounds
+
     def frames(self, end):
         starts = [ts for ts, _ in self.presents]
+        if end is None:
+            end = self.window_end
         if end is None:
             end = starts[-1] if starts else 0.0
         bounds = [start for start in starts if start < end] + [end]
         return [(index, bounds[index], bounds[index + 1], self.presents[index][1]) for index in range(len(bounds) - 1)]
 
 
-def load_trace(path):
+def load_trace(path, *, include_batches=True):
     compressed = str(path).lower().endswith(".gz")
     opener = gzip.open if compressed else open
-    with opener(path, "rb") as source, TextIOWrapper(source, encoding="utf-8-sig") as handle:
-        if not compressed and source.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+    with opener(path, "rb") as source, TextIOWrapper(
+        BufferedReader(source) if compressed else source, encoding="utf-8-sig"
+    ) as handle:
+        if handle.buffer.peek(2).startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
             handle.reconfigure(encoding="utf-16")
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
-        return Trace(document)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+        return Trace(document, include_batches=include_batches)
 
 
 def resolve_summary_path(path):
@@ -299,28 +323,31 @@ def resolve_summary_path(path):
     return resolved
 
 
-def load_summary_lines(path, numbered=False, label=None):
+def _iter_summary_records(path, label=None):
     display = label if label is not None else path
     try:
-        text = Path(path).read_text(encoding="utf-8-sig")
+        with Path(path).open(encoding="utf-8-sig") as handle:
+            for number, line in enumerate(handle, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line, object_pairs_hook=unique_json_object)
+                except json.JSONDecodeError as error:
+                    raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
+                except RecursionError as error:
+                    raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
+                except ValueError as error:
+                    raise ValueError(f"{display}:{number}: {error}") from error
+                if not isinstance(record, dict):
+                    raise ValueError(f"{display}:{number}: summary record must be an object")
+                yield number, record
     except UnicodeDecodeError as error:
         raise ValueError(f"{display}: {error}") from error
-    records = []
-    for number, line in enumerate(text.split("\n"), 1):
-        if not line.strip():
-            continue
-        try:
-            record = json.loads(line, object_pairs_hook=unique_json_object)
-        except json.JSONDecodeError as error:
-            raise ValueError(f"{display}:{number}: invalid JSON: {error.msg}") from error
-        except RecursionError as error:
-            raise ValueError(f"{display}:{number}: JSON nesting is too deep") from error
-        except ValueError as error:
-            raise ValueError(f"{display}:{number}: {error}") from error
-        if not isinstance(record, dict):
-            raise ValueError(f"{display}:{number}: summary record must be an object")
-        records.append((number, record) if numbered else record)
-    return records
+
+
+def load_summary_lines(path, numbered=False, label=None):
+    records = _iter_summary_records(path, label=label)
+    return list(records) if numbered else [record for _, record in records]
 
 
 def load_summary(path, trace_path):
@@ -332,14 +359,17 @@ def load_summary(path, trace_path):
             return None
         candidate = resolve_summary_path(hint)
     label = Path(path) if path else hint
-    lines = load_summary_lines(candidate, label=label)
     name = Path(trace_path).name
     alternate = name[:-3] if name.lower().endswith(".gz") else name + ".gz"
-    for filename in (name, alternate):
-        for line in reversed(lines):
-            if line.get("trace") == filename:
-                return line
-    return None
+    exact = None
+    alias = None
+    for _, record in _iter_summary_records(candidate, label=label):
+        trace = record.get("trace")
+        if trace == name:
+            exact = record
+        elif trace == alternate:
+            alias = record
+    return exact if exact is not None else alias
 
 
 def load_stacks(path):
@@ -534,6 +564,24 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
                                           "gpu_ranges": [{"name": name, "ms": us / 1000.0} for name, us in ranges[batch].most_common(3)],
                                           "recorded_by": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in recorded[batch].most_common(4)]}
                                          for _, ts, dur, _, batch in sorted(batches, key=lambda entry: -entry[2])[:worst]]
+        spans = [(batch, dur) for _, ts, dur, _, batch in batches if not frames or frames[0][1] <= ts < frames[-1][2]]
+        timed = {batch for batch, _ in spans if ranges[batch]}
+        if timed:
+            timed_us = [dur for batch, dur in spans if batch in timed]
+            untimed_us = [dur for batch, dur in spans if batch not in timed]
+            marks = sorted(trace.first_batches)
+            estimated = not marks or not all(isinstance(batch, int) for batch in timed)
+            presents = count * len(timed_us) / len(spans) if estimated else len({bisect.bisect_right(marks, batch) for batch in timed})
+            classes = collections.defaultdict(lambda: [0, 0.0])
+            for tid, ts, dur, name, batch in trace.batched:
+                if tid in gpu and name != "batch" and batch in timed:
+                    classes[name][0] += 1
+                    classes[name][1] += dur
+            mean = lambda values: sum(values) / len(values) / 1000.0 if values else None
+            result["gpu_classes"] = {"timed_batches": len(timed_us), "untimed_batches": len(untimed_us),
+                                     "timed_batch_ms": mean(timed_us), "untimed_batch_ms": mean(untimed_us), "timed_presents": presents, "timed_presents_estimated": estimated,
+                                     "classes": [{"name": name, "ranges": number, "ms": us / 1000.0, "ms_per_timed_present": us / 1000.0 / presents}
+                                                 for name, (number, us) in sorted(classes.items(), key=lambda entry: -entry[1][1])]}
 
     if stacks is not None:
         samples = sum(count for _, count in stacks)
@@ -653,6 +701,16 @@ def markdown(result):
             ranges = ", ".join(f"{markdown_text(entry['name'])} {entry['ms']:.1f}" for entry in batch["gpu_ranges"]) or "no ranges"
             recorded = ", ".join(f"{markdown_text(entry['name'])} ({markdown_text(entry['thread'])}) {entry['ms']:.1f}" for entry in batch["recorded_by"]) or "no CPU slices"
             lines.append(f"- batch {markdown_text(batch['batch'])}: {batch['ms']:.1f} ms at {batch['at_ms']:.0f} ms, present {markdown_text(batch['present'])}: GPU {ranges}; recorded by {recorded}")
+    if "gpu_classes" in result:
+        classes = result["gpu_classes"]
+        mean = lambda value: f"{value:.2f} ms" if value is not None else "none"
+        lines.append("")
+        basis = (f"about {classes['timed_presents']:.1f} presents' worth of batches, estimated from the share of batches with class ranges because the trace's presents carry no first_batch"
+                 if classes["timed_presents_estimated"] else f"the {classes['timed_presents']} presents whose batches hold class ranges")
+        lines.append(f"**GPU time by class** (ms per present over {basis}: class ranges in {classes['timed_batches']} of "
+                     f"{classes['timed_batches'] + classes['untimed_batches']} batches; mean batch {mean(classes['timed_batch_ms'])} with class ranges, {mean(classes['untimed_batch_ms'])} without)")
+        lines.append("")
+        lines.append("- " + ", ".join(f"{markdown_text(entry['name'])} x{entry['ranges']} {entry['ms_per_timed_present']:.2f}" for entry in classes["classes"]))
     if "stacks" in result:
         stacks = result["stacks"]
         lines.append("")
@@ -837,6 +895,167 @@ def markdown_intervals(result):
     return "\n".join(lines) + "\n"
 
 
+def positive_budget(value):
+    budget = float(value)
+    if not math.isfinite(budget) or not 0 < budget < 1e300:
+        raise argparse.ArgumentTypeError("frame budget must be positive and finite below 1e300")
+    return budget
+
+
+def hitch_runs(frames, budget, top):
+    runs = []
+    slow = 0
+    current = None
+    for _, begin, end, present in frames:
+        duration = (end - begin) / 1000
+        if duration <= budget:
+            current = None
+            continue
+        slow += 1
+        if current is None:
+            current = {"first": present, "at_ms": begin / 1000, "frames": 0, "excess_ms": 0, "peak_ms": 0}
+            runs.append(current)
+        current["last"] = present
+        current["frames"] += 1
+        current["peak_ms"] = max(current["peak_ms"], duration)
+        current["excess_ms"] += duration - budget
+    return {"over_budget": slow, "runs": len(runs),
+            "hitches": heapq.nlargest(top, runs, key=lambda run: run["excess_ms"])}
+
+
+def exclusive_segments(tid, slices, begin, end):
+    active = {}
+    finishes = []
+    waiting = 0
+    source = iter(enumerate(slices))
+    upcoming = next(source, None)
+    while finishes or upcoming:
+        start = upcoming[1][0] if upcoming else math.inf
+        now = min(start, finishes[0][0] if finishes else math.inf)
+        if now >= end:
+            break
+        while finishes and finishes[0][0] <= now:
+            _, index = heapq.heappop(finishes)
+            waiting -= is_wait(active.pop(index))
+        while upcoming and upcoming[1][0] == now:
+            index, (_, duration, name, _, _) = upcoming
+            finish = now + duration
+            if finish > max(now, begin):
+                active[index] = name
+                waiting += is_wait(name)
+                heapq.heappush(finishes, (finish, index))
+            upcoming = next(source, None)
+        if now >= begin or active:
+            name = active[next(reversed(active))] if active else None
+            yield max(begin, now), tid, name, bool(waiting)
+    if active:
+        yield end, tid, None, False
+
+
+def phase_deltas(trace, costs, counts, top):
+    entries = []
+    for (tid, name, waiting), values in costs.items():
+        normal, slow = [value / count / 1000 if count else None for value, count in zip(values, counts)]
+        entries.append({"thread": trace.name(tid), "tid": tid, "name": name, "wait": waiting,
+                        "within_ms": normal, "over_ms": slow,
+                        "delta_ms": slow - normal if all(counts) else None})
+    metric = "delta_ms" if all(counts) else "over_ms" if counts[1] else "within_ms"
+    return heapq.nlargest(top, entries, key=lambda item: item[metric])
+
+
+def wait_context(trace, waits, top):
+    return [{"thread": trace.name(tid), "tid": tid, "name": name, "ms": sum(values) / 1000,
+             "gpu_ms": values[0] / 1000, "other_cpu_only_ms": values[1] / 1000,
+             "neither_ms": values[2] / 1000}
+            for (tid, name), values in heapq.nlargest(top, waits.items(), key=lambda item: sum(item[1]))]
+
+
+def concurrency_times(trace, frames, budget, top):
+    begin, end = frames[0][1], frames[-1][2]
+    streams = [exclusive_segments(tid, slices, begin, end) for tid, slices in trace.slices.items()]
+    boundaries = ((start, None, None, (stop - start) / 1000 > budget) for _, start, stop, _ in frames)
+    streams.append(boundaries)
+    streams.append(iter([(end, None, None, False)]))
+    clocks = [0.0, 0.0]
+    context = [0.0, 0.0, 0.0]
+    counts = [0, 0]
+    costs = collections.defaultdict(lambda: [0.0, 0.0])
+    waits = collections.defaultdict(lambda: [0.0, 0.0, 0.0])
+    overlap = collections.Counter()
+    active = {}
+    busy = gpu = 0
+    previous = begin
+    slow = False
+    for now, tid, name, flag in heapq.merge(*streams, key=lambda event: event[0]):
+        span = now - previous
+        if span:
+            clocks[slow] += span
+            context[0 if gpu else 1 if busy else 2] += span
+            overlap[slow, busy, bool(gpu)] += span
+        previous = now
+        if tid is None:
+            if now < end:
+                slow = flag
+                counts[slow] += 1
+            continue
+        if tid in active:
+            label, waiting, device, baseline, prior = active.pop(tid)
+            gpu -= device
+            busy -= not device and not waiting
+            if clocks != baseline:
+                totals = costs[tid, label, waiting]
+                for index in range(2):
+                    totals[index] += clocks[index] - baseline[index]
+                if waiting:
+                    totals = waits[tid, label]
+                    for index in range(3):
+                        totals[index] += context[index] - prior[index]
+        if name is not None:
+            device = trace.name(tid) == "gpu"
+            waiting = flag and not device
+            active[tid] = (name, waiting, device, clocks.copy(), context.copy())
+            gpu += device
+            busy += not device and not waiting
+    return {"concurrency": [{"over": over, "busy_threads": workers, "gpu": device, "ms": span / 1000}
+                            for (over, workers, device), span in sorted(overlap.items())],
+            "phases": phase_deltas(trace, costs, counts, top), "waits": wait_context(trace, waits, top)}
+
+
+def frame_diagnostics(trace, end, budget, top):
+    frames = [frame for frame in trace.frames(end) if frame[2] > frame[1]]
+    if not frames:
+        raise ValueError("--budget-ms needs at least one positive frame interval")
+    return {"budget_ms": budget, "frames": len(frames), **hitch_runs(frames, budget, top),
+            **concurrency_times(trace, frames, budget, top)}
+
+
+def diagnostic_markdown(report):
+    lines = ["", f"## Frame budget of {report['budget_ms']:g} ms",
+             f"{report['over_budget']} of {report['frames']} frames over budget in {report['runs']} runs.",
+             "Only retained slices are measured. Gaps do not establish idle time.", ""]
+    for run in report["hitches"]:
+        lines.append(f"- Presents {markdown_text(run['first'])} to {markdown_text(run['last'])} at {run['at_ms']:.3f} ms "
+                     f"({run['frames']} frames), {run['excess_ms']:.3f} ms over budget, peak {run['peak_ms']:.3f} ms")
+    sections = [
+        ("Exclusive ms per frame", report["phases"],
+         ("thread", "tid", "name", "wait", "within_ms", "over_ms", "delta_ms")),
+        ("Recorded CPU and GPU overlap", report["concurrency"], ("over", "busy_threads", "gpu", "ms")),
+        ("Wait time by concurrent activity (GPU takes priority)", report["waits"],
+         ("thread", "tid", "name", "ms", "gpu_ms", "other_cpu_only_ms", "neither_ms"))]
+    for title, rows, fields in sections:
+        lines.extend(["", f"### {title}", ""])
+        if rows:
+            lines.extend(["| " + " | ".join(field.replace("_", " ") for field in fields) + " |",
+                          "|" + "---|" * len(fields)])
+            for row in rows:
+                values = [row[field] for field in fields]
+                lines.append("| " + " | ".join("-" if value is None else f"{value:.3f}" if isinstance(value, float)
+                                               else table_cell(value) for value in values) + " |")
+        else:
+            lines.append("No rows to display.")
+    return "\n".join(lines) + "\n"
+
+
 def nonnegative_integer(value):
     number = int(value)
     if number < 0:
@@ -857,8 +1076,11 @@ def main(arguments=None):
     parser.add_argument("--frames", type=nonnegative_integer, default=5, help="slowest frames to list (default 5)")
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
+    parser.add_argument("--budget-ms", type=positive_budget, help="analyse frame budget overruns")
     options = parser.parse_args(arguments)
     interval_input = options.trace.lower().endswith(".jsonl")
+    if options.budget_ms is not None and interval_input:
+        parser.error("--budget-ms requires an event trace")
     if options.summary and interval_input:
         parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
@@ -896,7 +1118,12 @@ def main(arguments=None):
         result = digest(trace, summary, stacks, options.frames, options.top)
         if options.thread:
             result["thread_filter"] = sorted(set(options.thread))
+        if options.budget_ms is not None:
+            end = interval_number(summary["window"]["ms"], "window.ms") * 1000 if summary else None
+            result["diagnostics"] = frame_diagnostics(trace, end, options.budget_ms, options.top)
         output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
+        if not options.json and "diagnostics" in result:
+            output += diagnostic_markdown(result["diagnostics"])
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
     sys.stdout.write(output)

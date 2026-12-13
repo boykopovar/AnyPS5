@@ -58,6 +58,10 @@ def read_reply(build_dir):
     reply = object_document(document.get("reply", {}), index, "CMake File API reply")
     codemodel = reply.get("codemodel-v2")
     if codemodel is None:
+        objects = object_entries(document.get("objects", []), index, "CMake File API objects")
+        codemodel = next((entry for entry in objects if entry.get("kind") == "codemodel"
+                          and object_document(entry.get("version"), index, "CMake codemodel version").get("major") == 2), None)
+    if codemodel is None:
         raise ValueError(f"{index}: missing codemodel-v2 reply")
     codemodel = object_document(codemodel, index, "CMake codemodel reference")
     if not codemodel:
