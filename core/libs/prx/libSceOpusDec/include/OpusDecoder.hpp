@@ -55,6 +55,7 @@ public:
         for (const auto& [state, decoder] : multistreamDecoders)
             if (decoder->context == id) NotImplemented_nid_no_patch(__func__);
         contexts.erase(id);
+        if (!celtOnly && id == moduleContext) moduleContext = 0;
         return 0;
     }
 
@@ -63,15 +64,33 @@ public:
         return 640;
     }
 
+    static constexpr std::size_t SingleContextOffset = 0x88;
+    static constexpr std::size_t MultistreamContextOffset = 0x90;
+
+    int GetAjmContext(const void* state, std::uint32_t* output, std::size_t offset) const {
+        if (!state) return error(0);
+        if (!output) return 0;
+        const auto* field = reinterpret_cast<const void*>(contextAddress(state, offset));
+        std::uint32_t id = 0;
+        if (!GuestCopyIn_nid_no_patch(&id, field, sizeof(id))) fail("unreadable decoder context");
+        if (!GuestCopyOut_nid_no_patch(output, &id, sizeof(id))) fail("unwritable context output");
+        return 0;
+    }
+
     int CreateEx(const std::uint32_t* context, void* state, int sampleRate, int channels) {
         if (!context || !state) return error(0);
         if (celtOnly && channels != 1 && channels != 2) return error(3);
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels != 1 && channels != 2) return error(3);
+        std::uint32_t contextId = 0;
+        if (!celtOnly) {
+            if (!GuestCopyIn_nid_no_patch(&contextId, context, sizeof(contextId))) fail("unreadable context");
+            context = &contextId;
+        }
         std::lock_guard lock(mutex);
         if (!contexts.contains(*context)) fail("unknown context");
         if (decoders.contains(state)) fail("state already owns a decoder");
-        auto decoder = std::make_unique<Decoder>();
+        auto decoder = std::make_shared<Decoder>();
         decoder->context = *context;
         decoder->channels = channels;
         decoder->sampleRate = sampleRate;
@@ -79,7 +98,7 @@ public:
         decoder->codec.reset(opus_decoder_create(sampleRate, channels, &error));
         if (error == OPUS_ALLOC_FAIL) throw std::bad_alloc();
         if (!decoder->codec || error != OPUS_OK) fail("cannot create libopus decoder");
-        decoders.emplace(state, std::move(decoder));
+        registerDecoder(decoders, state, std::move(decoder), SingleContextOffset);
         return 0;
     }
 
@@ -105,10 +124,16 @@ public:
         if (bytes < 0) return error(7);
         if (!pcm) return error(8);
         if (capacity < 0) return error(9);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
+        std::shared_ptr<Decoder> decoderPtr;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoderPtr = found->second;
+        }
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         if (decoder.unknownFlag != 0) NotImplemented_nid_no_patch(__func__);
         const int frameBytes = decoder.channels * static_cast<int>(sizeof(Sample));
         const auto decode = [&decoder](const std::uint8_t* packet, int length, Sample* output, int frames) {
@@ -119,7 +144,13 @@ public:
             }
         };
         int samples;
-        std::vector<Sample> decoded;
+        auto& decoded = [&]() -> auto& {
+            if constexpr (std::is_same_v<Sample, float>) {
+                return decoder.floatScratch;
+            } else {
+                return decoder.int16Scratch;
+            }
+        }();
         if (bytes == 0) {
             const int plcFrameSamples = decoder.sampleRate / 400;
             opus_int32 lastDuration = 0;
@@ -183,10 +214,16 @@ public:
 
     int Ctl(void* state, int request, const CtlArguments& arguments) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        const auto found = decoders.find(state);
-        if (found == decoders.end()) return error(1);
-        auto& decoder = *found->second;
+        std::shared_ptr<Decoder> decoderPtr;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoderPtr = found->second;
+        }
+        auto& decoder = *decoderPtr;
+        std::lock_guard decoderLock(decoder.mutex);
+        if (decoder.destroyed) return error(1);
         const auto value = arguments.value;
         auto* output = arguments.output;
         const auto get = [&](std::int32_t current) {
@@ -245,8 +282,16 @@ public:
 
     int Destroy(void* state) {
         if (!state) return error(0);
-        std::lock_guard lock(mutex);
-        if (decoders.erase(state) == 0) return error(1);
+        std::shared_ptr<Decoder> decoder;
+        {
+            std::lock_guard lock(mutex);
+            const auto found = decoders.find(state);
+            if (found == decoders.end()) return error(1);
+            decoder = std::move(found->second);
+            decoders.erase(found);
+        }
+        std::lock_guard decoderLock(decoder->mutex);
+        decoder->destroyed = true;
         return 0;
     }
 
@@ -275,7 +320,7 @@ public:
         decoder->codec.reset(opus_multistream_decoder_create(sampleRate, channels, streams, coupledStreams, mapping, &opusError));
         if (opusError == OPUS_ALLOC_FAIL) throw std::bad_alloc();
         if (!decoder->codec || opusError != OPUS_OK) fail("cannot create libopus multistream decoder");
-        multistreamDecoders.emplace(state, std::move(decoder));
+        registerDecoder(multistreamDecoders, state, std::move(decoder), MultistreamContextOffset);
         return 0;
     }
 
@@ -443,13 +488,38 @@ public:
     }
 
 private:
+    std::uintptr_t contextAddress(const void* state, std::size_t offset) const {
+        const auto base = reinterpret_cast<std::uintptr_t>(state);
+        if (base > UINTPTR_MAX - offset) fail("invalid context address");
+        return base + offset;
+    }
+
+    template <typename TRegistry>
+    void registerDecoder(TRegistry& registry, void* state, typename TRegistry::mapped_type decoder, std::size_t offset) {
+        const auto entry = registry.emplace(state, std::move(decoder)).first;
+        if (celtOnly) return;
+        try {
+            auto* field = reinterpret_cast<void*>(contextAddress(state, offset));
+            const auto id = entry->second->context;
+            if (!GuestWritable_nid_no_patch(field, sizeof(id)) || !GuestCopyOut_nid_no_patch(field, &id, sizeof(id)))
+                fail("unwritable decoder context");
+        } catch (...) {
+            registry.erase(entry);
+            throw;
+        }
+    }
+
     struct Decoder {
         std::uint32_t context;
         int channels;
         int sampleRate;
+        std::mutex mutex;
         std::unique_ptr<OpusDecoder, void (*)(OpusDecoder*)> codec{nullptr, opus_decoder_destroy};
+        std::vector<std::int16_t> int16Scratch;
+        std::vector<float> floatScratch;
         std::uint32_t finalRange = 0;
         bool decoded = false;
+        bool destroyed = false;
         std::int32_t inbandFec = 0;
         std::int32_t gain = 0;
         std::int32_t unknownFlag = 0;
@@ -476,7 +546,7 @@ private:
     bool celtOnly;
     std::mutex mutex;
     std::unordered_map<std::uint32_t, std::uint32_t*> contexts;
-    std::unordered_map<void*, std::unique_ptr<Decoder>> decoders;
+    std::unordered_map<void*, std::shared_ptr<Decoder>> decoders;
     std::unordered_map<void*, std::unique_ptr<MultistreamDecoder>> multistreamDecoders;
     std::uint32_t nextContext = 1;
     std::uint32_t moduleContext = 0;
