@@ -121,7 +121,6 @@ std::uint32_t PointSpriteControl(std::uint32_t control, const ShaderRecompiler::
 
 ShaderRecompiler::ShaderPixelStageInfo DefaultUnexportedInputs(ShaderRecompiler::ShaderPixelStageInfo pixel, std::span<const std::uint32_t> parameterExports) {
     const auto select = [&](std::uint32_t component) { return (pixel.pointSpriteControl >> (2u + 3u * component)) & 0x7u; };
-    // A sprite input whose four components are all S, T, 0 or 1 never reads its parameter.
     const bool spriteReplacesAll = (pixel.pointSpriteControl & 0x2u) != 0u && select(0) != 4u && select(1) != 4u && select(2) != 4u && select(3) != 4u;
     for (std::uint32_t input = 0; input < pixel.interpolatorCount && input < pixel.interpolatorSettings.size(); ++input) {
         auto& setting = pixel.interpolatorSettings[input];

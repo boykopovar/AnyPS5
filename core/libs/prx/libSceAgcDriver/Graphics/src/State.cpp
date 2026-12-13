@@ -253,7 +253,6 @@ void decodePointSize(const QueueState& queue, State& result) {
     const auto interpolation = find(cx, 0x1b5);
     const auto inputs = find(cx, 0x1b6);
     if (interpolation == cx.end() || (interpolation->second & 2u) == 0 || inputs == cx.end()) return;
-    // PointSpriteControl drops it when no pixel input, counting those the shader header adds, takes sprite coordinates.
     result.pointSpriteControl = interpolation->second & 0x7ffeu;
 }
 
