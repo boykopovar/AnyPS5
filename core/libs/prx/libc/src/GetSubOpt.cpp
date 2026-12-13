@@ -29,6 +29,8 @@
 
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -37,6 +39,30 @@
 #include <string_view>
 
 namespace {
+
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
+void RequireGuestWritable(void* destination, std::size_t bytes, const char* func) {
+    bool writable = false;
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(destination, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    if (!writable) throw std::runtime_error(func);
+}
+
+void CopyGuestOut(void* destination, const void* source, std::size_t bytes, const char* func) {
+    bool copied = false;
+    {
+        SavedErrno savedErrno;
+        copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    }
+    if (!copied) throw std::runtime_error(func);
+}
 
 std::string CopyGuestCString(const char* source, const char* func) {
     std::string result;
@@ -67,12 +93,12 @@ extern "C" {
 char* suboptarg_nid_postfix = nullptr;
 
 int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** valuep) {
-    if (valuep && !GuestWritable_nid_no_patch(valuep, sizeof(*valuep))) throw std::runtime_error(__func__);
+    if (valuep) RequireGuestWritable(valuep, sizeof(*valuep), __func__);
     if (!optionp) {
         suboptarg_nid_postfix = nullptr;
         if (valuep) {
             char* nullValue = nullptr;
-            if (!GuestCopyOut_nid_no_patch(valuep, &nullValue, sizeof(nullValue))) throw std::runtime_error(__func__);
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
         }
         return -1;
     }
@@ -83,12 +109,12 @@ int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** 
         suboptarg_nid_postfix = nullptr;
         if (valuep) {
             char* nullValue = nullptr;
-            if (!GuestCopyOut_nid_no_patch(valuep, &nullValue, sizeof(nullValue))) throw std::runtime_error(__func__);
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
         }
         return -1;
     }
 
-    if (!GuestWritable_nid_no_patch(optionp, sizeof(*optionp))) throw std::runtime_error(__func__);
+    RequireGuestWritable(optionp, sizeof(*optionp), __func__);
     const std::string text = CopyGuestCString(option, __func__);
 
     std::size_t pos = 0;
@@ -97,10 +123,10 @@ int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** 
         suboptarg_nid_postfix = nullptr;
         if (valuep) {
             char* nullValue = nullptr;
-            if (!GuestCopyOut_nid_no_patch(valuep, &nullValue, sizeof(nullValue))) throw std::runtime_error(__func__);
+            CopyGuestOut(valuep, &nullValue, sizeof(nullValue), __func__);
         }
         char* nextOption = option + pos;
-        if (!GuestCopyOut_nid_no_patch(optionp, &nextOption, sizeof(nextOption))) throw std::runtime_error(__func__);
+        CopyGuestOut(optionp, &nextOption, sizeof(nextOption), __func__);
         return -1;
     }
 
@@ -133,8 +159,8 @@ int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** 
         while (pos < text.size() && (text[pos] == ',' || text[pos] == ' ' || text[pos] == '\t')) ++pos;
     }
 
-    if (writeSep1 && !GuestWritable_nid_no_patch(option + sep1Pos, 1)) throw std::runtime_error(__func__);
-    if (writeSep2 && !GuestWritable_nid_no_patch(option + sep2Pos, 1)) throw std::runtime_error(__func__);
+    if (writeSep1) RequireGuestWritable(option + sep1Pos, 1, __func__);
+    if (writeSep2) RequireGuestWritable(option + sep2Pos, 1, __func__);
 
     int match = -1;
     if (tokens) {
@@ -151,14 +177,14 @@ int APS5_VABI getsubopt_nid_postfix(char** optionp, char* const* tokens, char** 
     }
 
     const char nul = '\0';
-    if (writeSep1 && !GuestCopyOut_nid_no_patch(option + sep1Pos, &nul, 1)) throw std::runtime_error(__func__);
-    if (writeSep2 && !GuestCopyOut_nid_no_patch(option + sep2Pos, &nul, 1)) throw std::runtime_error(__func__);
+    if (writeSep1) CopyGuestOut(option + sep1Pos, &nul, 1, __func__);
+    if (writeSep2) CopyGuestOut(option + sep2Pos, &nul, 1, __func__);
     if (valuep) {
         char* outValue = hasValue ? option + valuePos : nullptr;
-        if (!GuestCopyOut_nid_no_patch(valuep, &outValue, sizeof(outValue))) throw std::runtime_error(__func__);
+        CopyGuestOut(valuep, &outValue, sizeof(outValue), __func__);
     }
     char* nextOption = option + pos;
-    if (!GuestCopyOut_nid_no_patch(optionp, &nextOption, sizeof(nextOption))) throw std::runtime_error(__func__);
+    CopyGuestOut(optionp, &nextOption, sizeof(nextOption), __func__);
     suboptarg_nid_postfix = option + suboptionStart;
     return match;
 }

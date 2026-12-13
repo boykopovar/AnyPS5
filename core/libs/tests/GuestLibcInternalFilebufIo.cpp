@@ -14,8 +14,14 @@
 #include <string>
 #include <type_traits>
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <io.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -45,15 +51,15 @@ void Require(bool condition, const char* message) {
 }
 
 template <typename TCall>
-void RequireNotImplemented(TCall call) {
+void RequireGuestFault(TCall call) {
     try {
         call();
     } catch (const std::runtime_error& error) {
-        Require(std::string(error.what()).find("not implemented") != std::string::npos,
+        Require(std::string(error.what()).find("faults on") != std::string::npos,
             "filebuf sync threw an unexpected runtime error");
         return;
     }
-    Require(false, "filebuf sync returned instead of throwing NotImplemented");
+    Require(false, "filebuf sync returned instead of faulting");
 }
 
 unsigned overflowCalls = 0;
@@ -200,15 +206,86 @@ void CheckSyncFailingFlush() {
 void CheckSyncNullVtableAndOverflow() {
     FileStream stream(TemporaryFile::Open());
     auto nullVtableObject = MakeObject(&stream, nullptr);
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nullVtableObject);
     });
 
     FakeVtable nullOverflowVtable{};
     auto nullOverflowObject = MakeObject(&stream, nullOverflowVtable.slots.data());
-    RequireNotImplemented([&] {
+    RequireGuestFault([&] {
         _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nullOverflowObject);
     });
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "VirtualAlloc guarded pages");
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "VirtualProtect read-only");
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "mmap guarded pages");
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0, "mprotect read-only");
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "mprotect guard");
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckSyncGuardedPointers() {
+    GuardedPages pages;
+    FileStream stream(TemporaryFile::Open());
+    errno = EAGAIN;
+
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(nullptr);
+    });
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(pages.Guard());
+    });
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(pages.Guard() - 0xa8);
+    });
+
+    auto guardedVtableObject = MakeObject(&stream, pages.Guard());
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&guardedVtableObject);
+    });
+
+    auto straddlingVtableObject = MakeObject(&stream, pages.Guard() - offsetof(GuestLocale::StreambufVtable, overflow));
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&straddlingVtableObject);
+    });
+
+    FakeVtable nonExecVtable{{0, 0, 0, 0, reinterpret_cast<std::uintptr_t>(pages.ReadOnly())}};
+    auto nonExecObject = MakeObject(&stream, nonExecVtable.slots.data());
+    RequireGuestFault([&] {
+        _ZNSt13basic_filebufIwSt11char_traitsIwEE4syncEv_nid_postfix(&nonExecObject);
+    });
+    Require(errno == EAGAIN, "guarded sync checks preserve errno");
 }
 
 }
@@ -219,6 +296,7 @@ int main() {
     CheckSyncFailingOverflow();
     CheckSyncFailingFlush();
     CheckSyncNullVtableAndOverflow();
+    CheckSyncGuardedPointers();
     std::puts("filebuf io: sync checks passed");
     return 0;
 }

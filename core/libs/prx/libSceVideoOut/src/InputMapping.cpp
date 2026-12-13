@@ -1,4 +1,5 @@
 #include "prx/libScePad/include/InputMapping.hpp"
+#include "DecimalFloat.hpp"
 
 #include <algorithm>
 #include <array>
@@ -174,7 +175,7 @@ std::uint32_t parseToggleActions(std::string_view value) {
     return mask;
 }
 
-Pad::InputBinding parseBinding(const InputAction& action, std::string_view source) {
+Pad::InputBinding parseSource(const InputAction& action, std::string_view source) {
     const auto separator = source.find(':');
     if (separator == std::string_view::npos) throw std::runtime_error("source must use TYPE:VALUE format");
     const auto type = upper(trim(source.substr(0, separator)));
@@ -233,6 +234,16 @@ Pad::InputBinding parseBinding(const InputAction& action, std::string_view sourc
     throw std::runtime_error("source type must be KEY, MOUSE, WHEEL or PAD");
 }
 
+Pad::InputBinding parseBinding(const InputAction& action, std::string_view source) {
+    const auto space = source.find_first_of(" \t");
+    if (space == std::string_view::npos || upper(source.substr(0, space)) != "TURBO") return parseSource(action, source);
+    if (action.control != Pad::InputControl::Button) throw std::runtime_error("Turbo can only be used on a pad button");
+    auto binding = parseSource(action, trim(source.substr(space + 1)));
+    if (binding.wheelDirection != 0 || binding.wheelTilt != 0) throw std::runtime_error("Turbo cannot use the mouse wheel");
+    binding.mode = Pad::InputMode::Turbo;
+    return binding;
+}
+
 enum class InputSetting {
     LeftStickDeadzone,
     RightStickDeadzone,
@@ -246,6 +257,7 @@ enum class InputSetting {
     StickModifierScale,
     KeyboardRampMs,
     TriggerRampMs,
+    TurboRateHz,
     MouseControlsRightStick
 };
 
@@ -267,6 +279,7 @@ constexpr auto settingNames = std::array{
     InputSettingName{"StickModifierScale", InputSetting::StickModifierScale},
     InputSettingName{"KeyboardRampMs", InputSetting::KeyboardRampMs},
     InputSettingName{"TriggerRampMs", InputSetting::TriggerRampMs},
+    InputSettingName{"TurboRateHz", InputSetting::TurboRateHz},
     InputSettingName{"MouseStickTarget", InputSetting::MouseControlsRightStick}
 };
 
@@ -288,11 +301,20 @@ int parseDeadzonePercent(std::string_view value) {
     return parsed;
 }
 
-double parseMouseSensitivity(std::string_view value) {
-    double parsed = 0.0;
+int parseTurboRate(std::string_view value) {
+    int parsed = 0;
     const auto end = value.data() + value.size();
     const auto result = std::from_chars(value.data(), end, parsed);
-    if (result.ec != std::errc{} || result.ptr != end || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
+    if (result.ec != std::errc{} || result.ptr != end || parsed < 1 || parsed > Pad::MaxTurboRateHz) {
+        throw std::runtime_error("turbo rate must be a whole number from 1 to " + std::to_string(Pad::MaxTurboRateHz));
+    }
+    return parsed;
+}
+
+double parseMouseSensitivity(const std::string& value) {
+    double parsed = 0.0;
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
+    if (error != std::errc{} || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
         throw std::runtime_error("mouse sensitivity must be a number greater than 0 and at most 10");
     }
     return parsed;
@@ -304,11 +326,10 @@ std::string formatNumber(double value) {
     return std::string(buffer.data(), result.ptr);
 }
 
-double parseNumber(std::string_view value, std::string_view name, double minimum, double maximum) {
+double parseNumber(const std::string& value, std::string_view name, double minimum, double maximum) {
     double parsed = 0.0;
-    const auto end = value.data() + value.size();
-    const auto result = std::from_chars(value.data(), end, parsed);
-    if (value.empty() || result.ec != std::errc{} || result.ptr != end || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
+    if (error != std::errc{} || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
         throw std::runtime_error(std::string(name) + " must be a number from " + formatNumber(minimum) + " to " + formatNumber(maximum));
     }
     return parsed;
@@ -321,7 +342,7 @@ int parseStickId(std::string_view value) {
     throw std::runtime_error("mouse target stick must be LEFT or RIGHT");
 }
 
-void applySetting(Pad::InputSettings& settings, InputSetting setting, std::string_view value) {
+void applySetting(Pad::InputSettings& settings, InputSetting setting, const std::string& value) {
     switch (setting) {
         case InputSetting::LeftStickDeadzone: settings.leftStickDeadzonePercent = parseDeadzonePercent(value); break;
         case InputSetting::RightStickDeadzone: settings.rightStickDeadzonePercent = parseDeadzonePercent(value); break;
@@ -335,6 +356,7 @@ void applySetting(Pad::InputSettings& settings, InputSetting setting, std::strin
         case InputSetting::StickModifierScale: settings.stickModifierScale = parseNumber(value, "stick modifier scale", 0.05, 1.0); break;
         case InputSetting::KeyboardRampMs: settings.keyboardRampMs = parseNumber(value, "keyboard ramp", 0.0, 2000.0); break;
         case InputSetting::TriggerRampMs: settings.triggerRampMs = parseNumber(value, "trigger ramp", 0.0, 2000.0); break;
+        case InputSetting::TurboRateHz: settings.turboRateHz = parseTurboRate(value); break;
         case InputSetting::MouseControlsRightStick: settings.mouseControlsRightStick = (parseStickId(value) == 1); break;
     }
 }
@@ -421,7 +443,10 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
             if (configured) invalidLine(source, lineNumber, std::string(setting->name) + " is set more than once");
             configured = true;
             try {
-                applySetting(configuration.settings, setting->setting, value);
+                const auto offset = static_cast<std::size_t>(value.data() - line.data());
+                line.erase(offset + value.size());
+                line.erase(0, offset);
+                applySetting(configuration.settings, setting->setting, line);
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
@@ -441,7 +466,7 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
                 return existing.key == binding.key && existing.mouseButton == binding.mouseButton &&
                     existing.control == binding.control && existing.button == binding.button &&
                     existing.wheelDirection == binding.wheelDirection && existing.wheelTilt == binding.wheelTilt &&
-                    existing.padButtons == binding.padButtons;
+                    existing.padButtons == binding.padButtons && existing.mode == binding.mode;
             });
             if (!duplicate) bindings.push_back(binding);
         } catch (const std::runtime_error& error) {

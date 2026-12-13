@@ -29,12 +29,43 @@ struct Heap {
     std::int32_t releases = 0;
     std::int32_t unknownReleases = 0;
     bool exhausted = false;
+    void* forcedReturn = nullptr;
+    void* releasedForced = nullptr;
+    UList* reentrantList = nullptr;
+    bool reentrantAdvanceCursor = false;
+    bool reentrantAddItem = false;
 };
 
 Heap heap;
 
+void Require(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "ICU list: %s\n", message);
+    std::abort();
+}
+
 void* APS5_VABI Allocate_nid_no_patch(const void*, std::size_t size) {
     if (heap.exhausted) return nullptr;
+    if (heap.reentrantList) {
+        UList* target = heap.reentrantList;
+        heap.reentrantList = nullptr;
+        if (heap.reentrantAdvanceCursor) {
+            heap.reentrantAdvanceCursor = false;
+            static_cast<void>(ulist_getNext_nid_postfix(target));
+        }
+        if (heap.reentrantAddItem) {
+            heap.reentrantAddItem = false;
+            std::int32_t innerStatus = Success;
+            ulist_addItemEndList_nid_postfix(target, "inner", 0, &innerStatus);
+            Require(innerStatus == Success, "reentrant insertion succeeds");
+        }
+    }
+    if (heap.forcedReturn) {
+        void* block = heap.forcedReturn;
+        heap.forcedReturn = nullptr;
+        ++heap.allocations;
+        return block;
+    }
     void* block = std::malloc(size);
     heap.live.push_back(block);
     ++heap.allocations;
@@ -47,6 +78,10 @@ void* APS5_VABI Reallocate_nid_no_patch(const void*, void*, std::size_t) {
 
 void APS5_VABI Release_nid_no_patch(const void*, void* block) {
     ++heap.releases;
+    if (heap.releasedForced && block == heap.releasedForced) {
+        heap.releasedForced = nullptr;
+        return;
+    }
     const auto found = std::find(heap.live.begin(), heap.live.end(), block);
     if (found == heap.live.end()) {
         ++heap.unknownReleases;
@@ -54,12 +89,6 @@ void APS5_VABI Release_nid_no_patch(const void*, void* block) {
     }
     heap.live.erase(found);
     std::free(block);
-}
-
-void Require(bool condition, const char* message) {
-    if (condition) return;
-    std::fprintf(stderr, "ICU list: %s\n", message);
-    std::abort();
 }
 
 template<class F>
@@ -438,6 +467,157 @@ void GuestPointers() {
     Require(RejectsKeepingErrno([&] { ulist_containsString_nid_postfix(unreadable, "ab", 2); }), "an unreadable item is refused when found");
     Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(unreadable, "ab"); }), "an unreadable item is refused when removed");
     ulist_deleteList_nid_postfix(unreadable);
+
+    auto* guardList = reinterpret_cast<UList*>(pages + pageSize);
+    auto* guardNode = reinterpret_cast<UListNode*>(pages + pageSize);
+    auto* guardEnum = reinterpret_cast<UEnumeration*>(pages + pageSize);
+    auto* readOnlyList = reinterpret_cast<UList*>(pages + 64);
+
+    const std::int32_t allocsBeforeGuard = heap.allocations;
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(guardList, "x", 0, &status); }), "guard list is refused at end");
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(guardList, "x", 0, &status); }), "guard list is refused at begin");
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(readOnlyList, "x", 0, &status); }), "read-only list is refused at end");
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(readOnlyList, "x", 0, &status); }), "read-only list is refused at begin");
+    Require(heap.allocations == allocsBeforeGuard, "rejected list additions allocate no nodes");
+
+    Require(RejectsKeepingErrno([&] { ulist_containsString_nid_postfix(guardList, "ab", 2); }), "guard list is refused in containsString");
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(guardList, "ab"); }), "guard list is refused in removeString");
+    Require(RejectsKeepingErrno([&] { ulist_getNext_nid_postfix(guardList); }), "guard list is refused in getNext");
+    Require(RejectsKeepingErrno([&] { ulist_getListSize_nid_postfix(guardList); }), "guard list is refused in getListSize");
+    Require(RejectsKeepingErrno([&] { ulist_resetList_nid_postfix(guardList); }), "guard list is refused in resetList");
+    Require(RejectsKeepingErrno([&] { ulist_resetList_nid_postfix(readOnlyList); }), "read-only list is refused in resetList");
+    Require(RejectsKeepingErrno([&] { ulist_deleteList_nid_postfix(guardList); }), "guard list is refused in deleteList");
+
+    Require(RejectsKeepingErrno([&] { ulist_close_keyword_values_iterator_nid_postfix(guardEnum); }), "guard enumeration is refused in close");
+    Require(RejectsKeepingErrno([&] { ulist_count_keyword_values_nid_postfix(guardEnum, &status); }), "guard enumeration is refused in count");
+    Require(RejectsKeepingErrno([&] { ulist_next_keyword_value_nid_postfix(guardEnum, &length, &status); }), "guard enumeration is refused in next");
+    Require(RejectsKeepingErrno([&] { ulist_reset_keyword_values_iterator_nid_postfix(guardEnum, &status); }), "guard enumeration is refused in reset");
+    Require(RejectsKeepingErrno([&] { ulist_getListFromEnum_nid_postfix(guardEnum); }), "guard enumeration is refused in getListFromEnum");
+
+    UList corruptList{guardNode, guardNode, guardNode, 1};
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&corruptList, "x", 0, &status); }), "guard tail node is refused at end");
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(&corruptList, "x", 0, &status); }), "guard head node is refused at begin");
+    Require(RejectsKeepingErrno([&] { ulist_containsString_nid_postfix(&corruptList, "x", 1); }), "guard head node is refused in containsString");
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(&corruptList, "x"); }), "guard head node is refused in removeString");
+    Require(RejectsKeepingErrno([&] { ulist_getNext_nid_postfix(&corruptList); }), "guard current node is refused in getNext");
+    Require(RejectsKeepingErrno([&] { ulist_deleteList_nid_postfix(&corruptList); }), "guard head node is refused in deleteList");
+
+    UListNode cycleNode{const_cast<char*>("loop"), nullptr, nullptr, 0};
+    cycleNode.next = &cycleNode;
+    UList cyclicList{&cycleNode, &cycleNode, &cycleNode, 1};
+    Require(RejectsKeepingErrno([&] { ulist_containsString_nid_postfix(&cyclicList, "other", 5); }), "cyclic list is refused in containsString");
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(&cyclicList, "other"); }), "cyclic list is refused in removeString");
+    Require(RejectsKeepingErrno([&] { ulist_deleteList_nid_postfix(&cyclicList); }), "cyclic list is refused in deleteList");
+
+    UListNode selfLinkedMatch{const_cast<char*>("match"), &selfLinkedMatch, nullptr, 0};
+    UList selfLinkedList{&selfLinkedMatch, &selfLinkedMatch, &selfLinkedMatch, 1};
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(&selfLinkedList, "match"); }), "self-linked node is refused on remove");
+
+    UListNode triA{const_cast<char*>("match"), nullptr, nullptr, 0};
+    UListNode triB{const_cast<char*>("mid"), nullptr, &triA, 0};
+    UListNode triC{const_cast<char*>("end"), &triA, &triB, 0};
+    triA.next = &triB;
+    triB.next = &triC;
+    UList triCycleList{&triA, &triA, &triC, 3};
+    const std::int32_t releasesBeforeTriCycle = heap.releases;
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(&triCycleList, "match"); }), "three-node cycle matching first node is refused before mutation");
+    Require(triCycleList.head == &triA && triCycleList.tail == &triC && triCycleList.size == 3 && heap.releases == releasesBeforeTriCycle, "three-node cycle remained intact and unfreed");
+
+    UListNode brokenA{const_cast<char*>("first"), nullptr, nullptr, 0};
+    UListNode brokenB{const_cast<char*>("target"), nullptr, nullptr, 0};
+    brokenA.next = &brokenB;
+    UList brokenLinkList{&brokenA, &brokenA, &brokenB, 2};
+    const std::int32_t releasesBeforeBrokenLink = heap.releases;
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(&brokenLinkList, "target"); }), "inconsistent previous link is refused before mutation");
+    Require(brokenLinkList.head == &brokenA && brokenLinkList.tail == &brokenB && brokenLinkList.size == 2 && heap.releases == releasesBeforeBrokenLink, "inconsistent link list remained intact and unfreed");
+
+    UList* reentrant = NewList();
+    Add(reentrant, "first");
+    Add(reentrant, "second");
+    ulist_resetList_nid_postfix(reentrant);
+    heap.reentrantList = reentrant;
+    heap.reentrantAdvanceCursor = true;
+    heap.reentrantAddItem = true;
+    status = Success;
+    ulist_addItemEndList_nid_postfix(reentrant, "outerEnd", 0, &status);
+    Require(status == Success && ulist_getListSize_nid_postfix(reentrant) == 4, "reentrant end insertion preserves inner item");
+    Require(Next(reentrant, "second") && Next(reentrant, "inner") && Next(reentrant, "outerEnd") && Next(reentrant, nullptr), "reentrant end insertion preserves cursor and order");
+    ulist_resetList_nid_postfix(reentrant);
+    heap.reentrantList = reentrant;
+    heap.reentrantAdvanceCursor = true;
+    heap.reentrantAddItem = false;
+    ulist_addItemBeginList_nid_postfix(reentrant, "outerBegin", 0, &status);
+    Require(status == Success && ulist_getListSize_nid_postfix(reentrant) == 5 && Next(reentrant, "second"), "reentrant begin insertion preserves cursor");
+    ulist_deleteList_nid_postfix(reentrant);
+
+    void* readOnlyBlock = pages + 128;
+    heap.forcedReturn = readOnlyBlock;
+    heap.releasedForced = readOnlyBlock;
+    status = Success;
+    Require(RejectsKeepingErrno([&] { ulist_createEmptyList_nid_postfix(&status); }), "unwritable allocated list block is refused");
+    Require(heap.releasedForced == nullptr, "unwritable allocated list block is released");
+
+    UList* allocFailList = NewList();
+    char* ownedEnd = Owned("ownedEnd");
+    heap.forcedReturn = readOnlyBlock;
+    heap.releasedForced = readOnlyBlock;
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(allocFailList, ownedEnd, 1, &status); }), "unwritable allocated end node is refused");
+    Require(heap.releasedForced == nullptr && !Live(ownedEnd) && ulist_getListSize_nid_postfix(allocFailList) == 0, "unwritable end node and forceDelete payload are released");
+    char* ownedBegin = Owned("ownedBegin");
+    heap.forcedReturn = readOnlyBlock;
+    heap.releasedForced = readOnlyBlock;
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(allocFailList, ownedBegin, 1, &status); }), "unwritable allocated begin node is refused");
+    Require(heap.releasedForced == nullptr && !Live(ownedBegin) && ulist_getListSize_nid_postfix(allocFailList) == 0, "unwritable begin node and forceDelete payload are released");
+    ulist_deleteList_nid_postfix(allocFailList);
+
+    UList* rwList = NewList();
+    Add(rwList, "first");
+    Add(rwList, "second");
+    UListNode* savedNext = rwList->head->next;
+    rwList->head->next = guardNode;
+    const std::size_t liveBeforeCorruptDelete = heap.live.size();
+    Require(RejectsKeepingErrno([&] { ulist_deleteList_nid_postfix(rwList); }), "mid-chain guard node aborts deleteList before freeing anything");
+    Require(heap.live.size() == liveBeforeCorruptDelete, "aborted deleteList freed nothing");
+    rwList->head->next = savedNext;
+    ulist_deleteList_nid_postfix(rwList);
+
+    char* roListPages = MapPages(2 * pageSize);
+    Protect(roListPages + pageSize, pageSize, false);
+    UListNode roNode{const_cast<char*>("item"), nullptr, nullptr, 0};
+    auto* roTargetList = reinterpret_cast<UList*>(roListPages);
+    *roTargetList = UList{&roNode, &roNode, &roNode, 1};
+    Protect(roListPages, pageSize, true);
+    Require(RejectsKeepingErrno([&] { ulist_getNext_nid_postfix(roTargetList); }), "read-only list with live current is refused in getNext");
+    Require(RejectsKeepingErrno([&] { ulist_removeString_nid_postfix(roTargetList, "item"); }), "read-only list with matching node is refused in removeString");
+    Require(roTargetList->current == &roNode && roTargetList->size == 1, "read-only list remained unchanged");
+    UnmapPages(roListPages, 2 * pageSize);
+
+    UListNode hiddenNext{const_cast<char*>("hidden"), nullptr, nullptr, 0};
+    UListNode badEndTail{const_cast<char*>("tail"), &hiddenNext, nullptr, 0};
+    UList badEndList{&badEndTail, &badEndTail, &badEndTail, 1};
+    status = Success;
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&badEndList, "x", 0, &status); }), "non-null tail.next is refused before end insertion");
+    Require(badEndTail.next == &hiddenNext && badEndList.tail == &badEndTail && badEndList.size == 1, "bad tail list remained unchanged");
+
+    UListNode hiddenPrev{const_cast<char*>("hidden"), nullptr, nullptr, 0};
+    UListNode badBeginHead{const_cast<char*>("head"), nullptr, &hiddenPrev, 0};
+    UList badBeginList{&badBeginHead, &badBeginHead, &badBeginHead, 1};
+    status = Success;
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(&badBeginList, "x", 0, &status); }), "non-null head.previous is refused before begin insertion");
+    Require(badBeginHead.previous == &hiddenPrev && badBeginList.head == &badBeginHead && badBeginList.size == 1, "bad head list remained unchanged");
+
+    UList corruptEmptyEnd{nullptr, &badEndTail, nullptr, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&corruptEmptyEnd, "x", 0, &status); }), "empty list with non-null head is refused before end insertion");
+    Require(corruptEmptyEnd.head == &badEndTail && corruptEmptyEnd.tail == nullptr && corruptEmptyEnd.size == 0, "corrupt empty end list remained unchanged");
+
+    UList corruptEmptyCurrent{&badEndTail, nullptr, nullptr, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&corruptEmptyCurrent, "x", 0, &status); }), "empty list with non-null current is refused before end insertion");
+    Require(corruptEmptyCurrent.current == &badEndTail && corruptEmptyCurrent.head == nullptr && corruptEmptyCurrent.size == 0, "corrupt empty current list remained unchanged");
+
+    UList corruptEmptyBegin{nullptr, nullptr, &badBeginHead, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(&corruptEmptyBegin, "x", 0, &status); }), "empty list with non-null tail is refused before begin insertion");
+    Require(corruptEmptyBegin.head == nullptr && corruptEmptyBegin.tail == &badBeginHead && corruptEmptyBegin.size == 0, "corrupt empty begin list remained unchanged");
+
     Require(heap.live.empty() && heap.unknownReleases == 0, "guest pointer refusals leak nothing");
     UnmapPages(pages, 2 * pageSize);
 }
