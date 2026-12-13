@@ -3,15 +3,18 @@
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include "ExecutionHelpers.hpp"
+#include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -138,7 +141,15 @@ std::array<std::uint32_t, Operations> Expected(const std::array<std::uint32_t, 3
     };
 }
 
-void Run(AgcDriver::VulkanDevice& device, const std::vector<std::array<std::uint32_t, 3>>& rows, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode, bool fused) {
+std::size_t SplitRegions(std::span<const std::uint32_t> words) {
+    std::size_t regions = 0;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0u; at += words[at] >> 16u) {
+        if ((words[at] & 0xffffu) == spv::OpSelectionMerge && words[at + 2u] == spv::SelectionControlDontFlattenMask) ++regions;
+    }
+    return regions;
+}
+
+void Run(AgcDriver::VulkanDevice& device, const std::vector<std::array<std::uint32_t, 3>>& rows, const std::optional<ShaderRecompiler::ShaderFloatMode>& floatMode, bool fused, bool inlined) {
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         std::copy(rows[tid].begin(), rows[tid].end(), Input.begin() + tid * Inputs);
         Input[tid * Inputs + 3u] = 0u;
@@ -161,7 +172,9 @@ void Run(AgcDriver::VulkanDevice& device, const std::vector<std::array<std::uint
     request.useCache = false;
     request.context.floatMode = floatMode;
     request.target.fusedExactArithmetic = fused;
+    request.target.inlineNanRepairs = inlined;
     const auto result = ShaderRecompiler::Recompile(request);
+    if (ShaderRecompiler::ExactF32Arithmetic()) Require((SplitRegions(result.spirv.Words()) == 0u) == inlined, std::string("f32 nan source positions: the module ") + (inlined ? "splits" : "does not split") + " its arithmetic into a copy without NaN repairs and an exact one");
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
@@ -191,14 +204,18 @@ int main() {
         const auto rows = Rows();
         Require(rows.size() == Threads, "f32 nan source positions: the row table does not fill the workgroup");
         std::size_t failures = 0;
-        for (const bool fused : {false, true}) {
-            if (!fused && device->Target().fusedExactArithmetic) continue;
-            const std::string prefix = fused ? "fused " : "";
-            Run(*device, rows, std::nullopt, fused);
-            failures += Check(rows, false, prefix + "no float mode");
-            for (const bool ieee : {false, true}) {
-                Run(*device, rows, ShaderRecompiler::ShaderFloatMode{0xc0u, true, ieee, false}, fused);
-                failures += Check(rows, ieee, prefix + (ieee ? "IEEE=1" : "IEEE=0"));
+        const bool expected = device->DriverId() == VK_DRIVER_ID_NVIDIA_PROPRIETARY && std::getenv("APS5_SPLIT_NAN_REPAIRS") == nullptr;
+        Require(device->Target().inlineNanRepairs == expected, "f32 nan source positions: only NVIDIA's proprietary driver without APS5_SPLIT_NAN_REPAIRS keeps NaN repairs inline");
+        for (const bool inlined : {false, true}) {
+            for (const bool fused : {false, true}) {
+                if (!fused && device->Target().fusedExactArithmetic) continue;
+                const std::string prefix = std::string(inlined ? "inline " : "split ") + (fused ? "fused " : "");
+                Run(*device, rows, std::nullopt, fused, inlined);
+                failures += Check(rows, false, prefix + "no float mode");
+                for (const bool ieee : {false, true}) {
+                    Run(*device, rows, ShaderRecompiler::ShaderFloatMode{0xc0u, true, ieee, false}, fused, inlined);
+                    failures += Check(rows, ieee, prefix + (ieee ? "IEEE=1" : "IEEE=0"));
+                }
             }
         }
         Require(failures == 0u, "f32 nan source positions: " + std::to_string(failures) + " results differ");

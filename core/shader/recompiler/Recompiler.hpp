@@ -412,6 +412,7 @@ struct SpirvTarget {
     bool bindlessImages = false;
     bool twoLaneSpanReadInline = false;
     bool allowBdaLookupUnroll = false;
+    bool inlineNanRepairs = false;
 };
 
 struct BindingLayout {
