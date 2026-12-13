@@ -2380,7 +2380,7 @@ static float LogfMsun(float x, bool fused);
 double APS5_VABI lgamma_r_nid_postfix(double x, int* signgamp) {
     if (signgamp == nullptr) throw std::invalid_argument("lgamma_r: null signgamp");
     const double whole = std::floor(x);
-    const int sign = x < 0 && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
+    const int sign = std::isless(x, 0.0) && whole != x && std::fmod(whole, 2.0) != 0 ? -1 : 1;
     const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(signgamp, &sign, sizeof(sign));
     errno = savedErrno;
@@ -5271,7 +5271,7 @@ static constexpr double SinhlS11 = 2.5052108406704084e-8;
 static constexpr double SinhlS13 = 1.6059042748655297e-10;
 static constexpr double SinhlS15 = 7.6470006914396920e-13;
 static constexpr double SinhlS17 = 2.8346142308424267e-15;
-static constexpr float HyperbolicOverflowThreshold = 1.13572168e4F;
+static constexpr long double HyperbolicOverflowThreshold = 0xb174ddc031aec0e9p-50L;
 static constexpr long double SinhlHuge = 0x1p16383L;
 
 static long double SinhlSmall(long double x) {
@@ -5286,12 +5286,13 @@ static long double SinhlMsun(long double x) {
     if (exponent >= 0x7fff) return x + x;
     const double sign = signExponent < 0 ? -1 : 1;
     if (exponent < 0x4005) {
-        if (exponent < ExplBias - 32) return x;
+        if (exponent < ExplBias - 33) return x;
         if (exponent < 0x3fff) return SinhlSmall(x);
         const ExplReduced half = ExplHalfKernel(std::fabs(x));
         return sign * (half.lo - 0.25 / (half.hi + half.lo) + half.hi);
     }
     if (std::fabs(x) <= HyperbolicOverflowThreshold) return sign * ExplHalf(std::fabs(x));
+    errno = ERANGE;
     return x * SinhlHuge;
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/e_coshl.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_coshl.c */
@@ -5322,6 +5323,7 @@ static long double CoshlMsun(long double x) {
         return half.lo + 0.25 / (half.hi + half.lo) + half.hi;
     }
     if (std::fabs(x) <= HyperbolicOverflowThreshold) return ExplHalf(std::fabs(x));
+    errno = ERANGE;
     return ExplHuge * ExplHuge;
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_tanhl.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_tanhl.c */
