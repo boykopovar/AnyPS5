@@ -2,6 +2,8 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
 #include <array>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +31,59 @@ std::string Name(std::uint32_t device, std::uint16_t type) {
     char* result = devname_r_nid_postfix(device, type, buffer.data(), static_cast<int>(buffer.size()));
     Check(result == buffer.data());
     return result;
+}
+
+void CheckVdprintfValidation() {
+    static std::size_t hookCalls = 0;
+    static int hookDescriptor = -1;
+    static std::string hookOutput;
+    hookCalls = 0;
+    hookDescriptor = -1;
+    hookOutput.clear();
+
+    struct WriteHookGuard {
+        GuestWriteHook_nid_no_patch previous = LibcGetGuestWriteHook_nid_no_patch();
+        ~WriteHookGuard() { LibcSetGuestWriteHook_nid_no_patch(previous); }
+    } hookGuard;
+
+    LibcSetGuestWriteHook_nid_no_patch(+[](int descriptor, const void* buffer, std::size_t count) APS5_VABI -> std::int64_t {
+        ++hookCalls;
+        hookDescriptor = descriptor;
+        hookOutput.append(static_cast<const char*>(buffer), count);
+        return static_cast<std::int64_t>(count);
+    });
+
+    *__error_nid_postfix() = 0;
+    Check(dprintf_nid_postfix(-1, "") == -1);
+    Check(*__error_nid_postfix() == 9);
+    Check(hookCalls == 0);
+
+    *__error_nid_postfix() = 0;
+    Check(dprintf_nid_postfix(-1, nullptr) == -1);
+    Check(*__error_nid_postfix() == 9);
+    Check(hookCalls == 0);
+
+    *__error_nid_postfix() = 0;
+    Check(dprintf_nid_postfix(-1, "abc %d", 1) == -1);
+    Check(*__error_nid_postfix() == 9);
+    Check(hookCalls == 0);
+
+    *__error_nid_postfix() = 0;
+    Check(dprintf_nid_postfix(SHRT_MAX + 1, nullptr) == -1);
+    Check(*__error_nid_postfix() == 24);
+    Check(hookCalls == 0);
+
+    *__error_nid_postfix() = 0;
+    Check(dprintf_nid_postfix(1, nullptr) == -1);
+    Check(*__error_nid_postfix() == 22);
+    Check(hookCalls == 0);
+
+    *__error_nid_postfix() = 55;
+    Check(dprintf_nid_postfix(1, "ok %d", 7) == 4);
+    Check(*__error_nid_postfix() == 55);
+    Check(hookCalls == 1);
+    Check(hookDescriptor == 1);
+    Check(hookOutput == "ok 7");
 }
 }
 
@@ -90,4 +145,6 @@ int main() {
     char* unmapped = reinterpret_cast<char*>(std::uintptr_t{0x10});
     Check(devname_r_nid_postfix(0xABCDu, Character, unmapped, 16) == unmapped);
     Check(devname_r_nid_postfix(NoDevice, Character, unmapped, 16) == unmapped);
+
+    CheckVdprintfValidation();
 }
