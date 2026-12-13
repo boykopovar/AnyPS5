@@ -635,10 +635,18 @@ namespace {
 const bool standardOutputInitialized = [] {
     _ZNSt3__16localeC1Ev_nid_postfix(&coutBuffer.base.locale);
     _ZNSt3__16localeC1Ev_nid_postfix(&cerrBuffer.base.locale);
-    _ZNSt3__18ios_base4initEPv_nid_postfix(&_ZNSt3__14coutE_nid_postfix.ios, &coutBuffer.base);
-    _ZNSt3__18ios_base4initEPv_nid_postfix(&_ZNSt3__14cerrE_nid_postfix.ios, &cerrBuffer.base);
+    constexpr std::uint32_t SkipWhitespace = 0x1000;
+    constexpr std::uint32_t Decimal = 0x2;
     constexpr std::uint32_t Unitbuf = 0x2000;
-    _ZNSt3__14cerrE_nid_postfix.ios.flags |= Unitbuf;
+    auto& out = _ZNSt3__14coutE_nid_postfix.ios;
+    auto& err = _ZNSt3__14cerrE_nid_postfix.ios;
+    out.flags = SkipWhitespace | Decimal;
+    err.flags = out.flags | Unitbuf;
+    out.precision = err.precision = 6;
+    out.buffer = &coutBuffer.base;
+    err.buffer = &cerrBuffer.base;
+    _ZNSt3__16localeC1Ev_nid_postfix(&out.locale);
+    _ZNSt3__16localeC1Ev_nid_postfix(&err.locale);
     return true;
 }();
 
