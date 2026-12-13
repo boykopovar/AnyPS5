@@ -1,5 +1,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include <algorithm>
 #include <bit>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +21,40 @@ constexpr std::size_t Sha224Length = 28;
 constexpr std::size_t Sha256Length = 32;
 constexpr std::size_t Sha384Length = 48;
 constexpr std::size_t Sha512Length = 64;
+
+constexpr std::uint32_t Sha224Initial[8] {
+    0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4,
+};
+
+constexpr std::uint32_t Sha256Initial[8] {
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+};
+
+constexpr std::uint64_t Sha384Initial[8] {
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+};
+
+constexpr std::uint64_t Sha512Initial[8] {
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+};
+
+void CopyGuestIn(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void CopyGuestOut(void* destination, const void* source, std::size_t bytes, const char* function) {
+    if (!bytes) return;
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
 
 std::uint32_t LoadLittle32(const unsigned char* p) {
     return std::uint32_t(p[0]) | std::uint32_t(p[1]) << 8 | std::uint32_t(p[2]) << 16 | std::uint32_t(p[3]) << 24;
@@ -196,9 +232,8 @@ void Sha512Block(Sha512Context& c, const unsigned char* block) {
     for (int i = 0; i < 8; ++i) c.h[i] += v[i];
 }
 
-template<class TContext> TContext& RequireContext(TContext* context, const char* function) {
+template<class TContext> void RequireNonNullContext(const TContext* context, const char* function) {
     if (!context) GuestFault_nid_no_patch(function);
-    return *context;
 }
 
 void RequireInput(const void* data, std::size_t length, const char* function) {
@@ -238,6 +273,20 @@ template<class TContext, class TBlock> void Update32(TContext& c, const void* in
     if (length) {
         std::memcpy(buffer, data, length);
         c.num = static_cast<std::uint32_t>(length);
+    }
+}
+
+template<class TContext, class TBlock>
+void Update32FromGuest(TContext& c, const void* input, std::size_t length, TBlock block, const char* function) {
+    constexpr std::size_t chunkBytes = 4096;
+    unsigned char chunk[chunkBytes];
+    const auto* bytes = static_cast<const unsigned char*>(input);
+    while (length) {
+        const std::size_t part = std::min(length, chunkBytes);
+        CopyGuestIn(chunk, bytes, part, function);
+        Update32(c, chunk, part, block);
+        bytes += part;
+        length -= part;
     }
 }
 
@@ -292,7 +341,20 @@ void Sha512Update(Sha512Context& c, const void* input, std::size_t length) {
     }
 }
 
-int Sha512Final(unsigned char* digest, Sha512Context& c) {
+void Sha512UpdateFromGuest(Sha512Context& c, const void* input, std::size_t length, const char* function) {
+    constexpr std::size_t chunkBytes = 4096;
+    unsigned char chunk[chunkBytes];
+    const auto* bytes = static_cast<const unsigned char*>(input);
+    while (length) {
+        const std::size_t part = std::min(length, chunkBytes);
+        CopyGuestIn(chunk, bytes, part, function);
+        Sha512Update(c, chunk, part);
+        bytes += part;
+        length -= part;
+    }
+}
+
+void Sha512FinalizeBlock(Sha512Context& c) {
     constexpr std::size_t blockSize = 128;
     auto* buffer = reinterpret_cast<unsigned char*>(c.data);
     std::size_t n = c.num;
@@ -306,140 +368,161 @@ int Sha512Final(unsigned char* digest, Sha512Context& c) {
     StoreBig64(buffer + 112, c.Nh);
     StoreBig64(buffer + 120, c.Nl);
     Sha512Block(c, buffer);
-    if (!digest) return 0;
-    if (c.mdLength != Sha384Length && c.mdLength != Sha512Length) return 0;
-    for (std::size_t i = 0; i < c.mdLength / 8; ++i) StoreBig64(digest + 8 * i, c.h[i]);
+}
+
+template<class TContext> int InitMdContext(TContext* context, const char* function) {
+    RequireNonNullContext(context, function);
+    TContext c{};
+    c.A = 0x67452301;
+    c.B = 0xefcdab89;
+    c.C = 0x98badcfe;
+    c.D = 0x10325476;
+    CopyGuestOut(context, &c, sizeof(c), function);
     return 1;
 }
 
-int Sha256Final(unsigned char* digest, Sha256Context& c, const char* function) {
-    RequireDigest(digest, function);
+template<class TContext, class TBlock>
+int Update32Guest(TContext* context, const void* data, std::size_t length, TBlock block, const char* function) {
+    if (!length) return 1;
+    RequireNonNullContext(context, function);
+    RequireInput(data, length, function);
+    TContext c;
+    CopyGuestIn(&c, context, sizeof(c), function);
     RequireBuffered(c.num, 64, function);
-    Final32(c, true, Sha256Block);
-    if (c.mdLength > Sha256Length) return 0;
-    for (std::size_t i = 0; i < c.mdLength / 4; ++i) StoreBig32(digest + 4 * i, c.h[i]);
+    Update32FromGuest(c, data, length, block, function);
+    CopyGuestOut(context, &c, sizeof(c), function);
     return 1;
 }
+
+template<class TContext, class TBlock>
+int FinalMdGuest(unsigned char* digest, TContext* context, TBlock block, const char* function) {
+    RequireNonNullContext(context, function);
+    RequireDigest(digest, function);
+    TContext c;
+    CopyGuestIn(&c, context, sizeof(c), function);
+    RequireBuffered(c.num, 64, function);
+    Final32(c, false, block);
+    CopyGuestOut(context, &c, sizeof(c), function);
+    unsigned char localDigest[16];
+    StoreLittle32(localDigest, c.A);
+    StoreLittle32(localDigest + 4, c.B);
+    StoreLittle32(localDigest + 8, c.C);
+    StoreLittle32(localDigest + 12, c.D);
+    CopyGuestOut(digest, localDigest, sizeof(localDigest), function);
+    return 1;
+}
+
+void InitSha256ContextData(Sha256Context& c, const std::uint32_t (&initial)[8], std::uint32_t mdLength) {
+    std::memset(&c, 0, sizeof(c));
+    std::memcpy(c.h, initial, sizeof(initial));
+    c.mdLength = mdLength;
+}
+
+int InitSha256Guest(Sha256Context* context, const std::uint32_t (&initial)[8], std::uint32_t mdLength, const char* function) {
+    RequireNonNullContext(context, function);
+    Sha256Context c;
+    InitSha256ContextData(c, initial, mdLength);
+    CopyGuestOut(context, &c, sizeof(c), function);
+    return 1;
+}
+
+int Sha256FinalGuest(unsigned char* digest, Sha256Context* context, const char* function) {
+    RequireNonNullContext(context, function);
+    RequireDigest(digest, function);
+    Sha256Context c;
+    CopyGuestIn(&c, context, sizeof(c), function);
+    RequireBuffered(c.num, 64, function);
+    Final32(c, true, Sha256Block);
+    CopyGuestOut(context, &c, sizeof(c), function);
+    if (c.mdLength > Sha256Length) return 0;
+    unsigned char localDigest[Sha256Length];
+    const std::size_t words = c.mdLength / 4;
+    for (std::size_t i = 0; i < words; ++i) StoreBig32(localDigest + 4 * i, c.h[i]);
+    CopyGuestOut(digest, localDigest, words * 4, function);
+    return 1;
+}
+
+int InitSha512Guest(Sha512Context* context, const std::uint64_t (&initial)[8], std::uint32_t mdLength, const char* function) {
+    RequireNonNullContext(context, function);
+    Sha512Context c;
+    CopyGuestIn(&c, context, sizeof(c), function);
+    std::memcpy(c.h, initial, sizeof(initial));
+    c.Nl = 0;
+    c.Nh = 0;
+    c.num = 0;
+    c.mdLength = mdLength;
+    CopyGuestOut(context, &c, sizeof(c), function);
+    return 1;
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI MD4_Init_nid_postfix(Md4Context* context) {
-    auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
-    c.A = 0x67452301;
-    c.B = 0xefcdab89;
-    c.C = 0x98badcfe;
-    c.D = 0x10325476;
-    return 1;
+    return InitMdContext(context, __func__);
 }
 
 int APS5_VABI MD4_Update_nid_postfix(Md4Context* context, const void* data, std::size_t length) {
-    if (!length) return 1;
-    auto& c = RequireContext(context, __func__);
-    RequireInput(data, length, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Update32(c, data, length, Md4Block);
-    return 1;
+    return Update32Guest(context, data, length, Md4Block, __func__);
 }
 
 int APS5_VABI MD4_Final_nid_postfix(unsigned char* digest, Md4Context* context) {
-    auto& c = RequireContext(context, __func__);
-    RequireDigest(digest, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Final32(c, false, Md4Block);
-    StoreLittle32(digest, c.A);
-    StoreLittle32(digest + 4, c.B);
-    StoreLittle32(digest + 8, c.C);
-    StoreLittle32(digest + 12, c.D);
-    return 1;
+    return FinalMdGuest(digest, context, Md4Block, __func__);
 }
 
 int APS5_VABI MD5_Init_nid_postfix(Md5Context* context) {
-    auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
-    c.A = 0x67452301;
-    c.B = 0xefcdab89;
-    c.C = 0x98badcfe;
-    c.D = 0x10325476;
-    return 1;
+    return InitMdContext(context, __func__);
 }
 
 int APS5_VABI MD5_Update_nid_postfix(Md5Context* context, const void* data, std::size_t length) {
-    if (!length) return 1;
-    auto& c = RequireContext(context, __func__);
-    RequireInput(data, length, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Update32(c, data, length, Md5Block);
-    return 1;
+    return Update32Guest(context, data, length, Md5Block, __func__);
 }
 
 int APS5_VABI MD5_Final_nid_postfix(unsigned char* digest, Md5Context* context) {
-    auto& c = RequireContext(context, __func__);
-    RequireDigest(digest, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Final32(c, false, Md5Block);
-    StoreLittle32(digest, c.A);
-    StoreLittle32(digest + 4, c.B);
-    StoreLittle32(digest + 8, c.C);
-    StoreLittle32(digest + 12, c.D);
-    return 1;
+    return FinalMdGuest(digest, context, Md5Block, __func__);
 }
 
 int APS5_VABI SHA1_Init_nid_postfix(Sha1Context* context) {
-    auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
+    RequireNonNullContext(context, __func__);
+    Sha1Context c{};
     c.h[0] = 0x67452301;
     c.h[1] = 0xefcdab89;
     c.h[2] = 0x98badcfe;
     c.h[3] = 0x10325476;
     c.h[4] = 0xc3d2e1f0;
+    CopyGuestOut(context, &c, sizeof(c), __func__);
     return 1;
 }
 
 int APS5_VABI SHA1_Update_nid_postfix(Sha1Context* context, const void* data, std::size_t length) {
-    if (!length) return 1;
-    auto& c = RequireContext(context, __func__);
-    RequireInput(data, length, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Update32(c, data, length, Sha1Block);
-    return 1;
+    return Update32Guest(context, data, length, Sha1Block, __func__);
 }
 
 int APS5_VABI SHA1_Final_nid_postfix(unsigned char* digest, Sha1Context* context) {
-    auto& c = RequireContext(context, __func__);
+    RequireNonNullContext(context, __func__);
     RequireDigest(digest, __func__);
+    Sha1Context c;
+    CopyGuestIn(&c, context, sizeof(c), __func__);
     RequireBuffered(c.num, 64, __func__);
     Final32(c, true, Sha1Block);
-    for (int i = 0; i < 5; ++i) StoreBig32(digest + 4 * i, c.h[i]);
+    CopyGuestOut(context, &c, sizeof(c), __func__);
+    unsigned char localDigest[20];
+    for (int i = 0; i < 5; ++i) StoreBig32(localDigest + 4 * i, c.h[i]);
+    CopyGuestOut(digest, localDigest, sizeof(localDigest), __func__);
     return 1;
 }
 
 int APS5_VABI SHA224_Init_nid_postfix(Sha256Context* context) {
-    static constexpr std::uint32_t initial[8] {0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7, 0xbefa4fa4};
-    auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
-    std::memcpy(c.h, initial, sizeof(initial));
-    c.mdLength = Sha224Length;
-    return 1;
+    return InitSha256Guest(context, Sha224Initial, Sha224Length, __func__);
 }
 
 int APS5_VABI SHA256_Init_nid_postfix(Sha256Context* context) {
-    static constexpr std::uint32_t initial[8] {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    auto& c = RequireContext(context, __func__);
-    std::memset(&c, 0, sizeof(c));
-    std::memcpy(c.h, initial, sizeof(initial));
-    c.mdLength = Sha256Length;
-    return 1;
+    return InitSha256Guest(context, Sha256Initial, Sha256Length, __func__);
 }
 
 int APS5_VABI SHA256_Update_nid_postfix(Sha256Context* context, const void* data, std::size_t length) {
-    if (!length) return 1;
-    auto& c = RequireContext(context, __func__);
-    RequireInput(data, length, __func__);
-    RequireBuffered(c.num, 64, __func__);
-    Update32(c, data, length, Sha256Block);
-    return 1;
+    return Update32Guest(context, data, length, Sha256Block, __func__);
 }
 
 int APS5_VABI SHA224_Update_nid_postfix(Sha256Context* context, const void* data, std::size_t length) {
@@ -447,59 +530,47 @@ int APS5_VABI SHA224_Update_nid_postfix(Sha256Context* context, const void* data
 }
 
 int APS5_VABI SHA256_Final_nid_postfix(unsigned char* digest, Sha256Context* context) {
-    return Sha256Final(digest, RequireContext(context, __func__), __func__);
+    return Sha256FinalGuest(digest, context, __func__);
 }
 
 int APS5_VABI SHA224_Final_nid_postfix(unsigned char* digest, Sha256Context* context) {
-    return Sha256Final(digest, RequireContext(context, __func__), __func__);
+    return Sha256FinalGuest(digest, context, __func__);
 }
 
 unsigned char* APS5_VABI SHA256_nid_postfix(const unsigned char* data, std::size_t length, unsigned char* digest) {
     static unsigned char buffer[Sha256Length];
     RequireInput(data, length, __func__);
-    if (!digest) digest = buffer;
     Sha256Context c;
-    SHA256_Init_nid_postfix(&c);
-
-    if (length) Update32(c, data, length, Sha256Block);
-    Sha256Final(digest, c, __func__);
+    InitSha256ContextData(c, Sha256Initial, Sha256Length);
+    if (length) Update32FromGuest(c, data, length, Sha256Block, __func__);
+    Final32(c, true, Sha256Block);
+    unsigned char localDigest[Sha256Length];
+    for (std::size_t i = 0; i < Sha256Length / 4; ++i) StoreBig32(localDigest + 4 * i, c.h[i]);
+    if (!digest) {
+        std::memcpy(buffer, localDigest, Sha256Length);
+        return buffer;
+    }
+    CopyGuestOut(digest, localDigest, Sha256Length, __func__);
     return digest;
 }
 
 int APS5_VABI SHA384_Init_nid_postfix(Sha512Context* context) {
-    static constexpr std::uint64_t initial[8] {
-        0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
-        0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
-    };
-    auto& c = RequireContext(context, __func__);
-    std::memcpy(c.h, initial, sizeof(initial));
-    c.Nl = 0;
-    c.Nh = 0;
-    c.num = 0;
-    c.mdLength = Sha384Length;
-    return 1;
+    return InitSha512Guest(context, Sha384Initial, Sha384Length, __func__);
 }
 
 int APS5_VABI SHA512_Init_nid_postfix(Sha512Context* context) {
-    static constexpr std::uint64_t initial[8] {
-        0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
-        0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
-    };
-    auto& c = RequireContext(context, __func__);
-    std::memcpy(c.h, initial, sizeof(initial));
-    c.Nl = 0;
-    c.Nh = 0;
-    c.num = 0;
-    c.mdLength = Sha512Length;
-    return 1;
+    return InitSha512Guest(context, Sha512Initial, Sha512Length, __func__);
 }
 
 int APS5_VABI SHA512_Update_nid_postfix(Sha512Context* context, const void* data, std::size_t length) {
     if (!length) return 1;
-    auto& c = RequireContext(context, __func__);
+    RequireNonNullContext(context, __func__);
     RequireInput(data, length, __func__);
+    Sha512Context c;
+    CopyGuestIn(&c, context, sizeof(c), __func__);
     RequireBuffered(c.num, 128, __func__);
-    Sha512Update(c, data, length);
+    Sha512UpdateFromGuest(c, data, length, __func__);
+    CopyGuestOut(context, &c, sizeof(c), __func__);
     return 1;
 }
 
@@ -508,9 +579,18 @@ int APS5_VABI SHA384_Update_nid_postfix(Sha512Context* context, const void* data
 }
 
 int APS5_VABI SHA512_Final_nid_postfix(unsigned char* digest, Sha512Context* context) {
-    auto& c = RequireContext(context, __func__);
+    RequireNonNullContext(context, __func__);
+    Sha512Context c;
+    CopyGuestIn(&c, context, sizeof(c), __func__);
     RequireBuffered(c.num, 128, __func__);
-    return Sha512Final(digest, c);
+    Sha512FinalizeBlock(c);
+    CopyGuestOut(context, &c, sizeof(c), __func__);
+    if (!digest) return 0;
+    if (c.mdLength != Sha384Length && c.mdLength != Sha512Length) return 0;
+    unsigned char localDigest[Sha512Length];
+    for (std::size_t i = 0; i < c.mdLength / 8; ++i) StoreBig64(localDigest + 8 * i, c.h[i]);
+    CopyGuestOut(digest, localDigest, c.mdLength, __func__);
+    return 1;
 }
 
 int APS5_VABI SHA384_Final_nid_postfix(unsigned char* digest, Sha512Context* context) {

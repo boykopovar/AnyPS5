@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -147,6 +148,35 @@ void ExpectRuntimeError(TCall call, std::source_location location = std::source_
     Require(threw, location);
     Require(errno == E2BIG, location);
     Require(methodCalls == 0 && callbackCalls == 0, location);
+}
+
+std::size_t digestWriteHookCalls = 0;
+
+void DigestHostWriteHook(std::uintptr_t, std::size_t) {
+    ++digestWriteHookCalls;
+    errno = 99;
+}
+
+struct HostWriteHookGuard {
+    explicit HostWriteHookGuard(void (*hook)(std::uintptr_t, std::size_t)) {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(hook);
+    }
+    ~HostWriteHookGuard() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template <typename TCall>
+void ExpectDigestRuntimeError(TCall call, std::source_location location = std::source_location::current()) {
+    errno = 73;
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw, location);
+    Require(errno == 73, location);
 }
 
 struct GuardedPages {
@@ -721,10 +751,140 @@ void CheckBioGuestPointers() {
     }
 }
 
+void CheckDigestGuestPointers() {
+    HostWriteHookGuard hookGuard(DigestHostWriteHook);
+
+    GuardedPages roPages;
+    GuardedPages rwPages;
+    const std::size_t page = roPages.pageSize;
+
+    auto* roMd5 = reinterpret_cast<Md5Context*>(roPages.base);
+    auto* roSha1 = reinterpret_cast<Sha1Context*>(roPages.base + 128);
+    auto* roSha256 = reinterpret_cast<Sha256Context*>(roPages.base + 256);
+    auto* roSha512 = reinterpret_cast<Sha512Context*>(roPages.base + 384);
+    auto* roDigest = roPages.base + 640;
+    Require(MD5_Init_nid_postfix(roMd5) == 1);
+    Require(SHA1_Init_nid_postfix(roSha1) == 1);
+    Require(SHA256_Init_nid_postfix(roSha256) == 1);
+    Require(SHA512_Init_nid_postfix(roSha512) == 1);
+    Sha256Context roSha256Snapshot = *roSha256;
+    Sha512Context roSha512Snapshot = *roSha512;
+    roPages.SetPage(0, true, false);
+    roPages.SetPage(1, false, false);
+
+    auto* noAccess = roPages.base + page;
+    auto* unmapped = reinterpret_cast<void*>(std::uintptr_t{1});
+
+    for (void* badContext : {static_cast<void*>(roMd5), static_cast<void*>(noAccess), unmapped}) {
+        ExpectDigestRuntimeError([&] { MD5_Init_nid_postfix(static_cast<Md5Context*>(badContext)); });
+    }
+    for (void* badContext : {static_cast<void*>(roSha1), static_cast<void*>(noAccess), unmapped}) {
+        ExpectDigestRuntimeError([&] { SHA1_Init_nid_postfix(static_cast<Sha1Context*>(badContext)); });
+    }
+    for (void* badContext : {static_cast<void*>(roSha256), static_cast<void*>(noAccess), unmapped}) {
+        ExpectDigestRuntimeError([&] { SHA256_Init_nid_postfix(static_cast<Sha256Context*>(badContext)); });
+    }
+    for (void* badContext : {static_cast<void*>(roSha512), static_cast<void*>(noAccess), unmapped}) {
+        ExpectDigestRuntimeError([&] { SHA512_Init_nid_postfix(static_cast<Sha512Context*>(badContext)); });
+    }
+
+    rwPages.SetPage(1, false, false);
+    auto* rwMd5 = reinterpret_cast<Md5Context*>(rwPages.base);
+    auto* rwSha1 = reinterpret_cast<Sha1Context*>(rwPages.base + 128);
+    auto* rwSha256 = reinterpret_cast<Sha256Context*>(rwPages.base + 256);
+    auto* rwSha512 = reinterpret_cast<Sha512Context*>(rwPages.base + 384);
+    auto* rwInput = rwPages.base + 1536;
+    auto* rwDigest256 = rwPages.base + 1600;
+    auto* rwDigest512 = rwPages.base + 1664;
+    auto* rwOneshotDigest = rwPages.base + 1792;
+    auto* rwNoAccess = rwPages.base + rwPages.pageSize;
+    auto* rwStraddleInput = rwPages.base + rwPages.pageSize - 16;
+
+    Require(SHA256_Init_nid_postfix(rwSha256) == 1);
+    Require(SHA512_Init_nid_postfix(rwSha512) == 1);
+    const Sha256Context rwSha256Snapshot = *rwSha256;
+    const Sha512Context rwSha512Snapshot = *rwSha512;
+
+    for (const void* badInput : {static_cast<const void*>(rwNoAccess), static_cast<const void*>(rwStraddleInput)}) {
+        ExpectDigestRuntimeError([&] { SHA256_Update_nid_postfix(rwSha256, badInput, 32); });
+        Require(std::memcmp(rwSha256, &rwSha256Snapshot, sizeof(Sha256Context)) == 0);
+        ExpectDigestRuntimeError([&] { SHA512_Update_nid_postfix(rwSha512, badInput, 32); });
+        Require(std::memcmp(rwSha512, &rwSha512Snapshot, sizeof(Sha512Context)) == 0);
+    }
+
+    ExpectDigestRuntimeError([&] { SHA256_Update_nid_postfix(rwSha256, rwPages.base + 2048, rwPages.pageSize); });
+    Require(std::memcmp(rwSha256, &rwSha256Snapshot, sizeof(Sha256Context)) == 0);
+    ExpectDigestRuntimeError([&] { SHA512_Update_nid_postfix(rwSha512, rwPages.base + 2048, rwPages.pageSize); });
+    Require(std::memcmp(rwSha512, &rwSha512Snapshot, sizeof(Sha512Context)) == 0);
+
+    ExpectDigestRuntimeError([&] { SHA256_Update_nid_postfix(roSha256, "abc", 3); });
+    Require(std::memcmp(roSha256, &roSha256Snapshot, sizeof(Sha256Context)) == 0);
+    ExpectDigestRuntimeError([&] { SHA512_Update_nid_postfix(roSha512, "abc", 3); });
+    Require(std::memcmp(roSha512, &roSha512Snapshot, sizeof(Sha512Context)) == 0);
+
+    for (unsigned char* badOutput : {roDigest, noAccess}) {
+        Require(MD5_Init_nid_postfix(rwMd5) == 1);
+        Require(SHA1_Init_nid_postfix(rwSha1) == 1);
+        Require(SHA256_Init_nid_postfix(rwSha256) == 1);
+        Require(SHA512_Init_nid_postfix(rwSha512) == 1);
+        ExpectDigestRuntimeError([&] { MD5_Final_nid_postfix(badOutput, rwMd5); });
+        ExpectDigestRuntimeError([&] { SHA1_Final_nid_postfix(badOutput, rwSha1); });
+        ExpectDigestRuntimeError([&] { SHA256_Final_nid_postfix(badOutput, rwSha256); });
+        ExpectDigestRuntimeError([&] { SHA512_Final_nid_postfix(badOutput, rwSha512); });
+        ExpectDigestRuntimeError([&] { SHA256_nid_postfix(reinterpret_cast<const unsigned char*>("abc"), 3, badOutput); });
+    }
+    ExpectDigestRuntimeError([&] { SHA256_nid_postfix(noAccess, 3, rwOneshotDigest); });
+
+    static constexpr std::array<unsigned char, 32> expectedSha256{
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    };
+    static constexpr std::array<unsigned char, 64> expectedSha512{
+        0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba, 0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31,
+        0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2, 0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a,
+        0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8, 0x36, 0xba, 0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd,
+        0x45, 0x4d, 0x44, 0x23, 0x64, 0x3c, 0xe8, 0x0e, 0x2a, 0x9a, 0xc9, 0x4f, 0xa5, 0x4c, 0xa4, 0x9f,
+    };
+
+    std::memcpy(rwInput, "abc", 3);
+
+    digestWriteHookCalls = 0;
+    errno = 73;
+    Require(SHA256_Init_nid_postfix(rwSha256) == 1 && errno == 73 && digestWriteHookCalls > 0);
+    const std::size_t afterSha256Init = digestWriteHookCalls;
+    Require(SHA256_Update_nid_postfix(rwSha256, rwInput, 3) == 1 && errno == 73 && digestWriteHookCalls > afterSha256Init);
+    const std::size_t afterSha256Update = digestWriteHookCalls;
+    Require(SHA256_Final_nid_postfix(rwDigest256, rwSha256) == 1 && errno == 73 && digestWriteHookCalls > afterSha256Update);
+    Require(std::memcmp(rwDigest256, expectedSha256.data(), expectedSha256.size()) == 0);
+
+    std::memset(rwSha512->data, 0x5a, sizeof(rwSha512->data));
+    std::array<unsigned char, sizeof(rwSha512->data)> preservedData{};
+    std::memcpy(preservedData.data(), rwSha512->data, sizeof(rwSha512->data));
+    digestWriteHookCalls = 0;
+    errno = 73;
+    Require(SHA512_Init_nid_postfix(rwSha512) == 1 && errno == 73 && digestWriteHookCalls > 0);
+    Require(std::memcmp(rwSha512->data, preservedData.data(), sizeof(rwSha512->data)) == 0);
+    const std::size_t afterSha512Init = digestWriteHookCalls;
+    Require(SHA512_Update_nid_postfix(rwSha512, rwInput, 3) == 1 && errno == 73 && digestWriteHookCalls > afterSha512Init);
+    const std::size_t afterSha512Update = digestWriteHookCalls;
+    Require(SHA512_Final_nid_postfix(rwDigest512, rwSha512) == 1 && errno == 73 && digestWriteHookCalls > afterSha512Update);
+    Require(std::memcmp(rwDigest512, expectedSha512.data(), expectedSha512.size()) == 0);
+
+    digestWriteHookCalls = 0;
+    errno = 73;
+    Require(SHA256_nid_postfix(rwInput, 3, rwOneshotDigest) == rwOneshotDigest && errno == 73 && digestWriteHookCalls > 0);
+    Require(std::memcmp(rwOneshotDigest, expectedSha256.data(), expectedSha256.size()) == 0);
+
+    errno = 73;
+    const unsigned char* staticDigest = SHA256_nid_postfix(rwInput, 3, nullptr);
+    Require(staticDigest != nullptr && errno == 73 && std::memcmp(staticDigest, expectedSha256.data(), expectedSha256.size()) == 0);
+}
+
 }
 
 int main() {
     InitializeHeap();
     CheckBioGuestPointers();
+    CheckDigestGuestPointers();
     std::puts("LibreSSL BIO guest pointers: ok");
 }
