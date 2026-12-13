@@ -156,6 +156,65 @@ static bool EventCallsNotInitialized() {
     return event == nullptr && object == nullptr && array == nullptr && size == 0;
 }
 
+static void TestUdsGuestPointers() {
+    constexpr int invalidArgument = static_cast<int>(0x80553102u);
+    constexpr int invalidEventName = static_cast<int>(0x8055310Du);
+
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemInitialize(reinterpret_cast<const NpUniversalDataSystemInitParam*>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71);
+
+    const NpUniversalDataSystemInitParam initParam{sizeof(NpUniversalDataSystemInitParam), 1024};
+    CHECK(sceNpUniversalDataSystemInitialize(&initParam) == 0);
+
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemGetMemoryStat(reinterpret_cast<NpUniversalDataSystemMemoryStat*>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71);
+
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemGetStorageStat(1, reinterpret_cast<NpUniversalDataSystemStorageStat*>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71);
+
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemCreateHandle(reinterpret_cast<int*>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71);
+
+    int id1 = 0;
+    CHECK(sceNpUniversalDataSystemCreateContext(&id1, 1, 0, 0) == 0);
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemCreateContext(reinterpret_cast<int*>(std::uintptr_t{0x10}), 1, 0, 0) == invalidArgument);
+    CHECK(errno == 71);
+    int id2 = 0;
+    CHECK(sceNpUniversalDataSystemCreateContext(&id2, 1, 0, 0) == 0 && id2 == id1 + 1);
+
+    errno = 71;
+    auto* const sentinelEvent = reinterpret_cast<NpUniversalDataSystemEvent*>(std::uintptr_t{0x1234});
+    NpUniversalDataSystemEvent* eventOut = sentinelEvent;
+    CHECK(sceNpUniversalDataSystemCreateEvent(reinterpret_cast<const char*>(std::uintptr_t{0x10}), nullptr, &eventOut, nullptr) == invalidEventName);
+    CHECK(errno == 71 && eventOut == sentinelEvent);
+
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemCreateEvent("test_event", nullptr, &eventOut, reinterpret_cast<NpUniversalDataSystemEventPropertyObject**>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71 && eventOut == sentinelEvent);
+
+    NpUniversalDataSystemEvent* createdEvent = nullptr;
+    CHECK(sceNpUniversalDataSystemCreateEvent("test_event", nullptr, &createdEvent, nullptr) == 0 && createdEvent != nullptr);
+
+    char buf[64] = "sentinel_buffer";
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemEventToString(createdEvent, buf, sizeof(buf), reinterpret_cast<std::size_t*>(std::uintptr_t{0x10})) == invalidArgument);
+    CHECK(errno == 71 && std::strcmp(buf, "sentinel_buffer") == 0);
+
+    std::size_t outSize = 999;
+    errno = 71;
+    CHECK(sceNpUniversalDataSystemEventToString(createdEvent, reinterpret_cast<char*>(std::uintptr_t{0x10}), sizeof(buf), &outSize) == invalidArgument);
+    CHECK(errno == 71 && outSize == 999);
+
+    CHECK(sceNpUniversalDataSystemDestroyEvent(createdEvent) == 0);
+    CHECK(sceNpUniversalDataSystemDestroyContext(id1) == 0 && sceNpUniversalDataSystemDestroyContext(id2) == 0);
+    CHECK(sceNpUniversalDataSystemTerminate() == 0);
+}
+
 int main() {
     constexpr int invalidArgument = static_cast<int>(0x80553102u);
     constexpr int invalidParamSize = static_cast<int>(0x80553112u);
@@ -433,6 +492,7 @@ int main() {
 
     CHECK(sceNpUniversalDataSystemTerminate() == 0);
     CHECK(EventCallsNotInitialized());
+    TestUdsGuestPointers();
     CHECK(sceNpUniversalDataSystemInitialize(&init) == 0);
     CHECK(sceNpUniversalDataSystemInitialize(&init) == alreadyInitialized);
 

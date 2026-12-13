@@ -71,16 +71,25 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
 {
     if (!Uds::SystemInitialized()) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_NOT_INITIALIZED;
     std::lock_guard<Uds::EventPropertyMutex> propertyLock(Uds::PublicEventPropertyMutex());
+    if (event_name == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME;
     std::string name;
-    if (event_name == nullptr || CopyGuestString_nid_no_patch(event_name, 0x1000, name) != 0 || name.empty()) {
+    int savedErrno = errno;
+    const int nameStatus = CopyGuestString_nid_no_patch(event_name, 0x1000, name);
+    errno = savedErrno;
+    if (nameStatus != 0 || name.empty()) {
         return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_EVENT_NAME;
     }
     if (new_event == nullptr) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    NpUniversalDataSystemEvent* priorEvent = nullptr;
+    savedErrno = errno;
+    const bool readPrior = GuestCopyIn_nid_no_patch(&priorEvent, new_event, sizeof(priorEvent));
+    errno = savedErrno;
+    if (!readPrior) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
     auto event = std::make_unique<NpUniversalDataSystemEvent>();
     event->name = std::move(name);
     if (prop != nullptr) event->properties = prop->Clone();
     auto* created = events().Adopt(std::move(event));
-    int savedErrno = errno;
+    savedErrno = errno;
     bool copied = GuestCopyOut_nid_no_patch(new_event, &created, sizeof(created));
     errno = savedErrno;
     if (!copied) {
@@ -93,6 +102,9 @@ int APS5_VABI sceNpUniversalDataSystemCreateEvent(
         copied = GuestCopyOut_nid_no_patch(prop_ptr, &properties, sizeof(properties));
         errno = savedErrno;
         if (!copied) {
+            savedErrno = errno;
+            GuestCopyOut_nid_no_patch(new_event, &priorEvent, sizeof(priorEvent));
+            errno = savedErrno;
             events().Release(created);
             return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
         }
@@ -147,6 +159,20 @@ int APS5_VABI sceNpUniversalDataSystemEventToString(
         buf_size = 0;
     }
     const std::string text = Uds::DebugString(*event);
+    size_t priorStringSize = 0;
+    if (string_size != nullptr) {
+        if (buf_size != 0) {
+            const int savedErrno = errno;
+            const bool readPrior = GuestCopyIn_nid_no_patch(&priorStringSize, string_size, sizeof(priorStringSize));
+            errno = savedErrno;
+            if (!readPrior) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+        }
+        const size_t value = text.size();
+        const int savedErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(string_size, &value, sizeof(value));
+        errno = savedErrno;
+        if (!written) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+    }
     if (buf_size != 0) {
         const size_t copied = std::min(text.size(), buf_size - 1);
         std::string truncated(text, 0, copied);
@@ -154,14 +180,14 @@ int APS5_VABI sceNpUniversalDataSystemEventToString(
         const int savedErrno = errno;
         const bool written = GuestCopyOut_nid_no_patch(buf, truncated.data(), truncated.size());
         errno = savedErrno;
-        if (!written) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
-    }
-    if (string_size != nullptr) {
-        const size_t value = text.size();
-        const int savedErrno = errno;
-        const bool written = GuestCopyOut_nid_no_patch(string_size, &value, sizeof(value));
-        errno = savedErrno;
-        if (!written) return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+        if (!written) {
+            if (string_size != nullptr) {
+                const int restoreErrno = errno;
+                GuestCopyOut_nid_no_patch(string_size, &priorStringSize, sizeof(priorStringSize));
+                errno = restoreErrno;
+            }
+            return SCE_NP_UNIVERSAL_DATA_SYSTEM_ERROR_INVALID_ARGUMENT;
+        }
     }
     return SCE_NP_UNIVERSAL_DATA_SYSTEM_OK;
 }
