@@ -107,6 +107,8 @@ function update() {
   const inspected = inspectionComplete && summaries.length === selectedInputs.length;
   $("patch-options").hidden = !inspected || multi;
   $("patch").disabled = working || !inspected || multi;
+  $("remove-patch").hidden = !inspected || multi || !$("patch").files?.length;
+  $("remove-patch").disabled = $("patch").disabled;
   const folderBlocked = $("save").value === "disk" && (target === "windows" || multi);
   const folderOption = $("save").querySelector('[value="disk"]');
   folderOption.disabled = !canStream || target === "windows" || multi;
@@ -230,11 +232,12 @@ function renderError() {
   errorState.renderedLocale = locale;
 }
 
-async function fail(value, { keepInspection = false } = {}) {
+async function fail(value, { keepInspection = false, patchError = false } = {}) {
   if (failing) return;
   failing = true;
   errorState = {
     message: value,
+    patchError,
     appended: [],
     progress: progressState,
     context: {
@@ -264,6 +267,7 @@ async function fail(value, { keepInspection = false } = {}) {
   selectedInputs = [];
   summaries = [];
   inspectionComplete = false;
+  $("patch").value = "";
   patchRead = undefined;
   const transaction = outputTransaction;
   outputTransaction = null;
@@ -403,6 +407,7 @@ async function onMessage({ data }, currentWorker) {
       selectedInputs = [];
       summaries = [];
       inspectionComplete = false;
+      $("patch").value = "";
       patchRead = undefined;
       worker.terminate();
       worker = null;
@@ -573,7 +578,18 @@ async function createZipSink(name, current) {
     throw error;
   }
 }
+$("remove-patch").onclick = () => {
+  if ($("remove-patch").disabled || $("remove-patch").hidden) return;
+  const restoreFocus = document.activeElement === $("remove-patch");
+  $("patch").value = "";
+  $("patch").onchange();
+  if (restoreFocus) $("patch").focus();
+};
 $("patch").onchange = async () => {
+  if (errorState?.patchError) {
+    errorState = null;
+    $("error").hidden = true;
+  }
   const source = $("patch").files?.[0];
   if (!source || source.size > PATCH_LIMIT) {
     patchRead = undefined;
@@ -597,12 +613,12 @@ $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const selectedPatch = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
   if (selectedPatch && selectedPatch.size > PATCH_LIMIT) {
-    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true });
+    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true, patchError: true });
     return;
   }
   const patchFile = patchRead?.source === selectedPatch ? patchRead?.file : undefined;
   if (selectedPatch && !patchFile) {
-    await fail(() => translate(locale, "patchReadError"), { keepInspection: true });
+    await fail(() => translate(locale, "patchReadError"), { keepInspection: true, patchError: true });
     return;
   }
   const currentWorker = worker;
