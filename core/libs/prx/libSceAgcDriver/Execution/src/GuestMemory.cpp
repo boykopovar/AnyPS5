@@ -2068,7 +2068,7 @@ struct WriteTracker {
 };
 
 WriteTracker& Tracker() {
-    static WriteTracker tracker;
+    static WriteTracker& tracker = *new WriteTracker();
     return tracker;
 }
 
