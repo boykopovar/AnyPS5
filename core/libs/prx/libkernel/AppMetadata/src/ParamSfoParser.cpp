@@ -77,6 +77,9 @@ ParsedParamJson parseParamSfo(const std::filesystem::path& paramSfoPath) {
     ParsedParamJson result;
     result.title = text("TITLE");
     result.titleId = text("TITLE_ID");
+    if (const auto appVer = strings.find("APP_VER"); appVer != strings.end() && !appVer->second.empty()) {
+        result.contentVersion = appVer->second;
+    }
     if (const auto size = integers.find("DOWNLOAD_DATA_SIZE"); size != integers.end()) {
         if (size->second < 0) throw std::runtime_error("param.sfo DOWNLOAD_DATA_SIZE is negative");
         result.downloadDataSizeMiB = static_cast<std::uint64_t>(size->second);

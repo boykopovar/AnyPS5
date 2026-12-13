@@ -2296,6 +2296,12 @@ void APS5_VABI SetSceV2Precision_nid_no_patch(GuestLocale::SceV2IosBase* stream,
     std::memcpy(reinterpret_cast<unsigned char*>(stream) + SceV2PrecisionOffset, &precision, sizeof(precision));
 }
 
+void APS5_VABI SetSceV2Width_nid_no_patch(GuestLocale::SceV2IosBase* stream, std::uint64_t width) {
+    if (stream == nullptr) throw std::invalid_argument("setw: null stream");
+    auto* field = reinterpret_cast<unsigned char*>(stream) + offsetof(GuestLocale::SceV2IosBase, width);
+    if (!GuestCopyOut_nid_no_patch(field, &width, sizeof(width))) throw std::invalid_argument("setw: unwritable stream width");
+}
+
 }
 
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v213resetiosflagsEi_nid_postfix(std::int32_t mask) {
@@ -2312,6 +2318,10 @@ SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v27setbaseEi_nid_postfix(std::int32
 
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v212setprecisionEx_nid_postfix(std::int64_t precision) {
     return {&SetSceV2Precision_nid_no_patch, static_cast<std::uint64_t>(precision)};
+}
+
+SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v24setwEx_nid_postfix(std::int64_t width) {
+    return {&SetSceV2Width_nid_no_patch, static_cast<std::uint64_t>(width)};
 }
 
 void APS5_VABI _ZNSt8__sce_v215_Facet_RegisterEPNS_11_Facet_baseE_nid_postfix(GuestLocale::Facet* facet) {

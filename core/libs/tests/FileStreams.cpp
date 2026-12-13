@@ -8,6 +8,7 @@
 #include "tests/TemporaryFile.hpp"
 #include <array>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <algorithm>
 #include <barrier>
@@ -2840,7 +2841,9 @@ int main(int argc, char** argv) {
     Require(errno == EINVAL);
     Require(fclose_nid_postfix(stream) == 0);
     ExpectException([] { fputs_nid_postfix("invalid stream", nullptr); });
-    ExpectException([] { fopen_nid_postfix(nullptr, "r"); });
+    errno = 777;
+    Require(fopen_nid_postfix(nullptr, "r") == nullptr && errno == 777);
+    ExpectException([] { fopen_nid_postfix("file", nullptr); });
     FileStream closed(TemporaryFile::Open());
     closed.Close();
     Require(fflush_nid_postfix(&closed) == -1 && errno == 9);
@@ -2975,5 +2978,47 @@ int main(int argc, char** argv) {
     Require(failedLock == 0, "a failed freopen unlocked the replaced native stream");
     const int freopenStandard = RunFcloseallChild(argv[0], argv[1], "--freopen-standard-owner-child");
     Require(freopenStandard == 0, "freopen standard-stream owner child failed");
+    {
+        auto* stream = fopen_nid_postfix(argv[1], "wb");
+        Require(stream != nullptr);
+        clearerr_nid_postfix(stream);
+        errno = 35;
+        char buffer[16]{};
+        const auto result = fwrite_nid_postfix(buffer, 2, std::numeric_limits<std::size_t>::max(), stream);
+        Require(result == 0 && errno == 35);
+        Require(ferror_nid_postfix(stream) == 0);
+        Require(fflush_nid_postfix(stream) == 0);
+        Require(fclose_nid_postfix(stream) == 0);
+        Require(std::filesystem::file_size(argv[1]) == 0);
+        Require(std::remove(argv[1]) == 0);
+    }
+    {
+        auto* stream = fopen_nid_postfix(argv[1], "wb");
+        Require(stream != nullptr);
+        clearerr_nid_postfix(stream);
+        errno = 35;
+        char buffer[16]{};
+        const auto result =
+            fwrite_nid_postfix(buffer, std::numeric_limits<std::size_t>::max() / 2 + 1, 2, stream);
+        Require(result == 0 && errno == 35);
+        Require(ferror_nid_postfix(stream) == 0);
+        Require(fclose_nid_postfix(stream) == 0);
+        Require(std::filesystem::file_size(argv[1]) == 0);
+        Require(std::remove(argv[1]) == 0);
+    }
+    {
+        auto* stream = fopen_nid_postfix(argv[1], "wb");
+        Require(stream != nullptr);
+        clearerr_nid_postfix(stream);
+        errno = 35;
+        char buffer[16]{};
+        const auto result = fwrite_nid_postfix(
+            buffer, std::numeric_limits<std::size_t>::max(), std::numeric_limits<std::size_t>::max(), stream);
+        Require(result == 0 && errno == 35);
+        Require(ferror_nid_postfix(stream) == 0);
+        Require(fclose_nid_postfix(stream) == 0);
+        Require(std::filesystem::file_size(argv[1]) == 0);
+        Require(std::remove(argv[1]) == 0);
+    }
     std::cout << "PASS: stream objects, file operations, EOF and error handling\n";
 }
