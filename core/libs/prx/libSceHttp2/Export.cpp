@@ -322,14 +322,13 @@ int APS5_VABI sceHttp2CreateTemplate(int lib_http2_ctx_id, const char* user_agen
     std::lock_guard lock(g_handlesMutex);
     const auto* parent = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
     if (!parent) return ERROR_INVALID_ID;
-    if (!user_agent) NotImplemented_nid_no_patch(__func__);
     if ((is_auto_proxy_conf != 0 && is_auto_proxy_conf != 1) || http_ver < 1 || http_ver > 3) NotImplemented_nid_no_patch(__func__);
     Http2Handle handle{Http2Kind::Template, lib_http2_ctx_id, 0};
     handle.sslContext = parent->sslContext;
     handle.capacity = parent->capacity;
     handle.version = http_ver;
     handle.settings = parent->settings;
-    handle.settings.userAgent = user_agent;
+    handle.settings.userAgent = user_agent != nullptr ? user_agent : "";
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
     AttachChild(lib_http2_ctx_id, id);

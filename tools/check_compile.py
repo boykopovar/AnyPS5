@@ -46,6 +46,7 @@ FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-d
 FORWARDED_SAFE_JOINED = ("-D", "-U", "-I", "-F", "-W", "-include", "--include", "-imacros", "--imacros",
                          "-isystem", "-iquote", "-idirafter", "-isysroot")
 COMPILER_WRAPPERS = frozenset(("ccache", "sccache", "distcc"))
+COMPILER_RULES = ("C_COMPILER__", "CXX_COMPILER__")
 MAX_RESPONSE_FILE_DEPTH = 20
 
 
@@ -135,7 +136,7 @@ def compilation_database(text, source, skip_empty_commands=False):
     return commands
 
 
-def ninja_build(build):
+def read_build_cache(build):
     try:
         lines = (build / "CMakeCache.txt").read_text(encoding="utf-8-sig", errors="replace").splitlines()
     except OSError:
@@ -144,8 +145,15 @@ def ninja_build(build):
     for line in lines:
         key, separator, value = line.partition("=")
         name = key.partition(":")[0]
-        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES"):
+        if separator and name in ("CMAKE_GENERATOR", "CMAKE_MAKE_PROGRAM", "CMAKE_CONFIGURATION_TYPES",
+                                  "CMAKE_EXPORT_COMPILE_COMMANDS"):
             values[name] = value
+    return values
+
+
+def ninja_build(build, values=None):
+    if values is None:
+        values = read_build_cache(build)
     generator = values.get("CMAKE_GENERATOR")
     program = values.get("CMAKE_MAKE_PROGRAM", "")
     executable = None
@@ -156,23 +164,50 @@ def ninja_build(build):
     return executable or shutil.which("ninja"), manifests or [()]
 
 
+def normalized_output(directory, name):
+    return os.path.normcase(real(Path(directory) / name))
+
+
+def cmake_compiler_outputs(build, command, encoding):
+    result = capture([*command, "-t", "targets", "all"], encoding=encoding)
+    if result.returncode != 0:
+        raise ValueError(f"ninja -t targets: {result.stderr.strip() or result.stdout.strip()}")
+    outputs = set()
+    for line in result.stdout.splitlines():
+        output, separator, rule = line.rpartition(": ")
+        if separator and output and "\0" not in output and rule.startswith(COMPILER_RULES):
+            outputs.add(normalized_output(build, output))
+    return outputs
+
+
 def entries(build):
     if not build.is_dir():
         raise ValueError(f"{build} is not a directory; configure the build first")
     manifest = build / "compile_commands.json"
-    if manifest.is_file():
+    values = read_build_cache(build)
+    export = values.get("CMAKE_EXPORT_COMPILE_COMMANDS", "ON").upper()
+    ninja_generator = values.get("CMAKE_GENERATOR") in ("Ninja", "Ninja Multi-Config")
+    export_disabled = export in ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND") or export.endswith("-NOTFOUND")
+    if manifest.is_file() and not (ninja_generator and export_disabled):
         return compilation_database(manifest.read_text(encoding="utf-8-sig"), manifest)
-    ninja, manifests = ninja_build(build)
+    ninja, manifests = ninja_build(build, values)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
     encoding = ninja_encoding(ninja)
+    cmake = (build / "CMakeFiles" / "rules.ninja").is_file()
     unique = {}
     for options in manifests:
         label = " ".join(("ninja", *options, "-t", "compdb"))
-        result = capture([ninja, "-C", str(build), *options, "-t", "compdb", "-x"], encoding=encoding)
+        command = [ninja, "-C", str(build), *options]
+        result = capture([*command, "-t", "compdb", "-x"], encoding=encoding)
         if result.returncode != 0:
             raise ValueError(f"{label}: {result.stderr.strip()}")
         database = compilation_database(result.stdout, label, skip_empty_commands=True)
+        if cmake:
+            outputs = cmake_compiler_outputs(build, command, encoding)
+            database = [entry for entry in database
+                        if (output := compilation_output(entry)) is not None
+                        and normalized_output(entry["directory"], output) in outputs]
         if len(manifests) == 1:
             return database
         for entry in database:
@@ -523,18 +558,19 @@ def syntax_arguments(arguments, directory, source):
             candidate = Path(argument)
             if not candidate.is_absolute():
                 candidate = directory / candidate
-            candidate = real(candidate)
-            if candidate == wanted:
+            resolved = real(candidate)
+            if resolved == wanted:
                 if not syntax_added:
                     trimmed.append("-fsyntax-only")
                     syntax_added = True
                 if not source_added:
-                    trimmed.append(str(wanted))
+                    source_argument = str(wanted) if Path(os.path.abspath(candidate)) == wanted else argument
+                    trimmed.append(source_argument)
                     source_added = True
                 index += 1
                 continue
             if positional:
-                trimmed.append(str(candidate))
+                trimmed.append(str(resolved))
                 index += 1
                 continue
         elif (argument not in without_value and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
@@ -649,7 +685,7 @@ def ninja_header_owners(build, outputs, headers, normalize):
 def header_configurations(build, commands, headers):
     @cache
     def normalize(directory, name):
-        return os.path.normcase(real(Path(directory) / name))
+        return normalized_output(directory, name)
 
     wanted = {normalize(build, path): path for path in headers}
     configurations = []

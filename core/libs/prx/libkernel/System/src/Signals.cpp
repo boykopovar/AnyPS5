@@ -12,7 +12,9 @@
 #include "prx/libkernel/System/include/TimerSignals.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libkernel/System/include/GuestFpState.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -92,6 +94,7 @@ constexpr int GuestEio = 5;
 constexpr int GuestEagain = 35;
 constexpr int GuestErange = 34;
 constexpr std::int32_t GuestSiUser = 0x10001;
+constexpr std::int32_t GuestSiQueue = 0x10002;
 constexpr std::int32_t GuestSiTimer = 0x10003;
 constexpr std::int32_t GuestSiAsyncio = 0x10004;
 constexpr std::int32_t GuestSiKernel = 0x10006;
@@ -195,7 +198,7 @@ GuestSiginfo SiginfoOf(int guest, const QueuedSignal& entry) {
     info.signo = guest;
     info.code = entry.code;
     info.pid = info.code == GuestSiKernel || info.code == GuestSiTimer || info.code == GuestSiAsyncio ? 0 : getpid_nid_postfix();
-    if (info.code == GuestSiAsyncio) info.value = entry.value;
+    if (info.code == GuestSiAsyncio || info.code == GuestSiQueue) info.value = entry.value;
     if (info.code == GuestSiTimer) {
         info.error = entry.error;
         info.value = entry.value;
@@ -224,6 +227,7 @@ struct PendingSignals {
 };
 
 constexpr std::size_t MaxQueuedPerSignal = 1024;
+constexpr std::size_t MaxSigqueuePending = 128;
 
 PendingSignals& Pending() {
     static auto* state = new PendingSignals();
@@ -279,22 +283,31 @@ void WakeFromHandler(int guest) {
 }
 #endif
 
-void MarkPending(int guest, std::int32_t code) {
+bool MarkPending(int guest, std::int32_t code, std::int64_t value = 0) {
     auto& pending = Pending();
     {
         // under the same lock the waits check the set with: without it a signal raised
         // between the check and the wait is lost and the wait never returns
         std::lock_guard lock(pending.lock);
+        if (code == GuestSiQueue) {
+            std::size_t count = 0;
+            for (const auto& entries : pending.queued) count += entries.size();
+            for (const auto& counted : pending.lwp) count += counted.load(std::memory_order_relaxed);
+            if (count >= MaxSigqueuePending) return false;
+        }
         if (code == GuestSiLwp) {
             NotePendingLwp(guest);
         } else {
             auto& queued = pending.queued[guest];
             const bool merged = code == GuestSiKernel && std::find_if(queued.begin(), queued.end(), [](const QueuedSignal& entry) { return entry.code == GuestSiKernel; }) != queued.end();
-            if (!merged && queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) < MaxQueuedPerSignal) queued.push_back(QueuedSignal{code});
+            const bool full = queued.size() + pending.lwp[guest].load(std::memory_order_relaxed) >= MaxQueuedPerSignal;
+            if (full && code == GuestSiQueue) return false;
+            if (!merged && !full) queued.push_back(QueuedSignal{code, -1, value});
             pending.words[SignalWord(guest)].fetch_or(SignalBit(guest), std::memory_order_relaxed);
         }
     }
     pending.changed.NotifyAll();
+    return true;
 }
 
 void ClearPendingBitIfDrainedLocked(int guest) {
@@ -430,7 +443,10 @@ InfoReturn RunInfoHandler(int guest, GuestHandler handler, const QueuedSignal& e
     context.stackSize = alternateStack.size;
     context.stackFlags = alternateStack.flags;
     const UserMcontext delivered = context.mcontext;
-    reinterpret_cast<GuestInfoHandler>(handler)(guest, &info, &context);
+    {
+        const GuestFpState::Scope guestFp;
+        reinterpret_cast<GuestInfoHandler>(handler)(guest, &info, &context);
+    }
     if (std::memcmp(&context.mcontext, &delivered, sizeof(delivered)) != 0)
         return context.mcontext.rip == delivered.rip || context.mcontext.rsp == delivered.rsp ? InfoReturn::DeliveryFrame : InfoReturn::Context;
     return std::memcmp(context.sigmask, interrupted.bits, sizeof(context.sigmask)) == 0 ? InfoReturn::Unchanged : InfoReturn::Mask;
@@ -477,7 +493,10 @@ std::optional<GuestSignalSet> RunHandler(int guest, GuestHandler handler, int fl
     UserUcontext context{};
     const InfoReturn returned = HoldDuring(guest, flags, [&] {
         if ((flags & SaSiginfo) != 0) return RunInfoHandler(guest, handler, entry, interrupted, context);
-        handler(guest);
+        {
+            const GuestFpState::Scope guestFp;
+            handler(guest);
+        }
         return InfoReturn::Unchanged;
     });
     if (returned == InfoReturn::Uncaptured) throw std::runtime_error("signal: capturing the context of an SA_SIGINFO delivery failed");
@@ -588,9 +607,9 @@ bool Deliverable(int guest) {
     return NativeSignal(guest) != 0 || CaughtByGuest(guest) || TerminatesWithoutHandler(guest);
 }
 
-bool TakePendingUnblocked(int* guest, QueuedSignal* taken) {
+bool TakePendingUnblocked(const std::array<bool, MaxSignal + 1>& deliverable, int* guest, QueuedSignal* taken) {
     for (int candidate = 1; candidate <= MaxSignal; ++candidate) {
-        if (SignalBlocked(candidate) || !Deliverable(candidate)) continue;
+        if (!deliverable[candidate] || SignalBlocked(candidate)) continue;
         if (!TakePendingLocked(candidate, taken)) continue;
         *guest = candidate;
         return true;
@@ -658,11 +677,14 @@ bool FillSiginfo(GuestSiginfo* info, int guest, const QueuedSignal& entry) {
 void WaitForDeliverableSignal(const GuestSignalSet* returnMask = nullptr, std::optional<GuestSignalSet>* contextMask = nullptr) {
     auto& pending = Pending();
     for (;;) {
+        std::array<bool, MaxSignal + 1> deliverable{};
+        for (int candidate = 1; candidate <= MaxSignal; ++candidate)
+            deliverable[candidate] = !SignalBlocked(candidate) && Deliverable(candidate);
         int guest = 0;
         QueuedSignal entry{};
         {
             std::unique_lock lock(pending.lock);
-            if (!TakePendingUnblocked(&guest, &entry)) {
+            if (!TakePendingUnblocked(deliverable, &guest, &entry)) {
                 pending.changed.Wait(lock);
                 continue;
             }
@@ -1224,7 +1246,7 @@ int ChangeHold(int how, int guest) {
 }
 
 extern "C" {
-static int RaiseWithCode(int guest, std::int32_t code);
+static int RaiseWithCode(int guest, std::int32_t code, std::int64_t value = 0);
 }
 
 void RaiseBrokenPipeSignal_nid_no_patch() {
@@ -1300,14 +1322,14 @@ int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, Gue
 int APS5_VABI _sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     return sigaction_nid_postfix(guest, action, previous);
 }
-static int RaiseWithCode(int guest, std::int32_t code) {
+static int RaiseWithCode(int guest, std::int32_t code, std::int64_t value) {
     if (guest == 0) return 0;
     if (guest < 1 || guest > MaxSignal) { *__error_nid_postfix() = 22; return -1; }
     const GuestSigaction action = Disposition(guest);
     KqueueSignalSent(guest);
     if (action.handler == 1 || (action.handler == 0 && guest != GuestSigcont && IgnoredByDefault(guest))) return 0;
     if (SignalBlocked(guest)) {
-        MarkPending(guest, code);
+        if (!MarkPending(guest, code, value)) { *__error_nid_postfix() = GuestEagain; return -1; }
         return 0;
     }
     if (action.handler == 0 && IgnoredByDefault(guest)) return 0;
@@ -1319,7 +1341,7 @@ static int RaiseWithCode(int guest, std::int32_t code) {
         return 0;
     }
     if (!CaughtByGuest(guest)) { *__error_nid_postfix() = 22; return -1; }
-    DeliverPendingSignal(guest, QueuedSignal{code});
+    DeliverPendingSignal(guest, QueuedSignal{code, -1, value});
     DeliverUnblockedPending();
     return 0;
 }
@@ -1332,6 +1354,14 @@ int APS5_VABI kill_nid_postfix(int pid, int guest) {
     if (pid != self && pid != 0 && pid != -self) { *__error_nid_postfix() = 3; return -1; }
     if (guest == 0) return 0;
     return RaiseWithCode(guest, GuestSiUser);
+}
+int APS5_VABI GuestSigqueue_nid_no_patch(int pid, int guest, void* value) {
+    if (guest < 0 || guest > MaxSignal || pid <= 0) { *__error_nid_postfix() = 22; return -1; }
+    if (pid != getpid_nid_postfix()) { *__error_nid_postfix() = 3; return -1; }
+    return RaiseWithCode(guest, GuestSiQueue, static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(value)));
+}
+int APS5_VABI sigqueue_nid_disambig1_nid_postfix(int pid, int guest, void* value) {
+    return GuestSigqueue_nid_no_patch(pid, guest, value);
 }
 int APS5_VABI killpg_nid_postfix(int pgrp, int guest) {
     if (pgrp == 1) { *__error_nid_postfix() = 3; return -1; }

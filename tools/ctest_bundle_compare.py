@@ -245,11 +245,14 @@ def _case_state(status, details):
             return ("skipped" if skipped else "notrun"), None
         if kind == "failure" and status == "fail":
             messages = {detail["message"] for detail in details}
-            if len(messages) == 1 and messages.issubset({
-                    "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
-                    "Subprocess aborted", "BAD_COMMAND",
-            }):
-                return "error", None
+            if len(messages) == 1:
+                message = next(iter(messages))
+                windows_exception = re.fullmatch(r"Exit code 0xc[0-9a-f]{7}", message or "")
+                if windows_exception or message in {
+                        "Timeout", "SEGFAULT", "ILLEGAL", "INTERRUPT", "NUMERICAL",
+                        "Subprocess aborted", "BAD_COMMAND",
+                }:
+                    return "error", None
             if messages.difference({None, "", "Failed"}):
                 return "unknown", "unrecognized CTest failure termination"
         return {"failure": "failed", "error": "error", "skipped": "skipped"}[kind], None
@@ -503,6 +506,14 @@ def compare_ctest_bundles(baseline, candidate):
             "gaps": gaps, "notes": list(NOTES)}
 
 
+def observation_priority(item):
+    name, row = item
+    candidate = row["candidate"]
+    if candidate is not None and candidate["state"] in ("failed", "error"):
+        return (1 if row["state_equal"] else 0, name)
+    return (3 if row["state_equal"] else 2, name)
+
+
 def render_ctest_bundle_comparison(report):
     summary = report["summary"]
     lines = ["Pinned CTest bundle observations", ""]
@@ -526,6 +537,7 @@ def render_ctest_bundle_comparison(report):
                   if row["transition"] != "passed -> passed" or row["diagnostics_equal"] is not True]
     if noteworthy:
         lines += ["", f"Case observations (showing {min(50, len(noteworthy))} of {len(noteworthy)}; JSON retains all):"]
+        noteworthy.sort(key=observation_priority)
         for name, row in noteworthy[:50]:
             lines.append(f"  {json.dumps(name, ensure_ascii=False)}: {row['transition']}; "
                          f"retained diagnostics equal: {row['diagnostics_equal']}")
