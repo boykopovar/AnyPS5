@@ -1,5 +1,6 @@
 add_library(libSceSysmodule SHARED EXCLUDE_FROM_ALL Export.cpp InventoryExports.cpp)
 target_include_directories(libSceSysmodule PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceSysmodule PRIVATE libkernel_sys)
 configure_windows_unwind(libSceSysmodule)
 
 if(BUILD_TESTING)
@@ -9,14 +10,21 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_sysmodule_tests)
     set(guestSysmoduleRun ${CMAKE_CURRENT_BINARY_DIR}/guest_sysmodule)
     file(MAKE_DIRECTORY ${guestSysmoduleRun}/libs)
+    if(WIN32)
+        set(guestSysmoduleLibcLink copy_if_different)
+    else()
+        set(guestSysmoduleLibcLink create_symlink)
+    endif()
     add_custom_target(guest_sysmodule_runtime
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:libSceFiber>" "${guestSysmoduleRun}/libs/libSceFiber.prx"
             COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "$<TARGET_FILE:libSceAudioPropagation>" "${guestSysmoduleRun}/libs/libSceAudioPropagation.prx"
+            COMMAND "${CMAKE_COMMAND}" -E ${guestSysmoduleLibcLink}
+            "$<TARGET_FILE:libc>" "${guestSysmoduleRun}/libs/libc.prx"
             VERBATIM
     )
-    add_dependencies(guest_sysmodule_runtime libSceFiber libSceAudioPropagation)
+    add_dependencies(guest_sysmodule_runtime libSceFiber libSceAudioPropagation libc)
     add_dependencies(guest_sysmodule_tests guest_sysmodule_runtime)
     add_test(NAME guest_sysmodule COMMAND guest_sysmodule_tests)
     set_tests_properties(guest_sysmodule PROPERTIES WORKING_DIRECTORY ${guestSysmoduleRun})

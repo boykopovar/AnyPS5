@@ -45,6 +45,7 @@ enum class TextureTileMode {
     kGcnThinPrt,
     kGcnThin2DPrt,
     kGcnThick1D,
+    kGcnThick2D,
     // Upstream's name for SW_64KB_R_X (tile mode 0x1b).
     RenderTarget64KB = kR64KBX
 };
@@ -131,7 +132,7 @@ constexpr bool IsGcnPrtTiled(TextureTileMode mode) {
 }
 
 constexpr bool IsGcnMacroTiled(TextureTileMode mode) {
-    return mode == TextureTileMode::kGcnDisplay2D || mode == TextureTileMode::kGcnThin2D || IsGcnDepthTiled(mode) || IsGcnPrtTiled(mode);
+    return mode == TextureTileMode::kGcnDisplay2D || mode == TextureTileMode::kGcnThin2D || mode == TextureTileMode::kGcnThick2D || IsGcnDepthTiled(mode) || IsGcnPrtTiled(mode);
 }
 
 constexpr bool IsGcnTiled(TextureTileMode mode) {
@@ -139,7 +140,7 @@ constexpr bool IsGcnTiled(TextureTileMode mode) {
 }
 
 constexpr bool IsGcnThick(TextureTileMode mode) {
-    return mode == TextureTileMode::kGcnThick1D;
+    return mode == TextureTileMode::kGcnThick1D || mode == TextureTileMode::kGcnThick2D;
 }
 
 constexpr TextureTileMode GcnMicroTileMode(TextureTileMode mode) {
@@ -153,6 +154,7 @@ bool IsNullTextureResource(std::span<const std::uint32_t> words);
 std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const std::uint32_t> words);
 bool IsNullSampledTextureResource(std::span<const std::uint32_t> words);
 GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> words);
+TextureTileMode GcnTileMode(std::uint32_t index);
 
 struct TextureResourceDecode {
     GuestTextureResource resource{};
@@ -163,11 +165,13 @@ inline constexpr std::size_t RememberedTextureRejections = 4096;
 
 TextureResourceDecode TryDecodeTextureResource(std::span<const std::uint32_t> words);
 std::size_t RememberedTextureRejectionCount();
+std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words);
 std::array<std::uint32_t, 8> EncodeTextureResource(const GuestTextureResource& resource);
 bool DescriptorSingleLevel(std::span<const std::uint32_t> words);
 bool FirstLayerDescriptor(std::span<const std::uint32_t> words, std::array<std::uint32_t, 8>& narrowed);
 bool MatchesGuestDimension(ShaderRecompiler::DescriptorImageShape shape, TextureDimension dimension);
 bool ArrayLayersServeView(const GuestTextureResource& surface, const GuestTextureResource& view);
+TextureDimension StorageDimension(const GuestTextureResource& resource);
 
 }
 

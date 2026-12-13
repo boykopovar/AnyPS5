@@ -11,7 +11,8 @@ namespace Codegen {
 enum class Amd64OnlyTarget : std::uint8_t {
     Intel,
     Rosetta,
-    Avx
+    Avx,
+    FlushOnly
 };
 
 [[nodiscard]] constexpr Amd64OnlyTarget Amd64OnlyTargetFor(const bool rosetta, const bool avx) {
@@ -42,6 +43,7 @@ struct Amd64OnlyMatch {
     bool Optional = false;
     std::vector<StubRelocation> Relocations = {};
     bool RelocatableWindow = false;
+    bool MovableNop = false;
 };
 
 struct Amd64OnlySubstitutionReport {

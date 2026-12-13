@@ -12,6 +12,7 @@
 
 extern "C" [[noreturn]] void Aps5StartGuest_nid_no_patch(void (*entry)(void*, void*), void* block);
 extern "C" void Aps5RunOnMainThread_nid_no_patch(void (*function)(void*), void* context);
+extern "C" bool IsInitialPthread_nid_no_patch();
 
 namespace {
 
@@ -69,6 +70,7 @@ bool InArena(std::uintptr_t address) {
 void CheckMainThread(void*) {
     int local = 0;
     Require(pthread_main_np() != 0, "the check runs on the main thread");
+    Require(!IsInitialPthread_nid_no_patch(), "the host main thread is not the thread pthread_main_np reports");
     char path[4096];
     std::uint32_t pathBytes = sizeof(path);
     Require(_NSGetExecutablePath(path, &pathBytes) == 0, "the executable path is readable after the move");
@@ -104,6 +106,7 @@ void CheckMainThread(void*) {
 }
 
 void Guest(void*, void*) {
+    Require(IsInitialPthread_nid_no_patch(), "the guest entry runs on the thread pthread_main_np reports");
     Aps5RunOnMainThread_nid_no_patch(CheckMainThread, nullptr);
     std::exit(0);
 }

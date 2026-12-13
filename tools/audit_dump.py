@@ -15,7 +15,8 @@ it ships (sce_module/, sce_modules/ and prx/, Unity's Media/Modules/ and Media/P
 eboot.bin) into a work directory, converts them with relinker --registry, and runs tools/import_audit.py on the
 registries with the unwrapped modules as --modules. A file found by its header rather than a module suffix that is
 not a shared module after unwrapping, such as a dumper's eboot.bin.esbak backup, is skipped with a message. So is
-one the relinker refuses for a ps5-payload-dev SDK syscall stub, such as a payload for the console's ELF loader: the
+one the relinker refuses for a ps5-payload-dev SDK syscall stub, or because it finds no code entry point in it (no
+entry, initializer, export or relocated code pointer), such as a payload for the console's ELF loader: the
 conversion then runs again without it. The dump
 is only read; the source/ and output/ directories of a reused --work directory are emptied first. Exit code: that of import_audit.py, or 2
 when unwrapping or conversion fails."""
@@ -27,7 +28,7 @@ ELF_MAGIC = b"\x7fELF"
 MODULE_MAGICS = (ELF_MAGIC, unwrap_self.SELF_MAGIC.to_bytes(4, "little"),
                  unwrap_self.SELF_MAGIC_KERNEL.to_bytes(4, "little"))
 SHARED_MODULE_TYPES = (3, 0xFE18)
-PAYLOAD_REFUSAL = "it is a ps5-payload-dev SDK syscall stub"
+PAYLOAD_REFUSALS = ("it is a ps5-payload-dev SDK syscall stub", "Code analysis: no code entry points")
 INPUT_PREFIX = "Input: "
 
 
@@ -54,7 +55,13 @@ def stage_modules(modules, source, log):
     staged = []
     for module in modules:
         destination = source / module.name
-        stage(module, destination)
+        try:
+            stage(module, destination)
+        except unwrap_self.Refused as error:
+            if module.suffix.lower() in MODULE_SUFFIXES:
+                raise
+            log(f"skipped {module.name}: not a shared module ({error})")
+            continue
         if module.suffix.lower() not in MODULE_SUFFIXES:
             kind = elf_type(destination)
             if kind not in SHARED_MODULE_TYPES:
@@ -128,7 +135,7 @@ def audit_directories(directories, source):
 def refused_payload(diagnostic, source):
     lines = diagnostic.splitlines()
     for index, line in enumerate(lines):
-        if index == 0 or not line.startswith(INPUT_PREFIX) or PAYLOAD_REFUSAL not in lines[index - 1]:
+        if index == 0 or not line.startswith(INPUT_PREFIX) or not any(refusal in lines[index - 1] for refusal in PAYLOAD_REFUSALS):
             continue
         refused = Path(line[len(INPUT_PREFIX):].strip())
         if refused.suffix.lower() in MODULE_SUFFIXES:
@@ -150,10 +157,14 @@ def remaining(module_directories, extra, source):
     return kept, [relative for relative in extra if relative in names]
 
 
-def convert(relinker, source, output, extra, windows):
+RELINKER_FLAGS = ("--trap-sdk-syscall-stubs", "--function-symbol-roots", "--to-intel")
+
+
+def convert(relinker, source, output, extra, windows, flags=()):
     command = [str(relinker), "--registry"]
     if windows:
         command.append("--windows")
+    command += [flag for flag in RELINKER_FLAGS if flag in flags]
     for relative in extra:
         command += ["--module-dir", relative]
     command += [str(source / "eboot.elf"), str(output)]
@@ -201,6 +212,9 @@ def main(argv=None):
     parser.add_argument("--libs", action="append", required=True, help="built .prx directory, as for import_audit.py (repeatable)")
     parser.add_argument("--work", help="directory for the unwrapped files and registries (default: a temporary one, removed afterwards)")
     parser.add_argument("--windows", action="store_true", help="convert for Windows, as the title would be run there")
+    parser.add_argument("--trap-sdk-syscall-stubs", action="store_true", help="pass relinker --trap-sdk-syscall-stubs, as a ps5-payload-dev SDK title is converted")
+    parser.add_argument("--function-symbol-roots", action="store_true", help="pass relinker --function-symbol-roots, for modules whose function symbol sizes overrun their code")
+    parser.add_argument("--to-intel", action="store_true", help="convert AMD-only instructions for an Intel host, as relinker --to-intel does")
     parser.add_argument("--json", help="also write import_audit.py's JSON report to this file outside the input dump")
     args = parser.parse_args(argv)
     dump = Path(args.dump)
@@ -285,7 +299,8 @@ def main(argv=None):
             return 2
         while True:
             try:
-                result = convert(relinker, source, output / ("app.exe" if args.windows else "app.elf"), extra, args.windows)
+                flags = [flag for flag in RELINKER_FLAGS if getattr(args, flag[2:].replace("-", "_"))]
+                result = convert(relinker, source, output / ("app.exe" if args.windows else "app.elf"), extra, args.windows, flags)
             except OSError as error:
                 print(f"FAIL: cannot run relinker {relinker}: {error}", file=sys.stderr)
                 return 2

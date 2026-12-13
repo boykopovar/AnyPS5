@@ -3,8 +3,13 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -16,8 +21,20 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
-
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -41,6 +58,7 @@ void RequireInvalidArgument(Callable call) {
 }
 
 std::unordered_map<void*, std::size_t> allocations;
+std::unordered_set<void*> mappedAllocations;
 std::size_t freeCalls = 0;
 void* dataToClear = nullptr;
 std::size_t clearLength = 0;
@@ -73,7 +91,7 @@ void APS5_VABI Free_nid_no_patch(void* pointer) {
         dataToClear = nullptr;
     }
     ++freeCalls;
-    std::free(pointer);
+    if (mappedAllocations.erase(pointer) == 0) std::free(pointer);
 }
 
 void* APS5_VABI UnexpectedCalloc_nid_no_patch(std::size_t, std::size_t) { throw std::runtime_error("unexpected calloc"); }
@@ -146,6 +164,17 @@ void Integers() {
     }
 }
 
+void ReadsContentLargerThanOneChunk() {
+    std::vector<unsigned char> encoded(70000 + 5, 0x55);
+    encoded[0] = 2;
+    encoded[1] = 0x83;
+    encoded[2] = 0x01;
+    encoded[3] = 0x11;
+    encoded[4] = 0x70;
+    encoded[5] = 0x01;
+    Check(encoded, std::span<const unsigned char>(encoded).subspan(5));
+}
+
 void Ownership() {
     const unsigned char encoded[] = {2, 1, 42};
     const unsigned char* cursor = encoded;
@@ -177,7 +206,6 @@ void Ownership() {
         Release(value);
     }
     Require(allocations.empty());
-
 }
 
 void FaultingArguments() {
@@ -195,6 +223,14 @@ void FaultingArguments() {
     old->length = 0;
     old->data = nullptr;
     Release(old);
+    void* forged = reinterpret_cast<void*>(0x10);
+    cursor = encoded;
+    RequireInvalidArgument([&] { d2i_ASN1_INTEGER_nid_postfix(&forged, &cursor, sizeof(encoded)); });
+    Require(forged == reinterpret_cast<void*>(0x10) && cursor == encoded);
+    const unsigned char* const top = reinterpret_cast<const unsigned char*>(std::numeric_limits<std::uintptr_t>::max() - 4);
+    cursor = top;
+    RequireInvalidArgument([&] { d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, 8); });
+    Require(cursor == top);
     Require(allocations.empty());
 }
 
@@ -270,7 +306,7 @@ void RejectKeepsOutput(std::initializer_list<unsigned char> encoded, std::initia
     RejectKeepsOutput(std::span(encoded.begin(), encoded.size()), static_cast<std::int64_t>(encoded.size()), errors);
 }
 
-void RejectFreesOutput(std::initializer_list<unsigned char> encoded) {
+void RejectKeepsOutputAfterAValidHeader(std::initializer_list<unsigned char> encoded) {
     const std::span bytes(encoded.begin(), encoded.size());
     const unsigned char* cursor = bytes.data();
     Require(d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(bytes.size())) == nullptr);
@@ -278,12 +314,11 @@ void RejectFreesOutput(std::initializer_list<unsigned char> encoded) {
     RequireQueue({LengthMismatchError});
     auto* previous = OwnedInteger();
     void* output = previous;
-    dataToClear = previous->data;
-    clearLength = 1;
     const auto before = freeCalls;
     Require(d2i_ASN1_INTEGER_nid_postfix(&output, &cursor, static_cast<std::int64_t>(bytes.size())) == nullptr);
-    Require(cursor == bytes.data() && output == nullptr && freeCalls == before + 2 && dataToClear == nullptr);
+    Require(cursor == bytes.data() && output == previous && freeCalls == before && previous->data[0] == 42);
     RequireQueue({LengthMismatchError});
+    Release(previous);
 }
 
 void Rejections() {
@@ -309,11 +344,11 @@ void Rejections() {
         RejectKeepsOutput(integer, length, {});
     const unsigned char oversized[] = {2, 0x84, 0x80, 0, 0, 0};
     RejectKeepsOutput(oversized, (std::int64_t{1} << 31) + sizeof(oversized), {});
-    RejectFreesOutput({2, 0});
-    RejectFreesOutput({2, 2, 0, 0x7f});
-    RejectFreesOutput({2, 2, 0xff, 0x80});
-    RejectFreesOutput({2, 2, 0, 0});
-    RejectFreesOutput({2, 3, 0xff, 0xff, 0});
+    RejectKeepsOutputAfterAValidHeader({2, 0});
+    RejectKeepsOutputAfterAValidHeader({2, 2, 0, 0x7f});
+    RejectKeepsOutputAfterAValidHeader({2, 2, 0xff, 0x80});
+    RejectKeepsOutputAfterAValidHeader({2, 2, 0, 0});
+    RejectKeepsOutputAfterAValidHeader({2, 3, 0xff, 0xff, 0});
     Require(allocations.empty());
 }
 
@@ -323,11 +358,13 @@ void AllocationFailures() {
     for (const auto encoded : {std::span<const unsigned char>(positive), std::span<const unsigned char>(negative)}) {
         for (const bool replace : {false, true}) {
             for (const int failure : {0, 1}) {
-                void* output = replace ? OwnedInteger() : nullptr;
+                String* previous = replace ? OwnedInteger() : nullptr;
+                void* output = previous;
                 const unsigned char* cursor = encoded.data();
                 allocationsUntilFailure = failure;
                 Require(d2i_ASN1_INTEGER_nid_postfix(&output, &cursor, static_cast<std::int64_t>(encoded.size())) == nullptr);
-                Require(allocationsUntilFailure == -1 && output == nullptr && cursor == encoded.data());
+                Require(allocationsUntilFailure == -1 && output == previous && cursor == encoded.data());
+                Release(previous);
                 if (failure == 0) RequireQueue({});
                 else RequireQueue({MallocError, MallocError});
                 Require(allocations.empty());
@@ -336,7 +373,151 @@ void AllocationFailures() {
     }
 }
 
-} // namespace
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+class MappedPage {
+public:
+    MappedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(data != nullptr);
+#else
+        const long pageSize = sysconf(_SC_PAGESIZE);
+        Require(pageSize > 0);
+        bytes = static_cast<std::size_t>(pageSize);
+        data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(data != MAP_FAILED);
+#endif
+    }
+    ~MappedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+    void Protect() {
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(data, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(data, bytes, PROT_READ) == 0);
+#endif
+    }
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
+private:
+    void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+void HostWriteGuards() {
+    const unsigned char encoded[] = {2, 1, 42};
+    MappedPage slotsPage;
+    struct Slots {
+        const unsigned char* cursor;
+        void* output;
+    };
+    auto* slots = static_cast<Slots*>(slotsPage.Data());
+
+    {
+        MappedPage roObjectPage;
+        auto* roObject = static_cast<String*>(roObjectPage.Data());
+        *roObject = {0, 2, nullptr, 0};
+        roObjectPage.Protect();
+        slots->cursor = encoded;
+        slots->output = roObject;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roObject);
+        g_hostWriteBytes = sizeof(String);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        RequireInvalidArgument([&] { d2i_ASN1_INTEGER_nid_postfix(&slots->output, &slots->cursor, sizeof(encoded)); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 1);
+    }
+
+    {
+        MappedPage objPage;
+        MappedPage roDataPage;
+        auto* roData = static_cast<unsigned char*>(roDataPage.Data());
+        roData[0] = 0x77;
+        roDataPage.Protect();
+        auto* obj = static_cast<String*>(objPage.Data());
+        *obj = {1, 2, roData, 0};
+        slots->cursor = encoded;
+        slots->output = obj;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roData);
+        g_hostWriteBytes = 1;
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        RequireInvalidArgument([&] { d2i_ASN1_INTEGER_nid_postfix(&slots->output, &slots->cursor, sizeof(encoded)); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 1 && roData[0] == 0x77);
+    }
+
+    {
+        auto* previous = OwnedInteger();
+        auto* previousData = previous->data;
+        slots->cursor = encoded;
+        slots->output = previous;
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(previousData);
+        g_hostWriteBytes = 1;
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        auto* replaced = static_cast<String*>(d2i_ASN1_INTEGER_nid_postfix(&slots->output, &slots->cursor, sizeof(encoded)));
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(replaced != nullptr && errno == EINVAL && g_hostWriteHits == 2);
+        Release(replaced);
+    }
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        MappedPage watchedObjPage;
+        auto* watchedObj = static_cast<String*>(watchedObjPage.Data());
+        auto* watchedData = reinterpret_cast<unsigned char*>(watchedObj + 1);
+        watchedData[0] = 0x55;
+        *watchedObj = {1, 2, watchedData, 0};
+        allocations.emplace(watchedObj, sizeof(String));
+        allocations.emplace(watchedData, 1);
+        mappedAllocations.insert(watchedObj);
+        mappedAllocations.insert(watchedData);
+        slots->cursor = encoded;
+        slots->output = watchedObj;
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedObjPage.Data(), watchedObjPage.Size());
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedObjPage.Data()), watchedObjPage.Size())) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedObjPage.Data()), watchedObjPage.Size(), ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedObjPage.Data()), watchedObjPage.Size(), ignore, nullptr);
+            auto* replaced = static_cast<String*>(d2i_ASN1_INTEGER_nid_postfix(&slots->output, &slots->cursor, sizeof(encoded)));
+            Require(replaced != nullptr && watchedData[0] == 0);
+            Release(replaced);
+        } else {
+            allocations.erase(watchedObj);
+            allocations.erase(watchedData);
+            mappedAllocations.erase(watchedObj);
+            mappedAllocations.erase(watchedData);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedObjPage.Data(), watchedObjPage.Size());
+    }
+#endif
+    Require(allocations.empty());
+}
+
+}
 
 int main() {
     std::array<void*, 10> api{
@@ -346,10 +527,12 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     Integers();
     BerExtremes();
+    ReadsContentLargerThanOneChunk();
     Ownership();
     FaultingArguments();
     Rejections();
     AllocationFailures();
+    HostWriteGuards();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 ASN.1 tests passed");
 }

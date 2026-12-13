@@ -328,7 +328,7 @@ extern "C" {
 int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned char** output) {
     if (!session) return 0;
     LibreSsl3SslSession fields{};
-    if (!GuestCopyIn_nid_no_patch(&fields, session, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&fields, session, sizeof(fields))) GuestFault_nid_no_patch(__func__);
     if (fields.cipherValue == 0) return 0;
 
     std::vector<unsigned char> encoded;
@@ -339,11 +339,11 @@ int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned
     if (!output) return length;
 
     unsigned char* target = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&target, output, sizeof(target))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&target, output, sizeof(target))) GuestFault_nid_no_patch(__func__);
 
     unsigned char* next = target;
     if (target) {
-        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size())) NotImplemented_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(target, encoded.data(), encoded.size())) GuestFault_nid_no_patch(__func__);
         next = target + encoded.size();
     } else {
         auto* allocated = static_cast<unsigned char*>(calloc_nid_postfix(1, encoded.size()));
@@ -353,7 +353,7 @@ int APS5_VABI i2d_SSL_SESSION_nid_postfix(LibreSsl3SslSession* session, unsigned
     }
     if (!GuestCopyOut_nid_no_patch(output, &next, sizeof(next))) {
         if (!target) free_nid_postfix(next);
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
     }
     return length;
 }

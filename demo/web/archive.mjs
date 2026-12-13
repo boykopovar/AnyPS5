@@ -8,6 +8,13 @@ export { batchMemoryEstimate, batchOutputDirectory, memoryEstimate, MEMORY_LIMIT
 export const CONVERSION_LIMIT = 256 * 1024 * 1024;
 export const ICON_LIMIT = 16 * 1024 * 1024;
 const MAX_ENTRIES = 100000;
+const moduleDirs = ["sce_module", "sce_modules", "prx"];
+const unityDirs = ["Media/Modules", "Media/Plugins"];
+
+function isModulePath(name) {
+  const parent = name.substring(0, name.lastIndexOf("/"));
+  return moduleDirs.includes(parent) || unityDirs.includes(parent);
+}
 
 class BoundedBlobReader extends BlobReader {
   async readUint8Array(offset, length) {
@@ -17,10 +24,19 @@ class BoundedBlobReader extends BlobReader {
 }
 
 
+function utf8Length(value) {
+  let length = 0;
+  for (const character of value) {
+    const code = character.codePointAt(0);
+    length += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return length;
+}
+
 export function validPath(name, locale = "en") {
   if (!name || name.includes("\\") || /[\x00-\x1f<>:"|?*]/u.test(name)) throw new Error(translate(locale, "unsafeZipPath", { name }));
   const parts = name.replace(/\/$/u, "").split("/");
-  if (parts.some(part => !part || part === "." || part === ".." || /[. ]$/u.test(part) || /^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu.test(part))) throw new Error(translate(locale, "unsafeZipPath", { name }));
+  if (parts.some(part => !part || part === "." || part === ".." || utf8Length(part) > 255 || /[. ]$/u.test(part) || /^(con|conin\$|conout\$|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/iu.test(part))) throw new Error(translate(locale, "unsafeZipPath", { name }));
   return name;
 }
 
@@ -194,21 +210,24 @@ export class Archive {
       const wrapper = prefix + first + "/";
       if (!files.every(entry => entry.filename.startsWith(wrapper))) break;
       if (["sce_sys", "sce_module", "sce_modules", "prx"].includes(first)) {
-        if (!files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"))) break;
+        const hasMetadata = files.some(entry => entry.filename.startsWith(wrapper + "sce_sys/"));
+        const pickedRoot = prefix === "" && this.reader instanceof FolderReader;
+        if (!hasMetadata && !pickedRoot) break;
         let executableCount = 0;
+        let executableName;
         for (const entry of files) {
-          if (!entry.filename.slice(wrapper.length).includes("/") && isElf(await headerBytes(entry))) {
+          const name = entry.filename.slice(wrapper.length);
+          if (!name.includes("/") && isElf(await headerBytes(entry))) {
+            executableName = name;
             if (++executableCount > 1) break;
           }
         }
-        if (executableCount !== 1) break;
+        if (executableCount !== 1 || (!hasMetadata && executableName.toLowerCase() !== "eboot.bin")) break;
       }
       prefix = wrapper;
     }
     this.prefix = prefix;
     this.files = this.entries.filter(entry => entry.filename.startsWith(prefix) && entry.filename !== prefix).map(entry => ({ entry, name: entry.filename.slice(prefix.length) }));
-    const moduleDirs = ["sce_module", "sce_modules", "prx"];
-    const unityDirs = ["Media/Modules", "Media/Plugins"];
     const present = directory => this.files.some(item => item.name.startsWith(directory + "/"));
     if (present("sce_module") && present("sce_modules")) throw new Error(translate(locale, "duplicateModuleDirs"));
     const executables = [];
@@ -219,16 +238,11 @@ export class Archive {
       const item = this.files[index];
       report({ phase: translate(locale, "inspectingFiles"), phaseKey: "inspectingFiles", input: item.name, completed: index, total: this.files.length });
       if (item.entry.directory || item.name.startsWith("sce_sys/")) continue;
-      const moduleDir = moduleDirs.find(directory => item.name.startsWith(directory + "/"));
-      const unityDir = unityDirs.find(directory => item.name.startsWith(directory + "/")
-        && !item.name.slice(directory.length + 1).includes("/"));
-      if (!moduleDir && !unityDir && item.name.includes("/")) continue;
-      if ((moduleDir || unityDir) && item.name.endsWith(".guest.prx")) continue;
+      const module = isModulePath(item.name);
+      if (!module && item.name.includes("/")) continue;
+      if (module && item.name.endsWith(".guest.prx")) continue;
       const header = await headerBytes(item.entry);
-      if (unityDir) {
-        if (isElf(header)) throw new Error(`${item.name} is a Unity ELF module the web converter cannot relink. Use the native relinker with --module-dir ${unityDir}.`);
-        if (isSelf(header)) selfModules.push(item.name);
-      } else if (moduleDir) {
+      if (module) {
         if (isElf(header)) this.modules.push(item);
         else if (isSelf(header)) selfModules.push(item.name);
       } else if (isElf(header)) {
@@ -250,10 +264,10 @@ export class Archive {
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];
-    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push(translate(locale, "warnSceSysMissing"));
-    else if (!this.icon) warnings.push(translate(locale, "warnIconMissing"));
-    if (!moduleDirs.some(present)) warnings.push(translate(locale, "warnModulesMissing"));
-    if (selfModules.length > 0) warnings.push(translate(locale, "warnSelfModuleSkipped", { names: selfModules.join(", ") }));
+    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push({ key: "warnSceSysMissing" });
+    else if (!this.icon) warnings.push({ key: "warnIconMissing" });
+    if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
+    if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
     return { name: this.executable.name, files: files.length, modules: this.modules.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
@@ -396,15 +410,18 @@ export async function packageArchive(archive, converted, outputName, libraryFile
     const originalFiles = archive.files.filter(item => !replaced.has("app0/" + item.name));
     for (const item of originalFiles) claim("app0/" + item.name);
     claim(outputName);
+    const receiptName = "anyps5-conversion.json";
+    if (options.receipt) claim(receiptName);
     if (converted.diagnostics) claim("windows-diagnostics-imports.txt");
     for (const module of converted.modules) {
-      if (!["app0/sce_module/", "app0/sce_modules/", "app0/prx/"].some(prefix => module.name.startsWith(prefix))) throw new Error(translate(locale, "invalidModulePath"));
+      if (!module.name.startsWith("app0/") || !isModulePath(module.name.slice("app0/".length))) throw new Error(translate(locale, "invalidModulePath"));
       claim(module.name);
     }
     const outputEntries = [
       ...libraryEntries.map(entry => ({ name: entry.filename, directory: entry.directory })),
       ...originalFiles.map(item => ({ name: "app0/" + item.name, directory: item.entry.directory })),
       { name: outputName },
+      ...(options.receipt ? [{ name: receiptName }] : []),
       ...(converted.diagnostics ? [{ name: "windows-diagnostics-imports.txt" }] : []),
       ...converted.modules.map(module => ({ name: module.name }))
     ];
@@ -418,6 +435,10 @@ export async function packageArchive(archive, converted, outputName, libraryFile
     }
     const binary = { versionMadeBy: 0x31e, externalFileAttributes: (0o100755 << 16) >>> 0 };
     await writer.add(outputPath(outputName), new Uint8ArrayReader(converted.executable), binary);
+    if (options.receipt) {
+      const receipt = new TextEncoder().encode(JSON.stringify(options.receipt, null, 2) + "\n");
+      await writer.add(outputPath(receiptName), new Uint8ArrayReader(receipt));
+    }
     if (converted.diagnostics) await writer.add(outputPath("windows-diagnostics-imports.txt"), new Uint8ArrayReader(new TextEncoder().encode(converted.diagnostics)));
     for (const module of converted.modules) await writer.add(outputPath(module.name), new Uint8ArrayReader(module.bytes), binary);
     for (const entry of libraryEntries) {

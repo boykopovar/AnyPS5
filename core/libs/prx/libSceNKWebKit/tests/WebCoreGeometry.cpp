@@ -1,9 +1,11 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +21,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 static void Check(bool value, int line) {
@@ -65,6 +68,64 @@ static void UnmapPage(void* page) {
     Require(munmap(page, 4096) == 0);
 #endif
 }
+
+template <typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 static void TestFloatPoint() {
     WebCore::FloatPoint np = _ZN7WebCore10FloatPoint15narrowPrecisionEdd(12.345, 67.890);
@@ -129,16 +190,36 @@ static void TestFloatSize() {
 static void TestFloatSizeFromIntSize() {
     WebCore::IntSize dimensions{-17, 23};
 
-    WebCore::FloatSize c1{};
+    MappedObject<WebCore::FloatSize> c1Obj;
+    auto& c1 = c1Obj.ref();
     _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(&c1, dimensions);
     Require(c1.m_width == -17.0f);
     Require(c1.m_height == 23.0f);
 
     dimensions = {std::numeric_limits<int>::min(), std::numeric_limits<int>::max()};
-    WebCore::FloatSize c2{};
+    MappedObject<WebCore::FloatSize> c2Obj;
+    auto& c2 = c2Obj.ref();
     _ZN7WebCore9FloatSizeC2ERKNS_7IntSizeE(&c2, dimensions);
     Require(c2.m_width == static_cast<float>(std::numeric_limits<int>::min()));
     Require(c2.m_height == static_cast<float>(std::numeric_limits<int>::max()));
+
+    auto* readOnly = static_cast<WebCore::FloatSize*>(MapReadOnlyPage());
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+        g_expectedHostWriteSize = sizeof(WebCore::FloatSize);
+        g_expectedHostWriteHits = 0;
+        errno = 41;
+        bool threw = false;
+        try {
+            _ZN7WebCore9FloatSizeC1ERKNS_7IntSizeE(readOnly, dimensions);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(g_expectedHostWriteHits == 1 && errno == 41);
+    }
+    UnmapPage(readOnly);
 }
 
 static void TestFloatRect() {
@@ -366,38 +447,60 @@ static void TestColorMoveAssignEqual() {
     constexpr std::uint64_t first = 0x11040000FF0000FFull;
     constexpr std::uint64_t second = 0x110400000000FFFFull;
 
-    WebCore::Color same = RawColor(first);
+    MappedObject<WebCore::Color> sameObj;
+    auto& same = sameObj.ref();
+    same = RawColor(first);
     _ZN7WebCore5ColoraSEOS0_(&same, std::move(same));
     Require(same.m_colorAndFlags == first);
 
-    WebCore::Color target = RawColor(first);
-    WebCore::Color equal = RawColor(first);
+    MappedObject<WebCore::Color> targetObj;
+    auto& target = targetObj.ref();
+    target = RawColor(first);
+    MappedObject<WebCore::Color> equalObj;
+    auto& equal = equalObj.ref();
+    equal = RawColor(first);
     _ZN7WebCore5ColoraSEOS0_(&target, std::move(equal));
     Require(target.m_colorAndFlags == first);
     Require(equal.m_colorAndFlags == first);
 
-    WebCore::Color invalid = RawColor(0);
-    WebCore::Color alsoInvalid = RawColor(0);
+    MappedObject<WebCore::Color> invalidObj;
+    auto& invalid = invalidObj.ref();
+    invalid = RawColor(0);
+    MappedObject<WebCore::Color> alsoInvalidObj;
+    auto& alsoInvalid = alsoInvalidObj.ref();
+    alsoInvalid = RawColor(0);
     _ZN7WebCore5ColoraSEOS0_(&invalid, std::move(alsoInvalid));
     Require(invalid.m_colorAndFlags == 0 && alsoInvalid.m_colorAndFlags == 0);
 
-    WebCore::Color different = RawColor(second);
+    MappedObject<WebCore::Color> differentObj;
+    auto& different = differentObj.ref();
+    different = RawColor(second);
     _ZN7WebCore5ColoraSEOS0_(&target, std::move(different));
     Require(target.m_colorAndFlags == second);
     Require(different.m_colorAndFlags == 0);
 
-    WebCore::Color fromInvalid = RawColor(0);
+    MappedObject<WebCore::Color> fromInvalidObj;
+    auto& fromInvalid = fromInvalidObj.ref();
+    fromInvalid = RawColor(0);
     _ZN7WebCore5ColoraSEOS0_(&target, std::move(fromInvalid));
     Require(target.m_colorAndFlags == 0 && fromInvalid.m_colorAndFlags == 0);
 
-    WebCore::Color nearlyEqual = RawColor(first ^ 1ull);
-    WebCore::Color original = RawColor(first);
+    MappedObject<WebCore::Color> nearlyEqualObj;
+    auto& nearlyEqual = nearlyEqualObj.ref();
+    nearlyEqual = RawColor(first ^ 1ull);
+    MappedObject<WebCore::Color> originalObj;
+    auto& original = originalObj.ref();
+    original = RawColor(first);
     _ZN7WebCore5ColoraSEOS0_(&original, std::move(nearlyEqual));
     Require(original.m_colorAndFlags == (first ^ 1ull));
     Require(nearlyEqual.m_colorAndFlags == 0);
 
-    WebCore::Color flagged = RawColor(first | (1ull << 48));
-    WebCore::Color plain = RawColor(first);
+    MappedObject<WebCore::Color> flaggedObj;
+    auto& flagged = flaggedObj.ref();
+    flagged = RawColor(first | (1ull << 48));
+    MappedObject<WebCore::Color> plainObj;
+    auto& plain = plainObj.ref();
+    plain = RawColor(first);
     _ZN7WebCore5ColoraSEOS0_(&plain, std::move(flagged));
     Require(plain.m_colorAndFlags == (first | (1ull << 48)));
     Require(flagged.m_colorAndFlags == 0);
@@ -598,16 +701,21 @@ static void TestColor() {
     _ZN7WebCore5ColorC2ERKS0_(&cCopy2, c1);
     Require(cCopy2.m_colorAndFlags == c1.m_colorAndFlags);
 
-    WebCore::Color cMoveSrc = c1;
-    WebCore::Color cMove;
+    MappedObject<WebCore::Color> cMoveSrcObj;
+    auto& cMoveSrc = cMoveSrcObj.ref();
+    cMoveSrc = c1;
+    MappedObject<WebCore::Color> cMoveObj;
+    auto& cMove = cMoveObj.ref();
     _ZN7WebCore5ColorC1EOS0_(&cMove, std::move(cMoveSrc));
     Require(cMove.m_colorAndFlags == c1.m_colorAndFlags);
 
-    WebCore::Color cAssign;
+    MappedObject<WebCore::Color> cAssignObj;
+    auto& cAssign = cAssignObj.ref();
     _ZN7WebCore5ColoraSERKS0_(&cAssign, c1);
     Require(cAssign.m_colorAndFlags == c1.m_colorAndFlags);
 
-    WebCore::Color cMoveAssign;
+    MappedObject<WebCore::Color> cMoveAssignObj;
+    auto& cMoveAssign = cMoveAssignObj.ref();
     _ZN7WebCore5ColoraSEOS0_(&cMoveAssign, std::move(cAssign));
     Require(cMoveAssign.m_colorAndFlags == c1.m_colorAndFlags);
 
@@ -640,9 +748,11 @@ static void TestColor() {
 static void TestColorGuestPointers() {
     auto* unreadable = reinterpret_cast<WebCore::Color*>(0x10);
     auto* readOnly = static_cast<WebCore::Color*>(MapReadOnlyPage());
-    WebCore::Color source;
+    MappedObject<WebCore::Color> sourceObj;
+    auto& source = sourceObj.ref();
     source.m_colorAndFlags = 0x11223344ull;
-    WebCore::Color target;
+    MappedObject<WebCore::Color> targetObj;
+    auto& target = targetObj.ref();
     target.m_colorAndFlags = 0x55667788ull;
 
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1ERKS0_(&target, *unreadable); return 0; }, "_ZN7WebCore5ColorC1ERKS0_"));
@@ -657,9 +767,23 @@ static void TestColorGuestPointers() {
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1EOS0_(readOnly, std::move(source)); return 0; }, "_ZN7WebCore5ColorC1EOS0_"));
     Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC2EOS0_(readOnly, std::move(source)); return 0; }, "_ZN7WebCore5ColorC2EOS0_"));
     Require(source.m_colorAndFlags == 0x11223344ull);
-    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1EOS0_(&target, std::move(*readOnly)); return 0; }, "_ZN7WebCore5ColorC1EOS0_"));
-    Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC2EOS0_(&target, std::move(*readOnly)); return 0; }, "_ZN7WebCore5ColorC2EOS0_"));
-    Require(FaultsAsNotImplemented([&] { return _ZN7WebCore5ColoraSEOS0_(&target, std::move(*readOnly)); }, "_ZN7WebCore5ColoraSEOS0_"));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+        g_expectedHostWriteSize = sizeof(WebCore::Color);
+        g_expectedHostWriteHits = 0;
+        errno = 42;
+        Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC1EOS0_(&target, std::move(*readOnly)); return 0; }, "_ZN7WebCore5ColorC1EOS0_"));
+        Require(g_expectedHostWriteHits == 1 && errno == 42);
+        g_expectedHostWriteHits = 0;
+        errno = 43;
+        Require(FaultsAsNotImplemented([&] { _ZN7WebCore5ColorC2EOS0_(&target, std::move(*readOnly)); return 0; }, "_ZN7WebCore5ColorC2EOS0_"));
+        Require(g_expectedHostWriteHits == 1 && errno == 43);
+        g_expectedHostWriteHits = 0;
+        errno = 44;
+        Require(FaultsAsNotImplemented([&] { return _ZN7WebCore5ColoraSEOS0_(&target, std::move(*readOnly)); }, "_ZN7WebCore5ColoraSEOS0_"));
+        Require(g_expectedHostWriteHits == 1 && errno == 44);
+    }
     Require(target.m_colorAndFlags == 0x55667788ull);
 
     target.m_colorAndFlags = 0x55667788ull;

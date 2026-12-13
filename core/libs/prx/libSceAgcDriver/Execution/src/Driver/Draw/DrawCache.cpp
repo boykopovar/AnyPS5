@@ -2,11 +2,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawCache.hpp"
 #include <algorithm>
 #include <bit>
+#include <cassert>
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/WriteEvidence.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <cstdlib>
 #include <mutex>
+#include <new>
 
 namespace AgcDriver::DriverDetail {
 
@@ -57,13 +59,17 @@ bool Driver::verifyDrawRecipe() {
     return verify;
 }
 
-std::size_t Driver::drawCacheEntries() {
+std::size_t Driver::DrawCacheEntries() {
     static const std::size_t entries = [] {
         const char* text = std::getenv("APS5_DRAW_CACHE_ENTRIES");
         const auto parsed = text != nullptr ? std::strtoull(text, nullptr, 10) : 0ull;
-        return parsed != 0 ? static_cast<std::size_t>(parsed) : std::size_t{65536};
+        return parsed != 0 ? static_cast<std::size_t>(parsed) : std::size_t{262144};
     }();
     return entries;
+}
+
+std::size_t Driver::DrawKeySightingKeys() {
+    return std::min<std::size_t>(DrawCacheEntries(), 65536) * DrawKeySightings::Ways;
 }
 
 std::uint64_t Driver::DrawCacheBytes() {
@@ -90,13 +96,82 @@ bool Driver::verifyDrawPushWord() {
     return verify;
 }
 
+static std::uint64_t drawRecipeBytes(const DrawEntry& entry) {
+    const auto held = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity()) * sizeof(values[0]); };
+    std::uint64_t bytes = 0;
+    if (const auto recipes = entry.recipes.load()) {
+        bytes += sizeof(*recipes) + held(*recipes);
+        for (const auto& record : *recipes) {
+            bytes += held(record.stages);
+            if (record.recipe) {
+                const auto& recipe = *record.recipe;
+                bytes += sizeof(recipe) + held(recipe.key) + held(recipe.targets) + held(recipe.multisampleAttachments) + held(recipe.targetViews);
+                bytes += held(recipe.vertexInput.bindings) + held(recipe.vertexInput.attributes) + held(recipe.vertexInput.zeroLayoutLocations);
+                if (recipe.masked) {
+                    bytes += held(recipe.masked->colors) + held(recipe.masked->blends) + held(recipe.masked->extraViewports) + held(recipe.masked->viewportScissors);
+                }
+            }
+        }
+    }
+    return bytes;
+}
+
+void Driver::chargeDrawEntry(DrawEntry& entry) {
+    dischargeDrawEntry(entry);
+    entry.chargedRecipeBytes = drawRecipeBytes(entry);
+    drawCacheVariantBytes += *entry.chargedRecipeBytes;
+}
+
+void Driver::dischargeDrawEntry(DrawEntry& entry) {
+    const auto bytes = entry.chargedRecipeBytes.value_or(0);
+    assert(drawCacheVariantBytes >= bytes);
+    drawCacheVariantBytes -= bytes;
+    entry.chargedRecipeBytes.reset();
+}
+
+void Driver::replaceDrawEntry(std::shared_ptr<DrawEntry>& entry, std::shared_ptr<DrawEntry> replacement) {
+    dischargeDrawEntry(*entry);
+    chargeDrawEntry(*replacement);
+    entry = std::move(replacement);
+}
+
+void Driver::promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched) {
+    auto promoted = std::make_shared<DrawEntry>();
+    promoted->decode = entry->decode;
+    promoted->stages = entry->stages;
+    promoted->shape = entry->shape;
+    promoted->recipes.store(entry->recipes.load());
+    for (std::size_t i = 0; i < ranks.size(); ++i) {
+        if (ranks[i] == 0) continue;
+        auto& variants = promoted->stages[i];
+        variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
+        variants.insert(variants.begin(), matched[i]);
+    }
+    promoted->touched = entry->touched;
+    promoted->order = entry->order;
+    replaceDrawEntry(entry, std::move(promoted));
+}
+
 void Driver::accountDrawVariant(const DispatchVariant& variant, bool added) {
+    auto bytes = variantBytes(variant);
+    if (const auto* result = variant.compiled.get(); result != nullptr) {
+        if (added) {
+            if (drawCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+        } else {
+            const auto found = drawCacheResultReferences.find(result);
+            assert(found != drawCacheResultReferences.end());
+            if (--found->second == 0) {
+                bytes += ShaderRecompiler::MetadataBytes(*result);
+                drawCacheResultReferences.erase(found);
+            }
+        }
+    }
     if (added) {
         ++drawCacheVariants;
-        drawCacheVariantBytes += variantBytes(variant);
+        drawCacheVariantBytes += bytes;
     } else {
         --drawCacheVariants;
-        drawCacheVariantBytes -= variantBytes(variant);
+        drawCacheVariantBytes -= bytes;
     }
 }
 
@@ -167,7 +242,7 @@ bool Driver::drawEntriesThisDraw() {
 bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     std::lock_guard cacheLock(drawCacheMutex);
     if (drawCache.contains(key)) return true;
-    if (!drawKeySightings) drawKeySightings.emplace(drawCacheEntries() * DrawKeySightings::Ways);
+    if (!drawKeySightings) drawKeySightings.emplace(DrawKeySightingKeys());
     bool seen = drawKeySightings->SeenBefore(key);
     const auto& pending = drawRelocationPending;
     if (pending.key == key && pending.identity != 0) {
@@ -185,12 +260,26 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
         }
     }
     if (seen || shape == 0 || drawShapes.contains(shape)) return seen;
-    if (!drawShapeSightings) drawShapeSightings.emplace(drawCacheEntries() * DrawKeySightings::Ways);
+    if (!drawShapeSightings) drawShapeSightings.emplace(DrawKeySightingKeys());
     return drawShapeSightings->SeenBefore(shape);
 }
 
 void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
     std::lock_guard cacheLock(drawCacheMutex);
+    struct CacheUpdate {
+        Driver& driver;
+        bool committed = false;
+        ~CacheUpdate() {
+            if (committed) return;
+            for (auto& item : driver.drawCache) item.second->chargedRecipeBytes.reset();
+            driver.drawCacheResultReferences.clear();
+            driver.drawCache.clear();
+            driver.drawShapes.clear();
+            driver.drawOrder.clear();
+            driver.drawCacheVariants = 0;
+            driver.drawCacheVariantBytes = 0;
+        }
+    } update{*this};
     auto& counters = drawEntryCounters;
     if (replaceShape && shape != 0) {
         ++counters.shapeUpdates;
@@ -200,6 +289,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
                     for (const auto& variant : variants) accountDrawVariant(*variant, false);
                 }
                 drawOrder.erase(previous->second->order);
+                dischargeDrawEntry(*previous->second);
                 drawCache.erase(previous);
             }
             drawShapes.erase(shapeOf);
@@ -227,8 +317,8 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
             continue;
         }
         accountDrawVariant(*fresh[i], true);
-        variants.insert(variants.begin(), fresh[i]);
         ++counters.variantsInserted;
+        variants.insert(variants.begin(), fresh[i]);
         while (variants.size() > dispatchVariants()) {
             accountDrawVariant(*variants.back(), false);
             variants.pop_back();
@@ -240,27 +330,38 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     if (found == drawCache.end()) {
         drawOrder.push_front(key);
         replacement->order = drawOrder.begin();
+        chargeDrawEntry(*replacement);
         drawCache.emplace(key, std::move(replacement));
     } else {
+        if (found->second->stages.size() != replacement->stages.size()) {
+            for (const auto& variants : found->second->stages) {
+                for (const auto& variant : variants) accountDrawVariant(*variant, false);
+            }
+        }
         replacement->order = found->second->order;
         drawOrder.splice(drawOrder.begin(), drawOrder, replacement->order);
-        found->second = std::move(replacement);
+        replaceDrawEntry(found->second, std::move(replacement));
     }
-    while (drawCache.size() > drawCacheEntries() || (drawCache.size() > 1 && drawCacheVariantBytes > DrawCacheBytes())) {
-        const bool overBytes = drawCache.size() <= drawCacheEntries();
+    trimDrawCache();
+    update.committed = true;
+}
+
+void Driver::trimDrawCache() {
+    while (drawCache.size() > DrawCacheEntries() || (drawCache.size() > 1 && drawCacheVariantBytes > DrawCacheBytes())) {
+        const bool overBytes = drawCache.size() <= DrawCacheEntries();
         const auto last = drawCache.find(drawOrder.back());
-        for (const auto& variants : last->second->stages) {
-            for (const auto& variant : variants) accountDrawVariant(*variant, false);
+        if (traceDrawCache()) {
+            try {
+                traceInsert(traceKeysEvicted, last->first);
+            } catch (const std::bad_alloc&) {
+            }
         }
-        if (traceDrawCache()) traceInsert(traceKeysEvicted, last->first);
-        if (const auto shapeOf = drawShapes.find(last->second->shape); shapeOf != drawShapes.end() && shapeOf->second == last->first) drawShapes.erase(shapeOf);
-        drawOrder.erase(last->second->order);
-        drawCache.erase(last);
+        eraseDrawEntry(last->first, last->second);
         ++drawCacheEvictions;
-        ++counters.evictions;
+        ++drawEntryCounters.evictions;
         if (overBytes) {
             ++drawCacheByteEvictions;
-            ++counters.byteEvictions;
+            ++drawEntryCounters.byteEvictions;
         }
     }
 }
@@ -273,6 +374,7 @@ void Driver::eraseDrawEntry(std::uint64_t key, const std::shared_ptr<DrawEntry>&
     }
     if (const auto shapeOf = drawShapes.find(found->second->shape); shapeOf != drawShapes.end() && shapeOf->second == key) drawShapes.erase(shapeOf);
     drawOrder.erase(found->second->order);
+    dischargeDrawEntry(*found->second);
     drawCache.erase(found);
 }
 
@@ -311,8 +413,7 @@ void Driver::attachDrawRecipe(std::uint64_t key, const std::vector<std::shared_p
     }
     const DrawRecipeRecord attached{std::vector<std::weak_ptr<const DispatchVariant>>(stages.begin(), stages.end()), std::move(recipe)};
     auto old = entry->recipes.load();
-    std::shared_ptr<const std::vector<DrawRecipeRecord>> records;
-    do {
+    for (;;) {
         auto next = std::make_shared<std::vector<DrawRecipeRecord>>();
         next->push_back(attached);
         if (old != nullptr) {
@@ -321,8 +422,15 @@ void Driver::attachDrawRecipe(std::uint64_t key, const std::vector<std::shared_p
                 next->push_back(record);
             }
         }
-        records = std::move(next);
-    } while (!entry->recipes.compare_exchange_strong(old, records));
+        const std::shared_ptr<const std::vector<DrawRecipeRecord>> records = std::move(next);
+        std::lock_guard cacheLock(drawCacheMutex);
+        if (!entry->recipes.compare_exchange_strong(old, records)) continue;
+        if (entry->chargedRecipeBytes) {
+            chargeDrawEntry(*entry);
+            trimDrawCache();
+        }
+        break;
+    }
     VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, VulkanDevice::RecipeKind::Draw);
 }
 

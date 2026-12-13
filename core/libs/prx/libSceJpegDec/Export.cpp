@@ -1,6 +1,7 @@
 #include "prx/libSceJpegDec/include/Api.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -17,6 +18,7 @@
 #include "Decoder/Jpeg.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 static_assert(sizeof(JpegDecCreateParam) == 0xC);
 static_assert(sizeof(JpegDecParseParam) == 0x10);
@@ -49,6 +51,7 @@ constexpr std::uint16_t DOWN_SCALE_EIGHTH = 8;
 
 constexpr std::uint16_t PIXEL_FORMAT_R8G8B8A8 = 0;
 constexpr std::uint16_t PIXEL_FORMAT_B8G8R8A8 = 1;
+constexpr std::uint16_t PIXEL_FORMAT_Y8U8Y8V8 = 10;
 constexpr std::uint16_t PIXEL_FORMAT_Y8 = 11;
 
 constexpr std::uint16_t COLOR_SPACE_UNKNOWN = 0;
@@ -171,9 +174,81 @@ struct DecodeTarget {
     std::uint32_t pitch;
 };
 
+std::uint64_t imageRowSize(std::uint16_t pixelFormat, std::uint32_t outputWidth) {
+    if (pixelFormat == PIXEL_FORMAT_Y8) return outputWidth;
+    if (pixelFormat == PIXEL_FORMAT_Y8U8Y8V8) return (static_cast<std::uint64_t>(outputWidth) + 1) / 2 * 4;
+    return static_cast<std::uint64_t>(outputWidth) * BYTES_PER_PIXEL;
+}
+
 std::uint64_t imagePitch(const DecodeTarget& target, std::uint32_t outputWidth) {
-    const std::uint64_t rowSize = static_cast<std::uint64_t>(outputWidth) * (target.pixelFormat == PIXEL_FORMAT_Y8 ? 1 : BYTES_PER_PIXEL);
-    return target.pitch == 0 ? rowSize : target.pitch;
+    return target.pitch == 0 ? imageRowSize(target.pixelFormat, outputWidth) : target.pitch;
+}
+
+bool copyOutRows(std::uint8_t* output, const std::uint8_t* src, std::size_t rowSize, std::uint64_t pitch, std::uint32_t height) {
+    for (std::uint32_t y = 0; y < height; ++y) {
+        if (!GuestCopyOut_nid_no_patch(output + y * pitch, src + y * rowSize, rowSize)) return false;
+    }
+    return true;
+}
+
+void packY8U8Y8V8Row(std::uint32_t outputWidth, bool gray, std::uint32_t horizontal, const std::uint8_t* luma,
+                     const std::uint8_t* blue, const std::uint8_t* red, std::uint8_t* outRow) {
+    const std::uint32_t fullPairs = outputWidth / 2;
+    const bool hasTail = (outputWidth & 1) != 0;
+    if (gray) {
+        for (std::uint32_t pair = 0; pair < fullPairs; ++pair) {
+            std::uint8_t* packed = outRow + static_cast<std::size_t>(pair) * 4;
+            packed[0] = luma[pair * 2];
+            packed[1] = 0x80;
+            packed[2] = luma[pair * 2 + 1];
+            packed[3] = 0x80;
+        }
+        if (hasTail) {
+            std::uint8_t* packed = outRow + static_cast<std::size_t>(fullPairs) * 4;
+            const std::uint8_t lum = luma[fullPairs * 2];
+            packed[0] = lum;
+            packed[1] = 0x80;
+            packed[2] = lum;
+            packed[3] = 0x80;
+        }
+        return;
+    }
+    if (horizontal == 1) {
+        for (std::uint32_t pair = 0; pair < fullPairs; ++pair) {
+            const std::uint32_t left = pair * 2;
+            const std::uint32_t bias = pair & 1;
+            std::uint8_t* packed = outRow + static_cast<std::size_t>(pair) * 4;
+            packed[0] = luma[left];
+            packed[1] = static_cast<std::uint8_t>((blue[left] + blue[left + 1] + bias) >> 1);
+            packed[2] = luma[left + 1];
+            packed[3] = static_cast<std::uint8_t>((red[left] + red[left + 1] + bias) >> 1);
+        }
+    } else if (horizontal == 2) {
+        for (std::uint32_t pair = 0; pair < fullPairs; ++pair) {
+            std::uint8_t* packed = outRow + static_cast<std::size_t>(pair) * 4;
+            packed[0] = luma[pair * 2];
+            packed[1] = blue[pair];
+            packed[2] = luma[pair * 2 + 1];
+            packed[3] = red[pair];
+        }
+    } else {
+        for (std::uint32_t pair = 0; pair < fullPairs; ++pair) {
+            const std::uint32_t left = pair * 2;
+            std::uint8_t* packed = outRow + static_cast<std::size_t>(pair) * 4;
+            packed[0] = luma[left];
+            packed[1] = blue[left / horizontal];
+            packed[2] = luma[left + 1];
+            packed[3] = red[left / horizontal];
+        }
+    }
+    if (hasTail) {
+        const std::uint32_t left = fullPairs * 2;
+        std::uint8_t* packed = outRow + static_cast<std::size_t>(fullPairs) * 4;
+        packed[0] = luma[left];
+        packed[1] = blue[left / horizontal];
+        packed[2] = luma[left];
+        packed[3] = red[left / horizontal];
+    }
 }
 
 std::int32_t checkTarget(const Context& context, const Decoder::Jpeg::Header& header, const DecodeTarget& target) {
@@ -185,7 +260,7 @@ std::int32_t checkTarget(const Context& context, const Decoder::Jpeg::Header& he
     const std::uint32_t outputWidth = Decoder::Jpeg::ScaledDimension(header.width, downScale);
     const std::uint32_t outputHeight = Decoder::Jpeg::ScaledDimension(header.height, downScale);
 
-    const std::uint64_t rowSize = static_cast<std::uint64_t>(outputWidth) * (target.pixelFormat == PIXEL_FORMAT_Y8 ? 1 : BYTES_PER_PIXEL);
+    const std::uint64_t rowSize = imageRowSize(target.pixelFormat, outputWidth);
     const std::uint64_t pitch = imagePitch(target, outputWidth);
     if (target.pitch != 0) {
         if (pitch < rowSize || (target.pixelFormat != PIXEL_FORMAT_Y8 && pitch % 4 != 0) || pitch * outputHeight >= 0x80000000 || pitch * outputHeight > target.imageSize) return SCE_JPEG_DEC_ERROR_INVALID_PARAM;
@@ -196,47 +271,7 @@ std::int32_t checkTarget(const Context& context, const Decoder::Jpeg::Header& he
     return 0;
 }
 
-std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std::uint8_t> jpeg, const DecodeTarget& target, JpegDecImageInfo* imageInfo) {
-    const std::uint32_t downScale = target.downScale;
-    const std::uint32_t outputWidth = Decoder::Jpeg::ScaledDimension(header.width, downScale);
-    const std::uint32_t outputHeight = Decoder::Jpeg::ScaledDimension(header.height, downScale);
-    const std::uint64_t pitch = imagePitch(target, outputWidth);
-
-    const std::optional<Decoder::Jpeg::Image> image = downScale == DOWN_SCALE_NONE ? Decoder::Jpeg::Decode(jpeg) : Decoder::Jpeg::DecodeScaled(jpeg, downScale);
-    if (!image || image->width != outputWidth || image->height != outputHeight) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
-
-    const bool swapRedBlue = target.pixelFormat == PIXEL_FORMAT_B8G8R8A8;
-    const auto alpha = static_cast<std::uint8_t>(target.alpha);
-    auto* output = static_cast<std::uint8_t*>(target.image);
-    const std::uint64_t rowSize = static_cast<std::uint64_t>(outputWidth) * (target.pixelFormat == PIXEL_FORMAT_Y8 ? 1 : BYTES_PER_PIXEL);
-    std::vector<std::uint8_t> rowBuffer(rowSize);
-    for (std::uint32_t y = 0; y < image->height; ++y) {
-        for (std::uint32_t x = 0; x < image->width; ++x) {
-            const std::uint8_t* in = image->pixels.data() + (static_cast<std::size_t>(y) * image->width + x) * image->channels;
-            if (target.pixelFormat == PIXEL_FORMAT_Y8) {
-                const std::uint32_t red = in[0];
-                const std::uint32_t green = in[image->channels == 1 ? 0 : 1];
-                const std::uint32_t blue = in[image->channels == 1 ? 0 : 2];
-                rowBuffer[x] = static_cast<std::uint8_t>((77 * red + 150 * green + 29 * blue) >> 8);
-                continue;
-            }
-            std::uint8_t* pixel = rowBuffer.data() + x * BYTES_PER_PIXEL;
-            if (image->channels == 1) {
-                pixel[0] = in[0];
-                pixel[1] = in[0];
-                pixel[2] = in[0];
-            } else {
-                pixel[0] = in[0];
-                pixel[1] = in[1];
-                pixel[2] = in[2];
-            }
-            if (swapRedBlue) std::swap(pixel[0], pixel[2]);
-            pixel[3] = alpha;
-        }
-        std::uint8_t* out = output + y * pitch;
-        if (!GuestCopyOut_nid_no_patch(out, rowBuffer.data(), rowSize)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
-    }
-
+std::int32_t reportImage(const Decoder::Jpeg::Header& header, std::uint32_t downScale, std::uint32_t outputWidth, std::uint32_t outputHeight, JpegDecImageInfo* imageInfo) {
     if (imageInfo) {
         JpegDecImageInfo localInfo{};
         fillImageInfo(header, downScale, &localInfo);
@@ -244,6 +279,95 @@ std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std
     }
     if (outputWidth > MAX_PACKED_DIMENSION || outputHeight > MAX_PACKED_DIMENSION) return 0;
     return static_cast<std::int32_t>(outputWidth << 16 | outputHeight);
+}
+
+std::uint32_t chromaRatio(std::uint32_t lumaSize, std::uint32_t chromaSize) {
+    if (chromaSize == 0 || lumaSize % chromaSize != 0) throw std::runtime_error("sceJpegDecDecode: the decoder returned chroma planes of an unexpected size");
+    const std::uint32_t ratio = lumaSize / chromaSize;
+    if (ratio != 1 && ratio != 2 && ratio != 4) throw std::runtime_error("sceJpegDecDecode: the decoder returned chroma planes of an unexpected size");
+    return ratio;
+}
+
+std::int32_t writeY8U8Y8V8(const Decoder::Jpeg::Header& header, std::span<const std::uint8_t> jpeg, const DecodeTarget& target, JpegDecImageInfo* imageInfo) {
+    const std::uint32_t downScale = target.downScale;
+    const std::uint32_t outputWidth = Decoder::Jpeg::ScaledDimension(header.width, downScale);
+    const std::uint32_t outputHeight = Decoder::Jpeg::ScaledDimension(header.height, downScale);
+    const std::uint64_t pitch = imagePitch(target, outputWidth);
+
+    const std::optional<Decoder::Jpeg::PlanarImage> image = Decoder::Jpeg::DecodePlanarYuv(jpeg, downScale);
+    if (!image || image->width != outputWidth || image->height != outputHeight) return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
+
+    const bool gray = image->components == 1;
+    const std::uint32_t lumaStride = image->planeWidths[0];
+    const std::uint32_t horizontal = gray ? 1 : chromaRatio(image->planeWidths[0], image->planeWidths[1]);
+    const std::uint32_t vertical = gray ? 1 : chromaRatio(image->planeHeights[0], image->planeHeights[1]);
+    const std::uint32_t chromaStride = gray ? 0 : image->planeWidths[1];
+    const std::uint32_t pairs = (outputWidth + 1) / 2;
+    const std::size_t rowBytes = static_cast<std::size_t>(pairs) * 4;
+    auto* output = static_cast<std::uint8_t*>(target.image);
+    const auto row = std::make_unique_for_overwrite<std::uint8_t[]>(rowBytes);
+    for (std::uint32_t y = 0; y < outputHeight; ++y) {
+        const std::uint8_t* luma = image->planes[0].data() + static_cast<std::size_t>(y) * lumaStride;
+        const std::uint8_t* blue = gray ? nullptr : image->planes[1].data() + static_cast<std::size_t>(y / vertical) * chromaStride;
+        const std::uint8_t* red = gray ? nullptr : image->planes[2].data() + static_cast<std::size_t>(y / vertical) * chromaStride;
+        packY8U8Y8V8Row(outputWidth, gray, horizontal, luma, blue, red, row.get());
+        if (!GuestCopyOut_nid_no_patch(output + y * pitch, row.get(), rowBytes)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    }
+    return reportImage(header, downScale, outputWidth, outputHeight, imageInfo);
+}
+
+std::int32_t writeImage(const Decoder::Jpeg::Header& header, std::span<const std::uint8_t> jpeg, const DecodeTarget& target, JpegDecImageInfo* imageInfo) {
+    if (target.pixelFormat == PIXEL_FORMAT_Y8U8Y8V8) return writeY8U8Y8V8(header, jpeg, target, imageInfo);
+    const std::uint32_t downScale = target.downScale;
+    const std::uint32_t outputWidth = Decoder::Jpeg::ScaledDimension(header.width, downScale);
+    const std::uint32_t outputHeight = Decoder::Jpeg::ScaledDimension(header.height, downScale);
+    const std::uint64_t pitch = imagePitch(target, outputWidth);
+    const std::size_t rowSize = static_cast<std::size_t>(imageRowSize(target.pixelFormat, outputWidth));
+    const std::size_t pixelCount = static_cast<std::size_t>(outputWidth) * outputHeight;
+    auto* output = static_cast<std::uint8_t*>(target.image);
+
+    std::uint32_t decodedWidth = 0;
+    std::uint32_t decodedHeight = 0;
+    std::uint32_t sourceChannels = 0;
+
+    if (target.pixelFormat == PIXEL_FORMAT_Y8) {
+        const auto y8 = std::make_unique_for_overwrite<std::uint8_t[]>(pixelCount);
+        if (downScale == DOWN_SCALE_NONE || header.channels == 1) {
+            if (!Decoder::Jpeg::DecodeInto(jpeg, downScale, Decoder::Jpeg::PixelFormat::Gray, {y8.get(), pixelCount}, 0,
+                                           decodedWidth, decodedHeight, sourceChannels) ||
+                decodedWidth != outputWidth || decodedHeight != outputHeight) {
+                return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
+            }
+        } else {
+            const auto rgb = std::make_unique_for_overwrite<std::uint8_t[]>(pixelCount * 3);
+            if (!Decoder::Jpeg::DecodeInto(jpeg, downScale, Decoder::Jpeg::PixelFormat::Rgb, {rgb.get(), pixelCount * 3}, 0,
+                                           decodedWidth, decodedHeight, sourceChannels) ||
+                decodedWidth != outputWidth || decodedHeight != outputHeight) {
+                return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
+            }
+            const std::uint8_t* in = rgb.get();
+            for (std::size_t i = 0; i < pixelCount; ++i, in += 3) {
+                y8[i] = static_cast<std::uint8_t>((77u * in[0] + 150u * in[1] + 29u * in[2] + 128u) >> 8);
+            }
+        }
+        if (!copyOutRows(output, y8.get(), rowSize, pitch, outputHeight)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+        return reportImage(header, downScale, outputWidth, outputHeight, imageInfo);
+    }
+
+    const std::size_t totalBytes = rowSize * outputHeight;
+    const auto pixels = std::make_unique_for_overwrite<std::uint8_t[]>(totalBytes);
+    const Decoder::Jpeg::PixelFormat format = target.pixelFormat == PIXEL_FORMAT_B8G8R8A8 ? Decoder::Jpeg::PixelFormat::Bgra : Decoder::Jpeg::PixelFormat::Rgba;
+    if (!Decoder::Jpeg::DecodeInto(jpeg, downScale, format, {pixels.get(), totalBytes}, 0,
+                                   decodedWidth, decodedHeight, sourceChannels) ||
+        decodedWidth != outputWidth || decodedHeight != outputHeight) {
+        return SCE_JPEG_DEC_ERROR_DECODE_ERROR;
+    }
+    const auto alpha = static_cast<std::uint8_t>(target.alpha);
+    if (alpha != 0xFF) {
+        for (std::size_t i = 3; i < totalBytes; i += 4) pixels[i] = alpha;
+    }
+    if (!copyOutRows(output, pixels.get(), rowSize, pitch, outputHeight)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    return reportImage(header, downScale, outputWidth, outputHeight, imageInfo);
 }
 
 enum class FirstScan { Absent, Pending, Rejected, Complete };
@@ -407,7 +531,7 @@ std::int32_t decodeStream(const Context* context, const Context& localContext, c
     if (format != 0 && format != 1 && format != 9 && format != 10 && format != 11) return SCE_JPEG_DEC_ERROR_INVALID_PARAM;
     if (param->alpha_value > 255) return SCE_JPEG_DEC_ERROR_INVALID_PARAM;
     requireDecodeMode("sceJpegDecDecodeWithInputControl", param->operation & 1);
-    if (format != PIXEL_FORMAT_R8G8B8A8 && format != PIXEL_FORMAT_B8G8R8A8 && format != PIXEL_FORMAT_Y8) throw std::runtime_error("sceJpegDecDecodeWithInputControl: pixel format is not implemented");
+    if (format != PIXEL_FORMAT_R8G8B8A8 && format != PIXEL_FORMAT_B8G8R8A8 && format != PIXEL_FORMAT_Y8U8Y8V8 && format != PIXEL_FORMAT_Y8) throw std::runtime_error("sceJpegDecDecodeWithInputControl: pixel format is not implemented");
     std::shared_ptr<InputStream> found;
     {
         std::lock_guard lock(streamMutex);
@@ -444,22 +568,32 @@ int32_t APS5_VABI sceJpegDecCreate(const JpegDecCreateParam* param, void* memory
     if (memorySize < workMemorySize(localParam)) return SCE_JPEG_DEC_ERROR_INVALID_SIZE;
     if (!handle) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     const auto address = reinterpret_cast<std::uintptr_t>(memoryAddress);
+    if (address > UINTPTR_MAX - (HANDLE_ALIGNMENT - 1)) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     const std::uintptr_t aligned = (address + HANDLE_ALIGNMENT - 1) & ~(HANDLE_ALIGNMENT - 1);
+    {
+        const int savedErrno = errno;
+        const GuestArena::HostWrite handleGuard(handle, sizeof(void*));
+        const bool handleWritable = handleGuard.Open() && GuestWritable_nid_no_patch(handle, sizeof(void*));
+        errno = savedErrno;
+        if (!handleWritable) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
+    }
+    auto* context = reinterpret_cast<Context*>(aligned);
+    Context prevContext{};
+    const bool hadPrevContext = GuestCopyIn_nid_no_patch(&prevContext, reinterpret_cast<const void*>(aligned), sizeof(prevContext));
     Context localContext{};
-    localContext.self = reinterpret_cast<Context*>(aligned);
+    localContext.self = context;
     localContext.attribute = localParam.attribute;
     localContext.maxImageWidth = (localParam.max_image_width + 31) & ~std::uint32_t{31};
     localContext.rowBufferCapacity = (localContext.maxImageWidth + 16) * (localParam.attribute == ATTRIBUTE_CSC_ORDINARY ? 24 : 80);
     if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &localContext, sizeof(localContext))) {
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
-    auto* context = reinterpret_cast<Context*>(aligned);
-    forgetStream(context);
     if (!GuestCopyOut_nid_no_patch(handle, &context, sizeof(context))) {
-        Context cleared{};
-        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &cleared, sizeof(cleared));
+        const Context& restore = hadPrevContext ? prevContext : Context{};
+        GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(aligned), &restore, sizeof(restore));
         return SCE_JPEG_DEC_ERROR_INVALID_ADDR;
     }
+    forgetStream(context);
     return 0;
 }
 
@@ -476,7 +610,7 @@ int32_t APS5_VABI sceJpegDecDecode(void* handle, const JpegDecDecodeParam* param
     if (localParam.pixel_format != 0 && localParam.pixel_format != 1 && localParam.pixel_format != 9 && localParam.pixel_format != 10 && localParam.pixel_format != 11) return SCE_JPEG_DEC_ERROR_INVALID_PARAM;
     if (localParam.alpha_value > 255) return SCE_JPEG_DEC_ERROR_INVALID_PARAM;
     requireDecodeMode(__func__, localParam.decode_mode);
-    if (localParam.pixel_format != PIXEL_FORMAT_R8G8B8A8 && localParam.pixel_format != PIXEL_FORMAT_B8G8R8A8 && localParam.pixel_format != PIXEL_FORMAT_Y8) throw std::runtime_error("sceJpegDecDecode: pixel format is not implemented");
+    if (localParam.pixel_format != PIXEL_FORMAT_R8G8B8A8 && localParam.pixel_format != PIXEL_FORMAT_B8G8R8A8 && localParam.pixel_format != PIXEL_FORMAT_Y8U8Y8V8 && localParam.pixel_format != PIXEL_FORMAT_Y8) throw std::runtime_error("sceJpegDecDecode: pixel format is not implemented");
 
     std::vector<std::uint8_t> jpegBytes(localParam.jpeg_mem_size);
     if (!GuestCopyIn_nid_no_patch(jpegBytes.data(), localParam.jpeg_mem_addr, jpegBytes.size())) return SCE_JPEG_DEC_ERROR_INVALID_ADDR;

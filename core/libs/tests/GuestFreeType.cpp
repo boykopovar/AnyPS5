@@ -2,6 +2,7 @@
 #include "FreeTypeFontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -16,11 +17,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -29,6 +32,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using namespace FreeType;
 
@@ -212,6 +228,10 @@ static void CheckOutlineOrientation() {
         Require(throwsOrientation({1, 4, square, tags, nullptr, 0}));
         std::uint16_t contourPastEnd[]{4};
         Require(throwsOrientation({1, 4, square, tags, contourPastEnd, 0}));
+        Require(throwsOrientation({1, 4, reinterpret_cast<GuestVector*>(std::uintptr_t{0x10}), tags, contour, 0}));
+        Require(throwsOrientation({1, 4, square, tags, reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10}), 0}));
+        Require(ThrowsWith([] { FT_Outline_Get_Orientation_nid_postfix(reinterpret_cast<GuestOutline*>(std::uintptr_t{0x10})); },
+                           "FT_Outline_Get_Orientation_nid_postfix"));
     }
     std::vector<GuestVector> repeated{{0, 0}, {32767, 0}, {32767, 32767}, {0, 32767},
                                       {0, 0}, {32767, 0}, {32767, 32767}, {0, 32767}};
@@ -501,6 +521,43 @@ static void Trigonometry() {
                 scalarCases, vectorCases, differenceCases, rendered);
 }
 
+class GuardedTail {
+public:
+    explicit GuardedTail(std::size_t bytes) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        page = info.dwPageSize;
+        memory = VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(memory != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(static_cast<unsigned char*>(memory) + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+        page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        memory = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(memory != MAP_FAILED);
+        Require(mprotect(static_cast<unsigned char*>(memory) + page, page, PROT_NONE) == 0);
+#endif
+        Require(bytes <= page);
+        data = static_cast<unsigned char*>(memory) + page - bytes;
+    }
+    ~GuardedTail() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, page * 2);
+#endif
+    }
+    GuardedTail(const GuardedTail&) = delete;
+    GuardedTail& operator=(const GuardedTail&) = delete;
+    template <class T> T* As() const { return static_cast<T*>(data); }
+
+private:
+    void* memory = nullptr;
+    std::size_t page = 0;
+    void* data = nullptr;
+};
+
 struct DecomposeEvents {
     std::vector<std::array<std::int64_t, 7>> calls;
     std::size_t stopAt = static_cast<std::size_t>(-1);
@@ -729,6 +786,47 @@ static void OutlineDecomposition() {
         points[1] = {INT64_MAX, 0};
         tags[0] = tags[1] = 0;
         Require(ThrowsWith([&] { FT_Outline_Decompose_nid_postfix(&outline, &functions, &events); }, "FT_Outline_Decompose: overflowing midpoint"));
+    }
+    {
+        const auto unmapped = std::uintptr_t{0x10};
+        GuestVector points[]{{0, 0}, {64, 0}, {64, 64}, {0, 64}};
+        unsigned char tags[]{1, 1, 1, 1};
+        std::uint16_t contours[]{3};
+        DecomposeEvents events;
+        Require(FT_Outline_Decompose_nid_postfix(reinterpret_cast<GuestOutline*>(unmapped), &callbacks, &events) == FT_Err_Invalid_Outline);
+        GuestOutline outline{1, 4, points, tags, contours, 0};
+        Require(FT_Outline_Decompose_nid_postfix(&outline, reinterpret_cast<const GuestOutlineFuncs*>(unmapped), &events) == FT_Err_Invalid_Argument);
+        GuestOutline unmappedPoints{1, 4, reinterpret_cast<GuestVector*>(unmapped), tags, contours, 0};
+        GuestOutline unmappedTags{1, 4, points, reinterpret_cast<unsigned char*>(unmapped), contours, 0};
+        GuestOutline unmappedContours{1, 4, points, tags, reinterpret_cast<std::uint16_t*>(unmapped), 0};
+        for (GuestOutline* invalid : {&unmappedPoints, &unmappedTags, &unmappedContours}) {
+            Require(FT_Outline_Decompose_nid_postfix(invalid, &callbacks, &events) == FT_Err_Invalid_Outline);
+        }
+        Require(events.calls.empty());
+        GuardedTail tailPoints(sizeof(points));
+        std::memcpy(tailPoints.As<GuestVector>(), points, sizeof(points));
+        GuardedTail tailTags(sizeof(tags));
+        std::memcpy(tailTags.As<unsigned char>(), tags, sizeof(tags));
+        std::vector<GuestVector> manyPoints(65535, GuestVector{0, 0});
+        std::vector<unsigned char> manyTags(65535, 1);
+        std::uint16_t farContourEnd[]{65534};
+        GuestOutline oversizedPoints{1, 65535, tailPoints.As<GuestVector>(), manyTags.data(), farContourEnd, 0};
+        GuestOutline oversizedTags{1, 65535, manyPoints.data(), tailTags.As<unsigned char>(), farContourEnd, 0};
+        for (GuestOutline* invalid : {&oversizedPoints, &oversizedTags}) {
+            Require(FT_Outline_Decompose_nid_postfix(invalid, &callbacks, &events) == FT_Err_Invalid_Outline);
+        }
+        Require(events.calls.empty());
+        GuardedTail tailContours(sizeof(std::uint16_t));
+        *tailContours.As<std::uint16_t>() = 3;
+        GuestOutline oversizedContours{65535, 4, points, tags, tailContours.As<std::uint16_t>(), 0};
+        Require(FT_Outline_Decompose_nid_postfix(&oversizedContours, &callbacks, &events) == FT_Err_Invalid_Outline);
+        Require(events.calls.size() == 5);
+        events.calls.clear();
+        GuestOutline tail{1, 4, tailPoints.As<GuestVector>(), tailTags.As<unsigned char>(), tailContours.As<std::uint16_t>(), 0};
+        Require(FT_Outline_Decompose_nid_postfix(&tail, &callbacks, &events) == 0);
+        DecomposeEvents expected;
+        Require(FT_Outline_Decompose_nid_postfix(&outline, &callbacks, &expected) == 0);
+        Require(events.calls == expected.calls && events.calls.size() == 5);
     }
     const auto font = SquareGlyphFont('A', 700);
     GuestLibrary* library = nullptr;
@@ -1150,8 +1248,9 @@ static void CopyCase(std::uint16_t pointCount, std::uint16_t contourCount, int s
     }
     GuestOutline source{contourCount, pointCount, pointCount ? points.data() + 1 : nullptr,
                         pointCount ? tags.data() + 1 : nullptr, contourCount ? contours.data() + 1 : nullptr, sourceFlags};
-    GuestOutline target{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
-                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags};
+    auto targetPtr = std::make_unique<GuestOutline>(GuestOutline{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
+                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags});
+    auto& target = *targetPtr;
     const auto originalSource = source;
     auto expectedTarget = target;
     const auto originalPoints = points;
@@ -1196,6 +1295,30 @@ static void InvalidAndSelfCopies() {
         FT_Outline nativeTarget{target.n_contours, target.n_points, nullptr, nullptr, nullptr, target.flags};
         Require(FT_Outline_Copy_nid_postfix(&source, &target) == FT_Outline_Copy(&nativeSource, &nativeTarget));
         Require(Equal(target, before));
+    }
+    auto* unmapped = reinterpret_cast<GuestOutline*>(std::uintptr_t{0x10});
+    Require(FT_Outline_Copy_nid_postfix(unmapped, &target) == FT_Err_Invalid_Outline);
+    Require(FT_Outline_Copy_nid_postfix(&source, unmapped) == FT_Err_Invalid_Outline);
+    GuestVector points[]{{1, 2}, {3, 4}, {5, 6}, {7, 8}};
+    unsigned char tags[]{1, 1, 0, 1};
+    std::uint16_t contour = 3;
+    for (int field = 0; field < 6; ++field) {
+        std::vector<GuestVector> copied(4);
+        std::vector<unsigned char> copiedTags(4);
+        auto copiedContour = std::make_unique<std::uint16_t>(0);
+        GuestOutline from{1, 4, points, tags, &contour, 0};
+        auto toPtr = std::make_unique<GuestOutline>(GuestOutline{1, 4, copied.data(), copiedTags.data(), copiedContour.get(), 0x1234});
+        auto& to = *toPtr;
+        if (field == 0) from.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+        if (field == 1) from.tags = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        if (field == 2) from.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+        if (field == 3) to.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+        if (field == 4) to.tags = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
+        if (field == 5) to.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+        const auto before = to;
+        Require(FT_Outline_Copy_nid_postfix(&from, &to) == FT_Err_Invalid_Outline);
+        Require(Equal(to, before) && *copiedContour == 0);
+        for (int index = 0; index < 4; ++index) Require(copied[index].x == 0 && copied[index].y == 0 && copiedTags[index] == 0);
     }
 }
 
@@ -1356,6 +1479,34 @@ static void CheckTransforms(const std::vector<unsigned char>& font) {
     }
     rejected.xx = std::numeric_limits<std::int64_t>::max();
     rejectedDelta.x = std::numeric_limits<std::int64_t>::min();
+    const GuestMatrix baseline{65536, 16384, -8192, 65536};
+    const GuestVector baselineDelta{64, -128};
+    FT_Matrix baselineNative{static_cast<FT_Fixed>(baseline.xx), static_cast<FT_Fixed>(baseline.xy),
+                                    static_cast<FT_Fixed>(baseline.yx), static_cast<FT_Fixed>(baseline.yy)};
+    FT_Vector baselineTranslation{static_cast<FT_Pos>(baselineDelta.x), static_cast<FT_Pos>(baselineDelta.y)};
+    const auto setBaseline = [&] {
+        FT_Set_Transform_nid_postfix(face, &baseline, &baselineDelta);
+        FT_Set_Transform(host, &baselineNative, &baselineTranslation);
+    };
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, reinterpret_cast<FreeType::GuestMatrix*>(0x10), nullptr);
+    Require(errno == 111);
+    loadUnchanged();
+
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, nullptr, reinterpret_cast<FreeType::GuestVector*>(0x10));
+    Require(errno == 111);
+    loadUnchanged();
+
+    const GuestMatrix different{0, -65536, 65536, 0};
+    setBaseline();
+    errno = 111;
+    FT_Set_Transform_nid_postfix(face, &different, reinterpret_cast<FreeType::GuestVector*>(0x10));
+    Require(errno == 111);
+    loadUnchanged();
+
     FT_Set_Transform_nid_postfix(nullptr, &rejected, &rejectedDelta);
     FT_Set_Transform_nid_postfix(nullptr, nullptr, nullptr);
 
@@ -1425,6 +1576,96 @@ static void APS5_VABI GuestMultipleSizeFaceFinalizer(void* object) {
 static FT_Alloc_Func SizeOriginalAlloc = nullptr;
 static int SizeAllocationsBeforeFailure = 0;
 
+static std::uintptr_t SizeOutputFailurePage = 0;
+static std::size_t SizeOutputFailurePageBytes = 0;
+static unsigned SizeOutputFailureCalls = 0;
+
+static std::size_t SizeOutputPageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long bytes = sysconf(_SC_PAGESIZE);
+    Require(bytes > 0);
+    return static_cast<std::size_t>(bytes);
+#endif
+}
+
+static void ProtectSizeOutputPage(void* page, std::size_t bytes, bool writable) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, bytes, writable ? PAGE_READWRITE : PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, bytes, writable ? PROT_READ | PROT_WRITE : PROT_READ) == 0);
+#endif
+}
+
+static void* AllocateSizeOutputPage(std::size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : page;
+#endif
+}
+
+static void ReleaseSizeOutputPage(void* page, std::size_t bytes) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, bytes) == 0);
+#endif
+}
+
+static void FailSecondSizeOutputCopy(std::uintptr_t address, std::size_t bytes) {
+    if (address != SizeOutputFailurePage || bytes != sizeof(GuestSizeRec*)) return;
+    ++SizeOutputFailureCalls;
+    if (SizeOutputFailureCalls == 2) ProtectSizeOutputPage(reinterpret_cast<void*>(SizeOutputFailurePage), SizeOutputFailurePageBytes, false);
+}
+
+static void CheckSizeOutputCopyRollback(GuestFaceRec* face) {
+    GuestFace* owner = FaceOf(face);
+    Require(owner != nullptr && owner->host != nullptr);
+    Require(FT_Set_Pixel_Sizes_nid_postfix(face, 0, 14) == 0);
+    GuestSizeRec* const activeGuestSize = face->size;
+    FT_Size const activeHostSize = owner->host->size;
+    const std::size_t sizeCount = owner->sizes.size();
+    Require(activeGuestSize != nullptr && activeHostSize != nullptr);
+    Require(OwnsSize(*owner, activeGuestSize));
+
+    const std::size_t pageBytes = SizeOutputPageBytes();
+    void* page = AllocateSizeOutputPage(pageBytes);
+    Require(page != nullptr);
+    auto** output = static_cast<GuestSizeRec**>(page);
+    *output = reinterpret_cast<GuestSizeRec*>(std::uintptr_t{0x1234});
+    SizeOutputFailurePage = reinterpret_cast<std::uintptr_t>(page);
+    SizeOutputFailurePageBytes = pageBytes;
+    SizeOutputFailureCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(FailSecondSizeOutputCopy);
+    const FT_Error error = FT_New_Size_nid_postfix(face, output);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    ProtectSizeOutputPage(page, pageBytes, true);
+    SizeOutputFailurePage = 0;
+    SizeOutputFailurePageBytes = 0;
+
+    Require(error == FT_Err_Invalid_Argument);
+    Require(SizeOutputFailureCalls == 2);
+    Require(*output == nullptr);
+    Require(owner->sizes.size() == sizeCount);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    Require(OwnsSize(*owner, face->size));
+
+    GuestSizeRec* subsequent = nullptr;
+    Require(FT_New_Size_nid_postfix(face, &subsequent) == 0);
+    Require(subsequent != nullptr && owner->sizes.size() == sizeCount + 1);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    Require(FT_Done_Size_nid_postfix(subsequent) == 0);
+    Require(owner->sizes.size() == sizeCount);
+    Require(face->size == activeGuestSize && owner->host->size == activeHostSize);
+    ReleaseSizeOutputPage(page, pageBytes);
+}
+
 static void* SizeFailingAlloc(FT_Memory memory, long bytes) {
     if (SizeAllocationsBeforeFailure-- == 0) return nullptr;
     return SizeOriginalAlloc(memory, bytes);
@@ -1433,7 +1674,13 @@ static void* SizeFailingAlloc(FT_Memory memory, long bytes) {
 static void SizeObjects(const std::vector<unsigned char>& font) {
     Require(FT_New_Size_nid_postfix(nullptr, nullptr) == FT_New_Size(nullptr, nullptr));
     Require(FT_Done_Size_nid_postfix(nullptr) == FT_Done_Size(nullptr));
+    errno = 222;
+    Require(FT_Done_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
+    Require(errno == 222);
     Require(FT_Activate_Size_nid_postfix(nullptr) == FT_Activate_Size(nullptr));
+    errno = 222;
+    Require(FT_Activate_Size_nid_postfix(reinterpret_cast<GuestSizeRec*>(0x10)) == FT_Err_Invalid_Size_Handle);
+    Require(errno == 222);
     GuestSizeRec sentinel{};
     GuestSizeRec* untouched = &sentinel;
     Require(FT_New_Size_nid_postfix(nullptr, &untouched) == FT_Err_Invalid_Face_Handle && untouched == &sentinel);
@@ -1486,7 +1733,11 @@ static void SizeObjects(const std::vector<unsigned char>& font) {
                     SizeMatches(size, original);
                 };
                 if (native->size) remember(face->size, native->size);
+                if (faceIndex == 0 && count == 0 && cleanup == 0) CheckSizeOutputCopyRollback(face);
                 Require(FT_New_Size_nid_postfix(face, nullptr) == FT_New_Size(native, nullptr));
+                errno = 333;
+                Require(FT_New_Size_nid_postfix(face, reinterpret_cast<GuestSizeRec**>(0x10)) == FT_Err_Invalid_Argument);
+                Require(errno == 333);
                 for (int index = 0; index < count; ++index) {
                     GuestSizeRec* before = face->size;
                     FT_Size previous = native->size;
