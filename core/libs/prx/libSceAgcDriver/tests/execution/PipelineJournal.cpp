@@ -1453,6 +1453,26 @@ int CompileOnlyReplayTests() {
         Require(totals.skipped == 1 && afterHeap.journal.replayRejected == beforeHeap.journal.replayRejected,
                 "a heap compute entry the warm device cannot verify was rejected before the warm report counted it");
     }
+    SetEnvironment("APS5_BINDLESS_IMAGES", "1");
+    {
+        AgcDriver::VulkanDevice deferring(CompileOnly{CompileOnly::Warm::Build});
+        if (deferring.BindlessUnsupportedReason().empty()) {
+            using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+            auto bindless = CompileCompute(deferring, ComputeCode(9), AddressWords(compute), 32);
+            bindless.bindlessHeap = true;
+            const auto unrecorded = deferring.BuildRetranslatedCompute(bindless, false, {});
+            Require(unrecorded.outcome == Outcome::Journaled && unrecorded.reason == "the request did not record bindless heap capacities",
+                    "a heap compute request without recorded capacities was not deferred: " + unrecorded.reason);
+            const AgcDriver::Graphics::RecordedHeap smaller{AgcDriver::Graphics::DescriptorHeap::Capacities{1u, 1u, 1u}, {}};
+            const auto mismatched = deferring.BuildRetranslatedCompute(bindless, false, smaller);
+            Require(mismatched.outcome == Outcome::Journaled &&
+                        mismatched.reason.starts_with("the recorded heap holds 1 samplers, 1 sampled images and 1 storage images and this device holds "),
+                    "a heap compute request whose recorded capacities differ from the device's was not deferred: " + mismatched.reason);
+        } else {
+            std::printf("pipeline journal heap capacity deferral skipped: %s\n", deferring.BindlessUnsupportedReason().c_str());
+        }
+    }
+    SetEnvironment("APS5_BINDLESS_IMAGES", "");
     return 0;
 }
 
