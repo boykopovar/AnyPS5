@@ -319,8 +319,11 @@ void testStatEvent() {
     for (std::size_t i = 0; i < expected.size(); ++i) {
         const auto& [path, value, text] = expected[i];
         const auto& property = converted.properties[i];
-        check(property.path == path && property.value == value && property.text == text, "a stat event property has the wrong path, value or text");
+        check(property.path == path && property.value == value && property.text == text && property.scalar == (path != "list"),
+              "a stat event property has the wrong path, value, text or scalar flag");
     }
+    check(converted.properties[5].raw == "x" && converted.properties[8].items == std::vector<std::string>{"1"},
+          "a stat event property lost its raw scalar string or array items");
 }
 
 void testStatPropertyPaths() {
@@ -440,6 +443,8 @@ void testPostingIgnoredEvents() {
 
 int main() {
     try {
+        const NpUniversalDataSystemInitParam init{sizeof(NpUniversalDataSystemInitParam), 0x10000};
+        call(sceNpUniversalDataSystemInitialize(&init), "UDS was not initialized");
         testObjectSetters();
         testNestedValues();
         testEvents();

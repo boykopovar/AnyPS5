@@ -164,6 +164,7 @@
 #include "prx/libSceLibreSsl3/include/Reference.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -191,11 +192,20 @@ bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
     return GuestPtr<T>(destination).CopyOut(value);
 }
 
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
 template <typename T>
 int RetainGuest(T* object, const char* function) {
     std::int32_t* const references = &object->references;
     std::int32_t current{};
-    if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
+    if (!CopyGuestInPreservingErrno(current, references))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(references, sizeof(current));
+    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(current)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return Retain_nid_no_patch(*references);
 }
@@ -216,7 +226,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
         return;
     LibreSsl3Rsa guestRsa{};
     if (!CopyGuestInPreservingErrno(guestRsa, rsa))
-        NotImplemented_nid_no_patch(function);
+        GuestFault_nid_no_patch(function);
     const void* previous[N]{};
     bool written[N]{};
     for (std::size_t i = 0; i < N; ++i) {
@@ -230,7 +240,7 @@ void CopyRsaOutputs(const LibreSsl3Rsa* rsa, const char* function, const char* n
                 if (written[j - 1])
                     CopyGuestOutPreservingErrno(fields[j - 1].first, previous[j - 1]);
             }
-            NotImplemented_nid_no_patch(function);
+            GuestFault_nid_no_patch(function);
         }
         written[i] = hadPrior;
     }
@@ -271,6 +281,14 @@ LibreSsl3EcKey* APS5_VABI EVP_PKEY_get0_EC_KEY_nid_postfix(LibreSsl3EvpPkey* key
         return nullptr;
     }
     return static_cast<LibreSsl3EcKey*>(guestKey.key);
+}
+
+LibreSsl3EcKey* APS5_VABI EVP_PKEY_get1_EC_KEY_nid_disambig1_nid_postfix(LibreSsl3EvpPkey* key) {
+    LibreSsl3EcKey* const ecKey = EVP_PKEY_get0_EC_KEY_nid_postfix(key);
+    if (!ecKey)
+        return nullptr;
+    EC_KEY_up_ref_nid_postfix(ecKey);
+    return ecKey;
 }
 
 int APS5_VABI EC_KEY_up_ref_nid_postfix(LibreSsl3EcKey* key) {

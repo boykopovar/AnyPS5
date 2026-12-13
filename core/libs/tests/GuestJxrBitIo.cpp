@@ -328,6 +328,12 @@ void RunAttachRead(bool writeBuffer, std::size_t position, std::int64_t getPosit
         [](std::byte value) { return value == std::byte{AttachGuardValue}; }), "attach read preserves the trailing guard");
 }
 
+std::int64_t APS5_VABI UnwritableGetPosition(Jxr::Stream* stream, std::size_t* position) {
+    static_cast<void>(stream);
+    *position = 0;
+    return 0;
+}
+
 void RunAttachReadEdges() {
     RunAttachRead(true, std::numeric_limits<std::size_t>::max() - 4095,
         INT64_C(0x123456789abcdef), -INT64_C(0x123456789abcdef), -INT64_C(0x23456789abcdef));
@@ -338,6 +344,20 @@ void RunAttachReadEdges() {
     Jxr::Stream stream{};
     RequireInvalidArgument([&] { attachISRead_nid_postfix(&io, &stream, nullptr); }, "attach read rejects a missing callback");
     RequireInvalidArgument([] { attachISRead_nid_postfix(nullptr, nullptr, nullptr); }, "attach read rejects null state and stream");
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void* page = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+    Require(page != nullptr && page != reinterpret_cast<void*>(-1), "cannot map an unwritable bit state");
+    auto* const unwritable = static_cast<std::uint8_t*>(page) + 64;
+    stream.getPosition = &UnwritableGetPosition;
+    RequireInvalidArgument([&] { attachISRead_nid_postfix(reinterpret_cast<Jxr::BitIo*>(unwritable), &stream, nullptr); }, "attach read rejects an unwritable bit state");
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, 4096);
+#endif
 }
 
 Jxr::BitIo* attachingIo = nullptr;
@@ -602,10 +622,16 @@ void RunEdges() {
     errno = 71;
     RequireInvalidArgument([&] { attachISWrite_nid_postfix(unmappedIo, &okStream); }, "unmapped io in attachISWrite");
     Require(errno == 71, "attachISWrite unmapped io changed errno");
+    errno = 71;
+    RequireInvalidArgument([&] { attachISWrite_nid_postfix(reinterpret_cast<Jxr::BitIo*>(0x10), &okStream); }, "low unmapped io in attachISWrite");
+    Require(errno == 71, "attachISWrite low unmapped io changed errno");
     auto validIo = Attach(ring, 0, 0, 0);
     errno = 71;
     RequireInvalidArgument([&] { attachISWrite_nid_postfix(&validIo, unmappedStream); }, "unmapped stream in attachISWrite");
     Require(errno == 71, "attachISWrite unmapped stream changed errno");
+    errno = 71;
+    RequireInvalidArgument([&] { attachISWrite_nid_postfix(&validIo, reinterpret_cast<Jxr::Stream*>(0x10)); }, "low unmapped stream in attachISWrite");
+    Require(errno == 71, "attachISWrite low unmapped stream changed errno");
     errno = 71;
     RequireInvalidArgument([&] { putBit16z_nid_postfix(unmappedIo, 1, 1); }, "unmapped io in putBit16z");
     Require(errno == 71, "putBit16z unmapped io changed errno");

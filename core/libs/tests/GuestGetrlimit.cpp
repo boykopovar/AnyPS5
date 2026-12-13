@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,14 @@ static void CheckOpenFileLimit() {
     Require(limit.rlim_cur <= perProcess);
     RequireDescriptorsEndAt(limit);
 #endif
+    const GuestResourceLimit initialNoFile = GuestLimit(GUEST_RLIMIT_NOFILE);
+    std::int64_t expectedInitialTableSize = std::min(initialNoFile.rlim_cur, GUEST_OPEN_FILES_PER_PROCESS);
+#ifndef _WIN32
+    expectedInitialTableSize = std::min(expectedInitialTableSize, static_cast<std::int64_t>(::getdtablesize()));
+#endif
+    if (expectedInitialTableSize > std::numeric_limits<int>::max())
+        expectedInitialTableSize = std::numeric_limits<int>::max();
+    Require(getdtablesize_nid_postfix() == static_cast<int>(expectedInitialTableSize));
     Require(setrlimit_nid_postfix(GUEST_RLIMIT_NOFILE, &limit) == 0);
     const std::int64_t normalizedMax = std::min(limit.rlim_max, GUEST_OPEN_FILES_PER_PROCESS);
     const std::int64_t normalizedCur = std::min(limit.rlim_cur, normalizedMax);
@@ -170,8 +179,11 @@ static void LoweredHostLimitIsReported() {
     const rlim_t lowered = rlim_t{1} << 40;
     if (host.rlim_max != RLIM_INFINITY && host.rlim_max < lowered) return;
     host.rlim_cur = lowered;
-    Require(setrlimit(RLIMIT_DATA, &host) == 0);
-    Require(GuestLimit(GUEST_RLIMIT_DATA).rlim_cur == static_cast<std::int64_t>(lowered));
+    while (setrlimit(RLIMIT_DATA, &host) != 0) {
+        Require(errno == EINVAL && host.rlim_cur < rlim_t{1} << 47 && (host.rlim_max == RLIM_INFINITY || host.rlim_cur << 1 <= host.rlim_max));
+        host.rlim_cur <<= 1;
+    }
+    Require(GuestLimit(GUEST_RLIMIT_DATA).rlim_cur == static_cast<std::int64_t>(host.rlim_cur));
 #endif
 }
 #endif
@@ -217,7 +229,7 @@ int main() {
     RequireError(GUEST_RLIMIT_NPROC, nullptr, GUEST_EFAULT);
     const GuestResourceLimit nofile = GuestLimit(GUEST_RLIMIT_NOFILE);
     const int tableSize = getdtablesize_nid_postfix();
-    std::int64_t expectedTableSize = nofile.rlim_cur;
+    std::int64_t expectedTableSize = std::min(nofile.rlim_cur, GUEST_OPEN_FILES_PER_PROCESS);
 #ifndef _WIN32
     expectedTableSize = std::min(expectedTableSize, static_cast<std::int64_t>(::getdtablesize()));
 #endif

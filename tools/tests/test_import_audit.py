@@ -2629,6 +2629,30 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(set(stubs), {stub, guarded})
         self.assertEqual(partial, {guarded})
 
+    def test_guarded_stub_helper_host_branches_do_not_abort_source_classification(self):
+        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(9))
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
+                     "int Count(int value) { return value; }\n"
+                     f"int PollDescriptors(int value) {{\n    if (value < 0) NotImplemented_nid_no_patch(\"poll\");\n{blocks}    return Count(value);\n}}\n"
+                     "int APS5_VABI scePoll(int value) { return PollDescriptors(value); }\n"
+                     "int APS5_VABI sceStub(int value) { Fail(); return value; }\n")
+        stubs, partial = import_audit.source_stub_classes(source)
+        poll, stub = (("libHosts.prx", nid_names.compute_nid(name)) for name in ("scePoll", "sceStub"))
+        self.assertEqual(set(stubs), {poll, stub})
+        self.assertEqual(partial, {poll})
+
+    def test_unmatched_if_in_a_later_helper_overload_still_fails(self):
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "int Count(int value) { return value; }\n"
+                     "int PollDescriptors(int value) {\n    if (value < 0) NotImplemented_nid_no_patch(\"poll\");\n    return Count(value);\n}\n"
+                     "int PollDescriptors(long value) {\n#ifdef HOST_A\n    NotImplemented_nid_no_patch(\"poll\");\n    return Count(value);\n}\n"
+                     "int APS5_VABI scePoll(int value) { return PollDescriptors(value); }\n")
+        with self.assertRaisesRegex(import_audit.AuditError, "#if without a matching #endif"):
+            import_audit.source_stub_classes(source)
+
     def test_relevant_helper_at_the_variant_limit_remains_a_stub(self):
         blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(8))
         source = self.work.source
@@ -3428,6 +3452,27 @@ class ImportAuditTests(unittest.TestCase):
         code, out, err = work.run(registry)
         self.assertEqual((code, err), (0, ""), out)
 
+    def test_macho_absent_weak_library_is_optional_but_present_library_is_traversed(self):
+        work = self.work
+        root = work.libs / "root.prx"
+        image = bytearray(build_macho([], ["@rpath/optional.prx"]))
+        struct.pack_into("<I", image, 32, 0x80000018)
+        root.write_bytes(image)
+        self.assertEqual(import_audit.read_host_imports(root), {"optional.prx"})
+        registry, report = work.root / "game.json", work.root / "audit.json"
+        write_registry(registry, [])
+        code, out, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads(report.read_text())["missing_host_dependencies"], [])
+
+        (work.libs / "optional.prx").write_bytes(build_macho([], ["@rpath/required.prx"]))
+        code, out, err = work.run(registry, "--json", str(report))
+        self.assertEqual((code, err), (1, ""), out)
+        self.assertEqual(json.loads(report.read_text())["missing_host_dependencies"], [
+            {"importer": "optional.prx", "chain": ["optional.prx", "required.prx"]},
+            {"importer": "root.prx", "chain": ["root.prx", "optional.prx", "required.prx"]},
+        ])
+
     def test_pe_host_dependency_can_find_a_converted_pe_module_with_different_case(self):
         work = self.work
         (work.libs / "libSceA.prx").write_bytes(build_pe_with_imports(["LIBSCEIME.PRX"]))
@@ -4018,6 +4063,24 @@ class PureHelperTests(unittest.TestCase):
         self.assertIsNone(import_audit.module_stem(".prx", fold=False))
         self.assertIsNone(import_audit.module_stem("plain.txt", fold=False))
 
+    def test_windows_extended_path_keeps_an_already_extended_path(self):
+        path = "\\\\?\\C:\\x\\out.json"
+        self.assertEqual(import_audit.windows_extended_path(path), path)
+
+    @unittest.skipUnless(os.name == "nt", "Windows extended-length paths")
+    def test_write_json_accepts_an_already_extended_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory).resolve()
+            share = Path("\\\\localhost\\" + local.drive[0] + "$" + str(local)[2:])
+            for base in (local, share):
+                with self.subTest(base=str(base)):
+                    if not base.is_dir():
+                        self.skipTest("administrative share unavailable")
+                    output = import_audit.windows_extended_path(base / "out.json")
+                    import_audit.write_json(Path(output), {"complete": True})
+                    with open(output, encoding="utf-8") as report:
+                        self.assertEqual(json.load(report), {"complete": True})
+
     def test_macho_uleb_decodes_a_multi_byte_value(self):
         data = bytes([0xe5, 0x8e, 0x26, 0x99])
         self.assertEqual(import_audit.macho_uleb(data, 0, len(data), "x"), (624485, 3))
@@ -4321,6 +4384,80 @@ class MachoImportsTests(unittest.TestCase):
 
     def test_image_without_dylib_commands_has_no_imports(self):
         self.assertEqual(import_audit.macho_imports("m", self.image([])), set())
+
+
+class FastScanTests(unittest.TestCase):
+    def test_is_qualified_matches_member_and_scope_prefixes_only(self):
+        cases = [
+            ("obj.call()", 4, True),
+            ("ptr-> call()", 6, True),
+            ("ns::call()", 4, True),
+            ("Box<int> :: call()", 12, True),
+            ("::call()", 2, False),
+            ("return ::call()", 9, False),
+            ("else ::call()", 7, False),
+            ("co_await ::call()", 11, False),
+            ("call()", 0, False),
+        ]
+        for text, pos, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(import_audit._is_qualified(text, pos), expected)
+
+    def test_iter_stub_wrappers_matches_progress_regex_on_multiline_signatures(self):
+        text = (
+            "if (flag) {\n    NotImplemented_nid_no_patch();\n}\n"
+            "int x = 1; static int same_line() {\n    return 0;\n}\n"
+            "static\n[[noreturn]] void multi_line(\n    int a,\n    int b\n) noexcept -> void {\n"
+            "    NotImplemented_nid_no_patch();\n}\n"
+            "int plain_helper(int v) const {\n    return v;\n}\n"
+        )
+        expected = [(m.group(1), m.start(), m.end()) for m in import_audit.progress.STUB_WRAPPER.finditer(text)]
+        actual = [(m.group(1), m.start(), m.end()) for m in import_audit._iter_stub_wrappers(text)]
+        self.assertEqual(actual, expected)
+        self.assertEqual([name for name, _, _ in actual], ["multi_line", "plain_helper"])
+
+    def test_calls_any_unconditionally_respects_blocks_exits_and_lambdas(self):
+        calls = {"stub"}
+        self.assertTrue(import_audit._calls_any_unconditionally("{ auto f = []() { return 1; }; stub(); }", calls))
+        self.assertTrue(import_audit._calls_any_unconditionally("{ { stub(); } }", calls))
+        self.assertFalse(import_audit._calls_any_unconditionally("{ return 0; stub(); }", calls))
+        self.assertFalse(import_audit._calls_any_unconditionally("{ ns::stub(); }", calls))
+        self.assertFalse(import_audit._calls_any_unconditionally("{ if (ok) { stub(); } }", calls))
+
+    def test_library_scan_preserves_test_dir_rules_and_unbalanced_helper_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lib = root / "libSceSample"
+            (lib / "tests").mkdir(parents=True)
+            (lib / "test").mkdir(parents=True)
+            (lib / "src" / "Tests").mkdir(parents=True)
+            (lib / ".cpp").write_text(
+                'APS5_EXPORT("AAAAAAAAAAA", sceDotFile)\n' + STUB_SOURCE.format(name="sceDotFile"),
+                encoding="utf-8",
+            )
+            (lib / "tests" / "ignored.cpp").write_text(
+                'APS5_EXPORT("BBBBBBBBBBB", sceInTests)\n' + DONE_SOURCE.format(name="sceInTests"),
+                encoding="utf-8",
+            )
+            (lib / "test" / "alias_skip.cpp").write_text(
+                'APS5_EXPORT("CCCCCCCCCCC", sceInLowerTest)\n' + DONE_SOURCE.format(name="sceInLowerTest"),
+                encoding="utf-8",
+            )
+            (lib / "src" / "Tests" / "upper_skip.cpp").write_text(
+                'APS5_EXPORT("DDDDDDDDDDD", sceInUpperTests)\n' + DONE_SOURCE.format(name="sceInUpperTests"),
+                encoding="utf-8",
+            )
+            self.assertEqual(import_audit.conditional_stubs(lib), {"sceInLowerTest", "sceInUpperTests"})
+            stubs, partial = import_audit.source_stub_classes(root)
+            self.assertIn(("libSceSample.prx", "AAAAAAAAAAA"), stubs)
+            self.assertEqual(partial, set())
+
+            (lib / "broken_helper.cpp").write_text(
+                "static void helper() {\n#ifdef BROKEN\n    NotImplemented_nid_no_patch();\n}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(import_audit.AuditError, "without a matching #endif"):
+                import_audit.conditional_stubs(lib)
 
 
 if __name__ == "__main__":

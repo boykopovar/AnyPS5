@@ -280,6 +280,45 @@ static void VerifyRepeatedAmprCompletionsAreNotLost() {
     Require(sceKernelAddAmprEvent(0, 3, &udata) == SCE_KERNEL_ERROR_EBADF);
 }
 
+static void VerifyAmprDeleteReportsErrors() {
+    int udata = 0;
+    Require(sceKernelDeleteAmprEvent(0, 1) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelDeleteAmprSystemEvent(0, 1) == SCE_KERNEL_ERROR_EBADF);
+
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "ampr-delete") == SCE_OK);
+    Require(sceKernelDeleteAmprEvent(eq, 1) == SCE_KERNEL_ERROR_ENOENT);
+    Require(sceKernelAddAmprEvent(eq, 1, &udata) == SCE_OK);
+    Require(sceKernelDeleteAmprEvent(eq, 1) == SCE_OK);
+    Require(sceKernelDeleteAmprEvent(eq, 1) == SCE_KERNEL_ERROR_ENOENT);
+
+    Require(sceKernelAddAmprEvent(eq, 2, &udata) == SCE_OK);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+    Require(sceKernelDeleteAmprEvent(eq, 2) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelDeleteAmprSystemEvent(eq, 2) == SCE_KERNEL_ERROR_EBADF);
+
+    for (const KernelEqueue hostile : {static_cast<KernelEqueue>(-1), static_cast<KernelEqueue>(0x100000000LL),
+             static_cast<KernelEqueue>(INT64_MAX)}) {
+        Require(sceKernelDeleteAmprEvent(hostile, 2) == SCE_KERNEL_ERROR_EBADF);
+    }
+}
+
+static void VerifyAmprDeleteLeavesOtherFilters() {
+    int udata = 0;
+    KernelEqueue eq = 0;
+    Require(sceKernelCreateEqueue(&eq, "ampr-filter") == SCE_OK);
+    Require(sceKernelAddUserEvent(eq, 5) == SCE_OK);
+    Require(sceKernelDeleteAmprEvent(eq, 5) == SCE_KERNEL_ERROR_ENOENT);
+    Require(sceKernelTriggerUserEvent(eq, 5, &udata) == SCE_OK);
+    KernelEvent events[2]{};
+    int count = 0;
+    const KernelUseconds poll = 0;
+    Require(sceKernelWaitEqueue(eq, events, 2, &count, &poll) == SCE_OK);
+    Require(count == 1 && sceKernelGetEventFilter(&events[0]) == EVFILT_USER);
+    Require(sceKernelDeleteUserEvent(eq, 5) == SCE_OK);
+    Require(sceKernelDeleteEqueue(eq) == SCE_OK);
+}
+
 static void VerifyUndrainedTriggersStayBounded() {
     KernelEqueue eq = 0;
     Require(sceKernelCreateEqueue(&eq, "pending-bound") == SCE_OK);
@@ -538,9 +577,40 @@ static void VerifyNameLengthBoundary() {
     Require(sceKernelCreateEqueue(&eq, name32) == SCE_KERNEL_ERROR_ENAMETOOLONG && eq == static_cast<KernelEqueue>(-1));
 }
 
+static void VerifyStaleHandleRefusedAfterDescriptorReuse() {
+    KernelEqueue stale = 0;
+    Require(sceKernelCreateEqueue(&stale, "stale") == SCE_OK);
+    Require(sceKernelDeleteEqueue(stale) == SCE_OK);
+
+    KernelEqueue fresh = 0;
+    Require(sceKernelCreateEqueue(&fresh, "recycled") == SCE_OK);
+    Require(fresh != stale);
+    Require(static_cast<std::uint32_t>(fresh) == static_cast<std::uint32_t>(stale));
+
+    KernelEvent events[2]{};
+    int count = 0;
+    int payload = 0;
+    const KernelUseconds poll = 0;
+    Require(sceKernelAddUserEvent(stale, 7) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelTriggerUserEvent(stale, 7, &payload) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelDeleteUserEvent(stale, 7) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelWaitEqueue(stale, events, 2, &count, &poll) == SCE_KERNEL_ERROR_EBADF && count == 0);
+    Require(sceKernelDeleteEqueue(stale) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelAddFileEvent(stale, 0, 0, &payload) == SCE_KERNEL_ERROR_EBADF);
+    Require(sceKernelDeleteFileEvent(stale, 0) == SCE_KERNEL_ERROR_EBADF);
+
+    Require(sceKernelAddUserEvent(fresh, 7) == SCE_OK);
+    Require(sceKernelTriggerUserEvent(fresh, 7, &payload) == SCE_OK);
+    Require(sceKernelWaitEqueue(fresh, events, 2, &count, &poll) == SCE_OK);
+    Require(count == 1 && sceKernelGetEventId(&events[0]) == 7);
+    Require(sceKernelDeleteUserEvent(fresh, 7) == SCE_OK);
+    Require(sceKernelDeleteEqueue(fresh) == SCE_OK);
+}
+
 int main() {
     VerifyInvalidQueueAttributes();
     VerifyFailedWaitClearsCount();
+    VerifyStaleHandleRefusedAfterDescriptorReuse();
     VerifyPeriodicTimer();
     VerifyHRTimerDelete();
     VerifyUserEventReportedOncePerWait();
@@ -548,6 +618,8 @@ int main() {
     VerifyEdgeUserEventReportedOnce();
     VerifyEventWakesEveryWaiter();
     VerifyRepeatedAmprCompletionsAreNotLost();
+    VerifyAmprDeleteReportsErrors();
+    VerifyAmprDeleteLeavesOtherFilters();
     VerifyUndrainedTriggersStayBounded();
     VerifyAddEventTruncatesPending();
     VerifyReportedEventsMoveBehindWaitingOnes();

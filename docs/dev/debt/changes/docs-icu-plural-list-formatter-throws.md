@@ -1,0 +1,9 @@
+# libSceIcu
+
+## change [ICU plural rules exports]
+
+- [ICU plural rules exports](../../../core/libs/prx/libSceIcu/PluralRules.cpp) implement the early returns of ICU 68.2 ([upluralrules.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/upluralrules.cpp): `uplrules_close` 74-78, `uplrules_openForType` 68-72). A null handle returns without action. A failing `UErrorCode` (above zero) returns early with the status untouched; warnings reach the argument checks that precede object use. A null `UErrorCode`, inaccessible guest memory and a non-null handle that `uplrules_openForType` did not return or that is already closed throw `NotImplemented_nid_no_patch`. Unverified on a console. Closes when: those are implemented and compared with the console.
+
+## change [ICU list formatter exports]
+
+- [ICU list formatter exports](../../../core/libs/prx/libSceIcu/ListFormatter.cpp) implement the early returns of ICU 68.2 ([ulistformatter.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/ulistformatter.cpp): `ulistfmt_close` 52-56, `ulistfmt_closeResult` 59-66, `ulistfmt_format` 100-133, `ulistfmt_formatStringsToResult` 134-157, `ulistfmt_openForType` 35-49, `ulistfmt_openResult` 59-66). A close call with a null handle does nothing. A failing `UErrorCode` returns early with the status untouched; warnings reach the argument checks that precede object use. A null `UErrorCode` and an unopened or closed handle throw `NotImplemented_nid_no_patch` and inaccessible guest memory faults, but once their argument checks pass, `ulistfmt_format` and `ulistfmt_formatStringsToResult` throw `std::invalid_argument` for such a handle or a null formatter. Unverified on a console. Closes when: those are implemented and compared with the console.

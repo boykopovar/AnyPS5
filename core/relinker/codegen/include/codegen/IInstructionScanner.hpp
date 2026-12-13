@@ -19,7 +19,7 @@ public:
 
 std::vector<Domain::CodeRange> MergeCodeRanges(std::vector<Domain::CodeRange> ranges);
 
-std::unique_ptr<IInstructionScanner> MakeInstructionScanner(std::function<void(std::uint64_t, std::uint64_t)> progress = {}, std::vector<Domain::CodeRange> unwindRanges = {});
+std::unique_ptr<IInstructionScanner> MakeInstructionScanner(std::function<void(std::uint64_t, std::uint64_t)> progress = {}, std::vector<Domain::CodeRange> unwindRanges = {}, bool tolerantDecode = false);
 
 }
 

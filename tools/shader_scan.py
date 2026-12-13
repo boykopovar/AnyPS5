@@ -356,7 +356,7 @@ def measure_forms(files, isa, decoder=None, translated=None):
 
 UNSUPPORTED = re.compile(r"unsupported|not (?:yet )?(?:implemented|supported)|unimplemented", re.I)
 UNSUPPORTED_TYPES = re.compile(r"^throw\s+(?:\w+::)*(?:UnsupportedInstructionError|\w*Unsupported\w*)\b")
-THROW = re.compile(r"""\bthrow\b(?:[^;"']|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')*;""")
+THROW = re.compile(r"""\bthrow\b(?:(?=((?<!\w)\d(?:'(?=[0-9A-Fa-f])|[\w.])*))\1|(?!(?<!\w)\d)[^;"']|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')*;""")
 
 
 def unsupported_throws(files):

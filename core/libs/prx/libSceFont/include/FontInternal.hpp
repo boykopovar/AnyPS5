@@ -18,12 +18,25 @@
 
 #include "prx/libSceFont/include/FontDriver.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace Font {
 
 template <typename T>
 bool CopyOutGuest(T* destination, const T& value) {
     return GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+}
+
+template <typename T>
+bool OutputWritable(T* destination) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, sizeof(T));
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, sizeof(T));
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 template <typename T>
@@ -111,7 +124,6 @@ FT_Face FallbackFaceForCode(const FontState& state, std::uint32_t code, FT_UInt*
 FT_Face FaceForCode(const FontState& state, std::uint32_t code, FT_UInt* glyphIndex);
 
 bool IsSystemFontSet(std::uint32_t fontSetType);
-std::vector<SystemFontFile> SystemFontCandidates(std::uint32_t fontSetType);
 std::filesystem::path SystemFontDirectory();
 std::optional<SystemFontFile> FindSystemFontFile(std::uint32_t fontSetType);
 std::vector<SystemFontFile> FindSystemFontFallbackFiles(std::uint32_t fontSetType);

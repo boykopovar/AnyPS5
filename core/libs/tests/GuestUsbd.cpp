@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cstddef>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -559,6 +560,28 @@ void CheckTransferFillers() {
     Require(sceUsbdSubmitTransfer(small) == invalidArgument, "a submit above the allocated packet count was accepted");
     Require(Throws([&] { sceUsbdSetIsoPacketLengths(small, 8); }), "setting iso packet lengths above the allocated packet count did not throw");
     sceUsbdFreeTransfer(small);
+    const auto refused = [&](UsbdTransfer* other) {
+        return Throws([&] { sceUsbdFillInterruptTransfer(other, &device, 0x81, data, 8, &MarkDone, &user, 0); })
+            && Throws([&] { sceUsbdFillBulkTransfer(other, &device, 0x02, data, 64, &MarkDone, &user, 500); })
+            && Throws([&] { sceUsbdFillIsoTransfer(other, &device, 0x83, data, 16, 1, &MarkDone, &user, 0); })
+            && Throws([&] { sceUsbdFillControlTransfer(other, &device, control, &MarkDone, &user, 100); })
+            && Throws([&] { sceUsbdControlTransferGetData(other); })
+            && Throws([&] { sceUsbdControlTransferGetSetup(other); })
+            && Throws([&] { sceUsbdSetIsoPacketLengths(other, 8); })
+            && Throws([&] { sceUsbdGetIsoPacketBuffer(other, 0); });
+    };
+    UsbdTransfer stray{};
+    stray.numIsoPackets = 1;
+    Require(refused(&stray), "a transfer sceUsbdAllocTransfer did not return was accepted");
+    Require(stray.deviceHandle == nullptr && stray.buffer == nullptr && stray.length == 0 && stray.type == 0 && stray.isoPacketDescriptors[0].length == 0,
+        "a transfer sceUsbdAllocTransfer did not return was written");
+    auto* freed = sceUsbdAllocTransfer(1);
+    Require(freed != nullptr, "transfer allocation failed");
+    sceUsbdFreeTransfer(freed);
+    Require(refused(freed), "a freed transfer was accepted");
+    Require(refused(nullptr), "a null transfer was accepted");
+    sceUsbdFillBulkTransfer(transfer, &device, 0x02, data, 64, &MarkDone, &user, 500);
+    Require(transfer->type == 2 && transfer->buffer == data && transfer->length == 64, "an allocated transfer was not filled after the refusals");
     sceUsbdFreeTransfer(transfer);
 }
 
@@ -732,7 +755,15 @@ int main(int argc, char** argv) {
     Require(*reinterpret_cast<void**>(transfer + 40) == &user && *reinterpret_cast<std::uint8_t**>(transfer + 48) == buffer, "user data or buffer not filled");
     Require(sceUsbdCancelTransfer(reinterpret_cast<UsbdTransfer*>(transfer)) == static_cast<std::int32_t>(0x80240005), "cancelling an unsubmitted transfer did not report not found");
     Require(sceUsbdSubmitTransfer(nullptr) == invalidArgument, "null transfer submitted");
+    Require(sceUsbdCancelTransfer(nullptr) == invalidArgument, "null transfer cancelled");
     Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transfer)) == invalidArgument, "transfer without a handle submitted");
+    errno = 71;
+    Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(0x10)) == invalidArgument && errno == 71, "an unreadable transfer was submitted");
+    std::uint8_t* const transferTail = page + GuardedPageSize() - offsetof(UsbdTransfer, numIsoPackets);
+    void* const tailHandle = &foreign;
+    std::memset(transferTail, 0, offsetof(UsbdTransfer, numIsoPackets));
+    std::memcpy(transferTail + offsetof(UsbdTransfer, deviceHandle), &tailHandle, sizeof(tailHandle));
+    Require(sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transferTail)) == invalidArgument && errno == 71, "a transfer running into a guard page was submitted");
     sceUsbdFillInterruptTransfer(reinterpret_cast<UsbdTransfer*>(transfer), &foreign, 0x81, buffer, 8, reinterpret_cast<UsbdTransferCallback>(&Require), &user, 250);
 
     Require(Throws([&] { sceUsbdSubmitTransfer(reinterpret_cast<UsbdTransfer*>(transfer)); }), "submitting on a handle that was never opened did not throw");

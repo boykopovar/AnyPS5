@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/Api.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,6 +80,40 @@ public:
 
 private:
     void* data = nullptr;
+    std::size_t bytes = 0;
+};
+
+class FencedPage {
+public:
+    FencedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        data = static_cast<unsigned char*>(VirtualAlloc(nullptr, bytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(data != nullptr, "fenced page allocation failed");
+        DWORD previous{};
+        Require(VirtualProtect(data + bytes, bytes, PAGE_NOACCESS, &previous) != 0, "fence protection failed");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "page size query failed");
+        bytes = static_cast<std::size_t>(page);
+        void* mapped = mmap(nullptr, bytes * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "fenced page allocation failed");
+        data = static_cast<unsigned char*>(mapped);
+        Require(mprotect(data + bytes, bytes, PROT_NONE) == 0, "fence protection failed");
+#endif
+    }
+
+    ~FencedPage() {
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes * 2);
+#endif
+    }
+
+    unsigned char* data = nullptr;
     std::size_t bytes = 0;
 };
 
@@ -255,6 +290,60 @@ void CheckAlpnProtos() {
     Require(threw, "null SSL");
 }
 
+void CheckQuic() {
+    Guarded<LibreSsl3Ssl> guarded;
+    std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.quicMethod = nullptr;
+    guarded.object.quicTransportParams = nullptr;
+    guarded.object.quicTransportParamsLength = 0;
+    Require(SSL_is_quic_nid_postfix(&guarded.object) == 0, "SSL without a QUIC method");
+    const int method = 0;
+    guarded.object.quicMethod = &method;
+    Require(SSL_is_quic_nid_postfix(&guarded.object) == 1, "SSL with a QUIC method");
+    const auto start = Bytes(guarded);
+    const auto offset = offsetof(Guarded<LibreSsl3Ssl>, object) + 280;
+    const auto Stored = [&](const std::uint8_t* params, std::uint64_t length) {
+        auto expected = start;
+        const auto* pointer = guarded.object.quicTransportParams;
+        std::memcpy(expected.data() + offset, &pointer, sizeof(pointer));
+        std::memcpy(expected.data() + offset + 8, &length, sizeof(length));
+        return Same(guarded, expected) && guarded.object.quicTransportParamsLength == length && pointer != nullptr &&
+               pointer != params && (length == 0 || std::memcmp(pointer, params, length) == 0);
+    };
+    const std::uint8_t first[] = {0x01, 0x04, 0x80, 0x00, 0x75, 0x30};
+    Require(SSL_set_quic_transport_params_nid_postfix(&guarded.object, first, sizeof(first)) == 1, "parameters");
+    Require(Stored(first, sizeof(first)), "parameters not copied to offsets 280 and 288");
+    const std::uint8_t second[] = {0x04, 0x01, 0x10};
+    Require(SSL_set_quic_transport_params_nid_postfix(&guarded.object, second, sizeof(second)) == 1, "replacement");
+    Require(Stored(second, sizeof(second)), "replacement not copied");
+    Require(SSL_set_quic_transport_params_nid_postfix(&guarded.object, nullptr, 0) == 1, "empty parameters");
+    Require(Stored(nullptr, 0), "empty parameters not stored as a zero-length allocation");
+    Require(SSL_set_quic_transport_params_nid_postfix(&guarded.object, first, sizeof(first)) == 1, "parameters again");
+    const auto before = Bytes(guarded);
+    bool threw = false;
+    try {
+        SSL_set_quic_transport_params_nid_postfix(&guarded.object, nullptr, 1);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw && Same(guarded, before), "null parameters with a length");
+    threw = false;
+    try {
+        SSL_set_quic_transport_params_nid_postfix(nullptr, first, sizeof(first));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "null SSL for SSL_set_quic_transport_params");
+    threw = false;
+    try {
+        SSL_is_quic_nid_postfix(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "null SSL for SSL_is_quic");
+    free_nid_postfix(guarded.object.quicTransportParams);
+}
+
 struct Versions {
     std::uint16_t minTls;
     std::uint16_t maxTls;
@@ -362,6 +451,50 @@ void CheckContextTimeout() {
     Require(SSL_CTX_set_timeout_nid_postfix(nullptr, 300) == 0, "null context");
 }
 
+void CheckContextVerifyMode() {
+    Guarded<LibreSsl3SslCtx> guarded;
+    std::memset(&guarded, 0x5A, sizeof(guarded));
+    guarded.object.method = TLS_method_nid_postfix();
+    for (const std::int32_t mode : {0, 1, 3, 0x13, -1, std::numeric_limits<std::int32_t>::max(),
+                                    std::numeric_limits<std::int32_t>::min()}) {
+        guarded.object.verifyMode = mode;
+        auto expected = Bytes(guarded);
+        Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(&guarded.object) == mode, "verify mode");
+        Require(Same(guarded, expected), "verify mode getter changed the context");
+    }
+    bool thrown = false;
+    try {
+        SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(nullptr);
+    } catch (const std::invalid_argument&) {
+        thrown = true;
+    }
+    Require(thrown, "null context throws");
+}
+
+void CheckParentContextVerifyMode() {
+    auto* context = static_cast<LibreSslCtx*>(SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix()));
+    Require(context != nullptr, "parent context");
+    auto* child = reinterpret_cast<LibreSsl3SslCtx*>(context);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 0, "parent context starts without verification");
+    SSL_CTX_set_verify_nid_postfix(context, 1, nullptr);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 1, "parent context verify mode");
+    SSL_CTX_set_verify_nid_postfix(context, 3, nullptr);
+    Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == 3, "parent context verify mode changed");
+    SSL_CTX_free_nid_postfix(context);
+}
+
+void CheckForeignMethodContextVerifyMode() {
+    LibreSslCtx parent{};
+    parent.method = TLS_client_method_nid_postfix();
+    std::memset(parent.sidCtx, 0x5A, sizeof(parent.sidCtx));
+    auto* child = reinterpret_cast<LibreSsl3SslCtx*>(&parent);
+    for (const int mode : {0, 1, 3, 0x13, -1, std::numeric_limits<int>::max(), std::numeric_limits<int>::min()}) {
+        parent.verifyMode = mode;
+        Require(SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(child) == mode, "foreign method context verify mode");
+        Require(SSL_CTX_get_verify_mode_nid_postfix(&parent) == mode, "module and parent getters agree");
+    }
+}
+
 void CheckContextQuicMethod() {
     const LibreSsl3SslMethod tls{0, 0, 0x0303, 0x0301, 0x0304};
     const LibreSsl3SslMethod dtls{1, 0, 0xfefd, 0x0302, 0x0303};
@@ -423,6 +556,17 @@ void CheckClientRandom() {
             Require(out[index] == (index < copied ? stateBytes[40 + index] : 0xEE), "client random bytes or untouched tail");
     }
     Require(std::memcmp(&state, stateBytes.data(), sizeof(state)) == 0, "SSL3 state unchanged");
+    FencedPage fenced;
+    unsigned char* const fencedOut = fenced.data + fenced.bytes - 32;
+    const std::size_t hugeLimits[] = {33, fenced.bytes, std::numeric_limits<std::size_t>::max() / 2,
+                                      std::numeric_limits<std::size_t>::max()};
+    for (std::size_t limit : hugeLimits) {
+        std::memset(fenced.data, 0xEE, fenced.bytes);
+        Require(SSL_get_client_random_nid_postfix(&ssl, fencedOut, limit) == 32, "huge limit copies the 32-byte random");
+        Require(std::memcmp(fencedOut, stateBytes.data() + 40, 32) == 0, "huge limit client random bytes");
+        Require(std::all_of(fenced.data, fencedOut, [](unsigned char value) { return value == 0xEE; }),
+                "huge limit wrote before the output");
+    }
     ssl.s3 = nullptr;
     std::array<unsigned char, 4> out{};
     Require(SSL_get_client_random_nid_postfix(&ssl, out.data(), 0) == 0, "an empty copy does not read SSL3 state");
@@ -531,6 +675,111 @@ void CheckKeylogCallback() {
     Require(threw, "null context");
 }
 
+void CheckGuestPointers() {
+    const auto* unmappedSsl = reinterpret_cast<LibreSsl3Ssl*>(0x10);
+    auto* unmappedContext = reinterpret_cast<LibreSsl3SslCtx*>(0x10);
+    const auto* unmappedBytes = reinterpret_cast<std::uint8_t*>(0x10);
+    const std::uint8_t one[] = {2, 'h', '2'};
+    const LibreSsl3SslMethod tls{0, 0, 0x0304, 0x0301, 0x0304};
+    const int quic = 1;
+
+    Rejects([&] { SSL_set_info_callback_nid_postfix(const_cast<LibreSsl3Ssl*>(unmappedSsl), InfoLine); },
+            "info callback on an unmapped SSL");
+    Rejects([&] { SSL_set_alpn_protos_nid_postfix(const_cast<LibreSsl3Ssl*>(unmappedSsl), one, sizeof(one)); },
+            "ALPN on an unmapped SSL");
+    Rejects([&] { SSL_get_version_nid_postfix(unmappedSsl); }, "version of an unmapped SSL");
+    Rejects([&] { SSL_get_client_random_nid_postfix(unmappedSsl, std::array<unsigned char, 32>{}.data(), 32); },
+            "client random of an unmapped SSL");
+    Rejects([&] { SSL_CTX_set_min_proto_version_nid_postfix(unmappedContext, 0x0303); }, "minimum on an unmapped context");
+    Rejects([&] { SSL_CTX_set_max_proto_version_nid_postfix(unmappedContext, 0x0303); }, "maximum on an unmapped context");
+    Rejects([&] { SSL_CTX_set_timeout_nid_postfix(unmappedContext, 300); }, "timeout on an unmapped context");
+    Rejects([&] { SSL_CTX_set_quic_method_nid_postfix(unmappedContext, &quic); }, "QUIC method on an unmapped context");
+    Rejects([&] { SSL_CTX_set_keylog_callback_nid_postfix(unmappedContext, KeylogLine); }, "keylog on an unmapped context");
+
+    LibreSsl3SslCtx context;
+    std::memset(&context, 0x5A, sizeof(context));
+    context.method = reinterpret_cast<const LibreSsl3SslMethod*>(0x10);
+    std::array<unsigned char, sizeof(context)> contextBytes;
+    std::memcpy(contextBytes.data(), &context, sizeof(context));
+    Rejects([&] { SSL_CTX_set_min_proto_version_nid_postfix(&context, 0x0303); }, "minimum with an unmapped method");
+    Rejects([&] { SSL_CTX_set_max_proto_version_nid_postfix(&context, 0x0303); }, "maximum with an unmapped method");
+    Rejects([&] { SSL_CTX_set_quic_method_nid_postfix(&context, &quic); }, "QUIC method with an unmapped method");
+    Require(std::memcmp(&context, contextBytes.data(), sizeof(context)) == 0, "rejected context call changed the context");
+
+    std::memset(&context, 0x5A, sizeof(context));
+    context.method = &tls;
+    context.minTlsVersion = 0x0301;
+    context.maxTlsVersion = 0x0304;
+    context.minProtoVersion = 0;
+    context.maxProtoVersion = 0;
+    context.quicMethod = nullptr;
+    {
+        ReadOnlyPage page;
+        LibreSsl3SslCtx* readOnly = page.Set(context);
+        page.Protect();
+        Rejects([&] { SSL_CTX_set_min_proto_version_nid_postfix(readOnly, 0x0303); }, "minimum on a read-only context");
+        Rejects([&] { SSL_CTX_set_max_proto_version_nid_postfix(readOnly, 0x0303); }, "maximum on a read-only context");
+        Rejects([&] { SSL_CTX_set_timeout_nid_postfix(readOnly, 300); }, "timeout on a read-only context");
+        Rejects([&] { SSL_CTX_set_quic_method_nid_postfix(readOnly, &quic); }, "QUIC method on a read-only context");
+        Rejects([&] { SSL_CTX_set_keylog_callback_nid_postfix(readOnly, KeylogLine); }, "keylog on a read-only context");
+        Require(std::memcmp(readOnly, &context, sizeof(context)) == 0, "rejected call changed a read-only context");
+        Require(SSL_CTX_set_min_proto_version_nid_postfix(readOnly, 0x0305) == 0, "refused minimum needs no write");
+    }
+
+    LibreSsl3Ssl ssl;
+    std::memset(&ssl, 0x5A, sizeof(ssl));
+    ssl.alpnClientProtoList = nullptr;
+    ssl.alpnClientProtoListLength = 0;
+    ssl.s3 = reinterpret_cast<LibreSsl3Ssl3State*>(0x10);
+    std::array<unsigned char, sizeof(ssl)> sslBytes;
+    std::memcpy(sslBytes.data(), &ssl, sizeof(ssl));
+    std::array<unsigned char, 32> out;
+    out.fill(0xEE);
+    Rejects([&] { SSL_get_client_random_nid_postfix(&ssl, out.data(), out.size()); }, "client random with unmapped SSL3 state");
+    Require(std::all_of(out.begin(), out.end(), [](unsigned char value) { return value == 0xEE; }), "rejected random wrote output");
+    Rejects([&] { SSL_set_alpn_protos_nid_postfix(&ssl, unmappedBytes, 3); }, "unmapped ALPN list");
+    Require(std::memcmp(&ssl, sslBytes.data(), sizeof(ssl)) == 0, "rejected SSL call changed the SSL");
+
+    LibreSsl3Ssl3State state{};
+    std::memset(state.clientRandom, 0x77, sizeof(state.clientRandom));
+    ssl.s3 = &state;
+    Rejects([&] { SSL_get_client_random_nid_postfix(&ssl, reinterpret_cast<unsigned char*>(0x10), 32); },
+            "client random into unmapped output");
+    {
+        ReadOnlyPage page;
+        auto* readOnlyOut = page.Set(out);
+        page.Protect();
+        Rejects([&] { SSL_get_client_random_nid_postfix(&ssl, readOnlyOut->data(), 32); }, "client random into read-only output");
+        Require(*readOnlyOut == out, "rejected random changed read-only output");
+    }
+    {
+        ReadOnlyPage page;
+        LibreSsl3Ssl* readOnly = page.Set(ssl);
+        page.Protect();
+        Rejects([&] { SSL_set_info_callback_nid_postfix(readOnly, InfoLine); }, "info callback on a read-only SSL");
+        Rejects([&] { SSL_set_alpn_protos_nid_postfix(readOnly, one, sizeof(one)); }, "ALPN on a read-only SSL");
+        Require(std::memcmp(readOnly, &ssl, sizeof(ssl)) == 0, "rejected SSL call changed a read-only SSL");
+    }
+
+    FencedPage fenced;
+    std::memset(fenced.data, 1, fenced.bytes);
+    const auto pageLength = static_cast<std::uint32_t>(fenced.bytes);
+    for (std::uint32_t length : {pageLength + 1, pageLength * 3, std::numeric_limits<std::uint32_t>::max()}) {
+        std::array<unsigned char, sizeof(ssl)> before;
+        std::memcpy(before.data(), &ssl, sizeof(ssl));
+        Rejects([&] { SSL_set_alpn_protos_nid_postfix(&ssl, fenced.data, length); }, "ALPN list running into a fence");
+        Require(std::memcmp(&ssl, before.data(), sizeof(ssl)) == 0, "rejected oversized ALPN changed the SSL");
+    }
+    fenced.data[fenced.bytes - 2] = 0;
+    Require(SSL_set_alpn_protos_nid_postfix(&ssl, fenced.data, std::numeric_limits<std::uint32_t>::max()) == 1,
+            "malformed oversized ALPN is refused before the fence");
+    fenced.data[fenced.bytes - 2] = 1;
+    Require(SSL_set_alpn_protos_nid_postfix(&ssl, fenced.data, pageLength) == 0, "ALPN list ending at a fence");
+    Require(ssl.alpnClientProtoListLength == pageLength && std::memcmp(ssl.alpnClientProtoList, fenced.data, pageLength) == 0,
+            "ALPN list ending at a fence copied");
+    Require(SSL_set_alpn_protos_nid_postfix(&ssl, nullptr, 0) == 0, "ALPN list cleared");
+}
+
 } // namespace
 
 extern "C" void* APS5_VABI libreSsl3NewContext_nid_no_patch(const void* method);
@@ -563,14 +812,19 @@ int main() {
     CheckVersionName();
     CheckInfoCallback();
     CheckAlpnProtos();
+    CheckQuic();
     CheckVersionBounds();
     CheckClientRandom();
     CheckContextTimeout();
+    CheckContextVerifyMode();
+    CheckParentContextVerifyMode();
+    CheckForeignMethodContextVerifyMode();
     CheckContextQuicMethod();
     CheckContextConstruction();
     CheckRetain<LibreSsl3X509>(X509_up_ref_nid_postfix, 28);
     CheckTlsMethod();
     CheckX509Version();
     CheckKeylogCallback();
+    CheckGuestPointers();
     return 0;
 }

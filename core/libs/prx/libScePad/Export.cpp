@@ -44,7 +44,8 @@ constexpr int PAD_ERROR_UNKNOWN_USER = static_cast<int>(0x809b0081);
 constexpr int PAD_ERROR_INVALID_USER_ID = static_cast<int>(0x809b0001);
 constexpr int PAD_ERROR_INVALID_PORT_INDEX = static_cast<int>(0x809b0003);
 constexpr int PAD_ERROR_NOT_PERMITTED = static_cast<int>(0x80920101);
-constexpr int PAD_USER_ID_INVALID = -1;
+constexpr int PAD_ERROR_INVALID_BUFFER_LENGTH = static_cast<int>(0x80920102);
+constexpr int PAD_ERROR_INVALID_REPORT_ID = static_cast<int>(0x80920104);
 
 std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_opened{};
 std::array<std::atomic_bool, PAD_MAX_CONTROLLERS> g_everOpened{};
@@ -60,6 +61,7 @@ bool SpecialHandle(int handle) {
 }
 
 int SpecialHandleOf(int userId) {
+    if (userId <= 0) return PAD_ERROR_DEVICE_NO_HANDLE;
     for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
         if (g_specialUsers[slot] == userId) return PAD_SPECIAL_HANDLE + slot;
     }
@@ -118,6 +120,17 @@ int OpenPortType(int handle) {
     if (RemoteHandle(handle)) return PAD_PORT_TYPE_REMOTE;
     const int port = PortOf(handle);
     return port >= 0 && g_opened[port] ? PAD_PORT_TYPE_STANDARD : -1;
+}
+
+constexpr std::uint64_t PAD_REPORT_MAX_SIZE = 0x40;
+constexpr std::uint8_t PAD_REPORT_ID_FIRST = 0x30;
+constexpr std::uint8_t PAD_REPORT_ID_LAST = 0x4f;
+
+int ReportStatus(int handle, std::uint8_t reportId, const void* data, std::uint64_t size) {
+    if (data == nullptr) return PAD_ERROR_INVALID_ARG;
+    if (size > PAD_REPORT_MAX_SIZE) return PAD_ERROR_INVALID_BUFFER_LENGTH;
+    if (reportId < PAD_REPORT_ID_FIRST || reportId > PAD_REPORT_ID_LAST) return PAD_ERROR_INVALID_REPORT_ID;
+    return KnownHandle(handle) || RemoteHandle(handle) ? PAD_ERROR_NOT_PERMITTED : PAD_OK;
 }
 
 int PortForUser(int userId, int type, int index) {
@@ -368,10 +381,11 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
  const bool unknownType = type == 3 || type == 4;
  const bool knownType = type == PAD_PORT_TYPE_STANDARD || type == PAD_PORT_TYPE_SPECIAL || SystemRemote(userId, type);
  if (!unknownType && !knownType) return PAD_ERROR_INVALID_ARG;
- if (userId == PAD_USER_ID_INVALID) return PAD_ERROR_INVALID_USER_ID;
+ if (userId < 0) return PAD_ERROR_INVALID_USER_ID;
  if (unknownType) return PAD_ERROR_INVALID_ARG;
  if (index != 0) return PAD_ERROR_INVALID_PORT_INDEX;
  if (type == PAD_PORT_TYPE_SPECIAL) {
+  if (userId <= 0) return PAD_ERROR_DEVICE_NO_HANDLE;
   if (SpecialHandleOf(userId) != PAD_ERROR_DEVICE_NO_HANDLE) return PAD_ERROR_ALREADY_OPENED;
   for (int slot = 0; slot < PAD_SPECIAL_HANDLE_COUNT; ++slot) {
    int free = 0;
@@ -387,9 +401,9 @@ int APS5_VABI scePadOpen_nid_postfix(int userId, int type, int index, const void
  if (port < 0) {
   return PAD_ERROR_INVALID_ARG;
  }
- g_opened[port] = true;
+ const bool alreadyOpened = g_opened[port].exchange(true);
  g_everOpened[port] = true;
- return PAD_HANDLE_BASE + port;
+ return alreadyOpened ? PAD_ERROR_ALREADY_OPENED : PAD_HANDLE_BASE + port;
 }
 
 int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) {
@@ -400,13 +414,22 @@ int APS5_VABI scePadOpenExt(int userId, int type, int index, const void* param) 
  return PAD_ERROR_DEVICE_NOT_CONNECTED;
 }
 
-int APS5_VABI scePadReadExt(std::int32_t handle, PadDataExtended* data, std::int32_t count) { NotImplemented_nid_no_patch(__func__); return 0; }
+int APS5_VABI scePadReadExt(std::int32_t handle, PadDataExtended* data, std::int32_t count) {
+ if (data == nullptr || count < 1 || count > 64) return PAD_ERROR_INVALID_ARG;
+ return KnownHandle(handle) || RemoteHandle(handle) ? PAD_ERROR_NOT_PERMITTED : PAD_ERROR_INVALID_HANDLE;
+}
 
-int APS5_VABI scePadGetFeatureReport(std::int32_t handle, std::uint8_t reportId, void* data, std::size_t size) { NotImplemented_nid_no_patch(__func__); return 0; }
+int APS5_VABI scePadGetFeatureReport(std::int32_t handle, std::uint8_t reportId, void* data, std::size_t size) {
+ return ReportStatus(handle, reportId, data, size);
+}
 
-int APS5_VABI scePadSetFeatureReport(std::int32_t handle, std::uint8_t reportId, const void* data, std::size_t size) { NotImplemented_nid_no_patch(__func__); return 0; }
+int APS5_VABI scePadSetFeatureReport(std::int32_t handle, std::uint8_t reportId, const void* data, std::size_t size) {
+ return ReportStatus(handle, reportId, data, size);
+}
 
-int APS5_VABI scePadOutputReport(std::int32_t handle, std::uint8_t reportId, const void* data, std::uint64_t size) { NotImplemented_nid_no_patch(__func__); return 0; }
+int APS5_VABI scePadOutputReport(std::int32_t handle, std::uint8_t reportId, const void* data, std::uint64_t size) {
+ return ReportStatus(handle, reportId, data, size);
+}
 
 int APS5_VABI scePadRead_nid_postfix(int handle, PadData* data, int num) {
  if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;

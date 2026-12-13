@@ -18,6 +18,7 @@ ELF = b"\x7fELF" + b"\0" * 12 + b"\x18\xfe" + b"\0" * 46
 EXECUTABLE = b"\x7fELF" + b"\0" * 12 + b"\x10\xfe" + b"\0" * 46
 PAYLOAD = b"\x7fELF" + b"\0" * 12 + b"\x03\x00" + b"\0" * 46
 REFUSAL = "FAIL: Forbidden syscall instruction at code offset 0x52c7; it is a ps5-payload-dev SDK syscall stub"
+NO_ENTRY_REFUSAL = "FAIL: Code analysis: no code entry points"
 
 
 def fake_unwrap(source, destination, verbose=False):
@@ -159,6 +160,27 @@ class AuditDumpTests(unittest.TestCase):
                                     "skipped eboot.bin.esbak: not a shared module (ELF type 0xfe10)",
                                     "staged eboot.bin and 1 modules"])
 
+    def test_a_self_found_by_its_header_that_cannot_be_unwrapped_is_skipped_with_a_message(self):
+        self.module("eboot.bin.esbak", SELF[:8])
+        self.module("sce_module/libc.prx")
+        source = self.root / "source"
+        messages = []
+
+        def unwrap(source_path, destination, verbose=False):
+            if Path(source_path).name == "eboot.bin.esbak":
+                raise unwrap_self.Refused("file is smaller than the SELF header area")
+            return fake_unwrap(source_path, destination, verbose)
+
+        with mock.patch.object(unwrap_self, "unwrap", side_effect=unwrap):
+            directories, extra = audit_dump.prepare(self.dump, source, log=messages.append)
+        self.assertFalse((source / "eboot.bin.esbak").exists())
+        self.assertTrue((source / "sce_module" / "libc.prx").is_file())
+        self.assertEqual(directories, [source / "sce_module"])
+        self.assertEqual(extra, [])
+        self.assertEqual(messages, ["skipped eboot.bin.esbak: not a shared module "
+                                    "(file is smaller than the SELF header area)",
+                                    "staged eboot.bin and 1 modules"])
+
     def test_an_executable_with_a_module_suffix_still_reaches_the_relinker(self):
         self.module("sce_module/odd.prx", EXECUTABLE)
         source = self.root / "source"
@@ -225,6 +247,19 @@ class AuditDumpTests(unittest.TestCase):
                 code, _ = self.run_main(self.dump, "--relinker", self.relinker, "--libs", "libs", *arguments)
                 self.assertEqual(code, 2)
                 self.assertEqual(list(convert.call_args.args[5]), expected)
+
+    def test_to_intel_reaches_the_relinker_only_when_given(self):
+        for extra, expected in (((), []), (("--to-intel",), ["--to-intel"])):
+            with self.subTest(extra=extra):
+                with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run, \
+                        mock.patch.object(audit_dump.import_audit, "main") as audit:
+                    code, _ = self.run_main(self.dump, "--relinker", self.relinker, "--libs", "libs", "--windows", *extra,
+                                            "--work", self.root / "work")
+                self.assertEqual(code, 2)
+                audit.assert_not_called()
+                command = run.call_args.args[0]
+                self.assertEqual(command[1:3 + len(expected)], ["--registry", "--windows", *expected])
+                self.assertEqual(command.count("--to-intel"), len(expected))
 
     def run_main(self, *arguments):
         errors = io.StringIO()
@@ -375,6 +410,29 @@ class AuditDumpTests(unittest.TestCase):
         self.assertEqual(len(commands), 1)
         self.assertIn("Forbidden syscall instruction at code offset 0x1a0: syscall number 20", errors)
         self.assertTrue((work / "source" / "lapy.elf").is_file())
+        audit.assert_not_called()
+
+    def test_a_file_found_by_its_header_with_no_code_entry_points_is_skipped(self):
+        self.module("sce_module/libc.prx")
+        self.module("disc-helper.elf", PAYLOAD)
+        work = self.root / "work"
+        code, commands, audit, printed, errors = self.run_refusing(work, "disc-helper.elf", NO_ENTRY_REFUSAL)
+        self.assertEqual(code, 0)
+        self.assertEqual(errors, "")
+        self.assertEqual(len(commands), 2)
+        self.assertNotIn("--module-dir", commands[1])
+        self.assertFalse((work / "source" / "disc-helper.elf").exists())
+        self.assertIn("skipped disc-helper.elf: Code analysis: no code entry points", printed)
+        self.assertEqual(audit.call_args.args[0][2:], ["--libs", "libs", "--modules", str(work / "source" / "sce_module")])
+
+    def test_a_module_with_a_module_suffix_and_no_code_entry_points_still_fails(self):
+        self.module("sce_module/odd.prx", PAYLOAD)
+        work = self.root / "work"
+        code, commands, audit, printed, errors = self.run_refusing(work, "sce_module/odd.prx", NO_ENTRY_REFUSAL)
+        self.assertEqual(code, 2)
+        self.assertEqual(len(commands), 1)
+        self.assertIn("Code analysis: no code entry points", errors)
+        self.assertTrue((work / "source" / "sce_module" / "odd.prx").is_file())
         audit.assert_not_called()
 
     def test_the_modules_beside_eboot_are_audited_without_the_executable(self):
