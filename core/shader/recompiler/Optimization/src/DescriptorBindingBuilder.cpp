@@ -445,11 +445,15 @@ const char* BufferFieldsRejection(const BufferResource& buffer, const BufferFiel
 
 std::uint32_t DirectImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool nullImageModes) {
     if (!nullImageModes || !ResourceMaterializer::NullImageDescriptor(image, descriptor)) return ResourceMaterializer::RuntimeImageMode(image, descriptor, modes);
+    std::uint32_t mode = 0u;
     try {
-        return ResourceMaterializer::TryRuntimeImageMode(image, descriptor, modes, true).mode.value_or(0u);
+        mode = ResourceMaterializer::TryRuntimeImageMode(image, descriptor, modes, true).mode.value_or(0u);
     } catch (const std::exception&) {
         return 0u;
     }
+    const auto& selected = modes[mode];
+    const bool descriptorState = (selected.emulatedCompare & EmulatedCompare::Enabled) != 0u || selected.conversionFormat != IrBufferFormat::Invalid || selected.packedFormat != IrBufferFormat::Invalid || selected.constantSwizzle;
+    return descriptorState ? 0u : mode;
 }
 
 }

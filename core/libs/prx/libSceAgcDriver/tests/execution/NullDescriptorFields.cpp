@@ -242,12 +242,22 @@ void SampleImages(AgcDriver::VulkanDevice& device, const Setting& setting, std::
     const auto bound = RunImage(device, code, target, Image(texels, Type2D, ImageFormat32Float), minimum, prefix + "min-reduction sample of a bound 32_FLOAT T#");
     const auto zero = RunImage(device, code, target, {}, minimum, prefix + "min-reduction sample of a zero T#");
     const auto formatless = RunImage(device, code, target, Image(0u, Type2D, 0u), minimum, prefix + "min-reduction sample of a T# with address 0 and no format");
+    RequireNullReads(formatless, zero, prefix + "min-reduction sample of a T# with address 0 and no format");
     const auto uintNull = RunImage(device, code, target, Image(0u, Type2D, ImageFormat32UInt), minimum, prefix + "min-reduction sample of a 32_UINT T# with address 0");
     RequireNullReads(uintNull, zero, prefix + "min-reduction sample of a 32_UINT T# with address 0");
     Require(uintNull.SameModule(formatless), prefix + "a 32_UINT T# with address 0, whose point-sampled mode a filtering min-reduction S# cannot take, did not fall back to mode 0");
     const auto floatNull = RunImage(device, code, target, Image(0u, Type2D, ImageFormat32Float), minimum, prefix + "min-reduction sample of a 32_FLOAT T# with address 0");
     RequireNullReads(floatNull, zero, prefix + "min-reduction sample of a 32_FLOAT T# with address 0");
     Require(floatNull.SameModule(bound), prefix + "a 32_FLOAT T# with address 0 took another module than the bound 32_FLOAT T#");
+    const auto ones = [](std::array<std::uint32_t, 8> words) {
+        words[3] = (words[3] & ~0xfffu) | 0x249u;
+        return words;
+    };
+    const auto formatlessOnes = RunImage(device, code, target, ones(Image(0u, Type2D, 0u)), minimum, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
+    RequireNullReads(formatlessOnes, zero, prefix + "min-reduction sample of a T# with address 0, no format and DST_SEL 1 for every component");
+    const auto constantNull = RunImage(device, code, target, ones(Image(0u, Type2D, ImageFormat32Float)), minimum, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
+    RequireNullReads(constantNull, zero, prefix + "min-reduction sample of a 32_FLOAT T# with address 0 and DST_SEL 1 for every component");
+    Require(constantNull.SameModule(formatlessOnes), prefix + "a 32_FLOAT T# with address 0 and DST_SEL 1 for every component, whose bound mode returns the constants, did not keep mode 0");
 }
 
 struct Module {
