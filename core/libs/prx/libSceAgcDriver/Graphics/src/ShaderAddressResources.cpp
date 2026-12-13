@@ -291,6 +291,8 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         guestMemory.AcquireRegistered();
         if (!bdaReadOnly) guestMemory.AllowAddressStores();
+        static const bool noShadowOverlay = std::getenv("APS5_NO_BDA_SHADOW_OVERLAY") != nullptr;
+        if (!noShadowOverlay && context.bufferDeviceAddress) guestMemory.AllowShadowOverlay();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
