@@ -1,6 +1,7 @@
 #include "prx/libkernel/Pthread/include/Atfork.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libc/include/GuestErrno.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <cerrno>
@@ -148,6 +149,89 @@ static void CheckPthreadSemUnreadableEfault() {
     Require(scePthreadSemDestroy(&sem) == 0);
 }
 
+static void* APS5_VABI WaitOnAffinityGate(void* arg) {
+    auto* release = static_cast<PthreadSem*>(arg);
+    Require(scePthreadSemWait(release) == 0);
+    return nullptr;
+}
+
+static void CheckPthreadAttrGetExplicitAffinity() {
+    constexpr int LevelCpuset = 2;
+    constexpr int WhichProcess = 2;
+    constexpr int GuestEdeadlk = 11;
+
+    KernelCpumask initialCpuset = 0;
+    Require(cpuset_getaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(initialCpuset), &initialCpuset) == 0);
+
+    const KernelCpumask cpu0 = 0x1;
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(cpu0), &cpu0) == 0);
+
+    PthreadAttr attr = nullptr;
+    Require(scePthreadAttrInit(&attr) == 0);
+    Require(scePthreadAttrGet(scePthreadSelf(), &attr) == 0);
+    KernelCpumask attrMask = 0;
+    Require(scePthreadAttrGetaffinity(&attr, &attrMask) == 0 && attrMask == cpu0);
+
+    const KernelCpumask cpu1 = 0x2;
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(cpu1), &cpu1) == 0);
+
+    PthreadSem nonExplicitRelease = nullptr;
+    Require(scePthreadSemInit(&nonExplicitRelease, 0, 0, nullptr) == 0);
+    Pthread nonExplicitChild = nullptr;
+    Require(scePthreadCreate(&nonExplicitChild, &attr, WaitOnAffinityGate, &nonExplicitRelease, nullptr) == 0);
+    Require(scePthreadAttrDestroy(&attr) == 0);
+
+    KernelCpumask childMask = 0;
+    Require(scePthreadGetaffinity(nonExplicitChild, &childMask) == 0 && childMask == cpu1);
+
+    const KernelCpumask cpu2 = 0x4;
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(cpu2), &cpu2) == 0);
+    Require(scePthreadGetaffinity(nonExplicitChild, &childMask) == 0 && childMask == cpu2);
+
+    Require(scePthreadSemPost(&nonExplicitRelease) == 0);
+    Require(scePthreadJoin(nonExplicitChild, nullptr) == 0);
+    Require(scePthreadSemDestroy(&nonExplicitRelease) == 0);
+
+    PthreadSem explicitSourceRelease = nullptr;
+    Require(scePthreadSemInit(&explicitSourceRelease, 0, 0, nullptr) == 0);
+    Pthread explicitSource = nullptr;
+    Require(scePthreadCreate(&explicitSource, nullptr, WaitOnAffinityGate, &explicitSourceRelease, nullptr) == 0);
+    Require(scePthreadSetaffinity(explicitSource, cpu2) == 0);
+
+    PthreadAttr explicitAttr = nullptr;
+    Require(scePthreadAttrInit(&explicitAttr) == 0);
+    Require(scePthreadAttrGet(explicitSource, &explicitAttr) == 0);
+    KernelCpumask explicitAttrMask = 0;
+    Require(scePthreadAttrGetaffinity(&explicitAttr, &explicitAttrMask) == 0 && explicitAttrMask == cpu2);
+
+    Require(scePthreadSemPost(&explicitSourceRelease) == 0);
+    Require(scePthreadJoin(explicitSource, nullptr) == 0);
+    Require(scePthreadSemDestroy(&explicitSourceRelease) == 0);
+
+    PthreadSem explicitChildRelease = nullptr;
+    Require(scePthreadSemInit(&explicitChildRelease, 0, 0, nullptr) == 0);
+    Pthread explicitChild = nullptr;
+    Require(scePthreadCreate(&explicitChild, &explicitAttr, WaitOnAffinityGate, &explicitChildRelease, nullptr) == 0);
+    Require(scePthreadAttrDestroy(&explicitAttr) == 0);
+    Require(scePthreadGetaffinity(explicitChild, &childMask) == 0 && childMask == cpu2);
+
+    const KernelCpumask expandedCpuset = 0xC;
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(expandedCpuset), &expandedCpuset) == 0);
+    Require(scePthreadGetaffinity(explicitChild, &childMask) == 0 && childMask == cpu2);
+
+    KernelCpumask mainMask = 0;
+    Require(scePthreadGetaffinity(scePthreadSelf(), &mainMask) == 0 && mainMask == expandedCpuset);
+
+    const KernelCpumask cpu3 = 0x8;
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(cpu3), &cpu3) == -1 && *__error_nid_postfix() == GuestEdeadlk);
+
+    Require(scePthreadSemPost(&explicitChildRelease) == 0);
+    Require(scePthreadJoin(explicitChild, nullptr) == 0);
+    Require(scePthreadSemDestroy(&explicitChildRelease) == 0);
+
+    Require(cpuset_setaffinity_nid_postfix(LevelCpuset, WhichProcess, -1, sizeof(initialCpuset), &initialCpuset) == 0);
+}
+
 int main() {
     Require(PthreadAtforkHandlers_nid_no_patch().empty());
     Require(pthread_atfork_nid_postfix(Prepare, Parent, Child) == 0);
@@ -177,5 +261,6 @@ int main() {
     Require(calls == 0);
 
     CheckPthreadSemUnreadableEfault();
+    CheckPthreadAttrGetExplicitAffinity();
     return 0;
 }
