@@ -104,6 +104,23 @@ class PadInputTests(unittest.TestCase):
                     self.path.write_bytes(command.ljust(length, b" "))
                     self.assertEqual(self.queue(1000, "down"), [expected, 64, 300])
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes require POSIX")
+    def test_controller_writers_reject_a_named_pipe_without_opening_it_for_writes(self):
+        os.mkfifo(self.path)
+        timeline = self.root / "timeline.json"
+        timeline.write_text('{"version":1,"events":[{"at_ms":0,"hold_ms":10,"buttons":["cross"]}]}', encoding="utf-8")
+        tools = Path(pad_input.__file__).parent
+        commands = (
+            [tools / "pad_input.py", self.path, "cross"],
+            [tools / "pad_timeline.py", timeline, self.path],
+        )
+        for script, *arguments in commands:
+            with self.subTest(script=script.name):
+                result = subprocess.run([sys.executable, script, *arguments], capture_output=True, text=True, timeout=2)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("command file must be a regular file", result.stderr)
+                self.assertTrue(stat.S_ISFIFO(self.path.stat().st_mode))
+
     def test_timeline_command_is_advanced_after_clock_reset(self):
         self.path.write_text("APS5_PAD_TIMELINE 1 2000 1\n0 100 16384\n", encoding="utf-8")
         self.assertEqual(self.queue(1000, "down"), [2001, 64, 300])
@@ -412,7 +429,7 @@ class PadInputTests(unittest.TestCase):
     def test_unreadable_command_file_is_not_replaced(self):
         original = "7 16384 300\n"
         self.path.write_text(original, encoding="utf-8")
-        with mock.patch.object(Path, "open", side_effect=PermissionError("denied")), \
+        with mock.patch.object(pad_input.os, "open", side_effect=PermissionError("denied")), \
                 self.assertRaises(PermissionError):
             self.queue(1000, "cross")
         self.assertEqual(self.path.read_text(encoding="utf-8"), original)

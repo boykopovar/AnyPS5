@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [ASN.1 value mutation and octet-string lifetime]
+
+- [ASN.1 value mutation and octet-string lifetime](../../../core/libs/prx/libSceLibreSsl3/src/Asn1Values.cpp) - console layouts, validation order and allocator/error equivalence are unverified. `ASN1_STRING_set`, `ASN1_INTEGER_set`, `ASN1_OCTET_STRING_cmp` and `ASN1_OCTET_STRING_free` follow the LP64 contracts of [LibreSSL 4.0.0](https://github.com/libressl/openbsd/tree/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/asn1) with the 24-byte `Asn1String` and application heap; integers use one eight-byte allocation, not LibreSSL's CBB chain. Unequal compared lengths, negative ones included, return their difference before any data is read. A null object that upstream dereferences, equal negative compared lengths, negative owned-data lengths, comparison arithmetic overflow and string input overlapping the owned data or its terminator byte that replacement releases throw instead of invoking undefined behavior. Closes when: compared with the console.

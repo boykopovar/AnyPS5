@@ -88,6 +88,25 @@ class Tests(unittest.TestCase):
         self.assertEqual(data["entries"], [{"nid": "6OkOa1SOKuY", "name": "sceAmprUnknown00",
                                             "computed_nid": "6OkOa1SOKuY", "matches": True}])
 
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        path = self.root / "db"
+        path.write_text("6OkOa1SOKuY sceAmprUnknown00\nAAAAAAAAAAA sceAmprUnknown00\n", encoding="utf-8")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen([sys.executable, str(TOOLS / SCRIPT), str(path)], stdout=write_fd,
+                                       stderr=subprocess.PIPE)
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

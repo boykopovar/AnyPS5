@@ -27,7 +27,7 @@ void visitWrittenBuffers(const ShaderRecompiler::RecompileResult& compiled, TVis
             const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 4, 4);
             const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
             const auto base = descriptor.Base48();
-            const auto size = descriptor.GetSize();
+            const auto size = descriptor.Type() == 3u ? static_cast<std::uint64_t>(descriptor.NumRecords()) : descriptor.GetSize();
             if (base == 0 || size == 0) continue;
             visit(element, base, base + size, element < binding.bufferAtomic.size() && binding.bufferAtomic[element]);
         }
@@ -128,7 +128,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
     }
     const auto addColor = [&](const Graphics::ColorTarget& color) {
         if (exact && color.bytes != 0) {
-            const auto slices = static_cast<std::uint64_t>(std::max<std::uint32_t>(color.depth, 1));
+            const auto slices = static_cast<std::uint64_t>(std::max({color.depth, color.layers, 1u}));
             const auto bytes = static_cast<std::uint64_t>(color.bytes) * slices;
             add(color.address, bytes);
             add(color.dccAddress, (bytes + 255) / 256);
@@ -139,7 +139,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> DrawWriteRanges(const Graph
         const auto base = color.surfaceAddress != 0 ? std::min(color.surfaceAddress, color.address) : color.address;
         if (base != 0) ranges.emplace_back(base, color.address + 2 * bytes + Slack);
         add(color.dccAddress, bytes / 16 + Slack);
-        add(color.cmaskAddress, static_cast<std::uint64_t>(color.cmaskBytes) * std::max<std::uint32_t>(color.depth, 1));
+        add(color.cmaskAddress, static_cast<std::uint64_t>(color.cmaskBytes) * std::max({color.depth, color.layers, 1u}));
     };
     if (graphics.hasColorTarget) addColor(graphics.color);
     for (const auto& color : graphics.colors) addColor(color);

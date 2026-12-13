@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
@@ -111,15 +112,31 @@ void NoGraphicsPipelineBuiltUnderTheGpuMutex(bool inlineDraws) {
     if (inlineDraws) Require(locked[0] == 0 && locked[3] == 0 && locked[4] == 0, "a first-visit inline draw built its vertex input (" + std::to_string(locked[0]) + ") or fragment output (" + std::to_string(locked[3]) + ") pipeline library or linked its pipeline (" + std::to_string(locked[4]) + ") while the GPU mutex was held");
 }
 
+void LibrariesQueuedAhead(bool ahead) {
+    AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto visits = AgcDriver::VulkanDevice::GraphicsLibraryVisitCounts();
+    const auto counted = std::to_string(visits.queued) + " first visits queued from the worker, " + std::to_string(visits.builtAhead) + " built ahead and " + std::to_string(visits.takenOver) + " taken over by the draw-commit thread";
+    if (ahead) Require(visits.queued != 0 && visits.builtAhead + visits.takenOver == visits.queued, "pipelined first-visit draws: " + counted + "; the worker must queue each first visit, and each queued one must be built ahead or taken over");
+    else Require(visits.queued == 0, "APS5_NO_LIBRARIES_AHEAD=1: " + counted + "; the worker must queue none");
+    std::cout << counted << '\n';
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        const bool ahead = argc > 1 && std::string(argv[1]) == "--ahead";
+        const bool notAhead = argc > 1 && std::string(argv[1]) == "--not-ahead";
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if ((ahead || notAhead) && !device->GraphicsPipelineLibraries()) {
+                std::cout << "skipped, the device builds no graphics pipeline libraries\n";
+                return VulkanTestSkipped;
+            }
         }
         NoGraphicsPipelineBuiltUnderTheGpuMutex(argc > 1 && std::string_view(argv[1]) == "inline");
+        if (ahead || notAhead) LibrariesQueuedAhead(ahead);
         AgcDriverShutdown_nid_postfix();
         std::cout << "graphics pipeline lock checks passed\n";
         return 0;
