@@ -216,27 +216,30 @@ void ReleaseGuestUnicodeString(GuestUnicodeString& str, const char* caller) {
     if (refs == 0) uprv_free_nid_postfix(refCount);
 }
 
-void APS5_VABI GuestStringCompleteDestructor(void* self) {
+void DestroyGuestUnicodeString(void* self, const char* caller) {
     if (!self) return;
-    auto str = Load<GuestUnicodeString>(self, __func__);
-    ReleaseGuestUnicodeString(str, __func__);
+    auto str = Load<GuestUnicodeString>(self, caller);
+    ReleaseGuestUnicodeString(str, caller);
     SetField<std::int16_t>(str, FlagsOffset, UsingStackBuffer);
     SetField<char16_t*>(str, ArrayOffset, nullptr);
     SetField<std::int32_t>(str, CapacityOffset, 0);
-    Store(self, str, __func__);
+    Store(self, str, caller);
 }
 
-void APS5_VABI GuestStringDeletingDestructor(void* self) {
-    if (!self) return;
-    GuestStringCompleteDestructor(self);
-    uprv_free_nid_postfix(self);
-}
-
-const Vtable<3>& UnicodeStringTable() {
-    static const Vtable<3> table{
+const Vtable<11>& UnicodeStringTable() {
+    static const Vtable<11> table{
         0, nullptr,
-        {At(&GuestStringCompleteDestructor), At(&GuestStringDeletingDestructor),
-         At(&_ZNK6icu_6813UnicodeString17getDynamicClassIDEv_nid_postfix)}};
+        {At(&_ZN6icu_6813UnicodeStringD1Ev_nid_postfix),
+         At(&_ZN6icu_6813UnicodeStringD0Ev_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString17getDynamicClassIDEv_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString14extractBetweenEiiRS0__nid_postfix),
+         At(&_ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix),
+         At(&_ZN6icu_6813UnicodeString4copyEiii_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString11hasMetaDataEv_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString5cloneEv_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix),
+         At(&_ZNK6icu_6813UnicodeString11getChar32AtEi_nid_postfix)}};
     return table;
 }
 
@@ -588,7 +591,7 @@ bool PopulateGuestHashtable(UHashtableObject* tableObj, const std::vector<icu::U
         GuestUnicodeString* key = NewGuestUnicodeString(entry, caller);
         GuestUnicodeString* value = key ? NewGuestUnicodeString(entry, caller) : nullptr;
         if (!key || !value) {
-            if (key) GuestStringDeletingDestructor(key);
+            if (key) _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(key);
             status = static_cast<std::int32_t>(U_MEMORY_ALLOCATION_ERROR);
             return false;
         }
@@ -596,7 +599,7 @@ bool PopulateGuestHashtable(UHashtableObject* tableObj, const std::vector<icu::U
         const HostWriteScope write(hash, sizeof(*hash), caller);
         uhash_put_nid_postfix(hash, key, value, &putStatus);
         if (putStatus > 0) {
-            if (!hasValueDeleter) GuestStringDeletingDestructor(value);
+            if (!hasValueDeleter) _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(value);
             status = putStatus;
             return false;
         }
@@ -755,6 +758,20 @@ void DestroyCanonicalIterator(void* self, const char* caller) {
 }
 
 extern "C" {
+
+void APS5_VABI _ZN6icu_6813UnicodeStringD2Ev_nid_postfix(void* self) {
+    DestroyGuestUnicodeString(self, __func__);
+}
+
+void APS5_VABI _ZN6icu_6813UnicodeStringD1Ev_nid_postfix(void* self) {
+    DestroyGuestUnicodeString(self, __func__);
+}
+
+void APS5_VABI _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(void* self) {
+    if (!self) return;
+    DestroyGuestUnicodeString(self, __func__);
+    uprv_free_nid_postfix(self);
+}
 
 void APS5_VABI _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* source,
                                                                                            std::int32_t* status) {

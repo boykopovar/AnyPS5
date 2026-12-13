@@ -4,6 +4,9 @@
 #include <cstdint>
 
 extern "C" {
+void APS5_VABI _ZN6icu_6813UnicodeStringD2Ev_nid_postfix(void* self);
+void APS5_VABI _ZN6icu_6813UnicodeStringD1Ev_nid_postfix(void* self);
+void APS5_VABI _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(void* self);
 void APS5_VABI _ZN6icu_6817CanonicalIteratorC1ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* source, std::int32_t* status);
 void APS5_VABI _ZN6icu_6817CanonicalIteratorC2ERKNS_13UnicodeStringER10UErrorCode_nid_postfix(void* self, const void* source, std::int32_t* status);
 void APS5_VABI _ZN6icu_6817CanonicalIteratorD2Ev_nid_postfix(void* self);

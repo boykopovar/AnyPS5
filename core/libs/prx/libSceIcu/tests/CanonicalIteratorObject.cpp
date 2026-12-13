@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/ClassIds.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/HashtableObject.hpp"
+#include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "unicode/unistr.h"
 #include <algorithm>
@@ -191,11 +192,57 @@ int main() {
     Expect(status == Success, "setSource succeeds on long heap UnicodeString");
     GuestUnicodeStringStorage longSrcOut{};
     _ZN6icu_6817CanonicalIterator9getSourceEv_nid_postfix(&longSrcOut, &iter);
+    const void* const* strVtable = nullptr;
+    std::memcpy(&strVtable, longSrcOut.raw, sizeof(strVtable));
+    Expect(strVtable != nullptr, "returned UnicodeString has non-null vtable");
+    Expect(strVtable[0] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeStringD1Ev_nid_postfix), "vtable[0] is UnicodeString D1");
+    Expect(strVtable[1] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeStringD0Ev_nid_postfix), "vtable[1] is UnicodeString D0");
+    Expect(strVtable[2] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString17getDynamicClassIDEv_nid_postfix),
+           "vtable[2] is UnicodeString getDynamicClassID");
+    Expect(strVtable[3] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString14extractBetweenEiiRS0__nid_postfix),
+           "vtable[3] is UnicodeString extractBetween");
+    Expect(strVtable[4] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeString20handleReplaceBetweenEiiRKS0__nid_postfix),
+           "vtable[4] is UnicodeString handleReplaceBetween");
+    Expect(strVtable[5] == reinterpret_cast<const void*>(&_ZN6icu_6813UnicodeString4copyEiii_nid_postfix),
+           "vtable[5] is UnicodeString copy");
+    Expect(strVtable[6] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString11hasMetaDataEv_nid_postfix),
+           "vtable[6] is UnicodeString hasMetaData");
+    Expect(strVtable[7] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString5cloneEv_nid_postfix),
+           "vtable[7] is UnicodeString clone");
+    Expect(strVtable[8] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix),
+           "vtable[8] is UnicodeString getLength");
+    Expect(strVtable[9] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString9getCharAtEi_nid_postfix),
+           "vtable[9] is UnicodeString getCharAt");
+    Expect(strVtable[10] == reinterpret_cast<const void*>(&_ZNK6icu_6813UnicodeString11getChar32AtEi_nid_postfix),
+           "vtable[10] is UnicodeString getChar32At");
     std::int16_t longFlags = 0;
     std::memcpy(&longFlags, longSrcOut.raw + FlagsOffset, sizeof(longFlags));
     Expect((longFlags & RefCounted) != 0, "long source string uses RefCounted buffer");
     Expect(DecodeGuestString(longSrcOut, bogus) == std::u16string(40, u'x') + u"e\u0301", "long NFD source preserved");
-    DestroyGuestString(longSrcOut);
+    _ZN6icu_6813UnicodeStringD1Ev_nid_postfix(&longSrcOut);
+    std::memcpy(&longFlags, longSrcOut.raw + FlagsOffset, sizeof(longFlags));
+    Expect(longFlags == UsingStackBuffer, "D1 resets long string to empty stack buffer");
+
+    GuestUnicodeStringStorage longNextD2{};
+    _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(&longNextD2, &iter);
+    std::memcpy(&longFlags, longNextD2.raw + FlagsOffset, sizeof(longFlags));
+    Expect((longFlags & RefCounted) != 0, "long next() string uses RefCounted buffer");
+    Expect(DecodeGuestString(longNextD2, bogus).size() > 27, "long next() result exceeds 27 units");
+    _ZN6icu_6813UnicodeStringD2Ev_nid_postfix(&longNextD2);
+
+    auto* heapLongNext = static_cast<GuestUnicodeStringStorage*>(uprv_malloc_nid_postfix(sizeof(GuestUnicodeStringStorage)));
+    Expect(heapLongNext != nullptr, "heap allocate long next() UnicodeString");
+    _ZN6icu_6817CanonicalIterator4nextEv_nid_postfix(heapLongNext, &iter);
+    Expect(DecodeGuestString(*heapLongNext, bogus).size() > 27, "heap next() result exceeds 27 units");
+    const void* const* heapStrVtable = nullptr;
+    std::memcpy(&heapStrVtable, heapLongNext->raw, sizeof(heapStrVtable));
+    reinterpret_cast<VtableDtor>(const_cast<void*>(heapStrVtable[1]))(heapLongNext);
+
+    _ZN6icu_6813UnicodeStringD2Ev_nid_postfix(nullptr);
+    _ZN6icu_6813UnicodeStringD1Ev_nid_postfix(nullptr);
+    _ZN6icu_6813UnicodeStringD0Ev_nid_postfix(nullptr);
+
+    _ZN6icu_6817CanonicalIterator5resetEv_nid_postfix(&iter);
     const std::set<std::u16string> longResults = DrainIterator(iter);
     Expect(longResults == std::set<std::u16string>{
                std::u16string(40, u'x') + u"\u00E9",
