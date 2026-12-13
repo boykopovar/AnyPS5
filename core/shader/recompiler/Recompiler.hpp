@@ -989,7 +989,7 @@ struct ShaderInvocation {
     std::vector<std::vector<std::pair<std::uint64_t, std::uint64_t>>> imageTableReadRanges;
     std::uint64_t imageTableShader = 0;
     std::uint32_t imageTableFaults = 0;
-    std::vector<BindlessImageAbi::TableRegistration> bindlessTables;
+    BindlessImageAbi::TableRegistrations bindlessTables;
 };
 
 // What a Vulkan pipeline built from a result depends on besides the fixed-function state and the
