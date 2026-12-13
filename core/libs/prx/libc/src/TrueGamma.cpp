@@ -252,12 +252,22 @@ struct TrueGammaOps {
     }
 
     APS5_TG_INLINE double TruncNoExc(double x) {
-        return std::trunc(x);
+        if constexpr (UseHwFma) {
+            return std::trunc(x);
+        } else {
+            double integer = 0.0;
+            std::modf(x, &integer);
+            return integer;
+        }
     }
 
     APS5_TG_INLINE bool IsEvenInteger(double integer) {
-        const double half = integer * 0.5;
-        return std::trunc(half) == half;
+        if constexpr (UseHwFma) {
+            const double half = integer * 0.5;
+            return std::trunc(half) == half;
+        } else {
+            return std::fmod(integer, 2.0) == 0.0;
+        }
     }
 
     APS5_TG_INLINE Parts LogParts(double x) {
