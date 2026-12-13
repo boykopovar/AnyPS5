@@ -246,7 +246,7 @@ void TestCreate() {
     Require(streamFunctions->createStream(&stream) == 0 && stream != nullptr);
     Require(stream->initializeFromFilename == nullptr && stream->release == nullptr && stream->file == nullptr);
     Require(PKFree_nid_postfix(reinterpret_cast<void**>(&stream)) == 0 && stream == nullptr);
-    Require(PKCreateFactory_Release_nid_postfix(&streamFactory) == 0 && streamFactory == nullptr);
+    Require(streamFunctions->release(&streamFunctions) == 0 && streamFunctions == nullptr);
 
     failCalloc = true;
     Jxr::ImageEncode* failedEncoder = reinterpret_cast<Jxr::ImageEncode*>(1);
