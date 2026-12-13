@@ -1,4 +1,6 @@
 #include "prx/libSceLibcInternal/include/RuntimeInternals.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "GuardedBuffer.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -28,6 +30,24 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "wide tables: %s\n", message);
     std::abort();
+}
+
+using Lookup = std::uint64_t (APS5_VABI *)(const char*);
+static_assert(std::is_same_v<decltype(&wctype_nid_disambig1_nid_postfix), Lookup>);
+static_assert(std::is_same_v<decltype(&wctrans_nid_disambig1_nid_postfix), Lookup>);
+static_assert(std::is_same_v<decltype(&iswctype_nid_disambig1_nid_postfix), int (APS5_VABI *)(std::uint32_t, std::uint64_t)>);
+static_assert(std::is_same_v<decltype(&towctrans_nid_disambig1_nid_postfix), std::uint32_t (APS5_VABI *)(std::uint32_t, std::uint64_t)>);
+
+void CheckPropertyLookup(Lookup lookup, const char* token, std::uint64_t descriptor, const char* unknown) {
+    Require(lookup(nullptr) == 0 && lookup(unknown) == 0, "null and unrecognized property names have no descriptor");
+
+    GuardedBuffer pages;
+    const std::size_t bytes = std::strlen(token) + 1;
+    auto* name = pages.At<char>(bytes);
+    std::memcpy(name, token, bytes);
+    Require(lookup(name) == descriptor, "the longest valid property is accepted at a page boundary");
+    name[bytes - 1] = '!';
+    Require(lookup(name) == 0, "an unterminated property is rejected at a page boundary");
 }
 
 template<std::size_t N>
@@ -83,6 +103,21 @@ void CheckClassification() {
         {0, 0, 9, 15, 21, 24, 27, 30, 33, 45, 51, 54, 63, 69});
     std::array<std::uint16_t, 69> original{};
     std::memcpy(original.data(), table[0].data, sizeof(original));
+    CheckPropertyLookup(wctype_nid_disambig1_nid_postfix, "xdigit", 11, "ALPHA");
+    std::array<std::uint64_t, 12> descriptors{};
+    for (std::size_t i = 0; i < descriptors.size(); ++i) {
+        const auto* name = static_cast<const char*>(table[i + 1].data);
+        descriptors[i] = wctype_nid_disambig1_nid_postfix(name);
+        Require(descriptors[i] == i + 1, "wctype returns the enumerated class descriptor");
+    }
+    const auto alphaMask = wctype_nid_postfix("alpha");
+    Require(alphaMask != descriptors[1] && iswctype_nid_postfix('A', alphaMask) != 0 &&
+            iswctype_nid_disambig1_nid_postfix('A', alphaMask) == 0, "bundled libc uses a different class descriptor");
+    Require(wctype_nid_postfix("rune") != 0 && wctype_nid_disambig1_nid_postfix("rune") == 0,
+            "the legacy table excludes FreeBSD-only properties");
+    Require(iswctype_nid_disambig1_nid_postfix('A', 0) == 0 && iswctype_nid_disambig1_nid_postfix('A', 13) == 0 &&
+            iswctype_nid_disambig1_nid_postfix('A', 0x100000002ull) == 0, "invalid descriptors do not classify letters");
+
     for (std::uint32_t c = 0; c <= 0xffff; ++c) {
         const bool upper = c >= 'A' && c <= 'Z';
         const bool lower = c >= 'a' && c <= 'z';
@@ -93,11 +128,18 @@ void CheckClassification() {
             c >= ' ' && c <= '~', graph && !upper && !lower && !digit, c == ' ' || (c >= '\t' && c <= '\r'),
             upper, digit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'), c == ' ' || c == '\t',
         };
-        for (std::size_t i = 0; i < expected.size(); ++i)
+        for (std::size_t i = 0; i < expected.size(); ++i) {
             Require(Classify(table.data(), i + 1, c) == static_cast<int>(expected[i]), "classification matches C-locale rules across the BMP");
+            Require(iswctype_nid_disambig1_nid_postfix(c, descriptors[i]) == static_cast<int>(expected[i]),
+                    "iswctype matches C-locale rules across the BMP");
+        }
     }
-    for (auto c : {0x10000u, 0x10ffffu, 0x110000u, 0x80000000u, std::numeric_limits<std::uint32_t>::max()})
-        for (std::size_t i = 1; i <= 12; ++i) Require(Classify(table.data(), i, c) == 0, "out-of-range values are unclassified");
+    for (auto c : {0x10000u, 0x10041u, 0x10ffffu, 0x110000u, 0x80000000u, std::numeric_limits<std::uint32_t>::max()}) {
+        for (auto descriptor : descriptors) {
+            Require(Classify(table.data(), descriptor, c) == 0, "out-of-range values are unclassified");
+            Require(iswctype_nid_disambig1_nid_postfix(c, descriptor) == 0, "iswctype does not truncate wide characters");
+        }
+    }
     Require(std::memcmp(original.data(), table[0].data, sizeof(original)) == 0, "classification range data is unchanged");
     Require(std::memcmp(table.data(), _Getpwctytab_nid_postfix(), sizeof(table)) == 0, "classification table is unchanged");
     std::puts("wide tables: all 12 classes match across 65536 code units and out-of-range values");
@@ -108,15 +150,26 @@ void CheckTranslation() {
         {nullptr, "tolower", "toupper", nullptr}, {0, 0, 3, 6});
     std::array<std::uint16_t, 6> original{};
     std::memcpy(original.data(), table[0].data, sizeof(original));
+    CheckPropertyLookup(wctrans_nid_disambig1_nid_postfix, "tolower", 1, "TOLOWER");
+    const auto lowerDescriptor = wctrans_nid_disambig1_nid_postfix("tolower");
+    const auto upperDescriptor = wctrans_nid_disambig1_nid_postfix("toupper");
+    Require(lowerDescriptor == 1 && upperDescriptor == 2, "wctrans returns the measured case descriptors");
+    Require(towctrans_nid_disambig1_nid_postfix('a', 0) == 'a' && towctrans_nid_disambig1_nid_postfix('a', 3) == 'a' &&
+            towctrans_nid_disambig1_nid_postfix('a', 0x100000002ull) == 'a', "invalid descriptors do not translate letters");
+
     for (std::uint32_t c = 0; c <= 0xffff; ++c) {
         const auto lower = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
         const auto upper = c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c;
         Require(Transform(table.data(), 1, c) == lower, "lowercase conversion matches across the BMP");
         Require(Transform(table.data(), 2, c) == upper, "uppercase conversion matches across the BMP");
+        Require(towctrans_nid_disambig1_nid_postfix(c, lowerDescriptor) == lower, "towctrans lowercase matches across the BMP");
+        Require(towctrans_nid_disambig1_nid_postfix(c, upperDescriptor) == upper, "towctrans uppercase matches across the BMP");
     }
-    for (auto c : {0x10000u, 0x10ffffu, 0x110000u, 0x80000000u, std::numeric_limits<std::uint32_t>::max()}) {
+    for (auto c : {0x10000u, 0x10041u, 0x10061u, 0x10ffffu, 0x110000u, 0x80000000u, std::numeric_limits<std::uint32_t>::max()}) {
         Require(Transform(table.data(), 1, c) == c, "lowercase conversion leaves out-of-range values unchanged");
         Require(Transform(table.data(), 2, c) == c, "uppercase conversion leaves out-of-range values unchanged");
+        Require(towctrans_nid_disambig1_nid_postfix(c, lowerDescriptor) == c &&
+                towctrans_nid_disambig1_nid_postfix(c, upperDescriptor) == c, "towctrans does not truncate wide characters");
     }
     Require(std::memcmp(original.data(), table[0].data, sizeof(original)) == 0, "translation range data is unchanged");
     Require(std::memcmp(table.data(), _Getpwctrtab_nid_postfix(), sizeof(table)) == 0, "translation table is unchanged");
