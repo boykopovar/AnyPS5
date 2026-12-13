@@ -100,6 +100,12 @@ std::uint32_t* SetSpan(CommandBuffer* buf, const char* str, std::uint32_t length
     return Emit(buf, SetMarkerTag, str, length, color, tagFlags, function);
 }
 
+std::uint32_t* PushNop(CommandBuffer* buf, const char* str, const char* function) {
+    Agc::Command::Require(buf != nullptr, function, "null command buffer");
+    const char* text = str ? str : "";
+    return EmitNop(buf, false, text, TextLength(text, function), function);
+}
+
 std::uint32_t* PopTag(CommandBuffer* buf, std::uint32_t tagFlags, const char* function) {
     Agc::Command::Require(buf != nullptr, function, "null command buffer");
     auto* packet = Agc::Command::Allocate(buf, 3, function);
