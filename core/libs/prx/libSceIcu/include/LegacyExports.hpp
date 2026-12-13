@@ -1077,7 +1077,6 @@ int APS5_VABI sceIcuLegacyUnknown_WL6SpH8LNlA_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_WMwz6jbOdME_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_WQ1d_plus_mSnIns_nid_no_patch();
 int APS5_VABI _ZNK6icu_685Edits8Iterator8toStringERNS_13UnicodeStringE_nid_postfix();
-int APS5_VABI _ZN6icu_6811StringPiece4findES0_i_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_WXYlroAVMGY_nid_no_patch();
 int APS5_VABI _ZN6icu_6810ICUService15registerFactoryEPNS_17ICUServiceFactoryER10UErrorCode_nid_postfix();
 std::int32_t APS5_VABI uprv_compareASCIIPropertyNames_nid_postfix(const char* name1, const char* name2);
