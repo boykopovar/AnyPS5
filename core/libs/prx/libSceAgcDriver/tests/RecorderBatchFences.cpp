@@ -1205,7 +1205,13 @@ void WatcherReportsDeviceLoss() {
         remover.join();
         Expect(mode, reports.load() == 1, "the report the watcher started did not run once to its end");
         CompleteAll();
-        recorder->Sync();
+        bool threw = false;
+        try {
+            recorder->Sync();
+        } catch (const std::exception& error) {
+            threw = std::string_view(error.what()).find("Vulkan result -4") != std::string_view::npos;
+        }
+        Expect(mode, threw, "the sync after the watcher saw the device loss did not report the loss");
         Expect(mode, recorder->Idle(), "the sync after the watcher stopped left a batch in flight");
     }
     ExpectNoLeaks(mode);
