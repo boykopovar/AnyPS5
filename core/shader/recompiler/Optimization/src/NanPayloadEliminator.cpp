@@ -236,6 +236,23 @@ bool sameUpper16(const IrValue* a, const IrValue* b) {
     return false;
 }
 
+bool isMinMax32(IrOpcode opcode) {
+    switch (opcode) {
+        case IrOpcode::FPMin32: case IrOpcode::FPMax32: case IrOpcode::FPMinTri32: case IrOpcode::FPMaxTri32: case IrOpcode::FPMedTri32:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool hasNumberImmediate32(const IrValue& value) {
+    for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
+        const IrValue* argument = value.Argument(index)->Resolve();
+        if (argument->HasImmediate() && argument->Type() == IrType::F32 && !isNanImmediate32(argument)) return true;
+    }
+    return false;
+}
+
 bool isOrderedCompare(IrOpcode opcode) {
     switch (opcode) {
         case IrOpcode::FPOrdEqual32: case IrOpcode::FPOrdNotEqual32: case IrOpcode::FPOrdLessThan32:
@@ -966,6 +983,7 @@ private:
                 const IrValue* side = user.Argument(operand)->Resolve();
                 if (other == nullptr) continue;
                 const Difference sideState = stateOf(side);
+                if (sideState == Difference::NanPayloadF32 && (opcode == IrOpcode::IEqual32 || opcode == IrOpcode::INotEqual32) && !isNanImmediate32(other)) return {Difference::Equal, {}};
                 if (sideState == Difference::NanPayloadF32 && maskedOperand(side, IrOpcode::BitwiseAnd32, 0x7fffffffu) != nullptr) {
                     if (compareOverNanMagnitudes(opcode, operand, other->ImmediateU32(), LowestNanMagnitudeF32, HighestNanMagnitudeF32).has_value()) return {Difference::Equal, {}};
                 }
@@ -1008,6 +1026,11 @@ private:
             if (stateOf(arg) == Difference::NanPayloadF32) return {Difference::NanPayloadF16Both, {}};
             return {Difference::Arbitrary, single};
         }
+        if (worst == Difference::NanPayloadF32 && opcode == IrOpcode::PackFloat2x16Rtz && user.ArgumentCount() == 2u) {
+            const Difference packed = joinHalf(stateOf(user.Argument(0)) != Difference::Equal, stateOf(user.Argument(1)) != Difference::Equal);
+            return {packed, packed == Difference::NanPayloadF16Both ? NanCause{} : single};
+        }
+        if (worst == Difference::NanPayloadF32 && isMinMax32(opcode) && hasNumberImmediate32(user)) return {Difference::Equal, {}};
         if (opcode == IrOpcode::FPAdd16x2 || opcode == IrOpcode::FPMul16x2 || opcode == IrOpcode::FPFma16x2) {
             if (isNanPayloadF16(worst)) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};
             return {Difference::Arbitrary, single};
@@ -1194,6 +1217,11 @@ private:
                     if ((mask & HighMask) != 0u) enqueue(pair->Argument(1), FullMask);
                     continue;
                 }
+            }
+            if (opcode == IrOpcode::PackFloat2x16Rtz && value->ArgumentCount() == 2u) {
+                if ((mask & LowMask) != 0u) enqueue(value->Argument(0), FullMask);
+                if ((mask & HighMask) != 0u) enqueue(value->Argument(1), FullMask);
+                continue;
             }
             if (opcode == IrOpcode::BitwiseAnd32 && value->ArgumentCount() == 2u) {
                 if (const auto imm = anyImmediate(*value)) {
