@@ -90,12 +90,44 @@ static void CheckMessagesFacetIds() {
 }
 
 static void CheckCodecvtWideVtableObject() {
-    for (std::uintptr_t& slot : _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix) {
-        Require(slot == 0);
-        slot = 0x1111;
-        Require(slot == 0x1111);
-        slot = 0;
-    }
+    Require(_ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[0] == 0 && _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[1] == 0);
+    for (std::size_t index = 2; index < std::size(_ZTVSt7codecvtIwc9_MbstatetE_nid_postfix); ++index) Require(_ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[index] != 0);
+
+    const GuestLocale::Implementation* locale = _ZSt21_sceLibcClassicLocale_nid_postfix;
+    GuestLocale::Facet* codecvt = nullptr;
+    Require(_ZNSt7codecvtIwc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_postfix(&codecvt, &locale) == 2 && codecvt != nullptr);
+    auto* vtable = reinterpret_cast<const GuestLocale::CodecvtVtable*>(codecvt->vtable);
+    Require(!vtable->alwaysNoconv(codecvt) && vtable->maxLength(codecvt) == 1 && vtable->encoding(codecvt) == 1);
+
+    const char* nextFrom = nullptr;
+    char* nextTo = nullptr;
+    char units[8]{};
+    const char* cafe = "caf\xc3\xa9";
+    const int r6 = vtable->in(codecvt, nullptr, cafe, cafe + 5, &nextFrom, units, units + 8, &nextTo);
+    Require(r6 == 0);
+    Require(nextFrom == cafe + 5 && nextTo == units + 8);
+    std::uint16_t converted[4]{};
+    std::memcpy(converted, units, sizeof(converted));
+    Require(converted[0] == 'c' && converted[1] == 'a' && converted[2] == 'f' && converted[3] == 0xe9);
+
+    const char* emoji = "\xf0\x9f\x99\x82";
+    const int r7 = vtable->in(codecvt, nullptr, emoji, emoji + 4, &nextFrom, units, units + 8, &nextTo);
+    Require(r7 == 1);
+    Require(nextFrom == emoji && nextTo == units);
+
+    char encoded[8]{};
+    Require(vtable->out(codecvt, nullptr, units, units + 8, &nextFrom, encoded, encoded + 8, &nextTo) == 0);
+    Require(nextTo - encoded == 5 && std::memcmp(encoded, "caf\xc3\xa9", 5) == 0);
+
+    const char loneSurrogate[2] = {0x00, static_cast<char>(0xd8)};
+    Require(vtable->out(codecvt, nullptr, loneSurrogate, loneSurrogate + 2, &nextFrom, encoded, encoded + 8, &nextTo) == 0);
+    Require(nextTo - encoded == 3 && std::memcmp(encoded, "\xed\xa0\x80", 3) == 0);
+
+    char* unshifted = reinterpret_cast<char*>(0x10);
+    Require(vtable->unshift(codecvt, nullptr, encoded, encoded + 8, &unshifted) == 0 && unshifted == encoded);
+    Require(vtable->length(codecvt, nullptr, "hello", "hello" + 5, 32) == 5);
+    Require(vtable->length(codecvt, nullptr, "hello", "hello" + 5, 3) == 3);
+    vtable->facet.deleteObject(codecvt);
 }
 
 static void CheckCollateVtableObject() {

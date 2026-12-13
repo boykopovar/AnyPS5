@@ -360,7 +360,133 @@ std::size_t APS5_VABI CodecvtLength(GuestLocale::Facet*, std::uint64_t*, const c
     return std::min(static_cast<std::size_t>(last1 - first1), count);
 }
 
+bool APS5_VABI WideCodecvtAlwaysNoconv(const GuestLocale::Facet*) {
+    return false;
+}
+
+int APS5_VABI WideCodecvtMaxLength(const GuestLocale::Facet*) {
+    return 1;
+}
+
+int APS5_VABI WideCodecvtEncoding(const GuestLocale::Facet*) {
+    return 1;
+}
+
+std::size_t EncodeGuestUtf8(char* destination, std::uint32_t value) {
+    if (value < 0x80) {
+        destination[0] = static_cast<char>(value);
+        return 1;
+    }
+    std::size_t extra = 1;
+    unsigned int lead = 0xc0;
+    int shift = 6;
+    if (value >= 0x800 && value < 0x10000) {
+        extra = 2;
+        lead = 0xe0;
+        shift = 12;
+    } else if (value >= 0x10000) {
+        extra = 3;
+        lead = 0xf0;
+        shift = 18;
+    }
+    destination[0] = static_cast<char>((value >> shift) | lead);
+    for (std::size_t index = 1; index <= extra; ++index)
+        destination[index] = static_cast<char>(((value >> (shift - 6 * static_cast<int>(index))) & 0x3f) | 0x80);
+    return extra + 1;
+}
+
+int DecodeGuestUtf8(const char* source, const char* limit, std::uint32_t& value) {
+    const auto lead = static_cast<unsigned char>(source[0]);
+    if (lead < 0x80) {
+        value = lead;
+        return 1;
+    }
+    int length = 0;
+    if ((lead & 0xe0) == 0xc0) {
+        value = lead & 0x1fu;
+        length = 2;
+    } else if ((lead & 0xf0) == 0xe0) {
+        value = lead & 0x0fu;
+        length = 3;
+    } else if ((lead & 0xf8) == 0xf0) {
+        value = lead & 0x07u;
+        length = 4;
+    } else {
+        return -1;
+    }
+    if (limit - source < length) return 0;
+    for (int index = 1; index < length; ++index) {
+        const auto byte = static_cast<unsigned char>(source[index]);
+        if ((byte & 0xc0) != 0x80) return -1;
+        value = (value << 6) | (byte & 0x3fu);
+    }
+    return length;
+}
+
+int APS5_VABI WideCodecvtIn(GuestLocale::Facet*, std::uint64_t*, const char* first1, const char* last1, const char** next1, char* first3, char* last3, char** next3) {
+    const char* from = first1;
+    char* to = first3;
+    int result = 0;
+    while (from < last1) {
+        if (to + 2 > last3) {
+            result = 3;
+            break;
+        }
+        std::uint32_t value = 0;
+        const int length = DecodeGuestUtf8(from, last1, value);
+        if (length < 0) {
+            result = 2;
+            break;
+        }
+        if (length == 0) {
+            result = 3;
+            break;
+        }
+        if (value > 0xffff) {
+            result = 1;
+            break;
+        }
+        const auto unit = static_cast<std::uint16_t>(value);
+        std::memcpy(to, &unit, sizeof(unit));
+        to += 2;
+        from += length;
+        if (value == 0) break;
+    }
+    *next1 = from;
+    *next3 = to;
+    return result;
+}
+
+int APS5_VABI WideCodecvtOut(GuestLocale::Facet*, std::uint64_t*, const char* first1, const char* last1, const char** next1, char* first3, char* last3, char** next3) {
+    const char* from = first1;
+    char* to = first3;
+    int result = 0;
+    while (from + 2 <= last1) {
+        std::uint16_t unit = 0;
+        std::memcpy(&unit, from, sizeof(unit));
+        char encoded[4];
+        const std::size_t length = EncodeGuestUtf8(encoded, unit);
+        if (to + length > last3) {
+            result = 3;
+            break;
+        }
+        std::memcpy(to, encoded, length);
+        to += length;
+        from += 2;
+        if (unit == 0) break;
+    }
+    *next1 = from;
+    *next3 = to;
+    return result;
+}
+
+int APS5_VABI WideCodecvtUnshift(GuestLocale::Facet*, std::uint64_t*, char* first3, char*, char** next3) {
+    *next3 = first3;
+    return 0;
+}
+
 const GuestLocale::CodecvtVtable g_codecvtVtable{{DestroyCollate, DeleteCollate, RetainFacet, ReleaseFacet}, CodecvtAlwaysNoconv, CodecvtConstantOne, CodecvtConstantOne, CodecvtNoConversion, CodecvtNoConversion, CodecvtUnshift, CodecvtLength};
+const GuestLocale::CodecvtVtable g_wideCodecvtVtable{{DestroyCollate, DeleteCollate, RetainFacet, ReleaseFacet}, WideCodecvtAlwaysNoconv, WideCodecvtMaxLength, WideCodecvtEncoding, WideCodecvtIn, WideCodecvtOut, WideCodecvtUnshift, CodecvtLength};
 
 const GuestLocale::NumpunctVtable g_numpunctVtable{{DestroyCollate, DeleteCollate, RetainFacet, ReleaseFacet}, _ZNKSt8numpunctIcE16do_decimal_pointEv_nid_postfix, _ZNKSt8numpunctIcE16do_thousands_sepEv_nid_postfix, _ZNKSt8numpunctIcE11do_groupingEv_nid_postfix, _ZNKSt8numpunctIcE12do_falsenameEv_nid_postfix, _ZNKSt8numpunctIcE11do_truenameEv_nid_postfix};
 
@@ -1829,7 +1955,21 @@ std::uintptr_t _ZTVSt8messagesIcE_nid_postfix[9] {
     reinterpret_cast<std::uintptr_t>(&MessagesClose),
 };
 std::uint64_t _ZNSt7codecvtIcc9_MbstatetE2idE_nid_postfix = 0;
-std::uintptr_t _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[13] {};
+std::uintptr_t _ZTVSt7codecvtIwc9_MbstatetE_nid_postfix[13] {
+    0,
+    0,
+    reinterpret_cast<std::uintptr_t>(&DestroyCollate),
+    reinterpret_cast<std::uintptr_t>(&DeleteCollate),
+    reinterpret_cast<std::uintptr_t>(&RetainFacet),
+    reinterpret_cast<std::uintptr_t>(&ReleaseFacet),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtAlwaysNoconv),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtMaxLength),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtEncoding),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtIn),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtOut),
+    reinterpret_cast<std::uintptr_t>(&WideCodecvtUnshift),
+    reinterpret_cast<std::uintptr_t>(&CodecvtLength),
+};
 std::uintptr_t _ZTVSt7codecvtIcc9_MbstatetE_nid_postfix[kCodecvtCharVtableSlots] {
     0,
     0,
@@ -4672,6 +4812,15 @@ std::size_t APS5_VABI _ZNSt7codecvtIcc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPK
     if (facet != nullptr && *facet == nullptr) {
         auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
         *object = {&g_codecvtVtable.facet, 0, 0};
+        *facet = object;
+    }
+    return 2;
+}
+
+std::size_t APS5_VABI _ZNSt7codecvtIwc9_MbstatetE7_GetcatEPPKNSt6locale5facetEPKS2__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*) {
+    if (facet != nullptr && *facet == nullptr) {
+        auto* object = static_cast<GuestLocale::Facet*>(_Znwm_nid_postfix(sizeof(GuestLocale::Facet)));
+        *object = {&g_wideCodecvtVtable.facet, 0, 0};
         *facet = object;
     }
     return 2;
