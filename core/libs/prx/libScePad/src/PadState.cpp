@@ -5,6 +5,7 @@
 #include "prx/libScePad/include/Pad.hpp"
 #include "prx/libScePad/include/InputCommandFile.hpp"
 #include "prx/libScePad/include/PadRecording.hpp"
+#include "prx/libc/include/RunReport.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include <algorithm>
 #include <atomic>
@@ -451,7 +452,22 @@ void ApplyRecording(PadData& data, std::uint64_t now) {
     }
     if (recordedAt && now < *recordedAt) return;
     recordedAt = now;
-    if (writer->Active()) writer->Record(now, {data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}, {data.analog_buttons_l2, data.analog_buttons_r2}});
+    const Pad::RecordedState state{data.buttons, {data.left_stick_x, data.left_stick_y, data.right_stick_x, data.right_stick_y}, {data.analog_buttons_l2, data.analog_buttons_r2}};
+    if (writer->Active()) writer->Record(now, state);
+    static const bool reported = !writer->Active() && LibcRunReportEnabled_nid_no_patch();
+    if (!reported) return;
+    static Pad::RecordingClock reportClock;
+    static bool headerSent = false;
+    const auto sample = reportClock.Next(now, state);
+    if (!sample) return;
+    std::string text;
+    if (!headerSent) {
+        text.append(Pad::RecordingHeader);
+        text.push_back('\n');
+        headerSent = true;
+    }
+    text += Pad::FormatRecordedSample(*sample);
+    LibcRunReportPadInput_nid_no_patch(text.data(), text.size());
 }
 
 std::uint64_t LatchExpiry(const PadSlot& slot) {
