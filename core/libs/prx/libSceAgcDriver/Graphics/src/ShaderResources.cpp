@@ -5379,6 +5379,11 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         provedEpoch = 0;
         return false;
     }
+    if (guestMemory.HasResidentOverlays()) {
+        if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
+        provedEpoch = 0;
+        return false;
+    }
     guestMemory.LandResidentUses();
     if (EpochProofs() && !perUseTextures) {
         const auto epoch = GuestMemory::CollectEpoch();
