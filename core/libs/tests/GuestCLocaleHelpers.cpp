@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <bit>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -157,6 +159,46 @@ static void CheckDateOrder() {
     Require(_Getdateorder_nid_postfix() == 2);
 }
 
+static void CheckHexFloatScaling() {
+    const int savedRound = fegetround_nid_postfix();
+    int& guestErrno = *__error_nid_postfix();
+    const int savedErrno = guestErrno;
+    char* end = nullptr;
+    int err = -1;
+
+    Require(fesetround_nid_postfix(0x400) == 0);
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("-0x1.8p-1074", &end, 0, &err)) == 0x8000000000000002ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("-0x1p-1075", &end, 0, &err)) == 0x8000000000000001ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("-0x1p-2000", &end, 0, &err)) == 0x8000000000000001ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("+0x1.8p-1074", &end, 0, &err)) == 0x0000000000000001ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("+0x1p-2000", &end, 0, &err)) == 0x0000000000000000ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint32_t>(_Stofx_nid_postfix("-0x1.8p-149", &end, 0, &err)) == 0x80000002u && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint32_t>(_Stofx_nid_postfix("-0x1p-200", &end, 0, &err)) == 0x80000001u && err == 0 && *end == '\0');
+
+    Require(fesetround_nid_postfix(0x800) == 0);
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("-0x1.8p-1074", &end, 0, &err)) == 0x8000000000000001ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("-0x1p-1075", &end, 0, &err)) == 0x8000000000000000ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint64_t>(_Stodx_nid_postfix("+0x1p-2000", &end, 0, &err)) == 0x0000000000000001ull && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint32_t>(_Stofx_nid_postfix("-0x1.8p-149", &end, 0, &err)) == 0x80000001u && err == 0 && *end == '\0');
+    Require(std::bit_cast<std::uint32_t>(_Stofx_nid_postfix("-0x1p-200", &end, 0, &err)) == 0x80000000u && err == 0 && *end == '\0');
+
+    Require(fesetround_nid_postfix(0x000) == 0);
+    guestErrno = 61;
+    const double overflow = _Stodx_nid_postfix("0x1p1000", &end, 20, &err);
+    Require(std::isinf(overflow) && !std::signbit(overflow) && err == 1 && guestErrno == 34 && *end == '\0');
+
+    guestErrno = 61;
+    const double underflow = _Stodx_nid_postfix("0x1p-1000", &end, -30, &err);
+    Require(std::bit_cast<std::uint64_t>(underflow) == 0x0000000000000000ull && err == 1 && guestErrno == 34 && *end == '\0');
+
+    guestErrno = 61;
+    const double inRange = _Stodx_nid_postfix("0x1p10", &end, 2, &err);
+    Require(inRange == 102400.0 && err == 0 && guestErrno == 61 && *end == '\0');
+
+    guestErrno = savedErrno;
+    Require(fesetround_nid_postfix(savedRound) == 0);
+}
+
 static void CheckGuardedPointers() {
     struct GuardedPages {
         unsigned char* base = nullptr;
@@ -233,5 +275,6 @@ int main() {
     CheckCollvec();
     CheckCvt();
     CheckDateOrder();
+    CheckHexFloatScaling();
     return 0;
 }

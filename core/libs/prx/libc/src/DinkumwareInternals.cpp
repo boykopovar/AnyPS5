@@ -148,7 +148,7 @@ int HexadecimalDigit(char value) {
 }
 
 template<typename TFloat>
-TFloat ScaleHexadecimal(TFloat value, std::int64_t power) {
+TFloat ScaleHexadecimal(TFloat value, std::int64_t power, bool negative) {
     constexpr unsigned Precision = std::numeric_limits<TFloat>::digits;
     static_assert(Precision == 24 || Precision == 53 || Precision == 64);
     constexpr auto Hidden = std::uint64_t{1} << (Precision - 1);
@@ -174,15 +174,23 @@ TFloat ScaleHexadecimal(TFloat value, std::int64_t power) {
     if (adjusted >= MaximumExponent) return std::numeric_limits<TFloat>::infinity();
     if (adjusted <= 0) {
         const auto shift = 1 - adjusted;
-        if (shift > Precision) return static_cast<TFloat>(0);
+        const auto readRounding = [] {
+            GuestFloatingPointEnvironment environment;
+            if (fegetenv_nid_postfix(&environment) != 0) throw std::runtime_error("cannot read hexadecimal binary rounding");
+            return (environment.control >> 10u) & 3u;
+        };
+        const auto roundAway = [negative](unsigned rounding) {
+            return (rounding == 2u && !negative) || (rounding == 1u && negative);
+        };
+        if (shift > Precision) {
+            return roundAway(readRounding()) ? std::numeric_limits<TFloat>::denorm_min() : static_cast<TFloat>(0);
+        }
         const auto remainder = shift == 64 ? mantissa : mantissa & ((std::uint64_t{1} << shift) - 1);
         mantissa = shift == 64 ? 0 : mantissa >> shift;
         if (remainder != 0) {
-            GuestFloatingPointEnvironment environment;
-            if (fegetenv_nid_postfix(&environment) != 0) throw std::runtime_error("cannot read hexadecimal binary rounding");
-            const auto rounding = (environment.control >> 10u) & 3u;
+            const auto rounding = readRounding();
             const auto half = std::uint64_t{1} << (shift - 1);
-            if (rounding == 2u || (rounding == 0u && (remainder > half || (remainder == half && (mantissa & 1u) != 0)))) ++mantissa;
+            if (roundAway(rounding) || (rounding == 0u && (remainder > half || (remainder == half && (mantissa & 1u) != 0)))) ++mantissa;
         }
         adjusted = (mantissa & Hidden) != 0 ? 1 : 0;
     }
@@ -317,7 +325,7 @@ TFloat UnscaledHexadecimal(const HexadecimalParts& subject) {
         value = 0;
         for (int index = 2; index >= 0; --index) if (limbs[index] != 0) { if (value == 0) value = limbs[index]; else value += limbs[index]; }
     }
-    if (subject.exponent != 0) value = ScaleHexadecimal(value, subject.exponent);
+    if (subject.exponent != 0) value = ScaleHexadecimal(value, subject.exponent, subject.negative);
     return std::copysign(value, sign);
 }
 
@@ -352,7 +360,9 @@ TFloat ScaledHexadecimal(const HexadecimalParts& subject, std::int64_t pten, boo
         magnitude = std::scalbn(magnitude, Precision);
         power -= Precision;
     }
-    return std::copysign(ScaleHexadecimal(magnitude, power), scaled);
+    const TFloat result = ScaleHexadecimal(magnitude, power, subject.negative);
+    rangeLost = result == 0 || std::isinf(result);
+    return std::copysign(result, scaled);
 }
 
 template<typename TFloat>
