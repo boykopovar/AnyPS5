@@ -375,6 +375,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("would change #7", out)
 
+    def test_rejects_nonpositive_queue_issue_before_discovering_repository(self):
+        for issue in ("0", "-1"):
+            with self.subTest(issue=issue):
+                with patch("pr_ready.pr_labels.repository") as repository, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as status:
+                    pr_ready.main(["--issue", issue])
+                self.assertEqual(status.exception.code, 2)
+                self.assertIn("--issue must be positive", errors.getvalue())
+                repository.assert_not_called()
+
     def test_the_issue_body_is_updated(self):
         calls = []
         self.run_main(["--issue", "3"], [node(number=7)], calls)
@@ -478,6 +488,38 @@ class MainTests(unittest.TestCase):
             prs = pr_ready.fetch("o/r")
         self.assertEqual([pr["number"] for pr in prs], [1, 2])
         self.assertIn("after=c1", seen[1])
+
+    def test_open_page_is_retried_if_checks_belong_to_the_previous_head(self):
+        def reply(nodes, cursor=None):
+            return json.dumps({"data": {"repository": {"pullRequests": {
+                "nodes": nodes, "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor}
+            }}}})
+
+        stale = node(number=3, checks=[("conventions", "completed", "success")])
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        current = node(number=3, checks=[("conventions", "completed", "failure")])
+        current["headRefOid"] = "new"
+        current["commits"]["nodes"][0]["commit"]["oid"] = "new"
+        pages = [reply([node(number=1)], "next"),
+                 reply([node(number=99), stale]), reply([node(number=2), current])]
+        with patch("pr_ready.pr_labels.gh", side_effect=pages) as gh:
+            result = pr_ready.fetch("o/r")
+        self.assertEqual([pr["number"] for pr in result], [1, 2, 3])
+        self.assertIn("failing: conventions", pr_ready.blockers(result[2]))
+        self.assertIn("after=next", gh.call_args_list[1].args)
+        self.assertEqual(gh.call_args_list[1], gh.call_args_list[2])
+
+    def test_persistent_open_page_head_mismatch_fails_closed(self):
+        stale = node()
+        stale["headRefOid"] = "new"
+        stale["commits"]["nodes"][0]["commit"]["oid"] = "old"
+        page = {"data": {"repository": {"pullRequests": {"nodes": [stale],
+                                                        "pageInfo": {"hasNextPage": False}}}}}
+        with patch("pr_ready.pr_labels.gh", return_value=json.dumps(page)) as gh:
+            with self.assertRaisesRegex(ValueError, "#7: head commit changed"):
+                pr_ready.fetch("o/r")
+        self.assertEqual(gh.call_count, 3)
 
     def test_repeated_pull_number_in_open_pages_is_rejected(self):
         replies = [

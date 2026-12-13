@@ -25,6 +25,13 @@
 #include <unistd.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 using namespace FreeType;
 
 static void Check(bool value, int line) {
@@ -118,12 +125,15 @@ static void ReverseOracle(std::size_t count, std::vector<std::uint16_t> contours
 
     Require(guest.flags == (flags ^ FT_OUTLINE_REVERSE_FILL));
     Require(guest.n_points == count && guest.n_contours == contours.size() && contours == originalContours);
+    std::vector<std::size_t> begins(contours.size());
+    for (std::size_t contour = 0, first = 0; contour < contours.size(); first = contours[contour++] + std::size_t{1}) {
+        bool onCurveOnly = true;
+        for (std::size_t other = first; other <= contours[contour]; ++other) onCurveOnly = onCurveOnly && (originalTags[other + 1] & 3) == 1;
+        begins[contour] = first < contours[contour] && !onCurveOnly && (originalTags[first + 1] & 3) != 2 ? first + 1 : first;
+    }
     for (std::size_t index = 0; index < count; ++index) {
         const auto contour = std::lower_bound(contours.begin(), contours.end(), index);
-        const std::size_t first = contour == contours.begin() ? 0 : *(contour - 1) + 1;
-        bool onCurveOnly = true;
-        for (std::size_t other = first; other <= *contour; ++other) onCurveOnly = onCurveOnly && (originalTags[other + 1] & 3) == 1;
-        const std::size_t begin = first < *contour && !onCurveOnly && (originalTags[first + 1] & 3) != 2 ? first + 1 : first;
+        const std::size_t begin = begins[static_cast<std::size_t>(contour - contours.begin())];
         const std::size_t source = index < begin ? index : begin + *contour - index;
         Require(source < count && Equal(storage[index + 1], original[source + 1]));
         Require(tags[index + 1] == originalTags[source + 1]);
@@ -259,6 +269,78 @@ static void OffCurveReverseCases() {
     OffCurveReverse({2, 2, 1, 2, 2, 1}, {5}, true);
     OffCurveReverse({1, 0, 1, 0}, {3});
     OffCurveReverse({1, 1, 2, 2, 1, 0, 1, 1, 1}, {4, 8});
+}
+
+
+static std::size_t OutlinePageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+static void* AllocateOutlinePage(std::size_t bytes) {
+#ifdef _WIN32
+    return VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+    void* page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return page == MAP_FAILED ? nullptr : page;
+#endif
+}
+
+static void ReadOnlyOutlinePage(void* page, std::size_t bytes) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(page, bytes, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(page, bytes, PROT_READ) == 0);
+#endif
+}
+
+static void ReleaseOutlinePage(void* page, std::size_t bytes) {
+#ifdef _WIN32
+    (void)bytes;
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(page, bytes) == 0);
+#endif
+}
+
+static bool ReverseReadOnly(std::array<unsigned char, 2> tags, std::int32_t flags) {
+    const std::size_t bytes = OutlinePageBytes();
+    void* pointPage = AllocateOutlinePage(bytes);
+    void* tagPage = AllocateOutlinePage(bytes);
+    Require(pointPage != nullptr && tagPage != nullptr);
+    auto* points = static_cast<GuestVector*>(pointPage);
+    auto* tagBytes = static_cast<unsigned char*>(tagPage);
+    points[0] = {1, 2};
+    points[1] = {3, 4};
+    tagBytes[0] = tags[0];
+    tagBytes[1] = tags[1];
+    ReadOnlyOutlinePage(pointPage, bytes);
+    ReadOnlyOutlinePage(tagPage, bytes);
+    std::array<std::uint16_t, 1> ends{1};
+    GuestOutline guest{1, 2, points, tagBytes, ends.data(), flags};
+    bool threw = false;
+    try {
+        FT_Outline_Reverse_nid_postfix(&guest);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(Equal(points[0], {1, 2}) && Equal(points[1], {3, 4}) && tagBytes[0] == tags[0] && tagBytes[1] == tags[1]);
+    Require(threw ? guest.flags == flags : guest.flags == (flags ^ FT_OUTLINE_REVERSE_FILL));
+    ReleaseOutlinePage(pointPage, bytes);
+    ReleaseOutlinePage(tagPage, bytes);
+    return threw;
+}
+
+static void ReverseUnchangedTail() {
+    Require(!ReverseReadOnly({1, 0}, 0));
+    Require(!ReverseReadOnly({1, 2}, FT_OUTLINE_REVERSE_FILL));
+    Require(ReverseReadOnly({1, 1}, 0));
 }
 
 static void ConsoleMeasuredCheck() {
@@ -420,6 +502,7 @@ int main() {
     FT_Outline_Translate_nid_postfix(nullptr, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max());
 
     OffCurveReverseCases();
+    ReverseUnchangedTail();
     ReverseOracle(0, {}, FT_OUTLINE_REVERSE_FILL);
     for (std::size_t count = 1; count <= 8; ++count) {
         for (unsigned mask = 0; mask < (1u << (count - 1)); ++mask) {

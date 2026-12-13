@@ -134,34 +134,52 @@ char16_t* APS5_VABI u_strtok_r_nid_postfix(char16_t* source, const char16_t* del
 }
 
 char16_t* APS5_VABI u_memrchr32_nid_postfix(const char16_t* text, std::int32_t value, std::int32_t count) {
-    if (count <= 0 || static_cast<std::uint32_t>(value) > 0x10ffffu || (value > 0xffff && count < 2)) return nullptr;
+    const auto codePoint = static_cast<std::uint32_t>(value);
+    const bool supplementary = codePoint > 0xffffu;
+    if (count <= 0 || codePoint > 0x10ffffu || (supplementary && count < 2)) return nullptr;
+    const auto target = static_cast<char16_t>(codePoint);
     if (!text) {
-        if (value >= 0xd800 && value <= 0xdfff) return nullptr;
-        NotImplemented_nid_no_patch(__func__);
+        if (!supplementary && (Lead(target) || Trail(target))) return nullptr;
+        GuestFault_nid_no_patch(__func__);
     }
+
+    const auto base = reinterpret_cast<std::uintptr_t>(text);
     const auto total = static_cast<std::size_t>(count);
-    if (total > (UINTPTR_MAX - reinterpret_cast<std::uintptr_t>(text)) / sizeof(char16_t)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (total > (UINTPTR_MAX - base) / sizeof(char16_t)) GuestFault_nid_no_patch(__func__);
+
+    constexpr auto chunkBytes = Icu::GuestChunkUnits * sizeof(char16_t);
     char16_t chunk[Icu::GuestChunkUnits];
     std::size_t start = total;
     const auto unit = [&](std::size_t index) {
         if (index < start) {
-            start = index + 1 - (std::min)(index + 1, Icu::GuestChunkUnits);
-            if (!GuestCopyIn_nid_no_patch(chunk, text + start, (index + 1 - start) * sizeof(char16_t))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            const auto address = base + index * sizeof(char16_t);
+            const auto unitsInPage = (address % chunkBytes) / sizeof(char16_t) + 1;
+            const auto units = (std::min)(index + 1, unitsInPage);
+            start = index + 1 - units;
+            const auto* source = reinterpret_cast<const void*>(base + start * sizeof(char16_t));
+            if (!GuestCopyIn_nid_no_patch(chunk, source, units * sizeof(char16_t)))
+                GuestFault_nid_no_patch("u_memrchr32");
         }
         return chunk[index - start];
     };
-    for (auto position = total; position != 0;) {
-        --position;
-        const auto trail = unit(position);
-        std::uint32_t character = trail;
-        if (Trail(trail) && position != 0) {
-            const auto lead = unit(position - 1);
-            if (Lead(lead)) {
-                --position;
-                character = 0x10000u + ((lead - 0xd800u) << 10) + (trail - 0xdc00u);
-            }
+
+    if (supplementary) {
+        const auto lead = static_cast<char16_t>(0xd800u + ((codePoint - 0x10000u) >> 10));
+        const auto trail = static_cast<char16_t>(0xdc00u + (codePoint & 0x3ffu));
+        for (auto position = total - 1; position != 0; --position) {
+            if (unit(position) == trail && unit(position - 1) == lead)
+                return const_cast<char16_t*>(text + position - 1);
         }
-        if (character == static_cast<std::uint32_t>(value)) return const_cast<char16_t*>(text + position);
+        return nullptr;
+    }
+
+    char16_t following = 0;
+    for (auto position = total; position != 0;) {
+        const auto current = unit(--position);
+        if (current == target && !(Lead(target) && Trail(following)) &&
+            !(Trail(target) && position != 0 && Lead(unit(position - 1))))
+            return const_cast<char16_t*>(text + position);
+        following = current;
     }
     return nullptr;
 }

@@ -1,3 +1,21 @@
+// Ported from FreeType 2.13.3 src/base/ftoutln.c (outline check, control box, translate and reverse).
+/****************************************************************************
+ *
+ * ftoutln.c
+ *
+ *   FreeType outline management (body).
+ *
+ * Copyright (C) 1996-2024 by
+ * David Turner, Robert Wilhelm, and Werner Lemberg.
+ *
+ * This file is part of the FreeType project, and may only be used,
+ * modified, and distributed under the terms of the FreeType project
+ * license, LICENSE.TXT.  By continuing to use, modify, or distribute
+ * this file you indicate that you have read the license and
+ * understand and accept it fully.
+ *
+ */
+
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
 #include "prx/libc/include/General.hpp"
@@ -124,6 +142,7 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
     std::vector<GuestVector> points = ReadGuestArray(guest.points, extent, __func__);
     std::vector<unsigned char> tags = ReadGuestArray(guest.tags, extent, __func__);
     first = 0;
+    std::size_t written = 0;
     for (const std::size_t last : contours) {
         if (first >= last) {
             first = last + 1;
@@ -136,8 +155,11 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
             std::swap(points[left], points[right]);
             std::swap(tags[left], tags[right]);
         }
+        if (begin < last) written = std::max(written, last + 1);
         first = last + 1;
     }
+    points.resize(written);
+    tags.resize(written);
     const std::int32_t flags = guest.flags ^ FT_OUTLINE_REVERSE_FILL;
     if (!IsGuestWritable(guest.points, points.size() * sizeof(GuestVector)) || !IsGuestWritable(guest.tags, tags.size()) ||
         !IsGuestWritable(FlagsOf(outline), sizeof(flags))) {

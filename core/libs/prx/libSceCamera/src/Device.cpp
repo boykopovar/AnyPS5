@@ -48,7 +48,9 @@ int APS5_VABI sceCameraGetMmapConnectedCount(std::uint32_t* count) {
     return 0;
 }
 
-int APS5_VABI sceCameraGetCalibDataFromDevice(void) {
+int APS5_VABI sceCameraGetCalibDataFromDevice(std::int32_t, void* calibData) {
+    if (!calibData) return SCE_CAMERA_ERROR_PARAM;
+    if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_INIT;
     return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 

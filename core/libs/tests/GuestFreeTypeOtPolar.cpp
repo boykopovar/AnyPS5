@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -41,8 +42,8 @@ void Require(bool condition, const char* message) {
 template <typename TCall> bool Throws(TCall call) {
     try {
         call();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
@@ -104,6 +105,7 @@ void Rotate() {
     Require(Rotates({0x7FFFFFFFFFFFLL, 3}, 0, {0x7FFFFFFFFFFFLL, 3}), "a zero angle takes any magnitude");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, Degree); }), "a null vector throws");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree); }), "an unwritable vector throws");
+    Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, 0); }) && Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), 0); }), "a zero angle still reads the vector first");
 
     GuestVector vector{-1, -1};
     sceFreeTypeOtVectorFromPolar_nid_no_patch(&vector, Degree, 30 * Degree);
@@ -163,7 +165,13 @@ void HostWriteAndErrno() {
     expectHostWrite(badVector, sizeof(GuestVector));
     errno = 74;
     Require(Throws([&] { sceFreeTypeOtVectorRotate_nid_no_patch(badVector, 90 * Degree); }), "rotate bad vector throws");
-    Require(g_expectedHostWriteHits == 1 && errno == 74, "rotate bad vector opens HostWrite and preserves errno");
+    Require(g_expectedHostWriteHits == 0 && errno == 74, "rotate reads the vector before it opens HostWrite, as FreeType 2.4.11 reads vec first");
+
+    static const GuestVector readOnlyVector{7, -9};
+    auto* const readOnly = const_cast<GuestVector*>(&readOnlyVector);
+    sceFreeTypeOtVectorRotate_nid_no_patch(readOnly, 0);
+    Require(readOnlyVector.x == 7 && readOnlyVector.y == -9, "rotate by a zero angle does not write the vector");
+    Require(Throws([&] { sceFreeTypeOtVectorRotate_nid_no_patch(readOnly, 90 * Degree); }), "rotate faults on a read-only vector it has to write");
 
     GuestVector rotVector{Degree, 0};
     expectHostWrite(&rotVector, sizeof(rotVector));

@@ -20,6 +20,7 @@
 
 #include "SceTypes.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -95,28 +96,52 @@ inline std::int64_t SonyHostDaylightAmount_nid_no_patch(std::int64_t utcTime) {
     return 0;
 }
 
+template<typename TChar>
+inline void SonyStoreEnd(TChar** end, TChar* value) {
+    if (end == nullptr) return;
+    if (!GuestCopyOut_nid_no_patch(end, &value, sizeof(value))) throw std::invalid_argument("conversion: unwritable end pointer");
+}
+
+template<typename TChar>
+inline void SonyStoreHostEnd(TChar** end, TChar* value) {
+    if (end != nullptr) *end = value;
+}
+
 template<typename TInteger>
-inline TInteger ParseInteger(const char* text, char** end, int base, TInteger (*parse)(const char*, char**, int)) {
+inline TInteger ParseIntegerHost(const char* text, char** end, int base, TInteger (*parse)(const char*, char**, int), bool setError = true) {
+    if (RejectIntegerBase_nid_no_patch(text, end, base, setError) || StopAtPrefixLetter_nid_no_patch(text, end, base)) return TInteger{0};
+    char* parsedEnd = nullptr;
 #ifdef _WIN32
     if constexpr (std::is_unsigned_v<TInteger>) {
         const int saved = errno;
         errno = 0;
-        const TInteger value = parse(text, end, base);
-        if (errno == ERANGE) return std::numeric_limits<TInteger>::max();
-        if (errno == 0) errno = saved;
+        const TInteger value = parse(text, &parsedEnd, base);
+        const int error = errno;
+        if (error == 0) errno = saved;
+        SonyStoreHostEnd(end, parsedEnd);
+        if (error == ERANGE) return std::numeric_limits<TInteger>::max();
         return value;
     }
 #endif
 #ifdef __APPLE__
     const int saved = errno;
-    char* parsedEnd = nullptr;
     const TInteger value = parse(text, &parsedEnd, base);
     if (parsedEnd == text && errno == EINVAL && (base == 0 || (base >= 2 && base <= 36))) errno = saved;
-    if (end != nullptr) *end = parsedEnd;
+    SonyStoreHostEnd(end, parsedEnd);
     return value;
 #else
-    return parse(text, end, base);
+    const TInteger value = parse(text, &parsedEnd, base);
+    SonyStoreHostEnd(end, parsedEnd);
+    return value;
 #endif
+}
+
+template<typename TInteger>
+inline TInteger ParseInteger(const char* text, char** end, int base, TInteger (*parse)(const char*, char**, int), bool setError = true) {
+    char* parsedEnd = nullptr;
+    const TInteger value = ParseIntegerHost<TInteger>(text, &parsedEnd, base, parse, setError);
+    SonyStoreEnd(end, parsedEnd);
+    return value;
 }
 
 inline void SonyInvokeConstraintHandler(const char* message, void* pointer, int error) {
