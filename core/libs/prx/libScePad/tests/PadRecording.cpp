@@ -1,8 +1,11 @@
+#include "prx/libScePad/include/InputScript.hpp"
 #include "prx/libScePad/include/PadRecording.hpp"
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,8 +27,10 @@ bool Refused(Action action) {
 }
 
 int main() {
-    const auto path = std::filesystem::temp_directory_path() /
-        ("anyps5-pad-recording-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto path = std::filesystem::temp_directory_path() / ("anyps5-pad-recording-" + stamp);
+    const auto livePathA = std::filesystem::temp_directory_path() / ("anyps5-pad-live-a-" + stamp);
+    const auto livePathB = std::filesystem::temp_directory_path() / ("anyps5-pad-live-b-" + stamp);
     try {
         Pad::RecordedState idle;
         Pad::RecordedState cross;
@@ -114,12 +119,107 @@ int main() {
         Check((*clamped)[2].ms == 500 && (*clamped)[2].state == walk, "forward sample timestamp or state was incorrect");
         Check((*clamped)[3].ms == 500 && (*clamped)[3].state == cross, "regressing timestamp was not clamped to previous sample timestamp");
 
+        const auto makeEntry = [](std::uint64_t startMs, std::uint64_t holdMs, std::uint32_t buttons) {
+            Pad::InputScript::Entry entry;
+            entry.startMs = startMs;
+            entry.holdMs = holdMs;
+            entry.buttons = buttons;
+            entry.label = Pad::InputScript::Describe(buttons);
+            return entry;
+        };
+        const auto refusedLoop = [](auto action) {
+            try {
+                action();
+            } catch (const std::runtime_error& error) {
+                return std::string(error.what()).find("APS5_PAD_SCRIPT_LOOP_MS") != std::string::npos;
+            }
+            return false;
+        };
+
+        Pad::InputScript guarded;
+        guarded.SetScript(Pad::InputScript::ParseText("0 cross 100\n"));
+        guarded.SetLoopMs(5000);
+        guarded.Start(0);
+        Check(guarded.Sample(10000).buttons == 0x4000, "initial script did not fire before rejected SetScript");
+
+        const auto maxU64 = std::numeric_limits<std::uint64_t>::max();
+        const auto validFirst = makeEntry(0, 50, 0x2000);
+        const std::vector<Pad::InputScript::Entry> badSecondEntries{
+            validFirst,
+            makeEntry((maxU64 - 5000000) / 1000, 1, 0x8000),
+        };
+        Check(refusedLoop([&] { guarded.SetScript(badSecondEntries); }),
+            "SetScript accepted an entry exceeding UINT64_MAX - loopUs");
+        Check(guarded.Sample(20000).buttons == 0x4000,
+            "failed SetScript corrupted the existing script after a valid first entry");
+
+        for (const auto& overflowEntry : std::vector<Pad::InputScript::Entry>{
+                 makeEntry(maxU64 / 1000 + 1, 1, 0x2000),
+                 makeEntry(maxU64, 1, 0x2000),
+                 makeEntry(10, maxU64 / 1000, 0x2000),
+             }) {
+            const std::vector<Pad::InputScript::Entry> badEntries{validFirst, overflowEntry};
+            Check(refusedLoop([&] { guarded.SetScript(badEntries); }),
+                "SetScript accepted overflowing startMs or holdMs arithmetic");
+            Check(guarded.Sample(30000).buttons == 0x4000,
+                "overflowing SetScript corrupted the existing script");
+        }
+
+        std::filesystem::remove(livePathA);
+        std::filesystem::remove(livePathB);
+        Pad::InputScript liveNearMax;
+        liveNearMax.SetLive(livePathA);
+        liveNearMax.Start(0);
+        {
+            std::ofstream(livePathA, std::ios::binary | std::ios::app) << "0 cross 1000\n";
+        }
+        Check(liveNearMax.Sample(maxU64 - 500000).buttons == 0x4000,
+            "live event near UINT64_MAX failed to fire");
+        {
+            std::ofstream(livePathA, std::ios::binary | std::ios::app) << "0 square 1000\n";
+        }
+        Check(liveNearMax.Sample(maxU64 - 100000).buttons == (0x4000 | 0x8000),
+            "active live event near UINT64_MAX was prematurely pruned");
+        {
+            std::ofstream(livePathA, std::ios::binary | std::ios::app) << "0 circle 1000\n";
+        }
+        Check(liveNearMax.Sample(maxU64 - 50000).buttons == (0x4000 | 0x8000),
+            "live poll throttling wrapped near UINT64_MAX");
+        liveNearMax.SetLive({});
+        Check(!liveNearMax.Active() && liveNearMax.Sample(maxU64 - 40000).buttons == 0,
+            "SetLive({}) did not clear active live events");
+
+        Pad::InputScript liveSwitch;
+        liveSwitch.SetLive(livePathA);
+        liveSwitch.Start(0);
+        {
+            std::ofstream(livePathA, std::ios::binary | std::ios::trunc) << "0 cross 5000\n";
+        }
+        Check(liveSwitch.Sample(1000000).buttons == 0x4000,
+            "initial live file did not fire before switching");
+        {
+            std::ofstream(livePathB, std::ios::binary | std::ios::trunc);
+        }
+        liveSwitch.SetLive(livePathB);
+        {
+            std::ofstream(livePathB, std::ios::binary | std::ios::app) << "0 circle 500\n";
+        }
+        Check(liveSwitch.Sample(1050000).buttons == 0x2000,
+            "SetLive(otherPath) did not clear stale live events or reset nextLivePoll");
+        liveSwitch.SetLive({});
+        Check(!liveSwitch.Active() && liveSwitch.Sample(1100000).buttons == 0,
+            "SetLive({}) did not clear active live events after switching");
+
         std::filesystem::remove(path);
+        std::filesystem::remove(livePathA);
+        std::filesystem::remove(livePathB);
         std::cout << "pad recording tests passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
+        std::filesystem::remove(livePathA, ignored);
+        std::filesystem::remove(livePathB, ignored);
         std::cerr << error.what() << '\n';
         return 1;
     }

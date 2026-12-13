@@ -79,15 +79,28 @@ public:
     }
 
     void SetScript(std::vector<Entry> entries) {
-        script.clear();
-        scriptEnd = 0;
+        constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+        std::vector<Scheduled> nextScript;
+        nextScript.reserve(entries.size());
+        std::uint64_t nextScriptEnd = 0;
         for (auto& entry : entries) {
+            if (entry.holdMs > kMaxU64 - entry.startMs) {
+                throw std::runtime_error("APS5_PAD_SCRIPT_LOOP_MS: loop period is too large");
+            }
+            const std::uint64_t endMs = entry.startMs + entry.holdMs;
+            if (endMs > kMaxU64 / 1000) {
+                throw std::runtime_error("APS5_PAD_SCRIPT_LOOP_MS: loop period is too large");
+            }
             const std::uint64_t startUs = entry.startMs * 1000;
-            const std::uint64_t endUs = (entry.startMs + entry.holdMs) * 1000;
-            if (endUs > std::numeric_limits<std::uint64_t>::max() - loopUs) throw std::runtime_error("APS5_PAD_SCRIPT_LOOP_MS: loop period is too large");
-            scriptEnd = std::max(scriptEnd, endUs);
-            script.push_back({std::move(entry), startUs, endUs, -1});
+            const std::uint64_t endUs = endMs * 1000;
+            if (endUs > kMaxU64 - loopUs) {
+                throw std::runtime_error("APS5_PAD_SCRIPT_LOOP_MS: loop period is too large");
+            }
+            nextScriptEnd = std::max(nextScriptEnd, endUs);
+            nextScript.push_back({std::move(entry), startUs, endUs, -1});
         }
+        script = std::move(nextScript);
+        scriptEnd = nextScriptEnd;
     }
 
     void SetLoopMs(std::uint64_t value) {
@@ -97,6 +110,8 @@ public:
 
     void SetLive(const std::filesystem::path& path) {
         livePath = path;
+        live.clear();
+        nextLivePoll = 0;
         std::error_code error;
         const auto size = std::filesystem::file_size(livePath, error);
         liveOffset = error ? 0 : static_cast<std::uint64_t>(size);
@@ -273,6 +288,16 @@ private:
         add(std::move(entry));
     }
 
+    static constexpr std::uint64_t saturatingAdd(std::uint64_t a, std::uint64_t b) {
+        constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+        return a > kMaxU64 - b ? kMaxU64 : a + b;
+    }
+
+    static constexpr std::uint64_t saturatingUs(std::uint64_t ms) {
+        constexpr std::uint64_t kMaxU64 = std::numeric_limits<std::uint64_t>::max();
+        return ms > kMaxU64 / 1000 ? kMaxU64 : ms * 1000;
+    }
+
     void apply(Scheduled& event, std::uint64_t position, std::uint64_t cycle, std::uint64_t elapsed, Frame& frame, Report* report) {
         if (position < event.startUs || position >= event.endUs) return;
         if (event.firedCycle != static_cast<std::int64_t>(cycle)) {
@@ -290,7 +315,7 @@ private:
 
     void pollLive(std::uint64_t now, Report* report) {
         if (now < nextLivePoll) return;
-        nextLivePoll = now + kLivePollUs;
+        nextLivePoll = saturatingAdd(now, kLivePollUs);
         std::error_code error;
         const auto size = std::filesystem::file_size(livePath, error);
         if (error) return;
@@ -321,7 +346,7 @@ private:
         liveOffset += text.size();
         std::size_t position = 0;
         const std::uint64_t elapsed = now >= origin ? now - origin : 0;
-        std::erase_if(live, [&](const Scheduled& event) { return event.endUs + 1000000 < elapsed; });
+        std::erase_if(live, [&](const Scheduled& event) { return elapsed > event.endUs && elapsed - event.endUs > 1000000; });
         while (position < text.size()) {
             const auto end = text.find('\n', position);
             ++liveLine;
@@ -335,8 +360,8 @@ private:
                 parsed.clear();
             }
             for (auto& entry : parsed) {
-                const std::uint64_t startUs = elapsed + entry.startMs * 1000;
-                const std::uint64_t endUs = startUs + entry.holdMs * 1000;
+                const std::uint64_t startUs = saturatingAdd(elapsed, saturatingUs(entry.startMs));
+                const std::uint64_t endUs = saturatingAdd(startUs, saturatingUs(entry.holdMs));
                 live.push_back({std::move(entry), startUs, endUs, -1});
             }
             position = end + 1;
