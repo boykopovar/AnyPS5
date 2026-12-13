@@ -4502,6 +4502,14 @@ void LibcReleaseLocale_nid_no_patch(GuestLocale::Implementation* locale) {
     if (auto* released = base->vtable->release(base)) released->vtable->deleteObject(released);
 }
 
+GuestLocale::Facet* LibcPopRegisteredFacet_nid_no_patch() {
+    std::lock_guard<std::mutex> lock(g_localeInitMutex);
+    if (g_registeredFacets.empty()) return nullptr;
+    GuestLocale::Facet* facet = g_registeredFacets.back();
+    g_registeredFacets.pop_back();
+    return facet;
+}
+
 GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Implementation* next) {
     if (next == nullptr || next->base.vtable == nullptr || next->base.vtable->retain == nullptr || next->base.vtable->release == nullptr || next->base.vtable->deleteObject == nullptr) {
         throw std::invalid_argument("locale::global: null locale");

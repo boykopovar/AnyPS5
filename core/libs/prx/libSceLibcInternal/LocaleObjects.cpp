@@ -107,9 +107,9 @@ bool IsExecutableAddress(const void* address) {
 #endif
 }
 
-void* ReferenceCountAddress(GuestLocale::Implementation* locale) {
-    if (locale == nullptr) return nullptr;
-    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(locale);
+void* ReferenceCountAddress(const void* facet) {
+    if (facet == nullptr) return nullptr;
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(facet);
     constexpr std::size_t offset = offsetof(GuestLocale::Facet, references);
     if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return nullptr;
     const std::uintptr_t address = base + offset;
@@ -227,6 +227,39 @@ void APS5_VABI _Deletegloballocale_nid_postfix(void* pointer) {
         throw std::invalid_argument("_Deletegloballocale: invalid released locale vtable");
     }
     releasedVtable.deleteObject(released);
+}
+
+void APS5_VABI _Fac_tidy_nid_postfix() {
+    while (GuestLocale::Facet* facet = LibcPopRegisteredFacet_nid_no_patch()) {
+        GuestLocale::Facet baseCopy{};
+        if (!CopyIn(facet, baseCopy) || baseCopy.vtable == nullptr) {
+            throw std::invalid_argument("_Fac_tidy: unreadable facet object");
+        }
+        GuestLocale::FacetVtable vtableCopy{};
+        if (!CopyIn(baseCopy.vtable, vtableCopy) || vtableCopy.release == nullptr ||
+            !IsExecutableAddress(reinterpret_cast<const void*>(vtableCopy.release))) {
+            throw std::invalid_argument("_Fac_tidy: invalid facet vtable");
+        }
+        GuestLocale::Facet* released = nullptr;
+        {
+            const GuestWriteScope refWrite(ReferenceCountAddress(facet), sizeof(std::uint32_t));
+            if (!refWrite.ok) {
+                throw std::invalid_argument("_Fac_tidy: unwritable facet object");
+            }
+            released = vtableCopy.release(facet);
+        }
+        if (released == nullptr) continue;
+        GuestLocale::Facet releasedCopy{};
+        if (!CopyIn(released, releasedCopy) || releasedCopy.vtable == nullptr) {
+            throw std::invalid_argument("_Fac_tidy: unreadable released facet");
+        }
+        GuestLocale::FacetVtable releasedVtable{};
+        if (!CopyIn(releasedCopy.vtable, releasedVtable) || releasedVtable.deleteObject == nullptr ||
+            !IsExecutableAddress(reinterpret_cast<const void*>(releasedVtable.deleteObject))) {
+            throw std::invalid_argument("_Fac_tidy: invalid released facet vtable");
+        }
+        releasedVtable.deleteObject(released);
+    }
 }
 
 }

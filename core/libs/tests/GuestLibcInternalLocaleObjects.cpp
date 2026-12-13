@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -167,6 +168,76 @@ void CheckGlobalLocale() {
     Require(_Getgloballocale_nid_postfix() == nullptr, "clearing the global locale stores null");
 }
 
+std::vector<GuestLocale::Facet*> releasedOrder;
+std::vector<GuestLocale::Facet*> deletedOrder;
+GuestLocale::Facet* reentrantTarget = nullptr;
+
+void APS5_VABI OrderedDelete(GuestLocale::Facet* self) {
+    deletedOrder.push_back(self);
+}
+
+GuestLocale::Facet* APS5_VABI OrderedRelease(GuestLocale::Facet* self) {
+    releasedOrder.push_back(self);
+    return --self->references == 0 ? self : nullptr;
+}
+
+void APS5_VABI ReentrantDelete(GuestLocale::Facet* self) {
+    deletedOrder.push_back(self);
+    if (reentrantTarget != nullptr) {
+        GuestLocale::Facet* next = reentrantTarget;
+        reentrantTarget = nullptr;
+        _ZNSt6locale5facet9_RegisterEv_nid_postfix(next);
+    }
+}
+
+const GuestLocale::FacetVtable orderedVtable{CountingDestroy, OrderedDelete, CountingRetain, OrderedRelease};
+const GuestLocale::FacetVtable reentrantVtable{CountingDestroy, ReentrantDelete, CountingRetain, OrderedRelease};
+
+void CheckFacTidy() {
+    releasedOrder.clear();
+    deletedOrder.clear();
+    _Fac_tidy_nid_postfix();
+    Require(releasedOrder.empty() && deletedOrder.empty(), "_Fac_tidy on an empty registry is a no-op");
+
+    GuestLocale::Facet first{&orderedVtable, 1, 0};
+    GuestLocale::Facet second{&orderedVtable, 2, 0};
+    GuestLocale::Facet third{&orderedVtable, 1, 0};
+
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&first);
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&second);
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&third);
+
+    _Fac_tidy_nid_postfix();
+    Require(releasedOrder.size() == 3 && releasedOrder[0] == &third && releasedOrder[1] == &second && releasedOrder[2] == &first,
+        "_Fac_tidy releases registered facets in LIFO order");
+    Require(deletedOrder.size() == 2 && deletedOrder[0] == &third && deletedOrder[1] == &first,
+        "_Fac_tidy deletes only facets whose reference count reached zero");
+    Require(first.references == 0 && second.references == 1 && third.references == 0,
+        "_Fac_tidy decrements each registered facet once");
+
+    _Fac_tidy_nid_postfix();
+    Require(releasedOrder.size() == 3 && deletedOrder.size() == 2,
+        "a second _Fac_tidy does not release or delete already tidied facets");
+
+    first.references = 1;
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&first);
+    _Fac_tidy_nid_postfix();
+    Require(first.references == 0 && releasedOrder.size() == 4 && deletedOrder.size() == 3,
+        "facets can be registered again after _Fac_tidy");
+
+    releasedOrder.clear();
+    deletedOrder.clear();
+    GuestLocale::Facet nested{&orderedVtable, 1, 0};
+    GuestLocale::Facet outer{&reentrantVtable, 1, 0};
+    reentrantTarget = &nested;
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&outer);
+    _Fac_tidy_nid_postfix();
+    Require(releasedOrder.size() == 2 && releasedOrder[0] == &outer && releasedOrder[1] == &nested,
+        "_Fac_tidy drains facets registered reentrantly during cleanup without deadlocking");
+    Require(deletedOrder.size() == 2 && deletedOrder[0] == &outer && deletedOrder[1] == &nested,
+        "_Fac_tidy deletes reentrantly registered facets");
+}
+
 void CheckGuardedGuestPointers() {
     struct GuardedPages {
         unsigned char* base = nullptr;
@@ -274,6 +345,25 @@ void CheckGuardedGuestPointers() {
     Require(Throws([&] { _Deletegloballocale_nid_postfix(&nonExecDeleteRef); }),
         "_Deletegloballocale rejects non-executable delete callback");
 
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&roImpl->base);
+    Require(Throws([] { _Fac_tidy_nid_postfix(); }),
+        "_Fac_tidy rejects read-only facet object");
+
+    GuestLocale::Facet badVtableFacet{reinterpret_cast<const GuestLocale::FacetVtable*>(pages.Guard()), 1, 0};
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&badVtableFacet);
+    Require(Throws([] { _Fac_tidy_nid_postfix(); }),
+        "_Fac_tidy rejects guard vtable");
+
+    GuestLocale::Facet nonExecReleaseFacet{&nonExecVtable, 1, 0};
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&nonExecReleaseFacet);
+    Require(Throws([] { _Fac_tidy_nid_postfix(); }),
+        "_Fac_tidy rejects non-executable release callback");
+
+    GuestLocale::Facet nonExecDeleteFacet{&nonExecDeleteVtable, 1, 0};
+    _ZNSt6locale5facet9_RegisterEv_nid_postfix(&nonExecDeleteFacet);
+    Require(Throws([] { _Fac_tidy_nid_postfix(); }),
+        "_Fac_tidy rejects non-executable delete callback");
+
     Require(errno == 53, "guarded pointer checks preserve errno");
 }
 
@@ -292,6 +382,7 @@ int main() {
     CheckLocimpCopy();
     CheckDeletegloballocale();
     CheckGlobalLocale();
+    CheckFacTidy();
 
     std::puts("libc internal _Locinfo, _Locimp base-object and global locale checks passed");
     return 0;

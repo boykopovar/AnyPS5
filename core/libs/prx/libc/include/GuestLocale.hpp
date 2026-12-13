@@ -559,6 +559,7 @@ extern "C" const GuestLocale::FacetVtable* LibcLocimpVtable_nid_no_patch();
 extern "C" GuestLocale::Implementation* LibcSwapGlobalLocale_nid_no_patch(GuestLocale::Implementation* next);
 extern "C" GuestLocale::Implementation* LibcAcquireGlobalLocale_nid_no_patch();
 extern "C" void LibcReleaseLocale_nid_no_patch(GuestLocale::Implementation* locale);
+extern "C" GuestLocale::Facet* LibcPopRegisteredFacet_nid_no_patch();
 
 namespace GuestLocale {
 
