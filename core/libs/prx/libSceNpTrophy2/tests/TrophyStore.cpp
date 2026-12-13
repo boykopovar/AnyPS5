@@ -204,6 +204,41 @@ void testLocaleIndependentRecords() {
           "records did not survive a number locale change");
 }
 
+void testStatStoreIncrement() {
+    const std::filesystem::path directory("increment");
+    {
+        NpTrophy2::StatStore store(directory);
+        check(store.Increment(InitialUser, 0, 1, 0, 3) == 1, "first increment did not advance from initial");
+        check(store.Increment(InitialUser, 0, 1, 0, 3) == 2, "second increment did not advance");
+        check(store.Increment(InitialUser, 0, 1, 0, 3) == 3, "third increment did not reach maximum");
+        check(store.Increment(InitialUser, 0, 1, 0, 3) == 3, "increment at maximum changed the stat");
+        check(store.Value(InitialUser, 0, 1) == std::optional<std::uint64_t>(3), "incremented stat value was not stored");
+    }
+    NpTrophy2::StatStore reloaded(directory);
+    check(reloaded.Value(InitialUser, 0, 1) == std::optional<std::uint64_t>(3), "incremented stat did not survive reload");
+
+    reloaded.Set(InitialUser, 0, 2, 10);
+    check(reloaded.Increment(InitialUser, 0, 2, 0, 5) == 10, "increment decreased a stat already above maximum");
+    check(reloaded.Value(InitialUser, 0, 2) == std::optional<std::uint64_t>(10), "stat above maximum changed in memory");
+    check(read("increment/268435456_0.stats.txt") == "1 3\n2 10\n", "increment overwrote a stat above maximum on disk");
+
+    check(reloaded.Increment(InitialUser, 0, 3, 8, 5) == 8, "increment with initial above maximum clamped downward");
+    check(reloaded.Value(InitialUser, 0, 3) == std::optional<std::uint64_t>(8), "initial above maximum was not stored");
+
+    reloaded.Set(InitialUser, 0, 4, UINT64_MAX - 1);
+    check(reloaded.Increment(InitialUser, 0, 4, 0, UINT64_MAX) == UINT64_MAX, "increment did not reach UINT64_MAX");
+    check(reloaded.Increment(InitialUser, 0, 4, 0, UINT64_MAX) == UINT64_MAX, "increment wrapped past UINT64_MAX");
+    check(reloaded.Increment(InitialUser, 0, 4, 0, 5) == UINT64_MAX, "increment above lower maximum clamped UINT64_MAX downward");
+    check(reloaded.Value(InitialUser, 0, 4) == std::optional<std::uint64_t>(UINT64_MAX), "UINT64_MAX stat value did not stay saturated");
+
+    NpTrophy2::StatStore verified(directory);
+    check(verified.Value(InitialUser, 0, 2) == std::optional<std::uint64_t>(10) &&
+              verified.Value(InitialUser, 0, 3) == std::optional<std::uint64_t>(8) &&
+              verified.Value(InitialUser, 0, 4) == std::optional<std::uint64_t>(UINT64_MAX),
+          "stats above maximum or at UINT64_MAX did not survive reload");
+    check(read("increment/268435456_0.stats.txt") == "1 3\n2 10\n3 8\n4 18446744073709551615\n", "stat record file content mismatch");
+}
+
 struct Seen {
     std::vector<NpTrophy2Unlock> unlocks;
 };
@@ -421,6 +456,7 @@ int main() {
     testPersistence();
     testDamagedRecords();
     testLocaleIndependentRecords();
+    testStatStoreIncrement();
     testQueries();
     testPostedUnlockRules();
     testRegisterContextLoadsTrophies();

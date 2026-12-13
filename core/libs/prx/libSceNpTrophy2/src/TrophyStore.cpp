@@ -209,7 +209,7 @@ std::uint64_t StatStore::Increment(std::int32_t userId, std::uint32_t serviceLab
     auto& stats = record({userId, serviceLabel});
     const auto found = stats.find(statId);
     const auto previous = found == stats.end() ? initial : std::max(initial, found->second);
-    const auto value = previous < maximum ? previous + 1 : maximum;
+    const auto value = previous < maximum ? previous + 1 : previous;
     if (found != stats.end() && found->second == value) return value;
     auto updated = stats;
     updated[statId] = value;
