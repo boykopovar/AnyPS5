@@ -536,6 +536,7 @@ void DynamicTypes() {
     Require(Address(multiBase) != Address(&multi), "the second base sits at an offset");
 
     DynamicTypeCacheMissData match{{"v.c", 1, 1}, &VptrBaseType, &typeid(VptrBase), 11};
+    DynamicTypeCacheMissData anyType{{"v.c", 3, 1}, &VptrUnrelatedType, &typeid(VptrUnrelated), 4};
     Expect(Run([&] {
                __ubsan_handle_dynamic_type_cache_miss(&match, Address(derivedBase), 0x10001);
                Require(__ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] == 0x10001, "a matching type fills the cache");
@@ -543,6 +544,8 @@ void DynamicTypes() {
                Require(__ubsan_vptr_type_cache_nid_postfix[0x20002 % 128] == 0x20002, "a base at an offset matches");
                __ubsan_handle_dynamic_type_cache_miss(&match, Address(diamondBase), 0x30003);
                Require(__ubsan_vptr_type_cache_nid_postfix[0x30003 % 128] == 0x30003, "a virtual base matches");
+               __ubsan_handle_dynamic_type_cache_miss(&anyType, Address(&diamond), 0x60006);
+               Require(__ubsan_vptr_type_cache_nid_postfix[0x60006 % 128] == 0x60006, "a virtual base matches an unrelated requested type");
                __ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] = 0;
                __ubsan_handle_dynamic_type_cache_miss(&match, Address(&unrelated), 0x10001);
                Require(__ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] == 0x10001, "an evicted hash refills from the hash set");
