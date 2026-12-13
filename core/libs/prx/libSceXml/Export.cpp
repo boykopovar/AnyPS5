@@ -38,7 +38,7 @@ struct XmlAllocatorWrapper {
 
 static_assert(sizeof(XmlAllocatorWrapper) == XmlAllocatorWrapperSize);
 
-std::atomic<int> g_xmlActiveInitializers = 0;
+std::atomic<XmlHandle*> g_xmlInitializerClaim = nullptr;
 XmlAllocatorWrapper* g_xmlAllocatorWrapper = nullptr;
 std::atomic<int> g_xmlEngineUsers = 0;
 void* g_xmlEngineState = nullptr;
@@ -54,19 +54,21 @@ void XmlDeallocate(XmlMemAllocator* allocator, void* pointer, void* userData) {
 }
 
 struct ActiveInitializerGate {
-    bool held = true;
+    XmlHandle* claim = nullptr;
 
-    ActiveInitializerGate() = default;
+    explicit ActiveInitializerGate(XmlHandle* claimed) : claim(claimed) {}
 
     ~ActiveInitializerGate() {
-        if (held) g_xmlActiveInitializers.store(0);
+        if (claim == nullptr) return;
+        XmlHandle* expected = claim;
+        g_xmlInitializerClaim.compare_exchange_strong(expected, nullptr);
     }
 
     ActiveInitializerGate(const ActiveInitializerGate&) = delete;
     ActiveInitializerGate& operator=(const ActiveInitializerGate&) = delete;
 
     void release() noexcept {
-        held = false;
+        claim = nullptr;
     }
 };
 
@@ -152,7 +154,7 @@ std::size_t GuestStringLength(const char* buffer) {
 }
 
 void XmlTerminate(XmlHandle* self) {
-    ActiveInitializerGate gate;
+    ActiveInitializerGate gate(self);
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
@@ -239,9 +241,9 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (!CopyInGuest(localSelf, self)) return XmlErrorInvalidParameter;
     if (localSelf.impl != nullptr) return XmlAlreadyInitialized;
     if (parameter == nullptr) return XmlErrorInvalidParameter;
-    int expected = 0;
-    if (!g_xmlActiveInitializers.compare_exchange_strong(expected, 1)) return XmlAlreadyInitialized;
-    ActiveInitializerGate gate;
+    XmlHandle* expected = nullptr;
+    if (!g_xmlInitializerClaim.compare_exchange_strong(expected, self)) return XmlAlreadyInitialized;
+    ActiveInitializerGate gate(self);
     XmlInitParameter localParam{};
     if (!CopyInGuest(localParam, parameter)) return XmlErrorInvalidParameter;
     if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");

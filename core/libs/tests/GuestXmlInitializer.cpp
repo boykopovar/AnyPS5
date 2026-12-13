@@ -239,6 +239,7 @@ struct PausedAllocator {
     std::string log;
     std::size_t allocations = 0;
     std::size_t pauseAt = 0;
+    std::size_t failAt = 0;
     std::mutex mutex;
     std::condition_variable changed;
     bool paused = false;
@@ -250,6 +251,7 @@ void* APS5_VABI PausedAllocate(XmlMemAllocator* self, std::size_t size, void* us
     Require(userData == allocator->userData, "paused allocate receives this allocator's user data");
     ++allocator->allocations;
     allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->failAt) return nullptr;
     if (allocator->allocations == allocator->pauseAt) {
         std::unique_lock lock(allocator->mutex);
         allocator->paused = true;
@@ -311,6 +313,65 @@ void TestConcurrentInitialize() {
     Require(_ZN3sce3Xml11Initializer9terminateEv(&one) == 0, "the winning initializer terminates");
     Require(first.log == "a32 a16 a200 f2 f1 f0 ", "the winning initializer frees its own blocks through its own allocator");
     for (void* block : first.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+void TestRetainedFailedHandleDoesNotReleaseOtherClaim() {
+    PausedAllocator retained{};
+    retained.base.vtable = &g_pausedVtable;
+    retained.userData = reinterpret_cast<void*>(0x1234);
+    retained.failAt = 3;
+    PausedAllocator concurrent{};
+    concurrent.base.vtable = &g_pausedVtable;
+    concurrent.userData = reinterpret_cast<void*>(0x5678);
+    concurrent.pauseAt = 2;
+    PausedAllocator third{};
+    third.base.vtable = &g_pausedVtable;
+    third.userData = reinterpret_cast<void*>(0x9abc);
+    const XmlInitParameter retainedParameter{&retained.base, retained.userData, {0x10000, 0x7777}};
+    const XmlInitParameter concurrentParameter{&concurrent.base, concurrent.userData, {0x10000, 0x7777}};
+    const XmlInitParameter thirdParameter{&third.base, third.userData, {0x10000, 0x7777}};
+    XmlHandle a{nullptr};
+    XmlHandle b{nullptr};
+    XmlHandle c{nullptr};
+    Require(Initialize(&a, &retainedParameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "a failed engine allocation keeps the handle set");
+    Require(retained.log == "a32 a16 a200 ", "the retained handle allocates the implementation, the wrapper and the engine block");
+
+    int resultB = -1;
+    std::thread worker([&] {
+        resultB = Initialize(&b, &concurrentParameter);
+    });
+    {
+        std::unique_lock lock(concurrent.mutex);
+        concurrent.changed.wait(lock, [&concurrent] { return concurrent.paused; });
+    }
+
+    Require(Terminate(&a, &retainedParameter) == 0, "the retained handle terminates while another initializer is parked");
+    Require(retained.log == "a32 a16 a200 f1 f0 ", "the retained handle frees only its own wrapper and implementation");
+
+    const int resultC = Initialize(&c, &thirdParameter);
+    if (resultC != 0x00850003 || c.impl != nullptr) {
+        std::fprintf(stderr, "C: result %#x set %d log '%s'\n", static_cast<unsigned>(resultC), c.impl != nullptr ? 1 : 0, third.log.c_str());
+        Require(false, "a third initializer stays excluded while the parked initializer owns the claim");
+    }
+    Require(third.allocations == 0 && third.blocks.empty(), "the excluded initializer never calls its allocator");
+
+    {
+        std::lock_guard lock(concurrent.mutex);
+        concurrent.release = true;
+    }
+    concurrent.changed.notify_all();
+    worker.join();
+
+    Require(resultB == 0 && b.impl != nullptr, "the parked initializer completes once its allocator returns");
+    Require(concurrent.log == "a32 a16 a200 ", "the parked initializer allocates the wrapper and the engine block");
+    Require(Terminate(&b, &concurrentParameter) == 0, "the parked initializer terminates");
+    Require(concurrent.log == "a32 a16 a200 f2 f1 f0 ", "the parked initializer frees its own blocks");
+    for (void* block : retained.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : concurrent.blocks) {
         if (block != nullptr) std::free(block);
     }
 }
@@ -670,6 +731,7 @@ void TestSaxSplitUtf8Bom() {
 }
 
 int main() {
+    TestRetainedFailedHandleDoesNotReleaseOtherClaim();
     TestMemAllocatorBase();
     TestInitializerNullValidation();
     TestSimpleDataConstructors();
