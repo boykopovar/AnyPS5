@@ -5,6 +5,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cerrno>
@@ -478,6 +479,69 @@ void CheckGuardedGuestPointers() {
     Require(errno == 71, "guarded pointer checks preserve errno");
 }
 
+void CheckShowbaseTrailingSymbol() {
+    GuestLocale::Facet moneyFacet{};
+    _ZNSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEEC2Em_nid_postfix(&moneyFacet, 1);
+
+    SonyLconv* conventions = localeconv_nid_postfix();
+    struct LconvGuard {
+        SonyLconv* target;
+        SonyLconv saved;
+        ~LconvGuard() { *target = saved; }
+    } guard{conventions, *conventions};
+
+    static char dollar[] = "$";
+    static char minus[] = "-";
+    conventions->monetary[0] = dollar;
+    conventions->monetary[5] = minus;
+    conventions->chars[1] = 0;
+    conventions->chars[2] = 2;
+    conventions->chars[3] = 0;
+
+    GuestLocale::IosBase showbaseStream{};
+    showbaseStream.flags = 0x80;
+
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("- 42"));
+        BindBufferedWide(sb);
+        std::int32_t state = 0;
+        long double value = 0.0L;
+        _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&moneyFacet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &showbaseStream, &state, &value);
+        Require(state == 1 && value == -42.0L, "showbase accepts omitted trailing currency symbol at index 3 with single-char sign");
+    }
+
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("- 42$"));
+        BindBufferedWide(sb);
+        std::int32_t state = 0;
+        long double value = 0.0L;
+        _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&moneyFacet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &showbaseStream, &state, &value);
+        Require(state == 1 && value == -42.0L, "showbase accepts present trailing currency symbol at index 3");
+    }
+
+    conventions->chars[1] = 1;
+    conventions->chars[2] = 0;
+    conventions->chars[3] = 0;
+
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("-42"));
+        BindBufferedWide(sb);
+        std::int32_t state = 0;
+        long double value = 99.0L;
+        _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&moneyFacet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &showbaseStream, &state, &value);
+        Require(state == 2 && value == 99.0L, "showbase requires non-trailing currency symbol");
+    }
+
+    {
+        auto sb = MakeBufferedWide(AsciiToWide("-$42"));
+        BindBufferedWide(sb);
+        std::int32_t state = 0;
+        long double value = 0.0L;
+        _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&moneyFacet, MakeWideIter(&sb.buffer), MakeWideIter(nullptr), false, &showbaseStream, &state, &value);
+        Require(state == 1 && value == -42.0L, "showbase accepts present non-trailing currency symbol");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -491,6 +555,7 @@ int main() {
     CheckEndToEndDispatchAndParsing();
     CheckCustomWideCtype();
     CheckGuardedGuestPointers();
+    CheckShowbaseTrailingSymbol();
 
     std::puts("libc internal money_get<wchar_t> checks passed");
     return 0;

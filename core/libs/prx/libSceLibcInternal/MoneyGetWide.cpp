@@ -358,8 +358,8 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
         switch (pattern.field[index]) {
             case '$': {
                 std::basic_string<std::uint16_t> symbol = currency;
-                if (!symbol.empty() && (streamCopy.flags & IosShowBase) == 0) {
-                    if ((!AtEnd(first, last, caller) && PeekWide(first, caller) != symbol[0])
+                if (!symbol.empty()) {
+                    if (((streamCopy.flags & IosShowBase) == 0 && !AtEnd(first, last, caller) && PeekWide(first, caller) != symbol[0])
                         || (index == 3 && sign.size() <= 1 && (AtEnd(first, last, caller) || PeekWide(first, caller) != symbol[0]))) {
                         symbol.clear();
                     }
