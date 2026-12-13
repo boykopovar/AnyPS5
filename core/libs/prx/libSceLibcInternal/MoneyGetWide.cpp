@@ -583,7 +583,19 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
     std::size_t index = 0;
     if (digits[0] == '-') mapped[index++] = atoms[MoneyMinusAtom];
     for (; index < digits.size(); ++index) mapped[index] = atoms[static_cast<std::size_t>(digits[index] - '0')];
-    _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
+    {
+        GuestLocale::String currentValue{};
+        const GuestWriteScope valueWrite(value, sizeof(GuestLocale::String));
+        if (!CopyIn(value, currentValue) || !valueWrite.ok) GuestFault_nid_no_patch(__func__);
+        constexpr std::size_t wideInlineCapacity = 7;
+        if (currentValue.capacity > wideInlineCapacity && mapped.size() <= currentValue.capacity) {
+            const GuestWriteScope dataWrite(currentValue.pointer, (mapped.size() + 1) * WideElementSize);
+            if (!dataWrite.ok) GuestFault_nid_no_patch(__func__);
+            _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
+        } else {
+            _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
+        }
+    }
     std::int32_t currentState = 0;
     if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
         GuestFault_nid_no_patch(__func__);
