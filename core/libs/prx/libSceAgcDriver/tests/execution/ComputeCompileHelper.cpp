@@ -135,7 +135,10 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
         lines.clear();
         const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, [&] {
             ++waits;
-            if (waits == 2) std::this_thread::sleep_for(20ms);
+            if (waits == 2) {
+                const auto until = std::chrono::steady_clock::now() + 20ms;
+                while (std::chrono::steady_clock::now() < until) std::this_thread::sleep_until(until);
+            }
             return AgcDriver::ComputeHelperMemory::Admission{room, waits == 2 || !room};
         }, "0x1234 (5 SPIR-V words)", [&](const std::string& line) { lines.push_back(line); });
         std::error_code ignored;
@@ -437,6 +440,8 @@ int CheckHelperDeclinesOtherDevice() {
     other.vendorId ^= 0xffffu;
     other.deviceId ^= 0xffffu;
     other.pipelineCacheUuid[0] ^= 0xffu;
+    auto stale = capture;
+    stale.pipelineCacheUuid[0] ^= 0xffu;
     const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-device-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(directory);
     const auto write = [&](const AgcDriver::ComputePipelineCapture& value, const char* name) {
@@ -452,11 +457,50 @@ int CheckHelperDeclinesOtherDevice() {
     const bool sameRan = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, samePath, directory / "same.vkcache", sameError);
     const bool otherRan = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, otherPath, directory / "other.vkcache", otherError);
     const bool otherCache = std::filesystem::exists(directory / "other.vkcache");
+    std::string staleError;
+    const bool staleRan = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, write(stale, "stale.aps5cp"), directory / "stale.vkcache", staleError);
+    const bool staleCache = std::filesystem::exists(directory / "stale.vkcache");
+    const auto setGpuIndex = [](const std::string& value) {
+#ifdef _WIN32
+        return _putenv_s("ANYPS5_GPU_INDEX", value.c_str()) == 0;
+#else
+        return (value.empty() ? unsetenv("ANYPS5_GPU_INDEX") : setenv("ANYPS5_GPU_INDEX", value.c_str(), 1)) == 0;
+#endif
+    };
+    const bool gpuChosen = std::ranges::any_of(std::array{"ANYPS5_GPU", "ANYPS5_GPU_INDEX"}, [](const char* name) {
+        const char* value = std::getenv(name);
+        return value != nullptr && *value != '\0';
+    });
+    unsigned matchingDevices = 0;
+    std::vector<std::string> declined;
+    std::string unexpected;
+    for (unsigned index = 0; !gpuChosen && index < 64u; ++index) {
+        Require(setGpuIndex(std::to_string(index)), "ANYPS5_GPU_INDEX could not be set for the helper");
+        std::string indexError;
+        const auto cache = directory / ("index-" + std::to_string(index) + ".vkcache");
+        if (AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, samePath, cache, indexError)) {
+            ++matchingDevices;
+            continue;
+        }
+        if (indexError.find("no usable device at ANYPS5_GPU_INDEX=") != std::string::npos) break;
+        if (indexError.find("but the selected device is") == std::string::npos || std::filesystem::exists(cache)) {
+            unexpected = "ANYPS5_GPU_INDEX=" + std::to_string(index) + ": " + indexError;
+            break;
+        }
+        declined.push_back(indexError);
+    }
+    if (!gpuChosen) Require(setGpuIndex(""), "ANYPS5_GPU_INDEX could not be cleared");
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
     Require(sameRan, "the helper did not compile a capture made on the device it runs on: " + sameError);
     Require(!otherRan && !otherCache && otherError.find(other.deviceName) != std::string::npos, "the helper compiled a capture made on another device instead of declining it: " + otherError);
-    std::cout << "compute compile helper declines a capture made on another device: " << otherError << '\n';
+    Require(!staleRan && !staleCache && staleError.find("but the selected device is") != std::string::npos, "the helper compiled a capture whose pipeline cache UUID differs from its device's instead of declining it: " + staleError);
+    Require(unexpected.empty(), "the helper neither compiled nor declined a capture on an installed device: " + unexpected);
+    Require(gpuChosen || matchingDevices != 0u, "the helper compiled the capture on no installed device");
+    std::cout << "compute compile helper declines a capture made on another device: " << otherError << "; " << staleError << '\n';
+    if (gpuChosen) std::cout << "a device is chosen by ANYPS5_GPU or ANYPS5_GPU_INDEX, so the capture was not replayed on each installed device\n";
+    std::cout << "the capture compiled on " << matchingDevices << " installed device(s) and was declined on " << declined.size() << " other(s)\n";
+    for (const auto& line : declined) std::cout << line << '\n';
     return 0;
 }
 
