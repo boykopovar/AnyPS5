@@ -110,7 +110,7 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     if (length != sizeof(UserMcontext)) return;
     const auto invalidate = [&] {
         const std::uint64_t invalid = 0;
-        if (!GuestCopyOut_nid_no_patch(&context->mcontext.len, &invalid, sizeof(invalid))) GuestFault_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(registers + offsetof(UserMcontext, len)), &invalid, sizeof(invalid))) GuestFault_nid_no_patch(__func__);
     };
     if (count < 0 || count > MaximumArguments) {
         invalidate();

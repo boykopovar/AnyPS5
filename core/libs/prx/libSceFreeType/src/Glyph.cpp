@@ -18,6 +18,7 @@
 
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -134,7 +135,7 @@ struct Glyph {
         native.flags = guest.flags;
     }
 
-    void Publish(const char* function, const std::vector<GuestVector>* sourcePoints = nullptr) {
+    void Publish(const char* function, const SmallBuffer<GuestVector, 128>* sourcePoints = nullptr) {
         *Root() = {library, host->clazz, static_cast<std::uint32_t>(host->format), {host->advance.x, host->advance.y}};
         if (isBitmap) {
             const auto* native = reinterpret_cast<FT_BitmapGlyph>(host.get());
@@ -146,7 +147,7 @@ struct Glyph {
             const auto& native = reinterpret_cast<FT_OutlineGlyph>(host.get())->outline;
             points.resize(native.n_points);
             if (native.n_points && !native.points) NotImplemented_nid_no_patch(function);
-            if (sourcePoints && sourcePoints->size() < points.size()) NotImplemented_nid_no_patch(function);
+            if (sourcePoints && sourcePoints->Size() < points.size()) NotImplemented_nid_no_patch(function);
             for (std::size_t index = 0; index < points.size(); ++index) {
                 points[index] = sourcePoints ? (*sourcePoints)[index]
                                              : GuestVector{static_cast<std::int64_t>(native.points[index].x), static_cast<std::int64_t>(native.points[index].y)};
@@ -176,10 +177,10 @@ FT_Bitmap Bitmap(const GuestBitmap& bitmap) {
 
 struct Outline {
     FT_Outline native{};
-    std::vector<FT_Vector> points;
-    std::vector<GuestVector> guestPoints;
-    std::vector<unsigned char> tags;
-    std::vector<std::uint16_t> contours;
+    SmallBuffer<FT_Vector, 128> points;
+    SmallBuffer<GuestVector, 128> guestPoints;
+    SmallBuffer<unsigned char, 128> tags;
+    SmallBuffer<std::uint16_t, 32> contours;
     bool valid = true;
 
     Outline(const GuestOutline& outline, const char* function) {
@@ -195,34 +196,34 @@ struct Outline {
                 valid = false;
                 return;
             }
-            guestPoints.resize(outline.n_points);
-            if (!TryCopyIn(guestPoints.data(), outline.points, guestPoints.size() * sizeof(GuestVector))) {
+            guestPoints.ResizeUninitialized(outline.n_points);
+            if (!TryCopyIn(guestPoints.Data(), outline.points, guestPoints.Size() * sizeof(GuestVector))) {
                 valid = false;
                 return;
             }
-            points.resize(outline.n_points);
-            for (std::size_t index = 0; index < points.size(); ++index) {
+            points.ResizeUninitialized(outline.n_points);
+            for (std::size_t index = 0; index < points.Size(); ++index) {
                 points[index] = {static_cast<FT_Pos>(guestPoints[index].x), static_cast<FT_Pos>(guestPoints[index].y)};
             }
-            native.points = points.data();
-            tags.resize(outline.n_points);
-            if (!TryCopyIn(tags.data(), outline.tags, tags.size())) {
+            native.points = points.Data();
+            tags.ResizeUninitialized(outline.n_points);
+            if (!TryCopyIn(tags.Data(), outline.tags, tags.Size())) {
                 valid = false;
                 return;
             }
-            native.tags = reinterpret_cast<decltype(native.tags)>(tags.data());
+            native.tags = reinterpret_cast<decltype(native.tags)>(tags.Data());
         }
         if (outline.n_contours) {
             if (!outline.contours) {
                 valid = false;
                 return;
             }
-            contours.resize(outline.n_contours);
-            if (!TryCopyIn(contours.data(), outline.contours, contours.size() * sizeof(std::uint16_t))) {
+            contours.ResizeUninitialized(outline.n_contours);
+            if (!TryCopyIn(contours.Data(), outline.contours, contours.Size() * sizeof(std::uint16_t))) {
                 valid = false;
                 return;
             }
-            native.contours = reinterpret_cast<decltype(native.contours)>(contours.data());
+            native.contours = reinterpret_cast<decltype(native.contours)>(contours.Data());
         }
     }
 };
