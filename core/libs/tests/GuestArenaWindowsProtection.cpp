@@ -1,5 +1,6 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <windows.h>
 #include <array>
 #include <cstdint>
@@ -8,7 +9,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
-#include <string_view>
+#include <system_error>
 
 namespace {
 
@@ -118,26 +119,39 @@ void FailedHostWriteLeavesNoActiveWriter() {
         return count;
     };
     collect(true);
+    Require(collect(false) == 0);
     Require(HostProtection(base) == PAGE_READONLY);
 
     const auto process = GetCurrentProcess();
     Require(unmap(process, base, MEM_PRESERVE_PLACEHOLDER) != 0);
     bool protectionFailed = false;
     try {
-        static_cast<void>(GuestArena::GuestArenaBeginHostWrite_nid_postfix(base, 16));
-    } catch (const std::runtime_error& error) {
-        protectionFailed = std::string_view(error.what()).starts_with("open shared memory to a host write");
+        const GuestArena::HostWrite write(base, 16);
+    } catch (const std::system_error& error) {
+        protectionFailed = error.code().value() == ERROR_INVALID_ADDRESS;
     }
     Require(map(section, process, base, 0, bytes, MEM_REPLACE_PLACEHOLDER, PAGE_EXECUTE_READWRITE, nullptr, 0) == base);
     DWORD previous = 0;
     Require(VirtualProtect(base, bytes, PAGE_READONLY, &previous) != 0);
-    Require(CloseHandle(section) != 0);
     Require(protectionFailed);
     collect(true);
     Require(collect(false) == 0);
 
-    Require(GuestArena::GuestArenaBeginHostWrite_nid_postfix(base, 16));
-    GuestArena::GuestArenaEndHostWrite_nid_postfix(base, 16);
+    {
+        const GuestArena::HostWrite write(base, 16);
+        Require(write.Open() && HostProtection(base) == PAGE_READWRITE);
+    }
+    Require(collect(true) == 1);
+    Require(HostProtection(base) == PAGE_READONLY && collect(false) == 0);
+    GuestArena::GuestArenaReset_nid_postfix(base, bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
+    Require(CloseHandle(section) != 0);
+
+    GuestArena::GuestArenaCommit_nid_postfix(base, bytes, ReadWrite, bytes);
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    Require(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t, std::uintptr_t) {}));
+    Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, Small));
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address, Small);
     GuestArena::GuestArenaReset_nid_postfix(base, bytes);
     GuestArena::GuestArenaRelease_nid_postfix(base, bytes);
 }
