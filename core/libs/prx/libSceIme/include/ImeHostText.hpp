@@ -10,6 +10,7 @@ namespace ImeHostText {
 inline constexpr std::size_t MaxClipboardBytes = 65536;
 
 inline std::size_t BoundedUtf8Size(const char* text, std::size_t size) {
+    if (text == nullptr || size == 0) return 0;
     if (size <= MaxClipboardBytes) return size;
     if ((static_cast<unsigned char>(text[MaxClipboardBytes]) & 0xc0) != 0x80) {
         return MaxClipboardBytes;
@@ -28,6 +29,7 @@ inline std::size_t BoundedUtf8Size(const char* text, std::size_t size) {
 
 inline std::u32string DecodeUtf8Lenient(const char* text, std::size_t size, bool dropIncompleteTail) {
     std::u32string points;
+    if (text == nullptr || size == 0) return points;
     std::size_t i = 0;
     while (i < size) {
         const auto lead = static_cast<unsigned char>(text[i]);
@@ -53,8 +55,18 @@ inline std::u32string DecodeUtf8Lenient(const char* text, std::size_t size, bool
             ++present;
         }
         if (present < extra) {
+            bool validPrefix = true;
+            if (present > 0) {
+                const auto cont = static_cast<unsigned char>(text[i + 1]);
+                if ((lead == 0xe0 && cont < 0xa0) ||
+                    (lead == 0xed && cont >= 0xa0) ||
+                    (lead == 0xf0 && cont < 0x90) ||
+                    (lead == 0xf4 && cont >= 0x90)) {
+                    validPrefix = false;
+                }
+            }
             const bool endOfInput = i + 1 + present >= size;
-            if (!(endOfInput && dropIncompleteTail)) points.push_back(0xfffd);
+            if (!(endOfInput && dropIncompleteTail && validPrefix)) points.push_back(0xfffd);
             i += 1 + present;
             continue;
         }
@@ -66,6 +78,9 @@ inline std::u32string DecodeUtf8Lenient(const char* text, std::size_t size, bool
 }
 
 inline void AppendUtf16(std::u16string& units, char32_t point) {
+    if (point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) {
+        point = 0xfffd;
+    }
     if (point >= 0x10000) {
         point -= 0x10000;
         units.push_back(static_cast<char16_t>(0xd800 + (point >> 10)));

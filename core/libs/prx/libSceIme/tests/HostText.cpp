@@ -40,6 +40,32 @@ void replaces_invalid_utf8() {
     check(preedit("a\xe3\x81") == u"a", "an incomplete tail is dropped in a preedit cut at 32 bytes");
     check(preedit("\xe3\x81\x82\xe3\x81") == u"\u3042", "only the cut sequence of a preedit is dropped");
     check(preedit("\xe3\x81" "A") == u"\uFFFDA", "a sequence broken inside a preedit is still replaced");
+    check(preedit("a\xe0\x80") == u"a\uFFFD", "an overlong three-byte EOF prefix is replaced in a preedit");
+    check(preedit("a\xed\xa0") == u"a\uFFFD", "a surrogate EOF prefix is replaced in a preedit");
+    check(preedit("a\xf0\x80") == u"a\uFFFD", "an overlong four-byte EOF prefix is replaced in a preedit");
+    check(preedit("a\xf0\x80\x80") == u"a\uFFFD", "a two-byte overlong four-byte EOF prefix is replaced in a preedit");
+    check(preedit("a\xf4\x90") == u"a\uFFFD", "an out-of-range four-byte EOF prefix is replaced in a preedit");
+    check(preedit("a\xe0\xa0") == u"a", "a valid three-byte E0 EOF prefix is still dropped in a preedit");
+    check(preedit("a\xed\x9f") == u"a", "a valid three-byte ED EOF prefix is still dropped in a preedit");
+    check(preedit("a\xf0\x90") == u"a", "a valid four-byte F0 EOF prefix is still dropped in a preedit");
+    check(preedit("a\xf4\x8f") == u"a", "a valid four-byte F4 EOF prefix is still dropped in a preedit");
+}
+
+void rejects_non_scalar_utf16() {
+    std::u16string units;
+    AppendUtf16(units, 0xd800);
+    AppendUtf16(units, 0xdfff);
+    AppendUtf16(units, 0x110000);
+    check(units == u"\uFFFD\uFFFD\uFFFD", "non-scalar code points map to U+FFFD in UTF-16");
+}
+
+void handles_null_inputs() {
+    check(BoundedUtf8Size(nullptr, 16) == 0, "null text with small nonzero size returns 0");
+    check(BoundedUtf8Size(nullptr, MaxClipboardBytes + 16) == 0, "null text with oversized nonzero size returns 0");
+    check(DecodeUtf8Lenient(nullptr, 16, false).empty(), "DecodeUtf8Lenient returns empty for null text");
+    check(PreeditUnits(nullptr, 16).empty(), "PreeditUnits returns empty for null text");
+    check(ClipboardUnits(nullptr, 16, false).empty(), "ClipboardUnits returns empty for null text");
+    check(ClipboardUnits(nullptr, MaxClipboardBytes + 16, true).empty(), "ClipboardUnits returns empty for oversized null text");
 }
 
 void strips_control_characters() {
@@ -117,6 +143,8 @@ int main() {
     try {
         decodes_valid_utf8();
         replaces_invalid_utf8();
+        rejects_non_scalar_utf16();
+        handles_null_inputs();
         strips_control_characters();
         handles_line_breaks();
         bounds_huge_clipboards();
