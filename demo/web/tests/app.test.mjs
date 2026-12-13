@@ -248,7 +248,10 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(get("convert").disabled, true);
     if (kind === "folder") {
       get("folder").files = [{ name: "eboot.bin", webkitRelativePath: "app/eboot.bin" }];
+      get("folder").value = "app";
       get("folder").onchange();
+      assert.equal(get("folder").value, "");
+      assert.equal(workers[0].messages[0].inputs[0].files[0].path, "app/eboot.bin");
     } else {
       get("file").files = kind === "batch" ? [{ name: "first.zip" }, { name: "second.zip" }] : [{ name: "first.zip" }];
       get("file").onchange();
@@ -570,11 +573,13 @@ test("release information retry can fail again and later recover", async t => {
   get("file").onchange();
   await setImmediate();
   assert.equal(calls, 2);
-  assert.equal(workers[0].terminated, true);
-  assert.equal(get("error").hidden, false);
-  get("file").files = [{ name: "second.zip" }];
-  get("file").onchange();
-  await inspect(workers[1], 1);
+  assert.equal(workers[0].terminated, false);
+  await inspect(workers[0], 1);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(get("convert").disabled, true);
+  get("retry-release").onclick();
+  get("retry-release").onclick();
+  assert.equal(workers.length, 1);
   get("acknowledge").checked = true;
   get("acknowledge").listeners.get("change")();
   await setImmediate();
@@ -583,6 +588,32 @@ test("release information retry can fail again and later recover", async t => {
   assert.equal(get("convert").disabled, false);
 });
 
+
+test("a failed release refresh preserves inspection and invalidates its retry on change", async t => {
+  const refresh = deferred();
+  const retry = deferred();
+  let calls = 0;
+  const { get, workers } = await setup(t, "release-retry-change", {
+    fetch: async () => [validReleaseResponse(), refresh.promise, retry.promise, validReleaseResponse()][calls++]
+  });
+  const first = await selected(get, workers, "first.zip");
+  refresh.resolve({ ok: false, status: 503 });
+  await setImmediate();
+  assert.equal(first.terminated, false);
+  assert.equal(get("acknowledge").checked, true);
+  assert.equal(get("convert").disabled, true);
+  assert.match(get("release-message").textContent, /503/u);
+  get("locale").onclick();
+  assert.match(get("release-message").textContent, /Release-Informationen/u);
+  get("retry-release").onclick();
+  get("change").onclick();
+  await selected(get, workers, "new.zip");
+  retry.reject(new TypeError("old failure"));
+  await setImmediate();
+  assert.equal(get("release-failure").hidden, true);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(workers[1].terminated, false);
+});
 
 test("a rejected release request cannot replace cancellation or terminate a newer inspection", async t => {
   const pending = deferred();
@@ -662,11 +693,12 @@ test("a late successful release request cannot hide a replacement request failur
   get("file").onchange();
   replacement.reject(new TypeError("replacement failure"));
   await setImmediate();
-  assert.equal(get("error").hidden, false);
-  assert.equal(workers[1].terminated, true);
+  await inspect(workers[1], 1);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(workers[1].terminated, false);
   old.resolve(validReleaseResponse());
   await setImmediate();
-  assert.equal(get("error").hidden, false);
+  assert.equal(get("release-failure").hidden, false);
   assert.equal(get("convert").disabled, true);
 });
 
