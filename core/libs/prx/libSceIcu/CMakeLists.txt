@@ -97,6 +97,7 @@ endif()
 target_sources(libSceIcu PRIVATE Properties.cpp CaseMapping.cpp CaseProperties.cpp)
 target_sources(libSceIcu PRIVATE Bidi.cpp CharsetDetection.cpp Normalization.cpp CodePoints.cpp)
 target_link_libraries(libSceIcu PRIVATE icu_common icu_i18n)
+target_sources(libSceIcu PRIVATE ConverterCcsid.cpp)
 target_sources(libSceIcu PRIVATE Availability.cpp StringHash.cpp InvariantChars.cpp)
 target_sources(libSceIcu PRIVATE CollatorAvailability.cpp)
 target_sources(libSceIcu PRIVATE UnicodeStringHash.cpp)
@@ -976,6 +977,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_normalizer_string_checks_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizerStringChecks.cpp)
+    target_include_directories(guest_icu_normalizer_string_checks_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer_string_checks_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_normalizer_string_checks_tests)
+    add_test(NAME guest_icu_normalizer_string_checks COMMAND guest_icu_normalizer_string_checks_tests)
+    set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
     add_test_executable(guest_icu_unicode_string_hash_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeStringHash.cpp)
     target_include_directories(guest_icu_unicode_string_hash_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_unicode_string_hash_tests PRIVATE libSceIcu libc icu_common)
@@ -1010,6 +1022,7 @@ set(ICU_RECOVERED_SOURCES
     DateTimePatternGenerator.cpp
     FieldPositionIterator.cpp
     FormattedValue.cpp
+    FormattedValueBackend.cpp
     Idna.cpp
     ListFormatter.cpp
     ListFormatterBackend.cpp
@@ -1062,6 +1075,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_recovered_signatures PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_formatted_value_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/FormattedValueBehavior.cpp)
+    target_include_directories(guest_icu_formatted_value_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_formatted_value_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_formatted_value_behavior_tests)
+    add_test(NAME guest_icu_formatted_value_behavior COMMAND guest_icu_formatted_value_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
@@ -1516,4 +1540,17 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
         endif()
     endforeach()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_converter_ccsid_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ConverterCcsid.cpp)
+    target_include_directories(guest_icu_converter_ccsid_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_converter_ccsid_tests PRIVATE libSceIcu libc libkernel)
+    configure_windows_unwind(guest_icu_converter_ccsid_tests)
+    add_test(NAME guest_icu_converter_ccsid COMMAND guest_icu_converter_ccsid_tests)
+    set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
