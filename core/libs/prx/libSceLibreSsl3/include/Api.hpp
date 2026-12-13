@@ -404,6 +404,7 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
 LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** key,
     LibreSslPemPasswordCallback passwordCallback, void* userData);
 std::uint64_t APS5_VABI SSL_CIPHER_get_id_nid_postfix(const LibreSsl3Cipher* cipher);
+char* APS5_VABI SSL_CIPHER_get_version_nid_disambig1_nid_postfix(const void* cipher);
 int APS5_VABI SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher, std::int32_t* algorithmBits);
 const char* APS5_VABI SSL_CIPHER_get_name_nid_disambig1_nid_postfix(const LibreSsl3Cipher* cipher);
 int APS5_VABI SSL_CTX_add1_chain_cert_nid_postfix(LibreSsl3SslCtx* context, LibreSsl3X509* certificate);
@@ -416,6 +417,7 @@ std::int64_t APS5_VABI SSL_SESSION_set_time_nid_postfix(void* session, std::int6
 std::uint64_t APS5_VABI SSL_SESSION_get_master_key_nid_postfix(const void* session, unsigned char* out, std::uint64_t outLength);
 int APS5_VABI SSL_do_handshake_nid_postfix(LibreSslSsl* ssl);
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl);
+void* APS5_VABI SSL_get_rbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
 int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* protos, std::uint32_t protosLength);
 using LibreSsl3InfoCallback = void (APS5_VABI*)(const LibreSsl3Ssl* ssl, int type, int value);
 void APS5_VABI SSL_set_info_callback_nid_postfix(LibreSsl3Ssl* ssl, LibreSsl3InfoCallback callback);
@@ -450,7 +452,7 @@ void APS5_VABI AUTHORITY_KEYID_free_nid_postfix(void* authorityKeyId);
 void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* extension);
 int APS5_VABI ASN1_INTEGER_set_nid_postfix(Asn1String* integer, std::int64_t value);
 int APS5_VABI RSA_set0_factors_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* p, LibreSsl3Bignum* q);
-int APS5_VABI X509_set_pubkey_nid_postfix();
+int APS5_VABI X509_set_pubkey_nid_postfix(LibreSsl3X509* certificate, LibreSsl3EvpPkey* key);
 int APS5_VABI BIO_get_shutdown_nid_postfix(LibreSsl::Bio* bio);
 void APS5_VABI ERR_print_errors_fp_nid_postfix(std::FILE* file);
 int APS5_VABI BIO_meth_set_write_nid_postfix(LibreSsl::BioMethod* method, decltype(LibreSsl::BioMethod::write) write);

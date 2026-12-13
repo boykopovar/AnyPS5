@@ -111,66 +111,6 @@ void APS5_VABI FreeCustom(LibreSsl3EvpPkey*) {
 }
 
 int liveAllocations;
-int finishCalls;
-
-int APS5_VABI CountFinish(void*) {
-    ++finishCalls;
-    return 1;
-}
-
-struct TestKeyMethod {
-    const char* name;
-    void* operations[3];
-    int (APS5_VABI* init)(void* key);
-    int (APS5_VABI* finish)(void* key);
-    int flags;
-};
-
-struct TestExData {
-    int classIndex;
-    void** slots;
-    std::size_t slotCount;
-};
-
-struct TestDsa {
-    int pad;
-    std::int64_t version;
-    void* parameters[7];
-    int flags;
-    void* montgomery;
-    std::int32_t references;
-    void* exData;
-    const void* method;
-};
-
-struct TestDh {
-    int pad;
-    int version;
-    void* p;
-    void* g;
-    std::int64_t length;
-    void* publicKey;
-    void* privateKey;
-    int flags;
-    void* montgomery;
-    void* q;
-    void* j;
-    void* seed;
-    int seedLength;
-    void* counter;
-    std::int32_t references;
-    void* exData;
-    const void* method;
-};
-
-struct TestEcxKey {
-    int nid;
-    int keyLength;
-    unsigned char* privateKey;
-    std::size_t privateKeyLength;
-    unsigned char* publicKey;
-    std::size_t publicKeyLength;
-};
 
 void* APS5_VABI Allocate_nid_no_patch(std::size_t size) {
     void* result = std::malloc(size ? size : 1);
@@ -257,87 +197,47 @@ void FreeKeyData() {
     unreadable->type = 28;
     EVP_PKEY_free_nid_disambig1_nid_postfix(unreadable);
 
-    const int baseline = liveAllocations;
-    const TestKeyMethod finishing{"test", {}, nullptr, CountFinish, 0};
-    const auto newExData = [] {
-        auto* data = static_cast<TestExData*>(Calloc_nid_no_patch(1, sizeof(TestExData)));
-        data->slotCount = 2;
-        data->slots = static_cast<void**>(Calloc_nid_no_patch(2, sizeof(void*)));
-        return data;
-    };
-    const auto newNumber = [] {
-        Bignum* number = BN_new_nid_postfix();
-        Require(number != nullptr);
-        return static_cast<void*>(number);
-    };
-
-    auto* dh = static_cast<TestDh*>(Calloc_nid_no_patch(1, sizeof(TestDh)));
-    dh->references = 1;
-    dh->p = newNumber();
-    dh->g = newNumber();
-    dh->privateKey = newNumber();
-    dh->seed = Calloc_nid_no_patch(1, 4);
-    dh->seedLength = 4;
-    dh->exData = newExData();
-    dh->method = &finishing;
     LibreSsl3EvpPkey* dhKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
-    Require(dhKey != nullptr && EVP_PKEY_assign_nid_postfix(dhKey, 28, dh) == 1);
-    Require(dhKey->type == 28 && dhKey->key == dh && dhKey->method == nullptr);
-    finishCalls = 0;
+    Require(dhKey != nullptr);
+    bool rejected = false;
+    try {
+        EVP_PKEY_assign_nid_postfix(dhKey, 28, &guestData);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
-    Require(finishCalls == 1 && liveAllocations == baseline);
 
-    auto* dsa = static_cast<TestDsa*>(Calloc_nid_no_patch(1, sizeof(TestDsa)));
-    dsa->references = 2;
-    for (void*& number : dsa->parameters) number = newNumber();
-    dsa->exData = newExData();
-    dsa->method = &finishing;
-    LibreSsl3EvpPkey* dsaKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
-    Require(dsaKey != nullptr && EVP_PKEY_assign_nid_postfix(dsaKey, 113, dsa) == 1);
-    Require(dsaKey->type == 116 && dsaKey->key == dsa);
-    finishCalls = 0;
-    Require(EVP_PKEY_assign_nid_postfix(dsaKey, 28, nullptr) == 0);
-    Require(dsa->references == 1 && finishCalls == 0 && dsaKey->type == 28 && dsaKey->key == nullptr);
-    Require(EVP_PKEY_assign_nid_postfix(dsaKey, 116, dsa) == 1);
-    EVP_PKEY_free_nid_disambig1_nid_postfix(dsaKey);
-    Require(finishCalls == 1 && liveAllocations == baseline);
-
-    for (const int type : {950, 952}) {
-        auto* ecx = static_cast<TestEcxKey*>(Calloc_nid_no_patch(1, sizeof(TestEcxKey)));
-        ecx->nid = type;
-        ecx->keyLength = 32;
-        ecx->privateKey = static_cast<unsigned char*>(Calloc_nid_no_patch(1, 32));
-        ecx->privateKeyLength = 32;
-        ecx->publicKey = static_cast<unsigned char*>(Calloc_nid_no_patch(1, 32));
-        ecx->publicKeyLength = 32;
-        LibreSsl3EvpPkey* ecxKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
-        Require(ecxKey != nullptr && EVP_PKEY_assign_nid_postfix(ecxKey, type, ecx) == 1);
-        Require(ecxKey->type == type && ecxKey->key == ecx);
-        EVP_PKEY_free_nid_disambig1_nid_postfix(ecxKey);
-        Require(liveAllocations == baseline);
+    for (const int type : {855, 950, 952}) {
+        LibreSsl3EvpPkey* tableKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(tableKey != nullptr);
+        rejected = false;
+        try {
+            EVP_PKEY_assign_nid_postfix(tableKey, type, &guestData);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        Require(rejected && tableKey->type == 0 && tableKey->key == nullptr);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(tableKey);
     }
 
-    auto* octets = static_cast<Asn1String*>(Calloc_nid_no_patch(1, sizeof(Asn1String)));
-    octets->type = 4;
-    const unsigned char secret[] = {1, 2, 3, 4};
-    Require(ASN1_STRING_set_nid_postfix(octets, secret, sizeof(secret)) == 1);
-    LibreSsl3EvpPkey* hmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
-    Require(hmacKey != nullptr && EVP_PKEY_assign_nid_postfix(hmacKey, 855, octets) == 1);
-    Require(hmacKey->type == 855 && hmacKey->key == octets && hmacKey->method == nullptr);
-    LibreSsl3EcKey replacement{};
-    replacement.references = 2;
-    Require(EVP_PKEY_assign_nid_postfix(hmacKey, 408, &replacement) == 1);
-    Require(liveAllocations == baseline + 1 && hmacKey->key == &replacement && replacement.references == 2);
-    EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
-    Require(liveAllocations == baseline && replacement.references == 1);
-
+    const int cmacBaseline = liveAllocations;
     LibreSslCmac* cmac = CMAC_CTX_new_nid_postfix();
     Require(cmac != nullptr);
     LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
     Require(cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
-    Require(cmacKey->type == 894 && cmacKey->key == cmac);
+    Require(cmacKey->type == 894 && cmacKey->key == cmac && cmacKey->method == nullptr);
+    LibreSsl3EcKey cmacReplacement{};
+    cmacReplacement.references = 2;
+    Require(EVP_PKEY_assign_nid_postfix(cmacKey, 408, &cmacReplacement) == 1);
+    Require(liveAllocations == cmacBaseline + 1 && cmacKey->key == &cmacReplacement && cmacReplacement.references == 2);
     EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
-    Require(ERR_get_error_nid_postfix() == 0);
+    Require(liveAllocations == cmacBaseline && cmacReplacement.references == 1);
+    cmac = CMAC_CTX_new_nid_postfix();
+    cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmac != nullptr && cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    Require(liveAllocations == cmacBaseline && ERR_get_error_nid_postfix() == 0);
 
     while (ERR_get_error_nid_postfix() != 0) {}
     for (const int type : {0, -1, 811, 815, 1034, 1087, 12345, std::numeric_limits<int>::max()}) {

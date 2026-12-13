@@ -93,6 +93,14 @@ class FrameDiagnosticTests(unittest.TestCase):
                          {(0, False): 2, (1, False): 2, (2, False): 1, (2, True): 1, (1, True): 2, (0, True): 2})
         self.assertTrue(all(row["delta_ms"] is None for row in result["phases"]))
 
+    def test_wait_context(self):
+        trace = trace_digest.Trace([{"ph": "M", "tid": 3, "name": "thread_name", "args": {"name": "gpu"}},
+                                    complete(1, "wait", 0, 9000), complete(1, "child", 2000, 2000),
+                                    complete(2, "work", 3000, 4000), complete(3, "batch", 5000, 3000)])
+        rows = trace_digest.concurrency_times(trace, [(0, 0, 10000, 5)], 10, 10)["waits"]
+        self.assertEqual([(r["name"], r["ms"], r["gpu_ms"], r["other_cpu_only_ms"], r["neither_ms"])
+                          for r in rows], [("wait", 7, 3, 1, 3), ("child", 2, 0, 1, 1)])
+
     def test_frame_diagnostics(self):
         with self.assertRaisesRegex(ValueError, "positive frame"):
             trace_digest.frame_diagnostics(trace_digest.Trace([]), None, 10, 3)
@@ -812,8 +820,9 @@ class TraceDigestTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, trace_digest.__file__, str(path), "--json"],
                                             capture_output=True, text=True, encoding="utf-8", timeout=20)
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn(f"duplicate JSON field: {field!r}", result.stderr)
+                    self.assertIn(f"FAIL: {path}: duplicate JSON field: {field!r}", result.stderr)
                     self.assertEqual(result.stdout, "")
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_cli_rejects_invalid_event_container_shapes_without_partial_output(self):
         cases = [(value, "trace must be an event array or object") for value in (None, True, 7, "trace")]

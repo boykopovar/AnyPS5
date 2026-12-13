@@ -146,6 +146,8 @@ This requires event timestamps. Summary intervals alone cannot show which scopes
    the delta blank. Different threads can overlap, so their costs need not sum to frame duration.
 3. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
    non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
+4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
+   CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
 
 `--top` limits each ranked list. The concurrency table and counts always cover all retained data.
 `--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
