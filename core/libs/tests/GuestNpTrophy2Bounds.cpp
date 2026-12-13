@@ -162,8 +162,13 @@ void TestContextAndHandleBounds(const GuardSpan& guard, const ReadOnlySpan& ro) 
     guard.FillWritable();
     int* exactHandle = guard.ExactEnd<int>();
     Require(sceNpTrophy2CreateHandle(exactHandle) == SCE_NP_TROPHY2_OK);
-    Require(*exactHandle == NP_TROPHY2_HANDLE_DEFAULT);
-    Require(sceNpTrophy2DestroyHandle(*exactHandle) == SCE_NP_TROPHY2_OK);
+    const int firstHandle = *exactHandle;
+    Require(firstHandle == NP_TROPHY2_HANDLE_DEFAULT);
+
+    guard.FillWritable();
+    Require(sceNpTrophy2CreateHandle(exactHandle) == SCE_NP_TROPHY2_OK);
+    const int secondHandle = *exactHandle;
+    Require(secondHandle == firstHandle + 1);
 
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2CreateHandle(guard.CrossingGuard<int>());
@@ -171,6 +176,20 @@ void TestContextAndHandleBounds(const GuardSpan& guard, const ReadOnlySpan& ro) 
     Require(ThrowsInvalidArgumentPreservingErrno([&] {
         sceNpTrophy2CreateHandle(ro.As<int>());
     }));
+    Require(ThrowsInvalidArgumentPreservingErrno([&] {
+        sceNpTrophy2CreateHandle(nullptr);
+    }));
+
+    guard.FillWritable();
+    Require(sceNpTrophy2CreateHandle(exactHandle) == SCE_NP_TROPHY2_OK);
+    const int thirdHandle = *exactHandle;
+    Require(thirdHandle == secondHandle + 1);
+
+    Require(sceNpTrophy2AbortHandle(firstHandle) == SCE_NP_TROPHY2_OK);
+    Require(sceNpTrophy2DestroyHandle(firstHandle) == SCE_NP_TROPHY2_OK);
+    Require(sceNpTrophy2DestroyHandle(secondHandle) == SCE_NP_TROPHY2_OK);
+    Require(sceNpTrophy2DestroyHandle(thirdHandle) == SCE_NP_TROPHY2_OK);
+    Require(sceNpTrophy2DestroyHandle(thirdHandle + 100) == SCE_NP_TROPHY2_OK);
 }
 
 void TestGameInfoBounds(const GuardSpan& guard, const ReadOnlySpan& ro) {
