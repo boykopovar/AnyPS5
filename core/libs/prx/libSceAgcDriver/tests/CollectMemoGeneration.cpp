@@ -742,7 +742,9 @@ bool WaitUntilSet(const std::atomic<bool>& flag) {
 }
 
 void HoldExitWalk(int point) {
-    if (point == 1 && !ExitWalkHeld.exchange(true)) static_cast<void>(WaitUntilSet(ExitWalkReleased));
+    if (point != 1 || ExitWalkHeld.exchange(true) || WaitUntilSet(ExitWalkReleased)) return;
+    std::fputs("collect prefetch exit test failed: the process did not exit while the walk was held\n", stderr);
+    std::_Exit(1);
 }
 
 void FinishExitWalk() {
