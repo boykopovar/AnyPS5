@@ -197,6 +197,8 @@ static void CheckUnlockedQueries() {
     std::size_t length = 0;
     try { fgetln_nid_postfix(&stream, &length); } catch (const std::runtime_error& error) { halted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
     Require(halted);
+    Require(stream.Close() == 0);
+    Require(fileno_unlocked_nid_postfix(&stream) == -1);
 }
 
 static void CheckTryLock() {

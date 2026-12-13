@@ -244,19 +244,28 @@ void FreeKeyData() {
     Require(ERR_get_error_nid_postfix() == 0x06fff09c);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(std::memcmp(readOnlyUnknown, &zeroKey, sizeof(zeroKey)) == 0);
+    LibreSsl3PkeyAsn1Method noFree{};
+    LibreSsl3EvpPkey methodOnly{};
+    methodOnly.references = 1;
+    methodOnly.method = &noFree;
+    ReadOnlyPage methodPage;
+    LibreSsl3EvpPkey* readOnlyMethod = methodPage.Set(methodOnly);
+    methodPage.Protect();
+    Require(EVP_PKEY_assign_nid_postfix(readOnlyMethod, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(std::memcmp(readOnlyMethod, &methodOnly, sizeof(methodOnly)) == 0);
 
     LibreSsl3Rsa heldRsa{};
     heldRsa.references = 2;
     LibreSsl3EvpPkey* heldKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
     Require(heldKey != nullptr && EVP_PKEY_assign_nid_postfix(heldKey, 6, &heldRsa) == 1);
-    rejected = false;
-    try {
-        EVP_PKEY_assign_nid_postfix(heldKey, 12345, &guestData);
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    Require(rejected && heldKey->type == 6 && heldKey->key == &heldRsa);
+    Require(EVP_PKEY_assign_nid_postfix(heldKey, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
     Require(ERR_get_error_nid_postfix() == 0);
+    Require(heldKey->type == 6 && heldKey->key == nullptr && heldRsa.references == 1);
+    heldRsa.references = 2;
+    heldKey->key = &heldRsa;
     EVP_PKEY_free_nid_disambig1_nid_postfix(heldKey);
     Require(heldRsa.references == 1);
     Require(liveAllocations == 0);
@@ -388,6 +397,24 @@ int main() {
     Require(replacedEc.references == 2);
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
     Require(replacedEc.references == 1 && firstRsa.references == 2);
+    LibreSsl3EcKey secondEc{};
+    secondEc.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(firstRsa.references == 1 && secondEc.references == 2);
+    Require(ecKey.type == 408 && ecKey.key == &secondEc && ecKey.method == nullptr);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(secondEc.references == 2 && ecKey.key == &secondEc);
+    secondEc.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(secondEc.references == 1 && ecKey.key == &secondEc);
+    secondEc.references = 2;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &replacedEc) == 1);
+    Require(secondEc.references == 1 && replacedEc.references == 2 && ecKey.key == &replacedEc);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, nullptr) == 0);
+    Require(replacedEc.references == 1 && ecKey.type == 408 && ecKey.key == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
+    Require(firstRsa.references == 2);
 
     LibreSsl3Rsa replacedPss{};
     replacedPss.references = 2;
@@ -421,14 +448,13 @@ int main() {
     Require(overflowed && overflowRsa.references == std::numeric_limits<std::int32_t>::max());
     Require(overflowKey.type == 6 && overflowKey.key == &overflowRsa && overflowKey.method != nullptr);
 
+    const std::int32_t rsaReferences = rsa.references;
+    const std::int32_t ecReferences = ec.references;
+    Require(key.type == 6 && key.key == &rsa && rsaReferences > 1);
+    Require(EVP_PKEY_assign_nid_postfix(&key, 408, &ec) == 1);
+    Require(rsa.references == rsaReferences - 1 && ec.references == ecReferences);
+    Require(key.type == 408 && key.key == &ec && key.method == nullptr);
     bool threw = false;
-    try {
-        EVP_PKEY_assign_nid_postfix(&key, 408, &ec);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw);
-    threw = false;
     try {
         EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(nullptr);
     } catch (const std::invalid_argument&) {
