@@ -80,25 +80,17 @@ public:
         const auto records = result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corners, constant(uintType, 2u)));
         const auto corner = widen(result(spv::OpBitcast, uintType, load(intType, vertexIndex)));
         const auto vertex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, corner, constant(uintType, 2u)))));
+        const auto boolType = builder.Type(spv::OpTypeBool);
+        const auto nullPrimitive = result(spv::OpIEqual, boolType, vertex, constant64(0xffffffffull));
+        const auto safeVertex = result(spv::OpSelect, ulongType, nullPrimitive, constant64(0), vertex);
         const auto parameterCount = static_cast<std::uint32_t>(parameters.size());
         const auto stride = constant64(MeshRecordBytes(parameterCount, layout));
-        const auto record = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, vertex, stride));
-        const auto primitiveSize = MeshRecordPrimitiveSize(layout);
+        const auto record = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, safeVertex, stride));
         auto positionValue = loadAt(vec4FloatType, record);
-        if (primitiveSize >= 2u) {
-            const auto boolType = builder.Type(spv::OpTypeBool);
-            const auto primitiveBase = result(spv::OpISub, ulongType, corner, result(spv::OpUMod, ulongType, corner, constant64(primitiveSize)));
-            const auto firstIndex = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, primitiveBase, constant(uintType, 2u)))));
-            auto degenerate = builder.Constant(spv::OpConstantTrue, boolType);
-            for (std::uint32_t k = 1u; k < primitiveSize; ++k) {
-                const auto other = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, result(spv::OpIAdd, ulongType, primitiveBase, constant64(k)), constant(uintType, 2u)))));
-                degenerate = result(spv::OpLogicalAnd, boolType, degenerate, result(spv::OpIEqual, boolType, other, firstIndex));
-            }
-            const auto degenerateVector = result(spv::OpCompositeConstruct, builder.Type(spv::OpTypeVector, boolType, 4u), degenerate, degenerate, degenerate, degenerate);
-            const auto two = constant(floatType, 0x40000000u);
-            const auto clipped = builder.Constant(spv::OpConstantComposite, vec4FloatType, two, two, two, constant(floatType, 0x3f800000u));
-            positionValue = result(spv::OpSelect, vec4FloatType, degenerateVector, clipped, positionValue);
-        }
+        const auto nullVector = result(spv::OpCompositeConstruct, builder.Type(spv::OpTypeVector, boolType, 4u), nullPrimitive, nullPrimitive, nullPrimitive, nullPrimitive);
+        const auto two = constant(floatType, 0x40000000u);
+        const auto clipped = builder.Constant(spv::OpConstantComposite, vec4FloatType, two, two, two, constant(floatType, 0x3f800000u));
+        positionValue = result(spv::OpSelect, vec4FloatType, nullVector, clipped, positionValue);
         store(position, positionValue);
         for (std::size_t i = 0; i < outputs.size(); ++i) store(outputs[i], loadAt(vec4FloatType, offset(record, 16ull * (1u + i))));
         const auto extras = MeshRecordExtraOffset(parameterCount);
@@ -110,7 +102,8 @@ public:
             const auto primitive = result(spv::OpUDiv, ulongType, corner, constant64(size));
             const auto provokingCorner = result(spv::OpIAdd, ulongType, result(spv::OpIMul, ulongType, primitive, constant64(size)), constant64(std::min(MeshRecordProvokingVertex(layout), size - 1u)));
             const auto provoking = widen(loadAt(uintType, result(spv::OpIAdd, ulongType, triangles, result(spv::OpShiftLeftLogical, ulongType, provokingCorner, constant(uintType, 2u)))));
-            const auto provokingRecord = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, provoking, stride));
+            const auto safeProvoking = result(spv::OpSelect, ulongType, result(spv::OpIEqual, boolType, provoking, constant64(0xffffffffull)), constant64(0), provoking);
+            const auto provokingRecord = result(spv::OpIAdd, ulongType, records, result(spv::OpIMul, ulongType, safeProvoking, stride));
             store(layerOutput, result(spv::OpBitcast, intType, loadAt(uintType, offset(provokingRecord, extras + 4ull * (clipDistances + cullDistances)))));
         }
         builder.AddFunction(spv::OpReturn);

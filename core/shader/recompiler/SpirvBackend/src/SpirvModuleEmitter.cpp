@@ -2386,7 +2386,7 @@ void EmitMeshBufferOutputs(SpirvEmitterState& state, std::uint32_t vertices, std
                 state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), field, packed, ConstantU32(state, component * 10u), ConstantU32(state, 9u));
                 const auto vertex = state.module.AllocateId();
                 state.module.AddFunction(spv::OpExtInst, TypeU32(state), vertex, GlslStd450(state), GLSLstd450UMin, field, lastVertex);
-                const auto absolute = EmitBinaryU32(state, spv::OpIAdd, firstVertex, Select(state, TypeU32(state), culled, ConstantU32(state, 0u), vertex));
+                const auto absolute = Select(state, TypeU32(state), culled, ConstantU32(state, 0xffffffffu), EmitBinaryU32(state, spv::OpIAdd, firstVertex, vertex));
                 store(add64(triangle, BdaConstant(state, 4ull * component)), TypeU32(state), absolute);
             }
         });
