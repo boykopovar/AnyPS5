@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -754,6 +755,7 @@ void TestSharedRefCountConcurrentRelease() {
 }
 
 int main() {
+    ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestReorderingBuffer();
     TestNormalizer2ImplMethods();
     TestNormalizerStatic();
