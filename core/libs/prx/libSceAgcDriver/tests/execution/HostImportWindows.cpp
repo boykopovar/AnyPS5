@@ -22,6 +22,7 @@
 #include <exception>
 #include <iostream>
 #include <mutex>
+#include <ranges>
 #include <string>
 #include <span>
 #include <stdexcept>
@@ -436,6 +437,64 @@ void PartialResidentAliasDispatch(AgcDriver::VulkanDevice& device, bool left) {
 #endif
 }
 
+Outcome MixedMemoryIsImportedInPieces(bool left) {
+#ifdef _WIN32
+    auto device = OpenVulkanTestDevice();
+    if (!device) return Outcome::NoDevice;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+    if (context.hostImportAlignment == 0) return Outcome::NoImport;
+    const bool splits = std::getenv("APS5_NO_MIXED_IMPORT_SPLIT") == nullptr;
+    constexpr std::size_t page = GuestAlignment;
+    constexpr std::size_t bytes = 4 * page;
+    constexpr std::size_t registered = 3 * page;
+    auto* data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 0x200000));
+    Require(data != nullptr, "mixed memory: cannot reserve the block");
+    struct Cleanup {
+        std::uint8_t* data;
+        VkDevice device;
+        HANDLE section = nullptr;
+        void* range = nullptr;
+        ~Cleanup() {
+            Graphics::ClearHostImports(device);
+            if (range != nullptr) GuestAllocations::Mutation().Remove(range);
+            GuestArena::GuestArenaReset_nid_postfix(data, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+            if (section != nullptr) {
+                GuestArena::GuestArenaForgetSection_nid_postfix(section);
+                CloseHandle(section);
+            }
+        }
+    } cleanup{data, device->Device()};
+    cleanup.section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, bytes, nullptr);
+    Require(cleanup.section != nullptr, "mixed memory: cannot reserve the section");
+    const auto shared = left ? 3 * page : 0;
+    const auto resident = left ? 0 : page;
+    GuestArena::GuestArenaMap_nid_postfix(data + shared, page, cleanup.section, shared, PAGE_READWRITE);
+    GuestArena::GuestArenaMapDirect_nid_postfix(data + resident, 3 * page, cleanup.section, resident, PAGE_READWRITE);
+    std::memset(data, 0x37, bytes);
+    auto* const range = data + (left ? page : 0);
+    GuestAllocations::Mutation().Add(range, registered, true, true, true);
+    cleanup.range = range;
+    const auto first = reinterpret_cast<std::uintptr_t>(range);
+    Graphics::ClearHostImports(device->Device());
+    for (unsigned build = 0; build < 3; ++build) {
+        Graphics::GuestBufferMemory space(context);
+        space.AcquireRegistered();
+        space.Upload(true);
+        const auto ranges = space.AddressRanges();
+        for (std::size_t index = 0; index < registered / page; ++index) {
+            const auto begin = first + index * page;
+            Require(std::ranges::any_of(ranges, [&](const auto& range) { return range.begin <= begin && begin + page <= range.end; }), "mixed memory: page " + std::to_string(index) + " is missing from the address space");
+            Require(Graphics::HostImportCovers(context, begin, page) == splits, "mixed memory: page " + std::to_string(index) + (splits ? " is not imported" : " is imported though splitting is off"));
+        }
+        Require(!splits || space.SpaceOnly(), "mixed memory: the address space still copies the block");
+        space.WriteBack();
+    }
+    Require(!Graphics::HostImportCovers(context, first, registered), "mixed memory: one import spans private and mapped pages");
+#endif
+    return Outcome::Passed;
+}
+
 }
 
 Outcome SegmentsCoverAdjacentImports() {
@@ -499,6 +558,13 @@ int main(int argc, char** argv) {
             std::puts("single-range alias failure propagation tests passed");
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--mixed-memory") {
+            for (const bool left : {false, true}) {
+                if (MixedMemoryIsImportedInPieces(left) != Outcome::Passed) return VulkanTestSkipped;
+            }
+            std::puts("mixed memory import tests passed");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--partial-resident-alias") {
             auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -522,6 +588,7 @@ int main(int argc, char** argv) {
         Require(ResidentMappingsImportAfterCollection() == Outcome::Passed, "resident import test failed");
         Require(MixedBlocksImportInSmallerRuns() == Outcome::Passed, "mixed import test failed");
         Require(SmallMappingsImportOnFirstUse() == Outcome::Passed, "mapped import test lost its Vulkan device or host import support");
+        for (const bool left : {false, true}) Require(MixedMemoryIsImportedInPieces(left) == Outcome::Passed, "mixed memory test lost its Vulkan device or host import support");
         Require(SegmentsCoverAdjacentImports() == Outcome::Passed, "import segments test lost its Vulkan device or host import support");
         std::puts("host import windows tests passed");
         return 0;
