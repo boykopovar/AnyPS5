@@ -577,6 +577,10 @@ std::atomic<std::uint64_t> completionStoresSkipped{0};
 std::atomic<std::uint64_t> completionStoresRun{0};
 std::atomic<std::uint64_t> commandBuffersFreed{0};
 std::atomic<std::uint64_t> fencesKept{0};
+std::atomic<std::uint64_t> transferSubmits{0};
+std::atomic<std::uint64_t> transferCopies{0};
+std::atomic<std::uint64_t> transferBytes{0};
+std::atomic<std::uint64_t> transferRefused{0};
 // Write-backs noted over a tracked label dword (NoteWrittenBack): a CPU store over a GPU label.
 std::atomic<std::uint64_t> writeBacksOverLabels{0};
 // Completion labels that entered the pending count at a write-back (see NoteWrittenBack).
@@ -1629,6 +1633,19 @@ Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(co
     if (ProcTable() && context.deviceProc != nullptr) {
         getSemaphoreCounterValue = context.Function<PFN_vkGetSemaphoreCounterValueKHR>("vkGetSemaphoreCounterValueKHR");
     }
+    if (context.transferQueue == VK_NULL_HANDLE || context.transferQueueMutex == nullptr) return;
+    if (context.Function<PFN_vkCreateSemaphore>("vkCreateSemaphore")(context.device, &info, nullptr, &transferTimeline) != VK_SUCCESS) {
+        transferTimeline = VK_NULL_HANDLE;
+        return;
+    }
+    VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    poolInfo.queueFamilyIndex = context.transferFamily;
+    if (context.Function<PFN_vkCreateCommandPool>("vkCreateCommandPool")(context.device, &poolInfo, nullptr, &transferPool) != VK_SUCCESS) {
+        transferPool = VK_NULL_HANDLE;
+        context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, transferTimeline, nullptr);
+        transferTimeline = VK_NULL_HANDLE;
+    }
 }
 
 Recorder::~Recorder() {
@@ -1714,6 +1731,10 @@ Recorder::~Recorder() {
     // Sync() above waited for every batch, so no submission still signals the timeline.
     if (timeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, timeline, nullptr);
     timeline = VK_NULL_HANDLE;
+    if (transferPool != VK_NULL_HANDLE) context.Function<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(context.device, transferPool, nullptr);
+    transferPool = VK_NULL_HANDLE;
+    if (transferTimeline != VK_NULL_HANDLE) context.Function<PFN_vkDestroySemaphore>("vkDestroySemaphore")(context.device, transferTimeline, nullptr);
+    transferTimeline = VK_NULL_HANDLE;
 }
 
 std::optional<std::chrono::steady_clock::time_point> Recorder::PendingLabelSince() {
@@ -4557,13 +4578,15 @@ std::shared_ptr<Buffer> Recorder::mirrorDrawInput(std::map<DrawSnapshotKey, Draw
         if (*oldest != entry->first) dropDrawInputMirror(drawSnapshots.find(*oldest), MirrorDrop::Budget);
     }
     while (pool.bytes + bytes > DrawInputBudget && pool.recency.front() != entry->first) eraseDrawSnapshot(drawSnapshots.find(pool.recency.front()), MirrorDrop::Budget);
-    const auto commands = Commands(PassBreak::Upload);
-    const auto timing = BeginGpuTiming(CommandClass::InputMirror);
-    CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
     PerformanceTrace::Transferred(TransferReason::DrawInputMirror, copied);
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
-    CountBarriers(CommandClass::InputMirror);
-    EndGpuTiming(timing, copied);
+    if (!CopyOnTransferQueue(*host, *mirror, copied, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT)) {
+        const auto commands = Commands(PassBreak::Upload);
+        const auto timing = BeginGpuTiming(CommandClass::InputMirror);
+        CopyBuffer(context, commands, host->Handle(), 0, mirror->Handle(), 0, copied);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT);
+        CountBarriers(CommandClass::InputMirror);
+        EndGpuTiming(timing, copied);
+    }
     Keep(host);
     Keep(mirror);
     pool.bytes += bytes;
@@ -5623,6 +5646,137 @@ Recorder::ReadStatistics Recorder::ReadCounts() {
     return counts;
 }
 
+Recorder::TransferStatistics Recorder::TransferCounts() {
+    return {transferSubmits.load(std::memory_order_relaxed), transferCopies.load(std::memory_order_relaxed), transferBytes.load(std::memory_order_relaxed), transferRefused.load(std::memory_order_relaxed)};
+}
+
+bool Recorder::TransferLane() const {
+    return transferPool != VK_NULL_HANDLE && RuntimeSwitches::Set(RuntimeSwitch::TransferQueue);
+}
+
+VkCommandBuffer Recorder::TransferCommands(VkPipelineStageFlags readerStages) {
+    if (!TransferLane()) return VK_NULL_HANDLE;
+    ensureOpen();
+    if (open->transferCommands == VK_NULL_HANDLE) {
+        VkCommandBufferAllocateInfo allocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocation.commandPool = transferPool;
+        allocation.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocation.commandBufferCount = 1;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        Check(context.Function<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(context.device, &allocation, &commands), "vkAllocateCommandBuffers transfer");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (const auto result = function(beginCommandBuffer, "vkBeginCommandBuffer")(commands, &begin); result != VK_SUCCESS) {
+            context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, transferPool, 1, &commands);
+            Check(result, "vkBeginCommandBuffer transfer");
+        }
+        open->transferCommands = commands;
+    }
+    open->transferReaders |= readerStages;
+    return open->transferCommands;
+}
+
+namespace {
+
+struct TransferAliases {
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkDestroyBuffer destroyBuffer = nullptr;
+    VkBuffer source = VK_NULL_HANDLE;
+    VkBuffer destination = VK_NULL_HANDLE;
+    ~TransferAliases() {
+        if (source != VK_NULL_HANDLE) destroyBuffer(device, source, nullptr);
+        if (destination != VK_NULL_HANDLE) destroyBuffer(device, destination, nullptr);
+    }
+};
+
+VkBuffer transferAlias(const Context& context, const Buffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+    if (buffer.Memory() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    info.size = bytes;
+    info.usage = usage;
+    info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer alias = VK_NULL_HANDLE;
+    if (context.Function<PFN_vkCreateBuffer>("vkCreateBuffer")(context.device, &info, nullptr, &alias) != VK_SUCCESS) return VK_NULL_HANDLE;
+    VkMemoryRequirements requirements{};
+    context.Function<PFN_vkGetBufferMemoryRequirements>("vkGetBufferMemoryRequirements")(context.device, alias, &requirements);
+    const bool fits = (requirements.memoryTypeBits & (1u << buffer.MemoryType())) != 0 && requirements.alignment != 0 && buffer.MemoryOffset() % requirements.alignment == 0;
+    if (!fits || context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, alias, buffer.Memory(), buffer.MemoryOffset()) != VK_SUCCESS) {
+        context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    return alias;
+}
+
+}
+
+bool Recorder::CopyOnTransferQueue(const Buffer& source, const Buffer& destination, VkDeviceSize bytes, VkPipelineStageFlags readerStages) {
+    if (!TransferLane() || bytes == 0) return false;
+    auto aliases = std::make_shared<TransferAliases>();
+    aliases->device = context.device;
+    aliases->destroyBuffer = context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer");
+    aliases->source = transferAlias(context, source, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    aliases->destination = aliases->source != VK_NULL_HANDLE ? transferAlias(context, destination, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) : VK_NULL_HANDLE;
+    if (aliases->destination == VK_NULL_HANDLE) {
+        transferRefused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const auto commands = TransferCommands(readerStages);
+    const VkBufferCopy region{0, 0, bytes};
+    context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, aliases->source, aliases->destination, 1, &region);
+    Keep(std::move(aliases));
+    transferCopies.fetch_add(1, std::memory_order_relaxed);
+    transferBytes.fetch_add(bytes, std::memory_order_relaxed);
+    return true;
+}
+
+void Recorder::HoldNextTransfer(VkSemaphore semaphore, std::uint64_t value) {
+    transferHold = semaphore;
+    transferHoldValue = value;
+}
+
+void Recorder::submitTransfer(Batch& batch) {
+    Check(function(endCommandBuffer, "vkEndCommandBuffer")(batch.transferCommands), "vkEndCommandBuffer transfer");
+    const std::uint64_t value = transferValue + 1;
+    const VkSemaphore hold = std::exchange(transferHold, VK_NULL_HANDLE);
+    const VkPipelineStageFlags holdStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
+    timelineInfo.signalSemaphoreValueCount = 1;
+    timelineInfo.pSignalSemaphoreValues = &value;
+    VkSubmitInfo submission{VK_STRUCTURE_TYPE_SUBMIT_INFO, &timelineInfo};
+    if (hold != VK_NULL_HANDLE) {
+        submission.waitSemaphoreCount = 1;
+        submission.pWaitSemaphores = &hold;
+        submission.pWaitDstStageMask = &holdStage;
+        timelineInfo.waitSemaphoreValueCount = 1;
+        timelineInfo.pWaitSemaphoreValues = &transferHoldValue;
+    }
+    submission.commandBufferCount = 1;
+    submission.pCommandBuffers = &batch.transferCommands;
+    submission.signalSemaphoreCount = 1;
+    submission.pSignalSemaphores = &transferTimeline;
+    std::lock_guard queueLock(*context.transferQueueMutex);
+    Check(function(queueSubmit, "vkQueueSubmit")(context.transferQueue, 1, &submission, VK_NULL_HANDLE), "vkQueueSubmit transfer");
+    transferValue = value;
+    batch.transferSignal = value;
+    transferSubmits.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Recorder::releaseTransfer(Batch& batch) noexcept {
+    if (batch.transferCommands == VK_NULL_HANDLE) return;
+    if (batch.transferSignal != 0) {
+        const auto waitSemaphores = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR");
+        VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &transferTimeline;
+        wait.pValues = &batch.transferSignal;
+        for (int waited = 5; waitSemaphores(context.device, &wait, 5'000'000'000ull) == VK_TIMEOUT; waited += 5) std::fprintf(stderr, "[gpu] transfer submission still running on the GPU after %d s\n", waited);
+    }
+    context.Function<PFN_vkFreeCommandBuffers>("vkFreeCommandBuffers")(context.device, transferPool, 1, &batch.transferCommands);
+    batch.transferCommands = VK_NULL_HANDLE;
+    batch.transferSignal = 0;
+    batch.transferReaders = 0;
+}
+
 std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::uint64_t address, std::size_t bytes, bool classifyReach) const {
     if (bytes == 0) return std::nullopt;
     const auto end = address + bytes;
@@ -6050,14 +6204,34 @@ void Recorder::Submit() {
     }
     VkTimelineSemaphoreSubmitInfoKHR timelineInfo{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO_KHR};
     const VkSemaphore hold = std::exchange(submitHold, VK_NULL_HANDLE);
+    if (batch->transferCommands != VK_NULL_HANDLE) submitTransfer(*batch);
+    std::array<VkSemaphore, 2> waits{};
+    std::array<std::uint64_t, 2> waitValues{};
+    std::array<VkPipelineStageFlags, 2> waitStages{};
+    std::uint32_t waitCount = 0;
     const std::uint64_t holdValue = submitHoldValue;
-    VkPipelineStageFlags holdStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (hold != VK_NULL_HANDLE) {
-        submission.waitSemaphoreCount = 1;
-        submission.pWaitSemaphores = &hold;
-        submission.pWaitDstStageMask = &holdStage;
-        timelineInfo.waitSemaphoreValueCount = 1;
-        timelineInfo.pWaitSemaphoreValues = &holdValue;
+        waits[waitCount] = hold;
+        waitValues[waitCount] = holdValue;
+        waitStages[waitCount++] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    }
+    VkSemaphore transferWait = VK_NULL_HANDLE;
+    std::uint64_t transferWaitValue = 0;
+    VkPipelineStageFlags transferWaitStages = 0;
+    if (batch->transferSignal != 0) {
+        transferWait = transferTimeline;
+        transferWaitValue = batch->transferSignal;
+        transferWaitStages = batch->transferReaders != 0 ? batch->transferReaders : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        waits[waitCount] = transferWait;
+        waitValues[waitCount] = transferWaitValue;
+        waitStages[waitCount++] = transferWaitStages;
+    }
+    if (waitCount != 0) {
+        submission.waitSemaphoreCount = waitCount;
+        submission.pWaitSemaphores = waits.data();
+        submission.pWaitDstStageMask = waitStages.data();
+        timelineInfo.waitSemaphoreValueCount = waitCount;
+        timelineInfo.pWaitSemaphoreValues = waitValues.data();
     }
     if (timeline != VK_NULL_HANDLE) {
         timelineInfo.signalSemaphoreValueCount = 1;
@@ -6065,7 +6239,7 @@ void Recorder::Submit() {
         submission.signalSemaphoreCount = 1;
         submission.pSignalSemaphores = &timeline;
     }
-    if (hold != VK_NULL_HANDLE || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
+    if (waitCount != 0 || timeline != VK_NULL_HANDLE) submission.pNext = &timelineInfo;
     const bool holdsQueries = batch->queries != VK_NULL_HANDLE || batch->samples != VK_NULL_HANDLE || !batch->endedSamples.empty() || batch->segments != VK_NULL_HANDLE;
     if (context.queryBatchesNeedFence && batch->fence == VK_NULL_HANDLE && holdsQueries) batch->fence = takeFence();
     DestroyDeferredAtIdle(context);
@@ -6079,7 +6253,7 @@ void Recorder::Submit() {
         if (QueueSubmitter::Enabled()) {
             auto& submitter = QueueSubmitter::For(context.device, context.queue, function(queueSubmit, "vkQueueSubmit"));
             batch->submitResult = VK_SUCCESS;
-            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult});
+            batch->submitPosition = submitter.Enqueue({batch->commands, batch->fence, hold, holdValue, timeline, serial, &batch->submitResult, transferWait, transferWaitValue, transferWaitStages});
             batch->submitter = &submitter;
             if (batchTrace != nullptr) submitEnd = std::chrono::steady_clock::now();
         } else {
@@ -6811,6 +6985,10 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] submits %llu, vkQueueSubmit mean %.1f us, max %.1f us; command buffers freed at batch release %llu, fences kept for reuse %llu\n", static_cast<unsigned long long>(submitCount), submitCount != 0 ? submitUs / static_cast<double>(submitCount) : 0.0, submitMaxUs, static_cast<unsigned long long>(commandBuffersFreed.load()), static_cast<unsigned long long>(fencesKept.load()));
                     const auto reads = Recorder::ReadCounts();
                     AgcDriver::ProfilePrint_nid_no_patch("[recorder] in-place reads: %llu noted, %llu queries, hits by reader: dispatch element %llu, gpu copy %llu, address-based %llu, indirect %llu, storage upload %llu, copy source %llu, draw input %llu, address-based read-only %llu; %llu hits on signaled batches ignored\n", static_cast<unsigned long long>(reads.noted), static_cast<unsigned long long>(reads.queries), static_cast<unsigned long long>(reads.hits[0]), static_cast<unsigned long long>(reads.hits[1]), static_cast<unsigned long long>(reads.hits[2]), static_cast<unsigned long long>(reads.hits[3]), static_cast<unsigned long long>(reads.hits[4]), static_cast<unsigned long long>(reads.hits[5]), static_cast<unsigned long long>(reads.hits[6]), static_cast<unsigned long long>(reads.hits[7]), static_cast<unsigned long long>(reads.staleIgnored));
+                    if (recorder.transferPool != VK_NULL_HANDLE) {
+                        const auto transfers = Recorder::TransferCounts();
+                        AgcDriver::ProfilePrint_nid_no_patch("[transfer] %llu submits, %llu copies, %.1f MiB on the transfer queue; %llu copies kept on the main queue (no alias)\n", static_cast<unsigned long long>(transfers.submits), static_cast<unsigned long long>(transfers.copies), static_cast<double>(transfers.bytes) / 1048576.0, static_cast<unsigned long long>(transfers.refused));
+                    }
                 }
             }
         } report{profile, source, waitStart, *this, signaledAtStart};
@@ -7007,6 +7185,7 @@ void Recorder::removeLabels(Batch& batch) {
 }
 
 void Recorder::release(Batch& batch) noexcept {
+    releaseTransfer(batch);
     if (batch.queries != VK_NULL_HANDLE) {
         if (sparePools.size() < 64) {
             try {

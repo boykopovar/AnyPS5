@@ -1,0 +1,193 @@
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "VulkanTestDevice.hpp"
+#include "BatchHold.hpp"
+#include "../WatchedBlock.hpp"
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace AgcDriver::Graphics;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+constexpr std::uint8_t Unread = 0xcd;
+
+std::shared_ptr<Buffer> readerCopy(const Context& context, Recorder& recorder, const std::shared_ptr<Buffer>& source, std::size_t bytes) {
+    auto readback = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    std::memset(readback->Bytes().data(), Unread, bytes);
+    const auto commands = recorder.Commands();
+    CopyBuffer(context, commands, source->Handle(), 0, readback->Handle(), 0, bytes);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    recorder.Keep(source);
+    recorder.Keep(readback);
+    return readback;
+}
+
+bool holds(const std::shared_ptr<Buffer>& buffer, const std::vector<std::uint8_t>& expected) {
+    return std::memcmp(buffer->Bytes().data(), expected.data(), expected.size()) == 0;
+}
+
+bool unread(const std::shared_ptr<Buffer>& buffer, std::size_t bytes) {
+    const auto held = buffer->Bytes();
+    for (std::size_t i = 0; i < bytes; ++i) {
+        if (held[i] != std::byte{Unread}) return false;
+    }
+    return true;
+}
+
+std::vector<std::uint8_t> pattern(std::size_t bytes, std::uint32_t seed) {
+    std::vector<std::uint8_t> values(bytes);
+    std::uint32_t state = seed;
+    for (auto& value : values) {
+        state = state * 1664525u + 1013904223u;
+        value = static_cast<std::uint8_t>(state >> 24u);
+        if (value == Unread) value = 0;
+    }
+    return values;
+}
+
+void heldUploadPrecedesReader(AgcDriver::VulkanDevice& device, Recorder& recorder) {
+    const auto context = device.graphicsContext();
+    constexpr std::size_t bytes = 4u << 20u;
+    const auto expected = pattern(bytes, 0x21u);
+    auto host = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(host->Bytes().data(), expected.data(), bytes);
+    auto mirror = Buffer::WithinDeviceLocalHeadroom(context, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    Require(mirror != nullptr, "no device-local memory for the upload");
+    BatchHold gate(context.device);
+    const auto before = Recorder::TransferCounts();
+    std::shared_ptr<Buffer> readback;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        gate.ArmTransfer(recorder);
+        Require(recorder.CopyOnTransferQueue(*host, *mirror, bytes, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), "the upload was not recorded on the transfer queue");
+        recorder.Keep(host);
+        recorder.Keep(mirror);
+        readback = readerCopy(context, recorder, mirror, bytes);
+        recorder.Submit();
+    }
+    const auto after = Recorder::TransferCounts();
+    Require(after.submits == before.submits + 1 && after.copies == before.copies + 1 && after.bytes == before.bytes + bytes, "the upload did not make exactly one transfer submission");
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    Require(unread(readback, bytes), "a reader on the main queue ran before the held transfer-queue upload it reads");
+    Require(gate.Release() == VK_SUCCESS, "cannot release the transfer hold");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+    }
+    Require(holds(readback, expected), "the reader after a transfer-queue upload did not see the uploaded bytes");
+}
+
+void mirroredInputs(AgcDriver::VulkanDevice& device, Recorder& recorder, bool transferQueue) {
+    using Use = Recorder::SnapshotUse;
+    const auto context = device.graphicsContext();
+    if (!Recorder::DrawInputMirrors() || !context.HostMemoryType(~0u)) {
+        std::puts("draw input mirrors are off on this device: mirrored inputs not tested");
+        return;
+    }
+    constexpr std::size_t bytes = 65536;
+    void* block = AllocateWatched(bytes, 65536);
+    if (block == nullptr) {
+        std::puts("write watching unavailable: mirrored inputs not tested");
+        return;
+    }
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    const auto expected = pattern(bytes, transferQueue ? 0x51u : 0x52u);
+    std::memcpy(block, expected.data(), bytes);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    const auto generation = AgcDriver::GuestMemory::CollectWrites(address, bytes);
+    Require(generation != 0, "the watched block has no generation");
+    const auto registry = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const auto before = Recorder::TransferCounts();
+    std::vector<std::shared_ptr<Buffer>> readbacks;
+    constexpr std::size_t inputs = 4;
+    constexpr std::size_t span = bytes / inputs;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::size_t input = 0; input < inputs; ++input) {
+            const auto at = address + input * span;
+            auto host = std::make_shared<Buffer>(context, span, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(host->Bytes().data(), reinterpret_cast<const void*>(at), span);
+            recorder.KeepDrawSnapshot(at, span, generation, registry, host, Use::Vertex);
+            const auto mirror = recorder.ReusableDrawSnapshot(at, span, Use::Vertex, nullptr, 0, nullptr, 0, nullptr, true);
+            Require(mirror != nullptr && mirror != host && !mirror->Mapped(), "a reused draw input came back without its device-local mirror");
+            readbacks.push_back(readerCopy(context, recorder, mirror, span));
+        }
+        recorder.Sync();
+    }
+    for (std::size_t input = 0; input < inputs; ++input) {
+        const std::vector<std::uint8_t> part(expected.begin() + static_cast<std::ptrdiff_t>(input * span), expected.begin() + static_cast<std::ptrdiff_t>((input + 1) * span));
+        Require(holds(readbacks[input], part), "mirror " + std::to_string(input) + " does not hold the bytes of its snapshot");
+    }
+    const auto after = Recorder::TransferCounts();
+    if (transferQueue) {
+        Require(after.copies == before.copies + inputs && after.submits == before.submits + 1, "the mirrors of one batch were not copied in one transfer-queue submission");
+    } else {
+        Require(after.copies == before.copies && after.submits == before.submits, "a mirror went to a transfer queue that the device does not have");
+    }
+}
+
+}
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+    try {
+#ifndef _WIN32
+        std::puts("skipped, the transfer queue is Windows only");
+        return VulkanTestSkipped;
+#else
+        const bool fallback = argc == 2 && std::string_view(argv[1]) == "--fallback";
+        if (argc > 2 || (argc == 2 && !fallback)) return 2;
+        if (fallback) _putenv_s("APS5_TRANSFER_QUEUE_NONE", "1");
+        RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, true);
+        auto device = OpenVulkanTestDevice();
+        if (device == nullptr) return VulkanTestSkipped;
+        const auto context = device->graphicsContext();
+        auto* recorder = Recorder::Active();
+        Require(recorder != nullptr, "the device has no active recorder");
+        if (fallback) {
+            Require(context.transferQueue == VK_NULL_HANDLE && !recorder->TransferLane(), "APS5_TRANSFER_QUEUE_NONE left a transfer queue");
+            mirroredInputs(*device, *recorder, false);
+            std::puts("transfer queue fallback tests passed");
+            return 0;
+        }
+        if (context.transferQueue == VK_NULL_HANDLE) {
+            std::puts("skipped, the device has no transfer-only queue family");
+            return VulkanTestSkipped;
+        }
+        Require(context.transferFamily != context.queueFamily, "the transfer queue shares the main queue's family");
+        Require(recorder->TransferLane(), "the recorder has no transfer lane although the device has a transfer queue");
+        heldUploadPrecedesReader(*device, *recorder);
+        mirroredInputs(*device, *recorder, true);
+        RuntimeSwitches::Assign(RuntimeSwitch::TransferQueue, false);
+        Require(!recorder->TransferLane(), "turning the switch off left the transfer lane on");
+        mirroredInputs(*device, *recorder, false);
+        std::puts("transfer queue upload tests passed");
+        return 0;
+#endif
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}
