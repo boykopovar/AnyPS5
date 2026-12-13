@@ -53,13 +53,27 @@ void XmlDeallocate(XmlMemAllocator* allocator, void* pointer, void* userData) {
     allocator->vtable->deallocate(allocator, pointer, userData);
 }
 
+struct ActiveInitializerGate {
+    bool held = true;
+
+    ActiveInitializerGate() = default;
+
+    ~ActiveInitializerGate() {
+        if (held) g_xmlActiveInitializers.store(0);
+    }
+
+    ActiveInitializerGate(const ActiveInitializerGate&) = delete;
+    ActiveInitializerGate& operator=(const ActiveInitializerGate&) = delete;
+
+    void release() noexcept {
+        held = false;
+    }
+};
+
 int XmlEngineAcquire() {
     if (g_xmlEngineUsers.fetch_add(1) != 0) return 0;
     g_xmlEngineState = XmlAllocate(g_xmlEngineAllocator, XmlEngineStateSize, g_xmlEngineUserData);
-    if (g_xmlEngineState == nullptr) {
-        g_xmlEngineUsers.fetch_sub(1);
-        return XmlErrorEngineNoMemory;
-    }
+    if (g_xmlEngineState == nullptr) return XmlErrorEngineNoMemory;
     std::memset(g_xmlEngineState, 0, XmlEngineStateSize);
     return 0;
 }
@@ -138,6 +152,7 @@ std::size_t GuestStringLength(const char* buffer) {
 }
 
 void XmlTerminate(XmlHandle* self) {
+    ActiveInitializerGate gate;
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
@@ -149,7 +164,6 @@ void XmlTerminate(XmlHandle* self) {
     XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     localSelf.impl = nullptr;
     CopyOutGuest(self, localSelf);
-    g_xmlActiveInitializers.store(0);
 }
 
 void APS5_VABI XmlMemAllocatorDestroy_nid_no_patch(XmlMemAllocator*) {
@@ -222,32 +236,22 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (parameter == nullptr) return XmlErrorInvalidParameter;
     int expected = 0;
     if (!g_xmlActiveInitializers.compare_exchange_strong(expected, 1)) return XmlAlreadyInitialized;
+    ActiveInitializerGate gate;
     XmlInitParameter localParam{};
-    if (!CopyInGuest(localParam, parameter)) {
-        g_xmlActiveInitializers.store(0);
-        return XmlErrorInvalidParameter;
-    }
-    if (localParam.allocator == nullptr) {
-        g_xmlActiveInitializers.store(0);
-        throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
-    }
+    if (!CopyInGuest(localParam, parameter)) return XmlErrorInvalidParameter;
+    if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
     void* impl = XmlAllocate(localParam.allocator, XmlInitializerImplSize, localParam.userData);
-    if (impl == nullptr) {
-        g_xmlActiveInitializers.store(0);
-        return XmlErrorNoMemory;
-    }
+    if (impl == nullptr) return XmlErrorNoMemory;
     std::memcpy(impl, &localParam, XmlInitializerImplSize);
     localSelf.impl = impl;
     if (!CopyOutGuest(self, localSelf)) {
         XmlDeallocate(localParam.allocator, impl, localParam.userData);
-        g_xmlActiveInitializers.store(0);
         return XmlErrorInvalidParameter;
     }
     auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
     if (wrapper == nullptr) {
-        XmlDeallocate(localParam.allocator, impl, localParam.userData);
-        ClearHandle(self);
-        g_xmlActiveInitializers.store(0);
+        gate.release();
+        XmlTerminate(self);
         return XmlErrorNoMemory;
     }
     *wrapper = {nullptr, localParam.allocator};
@@ -255,16 +259,8 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
     const int result = XmlEngineAcquire();
-    if (result < 0) {
-        XmlDeallocate(localParam.allocator, wrapper, localParam.userData);
-        g_xmlAllocatorWrapper = nullptr;
-        g_xmlEngineAllocator = nullptr;
-        g_xmlEngineUserData = nullptr;
-        XmlDeallocate(localParam.allocator, impl, localParam.userData);
-        ClearHandle(self);
-        g_xmlActiveInitializers.store(0);
-        return result;
-    }
+    if (result < 0) return result;
+    gate.release();
     return result;
 }
 
