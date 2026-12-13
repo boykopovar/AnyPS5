@@ -24,14 +24,31 @@ constexpr std::size_t NP_ONLINE_ID_SIZE = 16;
 
 template <typename T>
 bool ReadGuest(const T* source, T& destination) {
-    return GuestCopyIn_nid_no_patch(&destination, source, sizeof(destination));
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&destination, source, sizeof(destination));
+    errno = savedErrno;
+    return copied;
+}
+
+bool WriteGuest(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+template <typename T>
+bool WriteGuest(void* destination, const T& source) {
+    return WriteGuest(destination, &source, sizeof(source));
 }
 
 template <typename T>
 bool ProbeGuestWritable(T* destination) {
     T value{};
+    const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(&value, destination, sizeof(value)) &&
         GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    errno = savedErrno;
     return ok;
 }
 
@@ -58,10 +75,7 @@ T LoadObject(const T* source, const char* function) {
 }
 
 void StoreBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!WriteGuest(destination, source, bytes)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 constexpr std::size_t OnlineIdFieldBytes = offsetof(NpOnlineIdObject, term) + sizeof(std::uint32_t);
@@ -137,14 +151,16 @@ void APS5_VABI _ZN3sce2np10NpOnlineIdC2ERK13SceNpOnlineId(NpOnlineIdObject* self
 
 void APS5_VABI _ZN3sce2np10NpOnlineId5ClearEv(NpOnlineIdObject* self) {
     const NpOnlineIdObject object{};
-    StoreBytes(self->data, object.data, OnlineIdFieldBytes - offsetof(NpOnlineIdObject, data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpOnlineIdObject, data)), object.data, OnlineIdFieldBytes - offsetof(NpOnlineIdObject, data), __func__);
 }
 
 int APS5_VABI _ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(NpOnlineIdObject* self, const char* text) {
     void* const target = GuestFieldAddress(self, offsetof(NpOnlineIdObject, data));
     if (target == nullptr || text == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     std::string copy;
+    const int savedErrno = errno;
     const int error = CopyGuestString_nid_no_patch(text, NP_ONLINE_ID_SIZE + 1, copy);
+    errno = savedErrno;
     if (error == 63) return NP_ERROR_ONLINE_ID_TOO_LONG;
     if (error != 0) return NP_ERROR_INVALID_ARGUMENT;
     struct OnlineIdPayload {
@@ -155,7 +171,7 @@ int APS5_VABI _ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(NpOnlineIdObject* sel
     static_assert(sizeof(OnlineIdPayload) == sizeof(NpOnlineIdObject::data) + sizeof(NpOnlineIdObject::term));
     OnlineIdPayload payload{};
     std::memcpy(payload.data, copy.data(), copy.size());
-    if (!GuestCopyOut_nid_no_patch(target, &payload, sizeof(payload))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!WriteGuest(target, payload)) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -250,7 +266,7 @@ void APS5_VABI _ZN3sce2np4NpIdC2ERK7SceNpId(NpIdObject* self, const SceNpId* sou
 
 void APS5_VABI _ZN3sce2np4NpId5ClearEv(NpIdObject* self) {
     const SceNpId id{};
-    StoreBytes(&self->id, &id, sizeof(id), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpIdObject, id)), &id, sizeof(id), __func__);
 }
 
 void APS5_VABI _ZN3sce2np4UserC1Ev(UserObject* self) {
@@ -290,55 +306,64 @@ void APS5_VABI _ZN3sce2np4User5ClearEv(UserObject* self) {
     void* const target = GuestFieldAddress(self, offsetof(UserObject, userId));
     if (target == nullptr) return;
     const std::int32_t invalidUserId = USER_SERVICE_USER_ID_INVALID;
-    GuestCopyOut_nid_no_patch(target, &invalidUserId, sizeof(invalidUserId));
+    WriteGuest(target, invalidUserId);
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsEmptyEv(const UserObject* self) {
-    return self->userId == USER_SERVICE_USER_ID_INVALID;
+    return LoadObject(self, __func__).userId == USER_SERVICE_USER_ID_INVALID;
 }
 
 int APS5_VABI _ZNK3sce2np4User9GetUserIdEv(const UserObject* self) {
-    return self->userId;
+    return LoadObject(self, __func__).userId;
 }
 
 bool APS5_VABI _ZNK3sce2np4User10IsLoggedInEv(const UserObject* self) {
-    if (self->userId == USER_SERVICE_USER_ID_INVALID) return false;
+    const std::int32_t userId = LoadObject(self, __func__).userId;
+    if (userId == USER_SERVICE_USER_ID_INVALID) return false;
     std::uint64_t accountId = 0;
-    return sceUserServiceGetNpAccountId(self->userId, &accountId) == 0;
+    return sceUserServiceGetNpAccountId(userId, &accountId) == 0;
 }
 
 bool APS5_VABI _ZNK3sce2np4User7IsGuestEv(const UserObject* self) {
-    return sceUserServiceIsGuestUser(self->userId) != 0;
+    return sceUserServiceIsGuestUser(LoadObject(self, __func__).userId) != 0;
 }
 
 int APS5_VABI _ZNK3sce2np4User12GetAccountIdEPm(const UserObject* self, std::uint64_t* accountId) {
-    if (accountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    if (self == nullptr || accountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    UserObject localUser{};
+    if (!ReadGuest(self, localUser)) return NP_ERROR_INVALID_ARGUMENT;
     std::uint64_t value = 0;
-    if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &value);
+    if (!WriteGuest(accountId, value)) return NP_ERROR_INVALID_ARGUMENT;
+    const int result = sceUserServiceGetNpAccountId(localUser.userId, &value);
     if (result < 0) return result;
-    if (!GuestCopyOut_nid_no_patch(accountId, &value, sizeof(value))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!WriteGuest(accountId, value)) return NP_ERROR_INVALID_ARGUMENT;
     if (value == 0) return NP_ERROR_ACCOUNT_ID_MISSING;
     return 0;
 }
 
 int APS5_VABI _ZNK3sce2np4User12HasAccountIdEPb(const UserObject* self, bool* hasAccountId) {
-    if (hasAccountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    if (self == nullptr || hasAccountId == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    UserObject localUser{};
+    if (!ReadGuest(self, localUser)) return NP_ERROR_INVALID_ARGUMENT;
     std::uint64_t accountId = 0;
-    const int result = sceUserServiceGetNpAccountId(self->userId, &accountId);
+    const int result = sceUserServiceGetNpAccountId(localUser.userId, &accountId);
     if (result < 0) return result;
     const bool has = accountId != 0;
-    if (!GuestCopyOut_nid_no_patch(hasAccountId, &has, sizeof(has))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!WriteGuest(hasAccountId, has)) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
 int APS5_VABI _ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(const UserObject* self, std::uint64_t* accountId) {
-    const int result = sceUserServiceGetNpAccountId(self->userId, accountId);
+    if (self == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    UserObject localUser{};
+    if (!ReadGuest(self, localUser)) return NP_ERROR_INVALID_ARGUMENT;
+    const int result = sceUserServiceGetNpAccountId(localUser.userId, accountId);
     return result < 0 ? result : 0;
 }
 
 int APS5_VABI _ZN3sce2np4User7GetUserEiPS1_(int userId, UserObject* out) {
-    if (out == nullptr) return NP_ERROR_INVALID_ARGUMENT;
+    void* const target = GuestFieldAddress(out, offsetof(UserObject, userId));
+    if (target == nullptr) return NP_ERROR_INVALID_ARGUMENT;
     if (userId == USER_SERVICE_USER_ID_INVALID) return NP_ERROR_USER_INVALID;
     UserServiceRegisteredUserIdList users {};
     const int result = sceUserServiceGetRegisteredUserIdList(&users);
@@ -346,7 +371,7 @@ int APS5_VABI _ZN3sce2np4User7GetUserEiPS1_(int userId, UserObject* out) {
     if (std::find(std::begin(users.user_id), std::end(users.user_id), userId) == std::end(users.user_id)) {
         return NP_ERROR_USER_INVALID;
     }
-    if (!GuestCopyOut_nid_no_patch(&out->userId, &userId, sizeof(userId))) return NP_ERROR_INVALID_ARGUMENT;
+    if (!WriteGuest(target, userId)) return NP_ERROR_INVALID_ARGUMENT;
     return 0;
 }
 
@@ -388,14 +413,14 @@ void APS5_VABI _ZN3sce2np12NpTitleTokenC2ERKS1_(NpTitleTokenObject* self, const 
 
 void APS5_VABI _ZN3sce2np12NpTitleToken5ClearEv(NpTitleTokenObject* self) {
     const NpTitleTokenObject object{};
-    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpTitleTokenObject, data)), object.data, sizeof(object.data), __func__);
 }
 
 const char* APS5_VABI _ZNK3sce2np12NpTitleToken6GetStrEv(const NpTitleTokenObject* self) {
     const void* const target = GuestFieldAddress(self, offsetof(NpTitleTokenObject, data));
     if (target == nullptr) return nullptr;
     char probe = 0;
-    if (!GuestCopyIn_nid_no_patch(&probe, target, sizeof(probe))) return nullptr;
+    if (!ReadGuest(static_cast<const char*>(target), probe)) return nullptr;
     return static_cast<const char*>(target);
 }
 
@@ -433,7 +458,7 @@ void APS5_VABI _ZN3sce2np13NpAccessTokenC2ERK16SceNpAccessToken(NpAccessTokenObj
 
 void APS5_VABI _ZN3sce2np13NpAccessToken5ClearEv(NpAccessTokenObject* self) {
     const NpAccessTokenObject object{};
-    StoreBytes(self->data, object.data, sizeof(object.data), __func__);
+    StoreBytes(GuestFieldAddress(self, offsetof(NpAccessTokenObject, data)), object.data, sizeof(object.data), __func__);
 }
 
 bool APS5_VABI _ZNK3sce2np13NpAccessToken7IsEmptyEv(const NpAccessTokenObject* self) {

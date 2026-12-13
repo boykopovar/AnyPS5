@@ -2,11 +2,13 @@
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
@@ -29,6 +31,17 @@ static bool FaultsAsNotImplemented(Function function, const char* name) {
         static_cast<void>(function());
     } catch (const std::runtime_error& error) {
         return std::string(error.what()) == std::string(name) + " not implemented";
+    }
+    return false;
+}
+
+template <typename Function>
+static bool FaultsAsNotImplementedWithErrno(Function function, const char* name, int expectedErrno) {
+    errno = expectedErrno;
+    try {
+        static_cast<void>(function());
+    } catch (const std::runtime_error& error) {
+        return errno == expectedErrno && std::string(error.what()) == std::string(name) + " not implemented";
     }
     return false;
 }
@@ -68,6 +81,73 @@ static bool PaddingKept(const T& object, std::size_t fieldBytes) {
         if (bytes[index] != 0xa5) return false;
     }
     return true;
+}
+
+static void CheckNpManagerValueClassGuestPointers(UserObject* readOnlyUser) {
+    constexpr int npInvalidArgument = static_cast<int>(0x80550003u);
+    constexpr int expectedErrno = 71;
+    const auto* const badUser = reinterpret_cast<const UserObject*>(std::uintptr_t{0x10});
+    const auto* const badTitle = reinterpret_cast<const NpTitleTokenObject*>(std::uintptr_t{0x10});
+    const auto* const badText = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User7IsEmptyEv(nullptr); }, "_ZNK3sce2np4User7IsEmptyEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User7IsEmptyEv(badUser); }, "_ZNK3sce2np4User7IsEmptyEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User9GetUserIdEv(nullptr); }, "_ZNK3sce2np4User9GetUserIdEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User9GetUserIdEv(badUser); }, "_ZNK3sce2np4User9GetUserIdEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User10IsLoggedInEv(nullptr); }, "_ZNK3sce2np4User10IsLoggedInEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User10IsLoggedInEv(badUser); }, "_ZNK3sce2np4User10IsLoggedInEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User7IsGuestEv(nullptr); }, "_ZNK3sce2np4User7IsGuestEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { return _ZNK3sce2np4User7IsGuestEv(badUser); }, "_ZNK3sce2np4User7IsGuestEv", expectedErrno));
+
+    std::uint64_t accountId = 0x123456789abcdef0ULL;
+    bool hasAccountId = true;
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User12GetAccountIdEPm(nullptr, &accountId) == npInvalidArgument && accountId == 0x123456789abcdef0ULL && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User12GetAccountIdEPm(badUser, &accountId) == npInvalidArgument && accountId == 0x123456789abcdef0ULL && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User12HasAccountIdEPb(nullptr, &hasAccountId) == npInvalidArgument && hasAccountId && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User12HasAccountIdEPb(badUser, &hasAccountId) == npInvalidArgument && hasAccountId && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(nullptr, &accountId) == npInvalidArgument && accountId == 0x123456789abcdef0ULL && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np4User25GetAccountIdFromRegistoryEPm(badUser, &accountId) == npInvalidArgument && accountId == 0x123456789abcdef0ULL && errno == expectedErrno);
+
+    Require(FaultsAsNotImplementedWithErrno([&] { _ZN3sce2np10NpOnlineId5ClearEv(nullptr); return 0; }, "_ZN3sce2np10NpOnlineId5ClearEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { _ZN3sce2np4NpId5ClearEv(nullptr); return 0; }, "_ZN3sce2np4NpId5ClearEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { _ZN3sce2np12NpTitleToken5ClearEv(nullptr); return 0; }, "_ZN3sce2np12NpTitleToken5ClearEv", expectedErrno));
+    Require(FaultsAsNotImplementedWithErrno([&] { _ZN3sce2np13NpAccessToken5ClearEv(nullptr); return 0; }, "_ZN3sce2np13NpAccessToken5ClearEv", expectedErrno));
+
+    NpOnlineIdObject onlineForErrno{};
+    _ZN3sce2np10NpOnlineIdC1Ev(&onlineForErrno);
+    errno = expectedErrno;
+    Require(_ZN3sce2np10NpOnlineId16SetNpOnlineIdStrEPKc(&onlineForErrno, badText) == npInvalidArgument && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZNK3sce2np12NpTitleToken6GetStrEv(badTitle) == nullptr && errno == expectedErrno);
+
+    auto* const overflowUser = reinterpret_cast<UserObject*>(std::numeric_limits<std::uintptr_t>::max() - 1);
+    errno = expectedErrno;
+    Require(_ZN3sce2np4User7GetUserEiPS1_(USER_SERVICE_INITIAL_USER_ID, overflowUser) == npInvalidArgument && errno == expectedErrno);
+    errno = expectedErrno;
+    Require(_ZN3sce2np4User7GetUserEiPS1_(USER_SERVICE_INITIAL_USER_ID, readOnlyUser) == npInvalidArgument && errno == expectedErrno);
+
+    UserObject emptyUser{};
+    _ZN3sce2np4UserC1Ev(&emptyUser);
+    Require(_ZNK3sce2np4User7IsEmptyEv(&emptyUser));
+    Require(_ZNK3sce2np4User9GetUserIdEv(&emptyUser) == USER_SERVICE_USER_ID_INVALID);
+    Require(!_ZNK3sce2np4User7IsGuestEv(&emptyUser));
+
+    UserObject initialUser{};
+    _ZN3sce2np4UserC1Ei(&initialUser, USER_SERVICE_INITIAL_USER_ID);
+    Require(!_ZNK3sce2np4User7IsEmptyEv(&initialUser));
+    Require(_ZNK3sce2np4User9GetUserIdEv(&initialUser) == USER_SERVICE_INITIAL_USER_ID);
+    Require(!_ZNK3sce2np4User7IsGuestEv(&initialUser));
+
+    UserObject fetchedUser{};
+    _ZN3sce2np4UserC1Ev(&fetchedUser);
+    Require(_ZN3sce2np4User7GetUserEiPS1_(USER_SERVICE_INITIAL_USER_ID, &fetchedUser) == 0);
+    Require(_ZNK3sce2np4User9GetUserIdEv(&fetchedUser) == USER_SERVICE_INITIAL_USER_ID);
 }
 
 int main() {
@@ -216,6 +296,7 @@ int main() {
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np10NpOnlineId5ClearEv(readOnlyOnline); return 0; }, "_ZN3sce2np10NpOnlineId5ClearEv"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np4UserC1ERKS1_(readOnlyUser, &someone); return 0; }, "_ZN3sce2np4UserC1ERKS1_"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np13NpAccessTokenC1ERK16SceNpAccessToken(readOnlyAccess, &plainToken); return 0; }, "_ZN3sce2np13NpAccessTokenC1ERK16SceNpAccessToken"));
+    CheckNpManagerValueClassGuestPointers(readOnlyUser);
     for (std::size_t index = 0; index < 4096; ++index) Require(page[index] == 0x5a);
     Require(!_ZNK3sce2np10NpOnlineId7IsEmptyEv(readOnlyOnline) && !_ZNK3sce2np13NpAccessToken7IsEmptyEv(readOnlyAccess));
     UnmapPage(page);
