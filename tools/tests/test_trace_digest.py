@@ -820,8 +820,9 @@ class TraceDigestTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, trace_digest.__file__, str(path), "--json"],
                                             capture_output=True, text=True, encoding="utf-8", timeout=20)
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn(f"duplicate JSON field: {field!r}", result.stderr)
+                    self.assertIn(f"FAIL: {path}: duplicate JSON field: {field!r}", result.stderr)
                     self.assertEqual(result.stdout, "")
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_cli_rejects_invalid_event_container_shapes_without_partial_output(self):
         cases = [(value, "trace must be an event array or object") for value in (None, True, 7, "trace")]
