@@ -496,6 +496,21 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
+std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const ShaderRecompiler::SpirvTarget& target) {
+    if (spirv.size() < 5u) return "SPIR-V module has no header";
+    if (spirv[1] > target.spirvVersion) return "SPIR-V version exceeds enabled device support";
+    for (std::size_t cursor = 5; cursor < spirv.size();) {
+        const auto count = spirv[cursor] >> 16u;
+        if (count == 0u || count > spirv.size() - cursor) return "SPIR-V module has a malformed instruction";
+        if ((spirv[cursor] & 0xffffu) == spv::OpCapability &&
+            (count != 2u || (!CoreVulkanCapability(spirv[cursor + 1]) && std::ranges::find(target.supportedCapabilities, spirv[cursor + 1]) == target.supportedCapabilities.end()))) {
+            return "SPIR-V capability is not enabled";
+        }
+        cursor += count;
+    }
+    return {};
+}
+
 bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, std::uint64_t spirvBytes, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
@@ -1465,6 +1480,7 @@ struct VulkanDevice::State {
             device = VK_NULL_HANDLE;
         }
         if (device != VK_NULL_HANDLE) {
+            GuestMemory::RetireFlushHook();
             const auto idle = reinterpret_cast<PFN_vkDeviceWaitIdle>(deviceProc(device, "vkDeviceWaitIdle"))(device);
             if (idle != VK_SUCCESS && idle != VK_ERROR_DEVICE_LOST) std::terminate();
             // Resident images kept for unfinished presentations go before the caches they came from.
@@ -1618,13 +1634,8 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
         require(state->computeWave32 && capture.requiredSubgroupSize >= subgroup.minSubgroupSize && capture.requiredSubgroupSize <= subgroup.maxSubgroupSize && (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0, "captured required subgroup size is unsupported");
     }
     const auto target = Target();
-    require(capture.spirv[1] <= target.spirvVersion, "captured SPIR-V version exceeds enabled device support");
-    for (std::size_t cursor = 5; cursor < capture.spirv.size(); cursor += capture.spirv[cursor] >> 16u) {
-        const auto count = capture.spirv[cursor] >> 16u;
-        if ((capture.spirv[cursor] & 0xffffu) == spv::OpCapability) {
-            require(count == 2 && (CoreVulkanCapability(capture.spirv[cursor + 1]) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end()), "captured SPIR-V capability is not enabled");
-        }
-    }
+    const auto refusal = SpirvTargetRefusal(capture.spirv, target);
+    require(refusal.empty(), ("captured " + refusal).c_str());
     if (validateSpirv) {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(capture.spirv, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
@@ -3558,6 +3569,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a re-translated pipeline needs a compile-only device that builds");
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     require(!ComputePipelineKey::Of(shader, pushConstants).identity.Empty(), "a re-translated compute result has no pipeline identity");
+    if (auto refusal = SpirvTargetRefusal(shader.spirv.Words(), Target()); !refusal.empty()) return {Outcome::Refused, "the re-translated " + std::move(refusal)};
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
     if (shader.bindlessHeap) {
         if (auto refusal = heapRefusal(heap); !refusal.empty()) {
@@ -3714,6 +3726,13 @@ bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& s
     const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
     std::lock_guard pipelines(state->computePipelinesMutex);
     return !key.identity.Empty() && (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key));
+}
+
+bool VulkanDevice::HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
+    const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+    const auto key = ComputePipelineKey::Of(shader, Graphics::PushConstantStages(shaders) != 0);
+    std::lock_guard pipelines(state->computePipelinesMutex);
+    return !key.identity.Empty() && state->computePipelines.contains(key);
 }
 
 bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult& shader) const {
@@ -4529,6 +4548,19 @@ std::atomic<std::uint64_t> computePipelinesCreatedAhead{0};
 std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
 std::atomic<std::uint64_t> computePipelinesJoined{0};
 std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
+
+struct ColdIndirectStats {
+    std::atomic<std::uint64_t> checked{0};
+    std::atomic<std::uint64_t> emptySkipped{0};
+    std::atomic<std::uint64_t> nonEmpty{0};
+    std::atomic<std::uint64_t> unreadable{0};
+    std::atomic<std::uint64_t> checkNanoseconds{0};
+};
+
+ColdIndirectStats& ColdIndirect() {
+    static ColdIndirectStats stats;
+    return stats;
+}
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 std::atomic<std::uint64_t> splitWaveDispatches{0};
 }
@@ -4557,6 +4589,69 @@ std::atomic<std::uint64_t> graphicsLibrariesTakenOver{0};
 
 VulkanDevice::GraphicsLibraryVisits VulkanDevice::GraphicsLibraryVisitCounts() {
     return {graphicsLibrariesQueued.load(std::memory_order_relaxed), graphicsLibrariesBuiltAhead.load(std::memory_order_relaxed), graphicsLibrariesTakenOver.load(std::memory_order_relaxed)};
+}
+
+VulkanDevice::ColdIndirectCheck VulkanDevice::ColdIndirectCounts() {
+    const auto& stats = ColdIndirect();
+    return {
+        stats.checked.load(std::memory_order_relaxed),
+        stats.emptySkipped.load(std::memory_order_relaxed),
+        stats.nonEmpty.load(std::memory_order_relaxed),
+        stats.unreadable.load(std::memory_order_relaxed),
+        static_cast<double>(stats.checkNanoseconds.load(std::memory_order_relaxed)) / 1e6,
+    };
+}
+
+VulkanDevice::ColdIndirectResult VulkanDevice::CheckColdIndirectArguments(std::uint64_t arguments, std::array<std::uint32_t, 3>& counts) {
+    auto& stats = ColdIndirect();
+    stats.checked.fetch_add(1, std::memory_order_relaxed);
+    const auto started = std::chrono::steady_clock::now();
+    const auto finish = [&](ColdIndirectResult result) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count();
+        if (ns > 0) stats.checkNanoseconds.fetch_add(static_cast<std::uint64_t>(ns), std::memory_order_relaxed);
+        if (result == ColdIndirectResult::Empty) stats.emptySkipped.fetch_add(1, std::memory_order_relaxed);
+        else if (result == ColdIndirectResult::NonEmpty) stats.nonEmpty.fetch_add(1, std::memory_order_relaxed);
+        else stats.unreadable.fetch_add(1, std::memory_order_relaxed);
+        return result;
+    };
+    constexpr std::size_t bytes = sizeof(std::uint32_t) * 3u;
+    if (arguments == 0 || arguments % 4u != 0 || arguments > std::numeric_limits<std::uint64_t>::max() - bytes) return finish(ColdIndirectResult::Unreadable);
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(arguments), bytes)) return finish(ColdIndirectResult::Unreadable);
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
+    static_cast<void>(Graphics::FlushDepthPlanes(arguments, bytes));
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        Graphics::FinishLeaseWork();
+        state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
+        state->recorder->FlushStoresOverlapping(arguments, bytes);
+    }
+    GuestMemory::FlushGpuWrites(arguments, bytes);
+    {
+        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Indirect);
+        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+        if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        if (Graphics::LeaseWorkPending()) Graphics::FinishLeaseWork();
+        const bool shadowed = Graphics::AnyShadowedOverlaps(arguments, bytes) && Graphics::PublishShadow(arguments, bytes, Graphics::PublishScope::Whole, Graphics::PublishReason::Hook) != 0;
+        bool published = false;
+        const bool stored = Graphics::StorageTexture::FlushPending(arguments, bytes, nullptr, "cold indirect dispatch arguments", Graphics::PublishScope::Whole, &published);
+        state->recorder->FlushKeyStoresOverlapping(arguments, bytes);
+        state->recorder->FlushStoresOverlapping(arguments, bytes);
+        if (shadowed || stored || published || state->recorder->GuestWritesPendingIn(arguments, bytes) || state->CopiedWriterOverlaps(arguments, bytes)) {
+            Graphics::Recorder::CountSync(2);
+            state->recorder->SyncThrough(arguments, bytes, true);
+            if (state->recorder == nullptr || Graphics::Recorder::Active() != state->recorder.get()) return finish(ColdIndirectResult::Unreadable);
+        }
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{arguments, arguments + bytes}}};
+        if (Graphics::LeaseWorkPending() || Graphics::AnyShadowedOverlaps(arguments, bytes) || Graphics::DepthSurfacePendingResultsOverlap(arguments, bytes) || Graphics::StorageTexture::AnyPendingOverlaps(range) || state->CopiedWriterOverlaps(arguments, bytes) || state->recorder->GuestWritesPendingIn(arguments, bytes)) {
+            return finish(ColdIndirectResult::Unreadable);
+        }
+        if (GuestMemory::CopyMapped(arguments, std::as_writable_bytes(std::span(counts))) != GuestMemory::Compare::Equal) {
+            return finish(ColdIndirectResult::Unreadable);
+        }
+    }
+    return finish((counts[0] == 0 || counts[1] == 0 || counts[2] == 0) ? ColdIndirectResult::Empty : ColdIndirectResult::NonEmpty);
 }
 
 VulkanDevice::CopyAliasing VulkanDevice::CopyAliasCounts() {

@@ -141,6 +141,7 @@ struct PipelineInputsContents {
     std::uint64_t records = 0;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
 };
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
@@ -150,6 +151,10 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
+[[nodiscard]] std::size_t PipelineInputsReadHoldLimit();
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputRequest& request);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputCompute& compute);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputGraphics& graphics);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
