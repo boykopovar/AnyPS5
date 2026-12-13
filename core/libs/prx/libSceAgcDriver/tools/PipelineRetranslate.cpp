@@ -423,7 +423,6 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
 
     RetranslateReport report;
     std::set<PipelineInputId> priorIds;
-    for (const auto& gap : existing.gaps) priorIds.insert(gap.id);
     std::vector<Graphics::PipelineInputGap> losses;
     std::set<std::pair<Graphics::PipelineInputGapSubject, PipelineIdentity>> retried;
     const auto lose = [&](Graphics::PipelineInputGapSubject subject, PipelineIdentity output, std::string reason) {
@@ -526,7 +525,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto& build = builds.at(recipe.key).result;
             if (build.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
             const bool transient = build.outcome == BuildOutcome::Cancelled || build.outcome == BuildOutcome::MemoryRefused;
-            if (!transient) retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.input->output);
+            if (!transient) {
+                retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.input->output);
+                retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.key.first);
+            }
             if (transient || build.outcome == BuildOutcome::Refused || !published.contains(recipe.key)) {
                 ++report.uncovered;
                 const auto* reason = build.outcome == BuildOutcome::Cancelled ? "build cancelled" :
@@ -545,7 +547,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto& result = build.result;
             if (result.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
             const bool transient = result.outcome == BuildOutcome::Cancelled || result.outcome == BuildOutcome::MemoryRefused;
-            if (!transient) retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(build.input->recipe));
+            if (!transient) {
+                retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(build.input->recipe));
+                if (!result.graphicsRecipe.empty()) retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(result.graphicsRecipe));
+            }
             if (transient || result.outcome == BuildOutcome::Refused || !journal || !journal->graphics.contains(result.graphicsRecipe)) {
                 ++report.graphicsUncovered;
                 const auto* reason = result.outcome == BuildOutcome::Cancelled ? "build cancelled" :
@@ -580,6 +585,9 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         if (retried.contains({gap.subject, gap.output})) continue;
         priorIds.insert(gap.id);
         prior.push_back(gap);
+    }
+    for (const auto& gap : existing.gaps) {
+        if (!retried.contains({gap.subject, gap.output})) priorIds.insert(gap.id);
     }
     report.priorLosses = priorIds.size();
     losses.insert(losses.begin(), prior.begin(), prior.end());
