@@ -596,7 +596,9 @@ int APS5_VABI _ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_post
     const auto end = reinterpret_cast<std::uintptr_t>(fromEnd);
     if (start == 0 || end < start) throw std::invalid_argument("libc++ codecvt<char,char>: invalid input range");
     const std::size_t size = end - start;
-    return static_cast<int>(size < max ? size : max);
+    const std::size_t count = size < max ? size : max;
+    constexpr auto maxResult = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    return static_cast<int>(count > maxResult ? maxResult : count);
 }
 
 void APS5_VABI _ZNSt3__17codecvtIcc11__mbstate_tED2Ev_nid_postfix(GuestLocale::LibcxxFacet* self) {

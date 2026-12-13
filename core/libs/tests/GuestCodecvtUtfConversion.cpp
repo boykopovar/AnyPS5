@@ -23,6 +23,8 @@
 #include <unistd.h>
 #endif
 
+extern "C" int APS5_VABI _ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_postfix(const void*, void*, const char*, const char*, std::size_t);
+
 namespace {
 
 template<typename TElement>
@@ -37,6 +39,7 @@ constexpr LengthFunction Length16 = &CodecvtUtf16Length_nid_no_patch;
 constexpr InFunction<char32_t> In32 = &_ZNKSt7codecvtIDic9_MbstatetE5do_inERS0_PKcS4_RS4_PDiS6_RS6__nid_postfix;
 constexpr OutFunction<char32_t> Out32 = &_ZNKSt7codecvtIDic9_MbstatetE6do_outERS0_PKDiS4_RS4_PcS6_RS6__nid_postfix;
 constexpr LengthFunction Length32 = &_ZNKSt7codecvtIDic9_MbstatetE9do_lengthERS0_PKcS4_m_nid_postfix;
+constexpr LengthFunction LibcxxCharLength = &_ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_postfix;
 
 static_assert(std::is_same_v<decltype(&_ZNKSt7codecvtIDsc9_MbstatetE5do_inERS0_PKcS4_RS4_PDsS6_RS6__nid_postfix), InFunction<char16_t>>);
 static_assert(std::is_same_v<decltype(&_ZNKSt7codecvtIDsc9_MbstatetE6do_outERS0_PKDsS4_RS4_PcS6_RS6__nid_postfix), OutFunction<char16_t>>);
@@ -44,6 +47,7 @@ static_assert(std::is_same_v<decltype(&CodecvtUtf16Length_nid_no_patch), LengthF
 static_assert(std::is_same_v<decltype(&_ZNKSt7codecvtIDic9_MbstatetE5do_inERS0_PKcS4_RS4_PDiS6_RS6__nid_postfix), InFunction<char32_t>>);
 static_assert(std::is_same_v<decltype(&_ZNKSt7codecvtIDic9_MbstatetE6do_outERS0_PKDiS4_RS4_PcS6_RS6__nid_postfix), OutFunction<char32_t>>);
 static_assert(std::is_same_v<decltype(&_ZNKSt7codecvtIDic9_MbstatetE9do_lengthERS0_PKcS4_m_nid_postfix), LengthFunction>);
+static_assert(std::is_same_v<decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_postfix), LengthFunction>);
 
 constexpr int Ok = 0;
 constexpr int Partial = 1;
@@ -628,6 +632,33 @@ void CheckUtf32Length() {
     RequireInvalid([&] { Length32(plain.Get(), guardState, guardEnd, guardStart, 1); }, "char32 do_length rejects reversed range");
 }
 
+void CheckLibcxxCharDoLength() {
+    constexpr std::uintptr_t baseAddress = 0x10000000ULL;
+    const char* const base = reinterpret_cast<const char*>(baseAddress);
+    const char* const endSmall = reinterpret_cast<const char*>(baseAddress + 5);
+    const char* const endIntMax = reinterpret_cast<const char*>(baseAddress + static_cast<std::uintptr_t>(std::numeric_limits<int>::max()));
+    const char* const endOverIntMax = reinterpret_cast<const char*>(baseAddress + std::uintptr_t{0x80000000});
+    const char* const end4GiB = reinterpret_cast<const char*>(baseAddress + std::uintptr_t{0x100000000});
+    constexpr int intMax = std::numeric_limits<int>::max();
+    constexpr std::size_t sizeMax = std::numeric_limits<std::size_t>::max();
+
+    Require(LibcxxCharLength(nullptr, nullptr, nullptr, nullptr, sizeMax) == 0, "libc++ codecvt<char,char> do_length null empty range returns 0");
+    Require(LibcxxCharLength(nullptr, nullptr, base, base, sizeMax) == 0, "libc++ codecvt<char,char> do_length equal non-null pointers return 0");
+    Require(LibcxxCharLength(nullptr, nullptr, base, end4GiB, 0) == 0, "libc++ codecvt<char,char> do_length max=0 returns 0");
+    Require(LibcxxCharLength(nullptr, nullptr, base, endSmall, 16) == 5, "libc++ codecvt<char,char> do_length returns size when size < max");
+    Require(LibcxxCharLength(nullptr, nullptr, base, endSmall, 3) == 3, "libc++ codecvt<char,char> do_length returns max when max < size");
+    Require(LibcxxCharLength(nullptr, nullptr, base, endIntMax, sizeMax) == intMax, "libc++ codecvt<char,char> do_length returns INT_MAX at exact INT_MAX boundary");
+    Require(LibcxxCharLength(nullptr, nullptr, base, endOverIntMax, sizeMax) == intMax, "libc++ codecvt<char,char> do_length clamps 0x80000000 range with SIZE_MAX to INT_MAX");
+    Require(LibcxxCharLength(nullptr, nullptr, base, end4GiB, sizeMax) == intMax, "libc++ codecvt<char,char> do_length clamps 0x100000000 range with SIZE_MAX to INT_MAX");
+    Require(LibcxxCharLength(nullptr, nullptr, base, end4GiB, std::size_t{0x80000000}) == intMax, "libc++ codecvt<char,char> do_length clamps 0x100000000 range with max=0x80000000 to INT_MAX");
+    Require(LibcxxCharLength(nullptr, nullptr, base, endOverIntMax, 1234) == 1234, "libc++ codecvt<char,char> do_length returns small max when range exceeds INT_MAX");
+    Require(LibcxxCharLength(nullptr, nullptr, base, end4GiB, 42) == 42, "libc++ codecvt<char,char> do_length returns small max when 4 GiB range exceeds INT_MAX");
+
+    RequireInvalid([&] { LibcxxCharLength(nullptr, nullptr, endSmall, base, 16); }, "libc++ codecvt<char,char> do_length rejects reversed range");
+    RequireInvalid([&] { LibcxxCharLength(nullptr, nullptr, nullptr, base, 16); }, "libc++ codecvt<char,char> do_length rejects null start with non-null end");
+    RequireInvalid([&] { LibcxxCharLength(nullptr, nullptr, base, nullptr, 16); }, "libc++ codecvt<char,char> do_length rejects non-null start with null end");
+}
+
 template<typename TCall>
 void RequireGuestFailure(TCall call, const char* text) {
     bool threw = false;
@@ -847,6 +878,7 @@ int main() {
     CheckUtf32OutHeader();
     CheckUtf16Length();
     CheckUtf32Length();
+    CheckLibcxxCharDoLength();
     CheckLongRanges();
     CheckGuardedSources();
     CheckGuardedDestinations();
