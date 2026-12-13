@@ -393,6 +393,59 @@ void TestSslSocketBio() {
 #endif
 }
 
+void TestRandBytes() {
+    MappedPage roPage(true);
+    MappedPage rwPage(false);
+    auto* roBuffer = static_cast<unsigned char*>(roPage.ptr);
+    auto* rwBuffer = static_cast<unsigned char*>(rwPage.ptr);
+
+    {
+        HookScope hook(roBuffer, 32);
+        errno = 91;
+        bool threw = false;
+        try {
+            (void)RAND_bytes_nid_postfix(roBuffer, 32);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(errno == 91);
+        Require(g_watchHits >= 1);
+    }
+
+    {
+        HookScope hook(rwBuffer, 32);
+        errno = 91;
+        Require(RAND_bytes_nid_postfix(rwBuffer, 32) == 1);
+        Require(errno == 91);
+        Require(g_watchHits >= 1);
+    }
+
+    {
+        HookScope hook(rwBuffer, 512);
+        errno = 91;
+        Require(RAND_bytes_nid_postfix(rwBuffer, 512) == 1);
+        Require(errno == 91);
+        Require(g_watchHits >= 1);
+    }
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage.ptr, rwPage.size);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            Require(RAND_bytes_nid_postfix(rwBuffer, 32) == 1);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            Require(RAND_bytes_nid_postfix(rwBuffer, 512) == 1);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage.ptr, rwPage.size);
+    }
+#endif
+}
+
 }
 
 int main() {
@@ -403,5 +456,6 @@ int main() {
     TestOcspBasicAdd1Cert();
     TestSslCtxCallbacks();
     TestSslSocketBio();
+    TestRandBytes();
     return 0;
 }

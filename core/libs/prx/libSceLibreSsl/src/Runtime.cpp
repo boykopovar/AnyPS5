@@ -1,11 +1,13 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
@@ -21,7 +23,19 @@ int APS5_VABI RAND_status_nid_postfix(void) {
 int APS5_VABI RAND_bytes_nid_postfix(unsigned char* buffer, int count) {
     if (count > 0) {
         if (!buffer) throw std::invalid_argument(std::string(__func__) + ": null buffer");
-        HostEntropy_nid_no_patch(buffer, static_cast<std::size_t>(count));
+        const std::size_t bytes = static_cast<std::size_t>(count);
+        std::array<unsigned char, 256> stackStaged {};
+        std::vector<unsigned char> heapStaged;
+        unsigned char* staged = stackStaged.data();
+        if (bytes > stackStaged.size()) {
+            heapStaged.resize(bytes);
+            staged = heapStaged.data();
+        }
+        const int savedErrno = errno;
+        HostEntropy_nid_no_patch(staged, bytes);
+        const bool ok = GuestCopyOut_nid_no_patch(buffer, staged, bytes);
+        errno = savedErrno;
+        if (!ok) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
     return 1;
 }
