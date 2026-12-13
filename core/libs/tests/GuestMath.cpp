@@ -1047,6 +1047,60 @@ struct RestoreFloatingPointState {
     ~RestoreFloatingPointState() { Require(std::fesetenv(&environment) == 0); errno = error; }
 };
 
+static void CheckExpRangeStatus() {
+    const RestoreFloatingPointState saved;
+    constexpr std::uint64_t infinity = 0x7ff0000000000000ull;
+    constexpr std::uint64_t largest = infinity - 1;
+    constexpr std::uint64_t sign = 0x8000000000000000ull;
+    constexpr std::uint64_t two = 0x4000000000000000ull;
+    constexpr unsigned inexact = 0x20, overflow = 0x08 | inexact, underflow = 0x10 | inexact;
+    for (const int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+        Require(std::fesetround(mode) == 0);
+        const auto control = GuestCpu::X87Control();
+        for (const unsigned denorm : {0u, 0x40u, 0x8000u, 0x8040u}) {
+            const unsigned mxcsr = (GuestCpu::Mxcsr() & ~0x807fu) | denorm | 0x04u;
+            const auto check = [&](auto function, auto input, std::uint64_t bits, unsigned sse, unsigned x87, int error,
+                                   std::source_location where = std::source_location::current()) {
+                GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | 0x01u));
+                GuestCpu::SetMxcsr(mxcsr);
+                errno = 37;
+                const double result = function(input);
+                Require(std::bit_cast<std::uint64_t>(result) == bits, where);
+                Require(GuestCpu::Mxcsr() == (mxcsr | sse), where);
+                Require((GuestCpu::X87Status() & 0x3fu) == (0x01u | x87), where);
+                Require(GuestCpu::X87Control() == control, where);
+                Require(errno == error, where);
+            };
+            const bool gradual = (denorm & 0x8000u) == 0;
+            const bool tinyRoundUp = mode == FE_UPWARD && gradual;
+            check(exp_nid_postfix, 710.0, infinity, overflow, overflow, ERANGE);
+            check(exp_nid_postfix, -746.0, tinyRoundUp, underflow, underflow, ERANGE);
+            check(exp_nid_postfix, -745.0, tinyRoundUp || (mode == FE_TONEAREST && gradual), underflow, 0, 37);
+            check(exp_nid_postfix, std::numeric_limits<double>::infinity(), infinity, 0, 0, 37);
+            for (const double x : {-746.0, 746.0}) check(cosh_nid_postfix, x, infinity, overflow, overflow, ERANGE);
+            const bool nearest = mode == FE_TONEAREST;
+            check(sinh_nid_postfix, 746.0, nearest || mode == FE_UPWARD ? infinity : largest, overflow, overflow, ERANGE);
+            check(sinh_nid_postfix, -746.0, sign | (nearest || mode == FE_DOWNWARD ? infinity : largest), overflow, overflow, ERANGE);
+            const bool subnormalOperand = tinyRoundUp && (denorm & 0x40u) == 0;
+            check(erfc_nid_postfix, 27.9, subnormalOperand, underflow | (subnormalOperand ? 0x02u : 0u), underflow, ERANGE);
+            check(erfc_nid_postfix, 28.0, 0, 0, 0, 37);
+            check(erfcf_nid_postfix, 28.0f, 0, 0, 0, 37);
+            const double belowOne = mode == FE_DOWNWARD || mode == FE_TOWARDZERO ? 0x1.fffffep-1 : 1.0;
+            const double aboveOne = mode == FE_UPWARD ? 0x1.000002p0 : 1.0;
+            for (const float x : {0x1.fffffep-57f, 0x1p-56f, 0x1.fffffep-55f, 0x1p-54f}) {
+                check(erfcf_nid_postfix, x, std::bit_cast<std::uint64_t>(belowOne), inexact, 0, 37);
+                check(erfcf_nid_postfix, -x, std::bit_cast<std::uint64_t>(aboveOne), inexact, 0, 37);
+            }
+            for (const double x : {-6.0, -0x1.bffffffffffffp+4, -28.0}) {
+                check(erfc_nid_postfix, x, two, x > -28.0 ? inexact : 0, 0, 37);
+            }
+            for (const float x : {-6.0f, -0x1.bffffep+4f, -28.0f}) {
+                check(erfcf_nid_postfix, x, two, x > -28.0f ? inexact : 0, 0, 37);
+            }
+        }
+    }
+}
+
 static void CheckExp2OverflowRounding() {
     const RestoreFloatingPointState saved;
     constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
@@ -6006,6 +6060,7 @@ int main() {
     CheckLdexpRoundingModes();
     CheckSquareRoot();
     CheckExp2Errno();
+    CheckExpRangeStatus();
     CheckExp2OverflowRounding();
     CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
