@@ -1658,6 +1658,14 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
         return 0;
     }
     EcGroup& group = *key->group;
+    if (key->privateKey && key->privateKey->curve != group.curve) {
+        delete key->privateKey;
+        key->privateKey = nullptr;
+    }
+    if (key->publicKey && key->publicKey->curve != group.curve) {
+        delete key->publicKey;
+        key->publicKey = nullptr;
+    }
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
     Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);

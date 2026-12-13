@@ -650,13 +650,14 @@ void Decodes(const std::vector<unsigned char>& der, int nid, std::source_locatio
     EC_KEY_free_nid_postfix(key);
 
     EcKey* reused = EC_KEY_new_by_curve_name_nid_postfix(Secp384r1);
-    Require(reused != nullptr, location);
+    Require(reused != nullptr && EC_KEY_generate_key_nid_postfix(reused) == 1, location);
     EcKey* const original = reused;
     cursor = buffer.data();
     Require(d2i_ECParameters_nid_postfix(&reused, &cursor, static_cast<std::int64_t>(buffer.size())) == original, location);
     Require(reused == original && cursor == buffer.data() + der.size(), location);
     RequireExplicitGroup(reused, nid, location);
     RequireErrors({}, location);
+    SignsAndVerifies(reused);
     EC_KEY_free_nid_postfix(reused);
 }
 
