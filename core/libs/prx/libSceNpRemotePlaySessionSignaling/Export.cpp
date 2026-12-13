@@ -12,6 +12,16 @@ constexpr int ErrorInvalidArgument = static_cast<int>(0x80553303u);
 constexpr std::uint32_t RemotePlayPort = 0x217C;
 constexpr std::uint32_t RemotePlayPortFlag = 1;
 
+struct ErrnoGuard {
+    int saved{errno};
+    ErrnoGuard() = default;
+    ErrnoGuard(const ErrnoGuard&) = delete;
+    ErrnoGuard& operator=(const ErrnoGuard&) = delete;
+    ~ErrnoGuard() {
+        errno = saved;
+    }
+};
+
 }
 
 extern "C" {
@@ -39,6 +49,7 @@ int32_t APS5_VABI sceNpRemotePlaySessionSignalingGetConnectionStatus(std::uint32
 }
 
 int APS5_VABI sceNpRemotePlaySessionSignalingGetCustomProperty(std::uint32_t contextId, std::uint32_t* property) {
+    ErrnoGuard guard{};
     return sceNpSessionSignalingGetCustomProperty(contextId, property);
 }
 
@@ -99,10 +110,12 @@ int APS5_VABI sceNpRemotePlaySessionSignalingInitialize(const SessionSignalingIn
         localParam.affinityMask,
         localParam.threadPriority,
         localParam.stackSize};
+    ErrnoGuard guard{};
     return sceNpSessionSignalingInitializeWithPort(&copy, RemotePlayPort, RemotePlayPortFlag);
 }
 
 int APS5_VABI sceNpRemotePlaySessionSignalingJoinSession(const char* sessionId, const void* param, std::uint32_t* groupId, std::uint32_t* connectionId) {
+    ErrnoGuard guard{};
     return sceNpSessionSignalingJoinActivate(sessionId, param, groupId, connectionId);
 }
 
@@ -111,6 +124,7 @@ int APS5_VABI sceNpRemotePlaySessionSignalingLeaveSession(std::uint32_t contextI
 }
 
 int APS5_VABI sceNpRemotePlaySessionSignalingSetCustomProperty(std::uint32_t contextId, const std::uint32_t* property, std::uint32_t* previous) {
+    ErrnoGuard guard{};
     return sceNpSessionSignalingSetCustomProperty(contextId, property, previous);
 }
 
@@ -127,10 +141,12 @@ int APS5_VABI sceNpRemotePlaySessionSignalingEstablishConnection(std::uint32_t c
 }
 
 int APS5_VABI sceNpRemotePlaySessionSignalingManualUdpCreateJoinSession(const void* param, std::uint32_t* id, std::uint32_t* extra) {
+    ErrnoGuard guard{};
     return sceNpSessionSignalingManualUdpCreateJoin(param, id, extra);
 }
 
 int APS5_VABI sceNpRemotePlaySessionSignalingManualUdpJoinSession(const void* param, const char* name, std::uint32_t* id, std::uint32_t* extra) {
+    ErrnoGuard guard{};
     return sceNpSessionSignalingManualUdpJoin(param, name, id, extra);
 }
 

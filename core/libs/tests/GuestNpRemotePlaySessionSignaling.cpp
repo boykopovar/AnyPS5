@@ -1,6 +1,8 @@
 #include "prx/libSceNpRemotePlaySessionSignaling/libSceNpRemotePlaySessionSignaling.hpp"
 #include "prx/libSceNpSessionSignaling/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,49 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "NpRemotePlaySessionSignaling: %s\n", message);
     std::abort();
+}
+
+void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
+
+void CheckCustomPropertyErrno() {
+    SessionSignalingContextParam1 contextParam{};
+    contextParam.userId = 7;
+    std::uint32_t contextId = 0;
+    Require(sceNpSessionSignalingCreateContext(&contextParam, &contextId) == 0, "CreateContext");
+
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingSetCustomProperty(contextId, reinterpret_cast<const std::uint32_t*>(0x10), nullptr) == InvalidArgument,
+        "SetCustomProperty: unmapped property");
+    Require(errno == 71, "SetCustomProperty: unmapped property preserves errno");
+
+    const std::uint32_t desired = 0x12345678u;
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingSetCustomProperty(contextId, &desired, reinterpret_cast<std::uint32_t*>(0x10)) == InvalidArgument,
+        "SetCustomProperty: unmapped previous");
+    Require(errno == 71, "SetCustomProperty: unmapped previous preserves errno");
+
+    std::uint32_t previous = Stale;
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingSetCustomProperty(contextId, &desired, &previous) == 0,
+        "SetCustomProperty: valid");
+    Require(errno == 71, "SetCustomProperty: valid preserves errno");
+    Require(previous == 0, "SetCustomProperty: initial previous value");
+
+    std::uint32_t current = Stale;
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingGetCustomProperty(contextId, &current) == 0,
+        "GetCustomProperty: valid");
+    Require(errno == 71, "GetCustomProperty: valid preserves errno");
+    Require(current == desired, "GetCustomProperty: round-trip value");
+
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingGetCustomProperty(contextId, reinterpret_cast<std::uint32_t*>(0x10)) == InvalidArgument,
+        "GetCustomProperty: unmapped property");
+    Require(errno == 71, "GetCustomProperty: unmapped property preserves errno");
+
+    Require(sceNpRemotePlaySessionSignalingLeaveSession(contextId) == 0, "LeaveSession: destroy context");
 }
 
 void CheckBeforeInitialize() {
@@ -97,10 +142,15 @@ void CheckInitialized() {
     Require(property == Stale, "GetCustomProperty: a failed call writes nothing");
     Require(sceNpRemotePlaySessionSignalingSetCustomProperty(999, nullptr, nullptr) == InvalidArgument, "SetCustomProperty");
     Require(sceNpRemotePlaySessionSignalingLeaveSession(999) == ContextNotFound, "LeaveSession");
+    CheckCustomPropertyErrno();
     const unsigned char manualParam[16] = {};
     std::uint32_t manualId = Stale;
     Require(sceNpRemotePlaySessionSignalingManualUdpCreateJoinSession(nullptr, &manualId, nullptr) == InvalidArgument, "ManualUdpCreateJoinSession: null parameter");
     Require(sceNpRemotePlaySessionSignalingManualUdpJoinSession(manualParam, "", &manualId, nullptr) == InvalidArgument, "ManualUdpJoinSession: empty name");
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingManualUdpJoinSession(manualParam, reinterpret_cast<const char*>(0x10), &manualId, nullptr) == InvalidArgument,
+        "ManualUdpJoinSession: unmapped name");
+    Require(errno == 71, "ManualUdpJoinSession: preserves errno");
     Require(manualId == Stale, "ManualUdp: a failed call writes nothing");
     Require(sceNpRemotePlaySessionSignalingEstablishConnection(999, 0) == ContextNotFound, "EstablishConnection: unknown context");
     Require(sceNpRemotePlaySessionSignalingAbortConnection(999) == ContextNotFound, "AbortConnection: unknown context");
@@ -125,8 +175,10 @@ void CheckInitialized() {
     mode = 0;
     Require(sceNpRemotePlaySessionSignalingJoinSession("session", &mode, &group, &connection) == InvalidArgument,
         "JoinSession: zero mode");
+    errno = 71;
     Require(sceNpRemotePlaySessionSignalingJoinSession("session", reinterpret_cast<const void*>(0x10), &group, &connection) == InvalidArgument,
         "JoinSession: unmapped parameter");
+    Require(errno == 71, "JoinSession: preserves errno");
     mode = 1;
     Require(sceNpRemotePlaySessionSignalingJoinSession("session", &mode, &group, &connection) == Unavailable,
         "JoinSession: no service");
@@ -137,11 +189,27 @@ void CheckInitialized() {
     Require(sceNpSessionSignalingGetMemoryInfo(&memory) == NotInitialized, "the session signaling library is terminated");
 }
 
+void CheckInitializeWithReadHook() {
+    SessionSignalingInitParam param{};
+    param.userId = 7;
+    param.poolSize = 0x40000;
+    param.affinityMask = 1;
+    param.threadPriority = 700;
+    param.stackSize = 0x4000;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ClobberErrno);
+    errno = 71;
+    Require(sceNpRemotePlaySessionSignalingInitialize(&param) == 0, "Initialize with read hook");
+    Require(errno == 71, "Initialize with read hook: preserves errno");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(sceNpRemotePlaySessionSignalingTerminate() == 0, "Terminate after read hook");
+}
+
 }
 
 int main() {
     CheckBeforeInitialize();
     CheckInitialized();
+    CheckInitializeWithReadHook();
     std::puts("NpRemotePlaySessionSignaling tests passed");
     return 0;
 }
