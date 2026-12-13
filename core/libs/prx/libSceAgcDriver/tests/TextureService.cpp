@@ -2404,6 +2404,46 @@ void stateConsistencyTests(const Device& device) {
         }
         Require(failed != 0u, "the fixture did not inject an allocation failure while a retry was queued");
     }
+    {
+        Fixture fixture(device, 64u, 64u);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        constexpr std::uint32_t Filled = 32u;
+        const std::array fill{service.Register(fixture.Registration(0u, Filled))};
+        const std::array served{service.Register(fixture.Registration(Filled, 1u))};
+        unsigned committed = 0u;
+        for (int attempt = 0; attempt < 512; ++attempt) {
+            service.Serve(fill, recorder);
+            Advance(recorder);
+            fixture.records[Filled].salt = 500000u + static_cast<std::uint32_t>(attempt);
+            fixture.write(Filled, true);
+            const auto key = fixture.Key(Filled);
+            const auto evicted = service.Totals().evicted;
+            fixture.resolver->failAllocation = attempt;
+            bool threw = false;
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            SetAllocationFailureCountdown_nid_no_patch(-1);
+            fixture.resolver->failAllocation = -1;
+            const auto published = fixture.table->Find(key);
+            Require(service.Find(key) == published, "a failed victim retirement left the admitted key in the key table without a host entry");
+            if (threw && published.has_value() && service.Totals().evicted != evicted) ++committed;
+            service.Serve(served, recorder);
+            const auto retried = service.Find(key);
+            Require(retried.has_value() && retried == fixture.table->Find(key) && retried->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, retried->slot), "a key whose eviction failed after the key table committed it was not installed");
+            for (std::uint32_t record = 0; record < Filled; ++record) Require(service.Find(fixture.Key(record)) == fixture.table->Find(fixture.Key(record)), "a victim the key table dropped kept its host entry after the next serve");
+            Advance(recorder);
+            recorder.Sync();
+        }
+        Require(committed != 0u, "the fixture did not inject an allocation failure after the key table committed an eviction");
+    }
 #endif
     {
         Fixture fixture(device);
