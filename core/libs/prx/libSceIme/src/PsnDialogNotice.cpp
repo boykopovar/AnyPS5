@@ -31,6 +31,7 @@ void PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode mode) {
     g_mode = mode;
     g_shown = false;
     g_lastShown = 0;
+    if (mode == PsnDialogNoticeMode::Silent) ModalDialogReset_nid_postfix(ModalDialogOwnerPsnNotice);
 }
 
 bool PsnDialogNoticeOfferAt_nid_postfix(PsnDialogNoticeKind kind, std::uint64_t nowMilliseconds) {

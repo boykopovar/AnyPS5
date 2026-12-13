@@ -86,6 +86,25 @@ int main() {
     Require(PsnDialogNoticeOfferAt_nid_postfix(PsnDialogNoticeKind::PsnFeature, 10000 + PsnDialogNoticeIntervalMilliseconds), "an offer after the cooldown interval was refused");
     Clear();
 
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Show);
+    Require(PsnDialogNoticeOfferAt_nid_postfix(PsnDialogNoticeKind::PsnFeature, 30000), "baseline offer before silent mode reset failed");
+    Require(StateFor(ModalDialogOwnerPsnNotice, chosen) == ModalDialogState::Showing, "baseline notice is not showing");
+    Require(ModalDialogCapturesInput_nid_postfix(), "baseline notice does not capture input");
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
+    Require(StateFor(ModalDialogOwnerPsnNotice, chosen) == ModalDialogState::Idle, "switching to silent mode did not reset active notice");
+    Require(!ModalDialogCapturesInput_nid_postfix(), "switching to silent mode still captures input");
+
+    ModalDialogRequest other;
+    other.owner = ModalDialogOwnerErrorDialog;
+    other.message = u"Other";
+    other.buttons = {u"OK"};
+    Require(ModalDialogOpen_nid_postfix(other), "another owner could not open modal after silent mode reset");
+    Require(StateFor(ModalDialogOwnerErrorDialog, chosen) == ModalDialogState::Showing, "other owner dialog is not showing");
+    PsnDialogNoticeSetMode_nid_postfix(PsnDialogNoticeMode::Silent);
+    Require(StateFor(ModalDialogOwnerErrorDialog, chosen) == ModalDialogState::Showing, "silent mode reset another owner dialog");
+    Require(ModalDialogCapturesInput_nid_postfix(), "silent mode stopped input capture for another owner dialog");
+    Clear();
+
     ModalDialogSetPresenter_nid_postfix(false);
     return 0;
 }
