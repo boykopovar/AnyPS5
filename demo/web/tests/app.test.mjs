@@ -1478,12 +1478,15 @@ for (const [key, otherWarnings] of [
     await inspect(workers[0], 1, warnings);
     assert.deepEqual(shownWarnings(), translated(warnings));
     assert.equal(get("convert").disabled, true);
+    assert.equal(get("ready-note").textContent, translate("en", "readyWarnings"));
 
     setTarget("linux");
     assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
     assert.equal(get("warnings").hidden, !otherWarnings);
     assert.equal(get("convert").disabled, otherWarnings);
+    assert.equal(get("ready-note").textContent === translate("en", "readyWarnings"), otherWarnings);
     if (otherWarnings) acknowledge();
+    assert.match(get("ready-note").textContent, /v1-test/);
     assert.equal(get("convert").disabled, false);
 
     setTarget("windows");
@@ -1521,6 +1524,25 @@ test("inspection warnings follow the selected language without losing their app 
   assert.equal(get("done").hidden, false);
   get("locale").onclick();
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
+});
+
+test("batch warning guidance follows language, save mode and acknowledgement", async t => {
+  const { get, workers } = await setup(t, "batch-warning-guidance", { showDirectoryPicker: async () => ({}) });
+  get("save").value = "disk";
+  get("file").files = [{ name: "a.zip" }, { name: "b.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 2);
+  const note = get("ready-note");
+  assert.equal(note.textContent, translate("en", "readyFolderBlockedBatch"));
+  get("save").value = "memory";
+  get("save").listeners.get("change")();
+  assert.equal(note.textContent, translate("en", "readyWarnings"));
+  get("locale").onclick();
+  assert.equal(note.textContent, translate("de", "readyWarnings"));
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  assert.match(note.textContent, /v1-test/);
+  assert.equal(get("convert").disabled, false);
 });
 
 test("changing input does not let its old release request end the new inspection", async t => {
