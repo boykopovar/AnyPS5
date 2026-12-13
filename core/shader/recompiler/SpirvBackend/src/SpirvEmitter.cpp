@@ -350,7 +350,8 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
     const bool halfHost = workgroup != nullptr && program.WaveSize() == 64u && workgroup->hostSubgroupSize == 32u;
     state.splitWaves = halfHost && target.spannedWaves && target.splitWaveGroups && !state.requirements.computeDerivatives ? SplitWaveCount(state, *workgroup) : 1u;
     const auto spannedThreads = workgroup != nullptr ? std::max(workgroup->threadsNum[0], 1u) * std::max(workgroup->threadsNum[1], 1u) * std::max(workgroup->threadsNum[2], 1u) : 0u;
-    const bool spannedLdsFits = spannedThreads == 64u || state.splitWaves > 1u || (workgroup != nullptr && static_cast<std::uint64_t>(workgroup->ldsSizeDwords) * 4u + spannedThreads * 4u + (spannedThreads / 64u) * 16u <= 32768u);
+    const auto spannedWorkgroupBytes = workgroup != nullptr ? static_cast<std::uint64_t>(workgroup->ldsSizeDwords) * 4u + 8u + static_cast<std::uint64_t>(spannedThreads) * 4u + (spannedThreads / 64u) * 16u : 0u;
+    const bool spannedLdsFits = spannedThreads == 64u || state.splitWaves > 1u || (spannedThreads <= target.maxWorkgroupInvocations && spannedThreads <= target.maxWorkgroupSize[0] && spannedWorkgroupBytes <= target.maxWorkgroupSharedMemoryBytes);
     state.spannedWave = halfHost && target.spannedWaves && program.Resources().stage == IrShaderStage::Compute && !state.requirements.computeDerivatives &&
         (state.splitWaves > 1u || (spannedThreads >= 64u && (spannedThreads % 64u) == 0u && spannedThreads <= 1024u && spannedLdsFits));
     state.laneCount = halfHost && !state.spannedWave ? 2u : 1u;

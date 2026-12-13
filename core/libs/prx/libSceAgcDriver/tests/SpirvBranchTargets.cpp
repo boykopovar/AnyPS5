@@ -395,6 +395,83 @@ void requireNanPropagateAndRegionBudget() {
 #endif
 }
 
+std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
+    IrProgram program;
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Compute;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& block = program.CreateBlock();
+    program.SetEntryBlock(block);
+    program.BlockOrder().push_back(&block);
+    program.Metadata().blockInfo.emplace_back();
+    auto& zero = program.CreateValue(IrOpcode::Void, IrType::U32);
+    zero.SetImmediateU32(0u);
+    auto& truth = program.CreateValue(IrOpcode::Void, IrType::Bool);
+    truth.SetImmediateBool(true);
+    auto& lane = program.CreateValue(IrOpcode::LaneId, IrType::U32);
+    block.AppendInstruction(&lane);
+    auto& store = program.CreateValue(IrOpcode::WriteSharedU32, IrType::Void);
+    store.AddArgument(&zero);
+    store.AddArgument(&lane);
+    store.AddArgument(&truth);
+    block.AppendInstruction(&store);
+    MemoryInfo lds;
+    lds.kind = ResourceKind::Lds;
+    program.Resources().memoryInfo.push_back(lds);
+    ShaderComputeInputInfo compute;
+    compute.threadsNum[0] = 256;
+    compute.threadsNum[1] = 1;
+    compute.threadsNum[2] = 1;
+    compute.hostSubgroupSize = 32;
+    compute.waveSize = 64;
+    compute.ldsSizeDwords = ldsDwords;
+    ShaderStageInputInfo inputs;
+    inputs.compute = &compute;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityShader, spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformVote};
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00403000u;
+    target.spirvVersion = 0x00010600u;
+    target.subgroupSize = 32;
+    target.supportedCapabilities = capabilities;
+    target.spannedWaves = true;
+    target.maxWorkgroupSize = {invocations, invocations, 64u};
+    target.maxWorkgroupInvocations = invocations;
+    target.maxWorkgroupSharedMemoryBytes = sharedBytes;
+    const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
+    for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
+        if ((words[cursor] & 0xffffu) == spv::OpExecutionMode && (words[cursor] >> 16u) == 6u && words[cursor + 2u] == spv::ExecutionModeLocalSize) return words[cursor + 3u] * words[cursor + 4u] * words[cursor + 5u];
+    }
+    throw std::runtime_error("spanned workgroup limits: the module has no LocalSize");
+}
+
+void requireSpannedWorkgroupLimits() {
+    require(emittedSpannedLocalSize(256u, 1024u, 32768u) == 256u, "spanned workgroup limits: a 256-thread Wave64 workgroup within the device limits did not span its waves");
+    require(emittedSpannedLocalSize(256u, 128u, 32768u) == 128u, "spanned workgroup limits: a 256-thread Wave64 workgroup spanned its waves on a device limited to 128 invocations");
+    require(emittedSpannedLocalSize(3968u, 1024u, 16384u) == 128u, "spanned workgroup limits: a Wave64 workgroup spanned its waves although its LDS and wave exchange exceed the shared memory limit");
+    require(emittedSpannedLocalSize(3968u, 1024u, 32768u) == 256u, "spanned workgroup limits: a Wave64 workgroup whose LDS and wave exchange fit the shared memory limit did not span its waves");
+}
+
+void requireVertexClassesInModuleKey() {
+    CompiledShaderArtifact artifact{};
+    artifact.variantId = 0x7665727465780001ull;
+    const auto first = PipelineSpecialization::VertexBase;
+    const std::array<std::uint32_t, 2> floatClasses{0u, 0u};
+    const std::array<std::uint32_t, 2> sintClasses{1u, 0u};
+    const std::array<std::uint32_t, 2> uintClasses{2u, 0u};
+    const std::array<PipelineSpecializationConstant, 2> floatConstants{{{first + 4u, 0x3f800000u}, {first + 5u, 0u}}};
+    const std::array<PipelineSpecializationConstant, 2> sintConstants{{{first + 4u, 1u}, {first + 5u, 1u}}};
+    const std::array<PipelineSpecializationConstant, 2> uintConstants{{{first + 4u, 1u}, {first + 5u, 2u}}};
+    const auto sint = SpecializedModuleKey(artifact, sintClasses, sintConstants);
+    require(sint == SpecializedModuleKey(artifact, sintClasses, sintConstants), "specialized module key: the same vertex classes gave two keys");
+    require(sint != SpecializedModuleKey(artifact, uintClasses, uintConstants), "specialized module key: signed and unsigned vertex classes share a key when the module declares no vertex kind constant");
+    require(sint != SpecializedModuleKey(artifact, floatClasses, floatConstants), "specialized module key: signed and float vertex classes share a key when the module declares no vertex kind constant");
+}
+
 void requireRegionSourceFromEarlierRegion() {
     IrProgram program;
     program.SetWaveSize(32);
@@ -495,6 +572,8 @@ int main() {
         requireUniformSampleSelection(SampleSelection::Loop);
         requireNanPropagateAndRegionBudget();
         requireRegionSourceFromEarlierRegion();
+        requireSpannedWorkgroupLimits();
+        requireVertexClassesInModuleKey();
         constexpr std::array<std::uint32_t, 2> zeroOffsetBranch{0xbf840000u, 0xbf810000u};
         requireDistinctTargets("s_cbranch_scc0 to the next instruction", zeroOffsetBranch);
         constexpr std::array<std::uint32_t, 4> unalignedStore{0x7e020281u, 0xe0700000u, 0x80020100u, 0xbf810000u};

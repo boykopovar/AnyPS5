@@ -1,10 +1,12 @@
 #include "IntermediateRepresentation/IrProgram.hpp"
 #include "Optimization/NanPayloadEliminator.hpp"
 #include "Recompiler.hpp"
+#include "RdnaDecoder/RdnaInstruction.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -692,6 +694,46 @@ int main() {
         b.keep(b.saturate(extracted));
         b.eliminate();
         return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+    });
+
+    passed &= run("a sample address drops a repair only when every address word is f32", [] {
+        const auto sampled = [](std::uint32_t sampleFlags) {
+            Builder b;
+            MemoryInfo memory{};
+            memory.kind = ResourceKind::Image;
+            memory.imageSampleFlags = sampleFlags;
+            b.program.Resources().memoryInfo.push_back(memory);
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& address = b.emit(IrOpcode::MakeImageAddress, IrType::ImageAddress, {&repaired, &b.unknown()});
+            auto& image = b.emit(IrOpcode::GetImageResource, IrType::ImageResource, {});
+            auto& sampler = b.emit(IrOpcode::GetSamplerResource, IrType::SamplerResource, {});
+            MemoryFlags flags{0u, 0u};
+            std::uint64_t bits = 0;
+            std::memcpy(&bits, &flags, sizeof(flags));
+            auto& sample = b.program.CreateValue(IrOpcode::ImageSampleRaw, IrType::U32x4, bits);
+            for (auto* argument : {&image, &sampler, &address}) sample.AddArgument(argument);
+            b.block->AppendInstruction(&sample);
+            b.keep(b.emit(IrOpcode::CompositeExtractU32x4, IrType::U32, {&sample, &b.constant(0u)}));
+            b.eliminate();
+            return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return sampled(RdnaImageSampleFlagDerivative) && !sampled(RdnaImageSampleFlagDerivative | RdnaImageSampleFlagG16) && !sampled(RdnaImageSampleFlagA16);
+    });
+
+    passed &= run("a permlane carries a repaired NaN through its data operands and observes it in its lane selectors", [] {
+        const auto permuted = [](std::size_t operand) {
+            Builder b;
+            auto& repaired = b.conditionalNanRule(b.unknown(), b.unknown());
+            auto& active = b.program.CreateValue(IrOpcode::Void, IrType::U1);
+            active.SetImmediateBool(true);
+            std::array<IrValue*, 5> arguments{&b.unknown(), &b.unknown(), &b.unknown(), &active, &b.unknown()};
+            arguments[operand] = &repaired;
+            auto& lanes = b.emit(IrOpcode::Permlane16U32, IrType::U32, {arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]});
+            b.keep(b.saturate(lanes));
+            b.eliminate();
+            return repaired.Argument(0)->Opcode() != IrOpcode::NanPropagateF32;
+        };
+        return permuted(0u) && permuted(4u) && !permuted(1u) && !permuted(2u);
     });
 
     return passed ? 0 : 1;

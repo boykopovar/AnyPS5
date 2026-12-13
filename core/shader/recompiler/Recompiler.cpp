@@ -916,6 +916,9 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.fragmentDescriptorSet = request.target.registrationModules;
     targetOptions.float16DenormPreserve = request.target.float16DenormPreserve;
     targetOptions.spannedWaves = request.target.spannedWaves;
+    targetOptions.maxWorkgroupSize = request.target.maxWorkgroupSize;
+    targetOptions.maxWorkgroupInvocations = request.target.maxWorkgroupInvocations;
+    targetOptions.maxWorkgroupSharedMemoryBytes = request.target.maxWorkgroupSharedMemoryBytes;
     targetOptions.spannedAnySubgroup = request.target.spannedAnySubgroup;
     targetOptions.windowSelects = request.target.windowSelects;
     targetOptions.splitWaveGroups = request.target.splitWaveGroups;
@@ -1576,16 +1579,25 @@ void traceSpecializationVariant(std::span<const std::uint64_t> key, std::span<co
     std::fprintf(stderr, "[specialization-variant] compiled variant %016llx: a new specialization differs from the nearest one in %zu of %zu values (%s SPIR-V):%s\n", static_cast<unsigned long long>(key[0]), count, values.size(), sameSpirv, changes.c_str());
 }
 
-SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
-    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+void fillSpecializedModuleKey(std::vector<std::uint64_t>& key, const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
     const auto declaredSpecIds = artifactDeclaredSpecIds(artifact);
-    struct ModuleKeyStorage {};
-    auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
     key.clear();
     key.push_back(artifact.variantId);
     for (const auto& constant : constants) {
         if (isRelevantSpecializationConstant(*declaredSpecIds, constant.id)) key.push_back((static_cast<std::uint64_t>(constant.id) << 32u) | constant.value);
     }
+    for (std::size_t location = 0; location < classes.size(); ++location) {
+        if (classes[location] == 0u) continue;
+        const auto id = PipelineSpecialization::VertexBase + static_cast<std::uint32_t>(location) * PipelineSpecialization::VertexWords + 5u;
+        key.push_back((static_cast<std::uint64_t>(id) << 32u) | classes[location]);
+    }
+}
+
+SpecializedSpirv specializeModule(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants, const SpirvTarget& target) {
+    static const bool trace = std::getenv("APS5_TRACE_SPECIALIZATION_VARIANTS") != nullptr;
+    struct ModuleKeyStorage {};
+    auto& key = HostThreadLocal<std::vector<std::uint64_t>, ModuleKeyStorage>();
+    fillSpecializedModuleKey(key, artifact, classes, constants);
     static PrimedSharedMutex mutex;
     static std::map<std::vector<std::uint64_t>, std::shared_ptr<SpecializedModuleEntry>> modules;
     std::shared_ptr<SpecializedModuleEntry> entry;
@@ -1935,6 +1947,12 @@ bool sameLayout(const BindingLayout& left, const BindingLayout& right) {
     return left.descriptorSet == right.descriptorSet && left.firstBinding == right.firstBinding && left.pushConstantOffsetBytes == right.pushConstantOffsetBytes && left.pushConstantSizeBytes == right.pushConstantSizeBytes;
 }
 
+}
+
+std::vector<std::uint64_t> SpecializedModuleKey(const CompiledShaderArtifact& artifact, std::span<const std::uint32_t> classes, std::span<const PipelineSpecializationConstant> constants) {
+    std::vector<std::uint64_t> key;
+    fillSpecializedModuleKey(key, artifact, classes, constants);
+    return key;
 }
 
 SharedSpirv InternSpirv(std::vector<std::uint32_t> words) {

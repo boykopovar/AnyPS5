@@ -593,7 +593,7 @@ public:
                 const IrOpcode iop = img->Opcode();
                 if (iop != IrOpcode::ImageSampleRaw && iop != IrOpcode::ImageGatherRaw && iop != IrOpcode::ImageQueryLod) return false;
                 const auto& mem = program.Resources().memoryInfo.at(img->Flags<MemoryFlags>().index);
-                if ((mem.imageSampleFlags & RdnaImageSampleFlagA16) != 0u) return false;
+                if ((mem.imageSampleFlags & (RdnaImageSampleFlagA16 | RdnaImageSampleFlagG16)) != 0u) return false;
                 if ((mem.imageSampleFlags & RdnaImageSampleFlagOffset) != 0u && operand == 0u) return false;
             }
             return true;
@@ -605,8 +605,9 @@ public:
                 case IrOpcode::DppMoveU32:
                     return operand == 0u;
                 case IrOpcode::DppUpdateU32:
-                case IrOpcode::Permlane16U32:
                     return operand == 0u || operand == 1u;
+                case IrOpcode::Permlane16U32:
+                    return operand == 0u || operand == 4u;
                 default:
                     return false;
             }
