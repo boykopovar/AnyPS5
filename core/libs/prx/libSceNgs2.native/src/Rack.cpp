@@ -145,6 +145,15 @@ static int CheckedRackOption(std::uint32_t rackId, const Ngs2RackOption* option,
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) result = Ngs2CheckCustomRack(rackId, options.customSampler.custom_rack_option, 0);
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER || rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) result = Ngs2CheckCustomRack(rackId, options.customSubmixer.custom_rack_option, options.customSubmixer.max_inputs);
     if (result != SCE_NGS2_OK) return result;
+    if (!PS4_LIBRARY && rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER && operation == RackOperation::Create) {
+        const auto& custom = options.customSubmixer.custom_rack_option;
+        for (std::uint32_t m = 0; m < custom.num_modules; m++) {
+            const auto& module = custom.module[m];
+            if (module.module_id == SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION && module.state_size != 0 && module.state_offset == 0) {
+                return SCE_NGS2_ERROR_INVALID_STATE_OFFSET;
+            }
+        }
+    }
     if (rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER && options.customSampler.max_waveform_blocks == 0) return SCE_NGS2_ERROR_INVALID_NUM_WAVEFORM_BLOCKS;
     if (maxChannels > NGS2_MAX_CHANNELS && rackId != SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
         if (rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) {

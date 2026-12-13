@@ -7,6 +7,7 @@ const $ = id => document.getElementById(id);
 let locale = current();
 apply(locale);
 let releaseRequest;
+let releaseFailure;
 let releaseVersion = 0;
 let worker;
 let selectedInputs = [];
@@ -113,6 +114,9 @@ function update() {
   const folderOption = $("save").querySelector('[value="disk"]');
   folderOption.disabled = !canStream || target === "windows" || multi;
   folderOption.textContent = target === "windows" ? translate(locale, "saveFolderWindowsBlocked") : multi ? translate(locale, "saveFolderBatchBlocked") : translate(locale, "saveOptionDisk");
+  const patch = inspected && !multi && $("patch").files?.[0];
+  $("patch-active").hidden = !patch;
+  $("patch-active").textContent = patch ? patch.name : "";
   const libraryBytes = release?.platforms[target]?.expandedBytes;
   const selectedBytes = inspected ? sum(summaries.map(summary => target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes)) : null;
   const conversionTooLarge = inspected && summaries.some(summary => (target === "windows" ? summary.windowsSelectedBytes : summary.selectedBytes) > 256 * 1024 * 1024);
@@ -148,6 +152,12 @@ function update() {
   $("save-note").textContent = multi
     ? $("save").value === "memory" ? translate(locale, "saveNoteBatchMemory") : translate(locale, "saveNoteBatchZip")
     : $("save").value === "disk" ? translate(locale, "saveNoteDisk") : $("save").value === "zip" ? translate(locale, "saveNoteZip") : translate(locale, "saveNoteDefault");
+  if (inspected && estimate !== null) {
+    $("save-note").textContent += " " + translate(locale, "downloadEstimate", { size: bytes(estimate), limit: bytes(MEMORY_LIMIT) });
+    if (tooLarge && !memoryBlocked && !folderBlocked && !conversionBlocked) {
+      $("save-note").textContent += " " + translate(locale, "directRecommended");
+    }
+  }
   $("browser-note").hidden = supported && canStream && canSaveZip && !memoryBlocked && !folderBlocked && !conversionBlocked;
   $("browser-note").textContent = !supported ? translate(locale, "browserUnsupported")
     : folderBlocked && multi ? translate(locale, "browserFolderBlockedBatch")
@@ -169,6 +179,9 @@ function update() {
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
+  $("release-failure").hidden = !inspected || !releaseFailure;
+  $("release-message").textContent = inspected && releaseFailure ? messageText(releaseFailure) : "";
+  $("ready-note").hidden = !$("release-failure").hidden;
   renderProgress();
   renderError();
 }
@@ -435,7 +448,7 @@ function renderResult() {
     info += translate(locale, "resultSavedIn", { name: folderName });
     if (target === "linux") info += translate(locale, "resultLinuxChmod", { name: outputName });
   }
-  $("result-info").textContent = info;
+  $("result-info").textContent = (target === "windows" ? "Windows" : "Linux") + " · " + info;
   let note = translate(locale, apps > 1 ? "resultNoteBatch" : "resultNoteSingle");
   if (apps > 1 && target === "linux") note += " " + translate(locale, "resultNoteBatchLinux");
   $("result-note").textContent = note;
@@ -513,6 +526,7 @@ $("change").onclick = () => {
 $("choose-folder").onclick = () => { $("folder").value = ""; $("folder").click(); };
 $("folder").onchange = () => {
   const files = [...$("folder").files].map(file => ({ path: file.webkitRelativePath, file }));
+  $("folder").value = "";
   if (files.length) selectInputs([{ name: files[0].path.split("/")[0], files }]);
 };
 $("file").onchange = () => {
@@ -624,6 +638,7 @@ $("convert").onclick = async () => {
   }
   const currentWorker = worker;
   const count = selectedInputs.length;
+  const restoreFocus = document.activeElement === $("convert");
   let preparingOutput = true;
   const status = $("status");
   status.hidden = true;
@@ -667,20 +682,22 @@ $("convert").onclick = async () => {
     $("error").hidden = true;
     currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
   } catch (error) {
-    if (currentWorker === worker && preparingOutput && error.name !== "AbortError") {
-      await fail(error, { keepInspection: true });
-      return;
-    }
     if (currentWorker !== worker) return;
-    if (error.name === "AbortError") {
+    if (preparingOutput && error.name !== "AbortError") {
+      await fail(error, { keepInspection: true });
+    } else if (error.name === "AbortError") {
       progressState = null;
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
       lock(false);
       update();
-    } else await fail(error);
+    } else return fail(error);
+    if (currentWorker === worker && restoreFocus && document.activeElement === document.body) $("convert").focus();
   }
+};
+$("advanced").onclick = () => {
+  $("advanced").ariaExpanded = $("advanced").ariaExpanded === "true" ? "false" : "true";
 };
 $("theme").onclick = () => {
   const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
@@ -700,8 +717,17 @@ $("locale").onclick = () => {
 updateLocaleLabels();
 update();
 lock(false);
+$("retry-release").onclick = () => {
+  if (!inspectionComplete || working || !releaseFailure || releaseRequest) return;
+  const restoreFocus = document.activeElement === $("retry-release");
+  loadReleaseInfo();
+  update();
+  if (restoreFocus) $("save").focus();
+};
+
 function loadReleaseInfo() {
   if (releaseRequest) return;
+  releaseFailure = undefined;
   release = undefined;
   const version = ++releaseVersion;
   releaseRequest = fetch("./release.json", { cache: "no-cache" }).then(response => { if (!response.ok) throw localizedError(() => translate(locale, "cannotLoadReleaseInfo", { status: response.status, hint: response.status === 404 ? translate(locale, "cannotLoadReleaseInfoHint") : "" })); return response.json(); }).then(value => {
@@ -713,7 +739,11 @@ function loadReleaseInfo() {
     release = value;
     update();
   }).catch(error => {
-    if (version === releaseVersion) return fail(error instanceof TypeError ? () => translate(locale, "cannotReachReleaseInfo") : error);
+    if (version !== releaseVersion) return;
+    const message = error instanceof TypeError ? () => translate(locale, "cannotReachReleaseInfo") : error;
+    if (!worker) return fail(message);
+    releaseFailure = message;
+    update();
   }).finally(() => { if (version === releaseVersion) releaseRequest = null; });
 }
 

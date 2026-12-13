@@ -38,6 +38,7 @@
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
 #include "UTrie2.hpp"
+#include "UCharsTrieBuilderObject.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"

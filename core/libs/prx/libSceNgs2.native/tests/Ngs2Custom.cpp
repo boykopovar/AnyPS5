@@ -539,8 +539,9 @@ struct ModuleOptionWords {
 
 static int allocCalls = 0;
 
-static std::int32_t APS5_VABI CountAlloc(Ngs2ContextBufferInfo*) {
+static std::int32_t APS5_VABI CountAlloc(Ngs2ContextBufferInfo* info) {
     allocCalls++;
+    info->host_buffer = Buffer(*info).host_buffer;
     return SCE_NGS2_OK;
 }
 
@@ -706,6 +707,7 @@ static void TestCustomRackChecks() {
     option.custom_rack_option.num_buffers = 0;
     uintptr_t rack = 0;
     Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, &option.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_NUM_BUFFERS && rack == 0);
+    allocCalls = 0;
     const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
     Require(sceNgs2RackCreateWithAllocator(system, SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER, &option.custom_rack_option.rack_option, &allocator, &rack) == SCE_NGS2_ERROR_INVALID_NUM_BUFFERS);
     Require(rack == 0 && allocCalls == 0 && calls.setupVoices.empty());
@@ -1074,6 +1076,50 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool 
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
+#ifndef APS5_NGS2_PS4_LIBRARY
+static void TestCustomConvolutionState() {
+    const auto system = CreateSystem();
+    Require(sceNgs2SystemSetGrainSamples(system, 512) == SCE_NGS2_OK);
+    const auto id = SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER;
+    const Ngs2BufferAllocator allocator{CountAlloc, CountFree, 0};
+    for (const auto index : {0u, 1u}) {
+        auto option = RackOption(nullptr, 0);
+        auto& custom = option.custom_rack_option;
+        custom.rack_option.max_voices = 1;
+        custom.state_size = 8 + 64;
+        custom.num_modules = index + 1;
+        if (index != 0) custom.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_CHANNEL_MIXER;
+        auto& module = custom.module[index];
+        module.module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
+        const ModuleOptionWords convolution{64, {}};
+        if (index != 0) module.option = reinterpret_cast<const Ngs2CustomModuleOption*>(&convolution);
+        module.state_size = 64;
+
+        Ngs2ContextBufferInfo query{};
+        Require(sceNgs2RackQueryBufferSize(id, &custom.rack_option, &query) == SCE_NGS2_OK && query.host_buffer_size != 0);
+        const auto info = Buffer(query);
+        allocCalls = 0;
+        uintptr_t rack = 0x1234;
+        Require(sceNgs2RackCreate(system, id, &custom.rack_option, &info, &rack) == SCE_NGS2_ERROR_INVALID_STATE_OFFSET);
+        Require(rack == 0x1234);
+        Require(sceNgs2RackCreateWithAllocator(system, id, &custom.rack_option, &allocator, &rack) == SCE_NGS2_ERROR_INVALID_STATE_OFFSET);
+        Require(rack == 0x1234 && allocCalls == 0);
+
+        module.state_offset = 8;
+        Require(sceNgs2RackCreate(system, id, &custom.rack_option, &info, &rack) == SCE_NGS2_OK);
+        Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+        Require(sceNgs2RackCreateWithAllocator(system, id, &custom.rack_option, &allocator, &rack) == SCE_NGS2_OK);
+        Require(allocCalls == 1);
+        Require(sceNgs2RackDestroy(rack, nullptr) == SCE_NGS2_OK);
+
+        module.state_offset = 0;
+        module.state_size = 0;
+        Require(sceNgs2RackDestroy(CustomRack(system, option), nullptr) == SCE_NGS2_OK);
+    }
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+#endif
+
 static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
 #ifndef APS5_NGS2_PS4_LIBRARY
     const auto system = CreateSystem();
@@ -1087,8 +1133,9 @@ static void TestCustomConvolution(std::uint32_t grain, bool routed = false) {
     option.custom_rack_option.rack_option.max_matrices = 1;
     option.custom_rack_option.num_buffers = routed ? 2 : 1;
     option.custom_rack_option.num_modules = 1;
-    option.custom_rack_option.state_size = SCE_NGS2_CUSTOM_SUBMIXER_MIN_STATE_SIZE;
+    option.custom_rack_option.state_size = 8 + 64;
     option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_CONVOLUTION;
+    option.custom_rack_option.module[0].state_offset = 8;
     option.custom_rack_option.module[0].state_size = 64;
     option.custom_rack_option.module[0].dest_buffer_id = routed ? 1 : 0;
     option.custom_rack_option.port[0].source_buffer_id = routed ? 1 : 0;
@@ -2057,6 +2104,7 @@ int main() {
     TestRackOptions();
     TestCustomRackChecks();
 #ifndef APS5_NGS2_PS4_LIBRARY
+    TestCustomConvolutionState();
     TestCustomFilterResetIndex();
 #endif
     TestCustomSampler();
