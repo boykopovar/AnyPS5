@@ -71,18 +71,20 @@ int main() {
     Require(out[0] == 0xaa && out[1] == 0xbb);
 
     alignas(16) std::uint8_t alloc[64];
-    std::memset(alloc, 0, sizeof(alloc));
+    std::memset(alloc, 0xa5, sizeof(alloc));
     GuestCmsghdr* allocCmsg = nullptr;
     Require(inet6_option_init_nid_postfix(alloc, &allocCmsg, 49) == 0 && allocCmsg->cmsg_len == 16);
     Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 3, 0) == nullptr);
     Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, -1) == nullptr);
     Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 8) == nullptr);
-    Require(allocCmsg->cmsg_len == 16 && alloc[16] == 0 && alloc[17] == 0);
+    Require(allocCmsg->cmsg_len == 16 && alloc[16] == 0xa5 && alloc[17] == 0xa5);
 
     auto* allocExtension = reinterpret_cast<GuestIp6Ext*>(alloc + 16);
     std::uint8_t* first = inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 0);
     Require(first == alloc + 20);
     Require(allocCmsg->cmsg_len == 24 && allocExtension->ip6e_len == 0);
+    Require(alloc[18] == 0x01 && alloc[19] == 0x00);
+    Require(alloc[24] == 0xa5);
     first[0] = 0x05;
     first[3] = 0xff;
     Require(alloc[20] == 0x05 && alloc[23] == 0xff);
@@ -90,19 +92,26 @@ int main() {
     std::uint8_t* second = inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 0);
     Require(second == alloc + 24);
     Require(allocCmsg->cmsg_len == 32 && allocExtension->ip6e_len == 1);
+    Require(alloc[28] == 0x01 && alloc[29] == 0x02 && alloc[30] == 0x00 && alloc[31] == 0x00);
+    Require(alloc[32] == 0xa5);
 
     alignas(16) std::uint8_t aligned[64];
-    std::memset(aligned, 0, sizeof(aligned));
+    std::memset(aligned, 0xa5, sizeof(aligned));
     GuestCmsghdr* alignedCmsg = nullptr;
     Require(inet6_option_init_nid_postfix(aligned, &alignedCmsg, 49) == 0);
     std::uint8_t* alignedFirst = inet6_option_alloc_nid_postfix(alignedCmsg, 4, 8, 0);
     Require(alignedFirst == aligned + 24 && (alignedFirst - (aligned + 16)) % 8 == 0);
+    Require(aligned[18] == 0x01 && aligned[19] == 0x04);
+    Require(aligned[20] == 0x00 && aligned[21] == 0x00 && aligned[22] == 0x00 && aligned[23] == 0x00);
+    Require(aligned[28] == 0x01 && aligned[29] == 0x02);
 
     alignas(16) std::uint8_t shifted[64];
-    std::memset(shifted, 0, sizeof(shifted));
+    std::memset(shifted, 0xa5, sizeof(shifted));
     GuestCmsghdr* shiftedCmsg = nullptr;
     Require(inet6_option_init_nid_postfix(shifted, &shiftedCmsg, 49) == 0);
     std::uint8_t* shiftedFirst = inet6_option_alloc_nid_postfix(shiftedCmsg, 4, 8, 2);
     Require(shiftedFirst == shifted + 18 && (shiftedFirst - (shifted + 16)) % 8 == 2);
+    Require(shifted[18] == 0xa5 && shifted[21] == 0xa5);
+    Require(shifted[22] == 0x01 && shifted[23] == 0x00);
     return 0;
 }
