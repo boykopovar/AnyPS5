@@ -1,6 +1,7 @@
 #include "prx/libkernel/Equeue/include/EdgeWatch.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -11,6 +12,12 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/epoll.h>
+#elif defined(__APPLE__)
+#include <dlfcn.h>
+#include <sys/event.h>
+#endif
 
 extern "C" [[noreturn]] void NotImplemented_nid_no_patch(const char* name) {
     throw std::runtime_error(name);
@@ -19,6 +26,51 @@ extern "C" [[noreturn]] void NotImplemented_nid_no_patch(const char* name) {
 extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* name, const char*, int) {
     throw std::runtime_error(name);
 }
+
+#ifdef __linux__
+static std::atomic<int> injectTakeEdgeEintr{0};
+
+extern "C" int __real_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout);
+
+extern "C" int __wrap_epoll_wait(int epfd, epoll_event* events, int maxevents, int timeout) {
+    int expected = injectTakeEdgeEintr.load(std::memory_order_acquire);
+    while (expected > 0 && !injectTakeEdgeEintr.compare_exchange_weak(expected, expected - 1, std::memory_order_acq_rel)) {
+    }
+    if (expected > 0) {
+        errno = EINTR;
+        return -1;
+    }
+    return __real_epoll_wait(epfd, events, maxevents, timeout);
+}
+#elif defined(__APPLE__)
+static std::atomic<int> injectOpenEintr{0};
+static std::atomic<int> injectTakeEdgeEintr{0};
+
+extern "C" int kevent(int kq, const struct kevent* changelist, int nchanges, struct kevent* eventlist, int nevents, const struct timespec* timeout) {
+    using KeventFn = int (*)(int, const struct kevent*, int, struct kevent*, int, const struct timespec*);
+    static const auto actual = reinterpret_cast<KeventFn>(::dlsym(RTLD_NEXT, "kevent"));
+    if (actual == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    std::atomic<int>* counter = nullptr;
+    if (nchanges > 0) {
+        counter = &injectOpenEintr;
+    } else if (nevents > 0) {
+        counter = &injectTakeEdgeEintr;
+    }
+    if (counter != nullptr) {
+        int expected = counter->load(std::memory_order_acquire);
+        while (expected > 0 && !counter->compare_exchange_weak(expected, expected - 1, std::memory_order_acq_rel)) {
+        }
+        if (expected > 0) {
+            errno = EINTR;
+            return -1;
+        }
+    }
+    return actual(kq, changelist, nchanges, eventlist, nevents, timeout);
+}
+#endif
 
 namespace {
 
@@ -172,6 +224,43 @@ void Errors() {
     }
 }
 
+void Eintr() {
+    Pair pair(false);
+#ifdef __APPLE__
+    injectOpenEintr.store(1, std::memory_order_release);
+#endif
+    errno = EDOM;
+    auto watch = EdgeWatch::Watch::Open(pair.descriptors[0], pair.descriptors[0], false);
+#ifdef __APPLE__
+    Require(injectOpenEintr.load(std::memory_order_acquire) == 0, "kevent Open EINTR was not injected");
+#endif
+    Require(errno == EDOM, "Watch::Open clobbered errno");
+
+#if defined(__linux__) || defined(__APPLE__)
+    injectTakeEdgeEintr.store(1, std::memory_order_release);
+#endif
+    errno = EDOM;
+    Require(!watch->TakeEdge(), "idle TakeEdge reported an edge after EINTR");
+#if defined(__linux__) || defined(__APPLE__)
+    Require(injectTakeEdgeEintr.load(std::memory_order_acquire) == 0, "idle TakeEdge EINTR was not injected");
+#endif
+    Require(errno == EDOM, "idle TakeEdge clobbered errno across EINTR retry");
+
+    Send(pair.descriptors[1], 1);
+    Require(Wait(watch->Descriptor(), 5000), "edge did not wake the watch descriptor");
+#if defined(__linux__) || defined(__APPLE__)
+    injectTakeEdgeEintr.store(1, std::memory_order_release);
+#endif
+    errno = EDOM;
+    Require(watch->TakeEdge(), "TakeEdge lost an edge after EINTR");
+#if defined(__linux__) || defined(__APPLE__)
+    Require(injectTakeEdgeEintr.load(std::memory_order_acquire) == 0, "readable TakeEdge EINTR was not injected");
+#endif
+    Require(errno == EDOM, "readable TakeEdge clobbered errno across EINTR retry");
+    Read(pair.descriptors[0], 1);
+    Quiet(watch);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -183,6 +272,7 @@ int main(int argc, char** argv) {
         else if (mode == "write") WriteEdges();
         else if (mode == "lifecycle") Lifecycle();
         else if (mode == "errors") Errors();
+        else if (mode == "eintr") Eintr();
         else throw std::runtime_error("unknown test mode");
         std::printf("PASS: %s\n", argv[1]);
         return 0;

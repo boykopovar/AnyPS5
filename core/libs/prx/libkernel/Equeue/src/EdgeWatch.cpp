@@ -24,6 +24,7 @@ namespace EdgeWatch {
 #ifdef __linux__
 
 std::shared_ptr<Watch> Watch::Open(std::intptr_t hostDescriptor, std::intptr_t, bool write) {
+    const int savedErrno = errno;
     auto watch = std::make_shared<Watch>(-1);
     const int descriptor = ::epoll_create1(EPOLL_CLOEXEC);
     if (descriptor < 0) {
@@ -35,6 +36,7 @@ std::shared_ptr<Watch> Watch::Open(std::intptr_t hostDescriptor, std::intptr_t, 
     if (::epoll_ctl(descriptor, EPOLL_CTL_ADD, static_cast<int>(hostDescriptor), &interest) != 0) {
         throw std::runtime_error("kevent: EV_CLEAR: watching host descriptor " + std::to_string(hostDescriptor) + " failed, host errno " + std::to_string(errno));
     }
+    errno = savedErrno;
     return watch;
 }
 
@@ -43,17 +45,23 @@ Watch::~Watch() {
 }
 
 bool Watch::TakeEdge() {
+    const int savedErrno = errno;
     epoll_event ready{};
-    const int result = ::epoll_wait(m_descriptor, &ready, 1, 0);
+    int result;
+    do {
+        result = ::epoll_wait(m_descriptor, &ready, 1, 0);
+    } while (result < 0 && errno == EINTR);
     if (result < 0) {
         throw std::runtime_error("kevent: EV_CLEAR: retrieving host event failed, host errno " + std::to_string(errno));
     }
+    errno = savedErrno;
     return result > 0;
 }
 
 #elif defined(__APPLE__)
 
 std::shared_ptr<Watch> Watch::Open(std::intptr_t hostDescriptor, std::intptr_t, bool write) {
+    const int savedErrno = errno;
     auto watch = std::make_shared<Watch>(-1);
     const int descriptor = ::kqueue();
     if (descriptor < 0) {
@@ -65,9 +73,14 @@ std::shared_ptr<Watch> Watch::Open(std::intptr_t hostDescriptor, std::intptr_t, 
     }
     struct kevent interest{};
     EV_SET(&interest, static_cast<std::uintptr_t>(hostDescriptor), write ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, nullptr);
-    if (::kevent(descriptor, &interest, 1, nullptr, 0, nullptr) != 0) {
+    int result;
+    do {
+        result = ::kevent(descriptor, &interest, 1, nullptr, 0, nullptr);
+    } while (result < 0 && errno == EINTR);
+    if (result != 0) {
         throw std::runtime_error("kevent: EV_CLEAR: watching host descriptor " + std::to_string(hostDescriptor) + " failed, host errno " + std::to_string(errno));
     }
+    errno = savedErrno;
     return watch;
 }
 
@@ -76,6 +89,7 @@ Watch::~Watch() {
 }
 
 bool Watch::TakeEdge() {
+    const int savedErrno = errno;
     struct kevent ready{};
     const timespec timeout{};
     int result;
@@ -85,6 +99,7 @@ bool Watch::TakeEdge() {
     if (result < 0) {
         throw std::runtime_error("kevent: EV_CLEAR: retrieving host event failed, host errno " + std::to_string(errno));
     }
+    errno = savedErrno;
     return result > 0;
 }
 
