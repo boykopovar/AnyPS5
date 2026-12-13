@@ -577,6 +577,14 @@ void testLengthPrefixLooksLikeStartCode() {
     mixed[1].insert(mixed[1].begin(), mixedFiller.begin(), mixedFiller.end());
     check(mixed[0][2] == 0 && mixed[0][3] == 1 && mixed[1][0] == 0 && mixed[1][1] == 0 && mixed[1][2] == 1, "the length-prefixed unit does not follow an Annex-B unit with a four-byte start code");
     decodeInOrder(mixed);
+
+    auto switched = accessUnits(true);
+    switched.front() = accessUnits(false).front();
+    switched.front().erase(switched.front().begin());
+    check(switched.front()[2] == 1 && !readsAsOneLengthPrefix(switched.front()), "the first unit needs an unambiguous short start code");
+    check(switched[1][2] != 1 && (switched[1][2] != 0 || switched[1][3] != 1), "the second unit needs an unambiguous length prefix");
+    switched[2].insert(switched[2].begin(), mixedFiller.begin(), mixedFiller.end());
+    decodeInOrder(switched);
 }
 
 void testStartCodeLooksLikeLengthPrefix() {

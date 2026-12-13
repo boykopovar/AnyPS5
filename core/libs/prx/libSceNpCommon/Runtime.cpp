@@ -20,6 +20,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/MallocManagedSize.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
@@ -501,9 +502,9 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
     for (std::size_t remaining = size; remaining != 0; remaining = size - total) {
         int result = StreamRead(self, handle, cursor, remaining, &got);
         if (result < 0) return result;
+        if (remaining < got) sceNpPanic();
         result = StreamNotify(ctx, cursor, got);
         if (result < 0) return result;
-        if (remaining < got) sceNpPanic();
         if (got == 0) {
             *read = total;
             return 0;
@@ -514,6 +515,7 @@ int ReadAll(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std
     std::uint8_t probe = 0;
     int result = StreamRead(self, handle, &probe, 1, &got);
     if (result < 0) return result;
+    if (got > 1) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
     result = StreamNotify(ctx, &probe, got);
     if (result < 0) return result;
     if (got != 0) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
@@ -724,15 +726,21 @@ int InitCond(PthreadCond* cond, const char* name) {
 extern "C" {
 
 int APS5_VABI sceNpAtomicCas32(std::int32_t* value, std::int32_t expected, std::int32_t desired) {
+    const GuestArena::HostWrite guard(value, sizeof(*value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     std::atomic_ref<std::int32_t>(*value).compare_exchange_strong(expected, desired);
     return expected;
 }
 
 int APS5_VABI sceNpAtomicInc32(std::int32_t* value) {
+    const GuestArena::HostWrite guard(value, sizeof(*value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     return std::atomic_ref<std::int32_t>(*value).fetch_add(1);
 }
 
 int APS5_VABI sceNpAtomicDec32(std::int32_t* value) {
+    const GuestArena::HostWrite guard(value, sizeof(*value));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(value, sizeof(*value))) GuestFault_nid_no_patch(__func__);
     return std::atomic_ref<std::int32_t>(*value).fetch_sub(1);
 }
 
@@ -2187,9 +2195,12 @@ bool APS5_VABI _ZN3sce2npneERK16SceNpTitleSecretRKNS0_13NpTitleSecretE(const NpT
 int APS5_VABI _ZN3sce2np12StreamReader4ReadEPNS0_6HandleEPNS0_9StreamCtxEPvmPm(NpStreamReader* self, void* handle, NpStreamCtx* ctx, void* out, std::size_t size, std::size_t* read) {
     int result = StreamRead(self, handle, out, size, read);
     if (result < 0) return result;
-    std::size_t count = 0;
-    if (ctx != nullptr && !CopyIn(&count, read, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
-    if (ctx != nullptr) result = StreamNotify(ctx, out, count);
+    if (ctx != nullptr) {
+        std::size_t count = 0;
+        if (!CopyIn(&count, read, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
+        if (count > size) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
+        result = StreamNotify(ctx, out, count);
+    }
     return result < 0 ? result : 0;
 }
 
@@ -2236,9 +2247,12 @@ int APS5_VABI _ZN3sce2np12StreamWriter15WriteFilledDataEPNS0_6HandleEPNS0_9Strea
 int APS5_VABI _ZN3sce2np12StreamWriter5WriteEPNS0_6HandleEPNS0_9StreamCtxEPKvmPm(NpStreamWriter* self, void* handle, NpStreamCtx* ctx, const void* data, std::size_t size, std::size_t* written) {
     int result = StreamWrite(self, handle, data, size, written);
     if (result < 0) return result;
-    std::size_t count = 0;
-    if (ctx != nullptr && !CopyIn(&count, written, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
-    if (ctx != nullptr) result = StreamNotify(ctx, data, count);
+    if (ctx != nullptr) {
+        std::size_t count = 0;
+        if (!CopyIn(&count, written, sizeof(count))) return NP_ERROR_INVALID_ARGUMENT;
+        if (count > size) return NP_ERROR_STREAM_BUFFER_TOO_SMALL;
+        result = StreamNotify(ctx, data, count);
+    }
     return result < 0 ? result : 0;
 }
 
