@@ -78,6 +78,14 @@ Pass the printed outputs to `cmake --build build --target <outputs...>`, then ru
 `ctest --test-dir build -R '^guest_sysmodule$' --output-on-failure`. A matching script-only test can
 produce no build outputs. A regular expression that matches no tests is an error.
 
+Run `python3 tools/select_tests.py references sceAudioInGetGain` to find whole-word matches in tracked
+`core/**/tests/**/*.cpp` files, including shared guest tests. Add `--graph test-graph.json` to list the
+executable outputs whose saved inputs contain each file and the test names using those outputs.
+`executables: null` means no graph was supplied. An empty list means no matching executable was recorded.
+Check that the graph matches the revision and build configuration. Comments and strings can match,
+a shared executable can run different modes, and a missing reference does not rule out indirect calls.
+Inspect the lines and confirm the candidate names and fixtures with CTest before choosing a focused run.
+
 Use `python3 tools/select_tests.py explain test-graph.json changed.txt` to review a saved selection without
 its build directory. The JSON gives graph-selected test names and their triggering paths. `tests: []` means
 the graph selected no tests. `tests: null` means the paths in `full_run_paths` triggered a full run.
