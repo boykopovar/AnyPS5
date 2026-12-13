@@ -172,7 +172,6 @@
  * ====================================================
  */
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/GuestStacks.hpp"
 #include <mutex>
 #include <array>
 #include <bit>
@@ -191,7 +190,9 @@
 #include <utility>
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestCpu.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include "prx/libc/include/SonyCrt.hpp"
 #include "prx/libc/include/general/RemPio2Table.hpp"
 
@@ -2758,6 +2759,7 @@ float APS5_VABI tanf_nid_postfix(float x) {
 
 static void StoreSincosOutput(void* destination, const void* source, std::size_t bytes, const char* function) {
     if (GuestStacks::GuestStackWritable_nid_no_patch(destination, bytes)) {
+        GuestArena::Hooks::PrepareHostWrite(destination, bytes);
         std::memcpy(destination, source, bytes);
         return;
     }

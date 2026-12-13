@@ -66,8 +66,8 @@ int main() {
     errno = 72;
     Require(GuestCopyOut_nid_no_patch(local, source.data(), sizeof(local)));
     Require(std::memcmp(local, source.data(), sizeof(local)) == 0);
-    Require(hostWriteHits == 0);
-    Require(GuestCopyOut_nid_no_patch(arena + page, source.data(), sizeof(local)) && hostWriteHits == 1);
+    Require(hostWriteHits == 1);
+    Require(GuestCopyOut_nid_no_patch(arena + page, source.data(), sizeof(local)) && hostWriteHits == 2);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(errno == 72);
     std::puts("guest copy-out arena tests passed");

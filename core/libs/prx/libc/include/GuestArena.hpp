@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_GUESTARENA_HPP
 
+#include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -9,6 +11,20 @@ struct _EXCEPTION_POINTERS;
 #endif
 
 namespace GuestArena {
+
+namespace Hooks {
+
+inline std::atomic<void (*)(std::uintptr_t, std::size_t)> hostWriteHook{nullptr};
+
+inline void PrepareHostWrite(const void* pointer, std::size_t bytes) {
+    const auto hook = hostWriteHook.load(std::memory_order_acquire);
+    if (hook == nullptr || bytes == 0) return;
+    const int saved = errno;
+    hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+    errno = saved;
+}
+
+}
 
 #ifdef ANYPS5_ENABLE_ASAN
 inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
