@@ -2,14 +2,24 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "Recompiler.hpp"
 #include "StencilReplay.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "../WatchedBlock.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -152,6 +162,7 @@ ShaderRecompiler::ShaderPixelStageInfo PixelInfo(std::uint32_t shaderControl) {
 }
 
 bool LastReplayStored = false;
+bool CachedShaders = false;
 std::uint32_t ExpectedBinds = 1u;
 std::uint64_t LastDraws = 0;
 
@@ -172,7 +183,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         target,
         {0, 0, 0, 64}
     };
-    vertex.useCache = false;
+    vertex.useCache = CachedShaders;
     auto vertexResult = ShaderRecompiler::Recompile(vertex);
     if (alterVertex) alterVertex(vertexResult);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
@@ -188,7 +199,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         target,
         pixelLayout
     };
-    fragment.useCache = false;
+    fragment.useCache = CachedShaders;
     const auto pixelResult = ShaderRecompiler::Recompile(fragment);
     if (!pixelResult.stencilReferences.empty()) {
         Require(pixelResult.stencilReferenceDword * sizeof(std::uint32_t) + sizeof(std::uint32_t) == pixelResult.pushConstants.size(), "dynamic reference is not reserved after the stage payload");
@@ -654,6 +665,54 @@ int main() {
             Require(GraphicsDraws.load() == drawsBefore, "an indirect draw refused for overflow recorded " + std::to_string(GraphicsDraws.load() - drawsBefore) + " commands of its valid records");
         }
         {
+            const auto edgeRefused = [&](std::span<const std::uint32_t> records, bool indexed) {
+                try {
+                    Draw(*device, ordered, exported, replace(), indexed ? 6u : 0u, 0u, false, {}, [&](AgcDriver::Pm4::DrawParameters& draw) {
+                        if (indexed) {
+                            draw.indexed = true;
+                            draw.indexAddress = reinterpret_cast<std::uintptr_t>(indices.data());
+                            draw.indexSize = 4u;
+                            draw.indirect = indirectDraw(records.data(), 0x25u, 20u, static_cast<std::uint32_t>(records.size() / 5u));
+                            draw.indirect->vertexRule = IndirectDraw::Rule::Constant;
+                            draw.indirect->vertexConstant = 1u;
+                        } else {
+                            draw.indirect = indirectDraw(records.data(), 0x2cu, 16u, static_cast<std::uint32_t>(records.size() / 4u));
+                        }
+                    }, indexed ? std::span<const std::array<float, 4>>(indexedVertices) : std::span<const std::array<float, 4>>(Vertices));
+                } catch (const std::exception& error) {
+                    if (std::string_view(error.what()).find("draw indices overflow") == std::string_view::npos) throw;
+                    return true;
+                }
+                return false;
+            };
+            alignas(256) const std::array<std::uint32_t, 4> lastInstance{3u, 1u, 0u, 0xffffffffu};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(lastInstance, false), "a non-indexed indirect record whose instances end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a non-indexed indirect record whose instances end at 2^32 replays");
+            alignas(256) const std::array<std::uint32_t, 8> lastVertex{3u, 1u, 0u, 0u, 3u, 1u, 0xfffffffdu, 0u};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(lastVertex, false), "a non-indexed indirect record whose vertices end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a non-indexed indirect record whose vertices end at 2^32 keeps the stencil of the record before it");
+            alignas(256) const std::array<std::uint32_t, 4> pastVertex{3u, 1u, 0xfffffffeu, 0u};
+            Require(edgeRefused(pastVertex, false), "a non-indexed indirect record whose vertices pass 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 4> pastCount{0xffffffffu, 1u, 2u, 0u};
+            Require(edgeRefused(pastCount, false), "a non-indexed indirect record whose vertex count passes 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 5> indexedLastInstance{3u, 1u, 0u, 0u, 0xffffffffu};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(indexedLastInstance, true), "an indexed indirect record whose instances end at 2^32 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "an indexed indirect record whose instances end at 2^32 replays");
+            alignas(256) const std::array<std::uint32_t, 5> indexedPastInstance{3u, 2u, 0u, 0u, 0xffffffffu};
+            Require(edgeRefused(indexedPastInstance, true), "an indexed indirect record whose instances pass 2^32 was not refused");
+            alignas(256) const std::array<std::uint32_t, 10> indexedWideCount{0xffffffffu, 1u, 3u, 0u, 0u, 3u, 1u, 0xffffffffu, 0u, 0u};
+            Draw(*device, PlainPixelCode, plain, replace(0x33u));
+            Require(!edgeRefused(indexedWideCount, true), "an indexed indirect record with a count of 2^32 - 1 was refused");
+            Draw(*device, PlainPixelCode, plain, equal(0u));
+            Check(all, "an indexed indirect record with a count of 2^32 - 1 is clamped to the bound indices and a first index of 2^32 - 1 is skipped");
+        }
+        {
             alignas(256) const std::array<std::uint32_t, 8> records{0u, 1u, 0u, 0u, 3u, 0u, 0u, 0u};
             Draw(*device, PlainPixelCode, plain, replace(0x33u));
             ExpectedBinds = 0u;
@@ -892,6 +951,175 @@ int main() {
             Check(even, "a four-sample bounded stencil export replaces even columns");
         } else {
             std::printf("stencil replay four-sample checks skipped: %s\n", multisampleSkip.c_str());
+        }
+        {
+            constexpr std::size_t PlaneBytes = 65536;
+            constexpr std::size_t HeapBytes = 3 * PlaneBytes;
+            constexpr std::size_t StencilOffset = PlaneBytes;
+            constexpr std::size_t ValueOffset = 2 * PlaneBytes;
+#ifdef _WIN32
+            auto* heap = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, HeapBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+            auto* heap = static_cast<std::uint8_t*>(std::aligned_alloc(PlaneBytes, HeapBytes));
+#endif
+            Require(heap != nullptr, "cannot allocate the guest heap holding the depth target");
+            std::memset(heap, 0, HeapBytes);
+            const std::uint32_t value = 0x2000u;
+            std::memcpy(heap + ValueOffset, &value, sizeof(value));
+            GuestAllocations::Mutation().Add(heap, HeapBytes, true, true, true);
+            const auto heapAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap));
+            const auto heapDepth = [&](AgcDriver::Graphics::State& state) {
+                state.depth = AgcDriver::Graphics::DepthTarget{heapAddress, heapAddress + StencilOffset, {Width, Height}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
+            };
+            const auto pointer = [](std::uint64_t address) { return std::array<std::uint32_t, 2>{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)}; };
+            constexpr std::array<std::uint32_t, 14> addressed{
+                0x7e080280u, 0xdc308000u, 0x05000004u, 0xbf8c3f70u,
+                0x7e040f00u, 0x36060481u,
+                0x7c000000u | (0xd2u << 17u) | (3u << 9u) | 0x80u,
+                0x34100488u, 0x4a101105u, 0x7e0c02ffu, 0x3f400000u,
+                0xf8001883u, (8u << 8u) | 6u,
+                0xbf810000u
+            };
+            alignas(256) const std::array<std::uint32_t, 4> record{3u, 1u, 0u, 0u};
+            const auto valuePointer = pointer(heapAddress + ValueOffset);
+            Draw(*device, PlainPixelCode, plain, replace(0xeeu), 3u, 1u, false, [&](AgcDriver::Graphics::State& state) {
+                heapDepth(state);
+                state.depthTest = true;
+                state.depthWrite = true;
+                state.depthCompare = VK_COMPARE_OP_ALWAYS;
+            });
+            Draw(*device, addressed, 0x45u, replace(), 0u, 0u, false, [&](AgcDriver::Graphics::State& state) {
+                heapDepth(state);
+                state.colors.clear();
+                state.blends.clear();
+                state.hasColorTarget = false;
+                state.depthTest = true;
+                state.depthWrite = true;
+                state.depthCompare = VK_COMPARE_OP_GREATER_OR_EQUAL;
+            }, [&](AgcDriver::Pm4::DrawParameters& draw) {
+                draw.indirect = indirectDraw(record.data(), 0x24u, 16u, 1u);
+                draw.indirect->vertexRule = IndirectDraw::Rule::Constant;
+                draw.indirect->instanceRule = IndirectDraw::Rule::Constant;
+            }, Vertices, VertexCode, valuePointer);
+            Draw(*device, PlainPixelCode, plain, equal(0x24u), 3u, 1u, false, heapDepth);
+            Check([](std::uint32_t x, std::uint32_t) { return x == 4u; }, "an address-reading fullscreen export over a depth target in a registered heap replaces each kept column's value");
+            Draw(*device, PlainPixelCode, plain, equal(0xeeu), 3u, 1u, false, heapDepth);
+            Check(odd, "an address-reading fullscreen export keeps the stencil of killed columns");
+            auto exportedDepth = Vertices;
+            for (auto& vertex : exportedDepth) vertex[2] = 0.75f;
+            Draw(*device, PlainPixelCode, plain, replace(0u), 3u, 1u, false, [&](AgcDriver::Graphics::State& state) {
+                heapDepth(state);
+                state.stencilTest = false;
+                state.depthTest = true;
+                state.depthCompare = VK_COMPARE_OP_EQUAL;
+            }, {}, exportedDepth);
+            Check(even, "an address-reading fullscreen export writes its exported depth on kept columns");
+            constexpr std::array<std::uint32_t, 10> declared{
+                0x7e060f00u, 0xe0302000u, 0x80000603u, 0xbf8c3f70u,
+                0x7e0e02f2u, 0xf8000082u, 6u << 8u,
+                0xf800180fu, 0x07070707u, 0xbf810000u
+            };
+            constexpr std::array<std::uint32_t, 14> declaredAndAddressed{
+                0x7e080280u, 0xdc308000u, 0x05040004u,
+                0x7e060f00u, 0xe0302000u, 0x80000603u, 0xbf8c3f70u,
+                0x4a0c0d05u,
+                0x7e0e02f2u, 0xf8000082u, 6u << 8u,
+                0xf800180fu, 0x07070707u, 0xbf810000u
+            };
+            auto* const heapVertices = reinterpret_cast<std::array<float, 4>*>(heap + ValueOffset + 0x1000u);
+            std::memcpy(heapVertices, Vertices.data(), sizeof(Vertices));
+            const std::span<const std::array<float, 4>> vertices(heapVertices, Vertices.size());
+            const auto feedbackRefused = [&](const void* memory, bool addressReads, const std::function<void(AgcDriver::Graphics::State&)>& alter) {
+                const auto buffer = BufferDescriptor(memory, 4u, Width);
+                std::vector<std::uint32_t> data(buffer.begin(), buffer.end());
+                if (addressReads) data.insert(data.end(), valuePointer.begin(), valuePointer.end());
+                try {
+                    if (addressReads) Draw(*device, declaredAndAddressed, exported, replace(), 3u, 1u, false, alter, {}, vertices, VertexCode, data);
+                    else Draw(*device, declared, exported, replace(), 3u, 1u, false, alter, {}, vertices, VertexCode, data);
+                } catch (const std::exception& error) {
+                    if (std::string_view(error.what()).find("depth or stencil feedback reads") == std::string_view::npos) throw;
+                    return true;
+                }
+                return false;
+            };
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                for (const std::size_t offset : {std::size_t{0}, std::size_t{0x2000}}) {
+                    for (const bool addressReads : {false, true}) {
+                        Require(!feedbackRefused(heap + ValueOffset + 0x100u, addressReads, heapDepth), addressReads ? "an address-reading export with a buffer outside its depth and stencil planes was refused" : "an export with a buffer outside its depth and stencil planes was refused");
+                        const auto what = std::string(addressReads ? "an address-reading export" : "an export") + " with a buffer " + (offset == 0u ? "at the base of" : "past the first texels of") + " its own " + (plane == 0u ? "depth" : "stencil") + " plane was not refused";
+                        Require(feedbackRefused(heap + plane + offset, addressReads, heapDepth), what);
+                    }
+                }
+            }
+            const auto recordedHeapDepth = [&](AgcDriver::Graphics::State& state) {
+                heapDepth(state);
+                state.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+                state.colors = {state.color};
+            };
+            CachedShaders = true;
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, recordedHeapDepth), "an export with a cached build over a buffer outside its depth and stencil planes was refused");
+                Require(feedbackRefused(heap + plane + 0x2000u, false, recordedHeapDepth), plane == 0u ? "an export whose cached build moved its read-only buffer onto its own depth plane was not refused" : "an export whose cached build moved its read-only buffer onto its own stencil plane was not refused");
+            }
+            const auto recordedOtherDepth = [](AgcDriver::Graphics::State& state) {
+                state.color.tileMode = AgcDriver::Graphics::ColorTileMode::RenderTarget;
+                state.colors = {state.color};
+            };
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                device->WaitIdle();
+                AgcDriver::Graphics::SharedResourceCache().Clear();
+                Require(!feedbackRefused(heap + plane + 0x2000u, false, recordedOtherDepth), "an export with a buffer over memory no bound plane covers was refused");
+                Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, recordedHeapDepth), plane == 0u ? "an export whose cached build moved its read-only buffer off its own depth plane was refused" : "an export whose cached build moved its read-only buffer off its own stencil plane was refused");
+            }
+            constexpr std::array<std::uint32_t, 13> pairDeclared{
+                0x7e060f00u, 0xe0302000u, 0x80000603u, 0xe0302000u, 0x80010503u, 0xbf8c3f70u,
+                0x4a0c0d05u,
+                0x7e0e02f2u, 0xf8000082u, 6u << 8u,
+                0xf800180fu, 0x07070707u, 0xbf810000u
+            };
+            const auto pairRefused = [&](const void* first, const void* second, const std::function<void(AgcDriver::Graphics::State&)>& alter) {
+                const auto firstBuffer = BufferDescriptor(first, 4u, Width);
+                const auto secondBuffer = BufferDescriptor(second, 4u, Width);
+                std::vector<std::uint32_t> data(firstBuffer.begin(), firstBuffer.end());
+                data.insert(data.end(), secondBuffer.begin(), secondBuffer.end());
+                try {
+                    Draw(*device, pairDeclared, exported, replace(), 3u, 1u, false, alter, {}, vertices, VertexCode, data);
+                } catch (const std::exception& error) {
+                    if (std::string_view(error.what()).find("depth or stencil feedback reads") == std::string_view::npos) throw;
+                    return true;
+                }
+                return false;
+            };
+            for (const std::size_t plane : {std::size_t{0}, StencilOffset}) {
+                const std::string where = plane == 0u ? "depth" : "stencil";
+                const auto* const base = heap + plane + 0x2000u;
+                const auto* const shifted = base + 0x80u;
+                const auto* const away = heap + ValueOffset + 0x100u;
+                const auto* const farther = heap + ValueOffset + 0x200u;
+                const auto cached = [&](const void* first, const void* second) {
+                    device->WaitIdle();
+                    AgcDriver::Graphics::SharedResourceCache().Clear();
+                    Require(!pairRefused(first, second, recordedOtherDepth), "an export with two buffers over memory no bound plane covers was refused");
+                };
+                cached(base, shifted);
+                Require(pairRefused(away, shifted, recordedHeapDepth), "an export whose cached build moved one of two partially overlapping read-only buffers off its own " + where + " plane was not refused for the one left on it");
+                cached(base, shifted);
+                Require(pairRefused(base, away, recordedHeapDepth), "an export whose cached build moved the second of two partially overlapping read-only buffers off its own " + where + " plane was not refused for the first left on it");
+                cached(base, shifted);
+                Require(!pairRefused(away, farther, recordedHeapDepth), "an export whose cached build moved two partially overlapping read-only buffers off its own " + where + " plane was refused");
+                cached(base, base);
+                Require(pairRefused(away, base, recordedHeapDepth), "an export whose cached build moved one of two read-only buffers over the same range off its own " + where + " plane was not refused for the one left on it");
+                cached(base, base);
+                Require(!pairRefused(away, farther, recordedHeapDepth), "an export whose cached build moved two read-only buffers over the same range off its own " + where + " plane was refused");
+            }
+            CachedShaders = false;
+            if ((limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {
+                std::puts("stencil replay four-sample feedback checks skipped: the device has no four-sample colour, depth and stencil targets");
+            } else {
+                Require(!feedbackRefused(heap + ValueOffset + 0x100u, false, multisampled(true)), "a four-sample export with a buffer outside its depth and stencil planes was refused");
+                Require(feedbackRefused(MultisampleDepthMemory.data() + 0x8000u, false, multisampled(true)), "a four-sample export with a buffer past the first texels of its own depth plane was not refused");
+                Require(feedbackRefused(MultisampleStencilMemory.data() + 0x8000u, false, multisampled(true)), "a four-sample export with a buffer past the first texels of its own stencil plane was not refused");
+            }
         }
         if ((limits.framebufferColorSampleCounts & limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0u) {
             std::puts("stencil replay native depth write checks skipped: the device has no four-sample colour, depth and stencil targets");

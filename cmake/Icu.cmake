@@ -100,6 +100,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/uniset_props.cpp
     ${ICU_SOURCE_DIR}/common/unisetspan.cpp
     ${ICU_SOURCE_DIR}/common/unistr.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_cnv.cpp
     ${ICU_SOURCE_DIR}/common/unistr_case.cpp
     ${ICU_SOURCE_DIR}/common/unormcmp.cpp
     ${ICU_SOURCE_DIR}/common/uobject.cpp
@@ -127,18 +128,26 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/loclikelysubtags.cpp
     ${ICU_SOURCE_DIR}/common/locresdata.cpp
     ${ICU_SOURCE_DIR}/common/lsr.cpp
+    ${ICU_SOURCE_DIR}/common/bytestriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/locbased.cpp
     ${ICU_SOURCE_DIR}/common/resource.cpp
     ${ICU_SOURCE_DIR}/common/sharedobject.cpp
-    ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
     ${ICU_SOURCE_DIR}/common/simpleformatter.cpp
     ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
+    ${ICU_SOURCE_DIR}/common/stringtriebuilder.cpp
+    ${ICU_SOURCE_DIR}/common/ucharstriebuilder.cpp
     ${ICU_SOURCE_DIR}/common/ucol_swp.cpp
+    ${ICU_SOURCE_DIR}/common/ucurr.cpp
     ${ICU_SOURCE_DIR}/common/uloc.cpp
     ${ICU_SOURCE_DIR}/common/uloc_keytype.cpp
     ${ICU_SOURCE_DIR}/common/uloc_tag.cpp
+    ${ICU_SOURCE_DIR}/common/ulist.cpp
     ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
+    ${ICU_SOURCE_DIR}/common/unistr_case_locale.cpp
     ${ICU_SOURCE_DIR}/common/uresbund.cpp
     ${ICU_SOURCE_DIR}/common/uresdata.cpp
+    ${ICU_SOURCE_DIR}/common/usetiter.cpp
+    ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
     ${ICU_SOURCE_DIR}/common/ustrenum.cpp
     ${ICU_SOURCE_DIR}/common/util_props.cpp
     ${ICU_SOURCE_DIR}/common/utypes.cpp)

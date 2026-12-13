@@ -94,6 +94,7 @@ struct SpirvTableAccess {
     std::uint32_t modeSelector = 0;
     std::vector<std::pair<std::uint32_t, const ImageResource*>> conversionModes;
     std::uint32_t samplerElement = 0;
+    std::uint32_t samplerHasIntegerBorder = 0;
     bool active = false;
     bool uniform = false;
     bool bindless = false;
@@ -150,6 +151,7 @@ struct SpirvEmitterState {
     std::uint32_t narrowReadFirstLaneVariable = 0;
     bool bdaSpanReadInline = false;
     std::uint32_t splitWaves = 1;
+    bool allowBdaLookupUnroll = false;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -238,8 +240,9 @@ struct SpirvEmitterState {
     bool f16DenormPreserveEmitted = false;
     std::uint32_t dot2F32F16Function = 0;
     std::uint32_t fmaScaleF32Function = 0;
-    std::uint32_t reciprocalCorrectionFunction = 0;
-    std::array<std::uint32_t, 3> reciprocalTables {};
+    std::array<std::uint32_t, 3> datapathTables {};
+    std::array<std::uint32_t, 3> transcendentalTables {};
+    std::array<std::uint32_t, 4> transcendentalFunctions {};
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> interpolateFunctions;
     std::map<std::pair<bool, std::uint32_t>, std::uint32_t> fastInterpolateFunctions;
     bool integerInterpolation = false;

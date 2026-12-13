@@ -687,7 +687,7 @@ void APS5_VABI SSL_free_nid_postfix(LibreSslSsl* ssl) {
 }
 
 LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx* ctx) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     LibreSslSsl& connection = ValidatedGuest(ssl, __func__);
     if (connection.ctx == ctx) return ctx;
     if (!ctx) ctx = static_cast<LibreSslCtx*>(connection.initialCtx);
@@ -710,7 +710,7 @@ LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx
 }
 
 int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     LibreSslSsl& connection = ValidatedGuest(ssl, __func__);
     LibreSsl::Bio* bio = LibreSslNewSocketBio_nid_no_patch(fd);
     if (!bio) {
@@ -722,12 +722,12 @@ int APS5_VABI SSL_set_fd_nid_postfix(LibreSslSsl* ssl, int fd) {
 }
 
 void APS5_VABI SSL_set_bio_nid_postfix(LibreSslSsl* ssl, void* rbio, void* wbio) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     SetBio(ValidatedGuest(ssl, __func__), static_cast<LibreSsl::Bio*>(rbio), static_cast<LibreSsl::Bio*>(wbio));
 }
 
 int APS5_VABI SSL_get_fd_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(__func__);
     return LibreSslBioDescriptor_nid_no_patch(static_cast<const LibreSsl::Bio*>(CopyGuestRecord(ssl, __func__).rbio));
 }
 

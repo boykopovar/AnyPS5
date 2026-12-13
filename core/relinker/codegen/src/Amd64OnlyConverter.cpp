@@ -340,7 +340,8 @@ public:
     [[nodiscard]] ConvertResult Convert(
         std::vector<std::uint8_t> fileBytes,
         const std::vector<Domain::ProgramHeader>& segments,
-        const std::vector<Domain::CodeRange>& dataRanges
+        const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges
     ) const override;
 
 private:
@@ -360,6 +361,7 @@ private:
         const Domain::ProgramHeader& ph,
         const std::vector<Domain::ProgramHeader>& segments,
         const std::vector<Domain::CodeRange>& dataRanges,
+        const std::vector<Domain::CodeRange>& unwindRanges,
         ConvertResult& result,
         std::uint64_t completed,
         std::uint64_t total
@@ -452,6 +454,7 @@ void Amd64OnlyConverter::_convertSegment(
     const Domain::ProgramHeader& ph,
     const std::vector<Domain::ProgramHeader>& segments,
     const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges,
     ConvertResult& result,
     std::uint64_t completed,
     std::uint64_t total
@@ -471,7 +474,11 @@ void Amd64OnlyConverter::_convertSegment(
         if (range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
             data.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
     data = MergeCodeRanges(std::move(data));
-    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, {}, _tolerantScan);
+    std::vector<Domain::CodeRange> unwind;
+    for (const auto& range : unwindRanges)
+        if (range.End > range.Begin && range.End > ph.MappedAddress && range.Begin < ph.MappedAddress + segSize)
+            unwind.push_back({range.Begin > ph.MappedAddress ? range.Begin - ph.MappedAddress : 0, std::min<std::uint64_t>(range.End - ph.MappedAddress, segSize)});
+    const auto scanner = MakeInstructionScanner([&](auto offset, auto) { if (progress) progress(completed + offset, total); }, std::move(unwind), _tolerantScan);
     auto matches = _atFileOffset(ph.Offset, [&] {
         if (data.empty()) return scanner->ScanCodeSection(seg, 0, seg.size());
         auto masked = seg;
@@ -638,7 +645,8 @@ void Amd64OnlyConverter::_convertSegment(
 ConvertResult Amd64OnlyConverter::Convert(
     std::vector<std::uint8_t> fileBytes,
     const std::vector<Domain::ProgramHeader>& segments,
-    const std::vector<Domain::CodeRange>& dataRanges
+    const std::vector<Domain::CodeRange>& dataRanges,
+    const std::vector<Domain::CodeRange>& unwindRanges
 ) const {
     ConvertResult result{};
     std::uint64_t total = 0;
@@ -651,7 +659,7 @@ ConvertResult Amd64OnlyConverter::Convert(
     std::uint64_t completed = 0;
     for (const auto& ph : segments) {
         if (ph.Type != kLoadSegment || (ph.Flags & kExecutableSegment) == 0) continue;
-        _convertSegment(fileBytes, ph, segments, dataRanges, result, completed, total);
+        _convertSegment(fileBytes, ph, segments, dataRanges, unwindRanges, result, completed, total);
         completed += 3 * ph.FileSize;
     }
     if (progress) progress(total, total);
