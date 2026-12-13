@@ -85,6 +85,22 @@ async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]
   await setImmediate();
 }
 
+test("collapsed advanced options identify a selected patch until input changes", async t => {
+  const { get, workers } = await setup(t, "advanced-patch");
+  await selected(get, workers, "app.zip");
+  get("advanced").onclick();
+  assert.equal(get("advanced").ariaExpanded, "true");
+  get("patch").files = [new File(["format = 1"], "local.toml")];
+  await get("patch").onchange();
+  get("advanced").onclick();
+  assert.equal(get("advanced").ariaExpanded, "false");
+  assert.equal(get("patch-active").hidden, false);
+  assert.equal(get("patch-active").textContent, "local.toml");
+  get("change").onclick();
+  assert.equal(get("patch-active").hidden, true);
+  assert.equal(get("patch-active").textContent, "");
+});
+
 test("the unavailable folder picker explains the alternative in the active language", async t => {
   const { get } = await setup(t, "folder-picker-language", { folderSelection: false });
   assert.equal(get("choose-folder").disabled, true);
@@ -248,7 +264,10 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(get("convert").disabled, true);
     if (kind === "folder") {
       get("folder").files = [{ name: "eboot.bin", webkitRelativePath: "app/eboot.bin" }];
+      get("folder").value = "app";
       get("folder").onchange();
+      assert.equal(get("folder").value, "");
+      assert.equal(workers[0].messages[0].inputs[0].files[0].path, "app/eboot.bin");
     } else {
       get("file").files = kind === "batch" ? [{ name: "first.zip" }, { name: "second.zip" }] : [{ name: "first.zip" }];
       get("file").onchange();
@@ -265,6 +284,7 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(get("app-list").children.length, first.messages[0].inputs.length);
     assert.equal(get("app-list").hidden, kind !== "batch");
     assert.equal(get("patch-options").hidden, kind === "batch");
+    assert.equal(get("remove-patch").hidden, true);
     get("acknowledge").checked = true;
     get("acknowledge").listeners.get("change")();
     assert.equal(get("convert").disabled, false);
@@ -310,6 +330,78 @@ for (const kind of ["zip", "batch", "folder"]) {
     assert.equal(replacement.terminated, false);
   });
 }
+
+function patchPicker(get) {
+  const picker = get("patch");
+  Object.defineProperty(picker, "value", { set(value) {
+    assert.equal(value, "");
+    picker.files = [];
+  } });
+  picker.focus = () => { document.activeElement = picker; };
+  return picker;
+}
+
+for (const kind of ["pending", "oversized", "invalid", "valid"]) {
+  test("removing a " + kind + " patch keeps the inspected app", async t => {
+    const { get, workers } = await setup(t, "remove-" + kind);
+    const picker = patchPicker(get);
+    const remove = get("remove-patch");
+    const worker = await selected(get, workers, "app.zip");
+    assert.equal(remove.hidden, true);
+    const read = deferred();
+    const file = new File([kind === "invalid" ? new Uint8Array([255]) : kind === "oversized" ? " ".repeat(1048577) : "format = 1"], "patch.toml");
+    if (kind === "pending") file.arrayBuffer = () => read.promise;
+    picker.files = [file];
+    const pending = picker.onchange();
+    if (kind !== "pending") await pending;
+    if (kind === "oversized" || kind === "invalid") {
+      await get("convert").onclick();
+      assert.equal(get("error").hidden, false);
+    }
+    assert.equal(remove.hidden, false);
+    assert.equal(remove.disabled, false);
+    document.activeElement = remove;
+    remove.onclick();
+    assert.equal(document.activeElement, picker);
+    assert.equal(remove.hidden, true);
+    assert.equal(get("error").hidden, true);
+    assert.equal(get("acknowledge").checked, true);
+    assert.equal(get("convert").disabled, false);
+    read.resolve(new ArrayBuffer(1));
+    await pending;
+    assert.equal(remove.hidden, true);
+    await get("convert").onclick();
+    assert.deepEqual(worker.messages.map(message => message.type), ["inspect", "convert"]);
+    assert.equal(worker.messages.at(-1).patchFile, undefined);
+  });
+}
+
+test("removal preserves output errors and allows another patch", async t => {
+  let attempts = 0;
+  const { get, workers } = await setup(t, "remove-output-error", {
+    showSaveFilePicker: async () => {
+      if (!attempts++) throw new DOMException("denied", "NotAllowedError");
+      return { createWritable: async () => ({}) };
+    }
+  });
+  const picker = patchPicker(get);
+  const worker = await selected(get, workers, "app.zip");
+  picker.files = [new File(["first"], "a.toml")];
+  await picker.onchange();
+  await get("convert").onclick();
+  document.activeElement = get("theme");
+  get("remove-patch").onclick();
+  assert.equal(document.activeElement, get("theme"));
+  assert.equal(get("error").hidden, false);
+  picker.files = [new File(["second"], "b.toml")];
+  await picker.onchange();
+  await get("convert").onclick();
+  assert.equal(get("remove-patch").disabled, true);
+  assert.equal(await worker.messages.at(-1).patchFile.text(), "second");
+  await get("cancel").onclick();
+  assert.equal(get("remove-patch").hidden, true);
+  assert.deepEqual(picker.files, []);
+});
 
 test("an oversized game patch is rejected before opening the ZIP destination", async t => {
   let pickers = 0;
@@ -395,6 +487,30 @@ async function selected(get, workers, name) {
 }
 
 const validReleaseResponse = () => ({ ok: true, json: async () => ({ tag: "v1-test", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } } }) });
+
+test("the download estimate follows the inspected batch and platform", async t => {
+  const { get, workers } = await setup(t, "download-estimate", {
+    showSaveFilePicker: async () => ({}),
+    fetch: async () => ({ ok: true, json: async () => ({
+      tag: "v1-test", platforms: { linux: { expandedBytes: 0 }, windows: { expandedBytes: 150 * 1024 * 1024 } }
+    }) })
+  });
+  const note = get("save-note");
+  assert.doesNotMatch(note.textContent, /Estimated/u);
+  get("file").files = [{ name: "a.zip" }, { name: "b.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 2, []);
+  assert.match(note.textContent, /16.0 MiB/u);
+  document.querySelector = () => ({ value: "windows" });
+  get("target").listeners.get("change")();
+  assert.match(note.textContent, /316.0 MiB/u);
+  assert.ok(note.textContent.includes(translate("en", "directRecommended")));
+  assert.equal(get("convert").disabled, false);
+  get("locale").onclick();
+  assert.ok(note.textContent.includes(translate("de", "directRecommended")));
+  get("change").onclick();
+  assert.doesNotMatch(note.textContent, /316.0/u);
+});
 
 test("Memory downloads reflect the target budget before inspection", async t => {
   const { get, workers } = await setup(t, "memory-budget-before-inspection", {
@@ -497,11 +613,13 @@ test("release information retry can fail again and later recover", async t => {
   get("file").onchange();
   await setImmediate();
   assert.equal(calls, 2);
-  assert.equal(workers[0].terminated, true);
-  assert.equal(get("error").hidden, false);
-  get("file").files = [{ name: "second.zip" }];
-  get("file").onchange();
-  await inspect(workers[1], 1);
+  assert.equal(workers[0].terminated, false);
+  await inspect(workers[0], 1);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(get("convert").disabled, true);
+  get("retry-release").onclick();
+  get("retry-release").onclick();
+  assert.equal(workers.length, 1);
   get("acknowledge").checked = true;
   get("acknowledge").listeners.get("change")();
   await setImmediate();
@@ -510,6 +628,32 @@ test("release information retry can fail again and later recover", async t => {
   assert.equal(get("convert").disabled, false);
 });
 
+
+test("a failed release refresh preserves inspection and invalidates its retry on change", async t => {
+  const refresh = deferred();
+  const retry = deferred();
+  let calls = 0;
+  const { get, workers } = await setup(t, "release-retry-change", {
+    fetch: async () => [validReleaseResponse(), refresh.promise, retry.promise, validReleaseResponse()][calls++]
+  });
+  const first = await selected(get, workers, "first.zip");
+  refresh.resolve({ ok: false, status: 503 });
+  await setImmediate();
+  assert.equal(first.terminated, false);
+  assert.equal(get("acknowledge").checked, true);
+  assert.equal(get("convert").disabled, true);
+  assert.match(get("release-message").textContent, /503/u);
+  get("locale").onclick();
+  assert.match(get("release-message").textContent, /Release-Informationen/u);
+  get("retry-release").onclick();
+  get("change").onclick();
+  await selected(get, workers, "new.zip");
+  retry.reject(new TypeError("old failure"));
+  await setImmediate();
+  assert.equal(get("release-failure").hidden, true);
+  assert.equal(get("convert").disabled, false);
+  assert.equal(workers[1].terminated, false);
+});
 
 test("a rejected release request cannot replace cancellation or terminate a newer inspection", async t => {
   const pending = deferred();
@@ -589,11 +733,12 @@ test("a late successful release request cannot hide a replacement request failur
   get("file").onchange();
   replacement.reject(new TypeError("replacement failure"));
   await setImmediate();
-  assert.equal(get("error").hidden, false);
-  assert.equal(workers[1].terminated, true);
+  await inspect(workers[1], 1);
+  assert.equal(get("release-failure").hidden, false);
+  assert.equal(workers[1].terminated, false);
   old.resolve(validReleaseResponse());
   await setImmediate();
-  assert.equal(get("error").hidden, false);
+  assert.equal(get("release-failure").hidden, false);
   assert.equal(get("convert").disabled, true);
 });
 
@@ -642,7 +787,7 @@ for (const focused of ["cancel", "locale"]) {
     } });
     assert.equal(get("cancel").hidden, true);
     assert.equal(document.activeElement, get(focused === "cancel" ? "download" : "locale"));
-    assert.match(get("result-announcement").textContent, /Ready to run/u);
+    assert.match(get("result-announcement").textContent, /Conversion complete/u);
     get("change").onclick();
     assert.equal(get("result-announcement").textContent, "");
   });
@@ -835,7 +980,7 @@ for (const outcome of ["saved", "failed"]) {
     assert.equal(cancelWasHidden, true);
     if (outcome === "saved") {
       assert.equal(document.activeElement, get("locale"));
-      assert.match(get("result-announcement").textContent, /Ready to run.*ZIP saved to disk/u);
+      assert.match(get("result-announcement").textContent, /Conversion complete.*ZIP saved to disk/u);
       get("locale").onclick();
       assert.equal(document.documentElement.lang, "de");
       assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
@@ -1012,6 +1157,7 @@ for (const kind of ["batch", "single", "folder"]) {
     }
     get("locale").onclick();
     assert.equal(document.documentElement.lang, "de");
+    assert.match(get("result-info").textContent, /^Linux · /u);
     assert.match(get("result-info").textContent, /Systembibliotheken/);
     assert.match(get("result-info").textContent, /v1-test \(0123456789abcdef0123456789abcdef01234567\)/u);
     if (kind === "folder") {
@@ -1227,6 +1373,38 @@ test("Cancel is available while a selected ZIP destination opens", async t => {
   assert.equal(original.messages.some(message => message.type === "convert"), false);
   assert.equal(get("archive-name").textContent, "replacement.zip");
 });
+
+for (const mode of ["zip", "disk"]) {
+  for (const reason of ["AbortError", "NotAllowedError"]) {
+    for (const moved of [false, true]) {
+      test(mode + " " + reason + (moved ? " preserves later focus" : " restores Convert focus"), async t => {
+        const picker = deferred();
+        const { get, workers } = await setup(t, "picker-focus-" + mode + reason + moved, {
+          showSaveFilePicker: () => picker.promise,
+          showDirectoryPicker: () => picker.promise
+        });
+        const worker = await selected(get, workers, "app.zip");
+        get("save").value = mode;
+        get("save").listeners.get("change")();
+        document.body = {};
+        const convert = get("convert");
+        document.activeElement = convert;
+        convert.focus = () => {
+          assert.equal(convert.disabled, false);
+          document.activeElement = convert;
+        };
+        const pending = convert.onclick();
+        assert.equal(convert.disabled, true);
+        document.activeElement = moved ? get("locale") : document.body;
+        picker.reject(new DOMException(reason, reason));
+        await pending;
+        assert.equal(document.activeElement, moved ? get("locale") : convert);
+        assert.equal(get("error").hidden, reason === "AbortError");
+        assert.equal(worker.terminated, false);
+      });
+    }
+  }
+}
 
 test("cancelling the ZIP picker does not report a failure", async t => {
   const { get, workers } = await setup(t, "write-cancelled", {
@@ -1478,12 +1656,15 @@ for (const [key, otherWarnings] of [
     await inspect(workers[0], 1, warnings);
     assert.deepEqual(shownWarnings(), translated(warnings));
     assert.equal(get("convert").disabled, true);
+    assert.equal(get("ready-note").textContent, translate("en", "readyWarnings"));
 
     setTarget("linux");
     assert.deepEqual(shownWarnings(), translated(warnings.slice(1)));
     assert.equal(get("warnings").hidden, !otherWarnings);
     assert.equal(get("convert").disabled, otherWarnings);
+    assert.equal(get("ready-note").textContent === translate("en", "readyWarnings"), otherWarnings);
     if (otherWarnings) acknowledge();
+    assert.match(get("ready-note").textContent, /v1-test/);
     assert.equal(get("convert").disabled, false);
 
     setTarget("windows");
@@ -1521,6 +1702,25 @@ test("inspection warnings follow the selected language without losing their app 
   assert.equal(get("done").hidden, false);
   get("locale").onclick();
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
+});
+
+test("batch warning guidance follows language, save mode and acknowledgement", async t => {
+  const { get, workers } = await setup(t, "batch-warning-guidance", { showDirectoryPicker: async () => ({}) });
+  get("save").value = "disk";
+  get("file").files = [{ name: "a.zip" }, { name: "b.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 2);
+  const note = get("ready-note");
+  assert.equal(note.textContent, translate("en", "readyFolderBlockedBatch"));
+  get("save").value = "memory";
+  get("save").listeners.get("change")();
+  assert.equal(note.textContent, translate("en", "readyWarnings"));
+  get("locale").onclick();
+  assert.equal(note.textContent, translate("de", "readyWarnings"));
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  assert.match(note.textContent, /v1-test/);
+  assert.equal(get("convert").disabled, false);
 });
 
 test("changing input does not let its old release request end the new inspection", async t => {
