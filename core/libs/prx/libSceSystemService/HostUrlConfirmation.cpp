@@ -22,7 +22,7 @@ std::string SanitizeConfirmationUrl(const std::string& url) {
     sanitized.reserve(url.size());
     for (const char ch : url) {
         const unsigned char byte = static_cast<unsigned char>(ch);
-        if (byte < 0x20 || byte == 0x7F) {
+        if (byte < 0x20 || byte >= 0x7F) {
             sanitized += '%';
             sanitized += HEX[byte >> 4];
             sanitized += HEX[byte & 0x0F];

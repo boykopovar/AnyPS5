@@ -80,16 +80,22 @@ void TestCodec(const Codec& codec, std::uintptr_t expectedHandle) {
     Require(codec.getStatus(untouchedHandle, &status, &result) == 0 && status == 2 && result == 0);
 }
 
+std::string ExtractConfirmationBody(const std::string& url) {
+    const std::string prefix = "A game asks to open this address in your default web browser:\n\n";
+    const std::string suffix = "\n\nOpen it only if you trust it.";
+    const std::string text = HostConfirmationText(url);
+    Require(text.rfind(prefix, 0) == 0);
+    Require(text.size() >= prefix.size() + suffix.size());
+    Require(text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0);
+    return text.substr(prefix.size(), text.size() - prefix.size() - suffix.size());
+}
+
 void TestHostConfirmationText() {
     const std::string prefix = "A game asks to open this address in your default web browser:\n\n";
     const std::string suffix = "\n\nOpen it only if you trust it.";
 
     const std::string malicious = std::string("https://example.com/a\nb\rc") + '\x1b' + "d" + '\x7f' + "e";
-    const std::string text = HostConfirmationText(malicious);
-    Require(text.rfind(prefix, 0) == 0);
-    Require(text.size() >= prefix.size() + suffix.size());
-    Require(text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0);
-    const std::string body = text.substr(prefix.size(), text.size() - prefix.size() - suffix.size());
+    const std::string body = ExtractConfirmationBody(malicious);
     Require(body.find("%0A") != std::string::npos);
     Require(body.find("%0D") != std::string::npos);
     Require(body.find("%1B") != std::string::npos);
@@ -97,6 +103,17 @@ void TestHostConfirmationText() {
     for (const char ch : body) {
         const unsigned char byte = static_cast<unsigned char>(ch);
         Require(byte >= 0x20 && byte != 0x7F);
+    }
+
+    const std::string nonAscii = "https://example.com/\xE2\x80\xAE\xC2\x85\xC2\x9B\xFF";
+    const std::string nonAsciiBody = ExtractConfirmationBody(nonAscii);
+    Require(nonAsciiBody.find("%E2%80%AE") != std::string::npos);
+    Require(nonAsciiBody.find("%C2%85") != std::string::npos);
+    Require(nonAsciiBody.find("%C2%9B") != std::string::npos);
+    Require(nonAsciiBody.find("%FF") != std::string::npos);
+    for (const char ch : nonAsciiBody) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        Require(byte >= 0x20 && byte < 0x7F);
     }
 
     const std::string normal = "https://example.com/path?q=1&r=2#frag";
