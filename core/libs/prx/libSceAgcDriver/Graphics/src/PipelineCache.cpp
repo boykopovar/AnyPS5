@@ -141,17 +141,9 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
     const auto directory = ShaderRecompiler::ShaderCacheDirectory();
     if (!directory.empty()) {
-        std::string uuid;
-        for (const auto byte : properties.pipelineCacheUUID) {
-            char digits[3];
-            std::snprintf(digits, sizeof(digits), "%02x", static_cast<unsigned>(byte));
-            uuid += digits;
-        }
         char version[17];
         std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::SourceVersion()));
-        char name[160];
-        std::snprintf(name, sizeof(name), "vk-pipelines-%04x-%04x-%08x-%s.bin", properties.vendorID, properties.deviceID, properties.driverVersion, uuid.c_str());
-        path = directory / version / name;
+        path = directory / version / ShaderRecompiler::ShaderDiskCache::PipelineCacheFileName(properties.vendorID, properties.deviceID, properties.driverVersion, properties.pipelineCacheUUID);
     }
     std::vector<std::byte> initialData;
     if (!path.empty()) {
@@ -379,8 +371,7 @@ void PipelineCache::seedFromSibling() try {
     if (path.empty() || std::getenv("APS5_NO_PIPELINE_CACHE_SEED") != nullptr) return;
     std::lock_guard pathLock(pathMutex(path));
     std::error_code error;
-    auto marker = path;
-    marker += ".seeded";
+    const auto marker = ShaderRecompiler::ShaderDiskCache::SeedMarker(path);
     const auto nativeMarker = hostPath(marker, error);
     if (error) return;
     const bool marked = std::filesystem::exists(nativeMarker, error);
@@ -463,8 +454,7 @@ bool PipelineCache::seedLost(const std::filesystem::path& marker) const {
 }
 
 bool PipelineCache::markSeeded(std::string_view note) const {
-    auto marker = path;
-    marker += ".seeded";
+    const auto marker = ShaderRecompiler::ShaderDiskCache::SeedMarker(path);
     std::string line(note);
     line += '\n';
     return ShaderRecompiler::WriteFileAtomically(marker, std::as_bytes(std::span(line.data(), line.size())));

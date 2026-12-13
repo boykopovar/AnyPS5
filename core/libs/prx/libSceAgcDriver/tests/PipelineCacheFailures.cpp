@@ -569,7 +569,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 22> SeedingModes{"own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link", "seed-no-load", "seed-no-save"};
+constexpr std::array<std::string_view, 23> SeedingModes{"seed-housekeeping", "own-file", "seed-missing-root", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-header-size", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer", "seed-fifo", "seed-lost", "seed-save-alloc", "seed-damaged", "seed-link", "seed-no-load", "seed-no-save"};
 
 std::byte CacheByte(VkPipelineCache cache, std::size_t index) {
     std::lock_guard lock(mutex);
@@ -650,6 +650,29 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
         std::puts("seed-fifo: a named pipe sibling was skipped and the regular sibling was merged");
         return 0;
 #endif
+    }
+    if (mode == "seed-housekeeping") {
+        const auto sibling = MakeSibling(root, context, properties, older, 4096);
+        const auto before = Read(sibling);
+        const std::vector<char> filler(std::size_t{2} << 20u, 'x');
+        std::ofstream(root / older / "shader.bin", std::ios::binary).write(filler.data(), static_cast<std::streamsize>(filler.size()));
+        std::ofstream(root / older / "last-used", std::ios::binary).close();
+        SetEnvironment("APS5_SHADER_CACHE_NO_PRUNE", nullptr);
+        SetEnvironment("APS5_SHADER_CACHE_MAX_MB", "1");
+        Check(ShaderRecompiler::ShaderDiskCache::EntryDirectory() == root / VersionFolder(), "the shader disk cache did not open the test cache root");
+        ShaderRecompiler::ShaderDiskCache::Shutdown();
+        Check(ShaderRecompiler::ShaderDiskCache::Writers() == 0, "the shader disk cache writer did not finish its housekeeping");
+        Check(!std::filesystem::exists(root / older / "shader.bin") && !std::filesystem::exists(root / older / "last-used"), "housekeeping kept the rest of a version over the size cap");
+        Check(std::filesystem::exists(sibling) && Read(sibling) == before, "housekeeping removed the pipeline cache file a new version seeds from");
+        merges = 0;
+        {
+            PipelineCache cache(context, properties);
+            Check(merges == 1 && CacheSize(cache.Handle()) == 4096, "the version housekeeping trimmed was not seeded");
+            cache.SaveNow();
+        }
+        Check(Read(own).size() == 24 + 4096 && Text(marker) == older + "\n", "the seed after housekeeping was not saved and marked");
+        std::puts("seed-housekeeping: housekeeping kept the newest pipeline cache file of a version over the size cap and the new version seeded from it");
+        return 0;
     }
     if (mode == "own-file") {
         {
