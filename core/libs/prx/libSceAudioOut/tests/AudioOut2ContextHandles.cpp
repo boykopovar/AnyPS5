@@ -401,7 +401,13 @@ int main(int argc, char** argv) {
     SetEnvironment("SDL_AUDIODRIVER", "disk");
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
     if (argc > 1) {
-        ContextMemoryRejectsUnreadableParams(std::atoi(argv[1]));
+        char* end = nullptr;
+        const long selector = std::strtol(argv[1], &end, 10);
+        if (end == argv[1] || *end != 0 || selector < 0 || selector > 4) {
+            std::fprintf(stderr, "audio out2 context handles: the case selector must be 0 to 4\n");
+            return 2;
+        }
+        ContextMemoryRejectsUnreadableParams(static_cast<int>(selector));
         return 0;
     }
     FirmwareExSignatures();
