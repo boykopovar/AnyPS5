@@ -1,5 +1,4 @@
 #include "prx/libc/include/Api.hpp"
-#include "prx/libc/include/GuestStacks.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include <algorithm>
 #include <atomic>
@@ -1064,13 +1063,6 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     const auto start = reinterpret_cast<std::uintptr_t>(destination);
     if (start == 0 || bytes > UINTPTR_MAX - start) return false;
     const RestoreErrno restore;
-#ifdef _WIN32
-    if (GuestStacks::GuestStackWritable_nid_no_patch(destination, bytes)) {
-        GuestArena::Hooks::PrepareHostWrite(destination, bytes);
-        std::memcpy(destination, source, bytes);
-        return true;
-    }
-#endif
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;
 #ifdef _WIN32
