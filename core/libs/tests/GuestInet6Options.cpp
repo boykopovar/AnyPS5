@@ -4,12 +4,12 @@
 #include <cstdlib>
 #include <cstring>
 
-static void Require(bool condition) {
-    if (!condition) {
-        std::fprintf(stderr, "inet6 options check failed\n");
-        std::abort();
-    }
+static void Check(bool condition, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "GuestInet6Options.cpp:%d: requirement failed\n", line);
+    std::abort();
 }
+#define Require(value) Check((value), __LINE__)
 
 int main() {
     Require(inet6_option_space_nid_postfix(0) == 24);
@@ -69,5 +69,40 @@ int main() {
     std::uint8_t out[2] = {};
     Require(inet6_opt_get_val_nid_postfix(data, 0, out, 2) == 2);
     Require(out[0] == 0xaa && out[1] == 0xbb);
+
+    alignas(16) std::uint8_t alloc[64];
+    std::memset(alloc, 0, sizeof(alloc));
+    GuestCmsghdr* allocCmsg = nullptr;
+    Require(inet6_option_init_nid_postfix(alloc, &allocCmsg, 49) == 0 && allocCmsg->cmsg_len == 16);
+    Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 3, 0) == nullptr);
+    Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, -1) == nullptr);
+    Require(inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 8) == nullptr);
+    Require(allocCmsg->cmsg_len == 16 && alloc[16] == 0 && alloc[17] == 0);
+
+    auto* allocExtension = reinterpret_cast<GuestIp6Ext*>(alloc + 16);
+    std::uint8_t* first = inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 0);
+    Require(first == alloc + 20);
+    Require(allocCmsg->cmsg_len == 24 && allocExtension->ip6e_len == 0);
+    first[0] = 0x05;
+    first[3] = 0xff;
+    Require(alloc[20] == 0x05 && alloc[23] == 0xff);
+
+    std::uint8_t* second = inet6_option_alloc_nid_postfix(allocCmsg, 4, 4, 0);
+    Require(second == alloc + 24);
+    Require(allocCmsg->cmsg_len == 32 && allocExtension->ip6e_len == 1);
+
+    alignas(16) std::uint8_t aligned[64];
+    std::memset(aligned, 0, sizeof(aligned));
+    GuestCmsghdr* alignedCmsg = nullptr;
+    Require(inet6_option_init_nid_postfix(aligned, &alignedCmsg, 49) == 0);
+    std::uint8_t* alignedFirst = inet6_option_alloc_nid_postfix(alignedCmsg, 4, 8, 0);
+    Require(alignedFirst == aligned + 24 && (alignedFirst - (aligned + 16)) % 8 == 0);
+
+    alignas(16) std::uint8_t shifted[64];
+    std::memset(shifted, 0, sizeof(shifted));
+    GuestCmsghdr* shiftedCmsg = nullptr;
+    Require(inet6_option_init_nid_postfix(shifted, &shiftedCmsg, 49) == 0);
+    std::uint8_t* shiftedFirst = inet6_option_alloc_nid_postfix(shiftedCmsg, 4, 8, 2);
+    Require(shiftedFirst == shifted + 18 && (shiftedFirst - (shifted + 16)) % 8 == 2);
     return 0;
 }
