@@ -472,6 +472,30 @@ async function selected(get, workers, name) {
 
 const validReleaseResponse = () => ({ ok: true, json: async () => ({ tag: "v1-test", platforms: { linux: { expandedBytes: 1024 }, windows: { expandedBytes: 1024 } } }) });
 
+test("the download estimate follows the inspected batch and platform", async t => {
+  const { get, workers } = await setup(t, "download-estimate", {
+    showSaveFilePicker: async () => ({}),
+    fetch: async () => ({ ok: true, json: async () => ({
+      tag: "v1-test", platforms: { linux: { expandedBytes: 0 }, windows: { expandedBytes: 150 * 1024 * 1024 } }
+    }) })
+  });
+  const note = get("save-note");
+  assert.doesNotMatch(note.textContent, /Estimated/u);
+  get("file").files = [{ name: "a.zip" }, { name: "b.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 2, []);
+  assert.match(note.textContent, /16.0 MiB/u);
+  document.querySelector = () => ({ value: "windows" });
+  get("target").listeners.get("change")();
+  assert.match(note.textContent, /316.0 MiB/u);
+  assert.ok(note.textContent.includes(translate("en", "directRecommended")));
+  assert.equal(get("convert").disabled, false);
+  get("locale").onclick();
+  assert.ok(note.textContent.includes(translate("de", "directRecommended")));
+  get("change").onclick();
+  assert.doesNotMatch(note.textContent, /316.0/u);
+});
+
 test("Memory downloads reflect the target budget before inspection", async t => {
   const { get, workers } = await setup(t, "memory-budget-before-inspection", {
     fetch: async () => ({
@@ -747,7 +771,7 @@ for (const focused of ["cancel", "locale"]) {
     } });
     assert.equal(get("cancel").hidden, true);
     assert.equal(document.activeElement, get(focused === "cancel" ? "download" : "locale"));
-    assert.match(get("result-announcement").textContent, /Ready to run/u);
+    assert.match(get("result-announcement").textContent, /Conversion complete/u);
     get("change").onclick();
     assert.equal(get("result-announcement").textContent, "");
   });
@@ -940,7 +964,7 @@ for (const outcome of ["saved", "failed"]) {
     assert.equal(cancelWasHidden, true);
     if (outcome === "saved") {
       assert.equal(document.activeElement, get("locale"));
-      assert.match(get("result-announcement").textContent, /Ready to run.*ZIP saved to disk/u);
+      assert.match(get("result-announcement").textContent, /Conversion complete.*ZIP saved to disk/u);
       get("locale").onclick();
       assert.equal(document.documentElement.lang, "de");
       assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
@@ -1117,6 +1141,7 @@ for (const kind of ["batch", "single", "folder"]) {
     }
     get("locale").onclick();
     assert.equal(document.documentElement.lang, "de");
+    assert.match(get("result-info").textContent, /^Linux · /u);
     assert.match(get("result-info").textContent, /Systembibliotheken/);
     assert.match(get("result-info").textContent, /v1-test \(0123456789abcdef0123456789abcdef01234567\)/u);
     if (kind === "folder") {
