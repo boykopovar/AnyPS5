@@ -7497,11 +7497,30 @@ void drawSnapshotCapTests(const Device& device, Recorder& recorder) {
         ShaderResources largeResources(snapshotContext, largeCompute);
         const auto largeMovedProgram = movedProgram(largeProgram, 0u - static_cast<std::uint64_t>(1024 * 1024 + 4096));
         const std::array largeMoved{CompiledShader{ShaderRecompiler::ShaderStage::Compute, &largeMovedProgram, 0}};
-        Require(!largeResources.MovedReadOnlyBuffers(largeMoved, snapshotRecorder, nullptr).has_value(), "a moved input exceeding the draw snapshot cap was moved and would be snapshotted");
+        const auto largeMovedAddress = largeAddress - (1024 * 1024 + 4096);
+        const auto largeMove = largeResources.MovedReadOnlyBuffers(largeMoved, snapshotRecorder, nullptr);
+        const bool movedInPlace = std::getenv("APS5_NO_MOVED_BUFFERS_IN_PLACE") == nullptr;
+        if (movedInPlace) {
+            Require(largeMove.has_value() && largeMove->size() == 1 && largeMove->front().address == largeMovedAddress, "a moved input exceeding the draw snapshot cap was not moved");
+            Require(largeMove->front().inPlace != VK_NULL_HANDLE, "a moved input exceeding the draw snapshot cap was not bound in place");
+            const auto largeBindings = largeResources.PrepareDrawBindings(snapshotRecorder, *largeMove);
+            Require(largeBindings != nullptr && largeBindings->snapshots.size() == 1 && largeBindings->snapshots[0].address == largeMovedAddress, "a moved input exceeding the draw snapshot cap was not bound at its new address");
+            Require(largeBindings->snapshots[0].buffer == nullptr && largeBindings->snapshots[0].handle != VK_NULL_HANDLE, "a moved input exceeding the draw snapshot cap was copied");
+            Require(snapshotRecorder.ReusableDrawSnapshot(largeMovedAddress, largeBytes) == nullptr, "a moved input exceeding the draw snapshot cap was kept in the snapshot cache");
+        } else {
+            Require(!largeMove.has_value(), "a moved input exceeding the draw snapshot cap was moved without in-place binding");
+        }
         ShaderResources cumulativeResources(snapshotContext, cumulativeCompute);
         const auto cumulativeMovedProgram = movedProgram(cumulativeProgram, 4096);
         const std::array cumulativeMoved{CompiledShader{ShaderRecompiler::ShaderStage::Compute, &cumulativeMovedProgram, 0}};
-        Require(!cumulativeResources.MovedReadOnlyBuffers(cumulativeMoved, snapshotRecorder, nullptr).has_value(), "moved inputs exceeding the draw snapshot cap together were moved and would be snapshotted");
+        const auto cumulativeMove = cumulativeResources.MovedReadOnlyBuffers(cumulativeMoved, snapshotRecorder, nullptr);
+        if (movedInPlace) {
+            Require(cumulativeMove.has_value() && cumulativeMove->size() == 2, "moved inputs exceeding the draw snapshot cap together were not moved");
+            Require((*cumulativeMove)[0].address == firstAddress + 4096 && (*cumulativeMove)[0].inPlace == VK_NULL_HANDLE, "the earlier moved input in the layout was not kept for the snapshot budget");
+            Require((*cumulativeMove)[1].address == secondAddress + 4096 && (*cumulativeMove)[1].inPlace != VK_NULL_HANDLE, "a moved input past the cumulative draw snapshot cap was not bound in place");
+        } else {
+            Require(!cumulativeMove.has_value(), "moved inputs exceeding the draw snapshot cap together were moved without in-place binding");
+        }
         snapshotRecorder.Sync();
     }
     recorder.Activate();
