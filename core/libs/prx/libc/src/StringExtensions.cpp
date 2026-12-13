@@ -16,6 +16,38 @@
 #include <string_view>
 #include <utility>
 
+namespace {
+
+class InetText {
+public:
+    InetText(const char* text, const char* caller) : text(text), caller(caller) {}
+
+    char operator[](std::size_t index) {
+        if (index < start || index >= start + count) Load(index);
+        return chunk[index - start];
+    }
+
+private:
+    void Load(std::size_t index) {
+        const auto address = reinterpret_cast<std::uintptr_t>(text) + index;
+        const std::size_t bytes = sizeof(chunk) - address % sizeof(chunk);
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, text + index, bytes);
+        errno = savedErrno;
+        if (!copied) GuestFault_nid_no_patch(caller);
+        start = index;
+        count = bytes;
+    }
+
+    const char* text;
+    const char* caller;
+    char chunk[0x1000];
+    std::size_t start = 0;
+    std::size_t count = 0;
+};
+
+}
+
 extern "C" {
 
 long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, long long maximum, const char** error) {
@@ -382,27 +414,29 @@ char* APS5_VABI strtok_nid_postfix(char* text, const char* delimiters) {
 
 int APS5_VABI __inet_aton_nid_postfix(const char* text, void* address) {
     if (text == nullptr) GuestFault_nid_no_patch(__func__);
+    InetText guest(text, __func__);
+    std::size_t cursor = 0;
     std::uint8_t parts[3];
     std::size_t count = 0;
     std::uint64_t value = 0;
     bool digit = false;
-    char c = *text;
+    char c = guest[cursor];
     for (;;) {
         if (c < '0' || c > '9') return 0;
         value = 0;
         unsigned base = 10;
         digit = false;
         if (c == '0') {
-            c = *++text;
+            c = guest[++cursor];
             if (c == 'x' || c == 'X') {
                 base = 16;
-                c = *++text;
+                c = guest[++cursor];
             } else {
                 base = 8;
                 digit = true;
             }
         }
-        for (;; c = *++text, digit = true) {
+        for (;; c = guest[++cursor], digit = true) {
             const char lower = static_cast<char>(c | 0x20);
             if (c >= '0' && c <= '9') {
                 if (base == 8 && c >= '8') return 0;
@@ -416,7 +450,7 @@ int APS5_VABI __inet_aton_nid_postfix(const char* text, void* address) {
         if (c != '.') break;
         if (count == 3 || value > 0xff) return 0;
         parts[count++] = static_cast<std::uint8_t>(value);
-        c = *++text;
+        c = guest[++cursor];
     }
     if (c != '\0' && c != ' ' && (c < '\t' || c > '\r')) return 0;
     if (!digit) return 0;
