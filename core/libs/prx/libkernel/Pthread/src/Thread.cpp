@@ -1092,7 +1092,7 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 #ifdef _WIN32
 static void HoldStackUntilCollected(PthreadPrivate* self) {
     std::unique_lock<std::mutex> lk(self->_join_mtx);
-    while (!self->_detached && !self->_joined.load(std::memory_order_acquire)) self->_join_cv.Wait(lk);
+    self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
 }
 #endif
 
@@ -1617,7 +1617,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
     }
 #ifdef _WIN32
-    thread->_join_cv.NotifyAll();
+    thread->_collected_cv.notify_all();
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
 #else
@@ -1649,7 +1649,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
     }
     registered.unlock();
 #ifdef _WIN32
-    thread->_join_cv.NotifyAll();
+    thread->_collected_cv.notify_all();
     ReleaseThread(thread);
 #else
     if (const int result = pthread_detach(thread->hostThread); result != 0)

@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -10,6 +11,7 @@
 
 static constexpr int SCE_OK = 0;
 static constexpr std::size_t LOCAL_BYTES = 256;
+static constexpr auto GUEST_END_LIMIT = std::chrono::seconds(10);
 static constexpr auto HOST_EXIT_GRACE = std::chrono::milliseconds(200);
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -42,8 +44,13 @@ static void RequireCommitted(const void* address) {
 
 static const void* StartAndWaitForEnd(Pthread* thread, Probe* probe) {
     Require(scePthreadCreate(thread, nullptr, Worker, probe, nullptr) == SCE_OK);
-    const void* local = nullptr;
-    while ((local = probe->local.load(std::memory_order_acquire)) == nullptr) std::this_thread::yield();
+    const auto deadline = std::chrono::steady_clock::now() + GUEST_END_LIMIT;
+    while (!(*thread)->_finished.load(std::memory_order_acquire)) {
+        Require(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const void* local = probe->local.load(std::memory_order_acquire);
+    Require(local != nullptr);
     std::this_thread::sleep_for(HOST_EXIT_GRACE);
     return local;
 }
