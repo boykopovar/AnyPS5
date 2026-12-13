@@ -156,6 +156,7 @@ struct PipelineInputsContents {
     std::uint64_t records = 0;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
 };
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
@@ -165,6 +166,11 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 void SetPipelineInputsReadLimitForTest(std::size_t bytes);
+[[nodiscard]] std::size_t PipelineInputsReadHoldLimit();
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputRequest& request);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputCompute& compute);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputGraphics& graphics);
+[[nodiscard]] std::size_t PipelineInputMetadataHeldBytes(const PipelineInputGap& gap);
 [[nodiscard]] std::uint64_t NewPipelineInputStoreGeneration();
 [[nodiscard]] std::optional<std::uint64_t> ReadPipelineInputsGeneration(const std::filesystem::path& path);
 [[nodiscard]] bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
