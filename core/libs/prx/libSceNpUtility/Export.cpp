@@ -909,9 +909,11 @@ int APS5_VABI sceNpTitleMetadataIntGetInfo(std::uint32_t argument1, void* argume
 int APS5_VABI sceNpTitleMetadataIntGetNpTitleId(const char* titleId, std::size_t titleIdLength, char* npTitleId) {
     if (!titleId || !npTitleId) return SCE_NP_TITLE_METADATA_ERROR_INVALID_ARGUMENT;
     if (titleIdLength > 9) return SCE_NP_TITLE_METADATA_ERROR_TOO_LONG;
+    char input[9] = {};
+    if (!CopyInPreservingErrno(input, titleId, titleIdLength)) return SCE_NP_TITLE_METADATA_ERROR_INVALID_ARGUMENT;
+    const std::size_t length = strnlen(input, titleIdLength);
     char buffer[16] = {};
-    if (!CopyInPreservingErrno(buffer, titleId, titleIdLength)) return SCE_NP_TITLE_METADATA_ERROR_INVALID_ARGUMENT;
-    const std::size_t length = strnlen(buffer, sizeof(buffer));
+    if (length != 0) std::memcpy(buffer, input, length);
     std::memcpy(buffer + length, "_00", 4);
     if (!CopyOutPreservingErrno(npTitleId, buffer, sizeof(buffer))) return SCE_NP_TITLE_METADATA_ERROR_INVALID_ARGUMENT;
     return 0;

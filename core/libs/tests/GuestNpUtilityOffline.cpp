@@ -225,6 +225,22 @@ void CheckNpUtilityPayloads() {
     errno = 71;
     Require(sceNpTitleMetadataIntGetNpTitleId(embeddedTitle, 4, npTitleId) == 0 && std::strcmp(npTitleId, "AB_00") == 0, "sceNpTitleMetadataIntGetNpTitleId", "an embedded terminator was not honoured");
     Require(errno == 71, "sceNpTitleMetadataIntGetNpTitleId", "errno was modified");
+    const char embeddedLongTitle[] = {'A', 0, 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+    const char expectedEmbeddedLong[16] = {'A', '_', '0', '0'};
+    std::memset(npTitleId, 0xA5, sizeof(npTitleId));
+    errno = 71;
+    Require(sceNpTitleMetadataIntGetNpTitleId(embeddedLongTitle, sizeof(embeddedLongTitle), npTitleId) == 0 &&
+                std::memcmp(npTitleId, expectedEmbeddedLong, sizeof(npTitleId)) == 0,
+            "sceNpTitleMetadataIntGetNpTitleId", "bytes after an embedded terminator were not zero-padded");
+    Require(errno == 71, "sceNpTitleMetadataIntGetNpTitleId", "errno was modified on embedded terminator padding");
+    const char leadingNulTitle[] = {0, '1', '2', '3', '4', '5', '6', '7', '8'};
+    const char expectedLeadingNul[16] = {'_', '0', '0'};
+    std::memset(npTitleId, 0xA5, sizeof(npTitleId));
+    errno = 71;
+    Require(sceNpTitleMetadataIntGetNpTitleId(leadingNulTitle, sizeof(leadingNulTitle), npTitleId) == 0 &&
+                std::memcmp(npTitleId, expectedLeadingNul, sizeof(npTitleId)) == 0,
+            "sceNpTitleMetadataIntGetNpTitleId", "bytes after a leading terminator were not zero-padded");
+    Require(errno == 71, "sceNpTitleMetadataIntGetNpTitleId", "errno was modified on leading terminator padding");
     errno = 71;
     Require(sceNpTitleMetadataIntGetNpTitleId(reinterpret_cast<const char*>(0x10), 4, npTitleId) == static_cast<int>(0x8055AA03u), "sceNpTitleMetadataIntGetNpTitleId", "an unreadable title id was taken");
     Require(errno == 71, "sceNpTitleMetadataIntGetNpTitleId", "an unreadable title id changed errno");
