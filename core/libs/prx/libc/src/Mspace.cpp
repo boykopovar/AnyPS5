@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -42,7 +43,7 @@ struct Arena {
 };
 
 std::mutex arenaMutex;
-std::map<std::uintptr_t, std::unique_ptr<Arena>> arenas;
+std::vector<std::pair<std::uintptr_t, std::unique_ptr<Arena>>> arenas;
 
 void Error(int value) { *__error_nid_postfix() = value; }
 
@@ -51,8 +52,10 @@ std::uintptr_t AlignUp(std::uintptr_t value, std::uintptr_t alignment) {
 }
 
 Arena* Find(void* handle, bool setErrno = true) {
-    const auto found = arenas.find(reinterpret_cast<std::uintptr_t>(handle));
-    if (found != arenas.end()) return found->second.get();
+    const auto target = reinterpret_cast<std::uintptr_t>(handle);
+    const auto it = std::lower_bound(arenas.begin(), arenas.end(), target,
+                                     [](const auto& entry, std::uintptr_t key) { return entry.first < key; });
+    if (it != arenas.end() && it->first == target) return it->second.get();
     if (setErrno) Error(22);
     return nullptr;
 }
@@ -60,10 +63,6 @@ Arena* Find(void* handle, bool setErrno = true) {
 void AddFree(Arena& arena, std::uintptr_t start, std::uintptr_t end) {
     arena.chunks[start] = {end, false};
     arena.free.emplace(end - start, start);
-}
-
-void RemoveFree(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk) {
-    arena.free.erase({chunk->second.end - chunk->first, chunk->first});
 }
 
 void* Allocate(Arena* arena, std::size_t size, std::size_t alignment, bool setErrno = true) {
@@ -80,12 +79,25 @@ void* Allocate(Arena* arena, std::size_t size, std::size_t alignment, bool setEr
         const auto end = chunk->second.end;
         const auto aligned = AlignUp(start, alignment);
         if (aligned < start || aligned > end || end - aligned < needed) continue;
-        RemoveFree(*arena, chunk);
-        arena->chunks.erase(chunk);
-        if (aligned > start) AddFree(*arena, start, aligned);
+        auto freeNode = arena->free.extract(candidate);
         const auto finish = aligned + needed;
-        if (finish < end) AddFree(*arena, finish, end);
-        arena->chunks[aligned] = {finish, true};
+        if (aligned == start) {
+            chunk->second = {finish, true};
+            if (finish < end) {
+                arena->chunks.emplace_hint(std::next(chunk), finish, Chunk{end, false});
+                freeNode.value() = {end - finish, finish};
+                arena->free.insert(std::move(freeNode));
+            }
+        } else {
+            chunk->second = {aligned, false};
+            freeNode.value() = {aligned - start, start};
+            arena->free.insert(std::move(freeNode));
+            const auto placed = arena->chunks.emplace_hint(std::next(chunk), aligned, Chunk{finish, true});
+            if (finish < end) {
+                arena->chunks.emplace_hint(std::next(placed), finish, Chunk{end, false});
+                arena->free.emplace(end - finish, finish);
+            }
+        }
         arena->inUse += needed;
         arena->peakInUse = std::max(arena->peakInUse, arena->inUse);
         return reinterpret_cast<void*>(aligned);
@@ -112,13 +124,25 @@ bool ExpandInPlace(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk
         return false;
     }
     const auto nextEnd = next->second.end;
-    RemoveFree(arena, next);
-    arena.chunks.erase(next);
+    auto freeNode = arena.free.extract({nextEnd - next->first, next->first});
     const auto finish = start + needed;
-    if (finish < nextEnd) AddFree(arena, finish, nextEnd);
+    chunk->second.end = finish;
+    if (finish < nextEnd) {
+        auto chunkNode = arena.chunks.extract(next);
+        chunkNode.key() = finish;
+        chunkNode.mapped() = {nextEnd, false};
+        arena.chunks.insert(std::next(chunk), std::move(chunkNode));
+        if (freeNode) {
+            freeNode.value() = {nextEnd - finish, finish};
+            arena.free.insert(std::move(freeNode));
+        } else {
+            arena.free.emplace(nextEnd - finish, finish);
+        }
+    } else {
+        arena.chunks.erase(next);
+    }
     arena.inUse += needed - capacity;
     arena.peakInUse = std::max(arena.peakInUse, arena.inUse);
-    arena.chunks[start] = {finish, true};
     return true;
 }
 
@@ -126,22 +150,34 @@ void Release(Arena& arena, std::map<std::uintptr_t, Chunk>::iterator chunk) {
     auto start = chunk->first;
     auto end = chunk->second.end;
     arena.inUse -= end - start;
-    if (chunk != arena.chunks.begin()) {
-        const auto previous = std::prev(chunk);
-        if (!previous->second.used) {
-            start = previous->first;
-            RemoveFree(arena, previous);
-            arena.chunks.erase(previous);
-        }
-    }
+    const bool mergePrev = chunk != arena.chunks.begin() && !std::prev(chunk)->second.used;
+    const auto prev = mergePrev ? std::prev(chunk) : chunk;
     const auto next = std::next(chunk);
-    if (next != arena.chunks.end() && !next->second.used) {
+    const bool mergeNext = next != arena.chunks.end() && !next->second.used;
+
+    std::set<std::pair<std::size_t, std::uintptr_t>>::node_type freeNode;
+    if (mergePrev) {
+        start = prev->first;
+        freeNode = arena.free.extract({prev->second.end - start, start});
+    }
+    if (mergeNext) {
         end = next->second.end;
-        RemoveFree(arena, next);
+        auto nextFree = arena.free.extract({end - next->first, next->first});
+        if (!freeNode) freeNode = std::move(nextFree);
         arena.chunks.erase(next);
     }
-    arena.chunks.erase(chunk);
-    AddFree(arena, start, end);
+    if (mergePrev) {
+        prev->second.end = end;
+        arena.chunks.erase(chunk);
+    } else {
+        chunk->second = {end, false};
+    }
+    if (freeNode) {
+        freeNode.value() = {end - start, start};
+        arena.free.insert(std::move(freeNode));
+    } else {
+        arena.free.emplace(end - start, start);
+    }
 }
 
 bool InsideAllocation(const Arena& arena, std::uintptr_t start, std::size_t size) {
@@ -189,13 +225,21 @@ void* APS5_VABI sceLibcMspaceCreate_nid_postfix(const char* name, void* base,
     const auto first = start + ArenaHeaderBytes;
     const auto last = start + (size & ~(Granule - 1));
     AddFree(*arena, first, last);
-    arenas.emplace(start, std::move(arena));
+    const auto insertPos = std::lower_bound(arenas.begin(), arenas.end(), start,
+                                            [](const auto& entry, std::uintptr_t key) { return entry.first < key; });
+    arenas.emplace(insertPos, start, std::move(arena));
     return base;
 }
 
 int APS5_VABI sceLibcMspaceDestroy_nid_postfix(void* handle) {
     std::lock_guard lock(arenaMutex);
-    if (arenas.erase(reinterpret_cast<std::uintptr_t>(handle)) != 0) return 0;
+    const auto target = reinterpret_cast<std::uintptr_t>(handle);
+    const auto it = std::lower_bound(arenas.begin(), arenas.end(), target,
+                                     [](const auto& entry, std::uintptr_t key) { return entry.first < key; });
+    if (it != arenas.end() && it->first == target) {
+        arenas.erase(it);
+        return 0;
+    }
     Error(22);
     return -1;
 }
@@ -309,15 +353,17 @@ int APS5_VABI sceLibcMspaceMallocStatsFast_nid_postfix(void* handle, MallocManag
 
 int APS5_VABI sceLibcMspaceIsHeapEmpty_nid_postfix(void* handle) {
     std::lock_guard lock(arenaMutex);
-    const auto found = arenas.find(reinterpret_cast<std::uintptr_t>(handle));
-    return found != arenas.end() && found->second->inUse == 0 ? 1 : 0;
+    const auto* arena = Find(handle, false);
+    return arena && arena->inUse == 0 ? 1 : 0;
 }
 
 std::size_t APS5_VABI sceLibcMspaceMallocUsableSize_nid_postfix(const void* pointer) {
     if (!pointer) return 0;
     std::lock_guard lock(arenaMutex);
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    for (auto arena = arenas.upper_bound(address); arena != arenas.begin();) {
+    auto arena = std::upper_bound(arenas.begin(), arenas.end(), address,
+                                  [](std::uintptr_t key, const auto& entry) { return key < entry.first; });
+    while (arena != arenas.begin()) {
         --arena;
         if (address >= arena->second->end) continue;
         const auto found = arena->second->chunks.find(address);

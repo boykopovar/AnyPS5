@@ -619,6 +619,11 @@ int Register(const KernelEqueueRef& queue, int kqueueDescriptor, KernelEvent& ch
         if ((change.flags & EV_ADD) == 0) {
             return GUEST_ENOENT;
         }
+        if (File::IsRandomDevice(static_cast<int>(change.ident)) || File::IsNullDevice(static_cast<int>(change.ident))) {
+            change.fflags = 0;
+            change.data = 0;
+            return GUEST_ENODEV;
+        }
         if (!MeasuredProcdescDescriptor(static_cast<int>(change.ident))) {
             NotImplemented_nid_no_patch("kevent: EVFILT_PROCDESC on a kind of descriptor that was not measured");
         }
