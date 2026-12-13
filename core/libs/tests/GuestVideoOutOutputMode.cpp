@@ -106,8 +106,10 @@ int main() {
     Require(sceVideoOutGetResolutionStatus(handle, &modeResolution) == 0);
     Require(modeStatus.refreshRate == 3);
     Require(modeResolution.refreshRate == 3);
-    Require(modeResolution.fullWidth == 1920 && modeResolution.fullHeight == 1080);
     Require(modeStatus.resolution == 1 || modeStatus.resolution == 2);
+    const std::uint32_t modeExpectedWidth = modeStatus.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t modeExpectedHeight = modeStatus.resolution == 2 ? 2160 : 1080;
+    Require(modeResolution.fullWidth == modeExpectedWidth && modeResolution.fullHeight == modeExpectedHeight);
     Require(sceVideoOutConfigureOutput(handle, 1, nullptr, nullptr, 0) == 0);
 
     Require(sceVideoOutClose(handle) == 0);
