@@ -167,6 +167,9 @@ class DiagnosticsTests(unittest.TestCase):
         self.cli("analyze", self.trace, "--full", code=3)
         marker = dict(name="trace buffer full", ph="i", ts=1500, tid=1, args=dict(events_lost=1))
         self.trace.write_bytes(gzip.compress(json.dumps(presents + [marker] * 1500).encode()))
+        result = self.cli("analyze", self.trace, code=7)
+        self.assertEqual(result["artifacts"][0]["quality"]["events_lost"], 1500)
+        self.trace.write_bytes(gzip.compress(json.dumps(presents[:2] + slices + [marker] * 1500).encode()))
         self.cli("analyze", self.trace, code=3)
 
     def test_summary_companions(self):
@@ -178,6 +181,16 @@ class DiagnosticsTests(unittest.TestCase):
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
         result = self.cli("analyze", self.trace)
         self.assertEqual(result["artifacts"][0]["metadata"]["summary"]["trace"], self.trace.name)
+
+        with mock.patch.object(engine.capture, "MAX_TRACE_JSON_BYTES", 32):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                engine.analyze_capture(path, mock.Mock())
+        end = dict(name="present window end", ph="i", ts=50000, tid=2)
+        self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [end]).encode()))
+        result = self.cli("analyze", self.trace, code=7)
+        item = result["artifacts"][0]
+        self.assertIsNone(item["metadata"]["summary"])
+        self.assertEqual(item["frames"]["window_ms"], 50)
 
     def test_incomplete(self):
         marker = {"name": "trace buffer full", "ph": "i", "ts": 1500, "tid": 1, "args": {"events_lost": 8}}
@@ -328,6 +341,38 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                      "pathlib.Path('orphan').touch()", "--cwd", self.folder, "--output", out, *flags, code=6)
         time.sleep(1.2)
         self.assertFalse((self.folder / "orphan").exists())
+
+    def test_gui_completion(self):
+        try:
+            import diagnostics_gui as gui
+        except ImportError as error:
+            self.skipTest(str(error))
+        window = gui.Window.__new__(gui.Window)
+        window.inbox = gui.queue.Queue()
+        window.child = mock.Mock()
+        window.child.communicate.side_effect = OSError("pipe failed")
+        window.collect()
+        result = window.inbox.get_nowait()
+        self.assertEqual(result["status"], "error")
+        self.assertIn("pipe failed", result["errors"])
+        window.child.communicate.side_effect = None
+        window.child.communicate.return_value = (b"[]", b"")
+        window.collect()
+        self.assertEqual(window.inbox.get_nowait()["status"], "error")
+        window.fields = {"Output (new)": mock.Mock()}
+        window.fields["Output (new)"].get.return_value = str(self.folder / "future")
+        window.path = mock.Mock()
+        window.path.get.return_value = str(self.trace)
+        window.status = mock.Mock()
+        with mock.patch.object(gui.webbrowser, "open") as opened:
+            window.open_output()
+            opened.assert_called_once_with(self.folder.as_uri())
+        window.full = mock.Mock()
+        window.full.get.return_value = True
+        window.budget = mock.Mock(return_value=[])
+        window.start = mock.Mock()
+        window.analyze()
+        window.start.assert_called_once_with("analyze", str(self.trace), "--full")
 
     @unittest.skipUnless(os.environ.get("DIAGNOSTICS_GUI_TEST"), "requires a desktop")
     def test_gui(self):

@@ -295,6 +295,10 @@ def trace_data(item, data, options, summary):
     if isinstance(data, dict):
         item["additional"] = {k: v for k, v in data.items() if k != "traceEvents"}
     quality = item["quality"]
+    if summary and trace.window_end is not None and not math.isclose(
+            summary["window"]["ms"] * 1000, trace.window_end, abs_tol=1):
+        quality["warnings"].append("Summary duration disagrees with recorded window end")
+        summary = None
     if trace.losses:
         quality["events_lost"] = sum(x[2] for x in trace.losses)
     if trace.losses or summary and summary.get("trace_dropped"):
@@ -326,7 +330,7 @@ def trace_data(item, data, options, summary):
     import bisect
 
     frames = trace.frames(end)
-    work = len(trace.losses) * len(frames)
+    work = sum(len(frames) + len(trace.slices[tid]) for tid, _, _ in trace.losses if trace.slices.get(tid))
     if work > 2000000:
         raise ValueError("too many frame and loss marker pairs, try a shorter capture")
     ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:limit]
@@ -445,7 +449,7 @@ def analyze_capture(path, options):
                 raise ValueError("expected a regular file")
             if file.suffix == ".jsonl":
                 records = []
-                for record in digest.load_summary_lines(file):
+                for record in digest.load_summary_lines(file, max_bytes=capture.MAX_TRACE_JSON_BYTES):
                     performance.check_finite_json(record)
                     if "interval_start_s" in record or "interval_end_s" in record:
                         digest.validate_interval(record)
@@ -487,7 +491,7 @@ def analyze_capture(path, options):
                         try:
                             if companion.stat().st_size > 4194304:
                                 raise ValueError("oversized companion")
-                            matches = [r for r in digest.load_summary_lines(companion)
+                            matches = [r for r in digest.load_summary_lines(companion, max_bytes=4194304)
                                        if r.get("trace") == file.name and "window" in r]
                             if len(matches) == 1:
                                 performance.check_finite_json(matches[0])

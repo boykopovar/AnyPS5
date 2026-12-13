@@ -323,11 +323,22 @@ def resolve_summary_path(path):
     return resolved
 
 
-def _iter_summary_records(path, label=None):
+def _iter_summary_records(path, label=None, max_bytes=None):
     display = label if label is not None else path
     try:
-        with Path(path).open(encoding="utf-8-sig") as handle:
-            for number, line in enumerate(handle, 1):
+        with (Path(path).open("rb") if max_bytes is not None else Path(path).open(encoding="utf-8-sig")) as handle:
+            remaining = max_bytes
+            number = 0
+            while True:
+                raw = handle.readline(-1 if remaining is None else remaining + 1)
+                if not raw:
+                    break
+                if remaining is not None:
+                    remaining -= len(raw)
+                    if remaining < 0:
+                        raise ValueError(f"{display}: summary exceeds {max_bytes} bytes")
+                number += 1
+                line = raw if remaining is None else raw.decode("utf-8-sig" if number == 1 else "utf-8")
                 if not line.strip():
                     continue
                 try:
@@ -345,8 +356,8 @@ def _iter_summary_records(path, label=None):
         raise ValueError(f"{display}: {error}") from error
 
 
-def load_summary_lines(path, numbered=False, label=None):
-    records = _iter_summary_records(path, label=label)
+def load_summary_lines(path, numbered=False, label=None, max_bytes=None):
+    records = _iter_summary_records(path, label=label, max_bytes=max_bytes)
     return list(records) if numbered else [record for _, record in records]
 
 
@@ -417,8 +428,10 @@ def persistent_peaks(values):
 
 
 def recorded_span(trace, tid, frames, full_at):
+    if not trace.slices.get(tid):
+        return {}
     kept = [frame for frame in frames if frame[2] <= full_at]
-    if not kept or tid not in trace.slices:
+    if not kept:
         return {}
     start, until = frames[0][1], kept[-1][2]
     span_us = until - start
