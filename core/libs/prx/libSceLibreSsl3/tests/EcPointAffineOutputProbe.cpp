@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Api.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -107,6 +109,96 @@ bool Faults(EcGroup* group, EcPoint* point, LibreSsl3Bignum* x, LibreSsl3Bignum*
     return false;
 }
 
+void CheckX509PrintMultiCharRdn() {
+    constexpr int BioControlInfo = 3;
+    const unsigned char oidCommonName[] = {0x55, 0x04, 0x03};
+    const unsigned char oidEmailAddress[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01};
+    const unsigned char oidUserId[] = {0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x01};
+    const unsigned char oidSerialNumber[] = {0x55, 0x04, 0x05};
+    const unsigned char oidSha256WithRsa[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b};
+
+    unsigned char versionBytes[] = {0x02};
+    unsigned char serialBytes[] = {0x01};
+    unsigned char notBeforeBytes[] = "261117200104Z";
+    unsigned char notAfterBytes[] = "361114200104Z";
+    unsigned char commonNameBytes[] = "foo/bar";
+    unsigned char emailBytes[] = "admin@example.com";
+    unsigned char userIdBytes[] = "42";
+    unsigned char serialNumberBytes[] = "99";
+
+    LibreSsl3Asn1String version{1, 2, versionBytes, 0};
+    LibreSsl3Asn1String serial{1, 2, serialBytes, 0};
+    LibreSsl3Asn1String signature{0, 3, nullptr, 0};
+    LibreSsl3Asn1String notBefore{13, 23, notBeforeBytes, 0};
+    LibreSsl3Asn1String notAfter{13, 23, notAfterBytes, 0};
+    LibreSsl3X509Validity validity{&notBefore, &notAfter};
+
+    LibreSslAsn1Object commonNameObject{nullptr, nullptr, 13, sizeof(oidCommonName), oidCommonName, 0};
+    LibreSslAsn1Object emailObject{nullptr, nullptr, 48, sizeof(oidEmailAddress), oidEmailAddress, 0};
+    LibreSslAsn1Object userIdObject{nullptr, nullptr, 458, sizeof(oidUserId), oidUserId, 0};
+    LibreSslAsn1Object serialNumberObject{nullptr, nullptr, 105, sizeof(oidSerialNumber), oidSerialNumber, 0};
+    LibreSslAsn1Object algorithmObject{nullptr, nullptr, 0, sizeof(oidSha256WithRsa), oidSha256WithRsa, 0};
+    LibreSsl3X509Algor algorithm{&algorithmObject, nullptr};
+
+    LibreSsl3Asn1String commonNameValue{7, 12, commonNameBytes, 0};
+    LibreSsl3Asn1String emailValue{17, 22, emailBytes, 0};
+    LibreSsl3Asn1String userIdValue{2, 12, userIdBytes, 0};
+    LibreSsl3Asn1String serialNumberValue{2, 19, serialNumberBytes, 0};
+
+    LibreSslX509NameEntry issuerEntries[1] = {
+        {&commonNameObject, &commonNameValue, 0, 1},
+    };
+    char* issuerPointers[1] = {reinterpret_cast<char*>(&issuerEntries[0])};
+    LibreSslStack issuerStack{1, issuerPointers, 0, 1, nullptr};
+    LibreSslX509Name issuer{&issuerStack, 0, nullptr, nullptr, 0};
+
+    LibreSslX509NameEntry subjectEntries[4] = {
+        {&commonNameObject, &commonNameValue, 0, 1},
+        {&emailObject, &emailValue, 0, 1},
+        {&userIdObject, &userIdValue, 0, 1},
+        {&serialNumberObject, &serialNumberValue, 0, 1},
+    };
+    char* subjectPointers[4] = {
+        reinterpret_cast<char*>(&subjectEntries[0]),
+        reinterpret_cast<char*>(&subjectEntries[1]),
+        reinterpret_cast<char*>(&subjectEntries[2]),
+        reinterpret_cast<char*>(&subjectEntries[3]),
+    };
+    LibreSslStack subjectStack{4, subjectPointers, 0, 4, nullptr};
+    LibreSslX509Name subject{&subjectStack, 0, nullptr, nullptr, 0};
+
+    char* oneline = X509_NAME_oneline_nid_postfix(&subject, nullptr, 0);
+    Require(oneline != nullptr);
+    Require(std::string(oneline) == "/CN=foo/bar/emailAddress=admin@example.com/UID=42/serialNumber=99");
+    free_nid_postfix(oneline);
+
+    LibreSsl3CertificateInfo info{};
+    info.version = &version;
+    info.serialNumber = &serial;
+    info.signature = &algorithm;
+    info.issuer = &issuer;
+    info.validity = &validity;
+    info.subject = &subject;
+
+    LibreSsl3Certificate certificate{};
+    certificate.certInfo = &info;
+    certificate.sigAlg = &algorithm;
+    const LibreSsl3Asn1String* signaturePointer = &signature;
+    std::memcpy(certificate.rest, &signaturePointer, sizeof(signaturePointer));
+
+    LibreSsl::Bio* bio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(bio != nullptr);
+    Require(X509_print_nid_postfix(bio, &certificate) == 1);
+    char* data = nullptr;
+    const std::int64_t length = BIO_ctrl_nid_postfix(bio, BioControlInfo, 0, &data);
+    Require(length > 0 && data != nullptr);
+    const std::string output(data, static_cast<std::size_t>(length));
+    Require(output.find("Subject: CN=foo/bar/emailAddress=admin@example.com, UID=42/serialNumber=99\n") !=
+        std::string::npos);
+    Require(output.find("Serial Number: 1 (0x1)\n") != std::string::npos);
+    BIO_free_nid_postfix(bio);
+}
+
 void Run() {
     EcGroup* group = EC_GROUP_new_by_curve_name_nid_postfix(P256);
     Require(group != nullptr);
@@ -163,6 +255,8 @@ void Run() {
     BN_free_nid_postfix(generatorY);
     EC_POINT_free_nid_postfix(point);
     EC_GROUP_free_nid_postfix(group);
+
+    CheckX509PrintMultiCharRdn();
 }
 
 }
