@@ -17,6 +17,23 @@ class StutterTests(unittest.TestCase):
                           dict(ph="X", tid=1, ts=15000, dur=10000, name="Shader.PrepareArtifact"),
                           dict(ph="X", tid=2, ts=16000, dur=2000, name="Vulkan.GraphicsPipeline.pipeline_create")])
 
+    def test_inputs(self):
+        import gzip
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "trace.json.gz"
+            jobs = Path(directory) / "jobs.json"
+            encoded = gzip.compress(b"[]")
+            for data, records, code in ((encoded, "[]", 0), (encoded, "{}", 2), (encoded[:-8], "[]", 2)):
+                trace.write_bytes(data)
+                jobs.write_text(records, encoding="utf-8")
+                run = subprocess.run([sys.executable, subject.__file__, trace, "--jobs", jobs],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertNotIn("Traceback", run.stderr)
+
     def test_clipping(self):
         result = subject.analyze_stutter(self.trace(), 16)
         self.assertEqual(result["slow_overlap_ms"], 10)

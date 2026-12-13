@@ -116,7 +116,10 @@ def main():
     args = parser.parse_args()
 
     def analyze(path, jobs, report):
-        return analyze_stutter(load_trace(path), args.budget_ms, read_report(jobs) if jobs else [],
+        records = read_report(jobs) if jobs else []
+        if not isinstance(records, list):
+            raise ValueError("expected a JSON array of jobs")
+        return analyze_stutter(load_trace(path), args.budget_ms, records,
                                read_report(report) if report else None)
 
     try:
@@ -128,7 +131,7 @@ def main():
         elif args.compare_jobs or args.compare_report:
             parser.error("comparison inputs require --compare")
         print(json.dumps(result, indent=2))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
+    except (EOFError, OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
         parser.error(str(error))
 
 
