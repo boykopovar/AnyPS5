@@ -475,6 +475,7 @@ std::string ParseWideMoneyField(WideInputIteratorState& first, WideInputIterator
 extern "C" {
 
 GuestLocale::String* APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(GuestLocale::String* result, const GuestLocale::Facet*, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, bool international, GuestLocale::IosBase* stream, std::uint16_t* units) {
+    const ErrnoGuard savedErrno;
     GuestLocale::InputIterator firstIn{};
     GuestLocale::InputIterator lastIn{};
     GuestLocale::IosBase streamCopy{};
@@ -499,10 +500,13 @@ GuestLocale::String* APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11ch
         !CopyOut(last, ToGuestIterator(lastState))) {
         GuestFault_nid_no_patch(__func__);
     }
+    const GuestWriteScope resultWrite(result, sizeof(GuestLocale::String));
+    if (!resultWrite.ok) GuestFault_nid_no_patch(__func__);
     return LibcAssignCString_nid_no_patch(result, digits.c_str());
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, long double* value) {
+    const ErrnoGuard savedErrno;
     GuestLocale::IosBase streamCopy{};
     std::int32_t stateValue = 0;
     if (!CopyIn(stream, streamCopy) || !CopyIn(state, stateValue)) {
@@ -517,26 +521,33 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
     WideInputIteratorState lastState = FromGuestIterator(last);
     std::uint16_t atoms[MoneyAtomCount]{};
     const std::string digits = ParseWideMoneyField(firstState, lastState, international, streamCopy, atoms, __func__);
-    if (AtEnd(firstState, lastState, __func__)) stateValue |= IosEofBit;
+    std::int32_t addedState = 0;
+    if (AtEnd(firstState, lastState, __func__)) addedState |= IosEofBit;
     if (digits.empty()) {
-        stateValue |= IosFailBit;
-        if (!CopyOut(state, stateValue)) GuestFault_nid_no_patch(__func__);
+        addedState |= IosFailBit;
+        std::int32_t currentState = 0;
+        if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
+            GuestFault_nid_no_patch(__func__);
+        }
         return ToGuestIterator(firstState);
     }
-    const ErrnoGuard savedErrno;
     char* end = nullptr;
     int error = 0;
     const long double parsed = _Stoldx_nid_postfix(digits.c_str(), &end, 0, &error);
     if (end == digits.c_str() || error != 0) {
-        stateValue |= IosFailBit;
+        addedState |= IosFailBit;
     } else if (!CopyOut(value, parsed)) {
         GuestFault_nid_no_patch(__func__);
     }
-    if (!CopyOut(state, stateValue)) GuestFault_nid_no_patch(__func__);
+    std::int32_t currentState = 0;
+    if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return ToGuestIterator(firstState);
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(const GuestLocale::Facet*, GuestLocale::InputIterator first, GuestLocale::InputIterator last, bool international, GuestLocale::IosBase* stream, std::int32_t* state, GuestLocale::String* value) {
+    const ErrnoGuard savedErrno;
     GuestLocale::IosBase streamCopy{};
     std::int32_t stateValue = 0;
     GuestLocale::String valueCopy{};
@@ -552,10 +563,14 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
     WideInputIteratorState lastState = FromGuestIterator(last);
     std::uint16_t atoms[MoneyAtomCount]{};
     const std::string digits = ParseWideMoneyField(firstState, lastState, international, streamCopy, atoms, __func__);
-    if (AtEnd(firstState, lastState, __func__)) stateValue |= IosEofBit;
+    std::int32_t addedState = 0;
+    if (AtEnd(firstState, lastState, __func__)) addedState |= IosEofBit;
     if (digits.empty()) {
-        stateValue |= IosFailBit;
-        if (!CopyOut(state, stateValue)) GuestFault_nid_no_patch(__func__);
+        addedState |= IosFailBit;
+        std::int32_t currentState = 0;
+        if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
+            GuestFault_nid_no_patch(__func__);
+        }
         return ToGuestIterator(firstState);
     }
     std::vector<std::uint16_t> mapped(digits.size(), 0);
@@ -563,7 +578,10 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt9money_getIwSt19istreambuf_iteratorIw
     if (digits[0] == '-') mapped[index++] = atoms[MoneyMinusAtom];
     for (; index < digits.size(); ++index) mapped[index] = atoms[static_cast<std::size_t>(digits[index] - '0')];
     _ZNSbIwSt11char_traitsIwESaIwEE6assignEPKwm_nid_postfix(value, mapped.data(), mapped.size());
-    if (!CopyOut(state, stateValue)) GuestFault_nid_no_patch(__func__);
+    std::int32_t currentState = 0;
+    if (!CopyIn(state, currentState) || !CopyOut(state, currentState | addedState)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     return ToGuestIterator(firstState);
 }
 

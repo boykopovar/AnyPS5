@@ -9,3 +9,7 @@
 ## remove [_ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe]
 
 ## remove [_ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw]
+
+## change [money_get<char> and money_get<wchar_t> get, money_put<char> and money_put<wchar_t> put]
+
+- [money_get<char> and money_get<wchar_t> get, money_put<char> and money_put<wchar_t> put](../../../core/libs/prx/libSceLibcInternal/MoneyGetPut.cpp) (libSceLibcInternal): the console's `libSceLibcInternal.sprx` was not read and no title was seen calling these 8 exports. Each returns the `do_get` or `do_put` of its value type through the facet's vtable, `long double` at 0x20 and string at 0x28 as in [microsoft/STL xlocmon](https://github.com/microsoft/STL/blob/219514876ea86491de191ceaa88632616bbc0f19/stl/inc/xlocmon#L363-L697) and the standard, and passes the `istreambuf_iterator` arguments as an opaque 16-byte value. Only `money_get<wchar_t>` implements the `do_get` members; narrow `money_get<char>` and both `money_put` facets remain unimplemented, so those reach only a facet the title provides.

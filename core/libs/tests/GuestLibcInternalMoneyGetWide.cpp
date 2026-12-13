@@ -50,6 +50,16 @@ bool Throws(Function function) {
     return false;
 }
 
+template<typename Function>
+bool ThrowsGuestFault(Function function) {
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    return false;
+}
+
 void* APS5_VABI TestAllocate(std::size_t size) { return std::malloc(size); }
 void APS5_VABI TestFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI TestCalloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
@@ -430,24 +440,24 @@ void CheckGuardedGuestPointers() {
 
     errno = 71;
 
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(nullptr, &facet, &first, &last, false, &stream, units); }), "_Getmfld faults on null result");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(reinterpret_cast<GuestLocale::String*>(pages.ReadOnly()), &facet, &first, &last, false, &stream, units); }), "_Getmfld faults on read-only result");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, reinterpret_cast<GuestLocale::InputIterator*>(pages.Guard()), &last, false, &stream, units); }), "_Getmfld faults on guard first");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, reinterpret_cast<GuestLocale::InputIterator*>(pages.ReadOnly()), false, &stream, units); }), "_Getmfld faults on read-only last");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, &last, false, reinterpret_cast<GuestLocale::IosBase*>(pages.Guard()), units); }), "_Getmfld faults on guard stream");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, &last, false, &stream, reinterpret_cast<std::uint16_t*>(pages.ReadOnly())); }), "_Getmfld faults on read-only units");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(nullptr, &facet, &first, &last, false, &stream, units); }), "_Getmfld faults on null result");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(reinterpret_cast<GuestLocale::String*>(pages.ReadOnly()), &facet, &first, &last, false, &stream, units); }), "_Getmfld faults on read-only result");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, reinterpret_cast<GuestLocale::InputIterator*>(pages.Guard()), &last, false, &stream, units); }), "_Getmfld faults on guard first");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, reinterpret_cast<GuestLocale::InputIterator*>(pages.ReadOnly()), false, &stream, units); }), "_Getmfld faults on read-only last");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, &last, false, reinterpret_cast<GuestLocale::IosBase*>(pages.Guard()), units); }), "_Getmfld faults on guard stream");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE8_GetmfldERS3_S5_bRSt8ios_basePw_nid_postfix(&outStr, &facet, &first, &last, false, &stream, reinterpret_cast<std::uint16_t*>(pages.ReadOnly())); }), "_Getmfld faults on read-only units");
 
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, nullptr, &state, &ldVal); }), "do_get(long double) faults on null stream");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &stream, reinterpret_cast<std::int32_t*>(pages.ReadOnly()), &ldVal); }), "do_get(long double) faults on read-only state");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &stream, &state, reinterpret_cast<long double*>(pages.ReadOnly())); }), "do_get(long double) faults on read-only value");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, nullptr, &state, &ldVal); }), "do_get(long double) faults on null stream");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &stream, reinterpret_cast<std::int32_t*>(pages.ReadOnly()), &ldVal); }), "do_get(long double) faults on read-only state");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &stream, &state, reinterpret_cast<long double*>(pages.ReadOnly())); }), "do_get(long double) faults on read-only value");
 
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(&facet, first, last, false, &stream, nullptr, &outStr); }), "do_get(wstring) faults on null state");
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(&facet, first, last, false, &stream, &state, reinterpret_cast<GuestLocale::String*>(pages.ReadOnly())); }), "do_get(wstring) faults on read-only value");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(&facet, first, last, false, &stream, nullptr, &outStr); }), "do_get(wstring) faults on null state");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSbIwS2_SaIwEE_nid_postfix(&facet, first, last, false, &stream, &state, reinterpret_cast<GuestLocale::String*>(pages.ReadOnly())); }), "do_get(wstring) faults on read-only value");
 
     WideInputStreambufVtable nonExecSbVtable{{}, reinterpret_cast<int (APS5_VABI*)(GuestLocale::Streambuf*)>(pages.ReadOnly()), WideTestUflow};
     WideTestStreambuf nonExecSb{};
     nonExecSb.buffer.vtable = reinterpret_cast<const GuestLocale::StreambufVtable*>(&nonExecSbVtable);
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, MakeWideIter(&nonExecSb.buffer), last, false, &stream, &state, &ldVal); }), "do_get faults on non-executable underflow callback");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, MakeWideIter(&nonExecSb.buffer), last, false, &stream, &state, &ldVal); }), "do_get faults on non-executable underflow callback");
 
     const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
     if (_ZNSt5ctypeIwE2idE_nid_postfix == 0) _ZNSt5ctypeIwE2idE_nid_postfix = 1;
@@ -462,7 +472,7 @@ void CheckGuardedGuestPointers() {
     GuestLocale::Implementation* badImplPtr = &badImpl;
     GuestLocale::IosBase badStream{};
     badStream.locale = &badImplPtr;
-    Require(Throws([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &badStream, &state, &ldVal); }), "do_get faults on non-executable ctype widen callback");
+    Require(ThrowsGuestFault([&] { _ZNKSt9money_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix(&facet, first, last, false, &badStream, &state, &ldVal); }), "do_get faults on non-executable ctype widen callback");
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 
     Require(errno == 71, "guarded pointer checks preserve errno");
