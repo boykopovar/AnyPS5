@@ -1,0 +1,5 @@
+# libSceNpWebApi2
+
+## change [sceNpWebApi2CreateMultipartRequest and sceNpWebApi2SendMultipartRequest]
+
+- [sceNpWebApi2CreateMultipartRequest and sceNpWebApi2SendMultipartRequest](../../../core/libs/prx/libSceNpWebApi2/Export.cpp) (libSceNpWebApi2) - signatures and checks follow [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/e0845a12dc05f2fde85e7b203c76de03f93a585d/src/core/libraries/np/np_web_api2/np_web_api2.cpp#L52-L72) and [its multipart sender](https://github.com/shadps4-emu/shadPS4/blob/e0845a12dc05f2fde85e7b203c76de03f93a585d/src/core/libraries/np/np_web_api2/np_web_api2.cpp#L388-L399): a null API group, path or method, a part index below 1, a null part or an empty part returns `SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT`. Both now validate tracked library context, user context, and request handles, and `sceNpWebApi2SendMultipartRequest` rejects non-multipart requests and `part_index` exceeding added parts, while offline sends (`sceNpWebApi2SendRequest` and `sceNpWebApi2SendMultipartRequest`) still return `SCE_NP_WEBAPI2_ERROR_UNAVAILABLE`. Not measured on a PS5

@@ -476,10 +476,13 @@ int APS5_VABI sceNpWebApi2ReadData(int64_t request_id, void* data, size_t size) 
 }
 
 int APS5_VABI sceNpWebApi2SendRequest(int64_t request_id, const void* data, size_t data_size, NpWebApi2ResponseInformationOption* response_info_option) {
-    (void)request_id;
-    (void)data;
-    (void)data_size;
     (void)response_info_option;
+    if (data_size != 0 && !data) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(g_stateMutex);
+    RequestState* request = nullptr;
+    const int lookupError = FindRequestLocked(request_id, request);
+    if (lookupError != 0) return lookupError;
+    (void)request;
     return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
 }
 
@@ -613,9 +616,14 @@ int APS5_VABI sceNpWebApi2IntPushEventCreateDestPs4CtxIndFilter() {
 }
 
 int APS5_VABI sceNpWebApi2SendMultipartRequest(int64_t request_id, int part_index, void* data, uint64_t data_size, void* resp_info_option) {
-    (void)request_id;
     (void)resp_info_option;
     if (part_index <= 0 || !data || data_size == 0) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
+    std::lock_guard lock(g_stateMutex);
+    RequestState* request = nullptr;
+    const int lookupError = FindRequestLocked(request_id, request);
+    if (lookupError != 0) return lookupError;
+    if (!request->isMultipart) return SCE_NP_WEBAPI2_ERROR_NOT_MULTIPART_REQUEST;
+    if (static_cast<std::size_t>(part_index) > request->parts.size()) return SCE_NP_WEBAPI2_ERROR_INVALID_ARGUMENT;
     return SCE_NP_WEBAPI2_ERROR_UNAVAILABLE;
 }
 

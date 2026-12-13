@@ -170,6 +170,9 @@ int main() {
     Require(sceNpWebApi2SendMultipartRequest(multipart, 1, nullptr, sizeof(part), nullptr) == invalidArgument);
     Require(sceNpWebApi2SendMultipartRequest(multipart, 1, part, 0, nullptr) == invalidArgument);
     Require(sceNpWebApi2SendMultipartRequest(multipart, 1, part, sizeof(part), nullptr) == unavailable);
+    Require(sceNpWebApi2SendMultipartRequest(multipart, 3, part, sizeof(part), nullptr) == unavailable);
+    Require(sceNpWebApi2SendMultipartRequest(multipart, 4, part, sizeof(part), nullptr) == invalidArgument);
+    Require(sceNpWebApi2SendMultipartRequest(nextMultipart, 1, part, sizeof(part), nullptr) == invalidArgument);
     Require(sceNpWebApi2DeleteRequest(multipart) == 0 && sceNpWebApi2DeleteRequest(nextMultipart) == 0);
     for (const int created : {internal, internal2, presence}) {
         Require(sceNpWebApi2Terminate(created) == 0);
@@ -288,6 +291,8 @@ int main() {
         Require(sceNpWebApi2DeleteRequest(badLibReq) == invalidContext);
         Require(sceNpWebApi2AddMultipartPart(badLibReq, partParameter, &multipartIndex) == invalidContext);
         Require(sceNpWebApi2SetMultipartContentType(badLibReq, "multipart/form-data", "boundary") == invalidContext);
+        Require(sceNpWebApi2SendRequest(badLibReq, part, sizeof(part), nullptr) == invalidContext);
+        Require(sceNpWebApi2SendMultipartRequest(badLibReq, 1, part, sizeof(part), nullptr) == invalidContext);
     }
     Require(sceNpWebApi2AbortRequest(missingUserRequest) == userContextNotFound);
     Require(sceNpWebApi2AddHttpRequestHeader(missingUserRequest, "Accept", "*/*") == userContextNotFound);
@@ -296,11 +301,15 @@ int main() {
     Require(sceNpWebApi2DeleteRequest(missingUserRequest) == userContextNotFound);
     Require(sceNpWebApi2AddMultipartPart(missingUserRequest, partParameter, &multipartIndex) == userContextNotFound);
     Require(sceNpWebApi2SetMultipartContentType(missingUserRequest, "multipart/form-data", "boundary") == userContextNotFound);
+    Require(sceNpWebApi2SendRequest(missingUserRequest, part, sizeof(part), nullptr) == userContextNotFound);
+    Require(sceNpWebApi2SendMultipartRequest(missingUserRequest, 1, part, sizeof(part), nullptr) == userContextNotFound);
     Require(sceNpWebApi2AbortRequest(missingSameUserRequest) == requestNotFound);
     Require(sceNpWebApi2AddHttpRequestHeader(missingSameUserRequest, "Accept", "*/*") == requestNotFound);
     Require(sceNpWebApi2AddWebTraceTag(missingSameUserRequest, "trace-tag-2") == requestNotFound);
     Require(sceNpWebApi2SetRequestTimeout(missingSameUserRequest, 5) == requestNotFound);
     Require(sceNpWebApi2DeleteRequest(missingSameUserRequest) == requestNotFound);
+    Require(sceNpWebApi2SendRequest(missingSameUserRequest, part, sizeof(part), nullptr) == requestNotFound);
+    Require(sceNpWebApi2SendMultipartRequest(missingSameUserRequest, 1, part, sizeof(part), nullptr) == requestNotFound);
 
     Require(sceNpWebApi2AddHttpRequestHeader(-1, nullptr, "*/*") == invalidArgument);
     Require(sceNpWebApi2AddHttpRequestHeader(-1, "Accept", nullptr) == invalidArgument);
@@ -322,6 +331,9 @@ int main() {
     Require(sceNpWebApi2AddMultipartPart(realRequest, partParameter, &nonMultipartIndex) == notMultipartRequest);
     Require(nonMultipartIndex == 0x5a5a5a5a);
     Require(sceNpWebApi2SetMultipartContentType(realRequest, "multipart/form-data", "boundary") == notMultipartRequest);
+    Require(sceNpWebApi2SendRequest(realRequest, nullptr, 4, nullptr) == invalidArgument);
+    Require(sceNpWebApi2SendRequest(realRequest, part, sizeof(part), nullptr) == unavailable);
+    Require(sceNpWebApi2SendMultipartRequest(realRequest, 1, part, sizeof(part), nullptr) == notMultipartRequest);
 
     const int doomedUser = sceNpWebApi2CreateUserContext(probeLibrary, 3);
     std::int64_t doomedRequest = 0;
@@ -332,6 +344,8 @@ int main() {
     Require(sceNpWebApi2AddHttpRequestHeader(doomedRequest, "Accept", "*/*") == userContextNotFound);
     Require(sceNpWebApi2AddWebTraceTag(doomedRequest, "trace-tag-2") == userContextNotFound);
     Require(sceNpWebApi2DeleteRequest(doomedRequest) == userContextNotFound);
+    Require(sceNpWebApi2SendRequest(doomedRequest, part, sizeof(part), nullptr) == userContextNotFound);
+    Require(sceNpWebApi2SendMultipartRequest(doomedRequest, 1, part, sizeof(part), nullptr) == userContextNotFound);
 
     char headerValue[8];
     std::memset(headerValue, 0xb7, sizeof(headerValue));
