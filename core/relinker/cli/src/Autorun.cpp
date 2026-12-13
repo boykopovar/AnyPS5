@@ -66,6 +66,7 @@ int Autorun(const std::string& absPath, bool toWindows) {
     exitCode = rawCode;
     std::cout << "\nExit code: " << rawCode << '\n';
 #else
+    std::string file = absPath;
     struct sigaction ignore{};
     ignore.sa_handler = SIG_IGN;
     sigemptyset(&ignore.sa_mask);
@@ -82,7 +83,6 @@ int Autorun(const std::string& absPath, bool toWindows) {
     const bool attributesInitialized = runError == 0;
     if (runError == 0) runError = posix_spawnattr_setsigdefault(&attributes, &defaults);
     if (runError == 0) runError = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETSIGDEF);
-    std::string file = absPath;
     char* arguments[] = {file.data(), nullptr};
     pid_t child = 0;
     if (runError == 0) runError = posix_spawn(&child, file.c_str(), nullptr, &attributes, arguments, environ);

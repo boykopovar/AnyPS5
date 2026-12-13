@@ -12,12 +12,33 @@
 #include <io/NativePath.hpp>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
+#endif
+
+#ifndef _WIN32
+namespace {
+
+bool failNextAllocation = false;
+
+}
+
+void* operator new(std::size_t size) {
+    if (failNextAllocation) {
+        failNextAllocation = false;
+        throw std::bad_alloc();
+    }
+    if (void* memory = std::malloc(size == 0 ? 1 : size)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 #endif
 
 namespace {
@@ -261,6 +282,21 @@ int main(int, char* argv[]) {
                     const auto restoredQuit = std::signal(SIGQUIT, SIG_DFL);
                     if (code != 42 || restoredInterrupt != interrupt || restoredQuit != quit)
                         throw std::runtime_error("Autorun changed inherited or parent signal dispositions");
+                    const auto argument = dispositions.string();
+                    if (std::signal(SIGINT, interrupt) == SIG_ERR || std::signal(SIGQUIT, quit) == SIG_ERR)
+                        throw std::runtime_error("Cannot set the autorun allocation failure signal dispositions");
+                    bool allocationFailed = false;
+                    failNextAllocation = true;
+                    try {
+                        Cli::Autorun(argument, true);
+                    } catch (const std::bad_alloc&) {
+                        allocationFailed = true;
+                    }
+                    failNextAllocation = false;
+                    const auto failureInterrupt = std::signal(SIGINT, SIG_DFL);
+                    const auto failureQuit = std::signal(SIGQUIT, SIG_DFL);
+                    if (!allocationFailed || failureInterrupt != interrupt || failureQuit != quit)
+                        throw std::runtime_error("Autorun changed signal dispositions after an allocation failure");
                 }
             }
         } catch (...) {
