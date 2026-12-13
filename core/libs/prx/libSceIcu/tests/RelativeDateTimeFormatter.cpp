@@ -29,6 +29,30 @@ constexpr std::int32_t MissingResource = 2;
 constexpr std::int32_t CapitalizationNone = 256;
 constexpr std::int32_t CapitalizationBeginningOfSentence = 258;
 
+template<typename TAction>
+void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    IcuRecoveredTest::Require(faulted && NotImplementedCalls_nid_no_patch() == notImplemented, location);
+}
+
+template<typename TAction>
+void RequireInvalidHandle(TAction action, std::source_location location = std::source_location::current()) {
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool rejected = false;
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    IcuRecoveredTest::Require(rejected && NotImplementedCalls_nid_no_patch() == notImplemented, location);
+}
+
 }
 
 namespace UreldatefmtClose {
@@ -44,13 +68,7 @@ void Run() {
     alignas(8) std::array<std::uint8_t, 64> storage;
     storage.fill(0xa5);
     auto* foreign = reinterpret_cast<URelativeDateTimeFormatter*>(storage.data());
-    bool threw = false;
-    try {
-        ureldatefmt_close_nid_postfix(foreign);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw, "foreign handle throws runtime_error");
+    RequireInvalidHandle([&] { ureldatefmt_close_nid_postfix(foreign); });
     for (const auto byte : storage) {
         Require(byte == 0xa5, "foreign handle memory is untouched");
     }
@@ -66,7 +84,6 @@ namespace UreldatefmtFormat {
 
 using IcuRecoveredTest::Filler;
 using IcuRecoveredTest::Require;
-using IcuRecoveredTest::RequireThrows;
 using IcuRecoveredTest::Unchanged;
 
 static_assert(std::is_same_v<decltype(&ureldatefmt_format_nid_postfix), std::int32_t (APS5_VABI*)(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t*, std::int32_t, std::int32_t*)>);
@@ -83,7 +100,7 @@ void Run() {
         Require(status == incoming);
     }
     Require(Unchanged(storage));
-    RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, 0.0, 0, destination, 8, nullptr); });
+    RequireFault([&] { ureldatefmt_format_nid_postfix(foreign, 0.0, 0, destination, 8, nullptr); });
 
     std::int32_t status = 0;
     Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, nullptr, 4, &status) == 0 && status == IllegalArgument);
@@ -91,7 +108,10 @@ void Run() {
     Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, destination, -1, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, -1.0, 4, destination, 8, &status); });
+    RequireInvalidHandle([&] { ureldatefmt_format_nid_postfix(foreign, -1.0, 4, destination, 8, &status); });
+    Require(status == 0 && Unchanged(storage));
+    RequireFault([&] { ureldatefmt_format_nid_postfix(nullptr, -1.0, 4, destination, 8, &status); });
+    Require(status == 0 && Unchanged(storage));
 }
 
 }
@@ -181,8 +201,8 @@ void Run() {
     auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
     char16_t buffer[2] = {u'a', u'b'};
 
-    rejectsRuntime([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, badStatus); });
-    rejectsRuntime([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, roZero); });
+    RequireFault([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, badStatus); });
+    RequireFault([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, roZero); });
     IcuRecoveredTest::Require(ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, buffer, 2, roFailing) == 0);
 
     rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, badStatus); });
@@ -205,7 +225,6 @@ void Run() {
 namespace UreldatefmtFormatNumeric {
 
 using IcuRecoveredTest::Require;
-using IcuRecoveredTest::RequireThrows;
 
 static_assert(std::is_same_v<decltype(&ureldatefmt_formatNumeric_nid_postfix),
                              std::int32_t (APS5_VABI*)(const URelativeDateTimeFormatter*, double, std::int32_t, char16_t*, std::int32_t, std::int32_t*)>);
@@ -216,9 +235,15 @@ void Run() {
     Require(ureldatefmt_formatNumeric_nid_postfix(nullptr, 1.0, 4, nullptr, 4, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, -1.0, 4, buf, 64, &status); });
+    RequireFault([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, -1.0, 4, buf, 64, &status); });
+    Require(status == 0);
 
-    RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, 2.0, 7, buf, 8, nullptr); });
+    const auto storage = IcuRecoveredTest::Filler();
+    const auto foreign = reinterpret_cast<const URelativeDateTimeFormatter*>(storage.data());
+    RequireInvalidHandle([&] { ureldatefmt_formatNumeric_nid_postfix(foreign, -1.0, 4, buf, 64, &status); });
+    Require(status == 0 && IcuRecoveredTest::Unchanged(storage));
+
+    RequireFault([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, 2.0, 7, buf, 8, nullptr); });
 }
 
 }

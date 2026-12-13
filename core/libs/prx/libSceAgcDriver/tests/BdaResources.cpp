@@ -1550,6 +1550,7 @@ void importEvictionFramesTests(const Context& context) {
     constexpr std::size_t bytes = 65536;
     auto importing = context;
     importing.hostImportAlignment = bytes;
+    auto* region = static_cast<std::uint8_t*>(::operator new(5 * bytes, std::align_val_t{bytes}));
     std::array<void*, 3> blocks{};
     std::array<std::uintptr_t, 3> at{};
     const auto change = [&](void* block, bool add) {
@@ -1559,7 +1560,7 @@ void importEvictionFramesTests(const Context& context) {
         GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
     };
     for (std::size_t index = 0; index < blocks.size(); ++index) {
-        blocks[index] = ::operator new(bytes, std::align_val_t{bytes});
+        blocks[index] = region + 2 * index * bytes;
         at[index] = reinterpret_cast<std::uintptr_t>(blocks[index]);
         change(blocks[index], true);
     }
@@ -1590,7 +1591,7 @@ void importEvictionFramesTests(const Context& context) {
     Require(use(1) == serials[1] && use(2) != 0 && !HostImportCovers(importing, at[0], 16), "an import unused for two frames was not evicted for a range over the budget");
     SetHostImportBudget(0);
     for (auto* block : blocks) change(block, false);
-    for (auto* block : blocks) ::operator delete(block, std::align_val_t{bytes});
+    ::operator delete(region, std::align_val_t{bytes});
 }
 
 void importRequesterTests(const Context& context, const BdaTestAccess& access) {

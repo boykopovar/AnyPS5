@@ -815,17 +815,15 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         case 7: guestSignal = 10; break;
         case 10: guestSignal = 30; break;
         case 12: guestSignal = 31; break;
+        case 16: guestSignal = 10; break;
         case 17: guestSignal = 20; break;
         case 18: guestSignal = 19; break;
         case 19: guestSignal = 17; break;
         case 20: guestSignal = 18; break;
         case 23: guestSignal = 16; break;
         case 29: guestSignal = 23; break;
+        case 30: guestSignal = 65; break;
         case 31: guestSignal = 12; break;
-        case 16:
-        case 30:
-            NotImplemented_nid_no_patch("waitpid: a child stopped or died with a signal without a guest equivalent");
-            return -1;
         default: break;
         }
 #endif
