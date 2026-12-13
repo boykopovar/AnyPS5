@@ -14,12 +14,7 @@ static constexpr int NEVER_OPENED_HANDLE = 2;
 static void Require(bool value) { if (!value) std::abort(); }
 
 static bool RejectsHandle(int handle) {
-    try {
-        sceVideoOutAllowOutputResolutionWqhdDetection(handle);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+    return sceVideoOutAllowOutputResolutionWqhdDetection(handle) == static_cast<int>(0x8029000Bu);
 }
 
 static bool SameStatus(const VideoOutOutputStatus& a, const VideoOutOutputStatus& b) {

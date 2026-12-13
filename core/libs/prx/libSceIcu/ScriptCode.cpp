@@ -10,6 +10,8 @@
 #include "prx/libSceIcu/ScriptCode.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "charstr.h"
+#include "ulocimp.h"
 #include "unicode/uchar.h"
 #include "unicode/uloc.h"
 #include "unicode/uscript.h"
@@ -172,12 +174,21 @@ std::int32_t APS5_VABI uscript_getCode_nid_postfix(const char* nameOrAbbrOrLocal
         std::string name;
         if (!CopyInCString(nameOrAbbrOrLocale, name))
             throw std::invalid_argument("uscript_getCode: unreadable name or locale");
-        if (!std::strchr(name.c_str(), '-') && !std::strchr(name.c_str(), '_')) {
+        const bool triedCode = !std::strchr(name.c_str(), '-') && !std::strchr(name.c_str(), '_');
+        if (triedCode) {
             const auto code = Icu68ScriptForName(name.c_str());
             if (code != USCRIPT_INVALID_CODE) found = Codes({code});
         }
         if (found.length == 0) found = CodesFromLocale(name.c_str());
-        if (found.length == 0) NotImplemented_nid_no_patch(__func__);
+        if (found.length == 0) {
+            UErrorCode likelyStatus = U_ZERO_ERROR;
+            const icu::CharString likely = ulocimp_addLikelySubtags(name.c_str(), likelyStatus);
+            if (U_SUCCESS(likelyStatus) && likelyStatus != U_STRING_NOT_TERMINATED_WARNING) found = CodesFromLocale(likely.data());
+        }
+        if (found.length == 0 && !triedCode) {
+            const auto code = Icu68ScriptForName(name.c_str());
+            if (code != USCRIPT_INVALID_CODE) found = Codes({code});
+        }
         if (found.length > capacity) {
             status = U_BUFFER_OVERFLOW_ERROR;
         } else if (!CopyOutBytes(fillIn, found.codes.data(), static_cast<std::size_t>(found.length) * sizeof(found.codes[0]))) {
