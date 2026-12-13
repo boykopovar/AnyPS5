@@ -707,13 +707,20 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
 }
 
 FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) {
-    if (!filename || !mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
+    if (!mode) throw std::runtime_error(std::string(__func__) + ": " + FOPEN_MSG_NULL_ARG);
     [[maybe_unused]] const int callerErrno = errno;
     const auto parsed = ParseFileMode(mode);
     if (!parsed) {
         errno = EINVAL;
         return nullptr;
     }
+    if (!filename) return nullptr;
+    std::string guestName;
+    if (const int error = CopyGuestPath_nid_no_patch(filename, guestName)) {
+        errno = error;
+        return nullptr;
+    }
+    filename = guestName.c_str();
     if (IsRandomDevicePath(filename)) {
         if (parsed->writes) throw std::runtime_error(std::string(__func__) + ": writing to " + filename + " is not implemented");
         std::unique_ptr<std::FILE, int (*)(std::FILE*)> device(OpenNullDevice(), std::fclose);
