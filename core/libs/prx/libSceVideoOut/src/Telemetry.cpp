@@ -200,6 +200,13 @@ void Writer::EmitPresent(std::uint64_t frame, double fps) {
     emit(head(steadyNanos(), "present") + text, false);
 }
 
+void Writer::EmitDisplayExtents(std::uint64_t frame, PresentExtent scanout, PresentExtent output) {
+    char text[160];
+    std::snprintf(text, sizeof(text), ",\"n\":%llu,\"scanout_width\":%u,\"scanout_height\":%u,\"output_width\":%u,\"output_height\":%u}\n",
+        static_cast<unsigned long long>(frame), scanout.width, scanout.height, output.width, output.height);
+    emit(head(steadyNanos(), "display_extents") + text, false);
+}
+
 void Writer::EmitCompletedFlip(std::uint64_t generation, std::uint64_t sequence, std::uint64_t processTimeUs) {
     if (!flipTiming) return;
     auto selected = flipGeneration.load(std::memory_order_relaxed);

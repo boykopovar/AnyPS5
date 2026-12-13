@@ -61,13 +61,17 @@ bool Present(const MsgDialog::ParsedParam& parsed) {
     return ModalDialogOpen_nid_postfix(request);
 }
 
+void PollPresented() {
+    std::size_t chosen = 0;
+    const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
+    if (state == ModalDialogState::Answered) g_buttonId = MsgDialog::ButtonIdOf(chosen);
+    if (state != ModalDialogState::Showing) g_status = kStatusFinished;
+}
+
 int Poll() {
     std::lock_guard g(g_lock);
     if (g_status == kStatusRunning && g_presented) {
-        std::size_t chosen = 0;
-        const ModalDialogState state = ModalDialogPoll_nid_postfix(chosen, ModalDialogOwnerMsgDialog);
-        if (state == ModalDialogState::Answered) g_buttonId = MsgDialog::ButtonIdOf(chosen);
-        if (state != ModalDialogState::Showing) g_status = kStatusFinished;
+        PollPresented();
     } else if (g_status == kStatusRunning) {
         bool done = false;
         if (g_mode == kModeProgressBar) {
@@ -141,6 +145,7 @@ int APS5_VABI sceMsgDialogUpdateStatus(void) {
 }
 int APS5_VABI sceMsgDialogClose(void) {
  std::lock_guard g(g_lock);
+ if (g_status == kStatusRunning && g_presented) PollPresented();
  if (g_status != kStatusRunning) return kErrNotRunning;
  if (g_presented) ModalDialogClose_nid_postfix(ModalDialogOwnerMsgDialog);
  g_status = kStatusFinished;

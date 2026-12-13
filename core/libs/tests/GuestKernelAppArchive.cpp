@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <limits>
 #include <mutex>
@@ -86,6 +87,7 @@ constexpr std::uint16_t RegularType = 0100000;
 constexpr std::uint16_t DirectoryType = 0040000;
 constexpr int DuplicateFrom = 0;
 constexpr std::uint64_t ReadableRequest = 0x4004667f;
+constexpr std::uint64_t NonblockingRequest = 0x8004667e;
 
 void Archive(const std::filesystem::path& root) {
     std::map<std::string, std::vector<char>> files{
@@ -254,12 +256,13 @@ void Directories() {
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFchmod(fd, 0600) == SCE_KERNEL_ERROR_EISDIR);
     Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EISDIR);
-    Check(flock_nid_postfix(fd, 1) == -1);
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     KernelLock recordLock{};
     Check(fcntl_nid_postfix(fd, 12, &recordLock) == -1);
     Check(_fstatfs_nid_postfix(fd, nullptr) == -1);
     int available = 0;
     Check(ioctl_nid_postfix(fd, ReadableRequest, &available) == -1);
+    Check(ioctl_nid_postfix(fd, NonblockingRequest, reinterpret_cast<void*>(std::uintptr_t{0x10})) == -1 && *__error_nid_postfix() == 14);
     Check(mmap_nid_postfix(nullptr, 4096, 1, 1, fd, 0) == reinterpret_cast<void*>(static_cast<std::uintptr_t>(-1)));
     std::array<char, 12> first{};
     Check(sceKernelGetdents(fd, first.data(), 1) == SCE_KERNEL_ERROR_EINVAL);
@@ -423,8 +426,32 @@ void Status() {
 void Refusals() {
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_EROFS);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == SCE_KERNEL_ERROR_EROFS);
+    for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+        const int flags = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock;
+        Check(sceKernelOpen("/app0/Data/Small.txt", flags, 0) == SCE_KERNEL_ERROR_EROFS);
+        Check(sceKernelOpen("/app0/Data", flags, 0) == SCE_KERNEL_ERROR_EISDIR);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EEXIST);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/Small.txt", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/New", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/New/", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/Small.txt/New", 0777) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data/Missing/New", 0777) == SCE_KERNEL_ERROR_ENOENT);
+    Check(mkdir_nid_postfix("/app0/Data", 0777) == -1 && *__error_nid_postfix() == 17);
+    Check(mkdir_nid_postfix("/app0/Data/New", 0777) == -1 && *__error_nid_postfix() == 30);
+    Check(mkdir_nid_postfix("/app0/Data/Small.txt/New", 0777) == -1 && *__error_nid_postfix() == 20);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Data/Small.txt/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0666) == SCE_KERNEL_ERROR_ENOTDIR);
+    const int existing = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0666);
+    Check(existing >= 0 && sceKernelClose(existing) == 0);
+    FileStat created{};
+    Check(sceKernelStat("/app0/Data/New", &created) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/app0/Data/New.txt", &created) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelOpen("/app0/Data/Missing.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(directory >= 0 && sceKernelClose(directory) == 0);
@@ -434,13 +461,18 @@ void Refusals() {
     const int fd = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
     Check(fd >= 0);
     Check(NotImplemented([fd] { (void)fdopen_nid_postfix(fd, "r"); }));
-    Check(NotImplemented([fd] { (void)flock_nid_postfix(fd, 1); }));
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     Check(NotImplemented([fd] { alignas(8) char statfs[512]; (void)_fstatfs_nid_postfix(fd, reinterpret_cast<KernelStatfs*>(statfs)); }));
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFtruncate(fd, 0) == SCE_KERNEL_ERROR_EINVAL);
-    Check(NotImplemented([fd] { (void)sceKernelFsync(fd); }));
-    Check(NotImplemented([fd] { (void)sceKernelFdatasync(fd); }));
+    Check(sceKernelFsync(fd) == 0 && sceKernelFdatasync(fd) == 0);
+    Check(fsync_nid_postfix(fd) == 0 && fdatasync_nid_postfix(fd) == 0);
+    FileStream* const stream = fopen_nid_postfix("/app0/Data/Small.txt", "r");
+    Check(stream != nullptr);
+    const int streamed = fileno_nid_postfix(stream);
+    Check(sceKernelFsync(streamed) == 0 && sceKernelFdatasync(streamed) == 0);
+    Check(fclose_nid_postfix(stream) == 0);
     char entries[512];
     std::int64_t base = -1;
     Check(sceKernelGetdents(fd, entries, sizeof(entries)) == SCE_KERNEL_ERROR_EINVAL);
@@ -453,6 +485,40 @@ void Refusals() {
     FileStat status{};
     Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3);
     Check(sceKernelClose(fd) == 0);
+}
+
+void Locks() {
+    constexpr int sharedNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    constexpr int exclusiveNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK;
+    for (const char* path : {"/app0/Data/Small.txt", "/app0/Data"}) {
+        const int holder = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK, 0);
+        Check(holder >= 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(open_nid_postfix(path, exclusiveNonblocking, 0) == -1 && *__error_nid_postfix() == 35);
+        const int plain = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+        Check(plain >= 0 && flock_nid_postfix(plain, 1 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(plain, 0) == -1 && *__error_nid_postfix() == 9);
+        const int duplicate = dup_nid_postfix(holder);
+        Check(duplicate >= 0 && sceKernelClose(holder) == 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(sceKernelClose(duplicate) == 0);
+        const int first = sceKernelOpen(path, sharedNonblocking, 0);
+        const int second = open_nid_postfix(path, sharedNonblocking, 0);
+        Check(first >= 0 && second >= 0);
+        Check(flock_nid_postfix(first, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(second) == 0);
+        Check(flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(first, 2 | 4) == 0);
+        auto waiter = std::async(std::launch::async, [path] { return sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK, 0); });
+        Check(waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+        Check(flock_nid_postfix(first, 8) == 0);
+        const int waited = waiter.get();
+        Check(waited >= 0 && flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(waited) == 0 && flock_nid_postfix(plain, 2 | 4) == 0);
+        Check(sceKernelClose(first) == 0 && sceKernelClose(plain) == 0);
+        const int after = sceKernelOpen(path, exclusiveNonblocking, 0);
+        Check(after >= 0 && sceKernelClose(after) == 0);
+    }
 }
 
 void WithoutArchive() {
@@ -616,9 +682,7 @@ int MappingLifecycle(const char* path) {
     Check(shared.address != MapFailed && std::memcmp(shared.address, expected.data(), MapPage * 3) == 0);
     const int upgrade = mprotect_nid_postfix(shared.address, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(shared.address, MapPage, 0) == 0);
     Check(mprotect_nid_postfix(shared.address, MapPage, 1) == 0);
     Check(sceKernelPread(fd, shared.address, 1, 0) == static_cast<std::int64_t>(SCE_KERNEL_ERROR_EFAULT));
@@ -1065,9 +1129,7 @@ int MappingTailProtections(const char* directory) {
     auto* tail = static_cast<char*>(mapping.address) + MapPage;
     const int upgrade = mprotect_nid_postfix(tail, MapPage, 3);
     const int upgradeError = upgrade == 0 ? 0 : *__error_nid_postfix();
-#ifndef __APPLE__
     Check(upgrade == -1 && upgradeError == 13);
-#endif
     Check(mprotect_nid_postfix(tail, MapPage, 0) == 0 && mprotect_nid_postfix(tail, MapPage, 1) == 0);
     Check(tail[76] == AppArchiveFixture::Pattern(MapPage + 77).back() && tail[77] == 0);
     Check(sceKernelClose(fd) == 0 && munmap_nid_postfix(mapping.address, MapPage * 2) == 0);
@@ -1089,7 +1151,10 @@ void MappingEndOfFile(const char* directory) {
         const auto child = fork();
         Check(child >= 0);
         if (child == 0) {
-            const rlimit coreLimit{0, 0};
+            rlimit coreLimit{};
+            if (getrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
+            coreLimit.rlim_cur = coreLimit.rlim_max >= 1 ? 1 : 0;
+            coreLimit.rlim_max = coreLimit.rlim_cur;
             if (setrlimit(RLIMIT_CORE, &coreLimit) != 0) _exit(1);
             std::signal(SIGBUS, SIG_DFL);
             _exit(bytes[4096]);
@@ -1181,6 +1246,7 @@ int main(int argc, char** argv) {
         Reads();
         Status();
         Refusals();
+        Locks();
     } else if (mode == "mmap") {
         Mappings(root);
     } else if (mode == "mmap-failure" || mode == "mmap-damaged") {

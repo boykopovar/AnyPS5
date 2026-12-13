@@ -50,7 +50,9 @@ def git(*args):
 
 
 def daily_commits(ref):
-    log = git("log", "--first-parent", "--format=%H %ct", ref)
+    if ref == "--":
+        raise ValueError(f"{ref!r} is not a Git revision")
+    log = git("log", "--first-parent", "--format=%H %ct", "--end-of-options", ref, "--")
     seen = {}
     for line in log.decode("utf-8").splitlines():
         sha, timestamp = line.split()
@@ -321,52 +323,70 @@ def chart(points):
     return "\n".join(out)
 
 
-def gained(points, days):
-    last = date.fromisoformat(points[-1]["date"])
-    before = [p for p in points if (last - date.fromisoformat(p["date"])).days >= days]
-    start = before[-1] if before else points[0]
-    return points[-1]["libraries"]["done"] - start["libraries"]["done"]
+def gain_window(points, days):
+    stop = points[-1]
+    end = date.fromisoformat(stop["date"])
+    start = next((point for point in reversed(points) if (end - date.fromisoformat(point["date"])).days >= days),
+                 points[0])
+    return measured_days((start, stop)), stop["libraries"]["done"] - start["libraries"]["done"]
+
+
+def measured_days(points):
+    return (date.fromisoformat(points[-1]["date"]) - date.fromisoformat(points[0]["date"])).days
+
+
+def day_count_text(days):
+    return f"{days} {'day' if days == 1 else 'days'}"
 
 
 def weekly_badge(points):
-    value = f"{gained(points, 7):+,} functions"
-    return progress.badge("implemented in 7 days", points[-1]["libraries"], value, "#2f81f7")
+    days, gain = gain_window(points, 7)
+    value = f"{gain:+,} functions" if days else "unavailable"
+    return progress.badge(f"implemented in {day_count_text(days or 7)}", points[-1]["libraries"], value, "#2f81f7")
 
 
 def daily(points):
-    bars = [(p["date"], p["libraries"]["done"] - q["libraries"]["done"]) for q, p in zip(points, points[1:])]
+    bars = [(q["date"], p["date"], p["libraries"]["done"] - q["libraries"]["done"], measured_days((q, p)))
+            for q, p in zip(points, points[1:])]
     if not bars:
         return ""
-    step, peak = scale(max(max(change for _, change in bars), 1))
-    lowest = min(min(change for _, change in bars), 0)
-    height, top = 214, 34
-    base = top + 150 * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * 150
+    step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
+    lowest = min(min(change for _, _, change, _ in bars), 0)
+    height, top, plot_height = 214, 34, 150
+    base = top + plot_height * peak / (peak - lowest)
+    py = lambda v: base - v / (peak - lowest) * plot_height
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
+    period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
+    heading = f"System library functions implemented {period}"
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
-           'aria-label="System library functions implemented per day" '
+           f'aria-label="{heading}" '
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
-           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">System library functions implemented per day</text>']
+           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{heading}</text>']
     for tick in range(0, peak + 1, step):
         out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
-    for index, (day, change) in enumerate(bars):
+    for index, (start, day, change, days) in enumerate(bars):
+        span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{day}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"/>')
+        out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
+                   f'<title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
-    week = gained(points, 7)
-    out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 16}" fill="{TEXT}" font-weight="bold">Last 7 days {week:+,}</text>'
-               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">Last day {bars[-1][1]:+,}</text>')
+    days, gain = gain_window(points, 7)
+    _, _, last_gain, last_days = bars[-1]
+    last_label = "Last day" if last_days == 1 else f"Last {last_days}-day interval"
+    out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 16}" fill="{TEXT}" font-weight="bold">Last {day_count_text(days)} {gain:+,}</text>'
+               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">{last_label} {last_gain:+,}</text>')
     out.append(SVG_STYLE)
     out.append("</svg>")
     return "\n".join(out)
 
 
-def page(points):
+def page(points, ref="HEAD"):
     metrics = used_shader_metrics(points)
     labels = {metric: title for metric, title, _ in SHADER_SERIES}
     changes = ["n/a"] + [f'{p["libraries"]["done"] - q["libraries"]["done"]:+,}' for q, p in zip(points, points[1:])]
@@ -385,6 +405,7 @@ def page(points):
         'body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px;'
         'background:var(--history-background);color:var(--history-text)}svg{max-width:100%;height:auto}'
         'a{color:var(--history-link)}a:visited{color:var(--history-visited)}'
+        '.history-table{overflow-x:auto}'
         'table{border-collapse:collapse}th,td{border:1px solid var(--history-grid);padding:2px 8px}'
         'td+td,th+th{text-align:right}</style>',
         '</head><body class="history-theme">',
@@ -401,16 +422,18 @@ def page(points):
         '"Legacy shader opcode names" counts the archived decoder opcode table against the current AMD RDNA 1 + RDNA 2 '
         f'instruction list (<a href="{progress.SOURCE}/tools/rdna_isa.txt">tools/rdna_isa.txt</a>) and is used only when '
         'the current scanner cannot read the archived source. Their totals differ, so compare points only within the same '
-        'shader panel. One point per UTC day with commits on <code>main</code>, taken at the last commit of the day. Every point '
+        f'shader panel. One point per UTC day with commits on <code>{escape(ref)}</code>, taken at the last commit of the day. Every point '
         f'is measured with the current <a href="{progress.SOURCE}/tools/progress.py">tools/progress.py</a> and '
         f'<a href="{progress.SOURCE}/tools/shader_scan.py">tools/shader_scan.py</a> rules, '
         'so points within each series are comparable across days. The bars and the Functions implemented column show the net change '
         'in implemented library functions from one point to the next; the first point is n/a. Hover a day for the exact numbers. <a href="history.json">history.json</a> records the '
         'shader metric for each point. <a href="progress.html">Back to the current progress</a>.</p>',
+        '<div class="history-table" role="region" aria-label="Daily progress" tabindex="0">',
         '<table><tr><th>Date</th><th>System library functions</th><th>%</th><th>Functions implemented</th>'
         + "".join(f'<th>{escape(labels[metric])}</th><th>%</th>' for metric in metrics) + '</tr>',
         rows,
         '</table>',
+        '</div>',
         '</body></html>',
     ]) + "\n"
 
@@ -420,6 +443,9 @@ def same_location(first, second):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--since", type=utc_day, help="first UTC day to measure, inclusive (YYYY-MM-DD)")
     parser.add_argument("--until", type=utc_day, help="last UTC day to measure, inclusive (YYYY-MM-DD)")
@@ -453,7 +479,7 @@ def main(argv=None):
         args.output.mkdir(parents=True, exist_ok=True)
         (args.output / "history.json").write_text(json.dumps(points, indent=2), encoding="utf-8")
         (args.output / "history.svg").write_text(chart(points) + "\n", encoding="utf-8")
-        (args.output / "history.html").write_text(page(points), encoding="utf-8")
+        (args.output / "history.html").write_text(page(points, args.ref), encoding="utf-8")
         (args.output / "badge-week.svg").write_text(weekly_badge(points), encoding="utf-8")
         if args.csv:
             with (args.output / "history.csv").open("w", encoding="utf-8", newline="") as output:

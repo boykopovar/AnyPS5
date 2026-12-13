@@ -12,6 +12,7 @@ import time
 
 COMMAND_FILE_BYTES = 64 * 1024
 MAX_COMMAND_LINE_BYTES = 126
+MAX_SEQUENCE = 2**64 - 1
 
 
 BUTTONS = {
@@ -41,7 +42,7 @@ def timeline_sequence(command, header):
     if fields is None:
         return 0
     version, sequence, count = [int(token) for token in fields.groups()]
-    if version != 1 or not 1 <= sequence <= 2**64 - 1 or not 1 <= count <= 4096:
+    if version != 1 or not 1 <= sequence <= MAX_SEQUENCE or not 1 <= count <= 4096:
         return 0
     previous_end = 0
     for _ in range(count):
@@ -73,7 +74,9 @@ def timeline_sequence(command, header):
 
 def previous_sequence(path):
     try:
-        with path.open("rb") as source:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | getattr(os, "O_NONBLOCK", 0))) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError(f"{path}: command file must be a regular file")
             contents = source.read(COMMAND_FILE_BYTES + 1)
     except FileNotFoundError:
         return 0
@@ -111,7 +114,7 @@ def previous_sequence(path):
 
 def next_sequence(path):
     sequence = max(time.monotonic_ns(), previous_sequence(path) + 1)
-    if sequence > 2**64 - 1:
+    if sequence > MAX_SEQUENCE:
         raise ValueError("controller command sequence is exhausted")
     return sequence
 
@@ -158,8 +161,16 @@ def main(argv=None):
         mask = button_mask(args.button)
     except argparse.ArgumentTypeError as error:
         parser.error(str(error))
+    requested_path = args.path
+    if requested_path.is_symlink():
+        try:
+            args.path = requested_path.resolve()
+        except (OSError, RuntimeError) as error:
+            parser.error(str(error))
+        if args.path.is_symlink():
+            parser.error(f"symbolic link loop: {requested_path}")
     if args.path.is_dir():
-        parser.error(f"{args.path} is a directory")
+        parser.error(f"{requested_path} is a directory")
     if not args.path.parent.is_dir():
         parser.error(f"directory does not exist: {args.path.parent}")
     if not 1 <= args.hold_ms <= 5000:
