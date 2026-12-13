@@ -139,6 +139,7 @@ void ResetCheckpointSnapshots() noexcept;
 }
 #include <limits>
 #include <list>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -783,6 +784,48 @@ std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
     }
     return std::nullopt;
 }
+
+struct QueuedComputeCompileHelpers {
+    std::mutex mutex;
+    std::vector<pid_t> children;
+};
+
+QueuedComputeCompileHelpers& StoppedComputeCompileHelpers() {
+    static QueuedComputeCompileHelpers queued;
+    return queued;
+}
+
+void ReapQueuedComputeCompileHelpers() {
+    auto& queued = StoppedComputeCompileHelpers();
+    std::lock_guard lock(queued.mutex);
+    std::erase_if(queued.children, [](pid_t child) {
+        int ignored = 0;
+        pid_t gone = 0;
+        do {
+            gone = waitpid(child, &ignored, WNOHANG);
+        } while (gone < 0 && errno == EINTR);
+        return gone != 0;
+    });
+}
+
+ComputeHelperReaper ReapStoppedComputeCompileHelper(pid_t child) {
+    try {
+        Libc::StartHostThread([child] {
+            int ignored = 0;
+            while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {}
+        }).detach();
+        return ComputeHelperReaper::Thread;
+    } catch (const std::exception&) {
+    }
+    auto& queued = StoppedComputeCompileHelpers();
+    std::lock_guard lock(queued.mutex);
+    try {
+        queued.children.push_back(child);
+        return ComputeHelperReaper::NextRun;
+    } catch (const std::bad_alloc&) {
+        return ComputeHelperReaper::None;
+    }
+}
 #endif
 
 void RemoveComputeCompileHelperDirectories(const std::filesystem::path& more = {}) noexcept {
@@ -924,6 +967,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     }
     return true;
 #else
+    ReapQueuedComputeCompileHelpers();
     std::string helperText = helper.string();
     std::string captureText = capturePath.string();
     std::string cacheOutText = cacheOutPath.string();
@@ -992,11 +1036,12 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
             if (exited) {
                 reason += " (wait status " + HexCode(static_cast<unsigned>(status)) + ")";
             } else {
-                reason += "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later and is reaped in the background";
-                Libc::StartHostThread([child] {
-                    int ignored = 0;
-                    while (waitpid(child, &ignored, 0) < 0 && errno == EINTR) {}
-                }).detach();
+                reason += "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later";
+                switch (ReapStoppedComputeCompileHelper(child)) {
+                    case ComputeHelperReaper::Thread: reason += " and is reaped in the background"; break;
+                    case ComputeHelperReaper::NextRun: reason += "; no thread could start to reap it, so the next helper run reaps it"; break;
+                    case ComputeHelperReaper::None: reason += "; no thread could start to reap it and it could not be queued for the next helper run, so it stays unreaped"; break;
+                }
             }
             error = WithComputeCompileHelperStderr(reason, errorPath);
             return false;
@@ -1476,6 +1521,7 @@ struct VulkanDevice::State {
     std::uint32_t computeCompileHelperJobs = 0u;
     ComputeHelperSlots computeHelperSlots;
     std::atomic<std::uint64_t> computePipelinesCompiledByHelper{0};
+    std::atomic<std::uint64_t> computeHelperCapturesNotPrepared{0};
     std::atomic<bool> computeHelperJournalCancelled{false};
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
@@ -3845,6 +3891,10 @@ std::uint64_t VulkanDevice::ComputePipelinesCompiledByHelper() const {
     return state->computePipelinesCompiledByHelper.load(std::memory_order_relaxed);
 }
 
+std::uint64_t VulkanDevice::ComputeHelperCapturesNotPrepared() const {
+    return state->computeHelperCapturesNotPrepared.load(std::memory_order_relaxed);
+}
+
 bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe, const std::function<ComputeHelperMemory::Admission()>& awaitRoom, std::string_view label, const std::function<void(const std::string&)>& log, const std::function<bool()>& cancelled) {
     const auto say = [&](const std::string& line) {
         if (log) log(line);
@@ -3858,7 +3908,7 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         const auto waitStarted = std::chrono::steady_clock::now();
         const auto admission = awaitRoom ? awaitRoom() : ComputeHelperMemory::Admission{};
         const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStarted).count();
-        const auto held = " after waiting " + std::to_string(waited) + " ms for host memory" + (admission.room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
+        const auto held = " after waiting " + std::to_string(waited) + " ms for a helper slot and host memory" + (admission.room ? std::string() : std::string(", which still had no room after ") + std::to_string(ComputeCompileHelperRetryWait.count()) + " s, so it starts anyway");
         if (runs == 2) say("[compute-helper] " + name + ": the helper's second run starts" + held);
         else if (admission.waited || !admission.room) say("[compute-helper] " + name + ": the helper starts" + held);
         std::error_code ignored;
@@ -3885,6 +3935,12 @@ bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& h
 void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept {
     RemoveComputeCompileHelperDirectories(directory);
 }
+
+#ifndef _WIN32
+ComputeHelperReaper VulkanDevice::ReapStoppedComputeCompileHelper(int process) {
+    return AgcDriver::ReapStoppedComputeCompileHelper(static_cast<pid_t>(process));
+}
+#endif
 
 std::filesystem::path VulkanDevice::CreateComputeCompileHelperDirectory(std::error_code& error) {
     RemoveComputeCompileHelperDirectories();
@@ -8069,6 +8125,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                             captureStream.close();
                             return static_cast<bool>(captureStream);
                         } catch (const std::exception& error) {
+                            state->computeHelperCapturesNotPrepared.fetch_add(1, std::memory_order_relaxed);
                             std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): the helper's capture could not be prepared: %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), error.what());
                             return false;
                         }
@@ -8080,13 +8137,21 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                             const auto need = origin == ComputeBuildOrigin::AtUse ? ComputeHelperSlots::Need::AtUse : origin == ComputeBuildOrigin::Ahead ? ComputeHelperSlots::Need::Ahead : ComputeHelperSlots::Need::Replay;
                             const auto configuredJobs = state->computeCompileHelperJobs;
                             const auto spirvWords = shader.spirv.size();
-                            const auto slot = state->computeHelperSlots.Take(need, [configuredJobs, spirvWords] { return ComputeHelperSlotLimit(configuredJobs, spirvWords); }, cancelled);
+                            const auto limit = [configuredJobs, spirvWords] { return ComputeHelperSlotLimit(configuredJobs, spirvWords); };
+                            std::optional<ComputeHelperSlots::Slot> slot;
                             auto& helperMemory = ComputeCompileHelperMemory();
                             ComputeHelperMemory::Scope memoryScope(helperMemory, helperMemory.Estimate(spirvWords * sizeof(std::uint32_t)));
+                            const auto awaitRoom = [&] {
+                                memoryScope.Release();
+                                slot.reset();
+                                auto taken = state->computeHelperSlots.Take(need, limit, cancelled, &memoryScope, ComputeCompileHelperRetryWait);
+                                slot.emplace(std::move(taken.slot));
+                                return taken.memory;
+                            };
                             unsigned runs = 0;
                             char label[96];
                             std::snprintf(label, sizeof(label), "0x%llx (%zu SPIR-V words)", static_cast<unsigned long long>(programAddress), spirvWords);
-                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, [&] { return memoryScope.Admit(ComputeCompileHelperRetryWait, cancelled); }, label, {}, cancelled);
+                            ran = RunComputeCompileHelperOnceMore(state->computeCompileHelper, capturePath, cacheOutPath, helperError, runs, [&](std::uint64_t used) { memoryScope.NoteUsed(used); }, awaitRoom, label, {}, cancelled);
                         }
                         if (!ran && cancelled()) throw ComputeHelperCancelled();
                         if (ran) {

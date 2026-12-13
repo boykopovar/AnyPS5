@@ -110,11 +110,15 @@ public:
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
     std::uint64_t ComputePipelinesCompiledByHelper() const;
+    std::uint64_t ComputeHelperCapturesNotPrepared() const;
     bool PipelineCreationCacheControl() const;
     static bool RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, std::chrono::milliseconds timeout = std::chrono::seconds(600));
     static bool RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe = {}, const std::function<ComputeHelperMemory::Admission()>& awaitRoom = {}, std::string_view label = {}, const std::function<void(const std::string&)>& log = {}, const std::function<bool()>& cancelled = {});
     static std::filesystem::path CreateComputeCompileHelperDirectory(std::error_code& error);
     static void RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept;
+#ifndef _WIN32
+    static ComputeHelperReaper ReapStoppedComputeCompileHelper(int process);
+#endif
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
