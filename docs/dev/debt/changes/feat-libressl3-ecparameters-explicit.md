@@ -1,0 +1,5 @@
+# libSceLibreSsl3
+
+## change [EC_GROUP_cmp]
+
+- [EC_GROUP_cmp](../../../core/libs/prx/libSceLibreSsl3/src/EcGroup.cpp) - not checked on a console. [LibreSSL 4.0.0 `ec_lib.c`](https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/ec/ec_lib.c#L578-L649) returns 1 when both groups carry different curve names, and otherwise compares the field, curve coefficients, generator, order and cofactor. Every group here is one of the eleven named curves in libSceLibreSsl `Ec.cpp`, each with its own parameters: `EC_GROUP_new_by_curve_name` builds only those, and `d2i_ECParameters` builds a group from explicit parameters only when they equal one of them, so the export compares the leading `int` curve NID of `EcGroup` (pinned by static asserts in `Ec.hpp`) and returns 0 or 1. The `BN_CTX` is unused, `-1` is never returned, and a null group throws instead of crashing. Closes when: groups can be built from explicit parameters that equal no such curve, or the firmware `EC_GROUP` layout is measured.

@@ -1,10 +1,12 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libSceAjm.native/include/InventoryExports.hpp"
 #include "prx/libSceAjm.native/include/Api.hpp"
+#include "prx/libSceAjm.native/include/WVorbisSetup.hpp"
 #include <cstdint>
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +37,7 @@ constexpr std::size_t WVORBIS_SETUP_MIN_SIZE = 9;
 constexpr std::size_t WVORBIS_SETUP_PART1_LENGTH_OFFSET = 7;
 constexpr std::size_t WVORBIS_LENGTH_FIELD_MAX = 0xFFFF;
 constexpr std::size_t WVORBIS_SETUP_MAX_SIZE = 2 * WVORBIS_LENGTH_FIELD_MAX;
+constexpr std::size_t WVORBIS_SETUP_INPUT_MAX = 0x10000;
 constexpr std::int32_t VORBIS_BLOCK_SIZE_MIN = 64;
 constexpr std::int32_t VORBIS_BLOCK_SIZE_MAX = 8192;
 constexpr std::uint8_t VORBIS_MAGIC[] {'v', 'o', 'r', 'b', 'i', 's'};
@@ -160,14 +163,24 @@ int APS5_VABI sceAjmDecWVorbisCreateHeaderPacket(WVorbisHeaderPacketParameter* p
 }
 
 int APS5_VABI sceAjmDecWVorbisCreateSetupPacket(WVorbisSetupPacketParameter* parameter) {
-    constexpr int InvalidParameter = static_cast<int>(0x8A6E0001u);
-    constexpr int InvalidSize = static_cast<int>(0x8A6E0002u);
-    if (parameter == nullptr) return InvalidParameter;
+    if (parameter == nullptr) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
     WVorbisSetupPacketParameter p{};
-    if (!GuestCopyIn_nid_no_patch(&p, parameter, sizeof(p))) return InvalidParameter;
-    if (p.size != sizeof(WVorbisSetupPacketParameter)) return InvalidSize;
-    if (p.channels < 0 || p.input == nullptr || p.output == nullptr) return InvalidParameter;
-    NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyIn_nid_no_patch(&p, parameter, sizeof(p))) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    if (p.size != sizeof(WVorbisSetupPacketParameter)) return AJM_WVORBIS_ERROR_INVALID_SIZE;
+    if (p.channels < 0 || p.input == nullptr || p.output == nullptr) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    std::vector<std::uint8_t> input(std::min(p.inputSize, WVORBIS_SETUP_INPUT_MAX));
+    if (!GuestCopyIn_nid_no_patch(input.data(), p.input, input.size())) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    std::vector<std::uint8_t> packet;
+    const int result = AjmWVorbisBuildSetupPacket_nid_no_patch(p.channels, input.data(), input.size(), p.outputCapacity, packet);
+    if (result != 0) return result;
+    const std::size_t outputSize = packet.size();
+    const std::size_t previousOutputSize = p.outputSize;
+    if (!GuestCopyOut_nid_no_patch(&parameter->outputSize, &outputSize, sizeof(outputSize))) return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    if (!GuestCopyOut_nid_no_patch(p.output, packet.data(), outputSize)) {
+        GuestCopyOut_nid_no_patch(&parameter->outputSize, &previousOutputSize, sizeof(previousOutputSize));
+        return AJM_WVORBIS_ERROR_INVALID_PARAMETER;
+    }
+    return 0;
 }
 
 uint32_t APS5_VABI sceAjmInstanceCodecType(uint32_t instance_id) {
