@@ -14,6 +14,40 @@ static void Require(bool condition) {
 
 static void ClobberErrno(std::uintptr_t, std::size_t) { errno = 99; }
 
+static void VerifyAbortedAuthorizedAppCode(const NpAuthAuthorizedAppCodeParameter& parameter, std::array<char, 128>& code, const std::array<char, 128>& original, bool isAsync) {
+    constexpr auto aborted = static_cast<int>(0x80550304u);
+    constexpr auto invalidId = static_cast<int>(0x80550307u);
+    const auto requestId = isAsync ? sceNpAuthCreateAsyncRequest(nullptr) : sceNpAuthCreateRequest();
+    Require(requestId > 0);
+    Require(sceNpAuthAbortRequest(requestId) == 0);
+    int issuerId = -1;
+    bool authorizationRequired = true;
+    Require(sceNpAuthGetAuthorizedAppCode(requestId, &parameter, code.data(), &issuerId, &authorizationRequired) == aborted);
+    Require(code == original && issuerId == -1 && authorizationRequired);
+    if (isAsync) {
+        int pollResult = 999;
+        Require(sceNpAuthPollAsync(requestId, &pollResult) == invalidId);
+        Require(sceNpAuthWaitAsync(requestId, &pollResult) == invalidId);
+        Require(pollResult == 999);
+    }
+    Require(sceNpAuthDeleteRequest(requestId) == 0);
+}
+
+static void VerifyProcessedAuthorizedAppCode(const NpAuthAuthorizedAppCodeParameter& parameter, std::array<char, 128>& code, const std::array<char, 128>& original) {
+    constexpr auto invalidArgument = static_cast<int>(0x80550301u);
+    constexpr auto signedOut = static_cast<int>(0x80550006u);
+    std::array<std::uint8_t, 40> tokenParam{};
+    std::array<char, 256> idToken{};
+    const auto requestId = sceNpAuthCreateRequest();
+    Require(requestId > 0);
+    Require(sceNpAuthGetIdTokenV3(requestId, tokenParam.data(), idToken.data()) == signedOut);
+    int issuerId = -1;
+    bool authorizationRequired = true;
+    Require(sceNpAuthGetAuthorizedAppCode(requestId, &parameter, code.data(), &issuerId, &authorizationRequired) == invalidArgument);
+    Require(code == original && issuerId == -1 && authorizationRequired);
+    Require(sceNpAuthDeleteRequest(requestId) == 0);
+}
+
 int main() {
     constexpr auto invalidArgument = static_cast<int>(0x80550301u);
     constexpr auto invalidSize = static_cast<int>(0x80550302u);
@@ -61,6 +95,10 @@ int main() {
     Require(sceNpAuthDeleteRequest(requestId) == 0);
     Require(sceNpAuthDeleteRequest(-1) == 0);
 
+    VerifyAbortedAuthorizedAppCode(parameter, code, original, false);
+    VerifyAbortedAuthorizedAppCode(parameter, code, original, true);
+    VerifyProcessedAuthorizedAppCode(parameter, code, original);
+
 #ifdef _WIN32
     Require(_putenv("APS5_NET_DISCONNECTED=1") == 0);
 #else
@@ -95,4 +133,8 @@ int main() {
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(sceNpAuthDeleteRequest(offlineRequest) == 0);
+
+    VerifyAbortedAuthorizedAppCode(parameter, code, original, false);
+    VerifyAbortedAuthorizedAppCode(parameter, code, original, true);
+    VerifyProcessedAuthorizedAppCode(parameter, code, original);
 }
