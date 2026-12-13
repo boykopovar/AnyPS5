@@ -67,6 +67,13 @@ int main(int, char* argv[]) {
     }
 #endif
     if (name.starts_with("anyps5-autorun-child-")) {
+#ifndef _WIN32
+        if (name.find("dispositions") != std::string::npos) {
+            const auto interrupt = name.find("ignore-int") != std::string::npos ? SIG_IGN : SIG_DFL;
+            const auto quit = name.find("ignore-quit") != std::string::npos ? SIG_IGN : SIG_DFL;
+            return std::signal(SIGINT, SIG_DFL) == interrupt && std::signal(SIGQUIT, SIG_DFL) == quit ? 42 : 43;
+        }
+#endif
         if (name.find("signal") != std::string::npos) std::raise(SIGILL);
         if (name.find("environment") != std::string::npos) return std::getenv("DYLD_FALLBACK_LIBRARY_PATH") ? 42 : 43;
         return 42;
@@ -234,6 +241,35 @@ int main(int, char* argv[]) {
         }
         expectLaunchFailure(ERROR_BAD_EXE_FORMAT);
 #else
+        const auto oldInterrupt = std::signal(SIGINT, SIG_DFL);
+        const auto oldQuit = std::signal(SIGQUIT, SIG_DFL);
+        if (oldInterrupt == SIG_ERR || oldQuit == SIG_ERR)
+            throw std::runtime_error("Cannot save the autorun signal dispositions");
+        try {
+            const auto handler = +[](int) {};
+            for (const auto interrupt : {SIG_DFL, SIG_IGN, handler}) {
+                for (const auto quit : {SIG_DFL, SIG_IGN, handler}) {
+                    const auto dispositions = child.parent_path() / ("anyps5-autorun-child-dispositions-" +
+                        std::string(interrupt == SIG_IGN ? "ignore-int-" : "default-int-") +
+                        (quit == SIG_IGN ? "ignore-quit-" : "default-quit-") + std::to_string(aliases.size()));
+                    std::filesystem::create_symlink(child, dispositions);
+                    aliases.push_back(dispositions);
+                    if (std::signal(SIGINT, interrupt) == SIG_ERR || std::signal(SIGQUIT, quit) == SIG_ERR)
+                        throw std::runtime_error("Cannot set the autorun signal dispositions");
+                    const int code = Cli::Autorun(dispositions.string(), false);
+                    const auto restoredInterrupt = std::signal(SIGINT, SIG_DFL);
+                    const auto restoredQuit = std::signal(SIGQUIT, SIG_DFL);
+                    if (code != 42 || restoredInterrupt != interrupt || restoredQuit != quit)
+                        throw std::runtime_error("Autorun changed inherited or parent signal dispositions");
+                }
+            }
+        } catch (...) {
+            std::signal(SIGINT, oldInterrupt);
+            std::signal(SIGQUIT, oldQuit);
+            throw;
+        }
+        if (std::signal(SIGINT, oldInterrupt) == SIG_ERR || std::signal(SIGQUIT, oldQuit) == SIG_ERR)
+            throw std::runtime_error("Cannot restore the autorun signal dispositions");
         const auto savedHandler = std::signal(SIGCHLD, SIG_IGN);
         if (savedHandler == SIG_ERR) throw std::runtime_error("Cannot ignore SIGCHLD for the autorun failure test");
         try {

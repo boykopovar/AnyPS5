@@ -75,8 +75,8 @@ int Autorun(const std::string& absPath, bool toWindows) {
     sigaction(SIGQUIT, &ignore, &oldQuit);
     sigset_t defaults;
     sigemptyset(&defaults);
-    sigaddset(&defaults, SIGINT);
-    sigaddset(&defaults, SIGQUIT);
+    if (oldInterrupt.sa_handler != SIG_IGN) sigaddset(&defaults, SIGINT);
+    if (oldQuit.sa_handler != SIG_IGN) sigaddset(&defaults, SIGQUIT);
     posix_spawnattr_t attributes;
     int runError = posix_spawnattr_init(&attributes);
     const bool attributesInitialized = runError == 0;
