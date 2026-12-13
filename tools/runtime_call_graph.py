@@ -53,6 +53,11 @@ def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, 
         value = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"cannot read graph {path}: {error}") from error
+    return validate_graph(value, path, limit=limit, consumer=consumer, provider=provider, library=library,
+                          unresolved_only=unresolved_only)
+
+
+def validate_graph(value, path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     if not isinstance(value, dict):
         raise ValueError(f"{path}: expected a graph object")
     version = value.get("version")

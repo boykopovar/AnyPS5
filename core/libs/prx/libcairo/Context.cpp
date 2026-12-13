@@ -64,18 +64,41 @@ void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
         GuestFault_nid_no_patch(caller);
 }
 
-void RequireReadable(const double* source, std::size_t count, const char* caller) {
-    std::array<double, 4096> probe;
-    const int savedErrno = errno;
-    bool ok = true;
-    for (std::size_t done = 0; ok && done < count;) {
-        const std::size_t chunk = std::min(count - done, probe.size());
-        ok = GuestCopyIn_nid_no_patch(probe.data(), source + done, chunk * sizeof(double));
-        done += chunk;
+bool DashReadFaults(const double* dashes, std::size_t count) {
+    std::array<double, 4096> chunk;
+    std::size_t start = 0;
+    std::size_t loaded = 0;
+    const auto read = [&](std::size_t index, double& value) {
+        if (index - start >= loaded) {
+            const int savedErrno = errno;
+            const std::size_t wanted = std::min(count - index, chunk.size());
+            start = index;
+            loaded = 0;
+            if (dashes && GuestCopyIn_nid_no_patch(chunk.data(), dashes + index, wanted * sizeof(double)))
+                loaded = wanted;
+            while (dashes && loaded < wanted && GuestCopyIn_nid_no_patch(&chunk[loaded], dashes + index + loaded, sizeof(double)))
+                ++loaded;
+            errno = savedErrno;
+            if (!loaded)
+                return false;
+        }
+        value = chunk[index - start];
+        return true;
+    };
+    double value = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!read(i, value))
+            return true;
+        if (value < 0)
+            return false;
+        if (value == 0 && i > 0 && i < count - 1) {
+            if (!read(++i, value))
+                return true;
+            if (value < 0)
+                return false;
+        }
     }
-    errno = savedErrno;
-    if (!ok)
-        NotImplemented_nid_no_patch(caller);
+    return false;
 }
 
 bool InError(CairoContext* context) {
@@ -252,11 +275,8 @@ double APS5_VABI cairo_get_miter_limit(CairoContext* context) {
 void APS5_VABI cairo_set_dash(CairoContext* context, const double* dashes, int numDashes, double offset) {
     if (InError(context))
         return;
-    if (numDashes > 0) {
-        if (!dashes)
-            NotImplemented_nid_no_patch(__func__);
-        RequireReadable(dashes, static_cast<std::size_t>(numDashes), __func__);
-    }
+    if (numDashes > 0 && DashReadFaults(dashes, static_cast<std::size_t>(numDashes)))
+        GuestFault_nid_no_patch(__func__);
     aps5_cairo_set_dash(Backend(context), dashes, numDashes, offset);
 }
 

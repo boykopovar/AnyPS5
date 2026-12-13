@@ -26,6 +26,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <limits>
 #include <mutex>
@@ -255,7 +256,7 @@ void Directories() {
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFchmod(fd, 0600) == SCE_KERNEL_ERROR_EISDIR);
     Check(sceKernelFutimes(fd, nullptr) == SCE_KERNEL_ERROR_EISDIR);
-    Check(flock_nid_postfix(fd, 1) == -1);
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     KernelLock recordLock{};
     Check(fcntl_nid_postfix(fd, 12, &recordLock) == -1);
     Check(_fstatfs_nid_postfix(fd, nullptr) == -1);
@@ -460,7 +461,7 @@ void Refusals() {
     const int fd = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY, 0);
     Check(fd >= 0);
     Check(NotImplemented([fd] { (void)fdopen_nid_postfix(fd, "r"); }));
-    Check(NotImplemented([fd] { (void)flock_nid_postfix(fd, 1); }));
+    Check(flock_nid_postfix(fd, 1) == 0 && flock_nid_postfix(fd, 8) == 0);
     Check(NotImplemented([fd] { alignas(8) char statfs[512]; (void)_fstatfs_nid_postfix(fd, reinterpret_cast<KernelStatfs*>(statfs)); }));
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
@@ -484,6 +485,40 @@ void Refusals() {
     FileStat status{};
     Check(sceKernelFstat(fd, &status) == 0 && status.st_size == 3);
     Check(sceKernelClose(fd) == 0);
+}
+
+void Locks() {
+    constexpr int sharedNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK | SCE_KERNEL_O_NONBLOCK;
+    constexpr int exclusiveNonblocking = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK | SCE_KERNEL_O_NONBLOCK;
+    for (const char* path : {"/app0/Data/Small.txt", "/app0/Data"}) {
+        const int holder = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_EXLOCK, 0);
+        Check(holder >= 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(open_nid_postfix(path, exclusiveNonblocking, 0) == -1 && *__error_nid_postfix() == 35);
+        const int plain = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+        Check(plain >= 0 && flock_nid_postfix(plain, 1 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(plain, 0) == -1 && *__error_nid_postfix() == 9);
+        const int duplicate = dup_nid_postfix(holder);
+        Check(duplicate >= 0 && sceKernelClose(holder) == 0);
+        Check(sceKernelOpen(path, sharedNonblocking, 0) == SCE_KERNEL_ERROR_EWOULDBLOCK);
+        Check(sceKernelClose(duplicate) == 0);
+        const int first = sceKernelOpen(path, sharedNonblocking, 0);
+        const int second = open_nid_postfix(path, sharedNonblocking, 0);
+        Check(first >= 0 && second >= 0);
+        Check(flock_nid_postfix(first, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(second) == 0);
+        Check(flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(flock_nid_postfix(first, 2 | 4) == 0);
+        auto waiter = std::async(std::launch::async, [path] { return sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_SHLOCK, 0); });
+        Check(waiter.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout);
+        Check(flock_nid_postfix(first, 8) == 0);
+        const int waited = waiter.get();
+        Check(waited >= 0 && flock_nid_postfix(plain, 2 | 4) == -1 && *__error_nid_postfix() == 35);
+        Check(sceKernelClose(waited) == 0 && flock_nid_postfix(plain, 2 | 4) == 0);
+        Check(sceKernelClose(first) == 0 && sceKernelClose(plain) == 0);
+        const int after = sceKernelOpen(path, exclusiveNonblocking, 0);
+        Check(after >= 0 && sceKernelClose(after) == 0);
+    }
 }
 
 void WithoutArchive() {
@@ -1211,6 +1246,7 @@ int main(int argc, char** argv) {
         Reads();
         Status();
         Refusals();
+        Locks();
     } else if (mode == "mmap") {
         Mappings(root);
     } else if (mode == "mmap-failure" || mode == "mmap-damaged") {

@@ -301,18 +301,21 @@ class CtestSkipPolicyTests(unittest.TestCase):
     def test_worker_affinity_without_a_reserved_core_is_expected_on_linux(self):
         banner = "[src/HostCpu.cpp:220 operator()] host CPU AMD Ryzen 9 7950X3D 16-Core Processor: has SSE, SSE2, AVX2; lacks none"
         cases = (
-            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", 0),
-            ("agc_worker_affinity_explicit", f"{banner}\n[time] scheduler tick raised to 0.5 ms\nthis host reserves no committer core", 0),
-            ("agc_worker_affinity", "this host reserves no committer core\nanother line", 1),
-            ("agc_worker_affinity", banner, 1),
-            ("guest_probe", f"{banner}\nthis host reserves no committer core", 1),
+            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", "linux", 0),
+            ("agc_worker_affinity_explicit", f"{banner}\n[time] scheduler tick raised to 0.5 ms\nthis host reserves no committer core", "linux", 0),
+            ("agc_worker_affinity", "this host reserves no committer core\nanother line", "linux", 1),
+            ("agc_worker_affinity", "this host reserves no committer core extra", "linux", 1),
+            ("agc_worker_affinity", "", "linux", 1),
+            ("agc_worker_affinity", banner, "linux", 1),
+            ("guest_probe", f"{banner}\nthis host reserves no committer core", "linux", 1),
+            ("agc_worker_affinity", f"{banner}\nthis host reserves no committer core", "windows", 0),
         )
         with tempfile.TemporaryDirectory() as directory:
             junit = Path(directory) / "junit.xml"
-            for name, output, code in cases:
-                with self.subTest(name=name, output=output):
+            for name, output, job, code in cases:
+                with self.subTest(name=name, output=output, job=job):
                     junit.write_text(f'<testsuite><testcase name="{name}"><skipped message="SKIP_RETURN_CODE=77"/><system-out>{output}</system-out></testcase></testsuite>', encoding="utf-8")
-                    result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", "linux"],
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), str(junit), "--job", job],
                                             capture_output=True, encoding="utf-8")
                     self.assertEqual(result.returncode, code, result.stdout + result.stderr)
 
