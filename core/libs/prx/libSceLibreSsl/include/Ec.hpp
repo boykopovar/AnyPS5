@@ -64,7 +64,7 @@ struct EcKey {
     void* extraData = nullptr;
 };
 
-bool EcdsaSignNumbers_nid_no_patch(const unsigned char* digest, int digestLength, EcKey& key, mbedtls_mpi& r, mbedtls_mpi& s,
+extern "C" bool EcdsaSignNumbers_nid_no_patch(const unsigned char* digest, int digestLength, EcKey* key, mbedtls_mpi* r, mbedtls_mpi* s,
     const char* function);
 
 static_assert(std::is_standard_layout_v<EcGroup>);

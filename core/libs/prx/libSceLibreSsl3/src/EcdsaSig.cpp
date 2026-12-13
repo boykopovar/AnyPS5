@@ -231,7 +231,7 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* dige
     if (ECDSA_size_nid_postfix(key) <= 0) return nullptr;
     HostNumber r;
     HostNumber s;
-    if (!EcdsaSignNumbers_nid_no_patch(digest, digestLength, *key, r.value, s.value, "ECDSA_sign")) return nullptr;
+    if (!EcdsaSignNumbers_nid_no_patch(digest, digestLength, key, &r.value, &s.value, "ECDSA_sign")) return nullptr;
     std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> guestR(ToBignum(r.value), &BN_free_nid_postfix);
     if (!guestR) return nullptr;
     std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> guestS(ToBignum(s.value), &BN_free_nid_postfix);
