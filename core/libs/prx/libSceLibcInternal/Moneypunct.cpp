@@ -173,6 +173,78 @@ template<typename Text> void ConstructNamed(MpunctFacet<Text>* self, const char*
 
 extern "C" {
 
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC1ERKSt8_Locinfomb_nid_postfix(MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, false, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC1Em_nid_postfix(MpunctFacet<char>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC2EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC2ERKSt8_Locinfomb_nid_postfix(MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, false, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EEC2Em_nid_postfix(MpunctFacet<char>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, false, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix(MpunctFacet<char>* self) {
+    DeleteMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EED1Ev_nid_postfix(MpunctFacet<char>* self) {
+    DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb0EED2Ev_nid_postfix(MpunctFacet<char>* self) {
+    DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC1ERKSt8_Locinfomb_nid_postfix(MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, true, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC1Em_nid_postfix(MpunctFacet<char>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC2EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
+    ConstructNamed(self, name, refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC2ERKSt8_Locinfomb_nid_postfix(MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault) {
+    ConstructFromLocinfo(self, locinfo, refs, true, isDefault);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EEC2Em_nid_postfix(MpunctFacet<char>* self, std::size_t refs) {
+    ConstructNamed(self, "C", refs, true, false);
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix(MpunctFacet<char>* self) {
+    DeleteMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix(MpunctFacet<char>* self) {
+    DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+void APS5_VABI _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix(MpunctFacet<char>* self) {
+    DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
 void APS5_VABI _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
     ConstructNamed(self, name, refs, false, false);
 }

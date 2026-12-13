@@ -57,6 +57,65 @@
  * Hudson (tjh@cryptsoft.com).
  *
  */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_ncons.c */
+/* $OpenBSD: x509_ncons.c,v 1.11 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -101,6 +160,7 @@ constexpr int InvalidBitStringBitsLeft = 220;
 constexpr int TypeNotPrimitive = 231;
 constexpr int TypeNotConstructed = 156;
 constexpr int NullIsWrongLength = 144;
+constexpr int FieldMissing = 121;
 
 constexpr std::uint32_t IntegerTag = 2;
 constexpr std::uint32_t BitStringTag = 3;
@@ -141,6 +201,8 @@ enum class Decoder {
     GeneralNames,
     PrecertSctList,
     CertSctList,
+    NameConstraints,
+    IpAddrBlocks,
     AuthorityInfoAccess,
     CrlDistPoints,
     CertificatePolicies,
@@ -176,7 +238,7 @@ constexpr Method Methods[] = {
     {141, Decoder::Enumerated},
     {142, Decoder::GeneralizedTime},
     {177, Decoder::AuthorityInfoAccess},
-    {290, Decoder::Unsupported},
+    {290, Decoder::IpAddrBlocks},
     {291, Decoder::Unsupported},
     {366, Decoder::OcspNonce},
     {367, Decoder::Unsupported},
@@ -186,7 +248,7 @@ constexpr Method Methods[] = {
     {398, Decoder::AuthorityInfoAccess},
     {401, Decoder::Unsupported},
     {430, Decoder::Object},
-    {666, Decoder::Unsupported},
+    {666, Decoder::NameConstraints},
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
     {770, Decoder::Unsupported},
@@ -684,7 +746,6 @@ bool EndsDefiniteContent(std::span<const unsigned char> body) {
     return true;
 }
 
-constexpr int FieldMissing = 121;
 constexpr int NoMatchingChoiceType = 143;
 constexpr int ExplicitTagNotConstructed = 120;
 constexpr int MaxStringNest = 5;
@@ -2228,6 +2289,472 @@ void* NewSctList(std::span<const unsigned char> value, std::int32_t source) {
     return scts.release();
 }
 
+struct GeneralSubtreeValue {
+    LibreSslGeneralName* base;
+    Asn1String* minimum;
+    Asn1String* maximum;
+};
+
+static_assert(sizeof(GeneralSubtreeValue) == 24 && offsetof(GeneralSubtreeValue, maximum) == 16);
+
+struct NameConstraintsValue {
+    LibreSslStack* permitted;
+    LibreSslStack* excluded;
+};
+
+static_assert(sizeof(NameConstraintsValue) == 16 && offsetof(NameConstraintsValue, excluded) == 8);
+
+void FreeGeneralSubtree(GeneralSubtreeValue* subtree) {
+    GENERAL_NAME_free_nid_postfix(subtree->base);
+    ASN1_INTEGER_free_nid_postfix(subtree->minimum);
+    ASN1_INTEGER_free_nid_postfix(subtree->maximum);
+    free_nid_postfix(subtree);
+}
+
+void FreeGeneralSubtrees(LibreSslStack* subtrees) {
+    if (!subtrees) return;
+    for (int index = 0; index < subtrees->num; ++index)
+        FreeGeneralSubtree(reinterpret_cast<GeneralSubtreeValue*>(subtrees->data[index]));
+    sk_free_nid_postfix(subtrees);
+}
+
+void FreeNameConstraints(NameConstraintsValue* constraints) {
+    FreeGeneralSubtrees(constraints->permitted);
+    FreeGeneralSubtrees(constraints->excluded);
+    free_nid_postfix(constraints);
+}
+
+bool ReadSubtreeBound(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& bound) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(3);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(2);
+        return false;
+    }
+    bound = NewImplicitInteger(body.first(header.length));
+    if (!bound) {
+        PutNestedErrors(2);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+GeneralSubtreeValue* NewGeneralSubtree(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_SUBTREE indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<GeneralSubtreeValue*>(calloc_nid_postfix(1, sizeof(GeneralSubtreeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(allocated, FreeGeneralSubtree);
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    subtree->base = NewGeneralName(body);
+    if (!subtree->base) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    Asn1String** const bounds[] = {&subtree->minimum, &subtree->maximum};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) {
+            PutNestedErrors(1);
+            return nullptr;
+        }
+        if (body.empty()) return subtree.release();
+        if (!ReadSubtreeBound(body, tag, tag == 0, *bounds[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    return subtree.release();
+}
+
+bool ReadGeneralSubtrees(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, LibreSslStack*& subtrees) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("NAME_CONSTRAINTS indefinite subtrees");
+    std::span<const unsigned char> content = body.first(header.length);
+    body = body.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return false;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> list(allocated, FreeGeneralSubtrees);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) return false;
+        std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(NewGeneralSubtree(content), FreeGeneralSubtree);
+        if (!subtree) return false;
+        if (sk_push_nid_postfix(list.get(), subtree.get()) == 0) {
+            PutError(MallocFailure);
+            return false;
+        }
+        subtree.release();
+    }
+    subtrees = list.release();
+    return true;
+}
+
+void* NewNameConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "NAME_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<NameConstraintsValue*>(calloc_nid_postfix(1, sizeof(NameConstraintsValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<NameConstraintsValue, void (*)(NameConstraintsValue*)> constraints(allocated, FreeNameConstraints);
+    LibreSslStack** const lists[] = {&constraints->permitted, &constraints->excluded};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return constraints.release();
+        if (!ReadGeneralSubtrees(body, tag, tag == 0, *lists[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
+struct IpRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+static_assert(sizeof(IpRangeValue) == 16 && offsetof(IpRangeValue, max) == 8);
+
+struct IpChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+static_assert(sizeof(IpChoiceValue) == 16 && offsetof(IpChoiceValue, value) == 8);
+
+struct IpFamilyValue {
+    Asn1String* addressFamily;
+    IpChoiceValue* choice;
+};
+
+static_assert(sizeof(IpFamilyValue) == 16 && offsetof(IpFamilyValue, choice) == 8);
+
+constexpr std::int32_t IpChoiceUnset = -1;
+constexpr std::int32_t IpPrefixOrInherit = 0;
+constexpr std::int32_t IpRangeOrList = 1;
+
+void FreeIpRange(IpRangeValue* range) {
+    ASN1_OCTET_STRING_free_nid_postfix(range->min);
+    ASN1_OCTET_STRING_free_nid_postfix(range->max);
+    free_nid_postfix(range);
+}
+
+void FreeIpAddressOrRange(IpChoiceValue* entry) {
+    if (entry->type == IpPrefixOrInherit) ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(entry->value));
+    if (entry->type == IpRangeOrList) FreeIpRange(static_cast<IpRangeValue*>(entry->value));
+    free_nid_postfix(entry);
+}
+
+void FreeIpAddressOrRanges(LibreSslStack* entries) {
+    for (int index = 0; index < entries->num; ++index)
+        FreeIpAddressOrRange(reinterpret_cast<IpChoiceValue*>(entries->data[index]));
+    sk_free_nid_postfix(entries);
+}
+
+void FreeIpAddressChoice(IpChoiceValue* choice) {
+    if (!choice) return;
+    if (choice->type == IpRangeOrList) FreeIpAddressOrRanges(static_cast<LibreSslStack*>(choice->value));
+    free_nid_postfix(choice);
+}
+
+void FreeIpFamily(IpFamilyValue* family) {
+    ASN1_OCTET_STRING_free_nid_postfix(family->addressFamily);
+    FreeIpAddressChoice(family->choice);
+    free_nid_postfix(family);
+}
+
+void FreeIpAddrBlocks(LibreSslStack* families) {
+    for (int index = 0; index < families->num; ++index)
+        FreeIpFamily(reinterpret_cast<IpFamilyValue*>(families->data[index]));
+    sk_free_nid_postfix(families);
+}
+
+IpChoiceValue* NewIpChoice(int nesting) {
+    auto* choice = static_cast<IpChoiceValue*>(calloc_nid_postfix(1, sizeof(IpChoiceValue)));
+    if (!choice) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    choice->type = IpChoiceUnset;
+    return choice;
+}
+
+Asn1String* ReadIpString(std::span<const unsigned char>& body, const Header& header, bool bitString, int nesting) {
+    std::vector<unsigned char> collected;
+    std::span<const unsigned char> content;
+    if (header.constructed) {
+        if (!CollectConstructedString(body, header.indefinite, 0, collected)) {
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        content = collected;
+    } else {
+        content = body.first(header.length);
+        body = body.subspan(header.length);
+    }
+    Asn1String* value = bitString ? NewBitString(content) : NewString(OctetStringType, content);
+    if (!value) PutNestedErrors(1 + nesting);
+    return value;
+}
+
+Asn1String* ReadIpField(std::span<const unsigned char>& body, std::uint32_t tag, bool bitString, int nesting) {
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    Header header;
+    if (CheckTag(body, tag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2 + nesting);
+        return nullptr;
+    }
+    return ReadIpString(body, header, bitString, nesting);
+}
+
+IpRangeValue* NewIpRange(std::span<const unsigned char>& input, const Header& header, int nesting) {
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("IPAddressRange indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<IpRangeValue*>(calloc_nid_postfix(1, sizeof(IpRangeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<IpRangeValue, void (*)(IpRangeValue*)> range(allocated, FreeIpRange);
+    range->min = ReadIpField(body, BitStringTag, true, nesting);
+    if (!range->min) return nullptr;
+    range->max = ReadIpField(body, BitStringTag, true, nesting);
+    if (!range->max) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(nesting);
+        return nullptr;
+    }
+    return range.release();
+}
+
+IpChoiceValue* NewIpAddressOrRange(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<IpChoiceValue, void (*)(IpChoiceValue*)> entry(NewIpChoice(nesting), FreeIpAddressOrRange);
+    if (!entry) return nullptr;
+    Header header;
+    switch (CheckTag(input, BitStringTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        entry->value = ReadIpString(input, header, true, 1 + nesting);
+        if (!entry->value) return nullptr;
+        entry->type = IpPrefixOrInherit;
+        return entry.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    entry->value = NewIpRange(input, header, 2 + nesting);
+    if (!entry->value) return nullptr;
+    entry->type = IpRangeOrList;
+    return entry.release();
+}
+
+IpChoiceValue* NewIpAddressChoice(std::span<const unsigned char>& input, int nesting) {
+    std::unique_ptr<IpChoiceValue, void (*)(IpChoiceValue*)> choice(NewIpChoice(nesting), FreeIpAddressChoice);
+    if (!choice) return nullptr;
+    Header header;
+    switch (CheckTag(input, NullTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(3 + nesting);
+        return nullptr;
+    case TagCheck::Present:
+        if (header.constructed) {
+            PutError(TypeNotPrimitive);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        if (header.length != 0) {
+            PutError(NullIsWrongLength);
+            PutNestedErrors(2 + nesting);
+            return nullptr;
+        }
+        choice->type = IpPrefixOrInherit;
+        choice->value = reinterpret_cast<void*>(std::uintptr_t{1});
+        return choice.release();
+    case TagCheck::Absent:
+        break;
+    }
+    switch (CheckTag(input, SequenceTag, 0, true, header)) {
+    case TagCheck::Failed:
+        PutNestedErrors(2 + nesting);
+        return nullptr;
+    case TagCheck::Absent:
+        PutError(NoMatchingChoiceType);
+        PutNestedErrors(nesting);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("IPAddressOrRanges indefinite length");
+    std::span<const unsigned char> content = input.first(header.length);
+    input = input.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(1 + nesting);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> entries(allocated, FreeIpAddressOrRanges);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) {
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        std::unique_ptr<IpChoiceValue, void (*)(IpChoiceValue*)> entry(NewIpAddressOrRange(content, 2 + nesting), FreeIpAddressOrRange);
+        if (!entry) return nullptr;
+        if (sk_push_nid_postfix(entries.get(), entry.get()) == 0) {
+            PutError(MallocFailure);
+            PutNestedErrors(1 + nesting);
+            return nullptr;
+        }
+        entry.release();
+    }
+    choice->value = entries.release();
+    choice->type = IpRangeOrList;
+    return choice.release();
+}
+
+IpFamilyValue* NewIpFamily(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("IPAddressFamily indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<IpFamilyValue*>(calloc_nid_postfix(1, sizeof(IpFamilyValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    std::unique_ptr<IpFamilyValue, void (*)(IpFamilyValue*)> family(allocated, FreeIpFamily);
+    family->addressFamily = ReadIpField(body, OctetStringTag, false, 1);
+    if (!family->addressFamily) return nullptr;
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    family->choice = NewIpAddressChoice(body, 2);
+    if (!family->choice) return nullptr;
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    return family.release();
+}
+
+void* NewIpAddrBlocks(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, true, "IPAddrBlocks indefinite length", body)) return nullptr;
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> families(allocated, FreeIpAddrBlocks);
+    while (!body.empty()) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        std::unique_ptr<IpFamilyValue, void (*)(IpFamilyValue*)> family(NewIpFamily(body), FreeIpFamily);
+        if (!family) return nullptr;
+        if (sk_push_nid_postfix(families.get(), family.get()) == 0) {
+            PutError(MallocFailure);
+            return nullptr;
+        }
+        family.release();
+    }
+    return families.release();
+}
+
 void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
     const auto* encoded = static_cast<const Asn1String*>(extension.value);
     if (!encoded) throw std::invalid_argument(std::string(__func__) + ": null extension value");
@@ -2273,6 +2800,10 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewSctList(value, SctSourceX509V3Extension);
     case Decoder::CertSctList:
         return NewSctList(value, SctSourceOcspStapledResponse);
+    case Decoder::NameConstraints:
+        return NewNameConstraints(value);
+    case Decoder::IpAddrBlocks:
+        return NewIpAddrBlocks(value);
     case Decoder::AuthorityInfoAccess:
         return NewAuthorityInfoAccess(value);
     case Decoder::CrlDistPoints:

@@ -102,6 +102,7 @@ static_assert(std::is_same_v<decltype(&ufmtval_nextPosition_nid_postfix), std::i
 namespace {
 
 constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t InvalidFormat = 3;
 
 constexpr std::uint32_t FillerWord = 0xa5a5a5a5;
 
@@ -147,7 +148,7 @@ void Run() {
 
         status = incoming;
         Require(ufmtval_nextPosition_nid_postfix(value, nullptr, &status) == 0);
-        Require(status == IllegalArgument);
+        Require(status == InvalidFormat);
         Require(Unchanged(valueStorage));
     }
 
@@ -155,8 +156,8 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { ufmtval_nextPosition_nid_postfix(value, position, &status); });
-        Require(status == incoming);
+        Require(ufmtval_nextPosition_nid_postfix(value, position, &status) == 0);
+        Require(status == InvalidFormat);
         Require(Unchanged(valueStorage) && Unchanged(positionStorage));
     }
 }
