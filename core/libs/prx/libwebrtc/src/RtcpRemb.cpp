@@ -234,20 +234,20 @@ bool APS5_VABI _ZN6webrtc4rtcp4Remb5ParseERKNS0_12CommonHeaderE_nid_postfix(WebR
 void APS5_VABI _ZN6webrtc4rtcp4RembC1Ev_nid_postfix(WebRtcRtcpRemb* remb) {
     if (!remb)
         throw std::invalid_argument("Remb constructor requires a packet object");
-    remb->vtable = Vtable + 2;
-    remb->senderSsrc = 0;
-    remb->mediaSsrc = 0;
-    remb->bitrateBps = 0;
-    remb->ssrcBegin = nullptr;
-    remb->ssrcEnd = nullptr;
-    remb->ssrcCapacityEnd = nullptr;
+    WebRtcRtcpRemb host{};
+    host.vtable = Vtable + 2;
+    if (!GuestPtr<WebRtcRtcpRemb>(remb).CopyOut(host))
+        throw std::invalid_argument("Remb constructor requires a writable packet object");
 }
 
 void APS5_VABI _ZN6webrtc4rtcp4RembD1Ev_nid_postfix(WebRtcRtcpRemb* remb) {
     if (!remb)
         throw std::invalid_argument("Remb destructor requires a packet object");
-    if (remb->ssrcBegin)
-        _ZdlPv_nid_postfix(remb->ssrcBegin);
+    WebRtcRtcpRemb host{};
+    if (!GuestPtr<WebRtcRtcpRemb>(remb).CopyIn(host))
+        throw std::invalid_argument("Remb destructor requires a readable packet object");
+    if (host.ssrcBegin)
+        _ZdlPv_nid_postfix(host.ssrcBegin);
 }
 
 }

@@ -11,13 +11,16 @@ target_sources(libSceIcu PRIVATE ArrayComparators.cpp)
 target_sources(libSceIcu PRIVATE List.cpp)
 target_sources(libSceIcu PRIVATE AsciiStrings.cpp)
 target_sources(libSceIcu PRIVATE CompareIter.cpp)
+target_sources(libSceIcu PRIVATE CharacterIteratorObject.cpp)
 target_sources(libSceIcu PRIVATE Space.cpp)
 target_sources(libSceIcu PRIVATE HashTable.cpp)
 target_sources(libSceIcu PRIVATE Utf8.cpp)
 target_sources(libSceIcu PRIVATE Resource.cpp StringPiece.cpp)
+target_sources(libSceIcu PRIVATE Normalizer2ImplStatic.cpp)
 target_sources(libSceIcu PRIVATE Char16Ptr.cpp StringPieceInline.cpp)
 target_sources(libSceIcu PRIVATE DataInfo.cpp DataOpen.cpp DataSwapper.cpp)
 target_sources(libSceIcu PRIVATE LocaleByteSink.cpp LocaleTagSink.cpp)
+target_sources(libSceIcu PRIVATE LocaleInstance.cpp LocaleAliases.cpp)
 target_sources(libSceIcu PRIVATE ResourceCount.cpp)
 
 if(BUILD_TESTING)
@@ -42,6 +45,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_locale_tag_sink PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_locale_tag_sink PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_locale_instance_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/LocaleInstance.cpp)
+    target_include_directories(guest_icu_locale_instance_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_locale_instance_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_locale_instance_tests)
+    add_test(NAME guest_icu_locale_instance COMMAND guest_icu_locale_instance_tests)
+    set_tests_properties(guest_icu_locale_instance PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_locale_instance PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -96,6 +110,7 @@ endif()
 target_sources(libSceIcu PRIVATE Properties.cpp CaseMapping.cpp CaseProperties.cpp)
 target_sources(libSceIcu PRIVATE Bidi.cpp CharsetDetection.cpp Normalization.cpp CodePoints.cpp)
 target_link_libraries(libSceIcu PRIVATE icu_common icu_i18n)
+target_sources(libSceIcu PRIVATE ConverterCcsid.cpp)
 target_sources(libSceIcu PRIVATE Availability.cpp StringHash.cpp InvariantChars.cpp)
 target_sources(libSceIcu PRIVATE CollatorAvailability.cpp)
 target_sources(libSceIcu PRIVATE UnicodeStringHash.cpp)
@@ -104,10 +119,16 @@ target_sources(libSceIcu PRIVATE ResourceTracer.cpp UprvFree.cpp)
 target_sources(libSceIcu PRIVATE Locale.cpp LocaleMap.cpp DefaultLocale.cpp)
 target_sources(libSceIcu PRIVATE LocaleDisplay.cpp)
 target_sources(libSceIcu PRIVATE UtcTime.cpp)
+target_sources(libSceIcu PRIVATE UCharsTrieBuilderObject.cpp)
 target_sources(libSceIcu PRIVATE NormalizerCombine.cpp)
 target_sources(libSceIcu PRIVATE ClassIds.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2Accessors.cpp)
 target_sources(libSceIcu PRIVATE FilteredNormalizerQueries.cpp)
+target_sources(libSceIcu PRIVATE Hangul.cpp)
+target_sources(libSceIcu PRIVATE Normalizer2ImplQueries.cpp)
+target_sources(libSceIcu PRIVATE FilteredNormalizerChecks.cpp)
+target_sources(libSceIcu PRIVATE Normalizer2Factories.cpp)
+target_sources(libSceIcu PRIVATE Normalizer2ImplSpans.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_utc_time_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UtcTime.cpp)
@@ -200,12 +221,14 @@ endif()
 if(BUILD_TESTING)
     add_test_executable(guest_icu_script_code_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ScriptCode.cpp)
     target_include_directories(guest_icu_script_code_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_script_code_tests PRIVATE libSceIcu libc)
+    target_link_libraries(guest_icu_script_code_tests PRIVATE libSceIcu libc icu_common)
     configure_windows_unwind(guest_icu_script_code_tests)
     add_test(NAME guest_icu_script_code COMMAND guest_icu_script_code_tests)
-    set_tests_properties(guest_icu_script_code PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_icu_script_code_data COMMAND guest_icu_script_code_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata/langInfo.res")
+    set_tests_properties(guest_icu_script_code guest_icu_script_code_data PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_icu_script_code PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_icu_script_code guest_icu_script_code_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -451,6 +474,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_compare_iter PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_character_iterator_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/CharacterIteratorObject.cpp)
+    target_include_directories(guest_icu_character_iterator_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_character_iterator_object_tests PRIVATE libSceIcu)
+    configure_windows_unwind(guest_icu_character_iterator_object_tests)
+    add_test(NAME guest_icu_character_iterator_object COMMAND guest_icu_character_iterator_object_tests)
+    set_tests_properties(guest_icu_character_iterator_object PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_character_iterator_object PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -689,6 +722,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_code_point_trie PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_uchars_trie_builder_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UCharsTrieBuilderObject.cpp)
+    target_include_directories(guest_icu_uchars_trie_builder_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_uchars_trie_builder_object_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_uchars_trie_builder_object_tests)
+    add_test(NAME guest_icu_uchars_trie_builder_object COMMAND guest_icu_uchars_trie_builder_object_tests)
+    set_tests_properties(guest_icu_uchars_trie_builder_object PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_icu_uchars_trie_builder_object PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
 
 if(BUILD_TESTING)
@@ -728,6 +771,39 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_case_mapping PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_case_mapping PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_normalizer2impl_static_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Normalizer2ImplStatic.cpp)
+    target_include_directories(guest_icu_normalizer2impl_static_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer2impl_static_tests PRIVATE libSceIcu)
+    configure_windows_unwind(guest_icu_normalizer2impl_static_tests)
+    add_test(NAME guest_icu_normalizer2impl_static COMMAND guest_icu_normalizer2impl_static_tests)
+    set_tests_properties(guest_icu_normalizer2impl_static PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer2impl_static PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_normalizer2_impl_queries_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Normalizer2ImplQueries.cpp)
+    target_include_directories(guest_icu_normalizer2_impl_queries_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer2_impl_queries_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_normalizer2_impl_queries_tests)
+    add_test(NAME guest_icu_normalizer2_impl_queries COMMAND guest_icu_normalizer2_impl_queries_tests)
+    set_tests_properties(guest_icu_normalizer2_impl_queries PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer2_impl_queries PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_normalizer2_impl_spans_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Normalizer2ImplSpans.cpp)
+    target_include_directories(guest_icu_normalizer2_impl_spans_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer2_impl_spans_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_normalizer2_impl_spans_tests)
+    add_test(NAME guest_icu_normalizer2_impl_spans COMMAND guest_icu_normalizer2_impl_spans_tests)
+    set_tests_properties(guest_icu_normalizer2_impl_spans PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer2_impl_spans PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -935,6 +1011,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_normalizer_string_checks_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizerStringChecks.cpp)
+    target_include_directories(guest_icu_normalizer_string_checks_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer_string_checks_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_normalizer_string_checks_tests)
+    add_test(NAME guest_icu_normalizer_string_checks COMMAND guest_icu_normalizer_string_checks_tests)
+    set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
     add_test_executable(guest_icu_unicode_string_hash_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeStringHash.cpp)
     target_include_directories(guest_icu_unicode_string_hash_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_unicode_string_hash_tests PRIVATE libSceIcu libc icu_common)
@@ -969,13 +1056,16 @@ set(ICU_RECOVERED_SOURCES
     DateTimePatternGenerator.cpp
     FieldPositionIterator.cpp
     FormattedValue.cpp
+    FormattedValueBackend.cpp
     Idna.cpp
     ListFormatter.cpp
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
+    LocaleDisplayNamesBackend.cpp
     NumberFormat.cpp
     NumberFormatBackend.cpp
     NumberFormatter.cpp
+    NumberFormatterBackend.cpp
     NumberingSystem.cpp
     PluralRules.cpp
     PluralRulesBackend.cpp
@@ -1021,6 +1111,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_recovered_signatures PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_formatted_value_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/FormattedValueBehavior.cpp)
+    target_include_directories(guest_icu_formatted_value_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_formatted_value_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_formatted_value_behavior_tests)
+    add_test(NAME guest_icu_formatted_value_behavior COMMAND guest_icu_formatted_value_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata")
+    set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_formatted_value_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
     add_test_executable(guest_icu_number_format_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NumberFormatBehavior.cpp)
     target_include_directories(guest_icu_number_format_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_number_format_behavior_tests PRIVATE libSceIcu icu_common)
@@ -1029,6 +1130,18 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_number_format_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_number_format_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_plural_rules_behavior_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/PluralRulesBehavior.cpp)
+    target_include_directories(guest_icu_plural_rules_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_plural_rules_behavior_tests PRIVATE libSceIcu icu_common)
+    configure_windows_unwind(guest_icu_plural_rules_behavior_tests)
+    add_test(NAME guest_icu_plural_rules_behavior COMMAND guest_icu_plural_rules_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/core/src/main/resources/com/ibm/icu/impl/data/icudata"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/currdata/src/main/resources/com/ibm/icu/impl/data/icudata/curr")
+    set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_plural_rules_behavior PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
     add_test_executable(guest_icu_relative_date_time_formatter_behavior_tests
@@ -1041,6 +1154,20 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_icu_relative_date_time_formatter_behavior PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+    add_test_executable(guest_icu_locale_display_names_behavior_tests
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/LocaleDisplayNamesBehavior.cpp)
+    target_include_directories(guest_icu_locale_display_names_behavior_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_locale_display_names_behavior_tests PRIVATE libSceIcu libc icu_common)
+    configure_windows_unwind(guest_icu_locale_display_names_behavior_tests)
+    add_test(NAME guest_icu_locale_display_names_behavior COMMAND guest_icu_locale_display_names_behavior_tests)
+    add_test(NAME guest_icu_locale_display_names_behavior_data COMMAND guest_icu_locale_display_names_behavior_tests
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/langdata/src/main/resources/com/ibm/icu/impl/data/icudata/lang"
+        "${PROJECT_SOURCE_DIR}/3rdparty/icu/icu4j/main/regiondata/src/main/resources/com/ibm/icu/impl/data/icudata/region")
+    set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_locale_display_names_behavior guest_icu_locale_display_names_behavior_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
@@ -1409,6 +1536,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_unicode_set_span_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UnicodeSetSpan.cpp)
+    target_include_directories(guest_icu_unicode_set_span_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_unicode_set_span_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_unicode_set_span_tests)
+    add_test(NAME guest_icu_unicode_set_span COMMAND guest_icu_unicode_set_span_tests)
+    set_tests_properties(guest_icu_unicode_set_span PROPERTIES TIMEOUT 120)
+    if(WIN32)
+        set_tests_properties(guest_icu_unicode_set_span PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_icu_normalizer2_accessors_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Normalizer2Accessors.cpp)
     target_include_directories(guest_icu_normalizer2_accessors_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_normalizer2_accessors_tests PRIVATE libSceIcu libc)
@@ -1459,4 +1599,17 @@ if(BUILD_TESTING)
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
         endif()
     endforeach()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_converter_ccsid_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ConverterCcsid.cpp)
+    target_include_directories(guest_icu_converter_ccsid_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_converter_ccsid_tests PRIVATE libSceIcu libc libkernel)
+    configure_windows_unwind(guest_icu_converter_ccsid_tests)
+    add_test(NAME guest_icu_converter_ccsid COMMAND guest_icu_converter_ccsid_tests)
+    set_tests_properties(guest_icu_converter_ccsid PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_converter_ccsid PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
 endif()
