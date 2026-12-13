@@ -9,6 +9,7 @@
 #include "SceTypes.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceIme/include/PsnDialogNotice.hpp"
 
 static_assert(sizeof(WebBrowserDialogCookieParam) == 280);
@@ -48,6 +49,20 @@ bool CopyOut(void* dst, const void* src, std::size_t size) {
     const bool copied = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = savedErrno;
     return copied;
+}
+
+bool Writable(void* dst, std::size_t size) {
+    if (size == 0) return true;
+    const auto start = reinterpret_cast<std::uintptr_t>(dst);
+    if (start == 0 || size > UINTPTR_MAX - start) return false;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(dst, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(dst, size);
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 template <std::size_t N>
@@ -226,6 +241,9 @@ int APS5_VABI sceWebBrowserDialogGetEvent(WebBrowserDialogEvent* event) {
     std::uint8_t reserved[sizeof(event->reserved)]{};
     if (!CopyIn(&size, &event->size, sizeof(size)) || !CopyIn(reserved, event->reserved, sizeof(reserved))) return COMMON_DIALOG_ERROR_ARG_NULL;
     if (size != sizeof(WebBrowserDialogEvent) || !ReservedClear(reserved)) return COMMON_DIALOG_ERROR_PARAMETER;
+    if (!Writable(event->data, sizeof(event->data)) || !Writable(event->firstString, sizeof(event->firstString)) ||
+        !Writable(event->secondString, sizeof(event->secondString)))
+        return COMMON_DIALOG_ERROR_ARG_NULL;
     static constexpr char empty[sizeof(event->firstString)]{};
     if (!CopyOut(event->data, empty, sizeof(event->data)) || !CopyOut(event->firstString, empty, sizeof(event->firstString)) ||
         !CopyOut(event->secondString, empty, sizeof(event->secondString)))

@@ -9,6 +9,7 @@
 #include <barrier>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,18 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -239,6 +252,56 @@ void RequireRequests(const void* openParam) {
     Require(sceWebBrowserDialogTerminate() == 0);
     Require(sceWebBrowserDialogNavigate(&navigate) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
     Require(sceWebBrowserDialogGetEvent(&event) == COMMON_DIALOG_ERROR_NOT_INITIALIZED);
+}
+
+void RequireGetEventAtomicWrite(const void* openParam) {
+    Require(sceWebBrowserDialogInitialize() == 0);
+    Require(sceWebBrowserDialogOpen(openParam) == 0);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const pages = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+#else
+    const long nativePage = sysconf(_SC_PAGESIZE);
+    Require(nativePage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(nativePage);
+    auto* const pages = static_cast<std::byte*>(mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+#endif
+    Require(pageSize >= offsetof(WebBrowserDialogEvent, secondString) &&
+            pageSize >= sizeof(WebBrowserDialogEvent) - offsetof(WebBrowserDialogEvent, secondString));
+    auto* const event = reinterpret_cast<WebBrowserDialogEvent*>(pages + pageSize - offsetof(WebBrowserDialogEvent, secondString));
+    std::memset(event, 0x5a, sizeof(*event));
+    event->size = sizeof(*event);
+    std::fill(std::begin(event->reserved), std::end(event->reserved), 0);
+#ifdef _WIN32
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    Require(mprotect(pages + pageSize, pageSize, PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(sceWebBrowserDialogGetEvent(event) == COMMON_DIALOG_ERROR_ARG_NULL);
+    Require(errno == 71);
+    const auto filled = [](const auto& bytes) { return std::all_of(std::begin(bytes), std::end(bytes), [](auto value) { return value == 0x5a; }); };
+    Require(filled(event->data) && filled(event->firstString) && EventUntouched(*event) && event->size == sizeof(*event));
+#ifdef _WIN32
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READWRITE, &oldProtect) != 0);
+#else
+    Require(mprotect(pages + pageSize, pageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+    errno = 71;
+    Require(sceWebBrowserDialogGetEvent(event) == 0);
+    Require(errno == 71);
+    Require(EventZeroed(*event) && EventUntouched(*event) && event->size == sizeof(*event));
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageSize * 2) == 0);
+#endif
+    Require(sceWebBrowserDialogTerminate() == 0);
 }
 
 void RequireSerializedLifecycle(const void* param) {
@@ -470,6 +533,7 @@ int main() {
     Require(sceWebBrowserDialogGetStatus() == COMMON_DIALOG_STATUS_NONE);
     Require(sceWebBrowserDialogUpdateStatus() == COMMON_DIALOG_STATUS_NONE);
     RequireRequests(param);
+    RequireGetEventAtomicWrite(param);
     RequireSerializedLifecycle(param);
     RequireNotices(param);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
