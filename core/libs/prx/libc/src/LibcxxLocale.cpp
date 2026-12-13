@@ -15,6 +15,7 @@
 
 namespace GuestLocale {
 LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+std::size_t LibcxxClassicFacetIndex_nid_no_patch(LibcxxLocaleId& facet);
 }
 
 struct GuestLocale::LibcxxLocaleImp {
@@ -112,14 +113,14 @@ LibcxxFacet* ClassicCharCodecvt() {
 LibcxxLocaleImp* MakeClassic() {
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (LibcxxLocaleId* id : classicFacetIds) {
-        const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
+        const auto index = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(*id);
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
         imp->facets[index] = id == &_ZNSt3__15ctypeIcE2idE_nid_postfix
             ? GuestLocale::LibcxxClassicCtype_nid_no_patch()
             : &unprovidedFacet;
     }
-    const auto codecvtIndex = static_cast<std::size_t>(
-        _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+    const auto codecvtIndex = GuestLocale::LibcxxClassicFacetIndex_nid_no_patch(
+        _ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix);
     imp->facets[codecvtIndex] = ClassicCharCodecvt();
     return imp.release();
 }
