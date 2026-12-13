@@ -630,28 +630,25 @@ def launch_capture(options):
                                      stdout=out, stderr=err)
         except OSError as error:
             raise DiagnosticError(5, str(error)) from error
+        import queue
+        import threading
+
         start = time.monotonic()
+        stopped = threading.Event()
         try:
-            while child.poll() is None:
-                if time.monotonic() - start >= options.timeout:
-                    raise DiagnosticError(6, "capture timed out, launched process stopped")
-                if options.cancel_file and options.cancel_file.exists():
-                    raise DiagnosticError(6, "cancelled, launched process stopped")
-                if (folder / "aps5-summary.jsonl").is_file():
-                    state = capture.inspect_capture(folder, kind, window, None, metadata_only=True)
-                    if state["state"] in ("ready", "invalid"):
-                        break
-                time.sleep(.2)
-            code = child.poll()
-            if code:
-                raise DiagnosticError(5, f"launched process exited with {code}, see stderr.log")
-            import queue
-            import threading
 
             result = queue.Queue()
 
             def validate():
                 try:
+                    while not stopped.is_set() and child.poll() is None:
+                        if (folder / "aps5-summary.jsonl").is_file():
+                            state = capture.inspect_capture(folder, kind, window, None, metadata_only=True)
+                            if state["state"] in ("ready", "invalid"):
+                                break
+                        stopped.wait(.2)
+                    if stopped.is_set():
+                        return
                     result.put(capture.inspect_capture(folder, kind, window, None))
                 except Exception as error:
                     result.put(error)
@@ -674,6 +671,8 @@ def launch_capture(options):
             code = child.poll()
             if code:
                 raise DiagnosticError(5, f"launched process exited with {code}, see stderr.log")
+            if time.monotonic() - start >= options.timeout:
+                raise DiagnosticError(6, "capture validation timed out")
             state = result.get_nowait()
             if isinstance(state, Exception):
                 raise state
@@ -684,6 +683,7 @@ def launch_capture(options):
                     "capture": config, "state": state["state"], "reason": state["reason"],
                     "warnings": state.get("warnings", []), "exit_code": code, "process_left_running": code is None}
         except BaseException:
+            stopped.set()
             if child.poll() is None:
                 child.terminate()
                 try:
