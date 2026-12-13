@@ -157,14 +157,15 @@ function update() {
     : estimateOverflow ? translate(locale, "estimateOverflow")
     : tooLarge ? translate(locale, "memoryBlockedHint")
     : translate(locale, "browserDefault");
-  const hasWarnings = inspected && warningsFor(target).length > 0;
-  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || (hasWarnings && !$("acknowledge").checked);
+  const needsAcknowledgement = inspected && warningsFor(target).length > 0 && !$("acknowledge").checked;
+  $("convert").disabled = !supported || working || patchRead?.pending || !inspected || !release || conversionBlocked || memoryBlocked || folderBlocked || needsAcknowledgement;
   $("ready-note").textContent = inspected
     ? (folderBlocked && multi ? translate(locale, "readyFolderBlockedBatch")
       : folderBlocked ? translate(locale, "readyFolderBlockedWindows")
       : iconTooLarge ? translate(locale, "iconTooLargeHint")
       : conversionTooLarge ? translate(locale, "conversionTooLargeHint", { target })
       : memoryBlocked ? translate(locale, "readyMemoryRequired")
+      : release && needsAcknowledgement ? translate(locale, "readyWarnings")
       : release ? translate(locale, "readyLibraries", { tag: release.tag, mode: multi ? translate(locale, "readyModeBatch") : $("save").value === "disk" ? translate(locale, "readyModeDisk") : translate(locale, "readyModeZip") })
       : translate(locale, "readyLoading"))
     : translate(locale, "readyChooseInput");
