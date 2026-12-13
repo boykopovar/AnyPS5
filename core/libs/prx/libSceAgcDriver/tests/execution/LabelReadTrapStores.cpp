@@ -264,6 +264,7 @@ void SwitchedOffStoresAtLabel() {
 
 int main() {
     try {
+        _putenv_s("APS5_NO_IDLE_STORE", "1");
         bool trappable = false;
         {
             const auto device = OpenVulkanTestDevice();
