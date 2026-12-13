@@ -4424,9 +4424,9 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
     const std::int32_t iy = hy & 0x7fffffff;
     if (iy == 0) return one;
     if (ix > 0x7f800000 || iy > 0x7f800000) {
-        if ((ix > 0x7f800000 && (ix & 0x00400000) == 0) ||
-            (iy > 0x7f800000 && (iy & 0x00400000) == 0)) std::feraiseexcept(FE_INVALID);
-        return PowfFloat((ix > 0x7f800000 ? hx : hy) | 0x00400000);
+        const volatile float xValue = x + zero;
+        const volatile float yValue = y + zero;
+        return ix > 0x7f800000 ? xValue : yValue;
     }
     yisint = 0;
     if (hx < 0) {
@@ -4453,7 +4453,7 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
         if (hy < 0) z = one / z;
         if (hx < 0) {
             if (((ix - 0x3f800000) | yisint) == 0) {
-                errno = EDOM;
+                _Feraise_nid_postfix(0x01);
                 z = (z - z) / (z - z);
             }
             else if (yisint == 1) z = -z;
@@ -4462,7 +4462,7 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
     }
     n = static_cast<std::int32_t>((static_cast<std::uint32_t>(hx) >> 31) - 1);
     if ((n | yisint) == 0) {
-        errno = EDOM;
+        _Feraise_nid_postfix(0x01);
         return (x - x) / (x - x);
     }
     sn = one;
@@ -4481,7 +4481,12 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
     } else {
         float s2, s_h, s_l, t_h, t_l;
         n = 0;
-        if (ix < 0x00800000) { ax *= two24; n -= 24; ix = PowfWord(ax); }
+        const volatile float scaled = ax * two24;
+        if (ix < 0x00800000) {
+            ax = scaled;
+            n -= 24;
+            ix = PowfWord(ax);
+        }
         n += (ix >> 23) - 0x7f;
         j = ix & 0x007fffff;
         ix = j | 0x3f800000;
@@ -4528,11 +4533,11 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
     z = p_l + p_h;
     j = PowfWord(z);
     if (j > 0x43000000 || (j == 0x43000000 && p_l + ovt > z - p_h)) {
-        errno = ERANGE;
+        _Feraise_nid_postfix(0x08);
         return sn * huge * huge;
     }
     if ((j & 0x7fffffff) > 0x43160000 || (static_cast<std::uint32_t>(j) == 0xc3160000u && p_l <= z - p_h)) {
-        errno = ERANGE;
+        _Feraise_nid_postfix(0x10);
         return sn * tiny * tiny;
     }
     i = j & 0x7fffffff;
@@ -4559,7 +4564,7 @@ float APS5_VABI powf_nid_postfix(float x, float y) {
     z = one - (r - z);
     j = PowfWord(z);
     j += static_cast<std::int32_t>(static_cast<std::uint32_t>(n) << 23);
-    if ((j >> 23) <= 0) z = std::scalbn(z, n);
+    if ((j >> 23) <= 0) z = scalbnf_nid_postfix(z, n);
     else z = PowfFloat(j);
     return sn * z;
 }
