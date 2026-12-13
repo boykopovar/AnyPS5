@@ -2245,8 +2245,9 @@ std::uint64_t resultBytes(const RecompileResult& result) {
 }
 
 std::uint64_t patchBytes(const MemoPatch& patch) {
-    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.userWords);
+    auto total = static_cast<std::uint64_t>(sizeof(MemoPatch)) + vectorBytes(patch.buffers) + vectorBytes(patch.images) + vectorBytes(patch.imageMetadata) + vectorBytes(patch.userWords);
     for (const auto& buffer : patch.buffers) total += vectorBytes(buffer.second);
+    for (const auto& image : patch.images) total += vectorBytes(image.second);
     return total;
 }
 
@@ -2580,6 +2581,11 @@ std::uint64_t snapshotHash(const RecompileRequest& request, const ResourceSnapsh
         mix(table.codes.Hash());
         mix(table.words.Hash());
         mix(table.readRanges.Hash());
+        mix(table.resourceViews.size());
+        for (const auto& view : table.resourceViews) {
+            mix(view.resource);
+            mix(view.words.Hash());
+        }
     };
     mix(tables.tables.size());
     for (const auto& table : tables.tables) mixTable(table);
@@ -3117,6 +3123,10 @@ void SetResultMemoBudget(std::uint64_t bytes) {
         ghosts.windowGhosts = 0;
     }
     if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo();
+}
+
+std::uint64_t MaskedResultMemoKey(const RecompileRequest& request, const ResourceSnapshot& snapshot) {
+    return snapshotHash(request, snapshot, true);
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {

@@ -654,10 +654,11 @@ void verifyResultMemoImageAddress() {
     constexpr std::uint32_t Type2D = 9;
     struct alignas(256) Texture { std::array<std::uint8_t, 256> bytes{}; };
     static std::array<Texture, 3> textures;
-    const auto image = [](const Texture& texture, std::uint32_t width) {
-        const auto base = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data()));
+    const auto textureAddress = [](const Texture& texture) { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(texture.bytes.data())); };
+    const auto imageAt = [](std::uint64_t base, std::uint32_t width) {
         return std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(base >> 8u), static_cast<std::uint32_t>((base >> 40u) & 0xffu) | (Format8888UNorm << 20u) | (width << 30u), 3u << 14u, 0xfacu | (Type2D << 28u), 0u, 0u, 0u, 0u};
     };
+    const auto image = [&](const Texture& texture, std::uint32_t width) { return imageAt(textureAddress(texture), width); };
     std::array<std::uint32_t, 4> output{};
     const auto outputAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(output.data()));
     const std::array<std::uint32_t, 4> outputV{static_cast<std::uint32_t>(outputAddress), static_cast<std::uint32_t>((outputAddress >> 32u) & 0xffffu), 16u, 0xfacu};
@@ -751,9 +752,60 @@ void verifyResultMemoImageAddress() {
         SetResultMemoBudget(0u);
         const auto full = compile(moved);
         require(!full.hit && full.inserted && sameBindings(*full.result, *patched.result), "result memo image address: the patched result differs from materializing the moved image in full");
+        const auto far = imageAt(textureAddress(textures[1]) ^ (1ull << 40u), 3u);
+        require((far[1] & 0xffu) != (moved[1] & 0xffu) && (far[1] & ~0xffu) == (moved[1] & ~0xffu), "result memo image address: the far image does not differ in address bits 40 to 47 only");
+        const auto patchedFar = compile(far);
+        require(!patchedFar.hit && !patchedFar.inserted, "result memo image address: an image that moved across address bits 40 to 47 was materialized again instead of patched from the memo");
+        const auto farWords = imageWords(*patchedFar.result);
+        require(farWords.empty() || (std::equal(far.begin(), far.begin() + 2, farWords.begin()) && farWords[2] == far[2]), "result memo image address: the patched result does not hold address bits 40 to 47 of the moved image");
+        require(!metadata || holdsAddress(shaderDataWords(*patchedFar.result), far), "result memo image address: the patched shader data does not hold address bits 40 to 47 of the moved image");
+        SetResultMemoBudget(1u);
+        SetResultMemoBudget(0u);
+        const auto fullFar = compile(far);
+        require(!fullFar.hit && fullFar.inserted && sameBindings(*fullFar.result, *patchedFar.result), "result memo image address: the result patched across address bits 40 to 47 differs from materializing it in full");
         const auto resized = compile(image(textures[2], 1u));
         require(!resized.hit && resized.inserted, "result memo image address: an image that changed more than its address was patched from the memo");
     }
+}
+
+void verifyResultMemoMaskedTableViews() {
+    using namespace ShaderRecompiler;
+    const auto descriptor = [](std::uint32_t lastArray) {
+        DescriptorValue value;
+        value.dwords = {0x1000u, 56u << 20u, 3u << 14u, 0xfacu | (12u << 28u), lastArray, 0u, 0u, 0u};
+        value.dwordCount = 8u;
+        value.availableDwordMask = 0xffu;
+        return value;
+    };
+    const auto snapshot = [&](std::uint32_t effectiveLastArray, std::uint32_t imageAddress) {
+        ResourceSnapshot result;
+        ImageTableColumnSnapshot table;
+        table.base = 0x200000u;
+        table.size = 32u;
+        table.records = 1u;
+        table.keys = 1u;
+        table.codes = SharedValues<std::uint32_t>({0u});
+        table.words = SharedValues<DescriptorValue>({descriptor(3u)});
+        RegisteredImageView identity;
+        identity.resource = 1u;
+        identity.address = imageAddress;
+        table.resourceViews.push_back({1u, SharedValues<DescriptorValue>({descriptor(effectiveLastArray)}), {identity}});
+        result.tables.tables.push_back(std::move(table));
+        result.registeredImages.push_back(identity);
+        result.images.push_back(descriptor(3u));
+        result.images[0].dwords[0] = imageAddress;
+        return result;
+    };
+    const RecompileRequest request{};
+    const auto fourLayers = MaskedResultMemoKey(request, snapshot(3u, 0x1000u));
+    require(MaskedResultMemoKey(request, snapshot(3u, 0x2000u)) == fourLayers, "result memo masked table views: a direct image that only moved changed the masked key");
+    require(MaskedResultMemoKey(request, snapshot(1u, 0x1000u)) != fourLayers, "result memo masked table views: a table image whose normalized layer count changed kept the masked key");
+    auto other = snapshot(3u, 0x1000u);
+    other.tables.tables[0].resourceViews[0].resource = 2u;
+    require(MaskedResultMemoKey(request, other) != fourLayers, "result memo masked table views: a table view of another resource kept the masked key");
+    auto dropped = snapshot(3u, 0x1000u);
+    dropped.tables.tables[0].resourceViews.clear();
+    require(MaskedResultMemoKey(request, dropped) != fourLayers, "result memo masked table views: a table without normalized views kept the masked key");
 }
 
 std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
@@ -15489,6 +15541,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-image-address") {
             verifyResultMemoImageAddress();
             std::cout << "A result whose images only moved to other addresses is patched from the masked result memo\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-masked-table-views") {
+            verifyResultMemoMaskedTableViews();
+            std::cout << "The masked result memo key keeps the normalized views of image table resources\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways-masked") {
