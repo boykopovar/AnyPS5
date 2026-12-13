@@ -1,6 +1,5 @@
 #include "prx/libSceIcu/CharsetDetection.hpp"
 #include "prx/libc/include/General.hpp"
-#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucsdet.h"
 #include <cerrno>
 #include <cstddef>
@@ -8,24 +7,11 @@
 
 namespace {
 
-bool WritableGuest(void* target, std::size_t bytes) {
-    const int savedErrno = errno;
-    bool writable = false;
-    {
-        const GuestArena::HostWrite guard(target, bytes);
-        writable = guard.Open() && GuestWritable_nid_no_patch(target, bytes);
-    }
-    errno = savedErrno;
-    return writable;
-}
-
 bool EnterStatus(std::int32_t* error, UErrorCode& status, std::int32_t& previous, const char* caller) {
     if (!error) APS5_INVALID_ARG_EX;
-    if (!GuestCopyIn_nid_no_patch(&previous, error, sizeof(previous))) NotImplemented_nid_no_patch(caller);
+    if (!GuestCopyIn_nid_no_patch(&previous, error, sizeof(previous))) GuestFault_nid_no_patch(caller);
     status = static_cast<UErrorCode>(previous);
-    if (U_FAILURE(status)) return false;
-    if (!WritableGuest(error, sizeof(*error))) NotImplemented_nid_no_patch(caller);
-    return true;
+    return U_SUCCESS(status);
 }
 
 void LeaveStatus(std::int32_t* error, UErrorCode status, std::int32_t previous, const char* caller) {
@@ -34,7 +20,7 @@ void LeaveStatus(std::int32_t* error, UErrorCode status, std::int32_t previous, 
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(error, &updated, sizeof(updated));
         errno = savedErrno;
-        if (!copied) NotImplemented_nid_no_patch(caller);
+        if (!copied) GuestFault_nid_no_patch(caller);
     }
 }
 
@@ -80,17 +66,13 @@ const Icu::CharsetMatch** APS5_VABI ucsdet_detectAll_nid_postfix(Icu::CharsetDet
     if (!EnterStatus(error, status, previous, __func__)) return nullptr;
     if (!detector || !found) APS5_INVALID_ARG_EX;
     std::int32_t hostFound = 0;
-    if (!GuestCopyIn_nid_no_patch(&hostFound, found, sizeof(hostFound)) ||
-        !WritableGuest(found, sizeof(*found))) {
-        NotImplemented_nid_no_patch(__func__);
-    }
     const auto** matches =
         reinterpret_cast<const Icu::CharsetMatch**>(ucsdet_detectAll(Native(detector), &hostFound, &status));
-    {
+    if (status != U_MISSING_RESOURCE_ERROR) {
         const int savedErrno = errno;
         const bool copied = GuestCopyOut_nid_no_patch(found, &hostFound, sizeof(hostFound));
         errno = savedErrno;
-        if (!copied) NotImplemented_nid_no_patch(__func__);
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     LeaveStatus(error, status, previous, __func__);
     return matches;

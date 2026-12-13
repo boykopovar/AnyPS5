@@ -1,6 +1,8 @@
+import codecs
 import argparse
 from contextlib import suppress
 import getpass
+from io import BytesIO, TextIOWrapper
 import json
 import os
 import platform
@@ -15,6 +17,12 @@ from performance_compare import unique_json_object
 
 IPV4_OCTET = r"(?!25[6-9]|2[6-9][0-9]|[3-9][0-9]{2})\d{1,3}"
 IPV4 = re.compile(rf"\b(?:{IPV4_OCTET}\.){{3}}{IPV4_OCTET}\b")
+
+APPEND_MARKER = re.compile(rb"\[log\] ANYPS5_LOG_FILE: appending to this file, process [0-9]+\n")
+
+
+class AmbiguousLogEncoding(ValueError):
+    pass
 
 
 def redact(text, *, home, user, host):
@@ -103,7 +111,22 @@ def bundle_members(report, *, home, user, host, log=None, input_config=None, env
     if profile is not None and profile.is_file():
         members["anyps5-input-profile.ini"] = redact(profile.read_text(encoding="utf-8", errors="replace"), **identity)
     if log is not None and Path(log).is_file():
-        members["anyps5.log"] = redact(Path(log).read_text(encoding="utf-8", errors="replace"), **identity)
+        with Path(log).open("rb") as raw:
+            bom = raw.peek(4)[:4]
+            if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+                encoding = "utf-32"
+            elif bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+                encoding = "utf-16"
+            else:
+                encoding = "utf-8-sig"
+            source = raw
+            if encoding != "utf-8-sig":
+                content = raw.read()
+                if APPEND_MARKER.search(content):
+                    raise AmbiguousLogEncoding("log has ambiguous encoding; capture a fresh log using a single encoding")
+                source = BytesIO(content)
+            with TextIOWrapper(source, encoding=encoding, errors="replace") as stream:
+                members["anyps5.log"] = redact(stream.read(), **identity)
     if input_config is not None and Path(input_config).is_file():
         members["anyps5-input.ini"] = redact(Path(input_config).read_text(encoding="utf-8", errors="replace"), **identity)
     if environ is not None:
@@ -164,7 +187,9 @@ def main(argv=None):
             return 0
         names = make_bundle(args.report, args.out, **inputs)
     except (OSError, ValueError, RecursionError) as error:
-        message = "could not prepare the preview. Check the run report and input files." if args.preview else str(error)
+        message = str(error)
+        if args.preview and not isinstance(error, AmbiguousLogEncoding):
+            message = "could not prepare the preview. Check the run report and input files."
         print(f"bug_report: {message}", file=sys.stderr)
         return 1
     print(f"wrote {args.out}: {', '.join(names)}")
