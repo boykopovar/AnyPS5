@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <new>
 #include <string>
 
@@ -311,6 +312,160 @@ void TestReturnPagesCoalesceAndZeroBytes() {
     RequireConsistent(gapped);
 }
 
+void TestAddPageOverwrite() {
+    AmmPool::Records toUnpooled;
+    toUnpooled.pages.emplace(address, AmmPool::Page{0, 0, 3, true});
+    toUnpooled.pooledUses.emplace(0, 1);
+    AmmPool::AddPage(toUnpooled, address, AmmPool::Page{5 * page, 1, 1, false});
+    Require(toUnpooled.pooledUses.empty());
+    Require(toUnpooled.pool.size() == 1 && toUnpooled.pool.at(0) == page);
+    const auto unpooledEntry = toUnpooled.pages.at(address);
+    Require(unpooledEntry.physical == 5 * page && unpooledEntry.type == 1 && unpooledEntry.protection == 1 && !unpooledEntry.pooled);
+    RequireConsistent(toUnpooled);
+
+    AmmPool::Records toDifferentPooled;
+    toDifferentPooled.pages.emplace(address, AmmPool::Page{0, 0, 3, true});
+    toDifferentPooled.pooledUses.emplace(0, 1);
+    AmmPool::AddPage(toDifferentPooled, address, AmmPool::Page{2 * page, 1, 2, true});
+    Require(!toDifferentPooled.pooledUses.contains(0));
+    Require(toDifferentPooled.pooledUses.size() == 1 && toDifferentPooled.pooledUses.at(2 * page) == 1);
+    Require(toDifferentPooled.pool.size() == 1 && toDifferentPooled.pool.at(0) == page);
+    const auto differentEntry = toDifferentPooled.pages.at(address);
+    Require(differentEntry.physical == 2 * page && differentEntry.type == 1 && differentEntry.protection == 2 && differentEntry.pooled);
+    RequireConsistent(toDifferentPooled);
+
+    AmmPool::Records aliased;
+    aliased.pages.emplace(address, AmmPool::Page{0, 0, 3, true});
+    aliased.pages.emplace(address + page, AmmPool::Page{0, 0, 3, true});
+    aliased.pooledUses.emplace(0, 2);
+    AmmPool::AddPage(aliased, address, AmmPool::Page{2 * page, 1, 3, true});
+    Require(aliased.pooledUses.at(0) == 1 && aliased.pooledUses.at(2 * page) == 1);
+    Require(aliased.pool.empty());
+    RequireConsistent(aliased);
+
+    AmmPool::Records samePhysical;
+    samePhysical.pages.emplace(address, AmmPool::Page{0, 0, 3, true});
+    samePhysical.pooledUses.emplace(0, 1);
+    failingAllocation.store(0);
+    AmmPool::AddPage(samePhysical, address, AmmPool::Page{0, 2, 1, true});
+    const long remainingAllocation = failingAllocation.load();
+    failingAllocation.store(-1);
+    Require(remainingAllocation == 0);
+    Require(samePhysical.pooledUses.size() == 1 && samePhysical.pooledUses.at(0) == 1);
+    Require(samePhysical.pool.empty());
+    const auto updatedEntry = samePhysical.pages.at(address);
+    Require(updatedEntry.physical == 0 && updatedEntry.type == 2 && updatedEntry.protection == 1 && updatedEntry.pooled);
+    RequireConsistent(samePhysical);
+}
+
+void TestAddPageOverwriteAllocationFailures() {
+    long pooledFailures = 0;
+    for (long allocation = 0;; ++allocation) {
+        Require(allocation < 100);
+        AmmPool::Records records;
+        records.pool.emplace(0, page);
+        records.pages.emplace(address, AmmPool::Page{2 * page, 0, 3, true});
+        records.pooledUses.emplace(2 * page, 1);
+        const auto before = records;
+        bool failed = false;
+        failingAllocation.store(allocation);
+        try {
+            AmmPool::AddPage(records, address, AmmPool::Page{page, 1, 3, true});
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        failingAllocation.store(-1);
+        if (!failed) {
+            Require(records.pages.at(address).physical == page && !records.pooledUses.contains(2 * page));
+            Require(records.pooledUses.size() == 1 && records.pooledUses.at(page) == 1);
+            Require(records.pool.size() == 2 && records.pool.at(0) == page && records.pool.at(2 * page) == page);
+            RequireConsistent(records);
+            break;
+        }
+        ++pooledFailures;
+        Require(Equal(records, before));
+        RequireConsistent(records);
+    }
+    Require(pooledFailures >= 2);
+
+    long unpooledFailures = 0;
+    for (long allocation = 0;; ++allocation) {
+        Require(allocation < 100);
+        AmmPool::Records records;
+        records.pool.emplace(0, page);
+        records.pages.emplace(address, AmmPool::Page{2 * page, 0, 3, true});
+        records.pooledUses.emplace(2 * page, 1);
+        const auto before = records;
+        bool failed = false;
+        failingAllocation.store(allocation);
+        try {
+            AmmPool::AddPage(records, address, AmmPool::Page{5 * page, 1, 1, false});
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        failingAllocation.store(-1);
+        if (!failed) {
+            Require(!records.pages.at(address).pooled && records.pooledUses.empty());
+            Require(records.pool.size() == 2 && records.pool.at(0) == page && records.pool.at(2 * page) == page);
+            RequireConsistent(records);
+            break;
+        }
+        ++unpooledFailures;
+        Require(Equal(records, before));
+        RequireConsistent(records);
+    }
+    Require(unpooledFailures >= 1);
+}
+
+void TestMapScatteredValidation() {
+    auto unaligned = Fragmented();
+    const auto unalignedBefore = unaligned;
+    bool unalignedFailed = false;
+    try {
+        Map(unaligned, page + 1, [&](std::uint64_t, std::uint64_t, std::uint64_t) { Require(false); });
+    } catch (const std::runtime_error&) {
+        unalignedFailed = true;
+    }
+    Require(unalignedFailed && Equal(unaligned, unalignedBefore));
+    RequireConsistent(unaligned);
+
+    auto overflow = Fragmented();
+    const auto overflowBefore = overflow;
+    bool overflowFailed = false;
+    constexpr std::uint64_t wrappingAddress = std::numeric_limits<std::uint64_t>::max() - page + 1;
+    try {
+        AmmPool::MapScattered(overflow, wrappingAddress, 2 * page, 1, 3, [&](std::uint64_t, std::uint64_t, std::uint64_t) { Require(false); });
+    } catch (const std::runtime_error&) {
+        overflowFailed = true;
+    }
+    Require(overflowFailed && Equal(overflow, overflowBefore));
+    RequireConsistent(overflow);
+
+    auto overlapStart = Fragmented();
+    const auto overlapStartBefore = overlapStart;
+    bool overlapStartFailed = false;
+    try {
+        AmmPool::MapScattered(overlapStart, address - page, 2 * page, 1, 3, [&](std::uint64_t, std::uint64_t, std::uint64_t) { Require(false); });
+    } catch (const std::runtime_error&) {
+        overlapStartFailed = true;
+    }
+    Require(overlapStartFailed && Equal(overlapStart, overlapStartBefore));
+    RequireConsistent(overlapStart);
+
+    auto overlapMiddle = Fragmented();
+    overlapMiddle.pages.emplace(address + page, AmmPool::Page{5 * page, 0, 3, true});
+    overlapMiddle.pooledUses.emplace(5 * page, 1);
+    const auto overlapMiddleBefore = overlapMiddle;
+    bool overlapMiddleFailed = false;
+    try {
+        Map(overlapMiddle, 3 * page, [&](std::uint64_t, std::uint64_t, std::uint64_t) { Require(false); });
+    } catch (const std::runtime_error&) {
+        overlapMiddleFailed = true;
+    }
+    Require(overlapMiddleFailed && Equal(overlapMiddle, overlapMiddleBefore));
+    RequireConsistent(overlapMiddle);
+}
+
 }
 
 int main() {
@@ -325,6 +480,9 @@ int main() {
         TestAddPageFailures();
         TestTryTakeRunNoAllocation();
         TestReturnPagesCoalesceAndZeroBytes();
+        TestAddPageOverwrite();
+        TestAddPageOverwriteAllocationFailures();
+        TestMapScatteredValidation();
         std::puts("AMM scattered pool pages published exactly once");
         return 0;
     } catch (const std::exception& error) {

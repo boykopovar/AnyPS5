@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -67,22 +68,55 @@ inline bool TryTakeRun(Records& records, std::uint64_t bytes, std::uint64_t& off
 }
 
 inline void AddPage(Records& records, std::uint64_t address, const Page& page) {
-    if (!page.pooled) {
-        records.pages[address] = page;
+    const auto existing = records.pages.find(address);
+    if (existing == records.pages.end()) {
+        if (!page.pooled) {
+            records.pages[address] = page;
+            return;
+        }
+        const auto [uses, inserted] = records.pooledUses.try_emplace(page.physical, 0);
+        try {
+            records.pages[address] = page;
+        } catch (...) {
+            if (inserted) records.pooledUses.erase(uses);
+            throw;
+        }
+        ++uses->second;
         return;
     }
-    const auto [uses, inserted] = records.pooledUses.try_emplace(page.physical, 0);
-    try {
-        records.pages[address] = page;
-    } catch (...) {
-        if (inserted) records.pooledUses.erase(uses);
-        throw;
+    const Page oldPage = existing->second;
+    if (oldPage.pooled && page.pooled && oldPage.physical == page.physical) {
+        existing->second = page;
+        return;
     }
-    ++uses->second;
+    auto newUses = records.pooledUses.end();
+    bool inserted = false;
+    if (page.pooled) {
+        const auto [it, didInsert] = records.pooledUses.try_emplace(page.physical, 0);
+        newUses = it;
+        inserted = didInsert;
+    }
+    auto oldUses = records.pooledUses.end();
+    if (oldPage.pooled) oldUses = records.pooledUses.find(oldPage.physical);
+    if (oldPage.pooled && oldUses != records.pooledUses.end() && oldUses->second == 1) {
+        try {
+            ReturnPages(records, oldPage.physical, PageBytes);
+        } catch (...) {
+            if (inserted) records.pooledUses.erase(newUses);
+            throw;
+        }
+    }
+    existing->second = page;
+    if (page.pooled) ++newUses->second;
+    if (oldUses != records.pooledUses.end() && --oldUses->second == 0) records.pooledUses.erase(oldUses);
 }
 
 template <class MapRun>
 void MapScattered(Records& records, std::uint64_t address, std::uint64_t bytes, std::int32_t type, std::int32_t protection, MapRun&& mapRun) {
+    if (bytes % PageBytes != 0) throw std::runtime_error("AMM: unaligned size " + std::to_string(bytes) + " bytes for scattered map");
+    if (address > std::numeric_limits<std::uint64_t>::max() - bytes) throw std::runtime_error("AMM: address range overflow in scattered map");
+    const auto existing = records.pages.lower_bound(address);
+    if (existing != records.pages.end() && existing->first < address + bytes) throw std::runtime_error("AMM: scattered map overlaps existing page");
     std::uint64_t free = 0;
     for (const auto& [offset, size] : records.pool) free += size;
     if (free < bytes) throw std::runtime_error("AMM: no free run of " + std::to_string(bytes) + " bytes in the direct memory given to the mapper");
