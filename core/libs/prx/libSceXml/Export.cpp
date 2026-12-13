@@ -154,9 +154,9 @@ std::size_t GuestStringLength(const char* buffer) {
 }
 
 void XmlTerminate(XmlHandle* self) {
-    ActiveInitializerGate gate(self);
     XmlHandle localSelf{};
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
+    ActiveInitializerGate gate(self);
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
     try {
         XmlEngineRelease();

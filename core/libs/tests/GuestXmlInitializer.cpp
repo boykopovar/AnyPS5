@@ -376,6 +376,68 @@ void TestRetainedFailedHandleDoesNotReleaseOtherClaim() {
     }
 }
 
+void TestTerminateEmptyHandleKeepsActiveClaim() {
+    PausedAllocator retiredOwner{};
+    retiredOwner.base.vtable = &g_pausedVtable;
+    retiredOwner.userData = reinterpret_cast<void*>(0x1234);
+    PausedAllocator parked{};
+    parked.base.vtable = &g_pausedVtable;
+    parked.userData = reinterpret_cast<void*>(0x5678);
+    parked.pauseAt = 2;
+    PausedAllocator excluded{};
+    excluded.base.vtable = &g_pausedVtable;
+    excluded.userData = reinterpret_cast<void*>(0x9abc);
+    const XmlInitParameter retiredOwnerParameter{&retiredOwner.base, retiredOwner.userData, {0x10000, 0x7777}};
+    const XmlInitParameter parkedParameter{&parked.base, parked.userData, {0x10000, 0x7777}};
+    const XmlInitParameter excludedParameter{&excluded.base, excluded.userData, {0x10000, 0x7777}};
+    XmlHandle retired{nullptr};
+    XmlHandle empty{nullptr};
+    XmlHandle parkedHandle{nullptr};
+    XmlHandle excludedHandle{nullptr};
+
+    Require(Initialize(&retired, &retiredOwnerParameter) == 0 && retired.impl != nullptr, "the handle retired before the parked initializer initializes");
+    Require(Terminate(&retired, &retiredOwnerParameter) == 0 && retired.impl == nullptr, "the handle retired before the parked initializer terminates");
+    retiredOwner.log.clear();
+
+    int resultParked = -1;
+    std::thread worker([&] {
+        resultParked = Initialize(&parkedHandle, &parkedParameter);
+    });
+    {
+        std::unique_lock lock(parked.mutex);
+        parked.changed.wait(lock, [&parked] { return parked.paused; });
+    }
+
+    Require(Terminate(&empty, nullptr) == static_cast<int>(0x80850002) && empty.impl == nullptr, "terminating a zero-initialized handle reports the uninitialized status");
+    Require(Terminate(&retired, nullptr) == static_cast<int>(0x80850002) && retired.impl == nullptr, "terminating a handle retired by an earlier terminate reports the uninitialized status");
+    Require(retiredOwner.log.empty(), "terminating an empty handle calls no allocator");
+
+    const int resultExcluded = Initialize(&excludedHandle, &excludedParameter);
+    if (resultExcluded != 0x00850003 || excludedHandle.impl != nullptr) {
+        std::fprintf(stderr, "excluded: result %#x set %d log '%s'\n", static_cast<unsigned>(resultExcluded), excludedHandle.impl != nullptr ? 1 : 0, excluded.log.c_str());
+        Require(false, "an empty handle terminated while another initializer is parked keeps that initializer's claim");
+    }
+    Require(excluded.allocations == 0 && excluded.blocks.empty(), "the excluded initializer never calls its allocator");
+
+    {
+        std::lock_guard lock(parked.mutex);
+        parked.release = true;
+    }
+    parked.changed.notify_all();
+    worker.join();
+
+    Require(resultParked == 0 && parkedHandle.impl != nullptr, "the parked initializer completes after the empty handles are terminated");
+    Require(parked.log == "a32 a16 a200 ", "the parked initializer allocates the wrapper and the engine block");
+    Require(Terminate(&parkedHandle, &parkedParameter) == 0, "the parked initializer terminates");
+    Require(parked.log == "a32 a16 a200 f2 f1 f0 ", "the parked initializer frees only its own blocks");
+    for (void* block : parked.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : retiredOwner.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
 struct FaultingAllocator {
     XmlMemAllocator base;
     void* userData;
@@ -737,6 +799,7 @@ int main() {
     TestSimpleDataConstructors();
     TestTwoAllocators();
     TestConcurrentInitialize();
+    TestTerminateEmptyHandleKeepsActiveClaim();
     TestInitializerAllocatorFault();
     TestInitializer();
     TestSaxSplitUtf8Bom();
