@@ -203,8 +203,8 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_SIG_new_nid_postfix(void) {
 }
 
 int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r, Bignum* s) {
-    if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     if (!r || !s) return 0;
+    if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     LibreSsl3EcdsaSig host{};
     const LibreSsl3EcdsaSig updated{r, s};
     {

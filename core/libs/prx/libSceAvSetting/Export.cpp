@@ -772,7 +772,7 @@ APS5_EXPORT("Iv3zoMND6xU", libSceAvSettingUnknown_Iv3zoMND6xU_nid_no_patch);
 int APS5_VABI libSceAvSettingUnknown_JUxonNYB9xk_nid_no_patch(const void* argument1) {
     if (argument1 == nullptr) return Error0002;
     std::uint32_t value = 0;
-    if (!ReadWord(argument1, value)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadWord(argument1, value)) GuestFault_nid_no_patch(__func__);
     if (value > 2) return Error0002;
     return ErrorNotInitialized;
 }
@@ -821,7 +821,7 @@ APS5_EXPORT("cK+dKi9GYYA", libSceAvSettingUnknown_cK_plus_dKi9GYYA_nid_no_patch)
 int APS5_VABI libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch(std::uint32_t argument1, const void* argument2) {
     if (argument2 == nullptr || argument1 < 1 || argument1 > 2) return Error0002;
     std::uint32_t value = 0;
-    if (!ReadWord(argument2, value)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadWord(argument2, value)) GuestFault_nid_no_patch(__func__);
     if (value > 2) return Error0002;
     return ErrorNotInitialized;
 }
@@ -829,7 +829,7 @@ APS5_EXPORT("ftQASJeHi6M", libSceAvSettingUnknown_ftQASJeHi6M_nid_no_patch);
 
 int APS5_VABI libSceAvSettingUnknown_kvYuLJa0CyU_nid_no_patch(const void* videoOutMode) {
     std::uint32_t modeFlags = 0;
-    if (!ReadAvSettingField(videoOutMode, 0x30, modeFlags)) NotImplemented_nid_no_patch(__func__);
+    if (!ReadAvSettingField(videoOutMode, 0x30, modeFlags)) GuestFault_nid_no_patch(__func__);
     return static_cast<int>((modeFlags >> 8) & 1);
 }
 APS5_EXPORT("kvYuLJa0CyU", libSceAvSettingUnknown_kvYuLJa0CyU_nid_no_patch);

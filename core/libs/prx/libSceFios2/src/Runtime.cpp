@@ -239,10 +239,12 @@ void ExecuteOpLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<O
 }
 
 bool CancelQueuedLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
-    if (op->done || !op->queued || op->executing) return false;
-    auto& pending = Global().pending;
-    pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
-    op->queued = false;
+    if (op->ioDone || op->executing || (!op->queued && !op->cancelled)) return false;
+    if (op->queued) {
+        auto& pending = Global().pending;
+        pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
+        op->queued = false;
+    }
     op->cancelled = true;
     Completion completion{SCE_FIOS_ERROR_CANCELLED, 0};
     CompleteOpLocked(lock, op, completion, nullptr);
@@ -484,6 +486,8 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     if (found->queued) {
         found->syncRequested = true;
         Global().workAvailable.notify_one();
+    } else if (found->cancelled) {
+        CancelQueuedLocked(lock, found);
     }
 
     Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
@@ -673,10 +677,17 @@ std::uint32_t ListOps(SceFiosOp* out, std::uint32_t capacity) {
 }
 
 void CancelAll() {
-    std::unique_lock lock(Global().mutex);
+    auto& state = Global();
+    std::unique_lock lock(state.mutex);
     std::vector<std::shared_ptr<Op>> queued;
-    for (const SceFiosOp id : Global().pending) {
-        if (const auto found = FindOp(Global(), id)) queued.push_back(found);
+    queued.reserve(state.pending.size());
+    for (const SceFiosOp id : state.pending) {
+        if (const auto op = FindOp(state, id)) queued.push_back(op);
+    }
+    state.pending.clear();
+    for (const auto& op : queued) {
+        op->queued = false;
+        op->cancelled = true;
     }
     for (const auto& op : queued) CancelQueuedLocked(lock, op);
 }
