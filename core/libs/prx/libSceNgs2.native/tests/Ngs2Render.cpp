@@ -4127,9 +4127,21 @@ static void TestRenderScratchAndChunkedPcm() {
         const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(std::int16_t), SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2};
         Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
         Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
-        for (std::uint32_t i = 8; i < Grain; ++i) {
-            Require(out[i * 2] > 0 && out[i * 2 + 1] < 0);
-            Require(std::abs(static_cast<int>(out[i * 2]) + static_cast<int>(out[i * 2 + 1])) <= 1);
+        const float attack = std::exp(-1.0f / static_cast<float>(static_cast<std::int32_t>(0.005f * 48000.0f)));
+        const float target = (0.2f + (0.9f - 0.2f) * 0.25f) / 0.9f;
+        float expectedGain = 1.0f;
+        for (std::uint32_t i = 0; i < Grain; ++i) expectedGain = attack * expectedGain + (1.0f - attack) * target;
+        for (std::uint32_t i = 0; i < Grain; ++i) {
+            expectedGain = attack * expectedGain + (1.0f - attack) * target;
+            if (i >= 8) {
+                Require(out[i * 2] > 0 && out[i * 2 + 1] < 0);
+                Require(std::abs(static_cast<int>(out[i * 2]) + static_cast<int>(out[i * 2 + 1])) <= 1);
+            }
+            if (i == 32 || i == 128 || i == Grain - 1) {
+                const int expected = static_cast<int>(0.9f * expectedGain * 32767.0f);
+                Require(std::abs(static_cast<int>(out[i * 2]) - expected) <= 1);
+                Require(std::abs(static_cast<int>(out[i * 2 + 1]) + expected) <= 1);
+            }
         }
         Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
     }

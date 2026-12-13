@@ -112,10 +112,18 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
             block.data == nullptr ? nullptr : block.data + block.dataCursor,
             dest + written, stride, run);
         const std::uint64_t totalBlockSamples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
-        const std::uint64_t consumedStart = totalBlockSamples - voice.pcmRemaining;
-        const std::uint64_t consumedEnd = consumedStart + run;
-        const std::uint64_t skip = block.info.num_skip_samples;
-        if (consumedEnd > skip) voice.decodedSamples += consumedEnd - std::max(consumedStart, skip);
+        if (voice.pcmRemaining <= totalBlockSamples) {
+            const std::uint64_t consumedStart = totalBlockSamples - voice.pcmRemaining;
+            const std::uint64_t consumedEnd = consumedStart + run;
+            const std::uint64_t skip = block.info.num_skip_samples;
+            if (consumedEnd > skip) voice.decodedSamples += consumedEnd - std::max(consumedStart, skip);
+        } else {
+            const std::uint32_t total32 = block.info.num_skip_samples + block.info.num_samples;
+            for (std::uint32_t s = 0; s < run; ++s) {
+                const std::uint32_t blockSample = total32 - (voice.pcmRemaining - s);
+                if (blockSample >= block.info.num_skip_samples) ++voice.decodedSamples;
+            }
+        }
         written += run;
         voice.pcmRemaining -= run;
         const std::size_t prevCursor = block.dataCursor;
@@ -239,17 +247,13 @@ struct OutputByteList {
     static constexpr std::size_t InlineCapacity = 32;
     std::array<std::size_t, InlineCapacity> inlineData{};
     std::vector<std::size_t> heapData;
-    std::size_t* data = inlineData.data();
 
     explicit OutputByteList(std::size_t count) {
-        if (count > InlineCapacity) {
-            heapData.assign(count, 0);
-            data = heapData.data();
-        }
+        if (count > InlineCapacity) heapData.assign(count, 0);
     }
 
-    std::size_t& operator[](std::size_t index) { return data[index]; }
-    std::size_t operator[](std::size_t index) const { return data[index]; }
+    std::size_t& operator[](std::size_t index) { return heapData.empty() ? inlineData[index] : heapData[index]; }
+    std::size_t operator[](std::size_t index) const { return heapData.empty() ? inlineData[index] : heapData[index]; }
 };
 
 static void RenderVoice(Ngs2Voice& voice, const Ngs2RenderGraph& graph, std::uint32_t grain, std::uint32_t systemRate);
@@ -1008,7 +1012,8 @@ static void RenderScheduled(Ngs2System& system, Ngs2RenderScratch& scratch, std:
                 const auto edge = graph.incomingEdges[e];
                 const auto* source = voices[edge.sourceIndex];
                 if (!ScheduledVoice(*source)) continue;
-                if (PortMixesAudio(source->ports[edge.portIndex])) value = std::max(value, self(self, edge.sourceIndex) + 1);
+                const auto& port = source->ports[edge.portIndex];
+                if (port.dest == voices[i] && PortMixesAudio(port)) value = std::max(value, self(self, edge.sourceIndex) + 1);
             }
         }
         visiting[i] = 0;

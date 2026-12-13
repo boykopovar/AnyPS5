@@ -247,6 +247,10 @@ void Ngs2Voice::ResetSetup() {
     SetEvent(SCE_NGS2_VOICE_EVENT_STOP_IMM);
     Ngs2ResetCustomReverb(*this);
     Ngs2ResetPitchShift(*this);
+    if (rack != nullptr && rack->system != nullptr &&
+        std::any_of(ports.begin(), ports.end(), [](const Ngs2Port& port) { return port.dest != nullptr; })) {
+        ++rack->system->topologyGeneration;
+    }
     std::fill(ports.begin(), ports.end(), Ngs2Port{});
     for (auto& matrix : matrices) matrix.clear();
     filters.clear();
