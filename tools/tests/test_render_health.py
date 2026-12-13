@@ -14,6 +14,18 @@ class RenderTests(unittest.TestCase):
     def bmp(self, bits, height, pixels):
         return b"BM" + bytes(8) + struct.pack("<IIiiHHI", 54, 40, 1, height, 1, bits, 0) + bytes(20) + pixels
 
+    def test_targets(self):
+        from unittest.mock import patch
+
+        result = subject.capture_stats(["draw-selected token=3 submission=5 target=0"])
+        self.assertEqual(result["selected_targets"], 0)
+        with patch.object(subject, "read_report", return_value={"game": {"titleId": None}}), \
+                patch.object(subject, "analyze_rendering", return_value={}), \
+                patch.object(sys, "argv", ["render_health", "a", "--baseline", "b"]), \
+                patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            subject.main()
+        self.assertEqual(error.exception.code, 2)
+
     def test_orientation(self):
         a = subject.sample(self.bmp(24, 2, bytes(range(8))))
         b = subject.sample(self.bmp(32, -2, bytes([4, 5, 6, 0, 0, 1, 2, 0])))

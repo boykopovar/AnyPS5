@@ -58,7 +58,7 @@ def capture_stats(lines):
             submissions.add(submission[1])
         if match[1] == "draw-selected":
             target = re.search(r"\btarget=([0-9a-fA-F]+)\b", line)
-            if target:
+            if target and int(target[1], 16):
                 targets.add(int(target[1], 16))
     return dict(events=events, draw_submissions=len(submissions), selected_targets=len(targets))
 
@@ -117,8 +117,9 @@ def main():
         if args.baseline:
             previous = [sample(p.read_bytes()) for p in args.previous]
             old = read_report(args.baseline)
-            if report["game"].get("titleId") != old["game"].get("titleId"):
-                raise ValueError("different title IDs")
+            title = report["game"].get("titleId")
+            if not isinstance(title, str) or not title.strip() or title != old["game"].get("titleId"):
+                raise ValueError("expected known, matching title IDs")
             result["baseline"] = analyze_rendering(old, previous)
             result.update(compare_samples(previous, current))
         elif args.previous:
