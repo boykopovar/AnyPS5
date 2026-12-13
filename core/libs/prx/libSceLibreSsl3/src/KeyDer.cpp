@@ -346,6 +346,7 @@
  * [including the GNU Public Licence.]
  */
 
+#include "prx/libc/include/HostEntropy.hpp"
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
@@ -1644,6 +1645,55 @@ bool DecryptCbc(const Pkcs8CipherChoice& cipher, const unsigned char* key, unsig
     return status == 0;
 }
 
+bool EncryptCbc(const Pkcs8CipherChoice& cipher, const unsigned char* key, unsigned char* iv, std::vector<unsigned char>& data) {
+    int status = 0;
+    if (cipher.kind == Pkcs8Cipher::AesCbc) {
+        mbedtls_aes_context context;
+        mbedtls_aes_init(&context);
+        status = mbedtls_aes_setkey_enc(&context, key, static_cast<unsigned int>(cipher.keyLength * 8));
+        if (status == 0) status = mbedtls_aes_crypt_cbc(&context, MBEDTLS_AES_ENCRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_aes_free(&context);
+    } else if (cipher.kind == Pkcs8Cipher::DesCbc) {
+        mbedtls_des_context context;
+        mbedtls_des_init(&context);
+        status = mbedtls_des_setkey_enc(&context, key);
+        if (status == 0) status = mbedtls_des_crypt_cbc(&context, MBEDTLS_DES_ENCRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_des_free(&context);
+    } else {
+        mbedtls_des3_context context;
+        mbedtls_des3_init(&context);
+        status = mbedtls_des3_set3key_enc(&context, key);
+        if (status == 0) status = mbedtls_des3_crypt_cbc(&context, MBEDTLS_DES_ENCRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_des3_free(&context);
+    }
+    return status == 0;
+}
+
+struct Pkcs8CipherForNid {
+    int nid;
+    Pkcs8CipherChoice choice;
+    std::span<const unsigned char> oid;
+};
+
+constexpr unsigned char Aes128CbcOid[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02};
+constexpr unsigned char Aes192CbcOid[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16};
+constexpr unsigned char Aes256CbcOid[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a};
+constexpr unsigned char Pbkdf2Oid[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c};
+constexpr unsigned char Pbes2Oid[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d};
+constexpr int Pkcs5SaltLength = 8;
+constexpr unsigned char Pkcs5DefaultIterations[] = {0x08, 0x00};
+
+std::optional<Pkcs8CipherForNid> Pbes2CipherForNid(int nid) {
+    switch (nid) {
+    case 419: return Pkcs8CipherForNid {nid, {Pkcs8Cipher::AesCbc, 16, 16}, Aes128CbcOid};
+    case 423: return Pkcs8CipherForNid {nid, {Pkcs8Cipher::AesCbc, 24, 16}, Aes192CbcOid};
+    case 427: return Pkcs8CipherForNid {nid, {Pkcs8Cipher::AesCbc, 32, 16}, Aes256CbcOid};
+    case 31: return Pkcs8CipherForNid {nid, {Pkcs8Cipher::DesCbc, 8, 8}, DesCbcOid};
+    case 44: return Pkcs8CipherForNid {nid, {Pkcs8Cipher::DesEde3Cbc, 24, 8}, DesEde3CbcOid};
+    default: return std::nullopt;
+    }
+}
+
 bool DecryptPbes2(std::span<const unsigned char> parameter, std::optional<unsigned char> parameterTag, const char* password,
     int passwordLength, std::span<const unsigned char> encrypted, std::vector<unsigned char>& plain) {
     if (parameterTag != 0x30) return PbeFailure(EvpRDecodeError);
@@ -2324,4 +2374,48 @@ LibreSsl3Pkcs8PrivKeyInfo* DecryptPkcs8_nid_no_patch(const LibreSsl3EncryptedPkc
     auto* info = DecodePkcs8(remaining);
     if (info == nullptr) PutError(ErrLibPkcs12, Pkcs12RDecodeError);
     return info;
+}
+
+bool EncryptPkcs8_nid_no_patch(const LibreSsl3Pkcs8PrivKeyInfo* info, int cipherNid, const char* password, int passwordLength,
+    std::vector<unsigned char>& output) {
+    const auto cipher = Pbes2CipherForNid(cipherNid);
+    if (!cipher) NotImplemented_nid_no_patch("PKCS5_pbe2_set: a cipher other than AES-CBC, DES-CBC and DES-EDE3-CBC");
+    const int plainLength = i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(info, nullptr);
+    if (plainLength <= 0) throw std::logic_error("PKCS8_encrypt: the key info does not encode");
+    const std::size_t block = static_cast<std::size_t>(cipher->choice.ivLength);
+    const std::size_t padding = block - static_cast<std::size_t>(plainLength) % block;
+    std::vector<unsigned char> data(static_cast<std::size_t>(plainLength) + padding, static_cast<unsigned char>(padding));
+    struct DataWipe {
+        std::vector<unsigned char>& data;
+        ~DataWipe() { std::fill(data.begin(), data.end(), static_cast<unsigned char>(0)); }
+    } dataWipe {data};
+    unsigned char* cursor = data.data();
+    if (i2d_PKCS8_PRIV_KEY_INFO_nid_postfix(info, &cursor) != plainLength) throw std::logic_error("PKCS8_encrypt: the key info changed size");
+    std::array<unsigned char, Pkcs5SaltLength> salt {};
+    std::array<unsigned char, 16> iv {};
+    HostEntropy_nid_no_patch(iv.data(), block);
+    HostEntropy_nid_no_patch(salt.data(), salt.size());
+    std::array<unsigned char, 32> key {};
+    struct KeyWipe {
+        std::array<unsigned char, 32>& key;
+        ~KeyWipe() { std::fill(key.begin(), key.end(), static_cast<unsigned char>(0)); }
+    } keyWipe {key};
+    if (PKCS5_PBKDF2_HMAC_nid_postfix(password, passwordLength, salt.data(), Pkcs5SaltLength, 2048,
+            reinterpret_cast<const EvpMd*>(EVP_sha1_nid_postfix()), cipher->choice.keyLength, key.data()) != 1)
+        throw std::runtime_error("PKCS8_encrypt: PBKDF2 failed");
+    std::vector<unsigned char> kdfParameters = Wrap(0x04, salt);
+    Append(kdfParameters, Wrap(0x02, Pkcs5DefaultIterations));
+    std::vector<unsigned char> keyFunction = Wrap(0x06, Pbkdf2Oid);
+    Append(keyFunction, Wrap(0x30, kdfParameters));
+    std::vector<unsigned char> scheme = Wrap(0x06, cipher->oid);
+    Append(scheme, Wrap(0x04, std::span<const unsigned char>(iv.data(), block)));
+    std::vector<unsigned char> pbes2Parameters = Wrap(0x30, keyFunction);
+    Append(pbes2Parameters, Wrap(0x30, scheme));
+    std::vector<unsigned char> algorithm = Wrap(0x06, Pbes2Oid);
+    Append(algorithm, Wrap(0x30, pbes2Parameters));
+    if (!EncryptCbc(cipher->choice, key.data(), iv.data(), data)) throw std::runtime_error("PKCS8_encrypt: the cipher failed");
+    std::vector<unsigned char> body = Wrap(0x30, algorithm);
+    Append(body, Wrap(0x04, data));
+    output = Wrap(0x30, body);
+    return true;
 }

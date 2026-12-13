@@ -82,5 +82,7 @@ struct LibreSsl3EncryptedPkcs8 {
 };
 
 bool DecodeX509Sig_nid_no_patch(const unsigned char* der, std::size_t length, LibreSsl3EncryptedPkcs8& output);
+bool EncryptPkcs8_nid_no_patch(const LibreSsl3Pkcs8PrivKeyInfo* info, int cipherNid, const char* password, int passwordLength,
+    std::vector<unsigned char>& output);
 LibreSsl3Pkcs8PrivKeyInfo* DecryptPkcs8_nid_no_patch(const LibreSsl3EncryptedPkcs8& input, const char* password,
     int passwordLength);

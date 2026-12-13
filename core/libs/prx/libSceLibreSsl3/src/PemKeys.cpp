@@ -169,6 +169,7 @@ constexpr int EvpWrongFinalBlockLength = 109;
 constexpr int PemNotEncrypted = 106;
 constexpr int PemNotProcType = 107;
 constexpr int PemNoStartLine = 108;
+constexpr int PemReadKey = 111;
 constexpr int PemShortHeader = 112;
 constexpr int PemErrorConvertingPrivateKey = 115;
 
@@ -233,10 +234,6 @@ constexpr const char* BinaryToAscii = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmno
 
 void PutPemError(int reason) {
     LibreSslPutError_nid_no_patch(PemLibrary, AnyFunction, reason);
-}
-
-[[noreturn]] void EncryptedPrivateKeyUnsupported() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 [[noreturn]] void OldPrivateKeyDecodeUnsupported() {
@@ -1090,6 +1087,38 @@ int WritePkcs8PrivateKey(LibreSsl::Bio* bio, const LibreSsl3EvpPkey* key) {
     return written > 0 ? 1 : 0;
 }
 
+int WriteEncryptedPkcs8PrivateKey(LibreSsl::Bio* bio, const LibreSsl3EvpPkey* key, const LibreSsl3EvpCipher* cipher,
+    const unsigned char* keyString, int keyLength, LibreSslPemPasswordCallback passwordCallback, void* userData) {
+    LibreSsl3EvpCipher localCipher {};
+    if (!CopyIn(cipher, localCipher)) GuestFault_nid_no_patch("PEM_write_bio_PrivateKey");
+    std::unique_ptr<LibreSsl3Pkcs8PrivKeyInfo, decltype(&PKCS8_PRIV_KEY_INFO_free_nid_postfix)> p8inf(
+        EVP_PKEY2PKCS8_nid_postfix(key), PKCS8_PRIV_KEY_INFO_free_nid_postfix);
+    if (p8inf == nullptr) {
+        PutPemError(PemErrorConvertingPrivateKey);
+        return 0;
+    }
+    char buffer[PemBufferSize] {};
+    const WipeOnExit wipeBuffer {buffer, sizeof(buffer)};
+    const char* password = reinterpret_cast<const char*>(keyString);
+    int passwordLength = keyLength;
+    if (password == nullptr) {
+        passwordLength = passwordCallback != nullptr ? passwordCallback(buffer, PemBufferSize, 1, userData)
+                                                     : DefaultPassword(buffer, PemBufferSize, userData);
+        if (passwordLength <= 0) {
+            PutPemError(PemReadKey);
+            return 0;
+        }
+        if (passwordLength > PemBufferSize) NotImplemented_nid_no_patch("PEM_write_bio_PrivateKey: a pass phrase longer than its buffer");
+        password = buffer;
+    }
+    std::vector<unsigned char> der;
+    EncryptPkcs8_nid_no_patch(p8inf.get(), localCipher.nid, password, passwordLength, der);
+    p8inf.reset();
+    const int written = WritePem(bio, EncryptedPrivateKeyLabel, "", der.data(), static_cast<int>(der.size()));
+    std::fill(der.begin(), der.end(), static_cast<unsigned char>(0));
+    return written > 0 ? 1 : 0;
+}
+
 }
 
 extern "C" {
@@ -1185,11 +1214,6 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PUBKEY_nid_postfix(LibreSsl::Bio* bio, 
 int APS5_VABI PEM_write_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey* key,
     const LibreSsl3EvpCipher* cipher, unsigned char* keyString, int keyLength,
     LibreSslPemPasswordCallback passwordCallback, void* userData) {
-    static_cast<void>(keyString);
-    static_cast<void>(keyLength);
-    static_cast<void>(passwordCallback);
-    static_cast<void>(userData);
-    if (cipher != nullptr) EncryptedPrivateKeyUnsupported();
     if (key == nullptr) throw std::invalid_argument("PEM_write_bio_PrivateKey: null key");
     LibreSsl3EvpPkey localKey {};
     if (!CopyIn(key, localKey))
@@ -1199,6 +1223,8 @@ int APS5_VABI PEM_write_bio_PrivateKey_nid_postfix(LibreSsl::Bio* bio, LibreSsl3
         if (!CopyIn(bio, localBio))
             throw std::invalid_argument("PEM_write_bio_PrivateKey: unreadable BIO");
     }
+    if (cipher != nullptr)
+        return WriteEncryptedPkcs8PrivateKey(bio, key, cipher, keyString, keyLength, passwordCallback, userData);
     return WritePkcs8PrivateKey(bio, key);
 }
 

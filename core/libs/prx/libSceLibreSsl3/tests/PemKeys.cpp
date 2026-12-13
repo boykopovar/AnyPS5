@@ -8,7 +8,9 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <mbedtls/des.h>
 #include <mbedtls/md5.h>
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1052,18 +1054,118 @@ void TestPasswordCallbackNotCalled() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(privateRead);
 }
 
-void TestEncryptedRejected() {
-    bool thrown = false;
+std::vector<unsigned char> WrittenEncryptedBytes(LibreSsl3EvpPkey* key, const LibreSsl3EvpCipher* cipher, const char* keyString,
+    int keyLength, LibreSslPemPasswordCallback callback, void* userData, int expected = 1) {
+    auto* bio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(bio != nullptr);
+    auto* bytes = reinterpret_cast<unsigned char*>(const_cast<char*>(keyString));
+    Require(PEM_write_bio_PrivateKey_nid_postfix(bio, key, cipher, bytes, keyLength, callback, userData) == expected);
+    char* pointer = nullptr;
+    const std::int64_t length = BIO_ctrl_nid_postfix(bio, BioCommandMemPointer, 0, &pointer);
+    std::vector<unsigned char> written;
+    if (length > 0) written.assign(pointer, pointer + length);
+    BIO_free_nid_postfix(bio);
+    return written;
+}
+
+bool Contains(const std::vector<unsigned char>& data, std::initializer_list<unsigned char> needle) {
+    return std::search(data.begin(), data.end(), needle.begin(), needle.end()) != data.end();
+}
+
+void RequireEncryptedRoundTrip(LibreSsl3EvpPkey* key, const LibreSsl3EvpCipher* cipher, std::size_t ivLength,
+    std::initializer_list<unsigned char> cipherOid) {
+    const std::vector<unsigned char> plain = WrittenPrivateBytes(key, nullptr);
+    ERR_clear_error_nid_postfix();
+    const std::vector<unsigned char> written = WrittenEncryptedBytes(key, cipher, "secret", 6, nullptr, nullptr);
+    const std::string text(written.begin(), written.end());
+    Require(text.rfind("-----BEGIN ENCRYPTED PRIVATE KEY-----\n", 0) == 0);
+    Require(text.find("Proc-Type") == std::string::npos);
+    Require(text.size() > 36 && text.compare(text.size() - 36, 36, "-----END ENCRYPTED PRIVATE KEY-----\n") == 0);
+    const std::vector<unsigned char> der = BodyBytes(written);
+    Require(Contains(der, {0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0d}));
+    Require(Contains(der, {0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05, 0x0c, 0x30, 0x0e, 0x04, 0x08}));
+    Require(Contains(der, {0x02, 0x02, 0x08, 0x00}));
+    Require(!Contains(der, {0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02}));
+    Require(Contains(der, cipherOid));
+    std::vector<unsigned char> ivHeader(cipherOid);
+    ivHeader.push_back(0x04);
+    ivHeader.push_back(static_cast<unsigned char>(ivLength));
+    Require(std::search(der.begin(), der.end(), ivHeader.begin(), ivHeader.end()) != der.end());
+    ExpectEmptyQueue();
+    passwordCallbackCalls = 0;
+    auto* decoded = ReadPrivateKey(written, nullptr, SecretPasswordCallback, nullptr);
+    Require(decoded != nullptr && passwordCallbackCalls == 1);
+    Require(WrittenPrivateBytes(decoded, nullptr) == plain);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+    char wrong[] = "wrong";
+    Require(ReadPrivateKey(written, nullptr, nullptr, wrong) == nullptr);
+    ERR_clear_error_nid_postfix();
+    Require(WrittenEncryptedBytes(key, cipher, "secret", 6, nullptr, nullptr) != written);
+}
+
+void TestEncryptedWrite() {
     auto* key = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
-    const void* cipher = EVP_aes_256_cbc_nid_postfix();
-    Require(cipher != nullptr);
+    const auto* aes128 = reinterpret_cast<const LibreSsl3EvpCipher*>(EVP_aes_128_cbc_nid_postfix());
+    const auto* aes192 = reinterpret_cast<const LibreSsl3EvpCipher*>(EVP_aes_192_cbc_nid_postfix());
+    const auto* aes256 = reinterpret_cast<const LibreSsl3EvpCipher*>(EVP_aes_256_cbc_nid_postfix());
+    RequireEncryptedRoundTrip(key, aes128, 16, {0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x02});
+    RequireEncryptedRoundTrip(key, aes192, 16, {0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x16});
+    RequireEncryptedRoundTrip(key, aes256, 16, {0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2a});
+    LibreSsl3EvpCipher des = *aes128;
+    des.nid = 31;
+    RequireEncryptedRoundTrip(key, &des, 8, {0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x07});
+    des.nid = 44;
+    RequireEncryptedRoundTrip(key, &des, 8, {0x06, 0x08, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07});
+
+    passwordCallbackCalls = 0;
+    std::vector<unsigned char> written = WrittenEncryptedBytes(key, aes256, nullptr, 0, SecretPasswordCallback, nullptr);
+    Require(passwordCallbackCalls == 1 && passwordCallbackSize == 1024 && passwordCallbackFlag == 1);
+    char secret[] = "secret";
+    auto* decoded = ReadPrivateKey(written, nullptr, nullptr, secret);
+    Require(decoded != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    char other[] = "other";
+    written = WrittenEncryptedBytes(key, aes256, nullptr, 0, nullptr, other);
+    Require(ReadPrivateKey(written, nullptr, nullptr, secret) == nullptr);
+    ERR_clear_error_nid_postfix();
+    decoded = ReadPrivateKey(written, nullptr, nullptr, other);
+    Require(decoded != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    written = WrittenEncryptedBytes(key, aes256, "secret", -1, nullptr, nullptr);
+    decoded = ReadPrivateKey(written, nullptr, nullptr, secret);
+    Require(decoded != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    written = WrittenEncryptedBytes(key, aes256, "secretXYZ", 6, nullptr, nullptr);
+    decoded = ReadPrivateKey(written, nullptr, nullptr, secret);
+    Require(decoded != nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+
+    passwordCallbackCalls = 0;
+    ERR_clear_error_nid_postfix();
+    Require(WrittenEncryptedBytes(key, aes256, nullptr, 0, EmptyPasswordCallback, nullptr, 0).empty());
+    Require(passwordCallbackCalls == 1);
+    ExpectErrorSequence({{PemLibrary, 111}});
+
+    for (const auto* unsupported : {reinterpret_cast<const LibreSsl3EvpCipher*>(EVP_aes_256_gcm_nid_postfix()),
+             reinterpret_cast<const LibreSsl3EvpCipher*>(EVP_aes_128_gcm_nid_postfix())}) {
+        bool thrown = false;
+        try {
+            WrittenEncryptedBytes(key, unsupported, "secret", 6, nullptr, nullptr);
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        Require(thrown);
+    }
+    bool thrown = false;
     try {
-        WrittenPrivateBytes(key, static_cast<const LibreSsl3EvpCipher*>(cipher));
+        WrittenEncryptedBytes(key, aes256, nullptr, 0, nullptr, nullptr);
     } catch (const std::runtime_error&) {
         thrown = true;
     }
     Require(thrown);
-    Require(passwordCallbackCalls == 0);
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
@@ -2241,7 +2343,7 @@ int main() {
     TestTextBeforeBegin();
     TestOutputReplacement();
     TestPasswordCallbackNotCalled();
-    TestEncryptedRejected();
+    TestEncryptedWrite();
     TestEncryptedTraditional();
     TestEncryptedPkcs8();
     TestHeaders();
