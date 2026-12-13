@@ -348,13 +348,13 @@ int main() {
     const std::filesystem::path lzmaPath = tempRoot / "lzma.psarc";
     WriteFile(lzmaPath, lzmaBytes);
     const std::string lzma = lzmaPath.generic_string();
-    bool lzmaSizeThrew = false;
+    std::string lzmaFailure;
     try {
         (void)sceFiosArchiveGetMountBufferSizeSync(nullptr, lzma.c_str(), nullptr);
-    } catch (const std::exception&) {
-        lzmaSizeThrew = true;
+    } catch (const std::exception& error) {
+        lzmaFailure = error.what();
     }
-    REQUIRE(lzmaSizeThrew);
+    REQUIRE(!lzmaFailure.empty());
     bool lzmaMountThrew = false;
     SceFiosFH lzmaArchive = 0;
     std::vector<std::uint8_t> lzmaBuf(256);
@@ -376,7 +376,13 @@ int main() {
     REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, unknown.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_ARCHIVE);
     REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &lzmaArchive, unknown.c_str(), "/unknown", lzmaBuf.data(), lzmaBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
-    sceFiosTerminate();
+    bool retainedFailure = false;
+    try {
+        sceFiosTerminate();
+    } catch (const std::exception& error) {
+        retainedFailure = lzmaFailure == error.what();
+    }
+    REQUIRE(retainedFailure);
     std::filesystem::remove_all(tempRoot);
     return 0;
 }
