@@ -1,3 +1,33 @@
+// Derived from these icu4c/source/common files at 84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/uniset.cpp
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unifilt.cpp
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/usetiter.cpp
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unifunct.cpp
+//
+// The notice of uniset.cpp, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1999-2015, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+//
+// The notice of unifilt.cpp, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (c) 2001-2012, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+//
+// The notice of usetiter.cpp, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (c) 2002-2006, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+//
+// The notice of unifunct.cpp, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (c) 2002-2004, International Business Machines
+//   Corporation and others.  All Rights Reserved.
+
 #include "prx/libSceIcu/UnicodeSetObject.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Normalizer2Guest.hpp"
