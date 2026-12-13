@@ -9,6 +9,9 @@
 
 namespace {
 
+constexpr std::uint32_t OpcodeNop = 0x10;
+constexpr std::uint32_t CustomPushMarker = 0x0b;
+constexpr std::uint32_t CustomPopMarker = 0x0c;
 constexpr std::uint32_t OpcodeSetUconfigReg = 0x79;
 constexpr std::uint32_t OpcodeSecondPacket = 0x37;
 constexpr std::uint32_t MarkerTagRegister = 0x342;
@@ -24,11 +27,28 @@ std::uint32_t ColourBits(std::uint32_t colour) {
     return ((colour >> 27u) & 31u) | (((colour >> 19u) & 31u) << 5u) | (((colour >> 11u) & 31u) << 10u);
 }
 
+std::uint32_t* EmitNop(CommandBuffer* buf, bool appendPop, const char* str, std::uint32_t length, const char* function) {
+    const std::size_t bytes = std::size_t{length} + 1;
+    const auto payload = static_cast<std::uint32_t>((bytes + 3) / 4);
+    Agc::Command::Require(payload <= 0x4000u, function, "marker text too long");
+    const std::uint32_t pushWords = payload + 1u;
+    const std::uint32_t totalWords = appendPop ? payload + 3u : pushWords;
+    auto* packet = Agc::Command::Allocate(buf, totalWords, function);
+    packet[0] = Agc::Command::Header(OpcodeNop, pushWords, CustomPushMarker << 2);
+    std::memset(packet + 1, 0, payload * sizeof(std::uint32_t));
+    std::memcpy(packet + 1, str, length);
+    if (appendPop) {
+        packet[pushWords] = Agc::Command::Header(OpcodeNop, 2, CustomPopMarker << 2);
+        packet[pushWords + 1] = 0;
+    }
+    return packet;
+}
+
 std::uint32_t* Emit(CommandBuffer* buf, std::uint32_t kindTag, const char* str, std::uint32_t length, std::uint32_t color, std::uint32_t tagFlags, const char* function) {
     Agc::Command::Require(buf != nullptr, function, "null command buffer");
     Agc::Command::Require(str != nullptr || length == 0, function, "null marker text");
     const auto textDwords = static_cast<std::uint32_t>((std::size_t{length} + 3u) / 4u);
-    Agc::Command::Require(textDwords <= MaxTextDwords, function, "marker text too long");
+    if (textDwords > MaxTextDwords) return EmitNop(buf, kindTag == SetMarkerTag, str, length, function);
     const std::uint32_t firstWords = textDwords != 0u ? 4u : 3u;
     const std::uint32_t secondText = textDwords > 1u ? textDwords - 1u : 0u;
     const std::uint32_t secondWords = secondText != 0u ? 4u + secondText : 0u;
