@@ -57,11 +57,71 @@
  * Hudson (tjh@cryptsoft.com).
  *
  */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_crld.c */
+/* $OpenBSD: x509_crld.c,v 1.7 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project 1999.
+ */
+/* ====================================================================
+ * Copyright (c) 1999-2008 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "X509V3ExtD2iTypes.hpp"
 
 #include <cstddef>
@@ -81,6 +141,7 @@ namespace {
 using LibreSsl3::Private::AccessDescription;
 using LibreSsl3::Private::DistPoint;
 using LibreSsl3::Private::DistPointName;
+using LibreSsl3::Private::IssuingDistPoint;
 
 constexpr int Asn1Library = 13;
 constexpr int AnyFunction = 0xfff;
@@ -146,6 +207,7 @@ enum class Decoder {
     AuthorityInfoAccess,
     CrlDistPoints,
     CertificatePolicies,
+    IssuingDistPoint,
     Null,
 };
 
@@ -191,7 +253,7 @@ constexpr Method Methods[] = {
     {666, Decoder::Unsupported},
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
-    {770, Decoder::Unsupported},
+    {770, Decoder::IssuingDistPoint},
     {771, Decoder::GeneralNames},
     {857, Decoder::CrlDistPoints},
     {1018, Decoder::PrecertSctList},
@@ -1111,6 +1173,7 @@ void FreeDistPointName(DistPointName* dpn) {
     if (!dpn) return;
     if (dpn->type == 0) GENERAL_NAMES_free_nid_postfix(dpn->name.fullname);
     else if (dpn->type == 1) FreeRelativeName(dpn->name.relativename);
+    LibreSsl3FreeX509Name_nid_no_patch(dpn->dpname);
     free_nid_postfix(dpn);
 }
 
@@ -1430,6 +1493,83 @@ DistPoint* NewDistPoint(std::span<const unsigned char>& input) {
         content = content.subspan(issuerHeader.length);
     }
     if (!content.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return point.release();
+}
+
+void FreeIssuingDistPoint(IssuingDistPoint* point) {
+    if (!point) return;
+    FreeDistPointName(point->distpoint);
+    ASN1_OCTET_STRING_free_nid_postfix(point->onlySomeReasons);
+    free_nid_postfix(point);
+}
+
+bool ReadImplicitBoolean(std::span<const unsigned char>& content, std::uint32_t tag, int& value) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, tag, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutHeaderError(TypeNotPrimitive);
+        return false;
+    }
+    if (header.length != 1) {
+        PutHeaderError(BooleanIsWrongLength);
+        return false;
+    }
+    value = content.front();
+    content = content.subspan(1);
+    return true;
+}
+
+bool ReadOnlySomeReasons(std::span<const unsigned char>& content, Asn1String*& reasons) {
+    if (content.empty()) return true;
+    Header header;
+    switch (CheckTag(content, 3, ContextClass, true, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(2);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) NotImplemented_nid_no_patch("ISSUING_DIST_POINT constructed onlysomereasons");
+    reasons = NewBitString(content.first(header.length));
+    if (!reasons) {
+        PutError(NestedAsn1Error);
+        return false;
+    }
+    content = content.subspan(header.length);
+    return true;
+}
+
+void* NewIssuingDistPoint(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "ISSUING_DIST_POINT indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<IssuingDistPoint*>(calloc_nid_postfix(1, sizeof(IssuingDistPoint)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<IssuingDistPoint, void (*)(IssuingDistPoint*)> point(allocated, FreeIssuingDistPoint);
+    if (!body.empty() && !ReadDistPointField(body, point->distpoint)) return nullptr;
+    if (!ReadImplicitBoolean(body, 1, point->onlyUser)) return nullptr;
+    if (!ReadImplicitBoolean(body, 2, point->onlyCa)) return nullptr;
+    if (!ReadOnlySomeReasons(body, point->onlySomeReasons)) return nullptr;
+    if (!ReadImplicitBoolean(body, 4, point->indirectCrl)) return nullptr;
+    if (!ReadImplicitBoolean(body, 5, point->onlyAttributes)) return nullptr;
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (!body.empty()) {
         PutError(SequenceLengthMismatch);
         return nullptr;
     }
@@ -2580,6 +2720,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewCrlDistPoints(value);
     case Decoder::CertificatePolicies:
         return NewCertificatePolicies(value);
+    case Decoder::IssuingDistPoint:
+        return NewIssuingDistPoint(value);
     case Decoder::Null:
         return NewNull(value);
     case Decoder::Unsupported:
@@ -2608,4 +2750,8 @@ extern "C" void* APS5_VABI X509V3_EXT_d2i_nid_postfix(LibreSsl3X509Extension* ex
         return Decode(*extension, method.decoder);
     }
     return nullptr;
+}
+
+void LibreSsl3FreeIssuingDistPoint_nid_no_patch(IssuingDistPoint* point) {
+    FreeIssuingDistPoint(point);
 }

@@ -1,5 +1,67 @@
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/asn1/x_crl.c */
+/* $OpenBSD: x_crl.c,v 1.45 2024/07/08 14:48:49 beck Exp $ */
+/* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
+ * All rights reserved.
+ *
+ * This package is an SSL implementation written
+ * by Eric Young (eay@cryptsoft.com).
+ * The implementation was written so as to conform with Netscapes SSL.
+ *
+ * This library is free for commercial and non-commercial use as long as
+ * the following conditions are aheared to.  The following conditions
+ * apply to all code found in this distribution, be it the RC4, RSA,
+ * lhash, DES, etc., code; not just the SSL code.  The SSL documentation
+ * included with this distribution is covered by the same copyright terms
+ * except that the holder is Tim Hudson (tjh@cryptsoft.com).
+ *
+ * Copyright remains Eric Young's, and as such any Copyright notices in
+ * the code are not to be removed.
+ * If this package is used in a product, Eric Young should be given attribution
+ * as the author of the parts of the library used.
+ * This can be in the form of a textual message at program startup or
+ * in documentation (online or textual) provided with the package.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. All advertising materials mentioning features or use of this software
+ *    must display the following acknowledgement:
+ *    "This product includes cryptographic software written by
+ *     Eric Young (eay@cryptsoft.com)"
+ *    The word 'cryptographic' can be left out if the rouines from the library
+ *    being used are not cryptographic related :-).
+ * 4. If you include any Windows specific code (or a derivative thereof) from
+ *    the apps directory (application code) you must include an acknowledgement:
+ *    "This product includes software written by Tim Hudson (tjh@cryptsoft.com)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY ERIC YOUNG ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ * The licence and distribution terms for any publically available version or
+ * derivative of this code cannot be changed.  i.e. this code cannot simply be
+ * copied and put under another distribution licence
+ * [including the GNU Public Licence.]
+ */
+
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
+#include "X509V3ExtD2iTypes.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -84,6 +146,13 @@ constexpr int AllCrlReasons = 0x807f;
 constexpr int InvalidFlag = 0x80;
 constexpr int CriticalFlag = 0x200;
 constexpr int FreshestFlag = 0x1000;
+constexpr int IdpPresent = 0x1;
+constexpr int IdpInvalid = 0x2;
+constexpr int IdpOnlyUser = 0x4;
+constexpr int IdpOnlyCa = 0x8;
+constexpr int IdpOnlyAttributes = 0x10;
+constexpr int IdpIndirect = 0x20;
+constexpr int IdpReasons = 0x40;
 
 constexpr std::int64_t BitsLeftFlag = 0x08;
 constexpr std::int64_t BitsLeftMask = 0x07;
@@ -429,6 +498,7 @@ void FreeCrl(LibreSsl3X509Crl* crl) {
     }
     FreeAlgor(crl->sigAlg);
     FreeString(crl->signature);
+    LibreSsl3FreeIssuingDistPoint_nid_no_patch(static_cast<LibreSsl3::Private::IssuingDistPoint*>(crl->idp));
     AUTHORITY_KEYID_free_nid_postfix(crl->akid);
     ASN1_INTEGER_free_nid_postfix(crl->crlNumber);
     ASN1_INTEGER_free_nid_postfix(crl->baseCrlNumber);
@@ -554,10 +624,12 @@ bool SetEntryIssuers(LibreSsl3X509Crl* crl) {
     return true;
 }
 
+void SetupIssuingDistPoint(LibreSsl3X509Crl* crl, LibreSsl3::Private::IssuingDistPoint* point);
+
 void CacheExtensions(LibreSsl3X509Crl* crl) {
     const LibreSsl3Stack* extensions = crl->crl->extensions;
-    if (HasSingleExtension(extensions, IssuingDistributionPointNid))
-        NotImplemented_nid_no_patch("d2i_X509_CRL: an issuing distribution point extension");
+    crl->idp = GetExtension(extensions, IssuingDistributionPointNid, nullptr, nullptr);
+    if (crl->idp) SetupIssuingDistPoint(crl, static_cast<LibreSsl3::Private::IssuingDistPoint*>(crl->idp));
     crl->akid = GetExtension(extensions, AuthorityKeyIdNid, nullptr, nullptr);
     crl->crlNumber = static_cast<Asn1String*>(GetExtension(extensions, CrlNumberNid, nullptr, nullptr));
     crl->baseCrlNumber = static_cast<Asn1String*>(GetExtension(extensions, DeltaCrlNid, nullptr, nullptr));
@@ -1642,7 +1714,19 @@ std::vector<unsigned char> NameValueEncoding(const Asn1String& value) {
     return output;
 }
 
-std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* name) {
+std::vector<unsigned char> NameEntryEncoding(const LibreSslX509NameEntry& entry) {
+    const auto* object = static_cast<const LibreSslAsn1Object*>(entry.object);
+    if (!object || !entry.value) throw std::invalid_argument("X509_NAME_cmp: incomplete name entry");
+    std::vector<unsigned char> content;
+    AppendElement(content, 0, ObjectType, std::span<const unsigned char>(object->data, static_cast<std::size_t>(object->length)));
+    const std::vector<unsigned char> value = NameValueEncoding(*static_cast<const Asn1String*>(entry.value));
+    content.insert(content.end(), value.begin(), value.end());
+    std::vector<unsigned char> encoded;
+    AppendElement(encoded, Constructed, SequenceType, content);
+    return encoded;
+}
+
+std::optional<std::vector<unsigned char>> NameSetsEncoding(const LibreSslX509Name* name) {
     const auto* stack = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->entries));
     if (!stack) throw std::invalid_argument("X509_NAME_cmp: null name entries");
     if (stack->num < 0) throw std::invalid_argument("X509_NAME_cmp: negative name entry count");
@@ -1657,15 +1741,7 @@ std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* n
             set = entry->set;
         }
         if (groups.empty()) return std::nullopt;
-        const auto* object = static_cast<const LibreSslAsn1Object*>(entry->object);
-        if (!object || !entry->value) throw std::invalid_argument("X509_NAME_cmp: incomplete name entry");
-        std::vector<unsigned char> content;
-        AppendElement(content, 0, ObjectType, std::span<const unsigned char>(object->data, static_cast<std::size_t>(object->length)));
-        const std::vector<unsigned char> value = NameValueEncoding(*static_cast<const Asn1String*>(entry->value));
-        content.insert(content.end(), value.begin(), value.end());
-        std::vector<unsigned char> encoded;
-        AppendElement(encoded, Constructed, SequenceType, content);
-        groups.back().push_back(std::move(encoded));
+        groups.back().push_back(NameEntryEncoding(*entry));
     }
     std::vector<unsigned char> sets;
     for (auto& group : groups) {
@@ -1674,9 +1750,57 @@ std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* n
         for (const auto& entry : group) members.insert(members.end(), entry.begin(), entry.end());
         AppendElement(sets, Constructed, SetType, members);
     }
+    return sets;
+}
+
+std::optional<std::vector<unsigned char>> NameEncoding(const LibreSslX509Name* name) {
+    const auto sets = NameSetsEncoding(name);
+    if (!sets) return std::nullopt;
     std::vector<unsigned char> encoding;
-    AppendElement(encoding, Constructed, SequenceType, sets);
+    AppendElement(encoding, Constructed, SequenceType, *sets);
     return encoding;
+}
+
+void SetDistPointName(LibreSsl3::Private::DistPointName* name, const LibreSslX509Name* issuer) {
+    if (!name || name->type != 1) return;
+    auto sets = NameSetsEncoding(issuer);
+    if (!sets) return;
+    const auto* fragment = reinterpret_cast<const LibreSsl3Stack*>(const_cast<const LibreSslStack*>(name->name.relativename));
+    for (int index = 0; fragment && index < fragment->num; ++index) {
+        const auto* entry = static_cast<const LibreSslX509NameEntry*>(static_cast<const void*>(fragment->data[index]));
+        if (!entry) throw std::invalid_argument("DIST_POINT_set_dpname: null name entry");
+        AppendElement(*sets, Constructed, SetType, NameEntryEncoding(*entry));
+    }
+    std::vector<unsigned char> encoding;
+    AppendElement(encoding, Constructed, SequenceType, *sets);
+    std::span<const unsigned char> input(encoding);
+    name->dpname = DecodeName(input);
+}
+
+void SetupIssuingDistPoint(LibreSsl3X509Crl* crl, LibreSsl3::Private::IssuingDistPoint* point) {
+    crl->idpFlags |= IdpPresent;
+    int only = 0;
+    if (point->onlyUser > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyUser;
+    }
+    if (point->onlyCa > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyCa;
+    }
+    if (point->onlyAttributes > 0) {
+        ++only;
+        crl->idpFlags |= IdpOnlyAttributes;
+    }
+    if (only > 1) crl->idpFlags |= IdpInvalid;
+    if (point->indirectCrl > 0) crl->idpFlags |= IdpIndirect;
+    if (const Asn1String* reasons = point->onlySomeReasons) {
+        crl->idpFlags |= IdpReasons;
+        if (reasons->length > 0) crl->idpReasons = reasons->data[0];
+        if (reasons->length > 1) crl->idpReasons |= reasons->data[1] << 8;
+        crl->idpReasons &= AllCrlReasons;
+    }
+    SetDistPointName(point->distpoint, crl->crl->issuer);
 }
 
 bool GrowNameBuffer(NameBuffer* buffer, std::size_t length) {
@@ -1766,6 +1890,10 @@ bool NamesCertificateIssuer(const LibreSsl3Revoked* revoked) {
 
 LibreSslX509Name* LibreSsl3DecodeX509Name_nid_no_patch(std::span<const unsigned char>& input) {
     return DecodeName(input);
+}
+
+void LibreSsl3FreeX509Name_nid_no_patch(LibreSslX509Name* name) {
+    FreeName(name);
 }
 
 bool LibreSsl3ReencodeX509Name_nid_no_patch(LibreSslX509Name* name) {

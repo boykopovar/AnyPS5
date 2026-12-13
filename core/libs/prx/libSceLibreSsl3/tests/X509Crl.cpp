@@ -3,6 +3,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "../src/X509V3ExtD2iTypes.hpp"
 
 #include <array>
 #include <cstddef>
@@ -1742,7 +1743,9 @@ void TestCachedExtensions() {
     Require(ParsedFlags(CrlWithExtensions(Join({AuthorityKeyIdExtension(true), DistributionPointsExtension(false)}))) == 0);
     Require(ParsedFlags(CrlWithExtensions(Join({DistributionPointsExtension(true), FreshestCrlExtension()}))) == 0x200);
 
-    RequireNotImplemented([] { Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()}))); });
+    crl = Parse(CrlWithExtensions(Join({CrlNumberExtension(5), IssuingDistributionPointExtension()})));
+    Require(crl != nullptr && crl->idp != nullptr && crl->idpFlags == 1 && crl->idpReasons == 0x807f && crl->flags == 0);
+    FreeCrlValue(crl);
     Require(allocations.empty());
     crl = Parse(CrlWithExtensions(Join({IssuingDistributionPointExtension(), IssuingDistributionPointExtension()})));
     Require(crl != nullptr);
@@ -1751,6 +1754,124 @@ void TestCachedExtensions() {
     FreeCrlValue(crl);
     RequireQueue({});
     Require(allocations.empty());
+}
+
+Bytes IdpExtension(const Bytes& content) {
+    return Extension({0x55, 0x1d, 0x1c}, true, Tlv(0x30, content));
+}
+
+struct NameBufferView {
+    std::size_t length;
+    char* data;
+    std::size_t max;
+};
+
+Bytes NameBytes(const LibreSslX509Name* name) {
+    Require(name != nullptr && name->bytes != nullptr);
+    const auto* buffer = static_cast<const NameBufferView*>(name->bytes);
+    return Bytes(buffer->data, buffer->data + buffer->length);
+}
+
+int IdpFlags(const Bytes& content, int* reasons = nullptr) {
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IdpExtension(content)));
+    Require(crl != nullptr && crl->idp != nullptr);
+    const int flags = crl->idpFlags;
+    if (reasons) *reasons = crl->idpReasons;
+    FreeCrlValue(crl);
+    return flags;
+}
+
+void RequireRejectedIdp(const Bytes& content, int firstReason) {
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IdpExtension(content)));
+    Require(crl != nullptr && crl->idp == nullptr && crl->idpFlags == 0 && crl->idpReasons == 0x807f);
+    Require(ERR_get_error_nid_postfix() == Error(firstReason));
+    DrainErrors();
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+}
+
+void TestIssuingDistributionPoint() {
+    using LibreSsl3::Private::IssuingDistPoint;
+    const Bytes OpensslIdpCrl{
+        0x30, 0x81, 0xe8, 0x30, 0x81, 0x8e, 0x02, 0x01, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48,
+        0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x16, 0x31, 0x14, 0x30, 0x12, 0x06, 0x03, 0x55, 0x04, 0x03,
+        0x0c, 0x0b, 0x49, 0x44, 0x50, 0x20, 0x54, 0x65, 0x73, 0x74, 0x20, 0x43, 0x41, 0x17, 0x0d, 0x32,
+        0x36, 0x31, 0x32, 0x31, 0x33, 0x30, 0x36, 0x35, 0x39, 0x31, 0x30, 0x5a, 0x17, 0x0d, 0x32, 0x37,
+        0x30, 0x31, 0x31, 0x32, 0x30, 0x36, 0x35, 0x39, 0x31, 0x30, 0x5a, 0xa0, 0x47, 0x30, 0x45, 0x30,
+        0x37, 0x06, 0x03, 0x55, 0x1d, 0x1c, 0x01, 0x01, 0xff, 0x04, 0x2d, 0x30, 0x2b, 0xa0, 0x22, 0xa0,
+        0x20, 0x86, 0x1e, 0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0x63, 0x72, 0x6c, 0x2e, 0x65, 0x78,
+        0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x2f, 0x63, 0x61, 0x2e, 0x63, 0x72,
+        0x6c, 0x81, 0x01, 0xff, 0x83, 0x02, 0x05, 0x60, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x1d, 0x14, 0x04,
+        0x03, 0x02, 0x01, 0x01, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02,
+        0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21, 0x00, 0xbe, 0xcb, 0xb2, 0x78, 0x78, 0x33, 0xd4, 0x65,
+        0x6f, 0x5d, 0x4a, 0x00, 0x3f, 0x3a, 0x88, 0x49, 0x76, 0xf8, 0x08, 0x37, 0xa8, 0xe0, 0x1b, 0x88,
+        0x50, 0x30, 0x66, 0xb6, 0x4f, 0xa1, 0x90, 0x3f, 0x02, 0x21, 0x00, 0xce, 0x01, 0x28, 0xa3, 0xbb,
+        0x98, 0x6e, 0x14, 0x3f, 0x92, 0xc8, 0xba, 0x1b, 0x49, 0x27, 0x99, 0xb1, 0x1d, 0xf6, 0x9c, 0x69,
+        0xd2, 0xf4, 0x87, 0xf1, 0xe4, 0xba, 0xe6, 0x68, 0xf9, 0x56, 0x89,
+    };
+    LibreSsl3X509Crl* openssl = Parse(OpensslIdpCrl);
+    Require(openssl != nullptr && openssl->idp != nullptr && openssl->idpFlags == 0x45 && openssl->idpReasons == 0x60);
+    Require(openssl->crlNumber != nullptr && openssl->flags == 0);
+    const auto* opensslPoint = static_cast<const IssuingDistPoint*>(openssl->idp);
+    Require(opensslPoint->onlyUser == 0xff && opensslPoint->onlyCa == 0 && opensslPoint->indirectCrl == 0);
+    Require(opensslPoint->distpoint != nullptr && opensslPoint->distpoint->type == 0);
+    FreeCrlValue(openssl);
+    RequireQueue({});
+    Require(allocations.empty());
+
+    Require(IdpFlags({}) == 0x1);
+    Require(IdpFlags(Tlv(0x81, Bytes{0xff})) == 0x5);
+    Require(IdpFlags(Tlv(0x82, Bytes{0x01})) == 0x9);
+    Require(IdpFlags(Tlv(0x85, Bytes{0xff})) == 0x11);
+    Require(IdpFlags(Tlv(0x81, Bytes{0x00})) == 0x1);
+    Require(IdpFlags(Join({Tlv(0x81, Bytes{0xff}), Tlv(0x82, Bytes{0xff})})) == 0xf);
+    Require(IdpFlags(Join({Tlv(0x82, Bytes{0xff}), Tlv(0x85, Bytes{0xff})})) == 0x1b);
+    Require(IdpFlags(Tlv(0x84, Bytes{0xff})) == 0x21);
+    int reasons = 0;
+    Require(IdpFlags(Tlv(0x83, Bytes{0x06, 0x40}), &reasons) == 0x41 && reasons == 0x40);
+    Require(IdpFlags(Tlv(0x83, Bytes{0x07, 0xff, 0x80}), &reasons) == 0x41 && reasons == 0x807f);
+    Require(IdpFlags(Tlv(0x83, Bytes{0x00}), &reasons) == 0x41 && reasons == 0x807f);
+    Require(IdpFlags(Join({Tlv(0x84, Bytes{0xff}), Tlv(0x85, Bytes{0xff})})) == 0x31);
+    RequireQueue({});
+    Require(allocations.empty());
+
+    const Bytes uri = Tlv(0x86, Ascii("http://crl.test/a.crl"));
+    LibreSsl3X509Crl* crl = Parse(CrlWithExtensions(IdpExtension(Tlv(0xa0, Tlv(0xa0, uri)))));
+    Require(crl != nullptr && crl->idp != nullptr && crl->idpFlags == 0x1);
+    auto* point = static_cast<IssuingDistPoint*>(crl->idp);
+    Require(point->distpoint != nullptr && point->distpoint->type == 0 && point->distpoint->dpname == nullptr);
+    Require(point->distpoint->name.fullname != nullptr && point->distpoint->name.fullname->num == 1);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+
+    const Bytes common = Sequence({Oid({0x55, 0x04, 0x03}), Tlv(0x0c, Ascii("dp"))});
+    const Bytes unit = Sequence({Oid({0x55, 0x04, 0x0b}), Tlv(0x0c, Ascii("ou"))});
+    const Bytes issuer = IssuerName("Test CA");
+    const Bytes issuerSets(issuer.begin() + 2, issuer.end());
+    crl = Parse(CrlWithExtensions(IdpExtension(Join({Tlv(0xa0, Tlv(0xa1, Join({common, unit}))), Tlv(0x81, Bytes{0xff})}))));
+    Require(crl != nullptr && crl->idp != nullptr && crl->idpFlags == 0x5);
+    point = static_cast<IssuingDistPoint*>(crl->idp);
+    Require(point->distpoint != nullptr && point->distpoint->type == 1 && point->onlyUser == 0xff);
+    const LibreSslX509Name* dpname = point->distpoint->dpname;
+    Require(dpname != nullptr && dpname->entries != nullptr && dpname->entries->num == 3 && dpname->modified == 0);
+    Require(NameBytes(dpname) == Tlv(0x30, Join({issuerSets, Tlv(0x31, common), Tlv(0x31, unit)})));
+    for (int index = 0; index < 3; ++index)
+        Require(reinterpret_cast<const LibreSslX509NameEntry*>(dpname->entries->data[index])->set == index);
+    Require(dpname->canonEnc != nullptr && dpname->canonEnclen > 0);
+    FreeCrlValue(crl);
+    Require(allocations.empty());
+
+    crl = Parse(CrlWithExtensions(IdpExtension(Tlv(0xa0, Tlv(0xa1, Bytes{})))));
+    Require(crl != nullptr && crl->idp != nullptr);
+    point = static_cast<IssuingDistPoint*>(crl->idp);
+    Require(point->distpoint->dpname != nullptr && NameBytes(point->distpoint->dpname) == issuer);
+    FreeCrlValue(crl);
+    RequireQueue({});
+    Require(allocations.empty());
+
+    RequireRejectedIdp(Tlv(0x81, Bytes{0xff, 0xff}), 106);
+    RequireRejectedIdp(Join({Tlv(0x81, Bytes{0xff}), Bytes{0x04, 0x00}}), 148);
+    RequireRejectedIdp(Join({Tlv(0x82, Bytes{0xff}), Tlv(0x81, Bytes{0xff})}), 148);
 }
 
 void TestEntryReasons() {
@@ -1835,6 +1956,7 @@ int main() {
     TestHashOfReencoding();
     TestCachedExtensions();
     TestEntryReasons();
+    TestIssuingDistributionPoint();
     Require(allocations.empty());
     std::puts("libSceLibreSsl3 X509_CRL tests passed");
 }
