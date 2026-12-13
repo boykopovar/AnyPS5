@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -415,12 +416,32 @@ struct Scene {
         for (const auto* region : {&control, &targetA, &targetB, &nodes, &otherNodes, &fills}) region->Fill(Untouched);
     }
     bool CountsChecked() const { return resident && deferrable && StagingExpected(); }
+    void SettleRecorded() const {
+        if (!CountsChecked()) {
+            AgcDriverWaitIdle_nid_postfix();
+            return;
+        }
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (auto* recorder = AgcDriver::Graphics::Recorder::Active()) recorder->Sync();
+    }
+    void Settle(const Delta& delta) const {
+        if (CountsChecked()) {
+            Require(Await([&] { return delta.Measure().deferred != 0; }), "the first submit never recorded its draw");
+            Require(Await([] {
+                std::uint64_t accepted = 0;
+                std::uint64_t completed = 0;
+                AgcDriverSerialProgress_nid_postfix(&accepted, &completed);
+                return completed >= accepted;
+            }), "the first submit never completed on the worker");
+        }
+        SettleRecorded();
+    }
     std::string Wait(std::vector<std::uint32_t>& commands) const {
         control.Store(LabelOffset, Untouched);
         AppendLabel(commands, control.Address() + LabelOffset);
         Submit(commands);
         const bool landed = Await([&] { return control.Word(LabelOffset) == LabelValue; });
-        AgcDriverWaitIdle_nid_postfix();
+        SettleRecorded();
         return landed ? std::string{} : "the label after the work never landed";
     }
     void Release() const {
@@ -499,7 +520,7 @@ std::string CpuStoresBetweenSubmits(const Scene& scene) {
     std::vector<std::uint32_t> first;
     AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(first);
-    AgcDriverWaitIdle_nid_postfix();
+    scene.Settle(delta);
     scene.nodes.Store(std::size_t{CpuIndex} * 4u, CpuValue);
     std::vector<std::uint32_t> second;
     AppendDraw(second, scene.targetB.Address(), scene.nodes.Address(), MarkedStorePixelCode.data());
@@ -518,7 +539,7 @@ std::string FlushHookBetweenSubmits(const Scene& scene) {
     std::vector<std::uint32_t> first;
     AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(first);
-    AgcDriverWaitIdle_nid_postfix();
+    scene.Settle(delta);
     const auto idle = delta.Now();
     AgcDriver::GuestMemory::FlushGpuWrites(scene.nodes.Address(), scene.nodes.bytes);
     const auto flushed = delta.Now();
@@ -584,7 +605,7 @@ std::string NewBuildJoinsWhenFull(const Scene& scene) {
     std::vector<std::uint32_t> first;
     AppendDraw(first, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(first);
-    AgcDriverWaitIdle_nid_postfix();
+    scene.Settle(delta);
     struct Restore {
         ~Restore() { AgcDriver::Graphics::SetDeviceLocalFullForTests(false); }
     } restore;
@@ -726,7 +747,7 @@ std::string AddressReadAfterCpuStore(const Scene& scene) {
     std::vector<std::uint32_t> draw;
     AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
     Submit(draw);
-    AgcDriverWaitIdle_nid_postfix();
+    scene.Settle(delta);
     scene.nodes.Store((std::size_t{CopiedRow} * Width + StoredLane) * 4u, CpuValue);
     std::vector<std::uint32_t> copy;
     AppendAddressCopy(copy, scene.nodes.Address() + std::size_t{CopiedRow} * Pitch, scene.fills.Address());
@@ -743,6 +764,23 @@ std::string AddressReadAfterCpuStore(const Scene& scene) {
     return Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words an address-based dispatch read after a CPU store into an owed range are not the draw's records with the CPU word" + first, SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
 
+std::string ReadAfterDeviceWait(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    AgcDriverWaitIdle_nid_postfix();
+    const auto waited = delta.Now();
+    auto failure = NodeMismatches(scene.nodes, true, false);
+    if (!failure.empty()) failure = "a plain read right after the device wait: " + failure;
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && waited.owed != 0) failure = "the device wait left a shadow owed: " + Describe(waited);
+    return failure;
+}
+
 std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
     std::string failure;
     for (int round = 0; round < 2 && failure.empty(); ++round) {
@@ -751,7 +789,7 @@ std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
         std::vector<std::uint32_t> draw;
         AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
         Submit(draw);
-        AgcDriverWaitIdle_nid_postfix();
+        scene.Settle(delta);
         std::vector<std::uint32_t> copy;
         AppendLaneCopy(copy, scene.nodes.Address() + std::size_t{CopiedRow} * Pitch, scene.fills.Address());
         failure = scene.Wait(copy);
@@ -783,13 +821,14 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     } restore{configured, configuredPass};
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, scene.resident);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
-    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 14> cases{{
+    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 15> cases{{
         {"two passes storing to one staged buffer", TwoPassesOneShadow},
         {"a submit after a label", SubmitAfterLabelJoins},
         {"a reused build reading a range a draw stored to", ReusedReaderSeesOwedBytes},
         {"a dispatch binding an owed buffer and a new one", NewBufferBesideOwedShadow},
         {"an address-based dispatch reading a range a draw stored to", AddressReadSeesOwedShadow},
         {"an address-based dispatch reading a range after a CPU store into it", AddressReadAfterCpuStore},
+        {"a plain CPU read right after a device wait", ReadAfterDeviceWait},
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
