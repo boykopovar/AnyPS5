@@ -298,6 +298,7 @@ struct CarryState {
     bool present = false;
     std::uint64_t validBytes = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t heldBytes = 0;
 };
 
 CarryState StartCarry(const Graphics::PipelineInputsContents& existing) {
@@ -312,6 +313,7 @@ CarryState StartCarry(const Graphics::PipelineInputsContents& existing) {
     state.present = existing.present;
     state.validBytes = existing.validBytes;
     state.bytes = existing.bytes;
+    state.heldBytes = existing.heldBytes;
     return state;
 }
 
@@ -329,16 +331,20 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
     try {
         const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
                                     std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        const std::uint64_t holdLimit = Graphics::PipelineInputsReadHoldLimit();
         auto bytes = state.validBytes;
-        const auto write = [&](const std::vector<std::byte>& record) {
+        auto held = state.heldBytes;
+        const auto write = [&](const std::vector<std::byte>& record, std::size_t recordHeld) {
             if (bytes > limit || record.size() > limit - bytes) throw std::runtime_error("the target pipeline input store reached its size limit");
+            if (held > holdLimit || recordHeld > holdLimit - held) throw std::runtime_error("the target pipeline input store reached the size a read holds in memory");
             out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
             if (!out) throw std::runtime_error("could not append to the target pipeline input store");
             bytes += record.size();
+            held += recordHeld;
         };
-        if (state.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()));
+        if (state.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()), 0u);
         for (const auto& gap : losses) {
-            if (state.storedLosses.insert(gap.id).second) write(Graphics::EncodePipelineInputGap(gap));
+            if (state.storedLosses.insert(gap.id).second) write(Graphics::EncodePipelineInputGap(gap), Graphics::PipelineInputMetadataHeldBytes(gap));
         }
         const auto writeRequest = [&](const PipelineInputRequest& source, PipelineIdentity identity) {
             if (!state.storedRequests.emplace(source.id, source.stage, identity).second) return;
@@ -346,7 +352,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
             request.output = identity;
             request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
             request.sourceVersion = sourceVersion;
-            write(Graphics::EncodePipelineInputRequest(request));
+            write(Graphics::EncodePipelineInputRequest(request), Graphics::PipelineInputMetadataHeldBytes(request));
         };
         for (const auto& recipe : recipes) {
             const auto& [identity, pushConstants] = recipe.key;
@@ -355,7 +361,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
                 auto input = *recipe.input;
                 input.output = identity;
                 input.pushConstants = pushConstants;
-                write(Graphics::EncodePipelineInputCompute(input));
+                write(Graphics::EncodePipelineInputCompute(input), Graphics::PipelineInputMetadataHeldBytes(input));
             }
         }
         for (const auto& build : graphics) {
@@ -374,13 +380,14 @@ void CarryPipelineInputs(const std::filesystem::path& path, CarryState& state,
                 recipe.stages[index].identity = {};
             }
             input.id = Graphics::GraphicsPipelineInputId(input.stages, Graphics::EncodeGraphicsPipelineRecipe(recipe));
-            if (state.storedGraphics.emplace(input.id, input.recipe).second) write(Graphics::EncodePipelineInputGraphics(input));
+            if (state.storedGraphics.emplace(input.id, input.recipe).second) write(Graphics::EncodePipelineInputGraphics(input), Graphics::PipelineInputMetadataHeldBytes(input));
         }
         out.close();
         if (!out) throw std::runtime_error("could not close the target pipeline input store after appending");
         state.present = true;
         state.validBytes = bytes;
         state.bytes = bytes;
+        state.heldBytes = held;
     } catch (...) {
         if (out.is_open()) out.close();
         if (state.present) std::filesystem::resize_file(path, state.validBytes);
@@ -416,7 +423,6 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
 
     RetranslateReport report;
     std::set<PipelineInputId> priorIds;
-    for (const auto& gap : existing.gaps) priorIds.insert(gap.id);
     std::vector<Graphics::PipelineInputGap> losses;
     std::set<std::pair<Graphics::PipelineInputGapSubject, PipelineIdentity>> retried;
     const auto lose = [&](Graphics::PipelineInputGapSubject subject, PipelineIdentity output, std::string reason) {
@@ -519,7 +525,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto& build = builds.at(recipe.key).result;
             if (build.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
             const bool transient = build.outcome == BuildOutcome::Cancelled || build.outcome == BuildOutcome::MemoryRefused;
-            if (!transient) retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.input->output);
+            if (!transient) {
+                retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.input->output);
+                retried.emplace(Graphics::PipelineInputGapSubject::Dispatch, recipe.key.first);
+            }
             if (transient || build.outcome == BuildOutcome::Refused || !published.contains(recipe.key)) {
                 ++report.uncovered;
                 const auto* reason = build.outcome == BuildOutcome::Cancelled ? "build cancelled" :
@@ -538,7 +547,10 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto& result = build.result;
             if (result.outcome == BuildOutcome::MemoryRefused) report.memoryRefused = true;
             const bool transient = result.outcome == BuildOutcome::Cancelled || result.outcome == BuildOutcome::MemoryRefused;
-            if (!transient) retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(build.input->recipe));
+            if (!transient) {
+                retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(build.input->recipe));
+                if (!result.graphicsRecipe.empty()) retried.emplace(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(result.graphicsRecipe));
+            }
             if (transient || result.outcome == BuildOutcome::Refused || !journal || !journal->graphics.contains(result.graphicsRecipe)) {
                 ++report.graphicsUncovered;
                 const auto* reason = result.outcome == BuildOutcome::Cancelled ? "build cancelled" :
@@ -573,6 +585,9 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         if (retried.contains({gap.subject, gap.output})) continue;
         priorIds.insert(gap.id);
         prior.push_back(gap);
+    }
+    for (const auto& gap : existing.gaps) {
+        if (!retried.contains({gap.subject, gap.output})) priorIds.insert(gap.id);
     }
     report.priorLosses = priorIds.size();
     losses.insert(losses.begin(), prior.begin(), prior.end());
