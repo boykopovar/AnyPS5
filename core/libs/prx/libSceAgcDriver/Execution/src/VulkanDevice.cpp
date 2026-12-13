@@ -96,6 +96,7 @@
 #include <set>
 #include <windows.h>
 #include <psapi.h>
+#include <sddl.h>
 #else
 #include <cerrno>
 #include <csignal>
@@ -733,6 +734,8 @@ std::string ComputeCompileHelperStderr(const std::filesystem::path& path) {
     stream.read(text.data(), static_cast<std::streamsize>(text.size()));
     text.resize(static_cast<std::size_t>(stream.gcount()));
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
+    const auto reason = text.find("compute pipeline replay:");
+    if (reason != std::string::npos) text.erase(0, reason);
     std::string line;
     line.reserve(text.size());
     for (const char ch : text) {
@@ -740,7 +743,7 @@ std::string ComputeCompileHelperStderr(const std::filesystem::path& path) {
         if (ch == '\n') line += " | ";
         else line.push_back(ch);
     }
-    return start != 0 ? "..." + line : line;
+    return start != 0 && reason == std::string::npos ? "..." + line : line;
 }
 
 std::string WithComputeCompileHelperStderr(std::string error, const std::filesystem::path& path) {
@@ -767,6 +770,18 @@ std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
     return std::nullopt;
 }
 #endif
+
+void RemoveComputeCompileHelperDirectories(const std::filesystem::path& more = {}) {
+    static std::mutex mutex;
+    static std::vector<std::filesystem::path> left;
+    std::lock_guard lock(mutex);
+    if (!more.empty()) left.push_back(more);
+    std::erase_if(left, [](const std::filesystem::path& path) {
+        std::error_code failed;
+        std::filesystem::remove_all(path, failed);
+        return !failed;
+    });
+}
 
 std::string ComputeCompileHelperLimitText(std::chrono::milliseconds timeout) {
     return timeout.count() % 1000 == 0 ? std::to_string(timeout.count() / 1000) + " s" : std::to_string(timeout.count()) + " ms";
@@ -809,35 +824,54 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     SECURITY_ATTRIBUTES security{};
     security.nLength = sizeof(security);
     security.bInheritHandle = TRUE;
+    HANDLE nullIn = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE nullOut = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     HANDLE errorOut = CreateFileW(errorPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    const bool redirect = nullOut != INVALID_HANDLE_VALUE || errorOut != INVALID_HANDLE_VALUE;
-    if (redirect) {
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        startup.hStdOutput = errorOut != INVALID_HANDLE_VALUE ? errorOut : nullOut != INVALID_HANDLE_VALUE ? nullOut : GetStdHandle(STD_OUTPUT_HANDLE);
-        startup.hStdError = errorOut != INVALID_HANDLE_VALUE ? errorOut : GetStdHandle(STD_ERROR_HANDLE);
+    const HANDLE output = errorOut != INVALID_HANDLE_VALUE ? errorOut : nullOut;
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = nullIn;
+    startup.StartupInfo.hStdOutput = output;
+    startup.StartupInfo.hStdError = output;
+    std::vector<HANDLE> inherited;
+    for (const HANDLE handle : {nullIn, output}) {
+        if (handle != INVALID_HANDLE_VALUE) inherited.push_back(handle);
     }
+    SIZE_T attributeBytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeBytes);
+    std::vector<std::max_align_t> attributeStorage((attributeBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+    auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeStorage.data());
+    const bool initialised = !inherited.empty() && InitializeProcThreadAttributeList(attributes, 1, 0, &attributeBytes) != 0;
+    const bool listed = initialised && UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(), inherited.size() * sizeof(HANDLE), nullptr, nullptr) != 0;
+    if (listed) startup.lpAttributeList = attributes;
     PROCESS_INFORMATION process{};
-    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, redirect ? TRUE : FALSE, CREATE_NO_WINDOW | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup, &process);
+    const BOOL started = CreateProcessW(helper.c_str(), commandLine.data(), nullptr, nullptr, listed ? TRUE : FALSE, CREATE_NO_WINDOW | (listed ? EXTENDED_STARTUPINFO_PRESENT : 0u) | (environment.empty() ? 0u : CREATE_UNICODE_ENVIRONMENT), environment.empty() ? nullptr : environment.data(), nullptr, &startup.StartupInfo, &process);
+    const DWORD startError = started ? 0u : GetLastError();
+    if (initialised) DeleteProcThreadAttributeList(attributes);
+    if (nullIn != INVALID_HANDLE_VALUE) CloseHandle(nullIn);
     if (nullOut != INVALID_HANDLE_VALUE) CloseHandle(nullOut);
     if (errorOut != INVALID_HANDLE_VALUE) CloseHandle(errorOut);
     if (!started) {
-        error = "CreateProcessW failed with error " + std::to_string(GetLastError());
+        error = "CreateProcessW failed with error " + std::to_string(startError);
         return false;
     }
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     bool finished = false;
     bool stop = false;
+    std::string waitFailure;
     for (;;) {
         stop = cancelled && cancelled();
         if (stop) break;
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
         if (left.count() <= 0) break;
-        if (WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::min(left, ComputeCompileHelperSample).count())) == WAIT_OBJECT_0) {
+        const DWORD waited = WaitForSingleObject(process.hProcess, static_cast<DWORD>(std::min(left, ComputeCompileHelperSample).count()));
+        if (waited == WAIT_OBJECT_0) {
             finished = true;
+            break;
+        }
+        if (waited == WAIT_FAILED) {
+            waitFailure = "waiting for the helper failed with error " + std::to_string(GetLastError()) + " and it was stopped";
             break;
         }
         if (!observe) continue;
@@ -853,7 +887,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         if (exited) GetExitCodeProcess(process.hProcess, &exitCode);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        auto reason = stoppedBecause(stop);
+        auto reason = waitFailure.empty() ? stoppedBecause(stop) : waitFailure;
         if (!terminated) reason += "; TerminateProcess failed with error " + std::to_string(terminateError);
         reason += exited ? " (exit code " + HexCode(exitCode) + ")" : "; it had not exited " + std::to_string(ComputeCompileHelperStopWait.count()) + " s later and was left running";
         error = WithComputeCompileHelperStderr(reason, errorPath);
@@ -888,13 +922,17 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     if (!outputIsErrorFile) output = open("/dev/null", O_WRONLY | O_CLOEXEC);
     posix_spawn_file_actions_t actions;
     int spawned = posix_spawn_file_actions_init(&actions);
+    const bool initialised = spawned == 0;
     if (spawned == 0 && output >= 0) {
         spawned = posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO);
         if (spawned == 0 && outputIsErrorFile) spawned = posix_spawn_file_actions_adddup2(&actions, output, STDERR_FILENO);
     }
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 34))
+    if (spawned == 0) spawned = posix_spawn_file_actions_addclosefrom_np(&actions, STDERR_FILENO + 1);
+#endif
     pid_t child = -1;
     if (spawned == 0) spawned = posix_spawn(&child, helperText.c_str(), &actions, nullptr, arguments, environment.data());
-    posix_spawn_file_actions_destroy(&actions);
+    if (initialised) posix_spawn_file_actions_destroy(&actions);
     if (output >= 0) close(output);
     if (spawned != 0) {
         error = "posix_spawn failed: " + std::string(std::strerror(spawned));
@@ -3818,20 +3856,53 @@ bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& h
     return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, {}, {}, timeout);
 }
 
+void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) {
+    RemoveComputeCompileHelperDirectories(directory);
+}
+
 std::filesystem::path VulkanDevice::CreateComputeCompileHelperDirectory(std::error_code& error) {
+    RemoveComputeCompileHelperDirectories();
     const auto base = std::filesystem::temp_directory_path(error);
     if (error) return {};
 #ifdef _WIN32
+    const auto failed = [&](DWORD code) {
+        error = std::error_code(static_cast<int>(code), std::system_category());
+        return std::filesystem::path();
+    };
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return failed(GetLastError());
+    DWORD userBytes = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &userBytes);
+    std::vector<std::max_align_t> user((userBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+    const BOOL haveUser = userBytes >= sizeof(TOKEN_USER) && GetTokenInformation(token, TokenUser, user.data(), userBytes, &userBytes);
+    const DWORD userError = GetLastError();
+    CloseHandle(token);
+    if (!haveUser) return failed(userError);
+    LPWSTR sid = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid)) return failed(GetLastError());
+    const std::wstring policy = L"D:P(A;OICI;FA;;;" + std::wstring(sid) + L")";
+    LocalFree(sid);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(policy.c_str(), SDDL_REVISION_1, &descriptor, nullptr)) return failed(GetLastError());
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
     static std::atomic<std::uint64_t> sequence{0};
     std::random_device random;
     const auto prefix = "aps5-compute-helper-" + std::to_string(GetCurrentProcessId()) + "-";
-    for (unsigned attempt = 0; attempt < 16u; ++attempt) {
+    DWORD createError = ERROR_ALREADY_EXISTS;
+    for (unsigned attempt = 0; attempt < 16u && createError == ERROR_ALREADY_EXISTS; ++attempt) {
         const auto candidate = base / (prefix + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + "-" + HexCode((static_cast<std::uint64_t>(random()) << 32u) | random()));
-        if (std::filesystem::create_directory(candidate, error)) return candidate;
-        if (error) return {};
+        if (CreateDirectoryW(candidate.c_str(), &security)) {
+            LocalFree(descriptor);
+            return candidate;
+        }
+        createError = GetLastError();
     }
-    error = std::make_error_code(std::errc::file_exists);
-    return {};
+    LocalFree(descriptor);
+    if (createError == ERROR_ALREADY_EXISTS) {
+        error = std::make_error_code(std::errc::file_exists);
+        return {};
+    }
+    return failed(createError);
 #else
     auto pattern = (base / "aps5-compute-helper-XXXXXX").string();
     if (mkdtemp(pattern.data()) == nullptr) {
@@ -7956,10 +8027,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                 if (!tempError) {
                     struct TempDirectory {
                         std::filesystem::path path;
-                        ~TempDirectory() {
-                            std::error_code ignored;
-                            std::filesystem::remove_all(path, ignored);
-                        }
+                        ~TempDirectory() { VulkanDevice::RemoveComputeCompileHelperDirectory(path); }
                     } tempDirectory{tempDir};
                     const auto capturePath = tempDir / "pipeline.aps5cp";
                     const auto cacheOutPath = tempDir / "pipeline.vkcache";

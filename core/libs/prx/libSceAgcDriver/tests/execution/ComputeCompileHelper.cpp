@@ -23,6 +23,11 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <aclapi.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
@@ -47,11 +52,13 @@ std::uint32_t High(const void* pointer) {
 constexpr const char* FailingHelperMessage = "compute compile helper test: the helper failed on purpose";
 constexpr const char* FailingHelperOutput = "compute compile helper test: a line the helper printed to its standard output";
 constexpr int FailingHelperCode = 0x2a;
+constexpr const char* HelperStartupLine = "compute compile helper test: a startup line before the helper's own error";
 
-int FailAsHelper(const char* capturePath) {
+int FailAsHelper(const std::filesystem::path& capturePath) {
     std::string mode;
     std::getline(std::ifstream(capturePath, std::ios::binary), mode);
-    const auto marker = std::filesystem::path(capturePath).string() + ".ran";
+    auto marker = capturePath;
+    marker += ".ran";
     const bool ranBefore = std::filesystem::exists(marker);
     std::ofstream(marker, std::ios::binary) << "ran";
     if (mode == "sleep") {
@@ -62,7 +69,7 @@ int FailAsHelper(const char* capturePath) {
     if (mode == "silent") return 1;
     if (mode == "message-once") {
         if (ranBefore) return 0;
-        std::fprintf(stderr, "compute pipeline replay: failed on purpose\n");
+        std::fprintf(stderr, "%s\ncompute pipeline replay: failed on purpose\n", HelperStartupLine);
         return 1;
     }
     std::printf("%s\n", FailingHelperOutput);
@@ -96,7 +103,8 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     bool room = true;
     std::vector<std::string> lines;
     const auto run = [&](const char* mode, unsigned& runs, std::string& error) {
-        const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-retry-" + std::string(mode) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        auto directory = std::filesystem::temp_directory_path() / std::filesystem::path(u8"aps5-compute-helper-retry-\u4e2d\u6587-");
+        directory += std::string(mode) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         std::filesystem::create_directories(directory);
         const auto capture = directory / "capture.aps5cp";
         std::ofstream(capture, std::ios::binary) << mode << '\n';
@@ -129,6 +137,7 @@ int CheckSilentHelperRunsOnceMore(const char* self) {
     ran = run("message-once", runs, error);
     Require(waits == 1, "a helper that printed its own error waited for host memory a second time (" + std::to_string(waits) + " waits)");
     Require(!ran && runs == 1, "a helper that printed its own error was run once more (" + std::to_string(runs) + " runs): " + error);
+    Require(error.find("helper stderr: compute pipeline replay: failed on purpose") != std::string::npos && error.find(HelperStartupLine) == std::string::npos, "the helper failure does not begin the helper's stderr at its own error: " + error);
     room = false;
     ran = run("silent-once", runs, error);
     Require(ran && runs == 2 && logged("the helper starts after waiting") && logged("still had no room"), "a helper that started without host memory room was not reported as starting anyway");
@@ -162,6 +171,31 @@ int CheckHelperStops(const char* self) {
     return 0;
 }
 
+#ifdef _WIN32
+bool OnlyCurrentUserReaches(const std::filesystem::path& directory) {
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    if (GetNamedSecurityInfoW(directory.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &descriptor) != ERROR_SUCCESS) return false;
+    HANDLE token = nullptr;
+    DWORD userBytes = 0;
+    const bool opened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != 0;
+    if (opened) GetTokenInformation(token, TokenUser, nullptr, 0, &userBytes);
+    std::vector<std::max_align_t> user((userBytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t));
+    const bool haveUser = opened && userBytes >= sizeof(TOKEN_USER) && GetTokenInformation(token, TokenUser, user.data(), userBytes, &userBytes) != 0;
+    if (opened) CloseHandle(token);
+    SECURITY_DESCRIPTOR_CONTROL control = 0;
+    DWORD revision = 0;
+    bool only = haveUser && dacl != nullptr && dacl->AceCount != 0 && GetSecurityDescriptorControl(descriptor, &control, &revision) != 0 && (control & SE_DACL_PROTECTED) != 0;
+    for (WORD index = 0; only && index < dacl->AceCount; ++index) {
+        void* ace = nullptr;
+        only = GetAce(dacl, index, &ace) != 0 && static_cast<const ACE_HEADER*>(ace)->AceType == ACCESS_ALLOWED_ACE_TYPE
+            && EqualSid(&static_cast<ACCESS_ALLOWED_ACE*>(ace)->SidStart, reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid) != 0;
+    }
+    LocalFree(descriptor);
+    return only;
+}
+#endif
+
 int CheckPrivateHelperDirectory() {
     std::error_code error;
     const auto first = AgcDriver::VulkanDevice::CreateComputeCompileHelperDirectory(error);
@@ -172,16 +206,63 @@ int CheckPrivateHelperDirectory() {
     const auto permissions = std::filesystem::status(first).permissions();
     const bool ownerOnly = (permissions & (std::filesystem::perms::group_all | std::filesystem::perms::others_all)) == std::filesystem::perms::none && (permissions & std::filesystem::perms::owner_all) == std::filesystem::perms::owner_all;
 #else
-    const bool ownerOnly = true;
+    const bool ownerOnly = OnlyCurrentUserReaches(first);
 #endif
     std::error_code ignored;
     std::filesystem::remove_all(first, ignored);
     if (!second.empty()) std::filesystem::remove_all(second, ignored);
     Require(distinct, "two helper builds shared one helper directory");
     Require(ownerOnly, "the helper directory is reachable by other users");
+    const auto held = AgcDriver::VulkanDevice::CreateComputeCompileHelperDirectory(error);
+    Require(!error && !held.empty(), "the helper directory was not created: " + error.message());
+    {
+        std::ofstream open(held / "pipeline.aps5cp", std::ios::binary);
+        open << "held";
+        AgcDriver::VulkanDevice::RemoveComputeCompileHelperDirectory(held);
+#ifdef _WIN32
+        Require(std::filesystem::exists(held), "a helper directory with a file held open was removed, so the test cannot check that a later build removes it");
+#endif
+    }
+    const auto later = AgcDriver::VulkanDevice::CreateComputeCompileHelperDirectory(error);
+    const bool removedLater = !std::filesystem::exists(held);
+    std::filesystem::remove_all(held, ignored);
+    if (!later.empty()) std::filesystem::remove_all(later, ignored);
+    Require(removedLater, "a helper directory that could not be removed after its build was not removed by a later build");
     std::cout << "compute compile helper directory is private: " << first.string() << '\n';
     return 0;
 }
+
+#ifdef _WIN32
+int CheckHelperInheritsOnlyItsOutput(const char* self) {
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-inherit-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::ofstream(capture, std::ios::binary) << "sleep\n";
+    SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE readEnd = nullptr;
+    HANDLE writeEnd = nullptr;
+    Require(CreatePipe(&readEnd, &writeEnd, &security, 0) != 0, "CreatePipe failed with error " + std::to_string(GetLastError()));
+    std::string error;
+    std::thread run([&] { static_cast<void>(AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "capture.vkcache", error, 5s)); });
+    std::this_thread::sleep_for(1s);
+    CloseHandle(writeEnd);
+    const auto closed = std::chrono::steady_clock::now();
+    char byte = 0;
+    DWORD read = 0;
+    const BOOL readByte = ReadFile(readEnd, &byte, 1, &read, nullptr);
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - closed).count();
+    run.join();
+    CloseHandle(readEnd);
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(!readByte && read == 0, "the parent pipe returned data instead of end-of-file");
+    Require(error.find("did not finish in 5 s") != std::string::npos, "the helper did not run until its time limit, so the test did not cover a running helper: " + error);
+    Require(waited < 2000, "the parent pipe reached end-of-file only " + std::to_string(waited) + " ms after its write end was closed, so the helper held an inherited handle");
+    std::cout << "compute compile helper inherits only its output: the parent pipe reached end-of-file after " << waited << " ms\n";
+    return 0;
+}
+#endif
 
 int CheckHelperScheduler() {
     using AgcDriver::ComputeHelperMemory;
@@ -302,9 +383,22 @@ int CheckHelperScheduler() {
 
 int main(int argc, char** argv) {
     for (int index = 1; index < argc; ++index) {
-        if (std::strcmp(argv[index], "--cache-out") == 0) return FailAsHelper(argv[1]);
+        if (std::strcmp(argv[index], "--cache-out") != 0) continue;
+#ifdef _WIN32
+        int wideCount = 0;
+        wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &wideCount);
+        if (wide == nullptr || wideCount < 2) return 1;
+        const std::filesystem::path capture(wide[1]);
+        LocalFree(wide);
+        return FailAsHelper(capture);
+#else
+        return FailAsHelper(argv[1]);
+#endif
     }
     try {
+#ifdef _WIN32
+        if (argc == 2 && std::strcmp(argv[1], "--inherit") == 0) return CheckHelperInheritsOnlyItsOutput(argv[0]);
+#endif
         if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--silent-helper") == 0) return CheckSilentHelperRunsOnceMore(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--scheduler") == 0) return CheckHelperScheduler();
