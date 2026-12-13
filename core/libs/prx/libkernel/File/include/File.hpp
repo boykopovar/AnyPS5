@@ -93,6 +93,7 @@ std::int64_t WritevAtEnd(int descriptor, const iovec* iov, int iovcnt);
 #ifndef _WIN32
 std::int64_t TransferInParts(int descriptor, const iovec* iov, int iovcnt, const std::int64_t* offset, bool write);
 #endif
+int TruncateOpenedFile(int descriptor);
 }
 
 #endif
