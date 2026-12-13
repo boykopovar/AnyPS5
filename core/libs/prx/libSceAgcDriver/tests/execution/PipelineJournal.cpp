@@ -2081,12 +2081,15 @@ int main(int argc, char** argv) {
                 {
                     auto foreign = input;
                     ++foreign.sourceVersion;
+                    const auto writerStamp = std::filesystem::last_write_time(path);
                     std::ofstream rewritten(path, std::ios::binary | std::ios::trunc);
                     for (const auto& bytes : {EncodePipelineInputsHeader(), EncodePipelineInputRequest(foreign), EncodePipelineInputCompute(contents.compute.front())}) {
                         rewritten.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
                     }
                     rewritten.close();
                     Require(rewritten.good(), "could not rewrite the input store with another source version's request");
+                    Require(std::filesystem::file_size(path) == recovered.bytes, "the rewritten input store does not keep the size the writer last saw");
+                    std::filesystem::last_write_time(path, writerStamp + std::chrono::seconds(1));
                 }
                 static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
                 FlushPipelineInputs();
