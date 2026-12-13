@@ -630,7 +630,7 @@ int main() {
         return count == 0u && !gone;
     });
 
-    passed &= run("a write in a loop must keep its select", [] {
+    passed &= run("an intra-block write in a loop read only under its own exec loses its select", [] {
         Builder b;
         auto& exec = b.mask(16u);
         auto& old = b.lane();
@@ -644,6 +644,42 @@ int main() {
         auto& written = b.select(exec, b.add(old, 1u), old);
         auto& next = b.select(exec, b.add(written, 2u), old);
         b.keep(next);
+        return b.eliminate() == 1u && removed(written) && !removed(next);
+    });
+
+    passed &= run("a write in a loop carried through a phi must keep its select", [] {
+        Builder b;
+        auto& exec = b.mask(16u);
+        auto& old = b.lane();
+        IrBlock& head = *b.block;
+        IrBlock& loop = b.newBlock();
+        IrBlock& exit = b.newBlock();
+        head.AddBranch(&loop);
+        loop.AddBranch(&loop);
+        loop.AddBranch(&exit);
+        b.block = &loop;
+        auto& carried = b.phi(IrType::U32, head, old);
+        auto& written = b.select(exec, b.add(carried, 1u), carried);
+        carried.AddPhiOperand(&loop, &written);
+        auto& next = b.select(exec, b.add(written, 2u), old);
+        b.keep(next);
+        return b.eliminate() == 0u && !removed(written);
+    });
+
+    passed &= run("a write in a loop read in another block must keep its select", [] {
+        Builder b;
+        auto& exec = b.mask(16u);
+        auto& old = b.lane();
+        IrBlock& head = *b.block;
+        IrBlock& loop = b.newBlock();
+        IrBlock& exit = b.newBlock();
+        head.AddBranch(&loop);
+        loop.AddBranch(&loop);
+        loop.AddBranch(&exit);
+        b.block = &loop;
+        auto& written = b.select(exec, b.add(old, 1u), old);
+        b.block = &exit;
+        b.keep(b.select(exec, b.add(written, 2u), old));
         return b.eliminate() == 0u && !removed(written);
     });
 

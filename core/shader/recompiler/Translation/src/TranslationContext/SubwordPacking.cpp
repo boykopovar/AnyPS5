@@ -116,11 +116,11 @@ IrF32 TranslationContext::readF16AsF32(const RdnaOperand& operand, bool nanPaylo
     return value;
 }
 
-IrF32 TranslationContext::readMixF32(const RdnaOperand& operand) {
+IrF32 TranslationContext::readMixF32(const RdnaOperand& operand, bool nanPayloadUnused) {
     if (!operand.opSelHi) {
         return IrF32(*readOperand(operand, IrType::F32));
     }
-    return flushF16InputValue(readF16LaneAsF32(operand, operand.opSel, false));
+    return flushF16InputValue(readF16LaneAsF32(operand, operand.opSel, false, nanPayloadUnused));
 }
 
 IrF32 TranslationContext::mixNanSourceF32(const RdnaOperand& operand, IrF32 value) {
@@ -129,16 +129,15 @@ IrF32 TranslationContext::mixNanSourceF32(const RdnaOperand& operand, IrF32 valu
     }
     const IrU32 source = readF16SourceBits(operand);
     IrValue& half = ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&source.Value(), &ir.Constant(operand.opSel ? 16u : 0u), &ir.Constant(16u)});
-    IrValue& sign = ir.ShiftLeftLogical(ir.BitwiseAnd(half, ir.Constant(0x8000u)), ir.Constant(16u));
-    IrValue& payload = ir.ShiftLeftLogical(ir.BitwiseAnd(half, ir.Constant(0x3ffu)), ir.Constant(13u));
-    IrValue* bits = &ir.BitwiseOr(sign, ir.BitwiseOr(payload, ir.Constant(0x7f800000u)));
+    IrValue& shifted = ir.Emit(IrOpcode::ShiftRightArithmetic32, IrType::U32, {&ir.ShiftLeftLogical(half, ir.Constant(16u)), &ir.Constant(3u)});
+    IrValue* bits = &ir.BitwiseOr(shifted, ir.Constant(0x7f800000u));
     if (operand.absolute) {
         bits = &ir.BitwiseAnd(*bits, ir.Constant(0x7fffffffu));
     }
     if (operand.negate) {
         bits = &ir.BitwiseXor(*bits, ir.Constant(0x80000000u));
     }
-    IrValue& nan = ir.UGreaterThan(ir.BitwiseAnd(half, ir.Constant(0x7fffu)), ir.Constant(0x7c00u));
+    IrValue& nan = ir.Emit(IrOpcode::FPIsNan32, IrType::U1, {&value.Value()});
     return IrF32(ir.Select(nan, ir.BitCastF32(*bits), value.Value()));
 }
 

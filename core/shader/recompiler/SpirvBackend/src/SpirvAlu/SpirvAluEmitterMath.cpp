@@ -1836,6 +1836,7 @@ private:
 };
 
 std::uint32_t SampleNanQuery(SpirvValueEmitContext& ctx, const IrValue* source, std::uint32_t fallback) {
+    if (ctx.state.program.Resources().stage == IrShaderStage::Compute) return fallback;
     NormalizedSampleValues values(ctx.state);
     const auto images = values.Images(source);
     if (!images || images->empty()) return fallback;
