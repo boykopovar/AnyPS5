@@ -2305,7 +2305,8 @@ int APS5_VABI EVP_PKEY_derive_set_peer_nid_postfix(LibreSsl3PkeyContext* context
             if (guestOwnEc.group && guestPeerEc.group) {
                 const auto guestOwnCurve = CopyIn(&guestOwnEc.group->curve, __func__);
                 const auto guestPeerCurve = CopyIn(&guestPeerEc.group->curve, __func__);
-                if (guestOwnCurve.nid != guestPeerCurve.nid) {
+                const bool named = guestOwnCurve.nid != 0 && guestPeerCurve.nid != 0;
+                if (named ? guestOwnCurve.nid != guestPeerCurve.nid : EC_GROUP_cmp_nid_postfix(guestOwnEc.group, guestPeerEc.group, nullptr) != 0) {
                     QueueEvpError(ReasonDifferentParameters);
                     return -1;
                 }

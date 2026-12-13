@@ -1,3 +1,5 @@
+/* Explicit curve square roots follow LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a) src/lib/libcrypto/bn/bn_mod_sqrt.c (bn_mod_sqrt.c,v 1.3)
+ * and bn/bn_kron.c (bn_kron.c,v 1.15) https://github.com/libressl/openbsd/tree/ce488b78e0bd994780569df718596b9776ff681a */
 /* $OpenBSD: ecp_oct.c,v 1.8 2017/01/29 17:49:23 beck Exp $ */
 /* Includes code written by Lenka Fibikova <fibikova@exp-math.uni-essen.de>
  * for the OpenSSL project.
@@ -249,6 +251,77 @@
  *
  */
 
+/*	$OpenBSD: bn_mod_sqrt.c,v 1.3 2023/08/03 18:53:55 tb Exp $ */
+
+/*
+ * Copyright (c) 2022 Theo Buehler <tb@openbsd.org>
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+/* $OpenBSD: bn_kron.c,v 1.15 2023/07/08 12:21:58 beck Exp $ */
+/* ====================================================================
+ * Copyright (c) 1998-2000 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.openssl.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    openssl-core@openssl.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.openssl.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <algorithm>
 #include <atomic>
@@ -258,6 +331,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -273,15 +347,55 @@
 
 EcGroup::EcGroup(const NamedCurve& named) : curve(named) {
     mbedtls_ecp_group_init(&group);
-    if (mbedtls_ecp_group_load(&group, named.id) != 0) {
+    mbedtls_mpi_init(&cofactor);
+    if (mbedtls_ecp_group_load(&group, named.id) != 0 || mbedtls_mpi_lset(&cofactor, 1) != 0) {
         mbedtls_ecp_group_free(&group);
+        mbedtls_mpi_free(&cofactor);
         throw std::runtime_error("EC_GROUP: mbedtls failed to load curve " + std::to_string(named.nid));
+    }
+}
+
+EcGroup::EcGroup(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactorValue) : curve(named) {
+    mbedtls_ecp_group_init(&group);
+    mbedtls_mpi_init(&cofactor);
+    int result = mbedtls_mpi_copy(&cofactor, &cofactorValue);
+    if (result == 0 && named.serial == 0) {
+        result = mbedtls_ecp_group_load(&group, named.id);
+    } else if (result == 0) {
+        result = mbedtls_mpi_copy(&group.P, &parameters.P);
+        if (result == 0 && !mbedtls_ecp_group_a_is_minus_3(&parameters)) result = mbedtls_mpi_copy(&group.A, &parameters.A);
+        if (result == 0) result = mbedtls_mpi_copy(&group.B, &parameters.B);
+        if (result == 0) result = mbedtls_ecp_copy(&group.G, &parameters.G);
+        if (result == 0) result = mbedtls_mpi_copy(&group.N, &parameters.N);
+        group.pbits = parameters.pbits;
+        group.nbits = parameters.nbits;
+    }
+    if (result != 0) {
+        mbedtls_ecp_group_free(&group);
+        mbedtls_mpi_free(&cofactor);
+        throw std::runtime_error("EC_GROUP: mbedtls failed to copy curve " + std::to_string(named.nid));
     }
 }
 
 EcGroup::~EcGroup() {
     mbedtls_ecp_group_free(&group);
+    mbedtls_mpi_free(&cofactor);
 }
+
+EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named) {
+    return new EcGroup(named);
+}
+
+EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactor) {
+    return new EcGroup(named, parameters, cofactor);
+}
+
+std::uint64_t NewExplicitCurveSerial_nid_no_patch() {
+    static std::atomic<std::uint64_t> next{0};
+    return next.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+
 
 EcPoint::EcPoint(const NamedCurve& named) : curve(named) {
     mbedtls_ecp_point_init(&point);
@@ -330,6 +444,12 @@ constexpr int PointConversionUncompressed = 4;
 constexpr int PointConversionHybrid = 6;
 
 constexpr int ErrorLibraryEc = 16;
+constexpr int ErrorLibraryBn = 3;
+constexpr int ReasonBnLibrary = 3;
+constexpr int EcInvalidCompressedPoint = 110;
+constexpr int BnNoInverse = 108;
+constexpr int BnPIsNotPrime = 112;
+constexpr int BnTooManyIterations = 113;
 constexpr int ErrorLibraryEcdsa = 42;
 constexpr int ErrorLibraryEcdh = 43;
 constexpr int ReasonEcLibrary = 16;
@@ -387,6 +507,211 @@ struct Point {
     mbedtls_ecp_point value;
 };
 
+bool NeedsGenericArithmetic(const mbedtls_ecp_group& group) {
+    return group.id == MBEDTLS_ECP_DP_NONE &&
+        (mbedtls_mpi_get_bit(&group.N, 0) == 0 || group.pbits > MBEDTLS_ECP_MAX_BITS || group.nbits > MBEDTLS_ECP_MAX_BITS);
+}
+
+struct Affine {
+    bool infinity = true;
+    Mpi x;
+    Mpi y;
+};
+
+constexpr const char* GenericArithmetic = "EC arithmetic on an explicit curve";
+
+void ToAffine(const mbedtls_ecp_group& group, const mbedtls_ecp_point& point, Affine& result) {
+    std::vector<unsigned char> encoded(1 + 2 * mbedtls_mpi_size(&group.P));
+    std::size_t written = 0;
+    Check(mbedtls_ecp_point_write_binary(&group, &point, MBEDTLS_ECP_PF_UNCOMPRESSED, &written, encoded.data(), encoded.size()), GenericArithmetic);
+    result.infinity = written == 1;
+    if (result.infinity) return;
+    const std::size_t length = mbedtls_mpi_size(&group.P);
+    Check(mbedtls_mpi_read_binary(&result.x.value, encoded.data() + 1, length), GenericArithmetic);
+    Check(mbedtls_mpi_read_binary(&result.y.value, encoded.data() + 1 + length, length), GenericArithmetic);
+}
+
+void FromAffine(const mbedtls_ecp_group& group, const Affine& point, mbedtls_ecp_point& result) {
+    if (point.infinity) {
+        Check(mbedtls_ecp_set_zero(&result), GenericArithmetic);
+        return;
+    }
+    const std::size_t length = mbedtls_mpi_size(&group.P);
+    std::vector<unsigned char> encoded(1 + 2 * length);
+    encoded[0] = 0x04;
+    Check(mbedtls_mpi_write_binary(&point.x.value, encoded.data() + 1, length), GenericArithmetic);
+    Check(mbedtls_mpi_write_binary(&point.y.value, encoded.data() + 1 + length, length), GenericArithmetic);
+    Check(mbedtls_ecp_point_read_binary(&group, &result, encoded.data(), encoded.size()), GenericArithmetic);
+}
+
+void Copy(Affine& target, const Affine& source) {
+    target.infinity = source.infinity;
+    Check(mbedtls_mpi_copy(&target.x.value, &source.x.value), GenericArithmetic);
+    Check(mbedtls_mpi_copy(&target.y.value, &source.y.value), GenericArithmetic);
+}
+
+void FieldMultiply(mbedtls_mpi& result, const mbedtls_mpi& left, const mbedtls_mpi& right, const mbedtls_mpi& p) {
+    Check(mbedtls_mpi_mul_mpi(&result, &left, &right), GenericArithmetic);
+    Check(mbedtls_mpi_mod_mpi(&result, &result, &p), GenericArithmetic);
+}
+
+void Finish(const mbedtls_ecp_group& group, const Affine& point, const mbedtls_mpi& slope, Affine& result) {
+    const mbedtls_mpi& p = group.P;
+    Mpi x;
+    Mpi y;
+    FieldMultiply(x.value, slope, slope, p);
+    Check(mbedtls_mpi_sub_mpi(&x.value, &x.value, &point.x.value), GenericArithmetic);
+    Check(mbedtls_mpi_sub_mpi(&x.value, &x.value, &result.x.value), GenericArithmetic);
+    Check(mbedtls_mpi_mod_mpi(&x.value, &x.value, &p), GenericArithmetic);
+    Check(mbedtls_mpi_sub_mpi(&y.value, &point.x.value, &x.value), GenericArithmetic);
+    FieldMultiply(y.value, y.value, slope, p);
+    Check(mbedtls_mpi_sub_mpi(&y.value, &y.value, &point.y.value), GenericArithmetic);
+    Check(mbedtls_mpi_mod_mpi(&y.value, &y.value, &p), GenericArithmetic);
+    result.infinity = false;
+    mbedtls_mpi_swap(&result.x.value, &x.value);
+    mbedtls_mpi_swap(&result.y.value, &y.value);
+}
+
+void Double(const mbedtls_ecp_group& group, Affine& point) {
+    if (point.infinity || mbedtls_mpi_cmp_int(&point.y.value, 0) == 0) {
+        point.infinity = true;
+        return;
+    }
+    const mbedtls_mpi& p = group.P;
+    Mpi numerator;
+    FieldMultiply(numerator.value, point.x.value, point.x.value, p);
+    Check(mbedtls_mpi_mul_int(&numerator.value, &numerator.value, 3), GenericArithmetic);
+    if (mbedtls_ecp_group_a_is_minus_3(&group)) Check(mbedtls_mpi_sub_int(&numerator.value, &numerator.value, 3), GenericArithmetic);
+    else Check(mbedtls_mpi_add_mpi(&numerator.value, &numerator.value, &group.A), GenericArithmetic);
+    Mpi denominator;
+    Check(mbedtls_mpi_add_mpi(&denominator.value, &point.y.value, &point.y.value), GenericArithmetic);
+    Check(mbedtls_mpi_inv_mod(&denominator.value, &denominator.value, &p), GenericArithmetic);
+    Mpi slope;
+    Check(mbedtls_mpi_mod_mpi(&numerator.value, &numerator.value, &p), GenericArithmetic);
+    FieldMultiply(slope.value, numerator.value, denominator.value, p);
+    Affine source;
+    Copy(source, point);
+    Finish(group, source, slope.value, point);
+}
+
+void Add(const mbedtls_ecp_group& group, Affine& point, const Affine& other) {
+    if (other.infinity) return;
+    if (point.infinity) {
+        Copy(point, other);
+        return;
+    }
+    const mbedtls_mpi& p = group.P;
+    if (mbedtls_mpi_cmp_mpi(&point.x.value, &other.x.value) == 0) {
+        Mpi sum;
+        Check(mbedtls_mpi_add_mpi(&sum.value, &point.y.value, &other.y.value), GenericArithmetic);
+        Check(mbedtls_mpi_mod_mpi(&sum.value, &sum.value, &p), GenericArithmetic);
+        if (mbedtls_mpi_cmp_int(&sum.value, 0) == 0) point.infinity = true;
+        else Double(group, point);
+        return;
+    }
+    Mpi numerator;
+    Mpi denominator;
+    Check(mbedtls_mpi_sub_mpi(&numerator.value, &other.y.value, &point.y.value), GenericArithmetic);
+    Check(mbedtls_mpi_mod_mpi(&numerator.value, &numerator.value, &p), GenericArithmetic);
+    Check(mbedtls_mpi_sub_mpi(&denominator.value, &other.x.value, &point.x.value), GenericArithmetic);
+    Check(mbedtls_mpi_mod_mpi(&denominator.value, &denominator.value, &p), GenericArithmetic);
+    Check(mbedtls_mpi_inv_mod(&denominator.value, &denominator.value, &p), GenericArithmetic);
+    Mpi slope;
+    FieldMultiply(slope.value, numerator.value, denominator.value, p);
+    Affine source;
+    Copy(source, point);
+    Copy(point, other);
+    Finish(group, source, slope.value, point);
+}
+
+void Multiply(const mbedtls_ecp_group& group, Affine& result, const mbedtls_mpi& scalar, const Affine& point) {
+    result.infinity = true;
+    for (std::size_t bit = mbedtls_mpi_bitlen(&scalar); bit != 0; --bit) {
+        Double(group, result);
+        if (mbedtls_mpi_get_bit(&scalar, bit - 1)) Add(group, result, point);
+    }
+}
+
+int GroupMul(mbedtls_ecp_group* group, mbedtls_ecp_point* result, const mbedtls_mpi* scalar, const mbedtls_ecp_point* point,
+             int (*random)(void*, unsigned char*, std::size_t), void* state) {
+    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecp_mul(group, result, scalar, point, random, state);
+    Affine base;
+    ToAffine(*group, *point, base);
+    Affine product;
+    Multiply(*group, product, *scalar, base);
+    FromAffine(*group, product, *result);
+    return 0;
+}
+
+int GroupMulAdd(mbedtls_ecp_group* group, mbedtls_ecp_point* result, const mbedtls_mpi* first, const mbedtls_ecp_point* firstPoint,
+                const mbedtls_mpi* second, const mbedtls_ecp_point* secondPoint) {
+    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecp_muladd(group, result, first, firstPoint, second, secondPoint);
+    Affine left;
+    Affine right;
+    ToAffine(*group, *firstPoint, left);
+    ToAffine(*group, *secondPoint, right);
+    Affine sum;
+    Affine term;
+    Multiply(*group, sum, *first, left);
+    Multiply(*group, term, *second, right);
+    Add(*group, sum, term);
+    FromAffine(*group, sum, *result);
+    return 0;
+}
+
+int GroupGenerateKey(mbedtls_ecp_group* group, mbedtls_mpi* privateKey, mbedtls_ecp_point* publicKey,
+                     int (*random)(void*, unsigned char*, std::size_t), void* state) {
+    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecp_gen_keypair(group, privateKey, publicKey, random, state);
+    if (const int result = mbedtls_mpi_random(privateKey, 1, &group->N, random, state); result != 0) return result;
+    return GroupMul(group, publicKey, privateKey, &group->G, random, state);
+}
+
+void DigestScalar(const mbedtls_ecp_group& group, mbedtls_mpi& result, const unsigned char* digest, std::size_t length) {
+    const std::size_t orderBytes = (group.nbits + 7) / 8;
+    const std::size_t used = std::min(length, orderBytes);
+    Check(mbedtls_mpi_read_binary(&result, digest, used), GenericArithmetic);
+    if (used * 8 > group.nbits) Check(mbedtls_mpi_shift_r(&result, used * 8 - group.nbits), GenericArithmetic);
+    if (mbedtls_mpi_cmp_mpi(&result, &group.N) >= 0) Check(mbedtls_mpi_sub_mpi(&result, &result, &group.N), GenericArithmetic);
+}
+
+int GroupEcdsaSign(mbedtls_ecp_group* group, mbedtls_mpi* r, mbedtls_mpi* s, const mbedtls_mpi* privateKey, const unsigned char* digest,
+                   std::size_t length, int (*random)(void*, unsigned char*, std::size_t), void* state) {
+    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecdsa_sign(group, r, s, privateKey, digest, length, random, state);
+    Affine generator;
+    ToAffine(*group, group->G, generator);
+    Mpi message;
+    DigestScalar(*group, message.value, digest, length);
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        Mpi nonce;
+        Check(mbedtls_mpi_random(&nonce.value, 1, &group->N, random, state), GenericArithmetic);
+        Affine point;
+        Multiply(*group, point, nonce.value, generator);
+        if (point.infinity) continue;
+        Check(mbedtls_mpi_mod_mpi(r, &point.x.value, &group->N), GenericArithmetic);
+        if (mbedtls_mpi_cmp_int(r, 0) == 0) continue;
+        Mpi inverse;
+        if (mbedtls_mpi_inv_mod(&inverse.value, &nonce.value, &group->N) != 0) continue;
+        Check(mbedtls_mpi_mul_mpi(s, r, privateKey), GenericArithmetic);
+        Check(mbedtls_mpi_add_mpi(s, s, &message.value), GenericArithmetic);
+        Check(mbedtls_mpi_mod_mpi(s, s, &group->N), GenericArithmetic);
+        Check(mbedtls_mpi_mul_mpi(s, s, &inverse.value), GenericArithmetic);
+        Check(mbedtls_mpi_mod_mpi(s, s, &group->N), GenericArithmetic);
+        if (mbedtls_mpi_cmp_int(s, 0) != 0) return 0;
+    }
+    return MBEDTLS_ERR_ECP_RANDOM_FAILED;
+}
+
+int GroupComputeShared(mbedtls_ecp_group* group, mbedtls_mpi* shared, const mbedtls_ecp_point* publicKey, const mbedtls_mpi* privateKey,
+                       int (*random)(void*, unsigned char*, std::size_t), void* state) {
+    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecdh_compute_shared(group, shared, publicKey, privateKey, random, state);
+    Affine peer;
+    ToAffine(*group, *publicKey, peer);
+    Affine product;
+    Multiply(*group, product, *privateKey, peer);
+    if (product.infinity) return MBEDTLS_ERR_ECP_BAD_INPUT_DATA;
+    return mbedtls_mpi_copy(shared, &product.x.value);
+}
+
 std::unique_ptr<EcGroup> NewGroup(int nid) {
     for (const NamedCurve& curve : NamedCurves) {
         if (curve.nid == nid) return std::make_unique<EcGroup>(curve);
@@ -407,11 +732,166 @@ int DerLengthSize(int length) {
 }
 
 void RequireSameCurve(const EcGroup& group, const NamedCurve& curve, const char* what) {
-    if (group.curve.nid != curve.nid) NotImplemented_nid_no_patch(what);
+    if (group.curve != curve) NotImplemented_nid_no_patch(what);
 }
 
 bool AtInfinity(const mbedtls_ecp_point& point) {
     return mbedtls_ecp_is_zero(const_cast<mbedtls_ecp_point*>(&point)) == 1;
+}
+
+bool IsZero(const Mpi& number) {
+    return mbedtls_mpi_cmp_int(&number.value, 0) == 0;
+}
+
+bool IsOdd(const Mpi& number) {
+    return mbedtls_mpi_get_bit(&number.value, 0) == 1;
+}
+
+void MultiplyMod(Mpi& result, const Mpi& left, const Mpi& right, const Mpi& modulus) {
+    Check(mbedtls_mpi_mul_mpi(&result.value, &left.value, &right.value), "BN_mod_sqrt");
+    Check(mbedtls_mpi_mod_mpi(&result.value, &result.value, &modulus.value), "BN_mod_sqrt");
+}
+
+bool IsOne(const Mpi& number) {
+    return mbedtls_mpi_cmp_int(&number.value, 1) == 0;
+}
+
+unsigned LowBits(const Mpi& number, unsigned count) {
+    unsigned bits = 0;
+    for (unsigned bit = 0; bit < count; ++bit) bits |= static_cast<unsigned>(mbedtls_mpi_get_bit(&number.value, bit)) << bit;
+    return bits;
+}
+
+int Jacobi(const Mpi& numerator, const Mpi& denominator) {
+    Mpi a;
+    Mpi n;
+    Check(mbedtls_mpi_mod_mpi(&a.value, &numerator.value, &denominator.value), "BN_mod_sqrt");
+    Check(mbedtls_mpi_copy(&n.value, &denominator.value), "BN_mod_sqrt");
+    int symbol = 1;
+    while (!IsZero(a)) {
+        const std::size_t twos = mbedtls_mpi_lsb(&a.value);
+        Check(mbedtls_mpi_shift_r(&a.value, twos), "BN_mod_sqrt");
+        const unsigned nMod8 = LowBits(n, 3);
+        if ((twos & 1) != 0 && (nMod8 == 3 || nMod8 == 5)) symbol = -symbol;
+        mbedtls_mpi_swap(&a.value, &n.value);
+        if (LowBits(a, 2) == 3 && LowBits(n, 2) == 3) symbol = -symbol;
+        Check(mbedtls_mpi_mod_mpi(&a.value, &a.value, &n.value), "BN_mod_sqrt");
+    }
+    return IsOne(n) ? symbol : 0;
+}
+
+void PowerMod(Mpi& result, const Mpi& base, const Mpi& exponent, const Mpi& modulus) {
+    Check(mbedtls_mpi_exp_mod(&result.value, &base.value, &exponent.value, &modulus.value, nullptr), "BN_mod_sqrt");
+}
+
+int RandomBytes(void*, unsigned char* output, std::size_t length) {
+    std::random_device device;
+    for (std::size_t index = 0; index < length; ++index) output[index] = static_cast<unsigned char>(device());
+    return 0;
+}
+
+EcRootResult SylowGenerator(Mpi& generator, const Mpi& p, const Mpi& q) {
+    Mpi candidate;
+    bool found = false;
+    for (int value = 2; value < 32 && !found; ++value) {
+        Check(mbedtls_mpi_lset(&candidate.value, value), "BN_mod_sqrt");
+        const int symbol = Jacobi(candidate, p);
+        if (symbol == 0) return EcRootResult::PIsNotPrime;
+        found = symbol == -1;
+    }
+    if (!found) {
+        for (int attempt = 0; attempt < 128 && !found; ++attempt) {
+            Check(mbedtls_mpi_random(&candidate.value, 32, &p.value, RandomBytes, nullptr), "BN_mod_sqrt");
+            const int symbol = Jacobi(candidate, p);
+            if (symbol == 0) return EcRootResult::PIsNotPrime;
+            found = symbol == -1;
+        }
+        if (!found) return EcRootResult::TooManyIterations;
+    }
+    PowerMod(generator, candidate, q, p);
+    if (IsZero(generator) || IsOne(generator)) return EcRootResult::PIsNotPrime;
+    return EcRootResult::Found;
+}
+
+EcRootResult TonelliShanks(Mpi& root, const Mpi& a, const Mpi& p) {
+    std::size_t e = 1;
+    while (mbedtls_mpi_get_bit(&p.value, e) == 0) ++e;
+    Mpi q;
+    Check(mbedtls_mpi_copy(&q.value, &p.value), "BN_mod_sqrt");
+    Check(mbedtls_mpi_shift_r(&q.value, e), "BN_mod_sqrt");
+    Mpi y;
+    if (const EcRootResult result = SylowGenerator(y, p, q); result != EcRootResult::Found) return result;
+    Mpi k;
+    Check(mbedtls_mpi_copy(&k.value, &q.value), "BN_mod_sqrt");
+    Check(mbedtls_mpi_shift_r(&k.value, 1), "BN_mod_sqrt");
+    Mpi b;
+    PowerMod(root, a, k, p);
+    MultiplyMod(b, root, root, p);
+    MultiplyMod(b, a, b, p);
+    MultiplyMod(root, a, root, p);
+    for (std::size_t r = e; r >= 1;) {
+        if (IsOne(b)) return EcRootResult::Found;
+        if (r <= 1 || IsZero(b)) return EcRootResult::PIsNotPrime;
+        Mpi square;
+        Check(mbedtls_mpi_copy(&square.value, &b.value), "BN_mod_sqrt");
+        std::size_t m = 1;
+        for (; m < r; ++m) {
+            MultiplyMod(square, square, square, p);
+            if (IsOne(square)) break;
+        }
+        if (m >= r) return EcRootResult::PIsNotPrime;
+        Mpi exponent;
+        Check(mbedtls_mpi_lset(&exponent.value, 0), "BN_mod_sqrt");
+        Check(mbedtls_mpi_set_bit(&exponent.value, r - m - 1, 1), "BN_mod_sqrt");
+        Mpi t;
+        PowerMod(t, y, exponent, p);
+        MultiplyMod(root, root, t, p);
+        MultiplyMod(y, t, t, p);
+        MultiplyMod(b, b, y, p);
+        r = m;
+    }
+    return EcRootResult::NotASquare;
+}
+
+EcRootResult SquareRoot(Mpi& root, const Mpi& radicand, const Mpi& p) {
+    if (!IsOdd(p) || IsOne(p)) return EcRootResult::PIsNotPrime;
+    if (IsZero(radicand) || IsOne(radicand)) {
+        Check(mbedtls_mpi_copy(&root.value, &radicand.value), "BN_mod_sqrt");
+        return EcRootResult::Found;
+    }
+    if (Jacobi(radicand, p) <= 0) return EcRootResult::NotASquare;
+    const unsigned low = LowBits(p, 3);
+    if ((low & 3) == 3) {
+        Mpi exponent;
+        Check(mbedtls_mpi_add_int(&exponent.value, &p.value, 1), "BN_mod_sqrt");
+        Check(mbedtls_mpi_shift_r(&exponent.value, 2), "BN_mod_sqrt");
+        PowerMod(root, radicand, exponent, p);
+    } else if (low == 5) {
+        Mpi exponent;
+        Check(mbedtls_mpi_copy(&exponent.value, &p.value), "BN_mod_sqrt");
+        Check(mbedtls_mpi_shift_r(&exponent.value, 3), "BN_mod_sqrt");
+        Mpi doubled;
+        Check(mbedtls_mpi_copy(&doubled.value, &radicand.value), "BN_mod_sqrt");
+        Check(mbedtls_mpi_shift_l(&doubled.value, 1), "BN_mod_sqrt");
+        Check(mbedtls_mpi_mod_mpi(&doubled.value, &doubled.value, &p.value), "BN_mod_sqrt");
+        Mpi b;
+        PowerMod(b, doubled, exponent, p);
+        Mpi i;
+        MultiplyMod(i, b, b, p);
+        MultiplyMod(i, doubled, i, p);
+        Check(mbedtls_mpi_sub_int(&i.value, &i.value, 1), "BN_mod_sqrt");
+        MultiplyMod(root, radicand, b, p);
+        MultiplyMod(root, root, i, p);
+    } else if (const EcRootResult result = TonelliShanks(root, radicand, p); result != EcRootResult::Found) {
+        return result;
+    }
+    Mpi twice;
+    Check(mbedtls_mpi_copy(&twice.value, &root.value), "BN_mod_sqrt");
+    Check(mbedtls_mpi_shift_l(&twice.value, 1), "BN_mod_sqrt");
+    if (mbedtls_mpi_cmp_abs(&twice.value, &p.value) > 0) Check(mbedtls_mpi_sub_abs(&root.value, &p.value, &root.value), "BN_mod_sqrt");
+    Mpi square;
+    MultiplyMod(square, root, root, p);
+    return mbedtls_mpi_cmp_mpi(&square.value, &radicand.value) == 0 ? EcRootResult::Found : EcRootResult::NotASquare;
 }
 
 int ModSqrt(mbedtls_mpi* y, const mbedtls_mpi* a, const mbedtls_mpi* p) {
@@ -600,6 +1080,17 @@ void ReadScalar(const Bignum& scalar, const mbedtls_mpi& order, mbedtls_mpi& out
 
 }
 
+EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radicand, const mbedtls_mpi& p) {
+    Mpi result;
+    Mpi value;
+    Mpi modulus;
+    Check(mbedtls_mpi_copy(&value.value, &radicand), "BN_mod_sqrt");
+    Check(mbedtls_mpi_copy(&modulus.value, &p), "BN_mod_sqrt");
+    const EcRootResult found = SquareRoot(result, value, modulus);
+    if (found == EcRootResult::Found) Check(mbedtls_mpi_copy(&root, &result.value), "BN_mod_sqrt");
+    return found;
+}
+
 extern "C" {
 
 EcGroup* APS5_VABI EC_GROUP_new_by_curve_name_nid_postfix(int nid) {
@@ -702,7 +1193,20 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
             }
             Check(mbedtls_mpi_add_mpi(&rhs.value, &rhs.value, &curve.B), __func__);
             Check(mbedtls_mpi_mod_mpi(&rhs.value, &rhs.value, &curve.P), __func__);
-            if (ModSqrt(&y.value, &rhs.value, &curve.P) != 1) {
+            if (group->curve.serial != 0) {
+                ERR_clear_error_nid_postfix();
+                const EcRootResult root = EcModSqrt_nid_no_patch(y.value, rhs.value, curve.P);
+                if (root == EcRootResult::NotASquare) {
+                    ERR_clear_error_nid_postfix();
+                    LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcInvalidCompressedPoint, __FILE__, __LINE__);
+                    return 0;
+                }
+                if (root != EcRootResult::Found) {
+                    LibreSslPutError_nid_no_patch(ErrorLibraryBn, 0xfff, root == EcRootResult::PIsNotPrime ? BnPIsNotPrime : BnTooManyIterations, __FILE__, __LINE__);
+                    LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, ReasonBnLibrary, __FILE__, __LINE__);
+                    return 0;
+                }
+            } else if (ModSqrt(&y.value, &rhs.value, &curve.P) != 1) {
                 return 0;
             }
             if (mbedtls_mpi_get_bit(&y.value, 0) != yBit) {
@@ -733,7 +1237,7 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
 int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, const Bignum* generatorScalar, const EcPoint* point, const Bignum* pointScalar, BignumContext*) {
     if (group == nullptr || result == nullptr) APS5_INVALID_ARG_EX;
     RequireSameCurve(*group, result->curve, "EC_POINT_mul: a result point of another curve");
-    EcGroup local(group->curve);
+    EcGroup local(group->curve, group->group, group->cofactor);
     mbedtls_ecp_group& curve = local.group;
     Mpi generatorFactor;
     Mpi pointFactor;
@@ -749,11 +1253,11 @@ int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, co
     const bool withPoint = mbedtls_mpi_cmp_int(&pointFactor.value, 0) != 0;
     Point sum;
     if (withGenerator && withPoint) {
-        Check(mbedtls_ecp_muladd(&curve, &sum.value, &generatorFactor.value, &curve.G, &pointFactor.value, &point->point), __func__);
+        Check(GroupMulAdd(&curve, &sum.value, &generatorFactor.value, &curve.G, &pointFactor.value, &point->point), __func__);
     } else if (withGenerator) {
-        Check(mbedtls_ecp_mul(&curve, &sum.value, &generatorFactor.value, &curve.G, HostRandom, nullptr), __func__);
+        Check(GroupMul(&curve, &sum.value, &generatorFactor.value, &curve.G, HostRandom, nullptr), __func__);
     } else if (withPoint) {
-        Check(mbedtls_ecp_mul(&curve, &sum.value, &pointFactor.value, &point->point, HostRandom, nullptr), __func__);
+        Check(GroupMul(&curve, &sum.value, &pointFactor.value, &point->point, HostRandom, nullptr), __func__);
     }
     Check(mbedtls_ecp_copy(&result->point, &sum.value), __func__);
     return 1;
@@ -788,7 +1292,7 @@ int APS5_VABI EC_KEY_set_group_nid_postfix(EcKey* key, const EcGroup* group) {
         if (key->publicKey) RequireSameCurve(*group, key->publicKey->curve, "EC_KEY_set_group: a curve other than the one of the key's public key");
         if (key->privateKey) RequireSameCurve(*group, key->privateKey->curve, "EC_KEY_set_group: a curve other than the one of the key's private key");
     }
-    EcGroup* copy = group ? new EcGroup(group->curve) : nullptr;
+    EcGroup* copy = group ? new EcGroup(group->curve, group->group, group->cofactor) : nullptr;
     if (copy) copy->asn1Flag = group->asn1Flag;
     delete key->group;
     key->group = copy;
@@ -824,7 +1328,7 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     EcGroup& group = *key->group;
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
-    Check(mbedtls_ecp_gen_keypair(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
+    Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
     return 1;
 }
 
@@ -845,7 +1349,7 @@ int APS5_VABI EC_KEY_check_key_nid_postfix(const EcKey* key) {
     }
     if (key->privateKey) {
         Point product;
-        Check(mbedtls_ecp_mul(&group.group, &product.value, &key->privateKey->value, &group.group.G, HostRandom, nullptr), __func__);
+        Check(GroupMul(&group.group, &product.value, &key->privateKey->value, &group.group.G, HostRandom, nullptr), __func__);
         if (mbedtls_ecp_point_cmp(&product.value, &publicKey) != 0) {
             LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcInvalidPrivateKey, __FILE__, __LINE__);
             return 0;
@@ -881,7 +1385,7 @@ int APS5_VABI ECDSA_sign_nid_postfix(int, const unsigned char* digest, int diges
     }
     Mpi r;
     Mpi s;
-    Check(mbedtls_ecdsa_sign(&key->group->group, &r.value, &s.value, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), __func__);
+    Check(GroupEcdsaSign(&key->group->group, &r.value, &s.value, &key->privateKey->value, message.data(), message.size(), HostRandom, nullptr), __func__);
     const std::vector<unsigned char> encoded = EncodeSignature(r.value, s.value);
     if (signature != nullptr && !GuestCopyOut_nid_no_patch(signature, encoded.data(), encoded.size())) throw std::invalid_argument(std::string(__func__) + ": unwritable signature");
     const auto length = static_cast<unsigned int>(encoded.size());
@@ -914,14 +1418,18 @@ int APS5_VABI ECDSA_verify_nid_postfix(int, const unsigned char* digest, int dig
     Mpi message;
     Mpi u1;
     Mpi u2;
-    Check(mbedtls_mpi_inv_mod(&inverse.value, &s.value, &order), __func__);
+    if (mbedtls_mpi_inv_mod(&inverse.value, &s.value, &order) != 0) {
+        LibreSslPutError_nid_no_patch(ErrorLibraryBn, 0xfff, BnNoInverse, __FILE__, __LINE__);
+        LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, ReasonBnLibrary, __FILE__, __LINE__);
+        return -1;
+    }
     DigestToInteger(group, digest, digestLength, message.value);
     Check(mbedtls_mpi_mul_mpi(&u1.value, &message.value, &inverse.value), __func__);
     Check(mbedtls_mpi_mod_mpi(&u1.value, &u1.value, &order), __func__);
     Check(mbedtls_mpi_mul_mpi(&u2.value, &r.value, &inverse.value), __func__);
     Check(mbedtls_mpi_mod_mpi(&u2.value, &u2.value, &order), __func__);
     Point sum;
-    Check(mbedtls_ecp_muladd(&group.group, &sum.value, &u1.value, &group.group.G, &u2.value, &key->publicKey->point), __func__);
+    Check(GroupMulAdd(&group.group, &sum.value, &u1.value, &group.group.G, &u2.value, &key->publicKey->point), __func__);
     if (AtInfinity(sum.value)) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcPointAtInfinity, __FILE__, __LINE__);
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdsa, 0xfff, ReasonEcLibrary, __FILE__, __LINE__);
@@ -950,7 +1458,7 @@ int APS5_VABI ECDH_compute_key_nid_postfix(void* out, std::size_t outLength, con
     }
     EcGroup& group = *key->group;
     if (publicKey == nullptr || AtInfinity(publicKey->point)) {
-        if (publicKey == nullptr || publicKey->curve.nid == group.curve.nid) {
+        if (publicKey == nullptr || publicKey->curve == group.curve) {
             LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcPointAtInfinity, __FILE__, __LINE__);
             LibreSslPutError_nid_no_patch(ErrorLibraryEcdh, 0xfff, EcdhPointArithmeticFailure, __FILE__, __LINE__);
         }
@@ -959,7 +1467,7 @@ int APS5_VABI ECDH_compute_key_nid_postfix(void* out, std::size_t outLength, con
     RequireSameCurve(group, publicKey->curve, "ECDH_compute_key: a public key of another curve");
     RequireUsablePublicKey(group, *publicKey, "ECDH_compute_key: a public key off the curve");
     Mpi shared;
-    Check(mbedtls_ecdh_compute_shared(&group.group, &shared.value, &publicKey->point, &key->privateKey->value, HostRandom, nullptr), __func__);
+    Check(GroupComputeShared(&group.group, &shared.value, &publicKey->point, &key->privateKey->value, HostRandom, nullptr), __func__);
     const std::size_t size = FieldSize(group);
     if (kdf == nullptr && outLength < size) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdh, 0xfff, EcdhKeyTruncation, __FILE__, __LINE__);

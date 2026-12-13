@@ -9,10 +9,14 @@
 struct NamedCurve {
     int nid;
     mbedtls_ecp_group_id id;
+    std::uint64_t serial = 0;
+
+    bool operator==(const NamedCurve&) const = default;
 };
 
 struct EcGroup {
     explicit EcGroup(const NamedCurve& named);
+    EcGroup(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactorValue);
     ~EcGroup();
 
     EcGroup(const EcGroup&) = delete;
@@ -21,7 +25,20 @@ struct EcGroup {
     const NamedCurve curve;
     mbedtls_ecp_group group;
     std::int32_t asn1Flag = 0;
+    mbedtls_mpi cofactor;
 };
+
+enum class EcRootResult {
+    Found,
+    NotASquare,
+    PIsNotPrime,
+    TooManyIterations,
+};
+
+std::uint64_t NewExplicitCurveSerial_nid_no_patch();
+EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named);
+EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactor);
+EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radicand, const mbedtls_mpi& p);
 
 struct EcPoint {
     explicit EcPoint(const NamedCurve& named);
