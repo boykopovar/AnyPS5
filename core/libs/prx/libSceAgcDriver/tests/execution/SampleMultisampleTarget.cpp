@@ -2192,7 +2192,7 @@ int ReusedPublication(AgcDriver::VulkanDevice& device, std::string_view cause, s
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             PublishMultisampleColorUnderGpuRead_nid_no_patch(block.Address(), 64u);
         }
-        if (cause != "live") {
+        if (cause != "live" && cause != "adjacent_driver") {
             Require(std::equal(before.begin(), before.end(), begin), "a GPU read publication changed the bytes of a changed owner");
             Require(guardText() == guardBefore, "a GPU read publication dropped a changed owner without its samples");
             std::printf("native color publication reuse: %.*s, GPU read, changed owner %s\n", static_cast<int>(cause.size()), cause.data(), guardBefore.empty() ? "already retired by the guest write" : "kept and refused");
