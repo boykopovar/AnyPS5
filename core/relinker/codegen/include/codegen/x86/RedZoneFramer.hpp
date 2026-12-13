@@ -20,6 +20,7 @@ struct RedZoneFrameReport {
     std::size_t Functions = 0;
     std::size_t RedZoneFunctions = 0;
     std::size_t Framed = 0;
+    std::size_t FramedByCall = 0;
     std::size_t FramedWithoutFramePointer = 0;
     std::size_t Exits = 0;
     std::size_t WidenedPrologues = 0;
