@@ -2339,6 +2339,14 @@ private:
         return &selector;
     }
 
+    bool LaneInvariantDword(const IrValue& value) const {
+        if (value.Type() != IrType::U32) {
+            return false;
+        }
+        constexpr SrtWalker walker;
+        return walker.ValidateRuntimeValue(m_program.Resources(), &value);
+    }
+
     static bool EarlierPhi(const IrValue& value, const IrBlock* block, const DescriptorWeb& web) {
         if (!value.IsPhi()) {
             return false;
@@ -2367,7 +2375,7 @@ private:
                 if (select) {
                     right.push_back(value->Argument(2u));
                 }
-            } else if (value->HasImmediate() || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || EarlierPhi(*value, block, web)) {
+            } else if (value->HasImmediate() || LaneInvariantDword(*value) || (select && !value->IsPhi() && value->Opcode() != IrOpcode::ReadFirstLane) || EarlierPhi(*value, block, web)) {
                 left.push_back(value);
                 if (select) {
                     right.push_back(value);

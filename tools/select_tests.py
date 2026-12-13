@@ -402,6 +402,22 @@ def select(graph, changed, reasons=None):
     return picked, []
 
 
+def selection_details(graph, changed, picked):
+    if picked is None:
+        return {"executable_outputs": None, "paths_without_exact_match": None}
+    unmatched = set(changed)
+    outputs = set()
+    for name in picked:
+        test = graph["tests"][name]
+        unmatched.difference_update(test["arguments"])
+        unmatched.difference_update(test["registered"])
+        if test["target"] is not None:
+            outputs.add(test["target"])
+    for target in outputs:
+        unmatched.difference_update(graph["closures"][target])
+    return {"executable_outputs": sorted(outputs), "paths_without_exact_match": sorted(unmatched)}
+
+
 def ctest_listing(command, *arguments):
     return json.loads(subprocess.run([*command, "--show-only=json-v1", *arguments],
                                      capture_output=True, text=True, encoding="utf-8", check=True).stdout)
@@ -530,7 +546,7 @@ def main(argv=None):
     s.add_argument("build")
     s.add_argument("graph")
     s.add_argument("changed", help="file with newline-separated or Git -z NUL-separated changed paths")
-    e = sub.add_parser("explain", help="explain saved-graph selections without a configured build; CTest may add fixtures")
+    e = sub.add_parser("explain", help="show selected tests, executable outputs and paths without exact graph matches offline; CTest may add fixtures")
     e.add_argument("graph", type=Path)
     e.add_argument("changed", type=Path, help="file with newline-separated or Git -z NUL-separated changed paths")
     t = sub.add_parser("targets", help="print the build outputs that the tests matching a ctest regular expression, and the fixtures ctest adds to them, run")
@@ -595,7 +611,8 @@ def main(argv=None):
             picked, full = select(graph, changed, reasons)
         except (OSError, ValueError) as error:
             parser.error(str(error))
-        write_output(json.dumps({"tests": sorted(picked) if picked is not None else None,
+        write_output(json.dumps({**selection_details(graph, changed, picked),
+                                 "tests": sorted(picked) if picked is not None else None,
                                  "full_run_paths": full, "reasons": {name: sorted(set(why)) for name, why in reasons.items()}},
                                 indent=2, sort_keys=True) + "\n")
         return 0
