@@ -282,7 +282,7 @@ WebRtcThreadManager* APS5_VABI _ZN3rtc13ThreadManager8InstanceEv_nid_postfix();
 bool APS5_VABI _ZN3rtc6Thread15ProcessMessagesEi_nid_postfix(void* thread, int cmsLoop);
 void* APS5_VABI _ZN3rtc13ThreadManager13CurrentThreadEv_nid_postfix(WebRtcThreadManager* manager);
 void APS5_VABI _ZN3rtc13ThreadManager16SetCurrentThreadEPNS_6ThreadE_nid_postfix(WebRtcThreadManager* manager, void* thread);
-int APS5_VABI _ZN3rtc6Thread7SetNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPKv_nid_postfix(void);
+bool APS5_VABI _ZN3rtc6Thread7SetNameENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEPKv_nid_postfix(void* thread, const char* name, std::size_t nameSize, const void* object);
 void APS5_VABI _ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEE_nid_postfix(void* thread, void** server);
 void APS5_VABI _ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEEb_nid_postfix(void* thread, void** server, bool doInit);
 void APS5_VABI _ZN3rtc6Thread6DoInitEv_nid_postfix(void* thread);
@@ -296,7 +296,7 @@ void APS5_VABI _ZN3rtc6Thread12PostTaskImplEN4absl12AnyInvocableIFvvOEEERKN6webr
 void APS5_VABI _ZN3rtc6Thread19PostDelayedTaskImplEN4absl12AnyInvocableIFvvOEEEN6webrtc9TimeDeltaERKNS5_13TaskQueueBase21PostDelayedTaskTraitsERKNS5_8LocationE_nid_postfix(void* thread, WebRtcAnyInvocable* task, std::int64_t delayMicroseconds, const void* traits, const void* location);
 int APS5_VABI _ZN3rtc6Thread8GetDelayEv_nid_postfix(void* thread);
 bool APS5_VABI _ZNK3rtc6Thread9IsCurrentEv_nid_postfix(const void* thread);
-int APS5_VABI _ZN3rtc6Thread6CreateB8__sce_v2Ev_nid_postfix(void);
+void** APS5_VABI _ZN3rtc6Thread6CreateB8__sce_v2Ev_nid_postfix(void** result);
 void APS5_VABI _ZN3rtc16NullSocketServerC1Ev_nid_postfix(WebRtcNullSocketServer* server);
 bool APS5_VABI _ZN3rtc6Thread5StartEv_nid_postfix(void* thread);
 int APS5_VABI libwebrtcUnknown33(void);
