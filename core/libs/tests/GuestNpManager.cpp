@@ -1,3 +1,4 @@
+#include "ProcessParametersFixture.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
 #include "prx/libSceNpManager/include/Api.hpp"
 #include "prx/libSceNpManager/include/AdditionalExports.hpp"
@@ -41,6 +42,15 @@ constexpr int InGameMessageInvalidArgument = static_cast<int>(0x80552B02u);
 constexpr int InGameMessageContextNotFound = static_cast<int>(0x80552B03u);
 constexpr int InGameMessageHandleNotFound = static_cast<int>(0x80552B05u);
 constexpr int InGameMessageNotConnected = static_cast<int>(0x80552B08u);
+constexpr int InvalidNpTitleId = static_cast<int>(0x8055001Eu);
+constexpr std::uint32_t LastSdkWithoutTitleIdCheck = 0x044FFFFFu;
+constexpr std::uint32_t FirstSdkWithTitleIdCheck = 0x04500000u;
+
+alignas(16) std::array<std::byte, 0x40> process{};
+
+void SetSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x10, &version, sizeof(version));
+}
 
 void Require(bool condition, const char* message) {
     if (!condition) {
@@ -819,7 +829,7 @@ void CheckOnlineIdQueries() {
     Require(sceNpDeleteRequest(presenceRequest) == 0, "sceNpDeleteRequest failed");
     Require(sceNpSetGamePresenceOnline(presenceRequest, &onlineId, 0) == RequestNotFound, "sceNpSetGamePresenceOnline must reject a deleted request");
     Require(sceNpRegisterPlusEventCallback(output, nullptr) == 0 && sceNpUnregisterPlusEventCallback() == 0, "the plus event callback must register and unregister");
-    Require(sceNpUnregisterPlusEventCallback() == 0, "unregistering the plus event callback again must succeed like the premium one");
+    Require(sceNpUnregisterPlusEventCallback() == NotRegistered, "unregistering the plus event callback again must find no callback");
     Require(std::memcmp(output, untouched, sizeof(output)) == 0 && age == 0x5a && userId == 0x5a5a && accountId == 0x5a5a, "a failed query wrote its output");
     try {
         sceNpNotifyPlusFeature(output);
@@ -957,10 +967,28 @@ static void CheckAccountQueriesAndPremiumCallback() {
     Require(age == 0x5a, "sceNpGetAccountAge must leave the age untouched");
     unsigned char language[8];
     std::memset(language, 0x5a, sizeof(language));
-    Require(sceNpGetAccountLanguage2(1, 0x10000, language) == SignedOut, "sceNpGetAccountLanguage2 must report the user as signed out");
+    const int request = sceNpCreateRequest();
+    Require(request > 0, "sceNpCreateRequest must return a positive request id");
+    Require(sceNpGetAccountLanguage2(0, 0x10000, language) == InvalidArgument, "sceNpGetAccountLanguage2 must reject request id 0");
+    Require(sceNpGetAccountLanguage2(request, -1, language) == InvalidArgument, "sceNpGetAccountLanguage2 must reject user id -1");
+    Require(sceNpGetAccountLanguage2(request, 0x10000, nullptr) == InvalidArgument, "sceNpGetAccountLanguage2 must reject a null language");
+    Require(sceNpGetAccountLanguage2(-1, 0x10000, language) == InvalidArgument, "sceNpGetAccountLanguage2 must reject a negative request id");
+    Require(sceNpGetAccountLanguage2(0x7fffffff, 0x10000, language) == RequestNotFound, "sceNpGetAccountLanguage2 must reject an unknown request");
+    Require(sceNpGetAccountLanguage2(request, 0x10000, language) == SignedOut, "sceNpGetAccountLanguage2 must report the user as signed out");
     for (const unsigned char byte : language) Require(byte == 0x5a, "sceNpGetAccountLanguage2 must leave the language untouched");
+    Require(sceNpDeleteRequest(request) == 0, "sceNpDeleteRequest failed");
+    Require(sceNpGetAccountLanguage2(request, 0x10000, language) == RequestNotFound, "sceNpGetAccountLanguage2 must reject a deleted request");
+    void* const premiumEvent = reinterpret_cast<void*>(&PremiumEvent);
+    Require(sceNpUnregisterPremiumEventCallback() == NotRegistered, "unregistering an absent premium event callback");
+    Require(sceNpUnregisterPlusEventCallback() == NotRegistered, "unregistering an absent plus event callback");
     Require(sceNpRegisterPremiumEventCallback(nullptr, nullptr) == InvalidArgument, "sceNpRegisterPremiumEventCallback must reject a null callback");
-    Require(sceNpRegisterPremiumEventCallback(reinterpret_cast<void*>(&PremiumEvent), nullptr) == 0, "registering a premium event callback");
+    Require(sceNpRegisterPlusEventCallback(nullptr, nullptr) == InvalidArgument, "sceNpRegisterPlusEventCallback must reject a null callback");
+    Require(sceNpRegisterPremiumEventCallback(premiumEvent, nullptr) == 0, "registering a premium event callback");
+    Require(sceNpRegisterPremiumEventCallback(premiumEvent, nullptr) == AlreadyRegistered, "a second premium event callback must be refused");
+    Require(sceNpRegisterPlusEventCallback(premiumEvent, nullptr) == AlreadyRegistered, "the plus event callback must share the premium slot");
+    Require(sceNpUnregisterPlusEventCallback() == 0, "the plus unregister must free the shared slot");
+    Require(sceNpUnregisterPremiumEventCallback() == NotRegistered, "the premium unregister must see the freed slot");
+    Require(sceNpRegisterPlusEventCallback(premiumEvent, nullptr) == 0, "registering a plus event callback after the slot was freed");
     Require(sceNpUnregisterPremiumEventCallback() == 0, "unregistering the premium event callback");
 }
 
@@ -1342,14 +1370,119 @@ void CheckUnknownFieldComparisons() {
     }
 }
 
-void CheckSilentStubs() {
+NpTitleId TitleIdFrom(const char* text) {
+    NpTitleId titleId{};
+    std::memcpy(titleId.data, text, std::strlen(text));
+    return titleId;
+}
+
+void CheckSetNpTitleId() {
     const auto* const unreadableTitleId = reinterpret_cast<const NpTitleId*>(std::uintptr_t{0x10});
-    const auto* const unreadableTitleSecret = reinterpret_cast<const NpTitleSecret*>(std::uintptr_t{0x20});
-    const auto* const unreadablePremiumParam = reinterpret_cast<const void*>(std::uintptr_t{0x30});
-    Require(sceNpSetNpTitleId(nullptr, nullptr) == 0, "sceNpSetNpTitleId accepts null silent-stub inputs");
-    Require(sceNpSetNpTitleId(unreadableTitleId, unreadableTitleSecret) == 0, "sceNpSetNpTitleId must not read its silent-stub inputs");
-    Require(sceNpNotifyPremiumFeature(nullptr) == 0, "sceNpNotifyPremiumFeature accepts a null silent-stub parameter");
-    Require(sceNpNotifyPremiumFeature(unreadablePremiumParam) == 0, "sceNpNotifyPremiumFeature must not read its silent-stub parameter");
+    const NpTitleSecret secret{};
+    const NpTitleId wellFormed = TitleIdFrom("abcdefghi_jk");
+    const NpTitleId shortId = TitleIdFrom("abcdefgh_jk");
+    const NpTitleId noSeparator = TitleIdFrom("abcdefghij_k");
+    NpTitleId unterminated{};
+    std::memset(unterminated.data, 'A', sizeof(unterminated.data));
+    Require(sceNpSetNpTitleId(nullptr, &secret) == InvalidArgument, "sceNpSetNpTitleId must reject a null title id");
+    Require(sceNpSetNpTitleId(&wellFormed, nullptr) == InvalidArgument, "sceNpSetNpTitleId must reject a null secret");
+    SetSdkVersion(LastSdkWithoutTitleIdCheck);
+    Require(sceNpSetNpTitleId(&shortId, &secret) == 0, "the title id form is not checked before SDK 4.50");
+    Require(sceNpSetNpTitleId(unreadableTitleId, &secret) == 0, "the title id is not read before SDK 4.50");
+    SetSdkVersion(FirstSdkWithTitleIdCheck);
+    Require(sceNpSetNpTitleId(&wellFormed, &secret) == 0, "a twelve-character title id with '_' at 9 must be accepted");
+    Require(sceNpSetNpTitleId(&shortId, &secret) == InvalidNpTitleId, "an eleven-character title id must be refused from SDK 4.50");
+    Require(sceNpSetNpTitleId(&noSeparator, &secret) == InvalidNpTitleId, "a title id without '_' at 9 must be refused from SDK 4.50");
+    Require(sceNpSetNpTitleId(&unterminated, &secret) == InvalidNpTitleId, "a title id longer than twelve characters must be refused from SDK 4.50");
+    errno = 71;
+    Require(sceNpSetNpTitleId(unreadableTitleId, &secret) == InvalidArgument && errno == 71, "an unreadable title id must be refused and keep errno");
+}
+
+struct PremiumParameter {
+    std::uint64_t size = 0x38;
+    std::int32_t userId = 0x10000;
+    std::uint8_t padding[4]{};
+    std::uint64_t features = 1;
+    std::uint64_t properties = 0;
+    std::uint8_t reserved[24]{};
+};
+static_assert(sizeof(PremiumParameter) == 0x38);
+
+void CheckNotifyPremiumFeature() {
+    Require(sceNpNotifyPremiumFeature(nullptr) == InvalidArgument, "sceNpNotifyPremiumFeature must reject a null parameter");
+    errno = 71;
+    Require(sceNpNotifyPremiumFeature(reinterpret_cast<const void*>(std::uintptr_t{0x30})) == InvalidArgument && errno == 71, "an unreadable parameter must be refused and keep errno");
+    PremiumParameter param;
+    std::memset(param.padding, 0xa5, sizeof(param.padding));
+    for (std::uint64_t properties = 0; properties <= 3; ++properties) {
+        param.properties = properties;
+        Require(sceNpNotifyPremiumFeature(&param) == 0, "properties 0 to 3 must be accepted");
+    }
+    param.properties = 4;
+    Require(sceNpNotifyPremiumFeature(&param) == InvalidArgument, "properties above 3 must be refused");
+    param.properties = 0;
+    param.size = 0x40;
+    Require(sceNpNotifyPremiumFeature(&param) == InvalidSize, "a size other than 0x38 must be refused");
+    param.size = 0x38;
+    param.userId = -1;
+    Require(sceNpNotifyPremiumFeature(&param) == InvalidArgument, "user id -1 must be refused");
+    param.userId = 0x10000;
+    for (const std::uint64_t features : {std::uint64_t{0}, std::uint64_t{2}, std::uint64_t{3}}) {
+        param.features = features;
+        Require(sceNpNotifyPremiumFeature(&param) == InvalidArgument, "features other than 1 must be refused");
+    }
+    param.features = 1;
+    for (std::size_t index = 0; index < sizeof(param.reserved); ++index) {
+        param.reserved[index] = 1;
+        Require(sceNpNotifyPremiumFeature(&param) == InvalidArgument, "a nonzero reserved byte must be refused");
+        param.reserved[index] = 0;
+    }
+    Require(sceNpNotifyPremiumFeature(&param) == 0, "the restored parameter must be accepted");
+}
+
+void CheckPremiumAndReachability() {
+    const int request = sceNpCreateRequest();
+    Require(request > 0, "sceNpCreateRequest must return a positive request id");
+    Require(sceNpCheckNpReachability(0, 0x10000) == InvalidArgument, "sceNpCheckNpReachability must reject request id 0");
+    Require(sceNpCheckNpReachability(request, -1) == InvalidArgument, "sceNpCheckNpReachability must reject user id -1");
+    Require(sceNpCheckNpReachability(-5, 0x10000) == InvalidArgument, "sceNpCheckNpReachability must reject a negative request id");
+    Require(sceNpCheckNpReachability(0x7fffffff, 0x10000) == RequestNotFound, "sceNpCheckNpReachability must reject an unknown request");
+    Require(sceNpCheckNpReachability(request, 0x10000) == SignedOut, "sceNpCheckNpReachability must report the user as signed out");
+    PremiumParameter param;
+    std::memset(param.padding, 0xa5, sizeof(param.padding));
+    const auto* const premium = reinterpret_cast<const NpCheckPremiumParameter*>(&param);
+    NpCheckPremiumResult result{};
+    std::memset(&result, 0x5a, sizeof(result));
+    NpCheckPremiumResult untouched{};
+    std::memset(&untouched, 0x5a, sizeof(untouched));
+    Require(sceNpCheckPremium(0, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject request id 0");
+    Require(sceNpCheckPremium(request, nullptr, &result) == InvalidArgument, "sceNpCheckPremium must reject a null parameter");
+    Require(sceNpCheckPremium(request, premium, nullptr) == InvalidArgument, "sceNpCheckPremium must reject a null result");
+    errno = 71;
+    Require(sceNpCheckPremium(request, reinterpret_cast<const NpCheckPremiumParameter*>(std::uintptr_t{0x30}), &result) == InvalidArgument && errno == 71,
+        "an unreadable premium parameter must be refused and keep errno");
+    param.size = 0x30;
+    Require(sceNpCheckPremium(0x7fffffff, premium, &result) == InvalidSize, "sceNpCheckPremium must check the size before the request");
+    param.size = 0x38;
+    param.userId = -1;
+    Require(sceNpCheckPremium(request, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject user id -1");
+    param.userId = 0x10000;
+    param.features = 2;
+    Require(sceNpCheckPremium(request, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject features other than 1");
+    param.features = 1;
+    param.properties = 1;
+    Require(sceNpCheckPremium(request, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject a nonzero reserved byte");
+    param.properties = 0;
+    param.reserved[23] = 1;
+    Require(sceNpCheckPremium(request, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject the last reserved byte");
+    param.reserved[23] = 0;
+    Require(sceNpCheckPremium(-5, premium, &result) == InvalidArgument, "sceNpCheckPremium must reject a negative request id");
+    Require(sceNpCheckPremium(0x7fffffff, premium, &result) == RequestNotFound, "sceNpCheckPremium must reject an unknown request");
+    Require(sceNpCheckPremium(request, premium, &result) == SignedOut, "sceNpCheckPremium must report the user as signed out");
+    Require(std::memcmp(&result, &untouched, sizeof(result)) == 0, "sceNpCheckPremium must leave the result untouched");
+    Require(sceNpDeleteRequest(request) == 0, "sceNpDeleteRequest failed");
+    Require(sceNpCheckNpReachability(request, 0x10000) == RequestNotFound, "sceNpCheckNpReachability must reject a deleted request");
+    Require(sceNpCheckPremium(request, premium, &result) == RequestNotFound, "sceNpCheckPremium must reject a deleted request");
 }
 
 void CheckMemoryAllocator() {
@@ -1437,6 +1570,12 @@ void CheckIpcMemoryAllocator() {
 }
 
 int main() {
+    const std::uint64_t processSize = process.size();
+    const std::uint32_t processMagic = 0x4942524f;
+    std::memcpy(process.data(), &processSize, sizeof(processSize));
+    std::memcpy(process.data() + 8, &processMagic, sizeof(processMagic));
+    SetSdkVersion(FirstSdkWithTitleIdCheck);
+    Require(ProcessParametersFixture::Install(process.data(), process.size()), "process parameters were not installed");
     CheckNpOfflineGetters();
     CheckRequestIds();
     CheckAsmLifecycle();
@@ -1469,7 +1608,8 @@ int main() {
     CheckManagerIntUserLookups();
     CheckManagerIntAuthorization();
     CheckPlusAndContentRestriction();
-    CheckSilentStubs();
+    CheckSetNpTitleId();
+    CheckNotifyPremiumFeature();
     CheckUnknownFieldComparisons();
     NpId npId{};
     std::memset(&npId, 0x5a, sizeof(npId));
@@ -1534,14 +1674,7 @@ int main() {
     errno = 71;
     Require(sceNpHasSignedUp(0x10000, reinterpret_cast<bool*>(0x10)) == InvalidArgument, "unwritable has_signed_up rejected");
     Require(errno == 71, "errno preserved");
-    Require(sceNpCheckNpReachability(1, 0x10000) == SignedOut, "sceNpCheckNpReachability must report the user as signed out");
-    NpCheckPremiumParameter premiumParameter{};
-    NpCheckPremiumResult premiumResult{};
-    std::memset(&premiumResult, 0x5a, sizeof(premiumResult));
-    NpCheckPremiumResult untouchedPremiumResult{};
-    std::memset(&untouchedPremiumResult, 0x5a, sizeof(untouchedPremiumResult));
-    Require(sceNpCheckPremium(1, &premiumParameter, &premiumResult) == SignedOut, "sceNpCheckPremium must report the user as signed out");
-    Require(std::memcmp(&premiumResult, &untouchedPremiumResult, sizeof(premiumResult)) == 0, "sceNpCheckPremium must leave the result untouched");
+    CheckPremiumAndReachability();
     const int messageContext = sceNpInGameMessageInitialize(0x4000, nullptr);
     Require(messageContext > 0, "sceNpInGameMessageInitialize must return a context id");
     const int otherMessageContext = sceNpInGameMessageInitialize(0x4000, nullptr);
