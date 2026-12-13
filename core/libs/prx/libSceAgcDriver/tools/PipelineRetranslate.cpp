@@ -404,7 +404,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     if (!source.headerValid) throw std::runtime_error("the source pipeline input store is incompatible");
     const auto existingJournalPath = Graphics::PipelineJournalDirectory() / "pipelines.journal";
     if (std::filesystem::exists(existingJournalPath)) {
-        const auto existingJournal = Graphics::ReadJournalPipelineRecipes(existingJournalPath);
+        const auto existingJournal = Graphics::ReadJournalPipelineRecipes(existingJournalPath, Graphics::JournalTail::Cut);
         if (!existingJournal || existingJournal->device != device.JournalDeviceFingerprint() ||
             existingJournal->sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion()) {
             throw std::runtime_error("the target pipeline journal is unreadable or belongs to another build or device; move " +
@@ -526,7 +526,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             }
         });
         Graphics::FlushPipelineJournal();
-        const auto journal = Graphics::ReadJournalPipelineRecipes(Graphics::PipelineJournalPath());
+        const auto journal = Graphics::ReadJournalPipelineRecipes(Graphics::PipelineJournalPath(), Graphics::JournalTail::Cut);
         const std::set<ComputeKey> published = journal ? std::set<ComputeKey>(journal->keys.begin(), journal->keys.end()) : std::set<ComputeKey>{};
 
         std::vector<Recipe> carried;

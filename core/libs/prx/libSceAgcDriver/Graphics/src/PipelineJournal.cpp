@@ -1797,6 +1797,8 @@ struct JournalRecipeScan {
     bool complete = false;
     std::vector<JournalComputePipeline> pipelines;
     std::set<std::vector<std::byte>> graphics;
+    bool whole = false;
+    bool linked = false;
 };
 
 JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sameSourceVersion) {
@@ -1861,11 +1863,13 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
         cursor = padded(payloadOffset + record.payloadBytes);
     }
     JournalRecipeScan result{header.sourceVersion, header.device, validRecords && cursor == size, {}, std::move(graphics)};
-    if (std::ranges::any_of(graphicsStages, [&](const auto& stage) { return !moduleStages.contains(stage); })) result.complete = false;
+    result.whole = cursor == size;
+    result.linked = validRecords;
+    if (std::ranges::any_of(graphicsStages, [&](const auto& stage) { return !moduleStages.contains(stage); })) result.complete = result.linked = false;
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
         if (module == modules.end()) {
-            result.complete = false;
+            result.complete = result.linked = false;
             continue;
         }
         result.pipelines.push_back(module->second);
@@ -1882,7 +1886,7 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
     return std::move(scan.pipelines);
 }
 
-std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path) {
+std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path, JournalTail tail) {
     try {
 #ifdef _WIN32
         std::error_code error;
@@ -1892,7 +1896,7 @@ std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::file
         const auto& native = path;
 #endif
         auto scan = readJournalRecipes(native, false);
-        if (!scan.complete) return std::nullopt;
+        if (!scan.linked || (!scan.whole && tail == JournalTail::Refuse)) return std::nullopt;
         JournalPipelineRecipes recipes{scan.sourceVersion, scan.device, {}, std::move(scan.graphics)};
         recipes.keys.reserve(scan.pipelines.size());
         for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);

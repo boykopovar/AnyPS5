@@ -100,7 +100,9 @@ struct JournalPipelineRecipes {
     std::set<std::vector<std::byte>> graphics;
 };
 
-[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
+enum class JournalTail { Refuse, Cut };
+
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path, JournalTail tail = JournalTail::Refuse);
 
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
