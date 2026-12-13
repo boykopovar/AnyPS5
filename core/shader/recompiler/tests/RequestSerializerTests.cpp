@@ -1456,7 +1456,7 @@ void VerifyBindlessTargetFlags() {
             request.graphics->emulateBarycentrics = fragmentSubgroups;
             const auto encoded = serializer.Serialize(request);
             const auto bytes = DecodeBase64(encoded);
-            Require(bytes[4] == ((heap || !fragmentSubgroups) ? 74u : 67u));
+            Require(bytes[4] == ((heap || !fragmentSubgroups) ? 74u : 68u));
             const auto replay = serializer.Deserialize(encoded);
             Require(replay.request.context.convertedSamples && replay.request.target.meshInlineFunctions);
             Require(replay.request.target.bindlessImages == heap);
