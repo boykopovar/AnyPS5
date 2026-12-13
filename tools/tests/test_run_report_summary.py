@@ -249,6 +249,81 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr.decode("ascii", errors="backslashreplace"))
         self.assertIn(f"Game: {title} (PPSA12345)", result.stdout.decode("utf-8").splitlines())
 
+    def test_summary_includes_build_stop_source_and_frame_times(self):
+        report = self.report("stop-missing-function.json")
+        report["anyps5"] = {"release": "v0.2.0", "commit": "0123456789abcdef0123456789abcdef01234567", "modified": False}
+        report["stop"]["source"] = "core/libs/prx/libSceNpTrophy/Export.cpp:42"
+        report["run"]["frameMs"] = {"p50": 16.5, "p90": 18.25, "p99": 24}
+        report["run"]["longestFrameMs"] = 41.2
+        summary = render(report)
+        self.assertIn("Build: v0.2.0, commit 0123456789ab, clean", summary)
+        self.assertIn("Frame times: p50 16.50 ms, p90 18.25 ms, p99 24.00 ms; longest 41.20 ms", summary)
+        self.assertIn("Stop: missing-function (runtime-stop) at core/libs/prx/libSceNpTrophy/Export.cpp:42:", summary)
+
+    def test_summary_handles_older_report_without_optional_fields(self):
+        report = self.report("stop-none.json")
+        report.pop("anyps5", None)
+        report["run"].pop("frameMs", None)
+        report["run"].pop("longestFrameMs", None)
+        report["stop"].pop("source", None)
+        summary = render(report)
+        self.assertNotIn("Build:", summary)
+        self.assertNotIn("Frame times:", summary)
+        self.assertIn("Stop: none (guest-exit):", summary)
+
+    def test_cli_recipe_displays_sorted_settings_and_checks_run_id(self):
+        report = self.report("stop-missing-function.json")
+        matching_recipe = {
+            "format": "anyps5-recipe",
+            "version": 1,
+            "run": {"id": report["run"]["id"]},
+            "environment": {"ANYPS5_PRESENT_MODE": "immediate", "ANYPS5_GPU": "Radeon"},
+            "configFiles": ["anyps5-input.ini"],
+            "input": {"replay": "anyps5-pad.txt", "keyboardIgnored": True},
+        }
+        mismatched_recipe = dict(matching_recipe, run={"id": "ffffffffffffffffffffffffffffffff"})
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / "anyps5-report.json"
+            recipe_path = Path(directory) / "anyps5-recipe.json"
+            mismatch_path = Path(directory) / "mismatch-recipe.json"
+            bad_path = Path(directory) / "bad-recipe.json"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            recipe_path.write_text(json.dumps(matching_recipe), encoding="utf-8")
+            mismatch_path.write_text(json.dumps(mismatched_recipe), encoding="utf-8")
+            bad_path.write_text('{"format":"anyps5-recipe","version":1,"version":1}', encoding="utf-8")
+
+            matched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(matched.returncode, 0, matched.stderr)
+            self.assertIn("Recipe settings:\n  - ANYPS5_GPU=Radeon\n  - ANYPS5_PRESENT_MODE=immediate", matched.stdout)
+            self.assertIn("  - config files: anyps5-input.ini", matched.stdout)
+            self.assertIn("  - input: replay=anyps5-pad.txt, keyboardIgnored=true", matched.stdout)
+            self.assertNotIn("recipe run ID does not match", matched.stdout)
+
+            mismatched = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(mismatch_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(mismatched.returncode, 0, mismatched.stderr)
+            self.assertIn("Warning: recipe run ID does not match report run ID", mismatched.stdout)
+            self.assertIn("Stop: missing-function", mismatched.stdout)
+
+            invalid = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--recipe", str(bad_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(invalid.returncode, 2)
+            self.assertEqual(invalid.stdout, "")
+
+            conflict = subprocess.run(
+                [sys.executable, str(ROOT / "tools/run_report_summary.py"), "--triage", "--recipe", str(recipe_path), str(report_path)],
+                capture_output=True, text=True, encoding="utf-8", timeout=15,
+            )
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("--recipe cannot be combined with --triage", conflict.stderr)
+
     def test_unnamed_instruction_with_opcode_zero_shows_its_number(self):
         report = self.report("stop-none.json")
         report["coverage"]["unsupported"] = True

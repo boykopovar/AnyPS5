@@ -301,6 +301,10 @@ static int NativeTruncate(const std::filesystem::path& path, std::int64_t length
     ::_close(descriptor);
     return err;
 }
+int File::TruncateOpenedFile(int descriptor) {
+    const auto handle = reinterpret_cast<HANDLE>(WithoutParameterHandler([descriptor] { return ::_get_osfhandle(descriptor); }));
+    return handle == INVALID_HANDLE_VALUE ? EBADF : TruncateThroughWriter(handle, 0);
+}
 static int SetTimes(HANDLE handle, const KernelTimeval* times) {
     FILETIME access{}, modified{};
     if (times == nullptr) {
@@ -537,6 +541,14 @@ static int NativeFtruncate(int descriptor, std::int64_t length) {
 }
 static int NativeTruncate(const std::filesystem::path& path, std::int64_t length) {
     return ::truncate(path.c_str(), static_cast<off_t>(length)) == 0 ? 0 : errno;
+}
+int File::TruncateOpenedFile(int descriptor) {
+#ifdef __APPLE__
+    char path[PATH_MAX];
+    return ::fcntl(descriptor, F_GETPATH, path) == 0 ? NativeTruncate(path, 0) : errno;
+#else
+    return NativeTruncate("/proc/self/fd/" + std::to_string(descriptor), 0);
+#endif
 }
 static int NativeUtimes(const std::filesystem::path& path, const KernelTimeval* times, bool followLink = true) {
     if (times == nullptr) return followLink ? ::utimes(path.c_str(), nullptr) : ::lutimes(path.c_str(), nullptr);
@@ -997,7 +1009,8 @@ int File::DuplicateFrom(int fd, int start) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(fd, duplicate);
     File::DuplicateDirectoryDescriptor(fd, duplicate);
-    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(fd)) File::RememberRandomDevice(duplicate, fd);
+    if (File::IsNullDevice(fd)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(fd, duplicate);
     return duplicate;
 #endif
@@ -1297,7 +1310,8 @@ int APS5_VABI dup_nid_postfix(int d) {
     if (duplicate < 0) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
     DuplicateKsemDescriptor(d, duplicate);
     File::DuplicateDirectoryDescriptor(d, duplicate);
-    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate);
+    if (File::IsRandomDevice(d)) File::RememberRandomDevice(duplicate, d);
+    if (File::IsNullDevice(d)) File::RememberNullDevice(duplicate);
     File::ShareDescriptor(d, duplicate);
     DuplicateJitSharedMemory(d, duplicate);
     return duplicate;
@@ -1329,6 +1343,7 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
         return to;
     }
     const bool sourceIsRandom = File::IsRandomDevice(from);
+    const bool sourceIsNull = File::IsNullDevice(from);
     if (from != to && IsKqueueDescriptor_nid_no_patch(from)) throw std::runtime_error(std::string(__func__) + ": duplicating a kqueue descriptor is not supported");
 #ifdef _WIN32
     if (WithoutParameterHandler([from] { return ::_get_osfhandle(from) == -1 ? -1 : 0; }) != 0) return PosixFailure(GUEST_EBADF);
@@ -1349,7 +1364,8 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     File::ForgetRandomDevice(to);
     File::ForgetSharedMemoryDescriptor_nid_no_patch(to);
     File::DuplicateSharedMemoryDescriptor_nid_no_patch(from, to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
+    if (sourceIsNull) File::RememberNullDevice(to);
     positioned.unlock();
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
@@ -1369,7 +1385,8 @@ int APS5_VABI dup2_nid_postfix(int from, int to) {
     EqueueDescriptorClosed(to);
     GuestSockets::Forget(to);
     File::ForgetRandomDevice(to);
-    if (sourceIsRandom) File::RememberRandomDevice(to);
+    if (sourceIsRandom) File::RememberRandomDevice(to, from);
+    if (sourceIsNull) File::RememberNullDevice(to);
     File::ShareDescriptor(from, to);
     DuplicateJitSharedMemory(from, to);
     DuplicateKsemDescriptor(from, to);
@@ -1393,7 +1410,15 @@ static bool HoldsSharedFlock(int descriptor) {
 #endif
 
 int APS5_VABI flock_nid_postfix(int d, int operation) {
-    if (File::IsVirtualDirectoryDescriptor(d)) return PosixFailure(GUEST_EISDIR);
+    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
+    if (File::IsVirtualDirectoryDescriptor(d) || File::IsArchivedFile(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockAppArchiveEntry(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
+    if (File::IsRandomDevice(d)) {
+        const int error = type == 0 ? GUEST_EBADF : File::LockRandomDevice(d, type | (operation & 4));
+        return error == 0 ? 0 : PosixFailure(error);
+    }
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return PosixFailure(GUEST_EOPNOTSUPP);
     File::RefuseArchivedFile(d, "flock");
 #ifdef _WIN32
@@ -1405,7 +1430,6 @@ int APS5_VABI flock_nid_postfix(int d, int operation) {
     if (::fstat(d, &status) != 0) return PosixFailure(GUEST_EBADF);
     if (S_ISFIFO(status.st_mode)) return PosixFailure(GUEST_EOPNOTSUPP);
 #endif
-    const int type = operation & 8 ? 8 : operation & 2 ? 2 : operation & 1 ? 1 : 0;
     if (type == 0) return PosixFailure(GUEST_EBADF);
 #ifdef __linux__
     std::unique_lock serial(g_flockTransitions, std::defer_lock);
@@ -1527,6 +1551,7 @@ int64_t APS5_VABI lseek_nid_postfix(int d, int64_t offset, int whence) {
     if (!GuestSockets::IsOpen(d) && !DescriptorIsOpen_nid_no_patch(d)) return PosixFailure(GUEST_EBADF);
     if (whence < 0 || whence > 2) {
         if (const std::int64_t error = LseekDescriptorError_nid_no_patch(d)) return PosixResult(error);
+        if ((whence == 3 || whence == 4) && (File::IsRandomDevice(d) || File::IsNullDevice(d))) return PosixResult(SCE_KERNEL_ERROR_ENOTTY);
         return PosixFailure(GUEST_EINVAL);
     }
     return PosixResult(sceKernelLseek(d, offset, whence));

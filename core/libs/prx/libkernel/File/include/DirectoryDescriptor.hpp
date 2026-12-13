@@ -24,6 +24,7 @@ namespace File {
 int OpenDirectoryDescriptor(const std::filesystem::path& path);
 bool IsDirectoryDescriptor(int fd);
 bool IsVirtualDirectoryDescriptor(int fd);
+int LockAppArchiveEntry(int fd, int operation);
 bool IsNativeDirectoryDescriptor(int fd);
 std::optional<std::filesystem::path> DirectoryDescriptorPath(int fd);
 void ForgetDirectoryDescriptor(int fd);
