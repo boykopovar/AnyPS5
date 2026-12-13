@@ -1,13 +1,8 @@
-agc_driver_frame_replay_cold_pipelines address The seeded vk-pipelines round-trip needs the driver's pipeline cache data; in this build the saved file holds only the cache file's own header and the warm replay logs "no Vulkan header", so the driver supplied no payload there. Cause not identified yet; tracked in #16813.
-agc_driver_frame_replay_rewind_fill address Its capture must record a memory delta read while two submissions wait for the CPU; this build's capture records none, so the check cannot pass there. Tracked in #16813.
 agc_driver_graphics address Exceeds the sanitizer job's 300 s test timeout; the same test takes 171-200 s on main, so the ASan build's slowdown crosses the limit. Tracked in #16813.
 agc_driver_graphics_maps_fallback address Exceeds the sanitizer job's 300 s test timeout; the same test takes 171-200 s on main, so the ASan build's slowdown crosses the limit. Tracked in #16813.
 agc_graphics_profile_draw address Exceeds its 300 s TIMEOUT under ASan; #16552 raised it from 60 s, and the test's normal 171-200 s leaves too little room for the instrumented build. Tracked in #16813.
 guest_jemspace_allocator undefined UBSan stops on a left shift of 4095 by 20 in 3rdparty/jemalloc/src/jemalloc.c after arenas.create failed with EAGAIN under the nightly's memory pressure; the shift is in the vendored submodule, so it needs a jemalloc-side fix or a guarded arena index in our shim. Tracked in #16813.
 guest_kernel_sys_paths_readlink_remounts address Exceeds the sanitizer job's 300 s test timeout under the instrumented build. Tracked in #16813.
 guest_kernel_sys_paths_readlink_remounts_patched address Exceeds the sanitizer job's 300 s test timeout under the instrumented build. Tracked in #16813.
-guest_kqueue address Its timer-latency case bounds a re-armed 20 ms timer to 780 ms and a fired one to 150 ms; the instrumented build misses that window. Tracked in #16813.
-guest_select_urgent_data address Aborted without a sanitizer report under the instrumented build; cause not identified yet. Tracked in #16813.
 guest_sysmodule address The fixture links libc.prx and also loads libs/libc.prx, which ASan reports as an ODR violation of Need_sceLibc_nid_postfix; the second copy is the fixture's, not the product's. Tracked in #16813.
 guest_sysmodule_maps_scan address The same ODR violation as guest_sysmodule: this variant loads the same second libc.prx beside the linked one. Tracked in #16813.
-nkwebkit_jsctimelimit address Its 0.03 s JavaScriptCore execution deadline and 80 ms sleep are missed by the instrumented build. Tracked in #16813.
