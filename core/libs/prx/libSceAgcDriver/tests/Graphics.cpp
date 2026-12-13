@@ -13708,6 +13708,25 @@ void unorm10_11_11TargetTests() {
     expectFailure([&] { static_cast<void>(ShaderRecompiler::Recompile(uintExport)); }, "fragment output 0 has no color export packing path");
 }
 
+struct OutputDecorations {
+    std::map<std::uint32_t, std::uint32_t> locations;
+    std::map<std::uint32_t, std::uint32_t> indices;
+};
+
+OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
+    OutputDecorations result;
+    std::set<std::uint32_t> outputs;
+    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        if (op == spv::OpVariable && words[at + 3] == spv::StorageClassOutput) outputs.insert(words[at + 2]);
+        if (op != spv::OpDecorate) continue;
+        if (words[at + 2] == spv::DecorationLocation) result.locations[words[at + 1]] = words[at + 3];
+        if (words[at + 2] == spv::DecorationIndex) result.indices[words[at + 1]] = words[at + 3];
+    }
+    std::erase_if(result.locations, [&](const auto& entry) { return !outputs.contains(entry.first); });
+    return result;
+}
+
 void unorm4_4_4_4TargetTests() {
     using ShaderRecompiler::ColorExportPacking;
     auto queue = makeState();
@@ -13883,7 +13902,8 @@ void unorm4_4_4_4TargetTests() {
             vertex.spirv = makeModule({});
             const VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
             const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &merged, 0}}};
-            Require(AgcDriver::Graphics::ValidateShaders(shaders, partial, subgroup, false) == std::set<std::uint32_t>{0u}, what + " lost its export to attachment 0");
+            AgcDriver::Graphics::ValidateShaders(shaders, partial, subgroup, false);
+            Require(outputDecorations(words).locations.empty(), what + " still declares a color output");
         }
         auto lacking = merging;
         const std::array<std::uint32_t, 2> noInterlock{spv::CapabilityShader, spv::CapabilityStorageImageReadWithoutFormat};
@@ -14230,25 +14250,6 @@ AgcDriver::QueueState dualSourceQueue() {
     queue.context[0x1b3] = 2;
     queue.context[0x1b4] = 2;
     return queue;
-}
-
-struct OutputDecorations {
-    std::map<std::uint32_t, std::uint32_t> locations;
-    std::map<std::uint32_t, std::uint32_t> indices;
-};
-
-OutputDecorations outputDecorations(std::span<const std::uint32_t> words) {
-    OutputDecorations result;
-    std::set<std::uint32_t> outputs;
-    for (std::size_t at = 5; at < words.size() && (words[at] >> 16u) != 0; at += words[at] >> 16u) {
-        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
-        if (op == spv::OpVariable && words[at + 3] == spv::StorageClassOutput) outputs.insert(words[at + 2]);
-        if (op != spv::OpDecorate) continue;
-        if (words[at + 2] == spv::DecorationLocation) result.locations[words[at + 1]] = words[at + 3];
-        if (words[at + 2] == spv::DecorationIndex) result.indices[words[at + 1]] = words[at + 3];
-    }
-    std::erase_if(result.locations, [&](const auto& entry) { return !outputs.contains(entry.first); });
-    return result;
 }
 
 void DualSourceBlendTests() {

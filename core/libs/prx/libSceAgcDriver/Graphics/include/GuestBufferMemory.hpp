@@ -203,6 +203,7 @@ bool HostImportOverlaps(const Context& context, std::uint64_t address, std::size
 bool HostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
 bool HostImportSegmentsCover(const Context& context, std::uint64_t address, std::size_t bytes);
 bool ReadTrappableHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes, std::uint64_t page);
+std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadTraps();
 bool ComparedHostImportCovers(const Context& context, std::uint64_t address, std::size_t bytes);
 std::uint64_t HostImportSetGeneration();
 struct RegisteredPiece {
