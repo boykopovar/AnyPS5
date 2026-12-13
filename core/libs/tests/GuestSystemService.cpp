@@ -1,5 +1,6 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "SceTypes.hpp"
+#include "prx/libSceSystemService/HostUrl.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include <cerrno>
@@ -452,6 +453,33 @@ void TestGpuLoadEmulationMode() {
     Require(sceSystemServiceSetGpuLoadEmulationMode(1) == SYSTEM_SERVICE_OK);
 }
 
+void TestValidateHostUrlAuthority() {
+    for (const std::string_view invalid : {
+             "https://.",
+             "https://..",
+             "https://.example.com",
+             "https://example..com",
+             "https://example.com..",
+             "https://-example.com",
+             "https://example-.com",
+             "https://a.-b.com",
+             "https://---",
+         }) {
+        Require(ValidateHostUrl(invalid) == HostUrlVerdict::BadAuthority);
+    }
+    for (const std::string_view valid : {
+             "https://example.com",
+             "https://example.com.",
+             "https://sub-1.example.com:8443/path",
+             "http://localhost",
+             "http://my_host.local",
+             "http://127.0.0.1:8080",
+             "http://[::1]:8080",
+         }) {
+        Require(ValidateHostUrl(valid) == HostUrlVerdict::Ok);
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -590,4 +618,5 @@ int main(int argc, char** argv) {
     TestPlayerDialogParam();
     TestGpuLoadEmulationMode();
     TestSuspendConfirmationDialog();
+    TestValidateHostUrlAuthority();
 }

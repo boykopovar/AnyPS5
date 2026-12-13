@@ -45,6 +45,23 @@ constexpr bool IsHostCharacter(char value) {
     return IsAlphaNumeric(value) || value == '-' || value == '.' || value == '_';
 }
 
+constexpr bool IsValidHostName(std::string_view host) {
+    if (host.empty() || host == ".") return false;
+    if (host.back() == '.') host.remove_suffix(1);
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t dot = host.find('.', pos);
+        const bool isLast = dot == std::string_view::npos;
+        const std::string_view label = isLast ? host.substr(pos) : host.substr(pos, dot - pos);
+        if (label.empty() || label.front() == '-' || label.back() == '-') return false;
+        for (const char value : label)
+            if (!IsHostCharacter(value)) return false;
+        if (isLast) break;
+        pos = dot + 1;
+    }
+    return true;
+}
+
 constexpr HostUrlVerdict ValidateEscapes(std::string_view url) {
     for (std::size_t index = 0; index < url.size(); ++index) {
         if (url[index] != '%') continue;
@@ -153,9 +170,7 @@ constexpr HostUrlVerdict ValidateAuthority(std::string_view authority) {
             hasPort = true;
             port = authority.substr(colon + 1);
         }
-        if (host.empty()) return HostUrlVerdict::BadAuthority;
-        for (const char value : host)
-            if (!IsHostCharacter(value)) return HostUrlVerdict::BadAuthority;
+        if (!IsValidHostName(host)) return HostUrlVerdict::BadAuthority;
     }
     if (hasPort) return ValidatePort(port);
     return HostUrlVerdict::Ok;
