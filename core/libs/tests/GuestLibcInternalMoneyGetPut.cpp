@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <type_traits>
 #ifdef _WIN32
@@ -17,6 +18,10 @@
 #else
 #include <dlfcn.h>
 #endif
+
+extern "C" {
+extern std::uint64_t _ZNSt5ctypeIcE2idE_nid_postfix;
+}
 
 namespace {
 
@@ -342,6 +347,261 @@ void CheckWideMoneyPutConstruction() {
     Require(threwObject && threwInfo, "money_put<wchar_t> constructor rejects a null object or _Locinfo");
 }
 
+struct CharInputStreambufVtable {
+    const void* reserved[7];
+    int (APS5_VABI *underflow)(GuestLocale::Streambuf* self);
+    int (APS5_VABI *uflow)(GuestLocale::Streambuf* self);
+};
+
+struct CharTestStreambuf {
+    GuestLocale::Streambuf buffer;
+    std::string text;
+    std::size_t position;
+    char* nextPtr;
+    char* endPtr;
+};
+
+int APS5_VABI CharTestUnderflow(GuestLocale::Streambuf* self) {
+    auto* stream = reinterpret_cast<CharTestStreambuf*>(self);
+    if (stream->position >= stream->text.size()) return -1;
+    return static_cast<unsigned char>(stream->text[stream->position]);
+}
+
+int APS5_VABI CharTestUflow(GuestLocale::Streambuf* self) {
+    auto* stream = reinterpret_cast<CharTestStreambuf*>(self);
+    if (stream->position >= stream->text.size()) return -1;
+    return static_cast<unsigned char>(stream->text[stream->position++]);
+}
+
+const CharInputStreambufVtable g_charInputVtable{{}, CharTestUnderflow, CharTestUflow};
+
+struct CharInputIterLayout {
+    GuestLocale::Streambuf* buffer;
+    bool got;
+    char value;
+};
+
+GuestLocale::InputIterator MakeCharIter(GuestLocale::Streambuf* buffer) {
+    CharInputIterLayout state{buffer, buffer == nullptr, '\0'};
+    GuestLocale::InputIterator out{};
+    std::memcpy(&out, &state, sizeof(out));
+    return out;
+}
+
+CharTestStreambuf MakeBufferedInput(std::string text) {
+    CharTestStreambuf sb{};
+    sb.text = std::move(text);
+    sb.position = sb.text.size();
+    sb.buffer.vtable = reinterpret_cast<const GuestLocale::StreambufVtable*>(&g_charInputVtable);
+    return sb;
+}
+
+void BindBufferedInput(CharTestStreambuf& sb) {
+    sb.nextPtr = sb.text.empty() ? nullptr : sb.text.data();
+    sb.endPtr = sb.text.empty() ? nullptr : sb.text.data() + sb.text.size();
+    sb.buffer.reserved[6] = &sb.nextPtr;
+    sb.buffer.reservedCounts[2] = &sb.endPtr;
+}
+
+CharTestStreambuf MakeVirtualInput(std::string text) {
+    CharTestStreambuf sb{};
+    sb.text = std::move(text);
+    sb.position = 0;
+    sb.buffer.vtable = reinterpret_cast<const GuestLocale::StreambufVtable*>(&g_charInputVtable);
+    return sb;
+}
+
+std::string ReadGuestString(const GuestLocale::String& value) {
+    const char* data = value.capacity > GuestLocale::StringInlineCapacity ? value.pointer : value.buffer;
+    return std::string(data, value.size);
+}
+
+GuestLocale::String MakeEmptyGuestString() {
+    GuestLocale::String s{};
+    s.capacity = GuestLocale::StringInlineCapacity;
+    return s;
+}
+
+const char* APS5_VABI CustomWidenRange(const GuestLocale::Facet*, const char* first, const char* last, char* dst) {
+    for (const char* p = first; p != last; ++p, ++dst) {
+        if (*p >= '0' && *p <= '9') *dst = static_cast<char>('A' + (*p - '0'));
+        else if (*p == '-') *dst = 'M';
+        else *dst = *p;
+    }
+    return last;
+}
+
+const GuestLocale::CtypeVtable g_customCtypeVtable{
+    g_testFacet,
+    {},
+    nullptr,
+    CustomWidenRange,
+    nullptr,
+    nullptr,
+};
+
+void CheckCharMoneyGet() {
+    using GetMfldFn = GuestLocale::String* (APS5_VABI*)(GuestLocale::String*, const GuestLocale::Facet*, GuestLocale::InputIterator*, GuestLocale::InputIterator*, bool, GuestLocale::IosBase*, char*);
+    using DoGetLdFn = GuestLocale::InputIterator (APS5_VABI*)(const GuestLocale::Facet*, GuestLocale::InputIterator, GuestLocale::InputIterator, bool, GuestLocale::IosBase*, std::int32_t*, long double*);
+    using DoGetStrFn = GuestLocale::InputIterator (APS5_VABI*)(const GuestLocale::Facet*, GuestLocale::InputIterator, GuestLocale::InputIterator, bool, GuestLocale::IosBase*, std::int32_t*, GuestLocale::String*);
+
+    const auto getMfld = Export<GetMfldFn>("_ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE8_GetmfldERS3_S5_bRSt8ios_basePc_nid_postfix");
+    const auto doGetLd = Export<DoGetLdFn>("_ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERe_nid_postfix");
+    const auto doGetStr = Export<DoGetStrFn>("_ZNKSt9money_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_bRSt8ios_baseRNSt5_IosbIiE8_IostateERSs_nid_postfix");
+
+    GuestLocale::Facet facet{&g_testFacet, 1, 0};
+    GuestLocale::IosBase stream{};
+
+    {
+        auto sb = MakeBufferedInput("-   42xyz");
+        BindBufferedInput(sb);
+        GuestLocale::InputIterator first = MakeCharIter(&sb.buffer);
+        GuestLocale::InputIterator last = MakeCharIter(nullptr);
+        char units[11]{};
+        GuestLocale::String result{};
+        getMfld(&result, &facet, &first, &last, false, &stream, units);
+        Require(ReadGuestString(result) == "-42", "_Getmfld parses negative digits with optional space and stops at non-digit");
+        Require(std::memcmp(units, "0123456789-", 11) == 0, "_Getmfld populates classic digit and minus atoms");
+        CharInputIterLayout after{};
+        std::memcpy(&after, &first, sizeof(after));
+        Require(after.buffer == &sb.buffer && after.got && after.value == 'x', "_Getmfld leaves iterator on first trailing character");
+        GuestLocale::ReleaseStringStorage(result);
+    }
+
+    {
+        auto sb = MakeVirtualInput("-4096");
+        GuestLocale::InputIterator first = MakeCharIter(&sb.buffer);
+        GuestLocale::InputIterator last = MakeCharIter(nullptr);
+        char units[11]{};
+        GuestLocale::String result{};
+        getMfld(&result, &facet, &first, &last, true, &stream, units);
+        Require(ReadGuestString(result) == "-4096", "_Getmfld works through virtual underflow/uflow");
+        GuestLocale::ReleaseStringStorage(result);
+    }
+
+    {
+        std::array<std::int16_t, 256> table{};
+        table[static_cast<unsigned char>('_')] = 0x40;
+        GuestLocale::CtypeFacet ctype{{&g_customCtypeVtable.facet, 1, 0}, table.data(), nullptr, nullptr, 0, 0};
+        const std::uint64_t savedCtypeId = _ZNSt5ctypeIcE2idE_nid_postfix;
+        if (_ZNSt5ctypeIcE2idE_nid_postfix == 0) _ZNSt5ctypeIcE2idE_nid_postfix = 1;
+        const std::uint64_t ctypeId = _ZNSt5ctypeIcE2idE_nid_postfix;
+        std::vector<GuestLocale::Facet*> facets(ctypeId + 1, nullptr);
+        facets[ctypeId] = &ctype.base;
+        GuestLocale::Implementation impl{{&g_testFacet, 1, 0}, facets.data(), facets.size(), 0x3f, false, "C"};
+        GuestLocale::Implementation* implPtr = &impl;
+        GuestLocale::IosBase customStream{};
+        customStream.locale = &implPtr;
+
+        auto sb = MakeBufferedInput("-__BCDE");
+        BindBufferedInput(sb);
+        GuestLocale::InputIterator first = MakeCharIter(&sb.buffer);
+        GuestLocale::InputIterator last = MakeCharIter(nullptr);
+        char units[11]{};
+        GuestLocale::String result{};
+        getMfld(&result, &facet, &first, &last, false, &customStream, units);
+        Require(ReadGuestString(result) == "-1234", "_Getmfld uses custom ctype digit widening and space mask");
+        Require(std::memcmp(units, "ABCDEFGHIJM", 11) == 0, "_Getmfld writes custom widened atoms");
+        GuestLocale::ReleaseStringStorage(result);
+
+        auto sb2 = MakeBufferedInput("-_BCD");
+        BindBufferedInput(sb2);
+        std::int32_t state = 0;
+        GuestLocale::String digits = MakeEmptyGuestString();
+        doGetStr(&facet, MakeCharIter(&sb2.buffer), MakeCharIter(nullptr), false, &customStream, &state, &digits);
+        Require(state == 1 && ReadGuestString(digits) == "MBCD", "do_get(string) maps digits through widened ctype atoms");
+        GuestLocale::ReleaseStringStorage(digits);
+
+        _ZNSt5ctypeIcE2idE_nid_postfix = savedCtypeId;
+    }
+
+    {
+        auto sb = MakeBufferedInput("-6789");
+        BindBufferedInput(sb);
+        std::int32_t state = 0;
+        long double value = 99.0L;
+        doGetLd(&facet, MakeCharIter(&sb.buffer), MakeCharIter(nullptr), false, &stream, &state, &value);
+        Require(state == 1 && value == -6789.0L, "do_get(long double) parses negative integer and sets eofbit");
+    }
+
+    {
+        auto sb = MakeBufferedInput("0042rest");
+        BindBufferedInput(sb);
+        std::int32_t state = 0;
+        long double value = 0.0L;
+        GuestLocale::InputIterator out = doGetLd(&facet, MakeCharIter(&sb.buffer), MakeCharIter(nullptr), false, &stream, &state, &value);
+        CharInputIterLayout after{};
+        std::memcpy(&after, &out, sizeof(after));
+        Require(state == 0 && value == 42.0L && after.buffer == &sb.buffer && after.value == 'r', "do_get(long double) stops before trailing characters without eofbit");
+    }
+
+    {
+        auto sb = MakeBufferedInput("xyz");
+        BindBufferedInput(sb);
+        std::int32_t state = 0;
+        long double value = 123.0L;
+        doGetLd(&facet, MakeCharIter(&sb.buffer), MakeCharIter(nullptr), false, &stream, &state, &value);
+        Require(state == 2 && value == 123.0L, "do_get(long double) sets failbit and preserves value on invalid input");
+    }
+
+    {
+        auto sb = MakeBufferedInput(std::string(5000, '9'));
+        BindBufferedInput(sb);
+        std::int32_t state = 0;
+        long double value = 77.0L;
+        doGetLd(&facet, MakeCharIter(&sb.buffer), MakeCharIter(nullptr), false, &stream, &state, &value);
+        Require(state == 3 && value == 77.0L, "do_get(long double) sets failbit and eofbit on overflow without clobbering value");
+    }
+
+    {
+        auto sb = MakeBufferedInput("12345678901234567890");
+        BindBufferedInput(sb);
+        std::int32_t state = 0;
+        GuestLocale::String digits = MakeEmptyGuestString();
+        doGetStr(&facet, MakeCharIter(&sb.buffer), MakeCharIter(nullptr), false, &stream, &state, &digits);
+        Require(state == 1 && ReadGuestString(digits) == "12345678901234567890", "do_get(string) assigns heap-allocated long digit strings");
+
+        auto badSb = MakeBufferedInput("nope");
+        BindBufferedInput(badSb);
+        state = 0;
+        doGetStr(&facet, MakeCharIter(&badSb.buffer), MakeCharIter(nullptr), false, &stream, &state, &digits);
+        Require(state == 2 && ReadGuestString(digits) == "12345678901234567890", "do_get(string) sets failbit and leaves existing string untouched on invalid input");
+        GuestLocale::ReleaseStringStorage(digits);
+    }
+
+    {
+        bool threw = false;
+        try {
+            long double value = 0.0L;
+            std::int32_t state = 0;
+            doGetLd(&facet, MakeCharIter(nullptr), MakeCharIter(nullptr), false, nullptr, &state, &value);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "do_get(long double) rejects null stream");
+
+        threw = false;
+        try {
+            GuestLocale::String digits = MakeEmptyGuestString();
+            doGetStr(&facet, MakeCharIter(nullptr), MakeCharIter(nullptr), false, &stream, nullptr, &digits);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "do_get(string) rejects null state");
+
+        threw = false;
+        try {
+            GuestLocale::InputIterator first = MakeCharIter(nullptr);
+            GuestLocale::InputIterator last = MakeCharIter(nullptr);
+            char units[11]{};
+            getMfld(nullptr, &facet, &first, &last, false, &stream, units);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "_Getmfld rejects null result");
+    }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -375,6 +635,7 @@ int main(int argc, char** argv) {
     CheckWidePutHelperEdges();
     CheckWideMoneyGetConstruction();
     CheckWideMoneyPutConstruction();
+    CheckCharMoneyGet();
 
     std::puts("libc internal money_get and money_put checks passed");
     return 0;
