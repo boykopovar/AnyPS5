@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -20,6 +21,7 @@
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
@@ -221,6 +223,29 @@ std::uint32_t Progress(const Context& context) {
     return context.trophies == 0 ? 0u : static_cast<std::uint32_t>(static_cast<std::size_t>(context.unlockedCount) * 100 / static_cast<std::size_t>(context.trophies));
 }
 
+template <typename TFirst, typename TSecond>
+int CopyOutAtomicPair(TFirst* first, const TFirst& firstValue, TSecond* second, const TSecond& secondValue) {
+    TFirst savedFirst{};
+    const bool hasBoth = first != nullptr && second != nullptr;
+    const int savedErrno = errno;
+    if (first) {
+        if ((hasBoth && !GuestCopyIn_nid_no_patch(&savedFirst, first, sizeof(savedFirst))) ||
+            !GuestCopyOut_nid_no_patch(first, &firstValue, sizeof(firstValue))) {
+            errno = savedErrno;
+            return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (second) {
+        if (!GuestCopyOut_nid_no_patch(second, &secondValue, sizeof(secondValue))) {
+            if (hasBoth) GuestCopyOut_nid_no_patch(first, &savedFirst, sizeof(savedFirst));
+            errno = savedErrno;
+            return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    errno = savedErrno;
+    return 0;
+}
+
 int CopyIcon(const Context& context, const std::optional<TrpEntry>& entry, void* buffer, std::uint64_t* size) {
     if (!entry) return NP_TROPHY_ERROR_ICON_FILE_NOT_FOUND;
     const std::uint64_t iconSize = entry->size;
@@ -238,12 +263,37 @@ int CopyIcon(const Context& context, const std::optional<TrpEntry>& entry, void*
         if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
     if (capacity < iconSize) return NP_TROPHY_ERROR_INSUFFICIENT_BUFFER;
-    std::ifstream file(context.package, std::ios::binary);
-    file.seekg(static_cast<std::streamoff>(entry->offset));
-    const GuestArena::HostWrite destination(buffer, entry->size);
+    if (iconSize > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
+        iconSize > std::numeric_limits<std::size_t>::max()) {
+        return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    }
+    std::vector<char> bytes(static_cast<std::size_t>(iconSize));
+    {
+        std::ifstream file(context.package, std::ios::binary | std::ios::ate);
+        if (!file) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+        const auto fileEnd = file.tellg();
+        if (fileEnd < 0 || entry->offset > static_cast<std::uint64_t>(fileEnd) ||
+            iconSize > static_cast<std::uint64_t>(fileEnd) - entry->offset) {
+            return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+        }
+        if (iconSize != 0 &&
+            (!file.seekg(static_cast<std::streamoff>(entry->offset)) ||
+             !file.read(bytes.data(), static_cast<std::streamsize>(iconSize)))) {
+            return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+        }
+    }
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestCopyOut_nid_no_patch(size, &capacity, sizeof(capacity));
+        errno = savedErrno;
+        if (!writable) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    }
+    const GuestArena::HostWrite destination(buffer, iconSize);
     if (!destination.Open()) throw std::runtime_error("sceNpTrophy: the icon buffer is not writable");
-    if (!file.read(static_cast<char*>(buffer), static_cast<std::streamsize>(entry->size))) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
+    if (!bytes.empty()) std::memcpy(buffer, bytes.data(), bytes.size());
+    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(size, &iconSize, sizeof(iconSize));
+    errno = savedErrno;
     return copied ? 0 : NP_TROPHY_ERROR_INVALID_ARGUMENT;
 }
 
@@ -299,21 +349,23 @@ int APS5_VABI sceNpTrophyRegisterContext(int contextId, int handle, std::uint64_
     Context* context = nullptr;
     if (const int error = LookupLive(contextId, handle, context)) return error;
     if (context->registered) return NP_TROPHY_ERROR_ALREADY_REGISTERED;
+    Context staged = *context;
     char name[32];
-    std::snprintf(name, sizeof(name), "trophy%02u.trp", context->serviceLabel);
-    context->package = ResolvePath_nid_no_patch((std::string("/app0/sce_sys/trophy/") + name).c_str());
-    const auto entries = ReadPackage(context->package);
+    std::snprintf(name, sizeof(name), "trophy%02u.trp", staged.serviceLabel);
+    staged.package = ResolvePath_nid_no_patch((std::string("/app0/sce_sys/trophy/") + name).c_str());
+    const auto entries = ReadPackage(staged.package);
     if (!entries) return NP_TROPHY_ERROR_TITLE_CONF_NOT_INSTALLED;
     if (!entries->nonEmpty) return NP_TROPHY_ERROR_INVALID_TRP_FILE_FORMAT;
-    context->gameIcon = entries->gameIcon;
-    context->groupIcons = entries->groupIcons;
-    context->trophyIcons = entries->trophyIcons;
-    context->trophies = entries->trophies;
-    context->groups = entries->groups;
-    std::snprintf(name, sizeof(name), "trophy%02u.%d", context->serviceLabel, context->userId);
-    context->state = std::filesystem::path("_trophy") / name;
-    LoadState(*context);
-    context->registered = true;
+    staged.gameIcon = entries->gameIcon;
+    staged.groupIcons = entries->groupIcons;
+    staged.trophyIcons = entries->trophyIcons;
+    staged.trophies = entries->trophies;
+    staged.groups = entries->groups;
+    std::snprintf(name, sizeof(name), "trophy%02u.%d", staged.serviceLabel, staged.userId);
+    staged.state = std::filesystem::path("_trophy") / name;
+    LoadState(staged);
+    staged.registered = true;
+    *context = std::move(staged);
     return 0;
 }
 
@@ -325,14 +377,7 @@ int APS5_VABI sceNpTrophyGetTrophyUnlockState(int contextId, int handle, TrophyF
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     const TrophyFlagArray localFlags = context->unlockedFlags;
     const std::uint32_t localCount = static_cast<std::uint32_t>(context->trophies);
-    const int savedErrno = errno;
-    if (!GuestCopyOut_nid_no_patch(flags, &localFlags, sizeof(localFlags)) ||
-        !GuestCopyOut_nid_no_patch(count, &localCount, sizeof(localCount))) {
-        errno = savedErrno;
-        return NP_TROPHY_ERROR_INVALID_ARGUMENT;
-    }
-    errno = savedErrno;
-    return 0;
+    return CopyOutAtomicPair(flags, localFlags, count, localCount);
 }
 
 int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, int* platinumId) {
@@ -343,11 +388,22 @@ int APS5_VABI sceNpTrophyUnlockTrophy(int contextId, int handle, int trophyId, i
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     if (trophyId < 0 || trophyId >= context->trophies) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
     if (IsUnlocked(context->unlockedFlags, trophyId)) return NP_TROPHY_ERROR_TROPHY_ALREADY_UNLOCKED;
-    const int platinum = NP_TROPHY_INVALID_ID;
-    if (!GuestCopyOut_nid_no_patch(platinumId, &platinum, sizeof(platinum))) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    int savedPlatinum = 0;
+    {
+        const int savedErrno = errno;
+        const bool writable = GuestCopyIn_nid_no_patch(&savedPlatinum, platinumId, sizeof(savedPlatinum)) &&
+                              GuestCopyOut_nid_no_patch(platinumId, &savedPlatinum, sizeof(savedPlatinum));
+        errno = savedErrno;
+        if (!writable) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
+    }
     TrophyFlagArray updated = context->unlockedFlags;
     updated.bits[trophyId >> 5] |= 1u << (trophyId & 31);
     SaveState(*context, updated);
+    const int platinum = NP_TROPHY_INVALID_ID;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(platinumId, &platinum, sizeof(platinum));
+    errno = savedErrno;
+    if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     context->unlockedFlags = updated;
     ++context->unlockedCount;
     return 0;
@@ -403,25 +459,19 @@ int APS5_VABI sceNpTrophyGetGameInfo(int contextId, int handle, GameDetails* det
     Context* context = nullptr;
     if (const int error = LookupLive(contextId, handle, context)) return error;
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
+    GameDetails localDetails{};
     if (details) {
-        GameDetails localDetails{};
         localDetails.size = sizeof(GameDetails);
         localDetails.numGroups = static_cast<std::uint32_t>(Groups(*context));
         localDetails.numTrophies = static_cast<std::uint32_t>(context->trophies);
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
-        errno = savedErrno;
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
+    GameData localData{};
     if (data) {
-        GameData localData{};
         localData.size = sizeof(GameData);
         localData.unlockedTrophies = context->unlockedCount;
         localData.progressPercentage = Progress(*context);
-        const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
-    return 0;
+    return CopyOutAtomicPair(details, localDetails, data, localData);
 }
 
 int APS5_VABI sceNpTrophyGetGroupInfo(int contextId, int handle, int groupId, GroupDetails* details, GroupData* data) {
@@ -448,26 +498,20 @@ int APS5_VABI sceNpTrophyGetGroupInfo(int contextId, int handle, int groupId, Gr
         if (groupId < 0 || groupId >= Groups(*context)) return NP_TROPHY_ERROR_INVALID_GROUP_ID;
         NotImplemented_nid_no_patch(__func__);
     }
+    GroupDetails localDetails{};
     if (details) {
-        GroupDetails localDetails{};
         localDetails.size = sizeof(GroupDetails);
         localDetails.groupId = groupId;
         localDetails.numTrophies = static_cast<std::uint32_t>(context->trophies);
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
-        errno = savedErrno;
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
+    GroupData localData{};
     if (data) {
-        GroupData localData{};
         localData.size = sizeof(GroupData);
         localData.groupId = groupId;
         localData.unlockedTrophies = context->unlockedCount;
         localData.progressPercentage = Progress(*context);
-        const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
-    return 0;
+    return CopyOutAtomicPair(details, localDetails, data, localData);
 }
 
 int APS5_VABI sceNpTrophyGetTrophyInfo(int contextId, int handle, int trophyId, TrophyDetails* details, TrophyData* data) {
@@ -492,26 +536,20 @@ int APS5_VABI sceNpTrophyGetTrophyInfo(int contextId, int handle, int trophyId, 
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
     if (trophyId < 0 || trophyId >= context->trophies) return NP_TROPHY_ERROR_INVALID_TROPHY_ID;
     if (Groups(*context) != 0) NotImplemented_nid_no_patch(__func__);
+    TrophyDetails localDetails{};
     if (details) {
-        TrophyDetails localDetails{};
         localDetails.size = sizeof(TrophyDetails);
         localDetails.trophyId = trophyId;
         localDetails.trophyGrade = NP_TROPHY_GRADE_UNKNOWN;
         localDetails.groupId = NP_TROPHY_BASE_GAME_GROUP_ID;
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(details, &localDetails, sizeof(localDetails));
-        errno = savedErrno;
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
+    TrophyData localData{};
     if (data) {
-        TrophyData localData{};
         localData.size = sizeof(TrophyData);
         localData.trophyId = trophyId;
         localData.unlocked = IsUnlocked(context->unlockedFlags, trophyId);
-        const bool copied = GuestCopyOut_nid_no_patch(data, &localData, sizeof(localData));
-        if (!copied) return NP_TROPHY_ERROR_INVALID_ARGUMENT;
     }
-    return 0;
+    return CopyOutAtomicPair(details, localDetails, data, localData);
 }
 
 int APS5_VABI sceNpTrophyCaptureScreenshot(void) {
@@ -560,8 +598,10 @@ int APS5_VABI sceNpTrophyConfigGetTrophyTitleDetails(void) {
 }
 
 int APS5_VABI sceNpTrophyConfigHasGroupFeature(const std::uint8_t* config) {
+    const auto address = reinterpret_cast<std::uintptr_t>(config);
+    if (address == 0 || address > UINTPTR_MAX - 0x90) return 0;
     std::uint8_t features = 0;
-    if (!config || !GuestCopyIn_nid_no_patch(&features, config + 0x90, sizeof(features))) return 0;
+    if (!GuestCopyIn_nid_no_patch(&features, reinterpret_cast<const void*>(address + 0x90), sizeof(features))) return 0;
     return features & 1;
 }
 

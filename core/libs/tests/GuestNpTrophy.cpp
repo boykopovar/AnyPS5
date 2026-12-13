@@ -3,6 +3,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cerrno>
 #include <cstdio>
@@ -11,8 +12,21 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -38,6 +52,46 @@ void Require(bool condition, const char* message) {
         std::abort();
     }
 }
+
+struct ReadOnlyPage {
+    std::byte* bytes = nullptr;
+    std::size_t size = 0;
+
+    explicit ReadOnlyPage(std::size_t minimumBytes = 0) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = minimumBytes > info.dwPageSize ? minimumBytes : info.dwPageSize;
+        bytes = static_cast<std::byte*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(bytes != nullptr, "allocate read-only test page");
+#else
+        const long page = sysconf(_SC_PAGESIZE);
+        Require(page > 0, "query page size");
+        size = minimumBytes > static_cast<std::size_t>(page) ? minimumBytes : static_cast<std::size_t>(page);
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "allocate read-only test page");
+        bytes = static_cast<std::byte*>(mapped);
+#endif
+    }
+
+    void Freeze() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(bytes, size, PAGE_READONLY, &oldProtect) != 0, "protect test page read-only");
+#else
+        Require(mprotect(bytes, size, PROT_READ) == 0, "protect test page read-only");
+#endif
+    }
+
+    ~ReadOnlyPage() {
+        if (!bytes) return;
+#ifdef _WIN32
+        VirtualFree(bytes, 0, MEM_RELEASE);
+#else
+        munmap(bytes, size);
+#endif
+    }
+};
 
 void PutBigEndian(std::vector<std::uint8_t>& bytes, std::size_t at, std::uint64_t value, int width) {
     for (int i = 0; i < width; ++i) bytes[at + i] = static_cast<std::uint8_t>(value >> (8 * (width - 1 - i)));
@@ -114,6 +168,116 @@ void TestPackageBounds() {
     int context = 0;
     Require(sceNpTrophyCreateContext(&context, 1, 2, 0) == 0 && sceNpTrophyRegisterContext(context, handle, 0) == InvalidTrpFileFormat, "a table extending past the file was accepted");
     Require(sceNpTrophyDestroyContext(context) == 0 && sceNpTrophyDestroyHandle(handle) == 0, "destroy the package bounds context and handle");
+}
+
+void TestAtomicOutputs() {
+    const std::filesystem::path packagePath("app0/sce_sys/trophy/trophy04.trp");
+    WritePackage(packagePath, {
+        {"TROPCONF.ESFM", "conf"},
+        {"TROP000.PNG", "first"},
+        {"TROP001.PNG", "second"},
+        {"ICON0.PNG", "game-icon"},
+    });
+    int context = 0;
+    int handle = 0;
+    Require(sceNpTrophyCreateContext(&context, 1, 4, 0) == 0, "create atomic output context");
+    Require(sceNpTrophyCreateHandle(&handle) == 0, "create atomic output handle");
+    Require(sceNpTrophyRegisterContext(context, handle, 0) == 0, "register atomic output context");
+
+    ReadOnlyPage page;
+    auto* const roSize = reinterpret_cast<std::uint64_t*>(page.bytes + 0x000);
+    auto* const roGameData = reinterpret_cast<GameData*>(page.bytes + 0x040);
+    auto* const roGroupData = reinterpret_cast<GroupData*>(page.bytes + 0x080);
+    auto* const roTrophyData = reinterpret_cast<TrophyData*>(page.bytes + 0x0c0);
+    auto* const roCount = reinterpret_cast<std::uint32_t*>(page.bytes + 0x100);
+    auto* const roPlatinum = reinterpret_cast<int*>(page.bytes + 0x140);
+    *roSize = 64;
+    *roGameData = {};
+    roGameData->size = sizeof(GameData);
+    *roGroupData = {};
+    roGroupData->size = sizeof(GroupData);
+    *roTrophyData = {};
+    roTrophyData->size = sizeof(TrophyData);
+    *roCount = 99;
+    *roPlatinum = 77;
+    page.Freeze();
+
+    std::uint32_t sentinelFlags[4] = {0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+    errno = 71;
+    Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(sentinelFlags), roCount) == InvalidArgument,
+        "unlock state with read-only count rejected");
+    Require(errno == 71, "errno preserved on read-only count");
+    Require(sentinelFlags[0] == 0x11111111u && sentinelFlags[1] == 0x22222222u &&
+                sentinelFlags[2] == 0x33333333u && sentinelFlags[3] == 0x44444444u,
+        "unlock state with read-only count modified flags");
+    Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(sentinelFlags), reinterpret_cast<std::uint32_t*>(0x10)) == InvalidArgument,
+        "unlock state with unmapped count rejected");
+    Require(sentinelFlags[0] == 0x11111111u && sentinelFlags[1] == 0x22222222u &&
+                sentinelFlags[2] == 0x33333333u && sentinelFlags[3] == 0x44444444u,
+        "unlock state with unmapped count modified flags");
+
+    Require(sceNpTrophyUnlockTrophy(context, handle, 0, roPlatinum) == InvalidArgument,
+        "unlock with read-only platinumId rejected");
+
+    char iconSentinel[16];
+    char iconExpected[16];
+    std::memset(iconSentinel, 0x5a, sizeof(iconSentinel));
+    std::memset(iconExpected, 0x5a, sizeof(iconExpected));
+    errno = 71;
+    Require(sceNpTrophyGetGameIcon(context, handle, iconSentinel, roSize) == InvalidArgument,
+        "game icon with read-only size rejected");
+    Require(errno == 71, "errno preserved on read-only icon size");
+    Require(std::memcmp(iconSentinel, iconExpected, sizeof(iconSentinel)) == 0,
+        "game icon with read-only size modified buffer");
+
+    GameDetails gameSentinel{};
+    std::memset(&gameSentinel, 0xa5, sizeof(gameSentinel));
+    gameSentinel.size = sizeof(gameSentinel);
+    const GameDetails expectedGame = gameSentinel;
+    errno = 71;
+    Require(sceNpTrophyGetGameInfo(context, handle, &gameSentinel, roGameData) == InvalidArgument,
+        "game info with read-only data rejected");
+    Require(errno == 71, "errno preserved on read-only game data");
+    Require(std::memcmp(&gameSentinel, &expectedGame, sizeof(gameSentinel)) == 0,
+        "game info with read-only data modified details");
+
+    GroupDetails groupSentinel{};
+    std::memset(&groupSentinel, 0xa5, sizeof(groupSentinel));
+    groupSentinel.size = sizeof(groupSentinel);
+    const GroupDetails expectedGroup = groupSentinel;
+    errno = 71;
+    Require(sceNpTrophyGetGroupInfo(context, handle, -1, &groupSentinel, roGroupData) == InvalidArgument,
+        "group info with read-only data rejected");
+    Require(errno == 71, "errno preserved on read-only group data");
+    Require(std::memcmp(&groupSentinel, &expectedGroup, sizeof(groupSentinel)) == 0,
+        "group info with read-only data modified details");
+
+    TrophyDetails trophySentinel{};
+    std::memset(&trophySentinel, 0xa5, sizeof(trophySentinel));
+    trophySentinel.size = sizeof(trophySentinel);
+    const TrophyDetails expectedTrophy = trophySentinel;
+    errno = 71;
+    Require(sceNpTrophyGetTrophyInfo(context, handle, 0, &trophySentinel, roTrophyData) == InvalidArgument,
+        "trophy info with read-only data rejected");
+    Require(errno == 71, "errno preserved on read-only trophy data");
+    Require(std::memcmp(&trophySentinel, &expectedTrophy, sizeof(trophySentinel)) == 0,
+        "trophy info with read-only data modified details");
+
+    const auto fullSize = std::filesystem::file_size(packagePath);
+    std::filesystem::resize_file(packagePath, fullSize - 5);
+    std::uint64_t iconSize = sizeof(iconSentinel);
+    Require(sceNpTrophyGetGameIcon(context, handle, iconSentinel, &iconSize) == InvalidTrpFileFormat,
+        "game icon from truncated package rejected");
+    Require(iconSize == sizeof(iconSentinel), "truncated package modified icon size");
+    Require(std::memcmp(iconSentinel, iconExpected, sizeof(iconSentinel)) == 0,
+        "truncated package modified icon buffer");
+
+    Require(sceNpTrophyConfigHasGroupFeature(nullptr) == 0, "null config group feature");
+    Require(sceNpTrophyConfigHasGroupFeature(reinterpret_cast<const std::uint8_t*>(UINTPTR_MAX - 0x10)) == 0,
+        "near-max config pointer wrapped");
+
+    Require(sceNpTrophyDestroyHandle(handle) == 0 && sceNpTrophyDestroyContext(context) == 0,
+        "destroy atomic output handle and context");
 }
 
 }
@@ -215,6 +379,7 @@ int main() {
 
     std::filesystem::create_directories(root / "_trophy/trophy00.1.tmp");
     bool saveFailed = false;
+    platinum = 0x12345678;
     try {
         sceNpTrophyUnlockTrophy(context, handle, 0, &platinum);
     } catch (const std::exception&) {
@@ -222,6 +387,7 @@ int main() {
     }
     std::filesystem::remove_all(root / "_trophy/trophy00.1.tmp");
     Require(saveFailed, "an unlock whose state cannot be written reports the failure");
+    Require(platinum == 0x12345678, "a failed save preserves platinumId");
     Require(sceNpTrophyGetTrophyUnlockState(context, handle, reinterpret_cast<TrophyFlagArray*>(flags), &count) == 0 && flags[0] == 2u, "a failed save leaves the trophy locked");
     Require(sceNpTrophyUnlockTrophy(context, handle, 0, &platinum) == 0, "the unlock succeeds once the state can be written");
 
@@ -283,6 +449,7 @@ int main() {
     Require(sceNpTrophyShowTrophyList(context, handle) == InvalidContext, "trophy list of a destroyed context");
 
     TestPackageBounds();
+    TestAtomicOutputs();
 
     std::filesystem::current_path(root.parent_path());
     std::error_code error;
