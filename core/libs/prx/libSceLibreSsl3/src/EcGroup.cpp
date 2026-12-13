@@ -76,7 +76,11 @@ bool SameA(const mbedtls_ecp_group& a, const mbedtls_ecp_group& b) {
     const mbedtls_ecp_group& explicitA = aMinusThree ? b : a;
     mbedtls_mpi minusThree;
     mbedtls_mpi_init(&minusThree);
-    const bool same = mbedtls_mpi_sub_int(&minusThree, &explicitA.P, 3) == 0 && mbedtls_mpi_cmp_mpi(&minusThree, &explicitA.A) == 0;
+    if (mbedtls_mpi_sub_int(&minusThree, &explicitA.P, 3) != 0) {
+        mbedtls_mpi_free(&minusThree);
+        throw std::runtime_error("EC_GROUP_cmp: mbedtls_mpi_sub_int failed");
+    }
+    const bool same = mbedtls_mpi_cmp_mpi(&minusThree, &explicitA.A) == 0;
     mbedtls_mpi_free(&minusThree);
     return same;
 }
@@ -92,6 +96,8 @@ int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void*
     const mbedtls_ecp_group& right = b->group;
     if (mbedtls_mpi_cmp_mpi(&left.P, &right.P) != 0 || !SameA(left, right) || mbedtls_mpi_cmp_mpi(&left.B, &right.B) != 0) return 1;
     if (mbedtls_ecp_point_cmp(&left.G, &right.G) != 0) return 1;
+    for (const mbedtls_mpi* number : {&left.N, &right.N, &a->cofactor, &b->cofactor})
+        if (mbedtls_mpi_cmp_int(number, 0) == 0) return -1;
     return mbedtls_mpi_cmp_mpi(&left.N, &right.N) != 0 || mbedtls_mpi_cmp_mpi(&a->cofactor, &b->cofactor) != 0 ? 1 : 0;
 }
 

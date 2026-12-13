@@ -924,6 +924,14 @@ void DecodesCurvesThatMatchNoNamedCurve() {
     EC_KEY_free_nid_postfix(cofactorTwo);
 
     parameters = standard;
+    parameters.order = Tlv(0x02, Hex("13"));
+    parameters.cofactor = {};
+    EcKey* unknownCofactor = DecodeCustom(parameters.Encode());
+    Require(mbedtls_mpi_cmp_int(&unknownCofactor->group->cofactor, 0) == 0);
+    Require(EC_GROUP_cmp_nid_postfix(unknownCofactor->group, unknownCofactor->group, nullptr) == -1);
+    EC_KEY_free_nid_postfix(unknownCofactor);
+
+    parameters = standard;
     parameters.order = Tlv(0x02, Hex("00ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc63254f"));
     EcKey* otherOrder = DecodeCustom(parameters.Encode());
     Require(EC_GROUP_cmp_nid_postfix(otherOrder->group, p256, nullptr) == 1);
@@ -993,9 +1001,9 @@ void UsesAnEvenOrderCurve() {
     for (unsigned index = 0; index < sizeof(digest); ++index) digest[index] = static_cast<unsigned char>(index * 7 + 1);
     std::vector<unsigned char> signature(static_cast<std::size_t>(ECDSA_size_nid_postfix(key)));
     int verified = 0;
-    for (int attempt = 0; attempt < 16 && verified != 1; ++attempt) {
+    unsigned int length = 0;
+    for (int attempt = 0; attempt < 64 && verified != 1; ++attempt) {
         digest[sizeof(digest) - 1] = static_cast<unsigned char>(attempt);
-        unsigned int length = 0;
         Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature.data(), &length, key) == 1);
         verified = ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key);
         Require(verified == 1 || verified == -1);
@@ -1003,11 +1011,9 @@ void UsesAnEvenOrderCurve() {
     }
     Require(verified == 1);
     digest[0] ^= 1;
-    unsigned int length = 0;
-    Require(ECDSA_sign_nid_postfix(0, digest, sizeof(digest), signature.data(), &length, key) == 1);
+    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key) == 0);
     digest[0] ^= 1;
-    Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key) != 1);
-    while (ERR_get_error_nid_postfix() != 0) {}
+    Require(ERR_get_error_nid_postfix() == 0);
 
     EcKey* peer = DecodeCustom(parameters.Encode());
     Require(peer->group->curve == key->group->curve);

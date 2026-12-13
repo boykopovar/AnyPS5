@@ -809,9 +809,10 @@ struct Point {
     mbedtls_ecp_point value;
 };
 
-bool NeedsGenericArithmetic(const mbedtls_ecp_group& group) {
+bool NeedsGenericArithmetic(const mbedtls_ecp_group& group, const mbedtls_mpi* cofactor = nullptr) {
     return group.id == MBEDTLS_ECP_DP_NONE &&
-        (mbedtls_mpi_get_bit(&group.N, 0) == 0 || group.pbits > MBEDTLS_ECP_MAX_BITS || group.nbits > MBEDTLS_ECP_MAX_BITS);
+        (mbedtls_mpi_get_bit(&group.N, 0) == 0 || group.pbits > MBEDTLS_ECP_MAX_BITS || group.nbits > MBEDTLS_ECP_MAX_BITS ||
+            (cofactor && mbedtls_mpi_cmp_int(cofactor, 1) > 0));
 }
 
 struct Affine {
@@ -935,8 +936,8 @@ void Multiply(const mbedtls_ecp_group& group, Affine& result, const mbedtls_mpi&
 }
 
 int GroupMul(mbedtls_ecp_group* group, mbedtls_ecp_point* result, const mbedtls_mpi* scalar, const mbedtls_ecp_point* point,
-             int (*random)(void*, unsigned char*, std::size_t), void* state) {
-    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecp_mul(group, result, scalar, point, random, state);
+             int (*random)(void*, unsigned char*, std::size_t), void* state, const mbedtls_mpi* cofactor = nullptr) {
+    if (!NeedsGenericArithmetic(*group, cofactor)) return mbedtls_ecp_mul(group, result, scalar, point, random, state);
     Affine base;
     ToAffine(*group, *point, base);
     Affine product;
@@ -946,8 +947,8 @@ int GroupMul(mbedtls_ecp_group* group, mbedtls_ecp_point* result, const mbedtls_
 }
 
 int GroupMulAdd(mbedtls_ecp_group* group, mbedtls_ecp_point* result, const mbedtls_mpi* first, const mbedtls_ecp_point* firstPoint,
-                const mbedtls_mpi* second, const mbedtls_ecp_point* secondPoint) {
-    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecp_muladd(group, result, first, firstPoint, second, secondPoint);
+                const mbedtls_mpi* second, const mbedtls_ecp_point* secondPoint, const mbedtls_mpi* cofactor) {
+    if (!NeedsGenericArithmetic(*group, cofactor)) return mbedtls_ecp_muladd(group, result, first, firstPoint, second, secondPoint);
     Affine left;
     Affine right;
     ToAffine(*group, *firstPoint, left);
@@ -1004,8 +1005,8 @@ int GroupEcdsaSign(mbedtls_ecp_group* group, mbedtls_mpi* r, mbedtls_mpi* s, con
 }
 
 int GroupComputeShared(mbedtls_ecp_group* group, mbedtls_mpi* shared, const mbedtls_ecp_point* publicKey, const mbedtls_mpi* privateKey,
-                       int (*random)(void*, unsigned char*, std::size_t), void* state) {
-    if (!NeedsGenericArithmetic(*group)) return mbedtls_ecdh_compute_shared(group, shared, publicKey, privateKey, random, state);
+                       int (*random)(void*, unsigned char*, std::size_t), void* state, const mbedtls_mpi* cofactor) {
+    if (!NeedsGenericArithmetic(*group, cofactor)) return mbedtls_ecdh_compute_shared(group, shared, publicKey, privateKey, random, state);
     Affine peer;
     ToAffine(*group, *publicKey, peer);
     Affine product;
@@ -1495,7 +1496,7 @@ int APS5_VABI EC_POINT_oct2point_nid_postfix(const EcGroup* group, EcPoint* poin
     if (mbedtls_mpi_cmp_mpi(&coordinate.value, &curve.P) >= 0) return 0;
     if (form == PointConversionCompressed) {
         Point decoded;
-        if (mbedtls_mpi_get_bit(&curve.P, 1) != 0) {
+        if (group->curve.serial == 0 && mbedtls_mpi_get_bit(&curve.P, 1) != 0) {
             Check(mbedtls_ecp_point_read_binary(&curve, &decoded.value, buffer, length), __func__);
         } else {
             Mpi rhs;
@@ -1573,18 +1574,22 @@ int APS5_VABI EC_POINT_mul_nid_postfix(const EcGroup* group, EcPoint* result, co
         RequireSameCurve(*group, point->curve, "EC_POINT_mul: a point of another curve");
         if (!AtInfinity(point->point)) {
             if (mbedtls_ecp_check_pubkey(&curve, &point->point) != 0) NotImplemented_nid_no_patch("EC_POINT_mul: a point off the curve");
-            ReadScalar(*pointScalar, curve.N, pointFactor.value);
+            Mpi cardinality;
+            Check(mbedtls_mpi_copy(&cardinality.value, &curve.N), __func__);
+            if (mbedtls_mpi_cmp_int(&local.cofactor, 1) > 0)
+                Check(mbedtls_mpi_mul_mpi(&cardinality.value, &cardinality.value, &local.cofactor), __func__);
+            ReadScalar(*pointScalar, cardinality.value, pointFactor.value);
         }
     }
     const bool withGenerator = mbedtls_mpi_cmp_int(&generatorFactor.value, 0) != 0;
     const bool withPoint = mbedtls_mpi_cmp_int(&pointFactor.value, 0) != 0;
     Point sum;
     if (withGenerator && withPoint) {
-        Check(GroupMulAdd(&curve, &sum.value, &generatorFactor.value, &curve.G, &pointFactor.value, &point->point), __func__);
+        Check(GroupMulAdd(&curve, &sum.value, &generatorFactor.value, &curve.G, &pointFactor.value, &point->point, &local.cofactor), __func__);
     } else if (withGenerator) {
         Check(GroupMul(&curve, &sum.value, &generatorFactor.value, &curve.G, HostRandom, nullptr), __func__);
     } else if (withPoint) {
-        Check(GroupMul(&curve, &sum.value, &pointFactor.value, &point->point, HostRandom, nullptr), __func__);
+        Check(GroupMul(&curve, &sum.value, &pointFactor.value, &point->point, HostRandom, nullptr, &local.cofactor), __func__);
     }
     Check(mbedtls_ecp_copy(&result->point, &sum.value), __func__);
     return 1;
@@ -1756,7 +1761,7 @@ int APS5_VABI ECDSA_verify_nid_postfix(int, const unsigned char* digest, int dig
     Check(mbedtls_mpi_mul_mpi(&u2.value, &r.value, &inverse.value), __func__);
     Check(mbedtls_mpi_mod_mpi(&u2.value, &u2.value, &order), __func__);
     Point sum;
-    Check(GroupMulAdd(&group.group, &sum.value, &u1.value, &group.group.G, &u2.value, &key->publicKey->point), __func__);
+    Check(GroupMulAdd(&group.group, &sum.value, &u1.value, &group.group.G, &u2.value, &key->publicKey->point, &group.cofactor), __func__);
     if (AtInfinity(sum.value)) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEc, 0xfff, EcPointAtInfinity, __FILE__, __LINE__);
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdsa, 0xfff, ReasonEcLibrary, __FILE__, __LINE__);
@@ -1794,7 +1799,7 @@ int APS5_VABI ECDH_compute_key_nid_postfix(void* out, std::size_t outLength, con
     RequireSameCurve(group, publicKey->curve, "ECDH_compute_key: a public key of another curve");
     RequireUsablePublicKey(group, *publicKey, "ECDH_compute_key: a public key off the curve");
     Mpi shared;
-    Check(GroupComputeShared(&group.group, &shared.value, &publicKey->point, &key->privateKey->value, HostRandom, nullptr), __func__);
+    Check(GroupComputeShared(&group.group, &shared.value, &publicKey->point, &key->privateKey->value, HostRandom, nullptr, &group.cofactor), __func__);
     const std::size_t size = FieldSize(group);
     if (kdf == nullptr && outLength < size) {
         LibreSslPutError_nid_no_patch(ErrorLibraryEcdh, 0xfff, EcdhKeyTruncation, __FILE__, __LINE__);
