@@ -133,21 +133,23 @@ def dot(result):
     graph = result.get("synchronization", {})
     path = set(graph.get("critical_path", []))
     for i, operation in enumerate(graph.get("operations", [])):
-        label = json.dumps(operation["lane"] + " " + operation["name"])
+        label = json.dumps(operation["lane"] + " " + operation["name"], ensure_ascii=False)
         colour = "red" if i in path else "black"
         lines.append(f"  op{i} [label={label},color={colour}];")
     for edge in graph.get("links", []):
-        lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"])}];')
+        lines.append(f'  op{edge["source"]} -> op{edge["target"]} [label={json.dumps(edge["token"], ensure_ascii=False)}];')
     for i, batch in enumerate(result["batches"]):
         label = "GPU batch " + str(batch["batch"]) + " at " + str(batch["start_us"]) + " us"
-        lines.append(f'  b{i} [label={json.dumps(label)}];')
+        lines.append(f'  b{i} [label={json.dumps(label, ensure_ascii=False)}];')
         for source in batch["recording"]:
-            name = json.dumps("tid " + str(source["thread"]))
-            lines.append(f'  {name} -> b{i} [label={json.dumps(source["name"])}];')
+            name = json.dumps("tid " + str(source["thread"]), ensure_ascii=False)
+            lines.append(f'  {name} -> b{i} [label={json.dumps(source["name"], ensure_ascii=False)}];')
     for row in result["snapshot"]:
+        if row["kind"] == "recursive" and row["thread"] == row["owner"]:
+            continue
         if row["owner"] is not None and row["kind"] != "sleep":
-            label = json.dumps(row["kind"] + " " + row["resource"])
-            a, b = (json.dumps("tid " + row[k]) for k in ("thread", "owner"))
+            label = json.dumps(row["kind"] + " " + row["resource"], ensure_ascii=False)
+            a, b = (json.dumps("tid " + row[k], ensure_ascii=False) for k in ("thread", "owner"))
             style = "solid" if not row["timed"] and row["kind"] in ("mutex", "recursive", "rwlock", "join") else "dashed"
             lines.append(f"  {a} -> {b} [label={label},style={style}];")
     return "\n".join(lines + ["}"])

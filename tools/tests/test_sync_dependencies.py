@@ -14,6 +14,12 @@ class DependencyTests(unittest.TestCase):
     def wait(self, a, b, kind="mutex", timed=False):
         return dict(thread=a, owner=b, kind=kind, timed=timed, resource="r", ms=35)
 
+    def test_labels(self):
+        waits = [self.wait("a", "a", "recursive"), self.wait("café", "café", "mutex")]
+        graph = subject.dot(dict(batches=[], snapshot=waits))
+        self.assertNotIn("recursive", graph)
+        self.assertIn('"tid café" -> "tid café"', graph)
+
     def test_cycle(self):
         waits = [self.wait("a", "b"), self.wait("b", "a", "join"), self.wait("c", "a")]
         self.assertTrue(subject.wait_cycles(waits)[0]["ownership"])
