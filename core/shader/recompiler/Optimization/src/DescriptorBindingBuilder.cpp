@@ -337,9 +337,7 @@ UnnormalizedProof ProveUnnormalized(const ShaderInfo& info, const ResourceSnapsh
             const auto cubeOnly = [&] {
                 return std::ranges::all_of(info.sampledPairs, [&](const auto& pair) {
                     if (pair.sampler != r) return true;
-                    const auto& image = info.images.at(pair.image);
-                    const auto& modes = info.runtimeImageModes.at(pair.image);
-                    return image.table == NoTable && modes.at(ResourceMaterializer::RuntimeImageMode(image, snapshot.images.at(pair.image), modes)).cube;
+                    return info.images.at(pair.image).table == NoTable && info.runtimeImageModes.at(pair.image).at(modeOf(pair.image)).cube;
                 });
             };
             if (sampler.foldTexelOffsetsOnly && !cubeOnly()) {
