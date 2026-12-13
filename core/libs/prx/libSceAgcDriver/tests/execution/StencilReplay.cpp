@@ -194,7 +194,7 @@ bool LastReplayStored = false;
 bool CachedShaders = false;
 std::uint32_t ExpectedBinds = 1u;
 std::uint64_t LastDraws = 0;
-const AgcDriver::Graphics::DrawTraceContext* DrawTrace = nullptr;
+const AgcDriver::Graphics::DrawTraceContext* ActiveDrawTrace = nullptr;
 bool DrawGuestWork = false;
 
 void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint32_t shaderControl, const VkStencilOpState& stencil, std::uint32_t vertices = 3u, std::uint32_t instances = 1u, bool depthFail = false, const std::function<void(AgcDriver::Graphics::State&)>& alter = {}, const std::function<void(AgcDriver::Pm4::DrawParameters&)>& alterDraw = {}, std::span<const std::array<float, 4>> vertexData = Vertices, std::span<const std::uint32_t> vertexCode = VertexCode, std::span<const std::uint32_t> pixelData = {}, std::span<const ShaderRecompiler::MemoryRegion> pixelSrt = {}, const std::function<void(ShaderRecompiler::RecompileResult&)>& alterVertex = {}, std::uint32_t pixelPushBytes = 0u, std::uint32_t pixelInputs = 0u) {
@@ -282,7 +282,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         const auto* recorder = AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder;
         const bool guestWorkBefore = recorder->OpenGuestWorkForTest();
-        device.Draw(state, draw, shaders, {}, nullptr, DrawTrace);
+        device.Draw(state, draw, shaders, {}, nullptr, ActiveDrawTrace);
         DrawGuestWork = !guestWorkBefore && recorder->OpenGuestWorkForTest();
         device.WaitIdle();
     }
@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
             const bool guestWorkChecked = argc > 2 && std::string_view(argv[2]) == "--guest-work";
             if (guestWorkChecked) Require(LibcRunReportEnabled_nid_no_patch(), "the guest-work check ran without the run report");
             const AgcDriver::Graphics::DrawTraceContext trace{1u};
-            if (mode == "--traced") DrawTrace = &trace;
+            if (mode == "--traced") ActiveDrawTrace = &trace;
             const auto depthOnlyState = [](AgcDriver::Graphics::State& state) {
                 state.hasColorTarget = false;
                 state.color = {};
@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
             }
             const auto recorded = AgcDriver::Graphics::RecordingPool::RecordedBuffers();
             Draw(*device, alternating, exported, replace(), 3u, 1u, false, depthOnlyState);
-            DrawTrace = nullptr;
+            ActiveDrawTrace = nullptr;
             const bool pooled = AgcDriver::Graphics::RecordingPool::RecordedBuffers() != recorded;
             if (mode != "--traced") Require(pooled, "a depth-only stencil replay was not recorded on the recording pool");
             else Require(!pooled, "a depth-only draw traced to its batch was recorded on the recording pool");
