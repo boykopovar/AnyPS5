@@ -11,8 +11,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 using GuestLocale::MoneyPattern;
 using GuestLocale::MpunctFacet;
@@ -20,6 +22,7 @@ using GuestLocale::MpunctFacet;
 namespace {
 
 long g_liveAllocations = 0;
+int g_allocationsBeforeFailure = -1;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -38,8 +41,11 @@ template<class Fn> void RequireInvalidArgument(Fn fn, const char* message) {
 }
 
 void* APS5_VABI HeapAllocate(std::size_t bytes) {
-    ++g_liveAllocations;
-    return std::malloc(bytes);
+    if (g_allocationsBeforeFailure == 0) return nullptr;
+    if (g_allocationsBeforeFailure > 0) --g_allocationsBeforeFailure;
+    void* pointer = std::malloc(bytes);
+    if (pointer != nullptr) ++g_liveAllocations;
+    return pointer;
 }
 void APS5_VABI HeapFree(void* pointer) {
     if (pointer != nullptr) --g_liveAllocations;
@@ -214,7 +220,15 @@ template<typename Text> void CheckMoneypunct(const MoneypunctExports<Text>& expo
             Require(Same(object.negativePattern, fixed ? "$+xv" : "$+vx"), "the negative pattern follows _Makpat");
             GuestLocale::String symbol{};
             Vtable(&object).currencySymbol(&symbol, &object);
-            Require(ReadWide(symbol) == (intl ? u"EUR " : u"EUR"), "do_curr_symbol returns the widened symbol");
+            if constexpr (std::is_same_v<Text, char>) {
+                Require(symbol.size == (intl ? 4 : 3) && std::strcmp(symbol.buffer, intl ? "EUR " : "EUR") == 0,
+                        "the narrow do_curr_symbol returns the chosen currency");
+                Require(Vtable(&object).fracDigits(&object) == (intl ? 3 : 2), "the narrow do_frac_digits returns int");
+                Require(Same(Vtable(&object).negativeFormat(&object), fixed ? "$+xv" : "$+vx"),
+                        "the narrow do_neg_format follows _Makpat");
+            } else {
+                Require(ReadWide(symbol) == (intl ? u"EUR " : u"EUR"), "do_curr_symbol returns the widened symbol");
+            }
             Destroy(exports.complete, &object);
             Require(g_liveAllocations == 0, "the complete destructor releases the four strings");
         }
@@ -254,6 +268,20 @@ void CheckMakpat(const GuestLocale::LocinfoStorage* locinfo) {
     Require(g_liveAllocations == 0, "the constructor and destructor balance their allocations");
 }
 
+void CheckNarrowAllocationFailure(const GuestLocale::LocinfoStorage* locinfo) {
+    MpunctFacet<char> object{};
+    g_allocationsBeforeFailure = 2;
+    bool failed = false;
+    try {
+        _ZNSt10moneypunctIcLb1EEC2ERKSt8_Locinfomb_nid_postfix(&object, locinfo, 1, false);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    g_allocationsBeforeFailure = -1;
+    Require(failed, "the narrow constructor reports failure of the third string allocation");
+    Require(g_liveAllocations == 0, "the narrow constructor frees partially allocated strings");
+}
+
 template<typename Text> void CheckMpunct(void (APS5_VABI *refsOnly)(MpunctFacet<Text>*, std::size_t, bool), void (APS5_VABI *deleting)(MpunctFacet<Text>*)) {
     for (const bool international : {false, true}) {
         auto* object = NewFacet<Text>();
@@ -283,6 +311,16 @@ int main() {
     GuestLocale::LocinfoStorage locinfo{};
     _ZNSt8_LocinfoC1EPKc_nid_postfix(&locinfo, "C");
 
+    CheckMoneypunct<char>({false,
+        _ZNSt10moneypunctIcLb0EEC1EPKcm_nid_postfix, _ZNSt10moneypunctIcLb0EEC2EPKcm_nid_postfix,
+        _ZNSt10moneypunctIcLb0EEC1ERKSt8_Locinfomb_nid_postfix, _ZNSt10moneypunctIcLb0EEC2ERKSt8_Locinfomb_nid_postfix,
+        _ZNSt10moneypunctIcLb0EEC1Em_nid_postfix, _ZNSt10moneypunctIcLb0EEC2Em_nid_postfix,
+        _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix, _ZNSt10moneypunctIcLb0EED1Ev_nid_postfix, _ZNSt10moneypunctIcLb0EED2Ev_nid_postfix}, &locinfo);
+    CheckMoneypunct<char>({true,
+        _ZNSt10moneypunctIcLb1EEC1EPKcm_nid_postfix, _ZNSt10moneypunctIcLb1EEC2EPKcm_nid_postfix,
+        _ZNSt10moneypunctIcLb1EEC1ERKSt8_Locinfomb_nid_postfix, _ZNSt10moneypunctIcLb1EEC2ERKSt8_Locinfomb_nid_postfix,
+        _ZNSt10moneypunctIcLb1EEC1Em_nid_postfix, _ZNSt10moneypunctIcLb1EEC2Em_nid_postfix,
+        _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix, _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix, _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix}, &locinfo);
     CheckMoneypunct<std::uint16_t>({false,
         _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix, nullptr,
         _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix, nullptr,
@@ -298,6 +336,7 @@ int main() {
     _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix(international);
     Require(g_liveAllocations == 0, "the international deleting destructor releases the facet and its strings");
     CheckMakpat(&locinfo);
+    CheckNarrowAllocationFailure(&locinfo);
     CheckMpunct<char>(_ZNSt7_MpunctIcEC2Emb_nid_postfix, _ZNSt7_MpunctIcED0Ev_nid_postfix);
     CheckMpunct<std::uint16_t>(_ZNSt7_MpunctIwEC2Emb_nid_postfix, _ZNSt7_MpunctIwED0Ev_nid_postfix);
 
