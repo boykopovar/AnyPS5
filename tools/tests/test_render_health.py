@@ -37,6 +37,24 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(result["selected_targets"], 1)
         self.assertEqual(result["draw_submissions"], 1)
 
+    def test_compare_samples_reports_unpaired(self):
+        a = subject.sample(self.bmp(24, 1, bytes([1, 2, 3, 0])))
+        b = subject.sample(self.bmp(24, 1, bytes([4, 5, 6, 0])))
+        more_current = subject.compare_samples([a], [a, b])
+        self.assertEqual(more_current, dict(
+            compared_samples=1,
+            unpaired_baseline=0,
+            unpaired_current=1,
+            changed_indices=[],
+        ))
+        more_baseline = subject.compare_samples([a, b, a], [a, a])
+        self.assertEqual(more_baseline, dict(
+            compared_samples=2,
+            unpaired_baseline=1,
+            unpaired_current=0,
+            changed_indices=[1],
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

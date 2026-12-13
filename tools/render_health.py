@@ -88,6 +88,16 @@ def analyze_rendering(report, samples, capture=None):
                 zero_high_byte=sum(s["zero_high_byte"] is True for s in samples), investigate=investigate)
 
 
+def compare_samples(previous, current):
+    compared = min(len(previous), len(current))
+    return dict(
+        compared_samples=compared,
+        unpaired_baseline=len(previous) - compared,
+        unpaired_current=len(current) - compared,
+        changed_indices=[i for i, (a, b) in enumerate(zip(previous, current)) if a["rgb"] != b["rgb"]],
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
@@ -110,7 +120,7 @@ def main():
             if report["game"].get("titleId") != old["game"].get("titleId"):
                 raise ValueError("different title IDs")
             result["baseline"] = analyze_rendering(old, previous)
-            result["changed_indices"] = [i for i, (a, b) in enumerate(zip(previous, current)) if a["rgb"] != b["rgb"]]
+            result.update(compare_samples(previous, current))
         elif args.previous:
             parser.error("--previous requires --baseline")
         print(json.dumps(result, indent=2))
