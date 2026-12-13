@@ -215,7 +215,8 @@ void TestRejects(WebRtcLogSink& sink) {
     Require(ThrowsInvalid([&] { ViewTagged(&sink, {text, 4}, WebRtcLsInfo, page.Get()); }));
     Require(ThrowsInvalid([&] { StringTagged(&sink, nullptr, WebRtcLsInfo, "t"); }));
     Require(ThrowsInvalid([&] { StringTagged(&sink, reinterpret_cast<const WebRtcGuestString*>(page.Get()), WebRtcLsInfo, "t"); }));
-    WebRtcGuestString hidden = HeapString(nullptr, 31);
+    WebRtcGuestString hidden{};
+    hidden.capacity = 31;
     hidden.pointer = page.Get();
     hidden.size = 20;
     Require(ThrowsInvalid([&] { StringTagged(&sink, &hidden, WebRtcLsInfo, "t"); }));
