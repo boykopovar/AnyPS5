@@ -2316,7 +2316,7 @@ bool VerifyTableResolutionReuse() {
 struct TableImageInput {
     std::uint32_t resource = 0;
     bool reducing = false;
-    std::uint64_t directSamplers = 0;
+    SamplerMask directSamplers;
     ImageResource image;
     std::vector<ImageResource> modes;
 
@@ -2346,10 +2346,10 @@ ImageResource resolutionView(ImageResource image) {
     return image;
 }
 
-std::uint64_t directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
-    std::uint64_t mask = 0;
+SamplerMask directSamplerMask(const ShaderInfo& info, std::uint32_t resource) {
+    SamplerMask mask;
     for (const auto& pair : info.sampledPairs) {
-        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask |= std::uint64_t{1} << pair.sampler;
+        if (pair.image == resource && info.samplers.at(pair.sampler).table == NoTable) mask.Set(pair.sampler);
     }
     return mask;
 }
@@ -2400,7 +2400,7 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         if (image.table == NoTable) continue;
         mix(resource);
         mix(reducing[resource] ? 1u : 0u);
-        mix(directSamplerMask(info, resource));
+        for (const auto word : directSamplerMask(info, resource).words) mix(word);
         mixResolutionView(mix, image);
         const auto& modes = info.runtimeImageModes[resource];
         mix(modes.size());
