@@ -122,6 +122,37 @@ static void CheckKernelMemoryPoolStats() {
     Require(sceKernelReleaseDirectMemory(phys, kFourMiB) == 0);
 }
 
+static void CheckJitMapErrorPrecedence() {
+    constexpr std::size_t kSize = 0x4000;
+    constexpr int kProtRead = 0x1;
+    constexpr int kProtWrite = 0x2;
+    constexpr int kProtExecute = 0x4;
+    constexpr int kErrnoSentinel = 789;
+
+    int fd = -1;
+    Require(sceKernelJitCreateSharedMemory(nullptr, kSize, kProtRead | kProtExecute, &fd) == 0 && fd >= 0);
+
+    auto* badOut = reinterpret_cast<void**>(0x10);
+
+    errno = kErrnoSentinel;
+    Require(sceKernelJitMapSharedMemory(-1, kProtRead, badOut) == SCE_KERNEL_ERROR_EBADF);
+    Require(errno == kErrnoSentinel);
+
+    errno = kErrnoSentinel;
+    Require(sceKernelJitMapSharedMemory(fd, kProtRead | kProtWrite, badOut) == SCE_KERNEL_ERROR_EACCES);
+    Require(errno == kErrnoSentinel);
+
+    errno = kErrnoSentinel;
+    Require(sceKernelJitMapSharedMemory(fd, kProtRead, badOut) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == kErrnoSentinel);
+
+    void* mapped = nullptr;
+    Require(sceKernelJitMapSharedMemory(fd, kProtRead, &mapped) == 0);
+    Require(mapped != nullptr && (reinterpret_cast<std::uintptr_t>(mapped) & (kSize - 1)) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), kSize) == 0);
+    Require(close_nid_postfix(fd) == 0);
+}
+
 int main() {
     constexpr int sslInvalidId = static_cast<int>(0x8095F006);
     constexpr int sslInvalidValue = static_cast<int>(0x8095F007);
@@ -174,5 +205,6 @@ int main() {
     Require(sceNetGetMemoryPoolStats(pool, nullptr) == netBadDescriptor);
 
     CheckKernelMemoryPoolStats();
+    CheckJitMapErrorPrecedence();
     return 0;
 }

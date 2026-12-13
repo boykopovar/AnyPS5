@@ -289,13 +289,13 @@ int APS5_VABI sceKernelJitMapSharedMemory(int fd, int prot, void** startOut) {
     const PreserveErrno preserve;
     if (startOut == nullptr || (prot & ~CpuProtection) != 0) return SCE_KERNEL_ERROR_EINVAL;
     void* address = nullptr;
-    if (!PreservedGuestCopyIn(&address, startOut, sizeof(address))) return SCE_KERNEL_ERROR_EFAULT;
     std::size_t bytes = 0;
     {
         std::lock_guard lock(g_jitLock);
         const auto found = g_jitDescriptors.find(fd);
         if (found == g_jitDescriptors.end()) return SCE_KERNEL_ERROR_EBADF;
         if ((Granted(prot) & ~Granted(found->second.maxProtection)) != 0) return SCE_KERNEL_ERROR_EACCES;
+        if (!PreservedGuestCopyIn(&address, startOut, sizeof(address))) return SCE_KERNEL_ERROR_EFAULT;
         if (!PreservedGuestWritable(startOut, sizeof(*startOut))) return SCE_KERNEL_ERROR_EFAULT;
         const auto& object = *found->second.object;
         std::uintptr_t arenaBase = 0;
