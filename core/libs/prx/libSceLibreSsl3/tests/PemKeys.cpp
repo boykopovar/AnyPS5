@@ -508,6 +508,16 @@ constexpr char Pkcs8KeyLengthPem[] =
     "vI4hQpFKgLm5yQ==\n"
     "-----END ENCRYPTED PRIVATE KEY-----\n";
 
+constexpr char Pkcs8HugeKeyLengthPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH/MGoGCSqGSIb3DQEFDTBdMDwGCSqGSIb3DQEFDDAvBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIAAIJAQAAAAAAAAAgMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBB0\n"
+    "SL7D5c+lTugaPWQCUmt2BIGQ5O4RCGVjAcZzIIIF2d02Zh+a4YrqZOUEgsje6fkt\n"
+    "cfASXxso4Uxqf110wacOqmriGZtRd9q/O7SUdKR2mgBaCzxxdSu45jitTOSCkPqS\n"
+    "5gxc9ucAmIEgiNebA9/Vc9XZyCSzevg34khjbZDIwchlCcce4OLwUnf+BroB6q6v\n"
+    "t8IrvzJlg4e8jiFCkUqAubnJ\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
 constexpr char Pkcs8WrongKeyLengthPem[] =
     "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
     "MIH3MGIGCSqGSIb3DQEFDTBVMDQGCSqGSIb3DQEFDDAnBBAf2q9VlVjMmFEQay7t\n"
@@ -1221,6 +1231,7 @@ void TestEncryptedPkcs8() {
     ExpectPkcs8Failure(Pkcs8UnknownPbePem, {{EvpLibrary, EvpUnknownPbeAlgorithm}, {Pkcs12Library, Pkcs12AlgorCipherInitError},
                                                {Pkcs12Library, Pkcs12PbeCryptError}, {PemLibrary, PemAsn1Lib}});
     ExpectPkcs8KeygenFailure(Pkcs8WrongKeyLengthPem, {{EvpLibrary, EvpUnsupportedKeylength}});
+    ExpectPkcs8KeygenFailure(Pkcs8HugeKeyLengthPem, {{EvpLibrary, EvpUnsupportedKeylength}});
     ExpectPkcs8KeygenFailure(Pkcs8UnknownPrfPem, {{EvpLibrary, EvpUnsupportedPrf}});
     ExpectPkcs8KeygenFailure(Pkcs8ZeroIterationsPem, {{EvpLibrary, EvpUnsupportedNumberOfRounds}});
     ExpectPkcs8KeygenFailure(Pkcs8ShortIvPem, {{EvpLibrary, EvpCipherParameterError}});

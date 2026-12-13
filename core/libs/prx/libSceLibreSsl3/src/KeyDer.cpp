@@ -1553,9 +1553,10 @@ bool DecodePbkdf2Parameters(std::span<const unsigned char> input, Pbkdf2Paramete
     return true;
 }
 
-long IntegerGet(std::span<const unsigned char> content) {
+std::int64_t IntegerGet(std::span<const unsigned char> content) {
     const bool negative = (content[0] & 0x80) != 0;
-    if (content.size() > sizeof(long) + (negative ? 0 : 1)) return -1;
+    if (content.size() > sizeof(std::int64_t) + (negative ? 0 : 1)) return -1;
+    if (content.size() > sizeof(std::int64_t) && content[0] != 0) return -1;
     std::uint64_t magnitude = 0;
     if (negative) {
         std::vector<unsigned char> twos(content.begin(), content.end());
@@ -1568,8 +1569,8 @@ long IntegerGet(std::span<const unsigned char> content) {
     } else {
         for (unsigned char byte : content) magnitude = (magnitude << 8) | byte;
     }
-    if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<long>::max())) return -1;
-    return negative ? -static_cast<long>(magnitude) : static_cast<long>(magnitude);
+    if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) return -1;
+    return negative ? -static_cast<std::int64_t>(magnitude) : static_cast<std::int64_t>(magnitude);
 }
 
 enum class Pkcs8Cipher { AesCbc, DesCbc, DesEde3Cbc };
