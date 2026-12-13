@@ -1,10 +1,12 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <source_location>
 
 namespace {
@@ -158,10 +160,28 @@ void TestSelectTcpReadiness() {
     Require(*__error_nid_postfix() == ErrorBadDescriptor);
 }
 
+void TestSelectSetBytesBounds() {
+    constexpr int kIntMax = std::numeric_limits<int>::max();
+    constexpr int kIntMin = std::numeric_limits<int>::min();
+    Require(KernelSocketPoll::SelectSetBytes(0) == 0);
+    Require(KernelSocketPoll::SelectSetBytes(1) == 8);
+    Require(KernelSocketPoll::SelectSetBytes(64) == 8);
+    Require(KernelSocketPoll::SelectSetBytes(65) == 16);
+    Require(KernelSocketPoll::SelectSetBytes(1024) == 128);
+    Require(KernelSocketPoll::SelectSetBytes(kIntMax - 63) == 268435448);
+    Require(KernelSocketPoll::SelectSetBytes(kIntMax - 62) == 268435456);
+    Require(KernelSocketPoll::SelectSetBytes(kIntMax) == 268435456);
+    Require(KernelSocketPoll::SelectSetBytes(-1) == 0);
+    Require(KernelSocketPoll::SelectSetBytes(-64) == 0);
+    Require(KernelSocketPoll::SelectSetBytes(-127) == 0);
+    Require(KernelSocketPoll::SelectSetBytes(kIntMin) == 0);
+}
+
 } // namespace
 
 int main() {
     TestPrecedence();
     TestSelectTcpReadiness();
+    TestSelectSetBytesBounds();
     return 0;
 }

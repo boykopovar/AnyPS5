@@ -54,7 +54,11 @@ struct Description {
 };
 
 inline std::size_t SelectSetBytes(int scanned) {
-    return static_cast<std::size_t>((scanned + 63) / 64) * sizeof(std::uint64_t);
+    if (scanned <= 0) {
+        return 0;
+    }
+    const std::size_t bits = static_cast<std::size_t>(scanned);
+    return ((bits - 1) / 64 + 1) * sizeof(std::uint64_t);
 }
 }
 
