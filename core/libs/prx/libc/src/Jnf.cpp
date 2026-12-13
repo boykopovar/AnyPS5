@@ -75,7 +75,7 @@ float APS5_VABI jnf_nid_postfix(int n, float x) {
                 }
                 b = b / a;
             }
-        } else {
+        } else if (n < 0x40000000) {
 
             float t, v;
             float q0, q1, h, tmp;
@@ -131,6 +131,8 @@ float APS5_VABI jnf_nid_postfix(int n, float x) {
                 b = (t * z / b);
             else
                 b = (t * w / a);
+        } else {
+            b = zero;
         }
     }
     if (sgn == 1)

@@ -395,6 +395,18 @@ static void CheckFloatIntegerOrders() {
             }
         }
     }
+    for (const int order : {0x40000000, -0x40000000, 0x40000001, -0x40000001, INT_MAX, -INT_MAX}) {
+        for (const std::uint32_t input : {0x3f800000u, 0xbf800000u}) {
+            *__error_nid_postfix() = 12345;
+            const float result = jnf_nid_postfix(order, std::bit_cast<float>(input));
+            const std::uint32_t expected = (order & 1) != 0 && ((order < 0) != (input == 0xbf800000u)) ? 0x80000000u : 0x00000000u;
+            if (std::bit_cast<std::uint32_t>(result) != expected || *__error_nid_postfix() != 12345) {
+                std::fprintf(stderr, "Guest jnf(%d, %08x): result %08x, expected %08x, errno %d\n", order, input,
+                             std::bit_cast<std::uint32_t>(result), expected, *__error_nid_postfix());
+                std::abort();
+            }
+        }
+    }
     for (const int order : {INT_MIN, -3, -2, -1, 0, 1, 2, 3, INT_MAX}) {
         for (const std::uint32_t bits : {0x80000001u, 0xbf800000u, 0xff7fffffu}) {
             for (const int flags : {0, FE_INEXACT, FE_DIVBYZERO}) {
