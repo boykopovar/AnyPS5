@@ -1102,6 +1102,95 @@ static void CheckCancelBatchDuringResume(const std::string& file) {
     REQUIRE(!sceFiosIsSuspended() && sceFiosIsIdle());
 }
 
+struct CancelBatchThreadContext {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread caller;
+    std::thread::id batchThread = std::this_thread::get_id();
+    SceFiosOp target = 0;
+    bool deleteTarget = false;
+    bool callerReturned = false;
+    bool progressedInCallback = false;
+    bool releaseCompletion = false;
+    unsigned completeCalls = 0;
+    unsigned deleteCalls = 0;
+    std::int32_t completionError = SCE_FIOS_ERROR_UNKNOWN;
+};
+
+static int APS5_VABI TrackBatchTarget(void* context, SceFiosOp, SceFiosOpEvent event, int error) {
+    auto& batch = *static_cast<CancelBatchThreadContext*>(context);
+    std::unique_lock lock(batch.mutex);
+    if (event == SCE_FIOS_OPEVENT_COMPLETE) {
+        ++batch.completeCalls;
+        batch.completionError = error;
+        batch.changed.notify_all();
+        if (!batch.deleteTarget && std::this_thread::get_id() != batch.batchThread) {
+            batch.changed.wait_for(lock, std::chrono::seconds(5), [&] { return batch.releaseCompletion; });
+        }
+    } else if (event == SCE_FIOS_OPEVENT_DELETE) {
+        ++batch.deleteCalls;
+    }
+    return 0;
+}
+
+static int APS5_VABI ActOnBatchTarget(void* context, SceFiosOp, SceFiosOpEvent event, int) {
+    if (event != SCE_FIOS_OPEVENT_COMPLETE) return 0;
+    auto& batch = *static_cast<CancelBatchThreadContext*>(context);
+    batch.caller = std::thread([&batch] {
+        if (batch.deleteTarget) sceFiosOpDelete(batch.target);
+        else sceFiosOpCancel(batch.target);
+        const std::lock_guard lock(batch.mutex);
+        batch.callerReturned = true;
+        batch.changed.notify_all();
+    });
+    std::unique_lock lock(batch.mutex);
+    batch.changed.wait_for(lock, std::chrono::seconds(5), [&] {
+        return batch.callerReturned || (!batch.deleteTarget && batch.completeCalls != 0);
+    });
+    batch.progressedInCallback = batch.deleteTarget ? batch.callerReturned : batch.completeCalls != 0;
+    return 0;
+}
+
+static bool CheckCancelBatchFromAnotherThread(const std::string& file, bool deleteTarget) {
+    CancelBatchThreadContext batch;
+    batch.deleteTarget = deleteTarget;
+    SceFiosOpAttr firstAttr{};
+    firstAttr.pCallback = ActOnBatchTarget;
+    firstAttr.pCallbackContext = &batch;
+    SceFiosOpAttr targetAttr{};
+    targetAttr.pCallback = TrackBatchTarget;
+    targetAttr.pCallbackContext = &batch;
+    char firstByte = 'x';
+    char targetByte = 'x';
+    sceFiosSuspend();
+    const SceFiosOp first = sceFiosFileRead(&firstAttr, file.c_str(), &firstByte, 1, 0);
+    batch.target = sceFiosFileRead(&targetAttr, file.c_str(), &targetByte, 1, 1);
+    REQUIRE(first > 0 && batch.target > 0);
+
+    sceFiosCancelAllOps();
+    {
+        const std::lock_guard lock(batch.mutex);
+        batch.releaseCompletion = true;
+        batch.changed.notify_all();
+    }
+    batch.caller.join();
+    if (!deleteTarget) {
+        REQUIRE(sceFiosOpWait(batch.target) == SCE_FIOS_ERROR_CANCELLED);
+        sceFiosOpDelete(batch.target);
+    }
+    REQUIRE(!sceFiosIsValidHandle(batch.target));
+    REQUIRE(sceFiosOpWait(first) == SCE_FIOS_ERROR_CANCELLED);
+    sceFiosOpDelete(first);
+    sceFiosResume();
+
+    std::fprintf(stderr, "FIOS2_CANCEL_BATCH_THREAD action=%s progressed=%s completions=%u deletions=%u\n",
+                 deleteTarget ? "delete" : "cancel", batch.progressedInCallback ? "yes" : "no",
+                 batch.completeCalls, batch.deleteCalls);
+    return batch.progressedInCallback && batch.completeCalls == 1 && batch.deleteCalls == 1 &&
+           batch.completionError == SCE_FIOS_ERROR_CANCELLED && firstByte == 'x' && targetByte == 'x' &&
+           !sceFiosIsSuspended() && sceFiosIsIdle();
+}
+
 static void CheckSuspension(const std::string& file) {
     REQUIRE(!sceFiosIsSuspended() && sceFiosGetSuspendCount() == 0 && sceFiosIsIdle());
     g_completed = 0;
@@ -2053,6 +2142,9 @@ int main(int argc, char** argv) {
     CheckInitialization();
     CheckSuspension(file);
     CheckCancelBatchDuringResume(file);
+    const bool deleteProgressed = CheckCancelBatchFromAnotherThread(file, true);
+    const bool cancelProgressed = CheckCancelBatchFromAnotherThread(file, false);
+    REQUIRE(deleteProgressed && cancelProgressed);
     CheckMutations(directory.generic_string());
     CheckPathMutations(directory.generic_string());
     CheckDirectoryCreateWithModeAnswers(directory.generic_string());

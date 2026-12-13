@@ -239,10 +239,12 @@ void ExecuteOpLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<O
 }
 
 bool CancelQueuedLocked(std::unique_lock<std::mutex>& lock, const std::shared_ptr<Op>& op) {
-    if (op->done || !op->queued || op->executing) return false;
-    auto& pending = Global().pending;
-    pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
-    op->queued = false;
+    if (op->ioDone || op->executing || (!op->queued && !op->cancelled)) return false;
+    if (op->queued) {
+        auto& pending = Global().pending;
+        pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
+        op->queued = false;
+    }
     op->cancelled = true;
     Completion completion{SCE_FIOS_ERROR_CANCELLED, 0};
     CompleteOpLocked(lock, op, completion, nullptr);
@@ -685,8 +687,7 @@ void CancelAll() {
         op->queued = false;
         op->cancelled = true;
     }
-    const Completion completion{SCE_FIOS_ERROR_CANCELLED, 0};
-    for (const auto& op : queued) CompleteOpLocked(lock, op, completion, nullptr);
+    for (const auto& op : queued) CancelQueuedLocked(lock, op);
 }
 
 SceFiosFH AddFile(std::shared_ptr<FileHandle> file) {
