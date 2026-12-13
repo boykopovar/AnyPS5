@@ -49,6 +49,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 #include <map>
 
 namespace {
@@ -427,6 +428,46 @@ void testMarkers() {
     expectFailure([] { sceAgcAcbPushMarker(nullptr, "frame", 0); });
     expectFailure([] { sceAgcAcbPopMarker(nullptr); });
     expectFailure([] { sceAgcAcbSetMarker(nullptr, "frame", 0); });
+}
+
+void testLongMarkers() {
+    std::vector<std::uint32_t> words(17000);
+    const auto reset = [&](CommandBuffer& buffer) { buffer = CommandBuffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0}; };
+    const auto pushWords = [](std::size_t length) { return static_cast<std::uint32_t>((length + 1u + 3u) / 4u) + 1u; };
+
+    CommandBuffer buffer{};
+    reset(buffer);
+    const std::string longest(2044, 'm');
+    const auto* tagged = sceAgcDcbPushMarker(&buffer, longest.c_str(), 0u);
+    check(tagged[0] == Agc::Command::Header(0x79, 4, 4) && tagged[2] == (0xc1000000u | (511u << 15u)), "a 2044 character push marker is not the tag packet");
+
+    for (const std::size_t length : {std::size_t{2045}, std::size_t{4000}, std::size_t{65535}}) {
+        const std::string text(length, 'm');
+        const auto nopHeader = Agc::Command::Header(0x10, pushWords(length), 0x0bu << 2u);
+        const auto popHeader = Agc::Command::Header(0x10, 2, 0x0cu << 2u);
+
+        reset(buffer);
+        const auto* dcbPush = sceAgcDcbPushMarker(&buffer, text.c_str(), 0u);
+        check(dcbPush[0] == nopHeader && std::memcmp(dcbPush + 1, text.c_str(), length + 1) == 0, "a long DCB push marker is not the NOP packet with its whole text");
+        check(buffer.cursor_up == words.data() + pushWords(length), "a long DCB push marker advanced the cursor wrongly");
+
+        reset(buffer);
+        const auto* acbPush = sceAgcAcbPushMarkerSpan(&buffer, text.c_str(), static_cast<std::uint32_t>(length), 0u);
+        check(acbPush[0] == nopHeader && std::memcmp(acbPush + 1, text.c_str(), length) == 0, "a long ACB push marker span is not the NOP packet with its text");
+
+        reset(buffer);
+        const auto* dcbSet = sceAgcDcbSetMarker(&buffer, text.c_str(), 0u);
+        check(dcbSet[0] == nopHeader && dcbSet[pushWords(length)] == popHeader && dcbSet[pushWords(length) + 1] == 0u, "a long DCB set marker is not a NOP push and pop pair");
+        check(buffer.cursor_up == words.data() + pushWords(length) + 2, "a long DCB set marker advanced the cursor wrongly");
+
+        reset(buffer);
+        const auto* acbSet = sceAgcAcbSetMarker(&buffer, text.c_str(), 0u);
+        check(acbSet[0] == nopHeader && acbSet[pushWords(length)] == popHeader, "a long ACB set marker is not a NOP push and pop pair");
+    }
+    const std::string tooLong(65536, 'm');
+    reset(buffer);
+    expectFailure([&] { sceAgcDcbPushMarker(&buffer, tooLong.c_str(), 0u); });
+    expectFailure([&] { sceAgcAcbSetMarker(&buffer, tooLong.c_str(), 0u); });
 }
 
 void testMarkerSpans() {
@@ -1626,6 +1667,7 @@ int main(int argc, char** argv) {
         testMarkers();
         testJumpTargetPatch();
         testMarkerSpans();
+        testLongMarkers();
         testWorkloads();
         testEndOfPipeAddressPatch();
         testWorkloadStreams();
