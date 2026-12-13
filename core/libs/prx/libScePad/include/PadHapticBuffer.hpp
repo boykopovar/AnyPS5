@@ -22,22 +22,24 @@ public:
             phase = 0;
         }
         activeRate = rate;
-        const float gain = static_cast<float>(std::min(percent, 100u)) / 100.0f;
+        const double gain = static_cast<double>(std::min(percent, 100u)) / 100.0;
         for (std::uint32_t frame = 0; frame < frames; ++frame) {
             const auto offset = static_cast<std::size_t>(frame) * stride;
-            sum[0] += finite(left[offset]);
-            sum[1] += finite(right[offset]);
+            sum[0] += static_cast<double>(finite(left[offset])) * gain;
+            sum[1] += static_cast<double>(finite(right[offset])) * gain;
             ++summed;
             phase += Rate;
             if (phase < rate) continue;
             const std::array<std::int8_t, 2> stereo{
-                sample(sum[0] / summed * gain),
-                sample(sum[1] / summed * gain),
+                sample(sum[0] / summed),
+                sample(sum[1] / summed),
             };
             sum = {};
             summed = 0;
-            while (phase >= rate) {
-                phase -= rate;
+            const std::uint64_t emit = phase / rate;
+            phase %= rate;
+            const std::size_t count = static_cast<std::size_t>(std::min<std::uint64_t>(emit, MaxFrames));
+            for (std::size_t i = 0; i < count; ++i) {
                 append(stereo);
             }
         }

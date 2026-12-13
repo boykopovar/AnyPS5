@@ -1,6 +1,8 @@
 #include "prx/libScePad/include/PadRumbleIntensity.hpp"
 #include "prx/libScePad/include/HostVolumeSettings.hpp"
+#include "prx/libScePad/include/PadHapticBuffer.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -209,6 +211,54 @@ void HostVolumeLevelRejectsSignedZeroAndEmpty() {
     }
 }
 
+void HapticBufferAppliesGainPerPushZeroThenFull() {
+    PadHapticBuffer buffer;
+    const std::array<float, 8> ones{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 16> zeros{};
+    buffer.Push(ones.data(), ones.data(), 1, 8, 48000, 0);
+    buffer.Push(zeros.data(), zeros.data(), 1, 8, 48000, 100);
+    for (int i = 0; i < 31; ++i) {
+        buffer.Push(zeros.data(), zeros.data(), 1, 16, 48000, 100);
+    }
+    Require(buffer.Frames() == PadHapticBuffer::BlockFrames, "32 buckets fill one haptic block");
+    std::array<std::int8_t, PadHapticBuffer::BlockFrames * 2> block{};
+    Require(buffer.Take(block), "haptic block is ready to take");
+    Require(block[0] == 0 && block[1] == 0, "earlier zero-percent push does not leak when followed by full-percent push");
+}
+
+void HapticBufferPreservesEarlierGainWhenFollowedByZeroPercent() {
+    PadHapticBuffer buffer;
+    const std::array<float, 8> ones{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 16> zeros{};
+    buffer.Push(ones.data(), ones.data(), 1, 8, 48000, 100);
+    buffer.Push(zeros.data(), zeros.data(), 1, 8, 48000, 0);
+    for (int i = 0; i < 31; ++i) {
+        buffer.Push(zeros.data(), zeros.data(), 1, 16, 48000, 100);
+    }
+    Require(buffer.Frames() == PadHapticBuffer::BlockFrames, "32 buckets fill one haptic block");
+    std::array<std::int8_t, PadHapticBuffer::BlockFrames * 2> block{};
+    Require(buffer.Take(block), "haptic block is ready to take");
+    Require(block[0] == 64 && block[1] == 64, "earlier full-percent push is preserved when followed by zero-percent push");
+}
+
+void HapticBufferBoundsUpsamplingAndPreservesPhase() {
+    PadHapticBuffer buffer;
+    const std::vector<float> half(1000, 0.5f);
+    buffer.Push(half.data(), half.data(), 1, static_cast<std::uint32_t>(half.size()), 1, 100);
+    Require(buffer.Frames() == PadHapticBuffer::MaxFrames, "upsampling caps buffered frames to MaxFrames");
+    std::array<std::int8_t, PadHapticBuffer::BlockFrames * 2> block{};
+    for (std::size_t b = 0; b < PadHapticBuffer::MaxFrames / PadHapticBuffer::BlockFrames; ++b) {
+        Require(buffer.Take(block), "full ring buffer yields expected blocks");
+        for (std::size_t i = 0; i < PadHapticBuffer::BlockFrames; ++i) {
+            Require(block[i * 2] == 64 && block[i * 2 + 1] == 64, "upsampled frames retain constant 0.5f output");
+        }
+    }
+    Require(!buffer.Take(block) && buffer.Frames() == 0, "all buffered blocks were drained");
+    const std::array<float, 2> fractional{0.5f, 0.5f};
+    buffer.Push(fractional.data(), fractional.data(), 1, 2, 2000, 100);
+    Require(buffer.Frames() == 3, "upsampling preserves fractional phase across frames");
+}
+
 }
 
 int main() {
@@ -224,5 +274,8 @@ int main() {
     FocusGateSuppressesOnlyWhileUnfocusedWithThePauseOn();
     FocusSequenceResumesWithTheNextPulse();
     HostVolumeLevelRejectsSignedZeroAndEmpty();
+    HapticBufferAppliesGainPerPushZeroThenFull();
+    HapticBufferPreservesEarlierGainWhenFollowedByZeroPercent();
+    HapticBufferBoundsUpsamplingAndPreservesPhase();
     return 0;
 }
