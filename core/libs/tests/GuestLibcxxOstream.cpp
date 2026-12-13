@@ -479,11 +479,59 @@ void TestInvalid() {
     Require(stream.ios.base.state == 0);
 }
 
+void TestOfstreamOpen() {
+    struct Filebuf {
+        std::byte prefix[0x78];
+        FileStream* file;
+        std::byte state[0x108];
+        std::uint32_t mode;
+        std::byte tail[8];
+    };
+    struct Ofstream {
+        const std::ptrdiff_t* vtable;
+        Filebuf buffer;
+        GuestLocale::LibcxxIosBase ios;
+    };
+    static_assert(offsetof(Ofstream, buffer) == 0x08);
+    static_assert(offsetof(Filebuf, mode) == 0x188);
+    static_assert(offsetof(Ofstream, ios) == 0x1a0);
+    const std::ptrdiff_t vtable[]{offsetof(Ofstream, ios), 0, 0, 0};
+    Ofstream stream{};
+    stream.vtable = vtable + 3;
+    stream.ios.buffer = &stream.buffer;
+    stream.ios.state = EofBit | FailBit;
+    constexpr char Path[] = "libcxx-ofstream-open.tmp";
+    constexpr std::uint32_t Binary = 0x04, Out = 0x10, NoReplace = 0x40;
+    const auto open = _ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix;
+    std::remove(Path);
+
+    open(&stream, Path, Binary | NoReplace);
+    FileStream* const file = stream.buffer.file;
+    Require(file != nullptr && stream.ios.state == 0 && stream.buffer.mode == (Binary | Out | NoReplace));
+    Require(fputc_nid_postfix('x', file) == 'x');
+
+    stream.ios.state = EofBit;
+    open(&stream, Path, 0);
+    Require(stream.buffer.file == file && stream.ios.state == (EofBit | FailBit));
+    Require(fclose_nid_postfix(file) == 0);
+    stream.buffer.file = nullptr;
+
+    stream.ios.exceptions = FailBit;
+    RequireFailure([&] { open(&stream, Path, Binary | NoReplace); });
+    Require(stream.buffer.file == nullptr && stream.ios.state == (EofBit | FailBit));
+    Require(std::remove(Path) == 0);
+
+    Ofstream invalid{};
+    RequireInvalid([&] { open(&invalid, Path, Binary | NoReplace); });
+    Require(invalid.buffer.file == nullptr && std::remove(Path) != 0);
+}
+
 }
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestClear();
+    TestOfstreamOpen();
     TestSentry();
     TestPut();
     TestWrite();

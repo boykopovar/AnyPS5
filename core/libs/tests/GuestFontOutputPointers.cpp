@@ -43,12 +43,12 @@ static void Check(bool value, int line) {
 #define Require(value) Check((value), __LINE__)
 
 static int liveAllocations = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void* lockOnAllocate = nullptr;
 #endif
 
 static void* APS5_VABI Allocate(void*, std::uint32_t size) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (lockOnAllocate) {
         Require(mprotect(lockOnAllocate, static_cast<std::size_t>(sysconf(_SC_PAGESIZE)), PROT_READ) == 0);
         lockOnAllocate = nullptr;
@@ -317,7 +317,7 @@ int main(int argc, char** argv) {
     Require(sceFontOpenFontInstance(font, nullptr, unmappedHandle) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(sceFontOpenFontSet(library, 0, 1, nullptr, unmappedHandle) == SCE_FONT_ERROR_INVALID_PARAMETER);
     Require(errno == 71);
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     void* const slotPage = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(slotPage != MAP_FAILED);

@@ -57,6 +57,14 @@ static void Require(bool value, int line = __builtin_LINE()) {
     std::abort();
 }
 
+template<typename TAction> static bool Faults(TAction action, const char* function) {
+    try { action(); } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        return message.starts_with(function) && message.find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 static Bn* FromHex(const char* text) {
     Bn* value = nullptr;
     Require(BN_hex2bn_nid_postfix(&value, text) > 0 && value);
@@ -452,6 +460,8 @@ static void CleanupFailures() {
     BN_CTX_end_nid_postfix(ctx);
     BN_CTX_free_nid_postfix(ctx);
     Require(heapBlocks == std::array<HeapBlock, 16>{});
+    Require(Faults([] { BN_CTX_start_nid_postfix(nullptr); }, "BN_CTX_start_nid_postfix"));
+    Require(Faults([] { BN_CTX_end_nid_postfix(nullptr); }, "BN_CTX_end_nid_postfix"));
     for (Operation operation : {Operation::Binary, Operation::Hexadecimal, Operation::Inverse}) {
         for (bool throwing : {false, true}) {
             CheckFault(operation, false, 1, throwing, false);
