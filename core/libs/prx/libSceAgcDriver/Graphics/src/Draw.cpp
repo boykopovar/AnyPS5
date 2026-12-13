@@ -1569,6 +1569,7 @@ std::vector<CompiledShader> MeshComputeStages(const Context& context, const Stat
         return {};
     }
     Require(!mesh.meshBarycentrics.has_value(), "a mesh-path draw run as compute with barycentric fragment inputs needs the tessellation barycentrics path");
+    Require(context.limits.maxVertexOutputComponents == 0u || 4u * (1u + static_cast<std::uint32_t>(mesh.parameterExports.size())) <= context.limits.maxVertexOutputComponents, "a mesh-path draw run as compute exports more vertex components than the device allows through its readback");
     const auto host = mesh.hostSubgroupSize;
     const auto lanes = context.computeWave32 && (host == 32u || host > context.maxComputeSubgroupSize) ? std::min(host, context.maxComputeSubgroupSize) : context.subgroup.subgroupSize;
     Require(lanes >= state.stages.vertexWaveSize || (state.stages.vertexWaveSize == 64u && lanes == 32u && context.subgroup.subgroupSize == 32u), "a mesh-path draw run as compute needs compute subgroups at least as wide as its wave, or 32 lanes for a wave-64 program");
@@ -2373,11 +2374,12 @@ const DrawPlan& takePlan(const Context& context, const State& state, const Pm4::
 }
 
 PreparedDrawPtr PrepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, bool plan) {
+    std::vector<CompiledShader> meshStages;
     try {
-        const auto meshStages = MeshComputeStages(context, state, shaders);
-        if (!meshStages.empty()) shaders = meshStages;
+        meshStages = MeshComputeStages(context, state, shaders);
     } catch (const std::exception&) {
     }
+    if (!meshStages.empty()) shaders = meshStages;
     PreparedDrawPtr prepared(new PreparedDraw);
     prepared->device = context.device;
     preparedDrawCounters().prepared.Add();
@@ -4088,7 +4090,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         if (set != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), 0, 1, &set, 0, nullptr);
         if (fragmentSet != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet, 1, &fragmentSet, 0, nullptr);
     } else {
-        resources.BindDrawUse(cb, record.pipeline->Layout(), drawUse.get());
+        resources.BindDrawUse(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), drawUse.get());
     }
     if (record.pipeline->HeapStages() != 0u) context.bindlessTable->Heap().Bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, record.pipeline->Layout(), record.pipeline->HeapStages());
     if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program != nullptr && shader.program->functionLdsBuffer; })) BindPixelFunctionLds(context, cb, record.pipeline->Layout());
@@ -5750,8 +5752,9 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     } else if (gpuIndirect) {
         rewritten = recordIndirectArguments(context, commands, recorder, recorded, indirect, scratch, argumentSnapshot, argumentBuffer, argumentOffset, countBarrier);
     }
+    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
     if (meshCompute) {
-        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->Bind(commands, point, layout); }, nullptr, 0);
+        meshOutput = recordMeshCompute(context, commands, *pipeline, state, draw, shaders, *resources, inputs, args != nullptr, *meshArguments, [&](VkPipelineBindPoint point, VkPipelineLayout layout) { resources->BindDrawUse(commands, point, layout, drawUse.get()); }, nullptr, 0);
         argumentBuffer = meshOutput->Handle();
         argumentOffset = 0;
         countBarrier(2);
@@ -5795,8 +5798,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
     pipeline->Begin(recording, *framebuffer, state.renderExtent, state, masked.has_value() ? &*masked : nullptr);
     APS5_LOG_CHARS_OUT_DEBUG("Pipeline Begin OK");
-    const auto drawUse = recorded ? resources->BeginDrawUse(*recorder, true) : nullptr;
-    resources->BindDrawUse(commands, pipeline->Layout(), drawUse.get());
+    resources->BindDrawUse(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), drawUse.get());
     if (pipeline->HeapStages() != 0u) context.bindlessTable->Heap().Bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline->Layout(), pipeline->HeapStages());
     if (pixelLdsSubgroup != 0u) BindPixelFunctionLds(context, commands, pipeline->Layout());
     if (UsesMeshWindow(shaders)) BindMeshWindow(context, commands, pipeline->Layout());

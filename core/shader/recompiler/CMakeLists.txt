@@ -284,6 +284,7 @@ function(add_shader_recompiler target runtimeTarget)
             BuildBarycentricTessellationShaders
             BuildMeshReadbackVertexShader
             MeshRecordBytes
+            MeshRecordLayer
             BuildPreparedShaderKey
             BuildRectListShaders
             BuildTessellationCaptureGeometryShader
