@@ -550,6 +550,8 @@ void ReleasePkeyData(LibreSsl3EvpPkey* key) {
         RSA_free_nid_disambig1_nid_postfix(static_cast<LibreSsl3Rsa*>(key->key));
     } else if (key->type == EcType) {
         EC_KEY_free_nid_postfix(static_cast<EcKey*>(key->key));
+    } else if (key->type == CmacType) {
+        CMAC_CTX_free_nid_postfix(static_cast<LibreSslCmac*>(key->key));
     }
     key->key = nullptr;
 }
