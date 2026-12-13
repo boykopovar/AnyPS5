@@ -18579,7 +18579,14 @@ bool snapshotReadIntoStagingTests(const Device& device, Recorder& recorder) {
         const auto words = keyedWords(kept);
         Require(clearKeys(words) == DccKeys::Uncompressed, "the 0xff keys of the 256 KiB staging snapshot surface do not read uncompressed");
         const auto before = SampledTexturesCleared();
-        static_cast<void>(lookup(words, "uncompressed 256 KiB"));
+        {
+            struct RestoreSnapshotDigest {
+                bool disabled;
+                ~RestoreSnapshotDigest() { RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, disabled); }
+            } restore{RuntimeSwitches::Set(RuntimeSwitch::NoSnapshotDigest)};
+            RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, true);
+            static_cast<void>(lookup(words, "uncompressed 256 KiB"));
+        }
         Require(SampledTexturesCleared() == before && spare(0, 0), "the uncompressed 256 KiB surface was cleared on the GPU or parked its snapshot vector, so it kept no vector for a GPU clear to replace");
         std::memset(kept.data + compareBytes, 0xc0, unit);
         Require(clearKeys(words) == DccKeys::Clear1111, "the 0xc0 keys of the 256 KiB staging snapshot surface do not read a 1111 clear");

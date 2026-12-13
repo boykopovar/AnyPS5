@@ -84,7 +84,7 @@ std::size_t CipherDataBytes(const LibreSslEvpCipher& cipher, const char* functio
 }
 
 const LibreSslEvpCipher& RequireCipher(const LibreSslEvpCipherCtx* ctx, const char* function) {
-    if (!ctx) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(function);
     if (!ctx->cipher) throw std::invalid_argument(std::string(function) + ": no cipher set");
     return *ctx->cipher;
 }
@@ -311,7 +311,7 @@ int DecryptFinal(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl, const
 
 extern "C" {
 void APS5_VABI EVP_CIPHER_CTX_init_nid_postfix(LibreSslEvpCipherCtx* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     LibreSslEvpCipherCtx cleared;
     std::memset(&cleared, 0, sizeof(cleared));
     CopyGuestBytesOutPreservingErrno(ctx, &cleared, sizeof(cleared), __func__);
@@ -322,14 +322,14 @@ LibreSslEvpCipherCtx* APS5_VABI EVP_CIPHER_CTX_new_nid_postfix(void) {
 }
 
 int APS5_VABI EVP_CIPHER_CTX_set_padding_nid_postfix(LibreSslEvpCipherCtx* ctx, int pad) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     const auto flags = LoadField<std::uint64_t>(ctx, FlagsField, __func__);
     StoreField(ctx, FlagsField, pad ? flags & ~CipherFlagNoPadding : flags | CipherFlagNoPadding, __func__);
     return 1;
 }
 
 int APS5_VABI EVP_CIPHER_CTX_cleanup_nid_postfix(LibreSslEvpCipherCtx* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     RequireGuestWritablePreservingErrno(ctx, sizeof(LibreSslEvpCipherCtx), __func__);
     if (LoadField<void*>(ctx, EngineField, __func__)) NotImplementedAt_nid_no_patch("EVP_CIPHER_CTX_cleanup: releasing an ENGINE", __FILE__, __LINE__);
     if (const auto* cipher = LoadField<const LibreSslEvpCipher*>(ctx, CipherField, __func__)) {
@@ -352,7 +352,7 @@ void APS5_VABI EVP_CIPHER_CTX_free_nid_postfix(LibreSslEvpCipherCtx* ctx) {
 }
 
 int APS5_VABI EVP_CIPHER_CTX_ctrl_nid_postfix(LibreSslEvpCipherCtx* ctx, int type, int arg, void* pointer) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     const auto* cipher = LoadField<const LibreSslEvpCipher*>(ctx, CipherField, __func__);
     if (!cipher) {
         LibreSslPutError_nid_no_patch(6, 0xfff, 131);
@@ -370,7 +370,7 @@ int APS5_VABI EVP_CIPHER_CTX_ctrl_nid_postfix(LibreSslEvpCipherCtx* ctx, int typ
 }
 
 int APS5_VABI EVP_CipherInit_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, const LibreSslEvpCipher* cipher, void* engine, const unsigned char* key, const unsigned char* iv, int encrypt) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     RequireGuestWritablePreservingErrno(ctx, sizeof(LibreSslEvpCipherCtx), __func__);
     if (encrypt == -1) {
         encrypt = LoadField<int>(ctx, EncryptField, __func__);
@@ -472,7 +472,7 @@ int APS5_VABI EVP_DecryptUpdate_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned 
 }
 
 int APS5_VABI EVP_CipherUpdate_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl, const unsigned char* in, int inl) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     return LoadField<int>(ctx, EncryptField, __func__) ? EncryptUpdate(ctx, out, outl, in, inl, __func__) : DecryptUpdate(ctx, out, outl, in, inl, __func__);
 }
 
@@ -485,7 +485,7 @@ int APS5_VABI EVP_DecryptFinal_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigne
 }
 
 int APS5_VABI EVP_CipherFinal_ex_nid_postfix(LibreSslEvpCipherCtx* ctx, unsigned char* out, int* outl) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     return LoadField<int>(ctx, EncryptField, __func__) ? EncryptFinal(ctx, out, outl, __func__) : DecryptFinal(ctx, out, outl, __func__);
 }
 
