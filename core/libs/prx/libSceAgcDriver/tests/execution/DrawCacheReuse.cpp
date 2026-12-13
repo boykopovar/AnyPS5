@@ -212,6 +212,10 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
 }
 
 void OversizedEntriesAreNotInserted() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
     Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
     Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
     ColorMemory.fill(std::byte{0});

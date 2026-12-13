@@ -81,6 +81,11 @@ std::uint64_t Driver::DrawCacheBytes() {
     return bytes;
 }
 
+bool Driver::drawCacheIndirect() {
+    static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
+    return indirect;
+}
+
 std::uint64_t Driver::DrawCacheEntryLimit(std::uint64_t budget, const char* configured) {
     if (configured != nullptr && *configured != '\0') return std::strtoull(configured, nullptr, 10);
     static_cast<void>(budget);
@@ -90,11 +95,6 @@ std::uint64_t Driver::DrawCacheEntryLimit(std::uint64_t budget, const char* conf
 std::uint64_t Driver::DrawCacheEntryBytes() {
     static const std::uint64_t bytes = DrawCacheEntryLimit(DrawCacheBytes(), std::getenv("APS5_DRAW_CACHE_ENTRY_BYTES"));
     return bytes;
-}
-
-bool Driver::drawCacheIndirect() {
-    static const bool indirect = std::getenv("APS5_DRAW_CACHE_INDIRECT") != nullptr;
-    return indirect;
 }
 
 bool Driver::drawCachePushWord() {

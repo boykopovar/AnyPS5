@@ -4,7 +4,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
-#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
@@ -331,13 +330,6 @@ void testRegisterFile() {
         threw = true;
     }
     check(threw, "register file read an unset register");
-}
-
-void testDrawCacheEntryLimit() {
-    using AgcDriver::DriverDetail::Driver;
-    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
-    check(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
-    check(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
 }
 
 void testContextAndBases() {
@@ -3595,11 +3587,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();
             std::puts("PM4 CONTEXT_REG_RMW test passed");
-            return 0;
-        }
-        if (argc == 2 && std::string_view(argv[1]) == "draw-cache-entry-limit") {
-            testDrawCacheEntryLimit();
-            std::puts("PM4 draw cache entry limit test passed");
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "rewind-call") {
