@@ -189,6 +189,22 @@ int main() {
     Require(LibcDetail::FindQuadScanDirective("%m[%q]%d") == nullptr);
     Require(LibcDetail::FindQuadScanDirective("%dq") == nullptr);
 
+    const char* const incompleteLengthQuad = "%l%qd";
+    Require(LibcDetail::FindQuadScanDirective(incompleteLengthQuad) == incompleteLengthQuad + 2);
+    const char* const incompleteWidthQuad = "%10%qd";
+    Require(LibcDetail::FindQuadScanDirective(incompleteWidthQuad) == incompleteWidthQuad + 3);
+    const char* const incompleteSuppressQuad = "%*%qd";
+    Require(LibcDetail::FindQuadScanDirective(incompleteSuppressQuad) == incompleteSuppressQuad + 2);
+    const char* const incompletePosQuad = "%1$%qd";
+    Require(LibcDetail::FindQuadScanDirective(incompletePosQuad) == incompletePosQuad + 3);
+    const char* const widthGroupQuad = "%10'qd";
+    Require(LibcDetail::FindQuadScanDirective(widthGroupQuad) == widthGroupQuad);
+    const char* const widthSuppressQuad = "%10*qd";
+    Require(LibcDetail::FindQuadScanDirective(widthSuppressQuad) == widthSuppressQuad);
+    Require(LibcDetail::FindQuadScanDirective("%lm[%q]%d") == nullptr);
+    const char* const trailingMScanSetThenQuad = "%lm[%q]%qd";
+    Require(LibcDetail::FindQuadScanDirective(trailingMScanSetThenQuad) == trailingMScanSetThenQuad + 7);
+
     std::int64_t quadOut = 0x1122334455667788LL;
     Require(sscanf_nid_postfix("42", "%1$qd", &quadOut) == 0);
     Require(quadOut == 0x1122334455667788LL);
