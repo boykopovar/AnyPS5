@@ -318,6 +318,7 @@ auto CurrentFlushHook() -> void (*)(std::uint64_t address, std::size_t bytes);
 void SetReadGuard(void (*guard)(std::uint64_t address, std::size_t bytes));
 void GuardRead(std::uint64_t address, std::size_t bytes);
 void FlushGpuWrites(std::uint64_t address, std::size_t bytes);
+void RetireFlushHook();
 void PrepareHostWrite(std::uintptr_t address, std::size_t bytes);
 bool StopHostWrites(std::uint32_t boundMs);
 std::uint64_t LockedHostWrites();
