@@ -5233,39 +5233,110 @@ static void CheckAsinfAtanfEnvironment() {
     const unsigned saved = _mm_getcsr();
     constexpr unsigned inexact = _MM_EXCEPT_INEXACT;
     constexpr unsigned denormal = _MM_EXCEPT_DENORM;
+    constexpr unsigned underflow = _MM_EXCEPT_UNDERFLOW;
     constexpr struct {
         unsigned magnitude;
         unsigned result;
-        unsigned flags;
+        unsigned asinfFlags;
+        unsigned atanfFlags;
     } cases[] = {
-        {0, 0, 0},
-        {1, 1, denormal | inexact},
-        {0x007fffff, 0x007fffff, denormal | inexact},
-        {0x00800000, 0x00800000, inexact},
-        {0x397fffff, 0x397fffff, inexact},
+        {0, 0, 0, inexact},
+        {1, 1, denormal | inexact, denormal | underflow | inexact},
+        {0x007fffff, 0x007fffff, denormal | inexact, denormal | underflow | inexact},
+        {0x00800000, 0x00800000, inexact, underflow | inexact},
+        {0x397fffff, 0x397fffff, inexact, inexact},
     };
     for (const auto& item : cases) {
         for (unsigned sign : {0u, 0x80000000u}) {
             for (unsigned rounding : {0u, 0x2000u, 0x4000u, 0x6000u}) {
                 for (unsigned mode : {0u, 0x40u, 0x8000u, 0x8040u}) {
                     const unsigned control = 0x1f80u | _MM_EXCEPT_DIV_ZERO | rounding | mode;
-                    const unsigned raised = (mode & 0x40u) && (item.flags & denormal) ? 0u : item.flags;
+                    const bool flushed = (mode & 0x40u) && item.magnitude != 0 && item.magnitude < 0x00800000u;
+                    const unsigned asinfFlags = flushed ? 0u : item.asinfFlags;
+                    unsigned atanfFlags = flushed ? inexact : item.atanfFlags;
+                    if (item.magnitude == 0x00800000u && rounding == _MM_ROUND_UP && mode == 0) {
+                        atanfFlags |= denormal;
+                    }
                     *__error_nid_postfix() = 1234;
                     _mm_setcsr(control);
                     const float asinfResult = asinf_nid_postfix(std::bit_cast<float>(item.magnitude | sign));
                     const unsigned asinfStatus = _mm_getcsr();
                     Require(std::bit_cast<std::uint32_t>(asinfResult) == (item.result | sign));
-                    Require(asinfStatus == (control | raised) && *__error_nid_postfix() == 1234);
+                    Require(asinfStatus == (control | asinfFlags) && *__error_nid_postfix() == 1234);
 
                     *__error_nid_postfix() = 1234;
                     _mm_setcsr(control);
                     const float atanfResult = atanf_nid_postfix(std::bit_cast<float>(item.magnitude | sign));
                     const unsigned atanfStatus = _mm_getcsr();
                     Require(std::bit_cast<std::uint32_t>(atanfResult) == (item.result | sign));
-                    Require(atanfStatus == (control | raised) && *__error_nid_postfix() == 1234);
+                    Require(atanfStatus == (control | atanfFlags) && *__error_nid_postfix() == 1234);
                 }
             }
         }
+    }
+    _mm_setcsr(saved);
+}
+
+static void CheckFloatAtanEnvironment() {
+    const unsigned saved = _mm_getcsr();
+    constexpr unsigned inexact = _MM_EXCEPT_INEXACT;
+    constexpr unsigned denormal = _MM_EXCEPT_DENORM;
+    constexpr unsigned underflow = _MM_EXCEPT_UNDERFLOW;
+    constexpr unsigned overflow = _MM_EXCEPT_OVERFLOW;
+    constexpr unsigned invalid = _MM_EXCEPT_INVALID;
+    constexpr struct {
+        unsigned input;
+        unsigned mode;
+        unsigned result;
+        unsigned flags;
+    } unary[] = {
+        {0x0f000000, 0, 0x0f000000, underflow | inexact},
+        {0x3f01f9b2, _MM_ROUND_UP, 0x3ef089d6, inexact},
+        {0x3f033642, _MM_ROUND_DOWN, 0x3ef28037, inexact},
+        {0x3f3db3be, _MM_ROUND_UP, 0x3f234261, inexact},
+        {0xcc800000, _MM_ROUND_DOWN, 0xbfc90fda, inexact},
+        {0x7f7fffff, 0, 0x3fc90fdb, denormal | overflow | underflow | inexact},
+        {0x7fc00000, 0, 0x7fc00000, 0},
+    };
+    for (const auto& item : unary) {
+        const unsigned control = 0x1f80u | _MM_EXCEPT_DIV_ZERO | item.mode;
+        *__error_nid_postfix() = 1234;
+        _mm_setcsr(control);
+        const float result = atanf_nid_postfix(std::bit_cast<float>(item.input));
+        const unsigned status = _mm_getcsr();
+        Require(std::bit_cast<unsigned>(result) == item.result);
+        Require(status == (control | item.flags) && *__error_nid_postfix() == 1234);
+    }
+    constexpr struct {
+        unsigned y;
+        unsigned x;
+        unsigned mode;
+        unsigned result;
+        unsigned flags;
+    } binary[] = {
+        {0x3f800000, 0xbf000000, _MM_ROUND_DOWN, 0x40023455, inexact},
+        {0x3f800000, 0xbf000000, _MM_ROUND_UP, 0x40023454, inexact},
+        {0x0f000000, 0xbf800000, 0, 0x40490fdb, underflow | inexact},
+        {0x3f800000, 0xff7fffff, 0, 0x40490fdb, denormal | underflow | inexact},
+        {0x7f7fffff, 0x7f7fffff, 0, 0x3f490fdb, overflow | inexact},
+        {0x80000000, 0x80000000, _MM_ROUND_DOWN, 0xc0490fdb, inexact},
+        {0xbf800000, 0, _MM_ROUND_UP, 0xbfc90fdc, inexact},
+        {0xff800000, 0xff800000, _MM_ROUND_UP, 0xc016cbe6, inexact},
+        {0x7f800000, 0xff800000, 0, 0x4016cbe4, inexact},
+        {0x7fc00000, 0x7f800001, 0, 0x7fc00000, invalid | inexact},
+        {0, 1, 0x40, 0, invalid | inexact},
+        {1, 0x80000001, 0x40, 0x7fc00000, invalid | inexact},
+        {0x00800000, 1, 0x40, 0x3fc90fdb, _MM_EXCEPT_DIV_ZERO | inexact},
+        {0x7f800000, 1, 0x8000, 0x3fc90fdb, denormal | underflow | inexact},
+    };
+    for (const auto& item : binary) {
+        const unsigned control = 0x1f80u | item.mode;
+        *__error_nid_postfix() = 1234;
+        _mm_setcsr(control);
+        const float result = atan2f_nid_postfix(std::bit_cast<float>(item.y), std::bit_cast<float>(item.x));
+        const unsigned status = _mm_getcsr();
+        Require(std::bit_cast<unsigned>(result) == item.result);
+        Require(status == (control | item.flags) && *__error_nid_postfix() == 1234);
     }
     _mm_setcsr(saved);
 }
@@ -6078,6 +6149,7 @@ int main() {
     CheckAsinl();
     CheckTanhfConsoleBits();
     CheckTanhfEnvironment();
+    CheckFloatAtanEnvironment();
     CheckAsinfAtanfEnvironment();
     CheckExpm1fConsoleBits();
     Require(scalbn_nid_postfix(0.75, -2) == 0.1875);
