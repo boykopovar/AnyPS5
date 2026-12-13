@@ -607,6 +607,7 @@ $("convert").onclick = async () => {
   }
   const currentWorker = worker;
   const count = selectedInputs.length;
+  const restoreFocus = document.activeElement === $("convert");
   let preparingOutput = true;
   const status = $("status");
   status.hidden = true;
@@ -650,19 +651,18 @@ $("convert").onclick = async () => {
     $("error").hidden = true;
     currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
   } catch (error) {
-    if (currentWorker === worker && preparingOutput && error.name !== "AbortError") {
-      await fail(error, { keepInspection: true });
-      return;
-    }
     if (currentWorker !== worker) return;
-    if (error.name === "AbortError") {
+    if (preparingOutput && error.name !== "AbortError") {
+      await fail(error, { keepInspection: true });
+    } else if (error.name === "AbortError") {
       progressState = null;
       $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
       lock(false);
       update();
-    } else await fail(error);
+    } else return fail(error);
+    if (currentWorker === worker && restoreFocus && document.activeElement === document.body) $("convert").focus();
   }
 };
 $("theme").onclick = () => {
