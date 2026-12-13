@@ -21,7 +21,10 @@ constexpr std::chrono::nanoseconds ReportInterval{1'000'000'000LL * SamplesBytes
 constexpr std::chrono::milliseconds RumbleSettle{100};
 
 inline std::chrono::steady_clock::time_point NextReport(std::chrono::steady_clock::time_point previous, std::chrono::steady_clock::time_point now) {
-    return std::max(previous + ReportInterval, now);
+    const auto maxTime = (std::chrono::steady_clock::time_point::max)();
+    const auto limit = maxTime - ReportInterval;
+    const auto scheduled = previous >= limit ? maxTime : previous + ReportInterval;
+    return (std::max)(scheduled, now);
 }
 
 constexpr std::array<std::uint32_t, 256> CrcTable = [] {
