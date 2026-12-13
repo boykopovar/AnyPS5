@@ -62,12 +62,20 @@ int main() {
     Require(info.user_id == -1, "info user_id mismatch");
 
     char preBuf[64]{};
+    const auto* invalidIntentData = reinterpret_cast<const NpGameIntentData*>(std::uintptr_t{0x10});
     const auto* invalidKey = reinterpret_cast<const char*>(std::uintptr_t{0x10});
     auto* invalidOutput = reinterpret_cast<char*>(std::uintptr_t{0x10});
     Require(sceNpGameIntentGetPropertyValueString(nullptr, "key", preBuf, sizeof(preBuf)) == kNotInitialized,
             "uninitialized get property string with null data must report not-initialized");
     Require(sceNpGameIntentGetPropertyValueString(&info.intent_data, "key", preBuf, sizeof(preBuf)) == kNotInitialized,
             "uninitialized get property string with valid data must report not-initialized");
+    char preCanaryBuf[64]{};
+    std::memset(preCanaryBuf, 'X', sizeof(preCanaryBuf));
+    errno = EINTR;
+    Require(sceNpGameIntentGetPropertyValueString(invalidIntentData, "key", preCanaryBuf, sizeof(preCanaryBuf)) == kNotInitialized,
+            "uninitialized get property string with unmapped data must report not-initialized");
+    Require(errno == EINTR, "uninitialized get property string with unmapped data changed host errno");
+    Require(preCanaryBuf[0] == 'X', "uninitialized get property string with unmapped data modified output");
     Require(sceNpGameIntentGetPropertyValueString(&info.intent_data, invalidKey, invalidOutput, 1) == kNotInitialized,
             "uninitialized get property string must not read or write guest addresses");
     Require(sceNpGameIntentReceiveIntent(nullptr) == kNotInitialized,
@@ -128,6 +136,11 @@ int main() {
             "empty key canary call did not fail");
     Require(canaryBuf[0] == 'X', "buffer was modified on empty key error");
 
+    errno = EINTR;
+    Require(sceNpGameIntentGetPropertyValueString(invalidIntentData, "key", canaryBuf, sizeof(canaryBuf)) == kInvalidArgument,
+            "unreadable non-null intent data must report invalid argument");
+    Require(errno == EINTR, "unreadable intent data changed host errno");
+    Require(canaryBuf[0] == 'X', "unreadable intent data modified output");
     errno = EINTR;
     Require(sceNpGameIntentGetPropertyValueString(&info.intent_data, invalidKey, canaryBuf, sizeof(canaryBuf)) == kInvalidArgument,
             "unreadable non-null key must report invalid argument");

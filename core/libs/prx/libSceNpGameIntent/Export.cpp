@@ -75,6 +75,11 @@ int APS5_VABI sceNpGameIntentGetPropertyValueString(const NpGameIntentData* inte
 		return NpGameIntentErrorInvalidArgument;
 	}
 
+	char firstIntentByte{};
+	if (!ReadGuestBytePreservingErrno_nid_no_patch(reinterpret_cast<const char*>(intentData), firstIntentByte)) {
+		return NpGameIntentErrorInvalidArgument;
+	}
+
 	const int savedErrno = errno;
 	char firstKeyByte{};
 	const bool keyReadable = GuestCopyIn_nid_no_patch(&firstKeyByte, key, 1);
