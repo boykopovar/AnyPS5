@@ -252,6 +252,18 @@ int main() {
     Require(CallVdprintf(-1, "test") == -1);
     Require(*__error_nid_postfix() == 9);
 
+    *__error_nid_postfix() = 55;
+    Require(dprintf_nid_postfix(-1, "") == 0);
+    Require(*__error_nid_postfix() == 55);
+
+    *__error_nid_postfix() = 55;
+    Require(CallVdprintf(-1, "%s", "") == 0);
+    Require(*__error_nid_postfix() == 55);
+
+    *__error_nid_postfix() = 0;
+    Require(dprintf_nid_postfix(-1, nullptr) == -1);
+    Require(*__error_nid_postfix() == 22);
+
     *__error_nid_postfix() = 0;
     Require(dprintf_nid_postfix(1, nullptr) == -1);
     Require(*__error_nid_postfix() == 22);
@@ -498,7 +510,7 @@ int main() {
     Require(CallVdprintf(pipeFds[1], "full %s %d", "valist", 999) == -1);
     Require(*__error_nid_postfix() == 35);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     const auto pageSize = ::sysconf(_SC_PAGESIZE);
     Require(pageSize > 0);
     const auto pageBytes = static_cast<std::size_t>(pageSize);

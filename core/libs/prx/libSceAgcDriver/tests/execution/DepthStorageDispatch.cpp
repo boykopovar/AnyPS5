@@ -2,6 +2,7 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #ifdef _WIN32
@@ -42,6 +43,7 @@ constexpr std::uint32_t Format16Uint = 11;
 constexpr std::uint32_t Format16Sint = 12;
 constexpr std::uint32_t Format16Sfloat = 13;
 constexpr std::uint32_t Format8_8Unorm = 14;
+constexpr std::uint32_t Format32Uint = 20;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8_8Srgb = 129;
 constexpr std::uint32_t Type2D = 9;
@@ -73,6 +75,7 @@ constexpr std::size_t RetiredAliasSnormOffset = 27u << 16u;
 constexpr std::size_t RetiredAliasRg8Offset = 28u << 16u;
 constexpr std::size_t Raw16UsageViewOffset = 29u << 16u;
 constexpr std::size_t Raw16UsageCubeOffset = 32u << 16u;
+constexpr std::size_t FloatPlaneViewOffset = 36u << 16u;
 constexpr std::uint32_t ArrayLayers = 3;
 
 struct FormatFilter {
@@ -459,6 +462,29 @@ void SampledCopyCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, st
     RunPlane(device, load, LoadLayerCode, output, std::bit_cast<std::uint32_t>(0.5f), "first layer of the unchanged depth plane copy");
     RunPlane(device, raise, ScaleDepthCode, output, std::bit_cast<std::uint32_t>(0.5f), "depth dispatch between two plane copies");
     RunPlane(device, load, LoadLayerCode, output, std::bit_cast<std::uint32_t>(0.75f), "first layer of the depth plane copy after the dispatch stored to the plane");
+}
+
+void D16StorageEqualityCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, std::uint8_t* block) {
+    constexpr auto scale = std::bit_cast<float>(0x37800080u);
+    constexpr std::array<std::uint16_t, 7> codes{128u, 129u, 383u, 638u, 894u, 32768u, 65535u};
+    constexpr std::size_t offset = 40u << 16u;
+    auto* texels = block + offset;
+    const Surface surface{reinterpret_cast<std::uintptr_t>(texels), 0, 0, false, VK_FORMAT_D16_UNORM_S8_UINT};
+    Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}) == Covered, "D16S8 initial draw did not cover");
+    const auto texture = TextureDescriptor(texels, Format16Unorm, Type2D, TileZ64KBX);
+    std::vector<std::uint32_t> userData(16, 0u);
+    std::copy(texture.begin(), texture.end(), userData.begin() + 4);
+    for (const auto code : codes) {
+        const float depth = static_cast<float>(code) * scale;
+        alignas(256) const std::array<std::uint32_t, 8> storeConstantRow{
+            0x7e2802ffu, std::bit_cast<std::uint32_t>(depth), 0x7e3c0300u, 0x7e3e0280u, 0xf0201108u, 0x0001141eu, 0xbf810000u, 0xbf810000u,
+        };
+        const auto store = Compile(device, storeConstantRow, userData);
+        device.Dispatch(store, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(storeConstantRow.data()));
+        device.WaitIdle();
+        Require(Draw(device, shaders, surface, {.depthCompare = VK_COMPARE_OP_EQUAL, .minDepth = depth, .maxDepth = depth}) == Threads,
+            "D16S8 storage write followed by EQUAL at depth code " + std::to_string(code));
+    }
 }
 
 void AliasStorageColorControl(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
@@ -850,6 +876,44 @@ void Raw16DepthUsageQueryCase(AgcDriver::VulkanDevice& device, std::uint8_t* blo
     }
 }
 
+void FloatPlaneOtherFormatCase(AgcDriver::VulkanDevice& device, const Shaders& shaders, std::uint8_t* block) {
+    const auto context = device.graphicsContext();
+    if (!AgcDriver::Graphics::StorageFormatAvailable(context, Format32Uint)) return;
+    auto* texels = block + FloatPlaneViewOffset;
+    const auto address = reinterpret_cast<std::uintptr_t>(texels);
+    const std::span<std::uint32_t> output(reinterpret_cast<std::uint32_t*>(block + OutputOffset), Threads);
+    constexpr std::uint32_t sentinel = 0x12345678u;
+    std::vector<std::uint32_t> initial(static_cast<std::size_t>(Width) * Height, sentinel);
+    const auto bytes = initial.size() * sizeof(std::uint32_t);
+    std::memcpy(texels, initial.data(), bytes);
+    AgcDriver::GuestMemory::CollectWrites(address, bytes);
+    const Surface surface{address, 0, 0, false, VK_FORMAT_D32_SFLOAT};
+    Require(Draw(device, shaders, surface, {.depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS}) == Covered, "the 32-bit depth producer did not cover the surface");
+    Require(AgcDriver::Graphics::DepthSurfaceAt(address), "the 32-bit depth plane has no resident depth surface");
+    const bool imported = context.hostImportAlignment != 0u && AgcDriver::Graphics::HostImportFor(context, address, bytes) != nullptr && AgcDriver::Graphics::HostImportCovers(context, address, bytes);
+    const auto words = TextureDescriptor(texels, Format32Uint, Type2DArray);
+    Require(AgcDriver::Graphics::DepthSurfaceTexture(context, words, AgcDriver::Graphics::DecodeTextureResource(words), {}) == nullptr, "the 32-bit depth surface served a view of another format itself");
+    std::vector<std::uint32_t> loadData(16, 0u);
+    const auto buffer = BufferDescriptor(output.data(), static_cast<std::uint32_t>(output.size_bytes()));
+    std::copy(buffer.begin(), buffer.end(), loadData.begin());
+    std::copy(words.begin(), words.end(), loadData.begin() + 4);
+    loadData[12] = 0u;
+    loadData[14] = std::bit_cast<std::uint32_t>(1.0f / 128.0f);
+    const auto load = Compile(device, LoadLayerCode, loadData);
+    for (const char* pass : {"first", "second"}) {
+        std::fill(output.begin(), output.end(), 0xdeadbeefu);
+        device.Dispatch(load, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(LoadLayerCode.data()));
+        device.WaitIdle();
+        for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+            Require(output[lane] == sentinel, std::string("the ") + pass + " dispatch sampling a 32-bit depth plane as R32_UINT read " + std::to_string(output[lane]) + " at texel " + std::to_string(lane) + ", expected the guest memory value");
+        }
+        if (!imported) continue;
+        const auto texture = AgcDriver::Graphics::CachedSampledTexture(context, words);
+        Require(texture != nullptr && texture->ViewsStorageImage(), std::string("the ") + pass + " dispatch sampling a host-imported 32-bit depth plane as R32_UINT was served a CPU snapshot, not a view of the storage image");
+    }
+    Require(texels[0] == 0x78u && texels[3] == 0x12u, "sampling a 32-bit depth plane as R32_UINT changed guest memory");
+}
+
 void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
     using namespace AgcDriver::Graphics;
     const auto base = device.graphicsContext();
@@ -936,6 +1000,7 @@ int main() {
         AliasStorageColorControl(*device, block.Data());
         AliasStorageSampledControl(*device, shaders, block.Data());
         AliasStorageWriteCase(*device, shaders, block.Data());
+        D16StorageEqualityCase(*device, shaders, block.Data());
         TwoViewsCase(*device, block.Data());
         SampledCopyCase(*device, shaders, block.Data());
         ForcedHostDepthCase(*device, block.Data(), ForcedD24Offset, VK_FORMAT_D24_UNORM_S8_UINT);
@@ -944,6 +1009,7 @@ int main() {
         ForcedRefusalCase(*device, block.Data());
         RetiredRaw16AliasSampledAsUnormCase(*device, shaders, block.Data());
         Raw16DepthUsageQueryCase(*device, block.Data());
+        FloatPlaneOtherFormatCase(*device, shaders, block.Data());
         RefusedTypedFormatListCase(*device, block.Data());
         std::puts("depth storage dispatch tests passed");
         return 0;

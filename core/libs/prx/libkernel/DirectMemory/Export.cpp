@@ -474,8 +474,13 @@ int32_t APS5_VABI sceKernelMapNamedFlexibleMemoryInternal(void** addr_in_out, si
 
 int APS5_VABI sceKernelMprotect(const void* addr, size_t len, int prot) {
  constexpr int DefinedProtection = 0x3F7;
+ constexpr uintptr_t lastPage = UINTPTR_MAX - (PS5_PAGE_SIZE - 1);
  if (len == 0) return 0;
- return DoMprotect(addr, len, prot & DefinedProtection, false);
+ const auto first = reinterpret_cast<uintptr_t>(addr);
+ if (first > lastPage || len > lastPage - first) return SCE_KERNEL_ERROR_EINVAL;
+ const auto start = std::max<uintptr_t>(first, PS5_PAGE_SIZE);
+ if (start >= first + len) return 0;
+ return DoMprotect(reinterpret_cast<const void*>(start), first + len - start, prot & DefinedProtection, false);
 }
 
 int APS5_VABI sceKernelMunmap(uint64_t vaddr, size_t len) {
@@ -530,8 +535,9 @@ int APS5_VABI sceKernelReleaseDirectMemory(int64_t start, size_t len) {
 int APS5_VABI sceKernelReserveVirtualRange(void** addr, size_t len, int flags, size_t alignment) {
  void* hint = nullptr;
  if (const int error = ReadMapSlot(addr, hint)) return error;
- const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment);
- if (result != 0) return result;
+ bool refinedReservation = false;
+ const int result = DoReserveVirtual(addr ? &hint : nullptr, len, flags, alignment, &refinedReservation);
+ if (result != 0 || refinedReservation) return result;
  _releaseFlexible(reinterpret_cast<uintptr_t>(hint), len);
  return WriteMapSlot(addr, hint);
 }

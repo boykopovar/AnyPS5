@@ -230,7 +230,7 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access) {
+std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace) {
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
@@ -239,7 +239,11 @@ void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, 
     chunk.address = address;
     chunk.bytes = bytes;
     std::lock_guard lock(mutex);
+    if (replace >= 0) memory.seekp(replace);
+    const std::streamoff offset = memory.tellp();
     writeChunk(chunk, {});
+    if (replace >= 0) memory.seekp(0, std::ios::end);
+    return offset;
 }
 
 std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {
@@ -317,10 +321,18 @@ void FrameCaptureWriter::Finish(std::string_view header) {
     requireCapture(calls.good() && memory.good(), "cannot flush the capture files in " + directory.string());
     calls.close();
     memory.close();
-    std::ofstream file(directory / HeaderName, std::ios::binary | std::ios::trunc);
-    file.write(header.data(), static_cast<std::streamsize>(header.size()));
-    file.flush();
-    requireCapture(file.good(), "cannot write " + (directory / HeaderName).string());
+    const auto published = directory / HeaderName;
+    auto partial = published;
+    partial += ".partial";
+    {
+        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
+        file.write(header.data(), static_cast<std::streamsize>(header.size()));
+        file.flush();
+        requireCapture(file.good(), "cannot write " + partial.string());
+    }
+    std::error_code error;
+    std::filesystem::rename(partial, published, error);
+    requireCapture(!error, "cannot publish " + published.string() + ": " + error.message());
 }
 
 std::uint64_t FrameCaptureWriter::RawBytes() const {

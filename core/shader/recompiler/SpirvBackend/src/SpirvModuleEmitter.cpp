@@ -218,18 +218,19 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
         if (workgroup == nullptr) {
             throw std::runtime_error("workgroup input info is missing for a local/global invocation builtin");
         }
+        const auto guestSize = std::max(workgroup->threadsNum[component], 1u);
+        if (kind == StageInputKind::GlobalInvocationId) {
+            const auto group = EmitBuiltinU32(state, StageInputKind::WorkgroupId, component);
+            if (guestSize == 1u) return group;
+            const auto base = EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, guestSize));
+            return EmitAddU32(state, base, EmitBuiltinU32(state, StageInputKind::LocalInvocationId, component));
+        }
         std::uint32_t divisor = 1u;
         for (std::uint32_t axis = 0; axis < component; axis++) {
             divisor *= std::max(workgroup->threadsNum[axis], 1u);
         }
-        const auto size = std::max(workgroup->threadsNum[component], 1u);
         const auto divided = EmitBinaryU32(state, spv::OpUDiv, EmitLocalInvocationIndex(state), ConstantU32(state, divisor));
-        const auto local = EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, size));
-        if (kind == StageInputKind::LocalInvocationId) {
-            return local;
-        }
-        const auto group = EmitBuiltinU32(state, StageInputKind::WorkgroupId, component);
-        return EmitBinaryU32(state, spv::OpIAdd, local, EmitBinaryU32(state, spv::OpIMul, group, ConstantU32(state, size)));
+        return EmitBinaryU32(state, spv::OpUMod, divided, ConstantU32(state, guestSize));
     }
     if (state.splitState && (kind == StageInputKind::WorkgroupId || kind == StageInputKind::GlobalInvocationId)) {
         const auto counts = [&](std::uint32_t axis) { return LoadSplitStateWord(state, ConstantU32(state, SplitStateGroupCountDword + axis)); };
@@ -244,8 +245,9 @@ std::uint32_t EmitBuiltinU32(SpirvEmitterState& state, StageInputKind kind, std:
     }
     if (StageOf(state) == IrShaderStage::Compute && (kind == StageInputKind::WorkgroupId || kind == StageInputKind::GlobalInvocationId)) {
         const auto offset = state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::WorkgroupOffsetBase + component, 0u);
-        const auto value = EmitInputComponentU32(state, kind, component);
+        auto value = EmitInputComponentU32(state, kind, component);
         if (kind == StageInputKind::WorkgroupId) {
+            if (state.splitWaves > 1u && component == 0u) value = EmitBinaryU32(state, spv::OpUDiv, value, ConstantU32(state, state.splitWaves));
             return EmitBinaryU32(state, spv::OpIAdd, value, offset);
         }
         const auto local = WorkgroupLocalSize(state, *ShaderWorkgroupInput(state));
@@ -2010,7 +2012,7 @@ void EmitProgram(SpirvEmitterState& state) {
     DefineBindlessFunctions(state);
     DefineDot2F32F16Function(state);
     DefineIntegerFloat64Functions(state);
-    DefineReciprocalCorrectionFunction(state);
+    DefineTranscendentalFunctions(state);
     for (const IrBlock* block : program.BlockOrder()) {
         const bool needsScratch = std::any_of(block->Instructions().begin(), block->Instructions().end(), [](const IrValue* inst) {
             return inst->Opcode() == IrOpcode::SwizzleU32;
@@ -2427,9 +2429,11 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
     if (exp.kind == ExportTargetKind::Null || exp.en == 0u) {
         return;
     }
+    const bool pixelMrt = state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt;
+    const auto merges = pixelMrt ? std::span<const TargetMerge>(PixelInfo(state).merges) : std::span<const TargetMerge>{};
+    const auto merge = std::ranges::find(merges, exp.index, &TargetMerge::target);
     const bool readsHelperLanes = state.requirements.neighbourLaneReads || state.requirements.offsetBarycentricReads;
-    const bool preserveInactive = state.program.Resources().stage == IrShaderStage::Pixel && exp.kind == ExportTargetKind::Mrt && readsHelperLanes &&
-        std::ranges::none_of(PixelInfo(state).merges, [&](const auto& merge) { return merge.target == exp.index; });
+    const bool preserveInactive = pixelMrt && readsHelperLanes && merge == merges.end();
     const auto store = [&]() {
         const auto data = ctx.Arg(inst, 0);
         if (exp.kind == ExportTargetKind::Primitive) {
@@ -2476,7 +2480,7 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
             return;
         }
         const auto variable = state.program.Resources().stage == IrShaderStage::Mesh ? 0u : OutputVariableForExport(state, exp);
-        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u) {
+        if (state.program.Resources().stage != IrShaderStage::Mesh && variable == 0u && merge == merges.end()) {
             return;
         }
         const bool uintOutput = MrtOutputMode(state, exp) == 7u;
@@ -2507,10 +2511,10 @@ void EmitSetAttribute(SpirvValueEmitContext& ctx, const IrValue& inst) {
                 }
             }
             const auto mode = MrtOutputMode(state, exp);
-            const auto& merges = PixelInfo(state).merges;
-            if (const auto merge = std::ranges::find(merges, exp.index, &TargetMerge::target); merge != merges.end()) {
+            if (merge != merges.end()) {
                 if (uintOutput || mode == 5u || mode == 6u) FailEmit(std::string(merge->blend.enabled ? "blending into an unclamped normalized color target" : "a partial write of a packed color target") + " cannot take an integer or 16-bit normalized export");
                 MergeColorTarget(state, static_cast<std::size_t>(merge - merges.begin()), value);
+                return;
             }
             if (!uintOutput && mode != 5u && mode != 6u) value = SelectExportPacking(state, exp.index, value, mode);
         }
