@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/HostEntropy.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
@@ -116,6 +117,13 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode) {
 static int GetCharacter(FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
+    if (stream && stream->IsRandomDevice()) {
+        stream->Orientation(-1);
+        unsigned char byte = 0;
+        HostEntropy_nid_no_patch(&byte, 1);
+        stream->SyncStatus();
+        return byte;
+    }
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     const int previousError = errno;
@@ -137,6 +145,7 @@ std::int32_t APS5_VABI fgetwc_nid_postfix(FileStream* stream) {
     }
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Valid()) { errno = 9; return -1; }
+    static_cast<void>(GetNativeStream(stream));
     stream->Orientation(1);
     if (const char16_t low = stream->TakeLowSurrogate(); low != 0) return low;
     stream->NoteWideRead();
@@ -224,6 +233,13 @@ std::int32_t APS5_VABI ungetwc_nid_postfix(std::int32_t value, FileStream* strea
 int APS5_VABI getc_nid_postfix(FileStream* stream) { return fgetc_nid_postfix(stream); }
 int APS5_VABI getc_unlocked_nid_postfix(FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
+    if (stream && stream->IsRandomDevice()) {
+        stream->Orientation(-1);
+        unsigned char byte = 0;
+        HostEntropy_nid_no_patch(&byte, 1);
+        stream->SyncUnlockedStatus();
+        return byte;
+    }
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     const int previousError = errno;
@@ -248,6 +264,7 @@ char* APS5_VABI gets_nid_postfix(char* buffer) {
     auto* stream = __stdinp_nid_postfix;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return nullptr; }
+    static_cast<void>(GetNativeStream(stream));
     flockfile_nid_postfix(stream);
 
     struct Unlock {
@@ -277,6 +294,7 @@ std::int64_t APS5_VABI getdelim_nid_postfix(char** lineptr, std::size_t* n, int 
     if (capacity == 0) buffer = nullptr;
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) { errno = 9; return -1; }
+    static_cast<void>(GetNativeStream(stream));
     flockfile_nid_postfix(stream);
 
     struct Unlock {
@@ -355,7 +373,7 @@ int APS5_VABI getchar_unlocked_nid_postfix() { return getc_unlocked_nid_postfix(
 int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) return -1;
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     stream->Orientation(-1);
     if (!stream->SwitchToWriting()) return -1;
     const bool writable = stream->OpenForWriting();
@@ -371,7 +389,7 @@ int APS5_VABI fputc_nid_postfix(int value, FileStream* stream) {
 int APS5_VABI putc_nid_postfix(int value, FileStream* stream) { return fputc_nid_postfix(value, stream); }
 int APS5_VABI putc_unlocked_nid_postfix(int value, FileStream* stream) {
     if (stream && !stream->IsOpen()) { errno = 9; return -1; }
-    auto* native = GetNativeStream(stream);
+    auto* native = GetStreamHandle(stream);
     if (!stream->SwitchToWritingUnlocked()) return -1;
     const bool writable = stream->OpenForWriting();
     const int previousError = errno;
