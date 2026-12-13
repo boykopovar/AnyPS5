@@ -184,11 +184,6 @@ int APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sc
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZN3rtc15CurrentThreadIdEv_nid_postfix(void) {
     return scePthreadGetthreadid();
 }
