@@ -6,8 +6,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <string_view>
 
 namespace {
@@ -16,6 +18,17 @@ void Require(bool condition, std::source_location location = std::source_locatio
     if (condition) return;
     std::fprintf(stderr, "libwebrtc string parser check failed at line %u\n", location.line());
     std::abort();
+}
+
+template<class Function>
+void RequireGuestFault(Function function, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        function();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted, location);
 }
 
 WebRtcOptionalInt64 Signed(std::string_view text, int base) {
@@ -90,9 +103,21 @@ void TestParseFloatingPoint() {
 
 }
 
+void TestUnreadableView() {
+    constexpr std::size_t huge = std::numeric_limits<std::size_t>::max();
+    RequireGuestFault([&] {
+        _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(nullptr, huge, 10);
+    });
+    RequireGuestFault([&] {
+        _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(
+            "1", huge);
+    });
+}
+
 int main() {
     TestParseSigned();
     TestParseFloatingPoint();
+    TestUnreadableView();
     std::puts("libwebrtc string parser tests passed");
     return 0;
 }

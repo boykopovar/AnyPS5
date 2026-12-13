@@ -51,6 +51,7 @@
 namespace {
 
 std::string GuestStringView(const char* data, std::size_t size, const char* function) {
+    if (!GuestReadable_nid_no_patch(data, size)) GuestFault_nid_no_patch(function);
     std::string text(size, '\0');
     if (size != 0 && !GuestCopyIn_nid_no_patch(text.data(), data, size)) GuestFault_nid_no_patch(function);
     return text;
