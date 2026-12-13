@@ -46,7 +46,7 @@ const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs)
 
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables)
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables, const bool preserveExecutablePreinit)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -58,6 +58,7 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , functionSymbolRoots(functionSymbolRoots)
     , lazyBinding(lazyBinding)
     , knownDataTables(std::move(dataTables))
+    , preserveExecutablePreinit(preserveExecutablePreinit)
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -194,6 +195,8 @@ RelinkResult RelinkerPipeline::Relink() {
         case DT_OS_RELAENT: name = "DT_OS_RELAENT"; break;
         case DT_RELAENT: name = "DT_RELAENT"; break;
         case DT_OS_SYMTABSZ: name = "DT_OS_SYMTABSZ"; break;
+        case DT_PREINIT_ARRAY: name = "DT_PREINIT_ARRAY"; break;
+        case DT_PREINIT_ARRAYSZ: name = "DT_PREINIT_ARRAYSZ"; break;
         }
         std::optional<std::uint64_t> value;
         for (const auto& t : dynTags) {
@@ -1012,6 +1015,18 @@ RelinkResult RelinkerPipeline::Relink() {
         }
     }
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
+    if (preserveExecutablePreinit && inputType == ET_DYN
+        && (elfHeader.OsAbi == ELFOSABI_NONE || elfHeader.OsAbi == ELFOSABI_GNU)
+        && !hasSceDynlibData) {
+        const bool hasPreinitAddress = hasTag(DT_PREINIT_ARRAY);
+        const bool hasPreinitSize = hasTag(DT_PREINIT_ARRAYSZ);
+        const auto size = hasPreinitSize ? getTagValue(DT_PREINIT_ARRAYSZ) : 0;
+        if (size != 0) {
+            if (!hasPreinitAddress)
+                throw RelinkerException("Nonzero DT_PREINIT_ARRAYSZ requires DT_PREINIT_ARRAY");
+            dynSection.PreinitArray = Domain::ExecutablePreinitArray{getTagValue(DT_PREINIT_ARRAY), size};
+        }
+    }
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;
         if (auto declared = Domain::DeclaredImportModule(ref.Nid, importModules, ownModules); !declared.empty()) dynSection.UnmatchedImportModules.insert(std::move(declared));
@@ -1174,10 +1189,17 @@ RelinkResult RelinkerPipeline::Relink() {
         entries.push_back(std::move(entry));
     }
 
+    std::vector<CallSiteTargetRange> callSiteTargets;
+    callSiteTargets.reserve(entries.size());
+    for (const auto& entry : entries)
+        callSiteTargets.push_back({entry.TargetOffset, 8});
+
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         const auto& segmentVAddr = std::get<1>(executableSegments[index]);
-        for (auto& entry : entries) {
-            auto segmentSites = callSiteResolver->ResolveCallSites(scanSegments[index], segmentVAddr, entry.TargetOffset, 8, segmentUnwindRanges[index]);
+        auto batchSites = callSiteResolver->ResolveCallSitesBatch(scanSegments[index], segmentVAddr, callSiteTargets, segmentUnwindRanges[index]);
+        for (std::size_t entryIndex = 0; entryIndex < entries.size(); ++entryIndex) {
+            auto& segmentSites = batchSites[entryIndex];
+            auto& entry = entries[entryIndex];
             entry.CallSites.insert(entry.CallSites.end(), segmentSites.begin(), segmentSites.end());
             entry.CallSitesResolved = !entry.CallSites.empty();
         }

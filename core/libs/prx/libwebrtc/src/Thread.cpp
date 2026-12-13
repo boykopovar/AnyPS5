@@ -69,6 +69,7 @@ constexpr std::size_t kStopOffset = 0x64;
 constexpr std::size_t kSocketServerOffset = 0x68;
 constexpr int kForever = -1;
 constexpr std::int64_t kPlusInfinityMicroseconds = std::numeric_limits<std::int64_t>::max();
+constexpr std::size_t kSocketServerDeletingDestructorSlot = 1;
 constexpr std::size_t kSocketServerSetMessageQueueSlot = 3;
 constexpr std::size_t kSocketServerWaitSlot = 4;
 constexpr std::size_t kSocketServerWakeUpSlot = 5;
@@ -83,6 +84,7 @@ constexpr std::uint8_t kDispose = 1;
 constexpr std::uint8_t kEmptyTraits = 0;
 constexpr std::uint8_t kEmptyLocation = 0;
 
+using DeleteSocketServerFunction = void (APS5_VABI*)(void* socketServer);
 using SetMessageQueueFunction = void (APS5_VABI*)(void* socketServer, void* thread);
 using WaitFunction = bool (APS5_VABI*)(void* socketServer, std::int64_t maxWaitMicroseconds, bool processIo);
 using WakeUpFunction = void (APS5_VABI*)(void* socketServer);
@@ -138,6 +140,7 @@ struct ThreadState {
     std::deque<Task> messages;
     std::vector<DelayedTask> delayed;
     std::uint32_t delayedNextNumber = 0;
+    void* ownedSocketServer = nullptr;
     bool destroyed = false;
     Pthread thread{};
     bool running = false;
@@ -179,7 +182,10 @@ void* SocketServerOf(const void* thread) {
 
 void* SocketServerSlot(void* socketServer, std::size_t slot) {
     void** vtable = ReadField<void**>(socketServer, 0, "rtc::Thread: unreadable socket server");
-    return ReadField<void*>(vtable, slot * sizeof(void*), "rtc::Thread: unreadable socket server");
+    if (!vtable) throw std::invalid_argument("rtc::Thread: null socket server vtable");
+    void* function = ReadField<void*>(vtable, slot * sizeof(void*), "rtc::Thread: unreadable socket server");
+    if (!function) throw std::invalid_argument("rtc::Thread: missing socket server method");
+    return function;
 }
 
 void* SlotOf(void* thread, std::size_t slot) {
@@ -294,21 +300,76 @@ void APS5_VABI ThreadDeletingDestructor(void* thread) {
     _ZdlPv_nid_postfix(thread);
 }
 
+std::unique_ptr<ThreadState> RemoveState(void* thread) {
+    std::lock_guard lock(registryMutex);
+    auto entry = registry.extract(thread);
+    return entry.empty() ? nullptr : std::move(entry.mapped());
+}
+
+void* ReadServerOwner(void** server) {
+    if (!GuestWritable_nid_no_patch(server, sizeof(void*)))
+        throw std::invalid_argument("rtc::Thread::Thread: unwritable socket server owner");
+    void* socketServer = ReadField<void*>(server, 0, "rtc::Thread::Thread: unreadable socket server owner");
+    if (!socketServer) throw std::invalid_argument("rtc::Thread::Thread: null socket server");
+    SocketServerSlot(socketServer, kSocketServerDeletingDestructorSlot);
+    return socketServer;
+}
+
+void DeleteSocketServer(void* server) {
+    reinterpret_cast<DeleteSocketServerFunction>(SocketServerSlot(server, kSocketServerDeletingDestructorSlot))(server);
+}
+
+void ConstructThread(void* thread, void* socketServer, bool doInit, void** owner) {
+    if (!thread) throw std::invalid_argument("rtc::Thread::Thread: null thread");
+    if (!socketServer) throw std::invalid_argument("rtc::Thread::Thread: null socket server");
+    const auto setMessageQueue = reinterpret_cast<SetMessageQueueFunction>(SocketServerSlot(socketServer, kSocketServerSetMessageQueueSlot));
+    auto state = std::make_unique<ThreadState>();
+    {
+        std::lock_guard lock(registryMutex);
+        if (!registry.try_emplace(thread, std::move(state)).second)
+            throw std::invalid_argument("rtc::Thread::Thread: thread already constructed");
+    }
+    bool attaching = false;
+    try {
+        WriteField<void* const*>(thread, 0, WebRtcThreadVtable_nid_no_patch(), "rtc::Thread::Thread: unwritable thread");
+        WriteField<std::uint32_t>(thread, kStopOffset, 0, "rtc::Thread::Thread: unwritable thread");
+        WriteField<void*>(thread, kSocketServerOffset, socketServer, "rtc::Thread::Thread: unwritable thread");
+        attaching = true;
+        setMessageQueue(socketServer, thread);
+        if (doInit) _ZN3rtc6Thread6DoInitEv_nid_postfix(thread);
+        if (owner) {
+            ThreadState& current = StateOf(thread, "rtc::Thread::Thread");
+            WriteField<void*>(owner, 0, nullptr, "rtc::Thread::Thread: unwritable socket server owner");
+            current.ownedSocketServer = socketServer;
+        }
+    } catch (...) {
+        state = RemoveState(thread);
+        if (attaching && state) setMessageQueue(socketServer, nullptr);
+        throw;
+    }
+}
+
 }  // namespace
 
 extern "C" {
 
 void APS5_VABI _ZN3rtc6ThreadC1EPNS_12SocketServerE_nid_postfix(void* thread, void* socketServer) {
-    if (!socketServer) throw std::invalid_argument("rtc::Thread::Thread: null socket server");
-    WriteField<void* const*>(thread, 0, WebRtcThreadVtable_nid_no_patch(), "rtc::Thread::Thread: unwritable thread");
-    WriteField<std::uint32_t>(thread, kStopOffset, 0, "rtc::Thread::Thread: unwritable thread");
-    WriteField<void*>(thread, kSocketServerOffset, socketServer, "rtc::Thread::Thread: unwritable thread");
-    std::unique_ptr<ThreadState> state = std::make_unique<ThreadState>();
-    {
-        std::lock_guard lock(registryMutex);
-        std::swap(registry[thread], state);
+    ConstructThread(thread, socketServer, true, nullptr);
+}
+
+void APS5_VABI _ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEE_nid_postfix(void* thread, void** server) {
+    void* delegated = ReadServerOwner(server);
+    WriteField<void*>(server, 0, nullptr, "rtc::Thread::Thread: unwritable socket server owner");
+    try {
+        ConstructThread(thread, delegated, true, &delegated);
+    } catch (...) {
+        if (delegated) DeleteSocketServer(delegated);
+        throw;
     }
-    reinterpret_cast<SetMessageQueueFunction>(SocketServerSlot(socketServer, kSocketServerSetMessageQueueSlot))(socketServer, thread);
+}
+
+void APS5_VABI _ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEEb_nid_postfix(void* thread, void** server, bool doInit) {
+    ConstructThread(thread, ReadServerOwner(server), doInit, server);
 }
 
 void APS5_VABI _ZN3rtc6ThreadD2Ev_nid_postfix(void* thread) {
@@ -316,11 +377,12 @@ void APS5_VABI _ZN3rtc6ThreadD2Ev_nid_postfix(void* thread) {
     WriteField<void* const*>(thread, 0, WebRtcThreadVtable_nid_no_patch(), "rtc::Thread::~Thread: unwritable thread");
     Stop(thread, state);
     DoDestroy(thread, state);
-    std::unique_ptr<ThreadState> owner;
-    std::lock_guard lock(registryMutex);
-    const auto found = registry.find(thread);
-    owner = std::move(found->second);
-    registry.erase(found);
+    auto owner = RemoveState(thread);
+    if (!owner) throw std::invalid_argument("rtc::Thread::~Thread: thread already destroyed");
+    if (void* server = owner->ownedSocketServer) {
+        owner.reset();
+        DeleteSocketServer(server);
+    }
 }
 
 void APS5_VABI _ZN3rtc6Thread6DoInitEv_nid_postfix(void* thread) {

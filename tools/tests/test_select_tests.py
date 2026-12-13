@@ -900,6 +900,33 @@ class BuildErrorTests(unittest.TestCase):
         self.assertIn("Ninja 1.11", stderr.getvalue())
         self.assertIn("\ufffd invalid option", stderr.getvalue())
 
+    def test_explain_selection_details(self):
+        entry = dict(target=None, registered=[], arguments=[], sets=[], requires=[], depends=[])
+        graph = {"tests": {"script": dict(entry, arguments=["check.py"]),
+                           "setup": dict(entry, target="bin/setup", sets=["data"]),
+                           "unit": dict(entry, target="bin/unit", requires=["data"]),
+                           "shared": dict(entry, target="bin/unit", registered=["local/tests.cmake"])},
+                 "closures": {"bin/unit": ["src/a.cpp", "include/a.h"], "bin/setup": []}}
+        with tempfile.TemporaryDirectory() as directory:
+            saved = Path(directory) / "graph.json"
+            saved.write_text(json.dumps(graph), encoding="utf-8")
+            changed = Path(directory) / "changed"
+            for paths, outputs, unmatched in [
+                    (["src/new.cpp", "unknown", "src/new.cpp"], ["bin/setup", "bin/unit"], ["src/new.cpp", "unknown"]),
+                    (["check.py", "include/a.h", "local/tests.cmake"], ["bin/setup", "bin/unit"], []),
+                    (["other/x"], [], ["other/x"]),
+                    ([], [], []),
+                    (["CMakeLists.txt"], None, None)]:
+                with self.subTest(paths=paths):
+                    changed.write_bytes("\0".join(paths).encode())
+                    result = self.run_tool("explain", saved, changed)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertEqual(report["executable_outputs"], outputs)
+                    self.assertEqual(report["paths_without_exact_match"], unmatched)
+                    if outputs == []:
+                        self.assertEqual(report["tests"], ["script"])
+
     def test_explain_accepts_utf8_bom_in_graph_and_changed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -924,6 +951,30 @@ class BuildErrorTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             data = json.loads(result.stdout)
             self.assertEqual(data["tests"], ["unit"])
+
+    def test_explain_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            graph = Path(directory) / "graph.json"
+            changed = Path(directory) / "changed.txt"
+            graph.write_text(json.dumps({"tests": {"unit": {"target": "tests/unit", "arguments": [], "registered": [],
+                                                            "sets": [], "requires": [], "depends": []}},
+                                         "closures": {"tests/unit": ["src/main.c"]}}), encoding="utf-8")
+            changed.write_text("src/main.c\n", encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen([sys.executable, "-I", str(TOOL), "explain", str(graph), str(changed)],
+                                           stdout=write_fd, stderr=subprocess.PIPE)
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                raise
+        self.assertEqual(stderr.decode("utf-8", errors="replace"), "")
+        self.assertEqual(process.returncode, 0)
 
 
 class ChangedPathParsingTests(unittest.TestCase):
