@@ -15,7 +15,7 @@ class StutterTests(unittest.TestCase):
         return Trace([dict(ph="i", name="present", ts=t, args=dict(present=i))
                       for i, t in enumerate([0, 20000, 40000])] + [
                           dict(ph="X", tid=1, ts=15000, dur=10000, name="Shader.PrepareArtifact"),
-                          dict(ph="X", tid=2, ts=16000, dur=2000, name="Vulkan.GraphicsPipeline.pipeline_create")])
+                          dict(ph="X", tid=2, ts=16000, dur=2000, name="Vulkan.GraphicsPipeline.create")])
 
     def test_inputs(self):
         import gzip
@@ -33,6 +33,10 @@ class StutterTests(unittest.TestCase):
                                      capture_output=True, text=True)
                 self.assertEqual(run.returncode, code, run.stderr)
                 self.assertNotIn("Traceback", run.stderr)
+
+    def test_pipeline_events(self):
+        self.assertEqual(subject.category("Vulkan.ComputePipeline.pipeline_create"), "create")
+        self.assertIsNone(subject.category("unrelated.create"))
 
     def test_clipping(self):
         result = subject.analyze_stutter(self.trace(), 16)
