@@ -673,12 +673,20 @@ std::uint32_t ListOps(SceFiosOp* out, std::uint32_t capacity) {
 }
 
 void CancelAll() {
-    std::unique_lock lock(Global().mutex);
+    auto& state = Global();
+    std::unique_lock lock(state.mutex);
     std::vector<std::shared_ptr<Op>> queued;
-    for (const SceFiosOp id : Global().pending) {
-        if (const auto found = FindOp(Global(), id)) queued.push_back(found);
+    queued.reserve(state.pending.size());
+    for (const SceFiosOp id : state.pending) {
+        if (const auto op = FindOp(state, id)) queued.push_back(op);
     }
-    for (const auto& op : queued) CancelQueuedLocked(lock, op);
+    state.pending.clear();
+    for (const auto& op : queued) {
+        op->queued = false;
+        op->cancelled = true;
+    }
+    const Completion completion{SCE_FIOS_ERROR_CANCELLED, 0};
+    for (const auto& op : queued) CompleteOpLocked(lock, op, completion, nullptr);
 }
 
 SceFiosFH AddFile(std::shared_ptr<FileHandle> file) {
