@@ -495,6 +495,21 @@ bool CoreVulkanCapability(std::uint32_t capability) {
     }
 }
 
+std::string SpirvTargetRefusal(std::span<const std::uint32_t> spirv, const ShaderRecompiler::SpirvTarget& target) {
+    if (spirv.size() < 5u) return "SPIR-V module has no header";
+    if (spirv[1] > target.spirvVersion) return "SPIR-V version exceeds enabled device support";
+    for (std::size_t cursor = 5; cursor < spirv.size();) {
+        const auto count = spirv[cursor] >> 16u;
+        if (count == 0u || count > spirv.size() - cursor) return "SPIR-V module has a malformed instruction";
+        if ((spirv[cursor] & 0xffffu) == spv::OpCapability &&
+            (count != 2u || (!CoreVulkanCapability(spirv[cursor + 1]) && std::ranges::find(target.supportedCapabilities, spirv[cursor + 1]) == target.supportedCapabilities.end()))) {
+            return "SPIR-V capability is not enabled";
+        }
+        cursor += count;
+    }
+    return {};
+}
+
 bool CreateComputePipeline(VkDevice device, PFN_vkCreateComputePipelines create, VkPipelineCache cache, VkShaderModule module, std::uint64_t spirvBytes, VkPipelineLayout layout, VkPipelineCreateFlags flags, VkPipelineShaderStageCreateFlags stageFlags, const VkSpecializationInfo* specialization, std::uint32_t subgroupSize, VkPipeline* pipeline, Graphics::PipelineCacheSynchronization* synchronization = nullptr) {
     VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
     info.flags = flags;
@@ -1609,13 +1624,8 @@ ComputePipelineReplayResult VulkanDevice::ReplayComputePipeline(const ComputePip
         require(state->computeWave32 && capture.requiredSubgroupSize >= subgroup.minSubgroupSize && capture.requiredSubgroupSize <= subgroup.maxSubgroupSize && (subgroup.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0, "captured required subgroup size is unsupported");
     }
     const auto target = Target();
-    require(capture.spirv[1] <= target.spirvVersion, "captured SPIR-V version exceeds enabled device support");
-    for (std::size_t cursor = 5; cursor < capture.spirv.size(); cursor += capture.spirv[cursor] >> 16u) {
-        const auto count = capture.spirv[cursor] >> 16u;
-        if ((capture.spirv[cursor] & 0xffffu) == spv::OpCapability) {
-            require(count == 2 && (CoreVulkanCapability(capture.spirv[cursor + 1]) || std::ranges::find(target.supportedCapabilities, capture.spirv[cursor + 1]) != target.supportedCapabilities.end()), "captured SPIR-V capability is not enabled");
-        }
-    }
+    const auto refusal = SpirvTargetRefusal(capture.spirv, target);
+    require(refusal.empty(), ("captured " + refusal).c_str());
     if (validateSpirv) {
 #if ANYPS5_ENABLE_SPIRV_TOOLS
         static_cast<void>(ShaderRecompiler::ValidateAndOptimizeSpirv(capture.spirv, target.vulkanVersion, target.spirvVersion, target.nonConstantImageOffsets, false));
@@ -3501,6 +3511,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a re-translated pipeline needs a compile-only device that builds");
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     require(!ComputePipelineKey::Of(shader, pushConstants).identity.Empty(), "a re-translated compute result has no pipeline identity");
+    if (auto refusal = SpirvTargetRefusal(shader.spirv.Words(), Target()); !refusal.empty()) return {Outcome::Refused, "the re-translated " + std::move(refusal)};
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
     if (NeedsLivePipelineAddress(shader)) {
         Graphics::RecordComputePipeline(shader, pushConstants);
