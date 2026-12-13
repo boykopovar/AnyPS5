@@ -210,7 +210,9 @@ RuntimeDescriptor descriptor(SpirvValueEmitContext& context, const IrValue& inst
     if (memory.gpuDescriptor || BufferAccessOf(instruction.Opcode()) == BufferAccess::Atomic) {
         const auto u64 = TypeScalarU64(state);
         const auto high = Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, field(state, GcnGuestShaders() ? Binary(state, spv::OpBitwiseAnd, u32, context.Arg(*handle, 1u), ConstantU32(state, GcnBufferWord1Mask)) : context.Arg(*handle, 1u), 0u, 16u)), BdaConstant(state, 32u));
-        base = Binary(state, spv::OpBitwiseOr, u64, Unary(state, spv::OpUConvert, u64, context.Arg(*handle, 0u)), high);
+        const auto low = context.Arg(*handle, 0u);
+        const auto baseLow = memory.kind == ResourceKind::ScalarBuffer ? EmitAndConstant(state, low, ~3u) : low;
+        base = Binary(state, spv::OpBitwiseOr, u64, Unary(state, spv::OpUConvert, u64, baseLow), high);
     }
     auto invalid = memory.kind == ResourceKind::ScalarBuffer ? ConstantBool(state, false) : cachedWord3 ? known(&RuntimeBufferFields::invalid) : nonzero(state, field(state, word3, 30u, 2u));
     auto index = ConstantU32(state, 0u);
@@ -342,7 +344,8 @@ RuntimeAddress byteAddress(SpirvValueEmitContext& context, const IrValue& instru
     const auto offsetMsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(~3u));
     const auto offsetLsb = Binary(state, spv::OpBitwiseAnd, u32, offset, constant(3u));
     const auto swizzled = add(mul(add(mul(indexMsb, resource.stride), offsetMsb), indices), add(Binary(state, spv::OpShiftLeftLogical, u32, indexLsb, constant(2u)), offsetLsb));
-    const auto linear = add(mul(resource.index, resource.stride), offset);
+    const auto indexedSb = equal(state, field(state, resource.word3, 30u, 2u), constant(3u));
+    const auto linear = Select(state, u32, indexedSb, add(resource.index, offset), add(mul(resource.index, resource.stride), offset));
     auto byte = add(Select(state, u32, resource.swizzle, swizzled, linear), soffset);
     if (AlignsRawDwordAddress(context, instruction)) byte = Binary(state, spv::OpBitwiseAnd, u32, byte, constant(~3u));
     const auto mode = fields != nullptr ? 0u : field(state, resource.word3, 28u, 2u);
@@ -1296,7 +1299,7 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
     const std::uint32_t previous = instruction.ArgumentCount() > 4u ? context.Arg(instruction, 4u) : 0u;
     const auto preserve = [&](const RuntimeDescriptor& resource, const auto& read) -> std::uint32_t {
         if (previous == 0u || GcnGuestShaders()) return read();
-        const auto discarded = Binary(state, spv::OpINotEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 0u));
+        const auto discarded = Binary(state, spv::OpIEqual, TypeBool(state), field(state, resource.word3, 30u, 2u), ConstantU32(state, 2u));
         if (components == 1u) return Select(state, type, discarded, previous, read());
         // Below SPIR-V 1.4 OpSelect on a vector needs a bool vector condition, and cannot select the two-dword struct: branch for that one.
         if (components == 2u) return EmitValueIfElse(state, discarded, type, [&] { return previous; }, read);

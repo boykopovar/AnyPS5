@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -236,8 +235,7 @@ def execute_replay_trial(command, directory, environment, timeout, log_bytes):
                         with contextlib.suppress(OSError):
                             process.kill()
                     else:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
+                        processes.kill_group(process)
                     process.wait(timeout=10)
             except (OSError, subprocess.SubprocessError, processes.GateError) as error:
                 errors.append(f"process cleanup failed: {error}")

@@ -253,17 +253,16 @@ bool Throws(Call call) {
 }
 
 template <typename T, typename Quad, typename Quadph>
-void TestRejected(Quad quad, Quadph quadph, const char* name) {
+void TestNonFinite(Quad quad, Quadph quadph, const char* name) {
     for (const T bad : {std::numeric_limits<T>::quiet_NaN(), std::numeric_limits<T>::infinity(), -std::numeric_limits<T>::infinity()}) {
-        for (const int retcode : {0, 1}) {
-            T x = bad;
-            Require(Throws<std::runtime_error>([&] { quad(&x, retcode); }), name);
-        }
         T x = bad;
-        Require(Throws<std::runtime_error>([&] { quadph(&x, T(0.25)); }), name);
-        T finite = T(1);
-        Require(Throws<std::runtime_error>([&] { quadph(&finite, bad); }), name);
-        Require(finite == T(1), name);
+        Require(quad(&x, 0) == 0u && std::isnan(x), name);
+        x = bad;
+        Require(quad(&x, 1) == 0x80000000u && std::isnan(x), name);
+        x = bad;
+        Require(quadph(&x, T(1.5)) == 3u && std::isnan(x), name);
+        T finite = T(2);
+        Require(quadph(&finite, bad) == 1u && std::isnan(finite), name);
     }
     Require(Throws<std::invalid_argument>([&] { quad(nullptr, 0); }), name);
     Require(Throws<std::invalid_argument>([&] { quadph(nullptr, T(0)); }), name);
@@ -275,8 +274,8 @@ int main() {
     TestDouble();
     TestFloat();
     TestExtended();
-    TestRejected<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph reject a NaN, an infinity and a null pointer");
-    TestRejected<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph reject a NaN, an infinity and a null pointer");
-    TestRejected<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph reject a NaN, an infinity and a null pointer");
+    TestNonFinite<double>(_Quad_nid_postfix, _Quadph_nid_postfix, "_Quad and _Quadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestNonFinite<float>(_FQuad_nid_postfix, _FQuadph_nid_postfix, "_FQuad and _FQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
+    TestNonFinite<long double>(_LQuad_nid_postfix, _LQuadph_nid_postfix, "_LQuad and _LQuadph return a NaN for a NaN or infinite argument and reject a null pointer");
     return 0;
 }

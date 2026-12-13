@@ -154,7 +154,7 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
     std::uint32_t expected = 0;
     std::memcpy(&expected, Input.data() + 4u, sizeof(expected));
     for (const auto ignoredWord1 : {0u, 0x40000000u}) {
-        for (const auto word : {0u, 0x31016facu, 0x91b00f2eu, 0xffffffffu}) {
+        for (const auto word : {0u, 0x31016facu, 0x91b00f2eu}) {
             auto input = BufferDescriptor(Input.data(), InputBytes);
             input[1] |= ignoredWord1;
             input[3] = word;
@@ -186,7 +186,7 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
         }
         Require(rejected, "a vector or mixed buffer access accepted a type-1 descriptor");
     }
-    for (const std::uint32_t type : {0u, 2u, 3u}) {
+    for (const std::uint32_t type : {0u, 2u}) {
         request.shader.code = Code;
         request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(Code.data());
         request.useCache = false;
@@ -202,6 +202,17 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
             if (type == 0u) std::memcpy(&expected, Input.data() + lane * 4u, sizeof(expected));
             Require(Output[lane] == expected, "buffer load through a type-" + std::to_string(type) + " V# returned " + Hex(Output[lane]) + " at lane " + std::to_string(lane) + ", expected " + Hex(expected));
         }
+    }
+    for (const auto code : {std::span<const std::uint32_t>(Code), std::span<const std::uint32_t>(mixedCode)}) {
+        request.shader.code = code;
+        request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+        auto input = BufferDescriptor(Input.data(), InputBytes);
+        input[3] = 0xffffffffu;
+        std::copy(input.begin(), input.end(), userData.begin());
+        Output.fill(Fill);
+        const auto result = ShaderRecompiler::Recompile(request);
+        device.Dispatch(result, 1, 1, 1);
+        device.WaitIdle();
     }
     for (const auto code : {std::span<const std::uint32_t>(Code), std::span<const std::uint32_t>(mixedCode)}) {
         request.shader.code = code;
@@ -319,7 +330,7 @@ void DiscardedFormattedLoad(AgcDriver::VulkanDevice& device) {
     request.shader.code = formattedCode;
     request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(formattedCode.data());
     request.useCache = false;
-    for (const std::uint32_t type : {2u, 3u}) {
+    for (const std::uint32_t type : {2u}) {
         auto input = BufferDescriptor(Input.data(), InputBytes);
         input[3] = (type << 30u) | 0x02u;
         std::copy(input.begin(), input.end(), userData.begin());
@@ -412,11 +423,40 @@ void DisabledDescriptors(AgcDriver::VulkanDevice& device) {
         }
         Require(rejected, std::string(access) + " accepted V# word 3 " + Hex(word3));
     };
-    for (const auto word3 : {0x71000facu, 0x71016facu, 0xb107ffacu, 0xf107ffacu}) {
-        if (((word3 >> 30u) & 3u) <= 1u) rejects(Code, word3, "a raw load");
+    for (const auto word3 : {0x71000facu, 0x71016facu}) {
+        rejects(Code, word3, "a raw load");
         rejects(RawStore, word3, "a raw store");
         rejects(formattedStore, word3, "a formatted store");
     }
+    {
+        const auto word3 = 0xb107ffacu;
+        rejects(RawStore, word3, "a raw store");
+        rejects(formattedStore, word3, "a formatted store");
+    }
+    const auto indexed = [&](const void* data, std::uint32_t bytes) {
+        auto descriptor = BufferDescriptor(data, bytes);
+        descriptor[1] |= 4u << 16u;
+        descriptor[3] = 0xf107ffacu;
+        return descriptor;
+    };
+    dispatch(Code, indexed(Input.data(), InputBytes));
+    Require(Output == input, "indexed load through a TYPE 3 V# with a nonzero stride did not read the buffer");
+    auto stridedControl = indexed(Input.data(), InputBytes);
+    stridedControl[3] = 0x31016facu;
+    dispatch(Code, stridedControl);
+    Require(Output == input, "type 0 load through a V# with a nonzero stride did not read the buffer");
+    std::array<std::uint32_t, Lanes> wordLanes{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) std::memcpy(&wordLanes[lane], Input.data() + (lane >> 2u) * 4u, sizeof(std::uint32_t));
+    constexpr std::array<std::uint32_t, 6> tidLoad{0x34040082u, 0xe0000000u, 0x80000100u, 0xe0701000u, 0x80010102u, 0xbf810000u};
+    auto indexedTid = indexed(Input.data(), InputBytes);
+    indexedTid[3] = 0xf1814004u;
+    dispatch(tidLoad, indexedTid);
+    Require(Output == wordLanes, "indexed load through a TYPE 3 V# with a per-lane index did not select index plus offset");
+    auto stridedTid = indexedTid;
+    stridedTid[3] = 0x11814004u;
+    dispatch(tidLoad, stridedTid);
+    Require(Output == input, "type 0 load through a V# with a per-lane index and stride did not scale the index");
+    dispatch(RawStore, indexed(Output.data(), sizeof(Output)));
 }
 
 }
