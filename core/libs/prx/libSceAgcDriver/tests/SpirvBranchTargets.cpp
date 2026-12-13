@@ -395,7 +395,7 @@ void requireNanPropagateAndRegionBudget() {
 #endif
 }
 
-std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
+std::vector<std::uint32_t> emitWave64Workgroup(std::uint32_t threads, std::uint32_t hostSubgroup, bool spanned, std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
     IrProgram program;
     program.SetWaveSize(64);
     program.Resources().stage = IrShaderStage::Compute;
@@ -422,10 +422,10 @@ std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t inv
     lds.kind = ResourceKind::Lds;
     program.Resources().memoryInfo.push_back(lds);
     ShaderComputeInputInfo compute;
-    compute.threadsNum[0] = 256;
+    compute.threadsNum[0] = threads;
     compute.threadsNum[1] = 1;
     compute.threadsNum[2] = 1;
-    compute.hostSubgroupSize = 32;
+    compute.hostSubgroupSize = hostSubgroup;
     compute.waveSize = 64;
     compute.ldsSizeDwords = ldsDwords;
     ShaderStageInputInfo inputs;
@@ -436,13 +436,17 @@ std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t inv
     SpirvTargetOptions target{};
     target.vulkanVersion = 0x00403000u;
     target.spirvVersion = 0x00010600u;
-    target.subgroupSize = 32;
+    target.subgroupSize = hostSubgroup;
     target.supportedCapabilities = capabilities;
-    target.spannedWaves = true;
+    target.spannedWaves = spanned;
     target.maxWorkgroupSize = {invocations, invocations, 64u};
     target.maxWorkgroupInvocations = invocations;
     target.maxWorkgroupSharedMemoryBytes = sharedBytes;
-    const auto words = SpirvEmitter().Emit(program, inputs, bindings, target);
+    return SpirvEmitter().Emit(program, inputs, bindings, target);
+}
+
+std::uint32_t emittedSpannedLocalSize(std::uint32_t ldsDwords, std::uint32_t invocations, std::uint32_t sharedBytes) {
+    const auto words = emitWave64Workgroup(256u, 32u, true, ldsDwords, invocations, sharedBytes);
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpExecutionMode && (words[cursor] >> 16u) == 6u && words[cursor + 2u] == spv::ExecutionModeLocalSize) return words[cursor + 3u] * words[cursor + 4u] * words[cursor + 5u];
     }
@@ -454,6 +458,12 @@ void requireSpannedWorkgroupLimits() {
     require(emittedSpannedLocalSize(256u, 128u, 32768u) == 128u, "spanned workgroup limits: a 256-thread Wave64 workgroup spanned its waves on a device limited to 128 invocations");
     require(emittedSpannedLocalSize(3968u, 1024u, 16384u) == 128u, "spanned workgroup limits: a Wave64 workgroup spanned its waves although its LDS and wave exchange exceed the shared memory limit");
     require(emittedSpannedLocalSize(3968u, 1024u, 32768u) == 256u, "spanned workgroup limits: a Wave64 workgroup whose LDS and wave exchange fit the shared memory limit did not span its waves");
+    const auto narrow = emitWave64Workgroup(128u, 8u, false, 256u, 1024u, 32768u);
+    std::size_t barriers = 0;
+    for (std::size_t cursor = 5; cursor < narrow.size() && (narrow[cursor] >> 16u) != 0u; cursor += narrow[cursor] >> 16u) {
+        if ((narrow[cursor] & 0xffffu) == spv::OpControlBarrier) ++barriers;
+    }
+    require(barriers == 0u, "spanned workgroup limits: a two-wave workgroup on an 8-lane host that does not span its waves got a workgroup barrier for wave LDS ordering");
 }
 
 void requireVertexClassesInModuleKey() {
