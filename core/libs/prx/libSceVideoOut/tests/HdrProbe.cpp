@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 
 #ifdef _WIN32
@@ -79,6 +80,51 @@ int main() {
     }
     SDL_DestroyWindow(window);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
+
+    if (SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, "dummy", SDL_HINT_OVERRIDE) != SDL_TRUE) {
+        std::fprintf(stderr, "FAIL: SDL_SetHintWithPriority(SDL_HINT_VIDEODRIVER, \"dummy\") failed\n");
+        return 1;
+    }
+    if (SDL_VideoInit("dummy") != 0) {
+        std::fprintf(stderr, "FAIL: SDL_VideoInit(\"dummy\") failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    SDL_Window* dummyWindow = SDL_CreateWindow("HDR probe dummy test", 0, 0, 64, 64, SDL_WINDOW_HIDDEN);
+    if (dummyWindow == nullptr) {
+        std::fprintf(stderr, "FAIL: failed to create dummy SDL window: %s\n", SDL_GetError());
+        SDL_VideoQuit();
+        return 1;
+    }
+    {
+        HostHdrProbe probe;
+        probe.Poll(dummyWindow);
+        AgcDriverSetHostDisplayHdr_nid_postfix({true, 1000.0f, 0.0f, 1000.0f});
+        const auto injected = AgcDriver::CurrentHostHdr();
+        if (!injected.display.hdr) {
+            std::fprintf(stderr, "FAIL: synthetic host HDR state did not update CurrentHostHdr()\n");
+            result = 1;
+        }
+        probe.Release();
+        probe.Poll(dummyWindow);
+        const auto reset = AgcDriver::CurrentHostHdr();
+        if (reset.display.hdr || reset.available) {
+            std::fprintf(stderr, "FAIL: HostHdrProbe::Poll() after Release() did not reset published host HDR state\n");
+            result = 1;
+        }
+        bool threw = false;
+        try {
+            probe.Poll(nullptr);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        if (!threw) {
+            std::fprintf(stderr, "FAIL: HostHdrProbe::Poll(nullptr) did not throw std::runtime_error\n");
+            result = 1;
+        }
+    }
+    SDL_DestroyWindow(dummyWindow);
+    SDL_VideoQuit();
+
     if (result == 0) std::printf("HDR probe tests passed (driver %s)\n", driver.c_str());
     return result;
 }
