@@ -1576,6 +1576,21 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 
+target_sources(libSceIcu PRIVATE ServiceListeners.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_service_listeners_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ServiceListeners.cpp)
+    target_include_directories(guest_icu_service_listeners_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_service_listeners_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_service_listeners_tests)
+    add_test(NAME guest_icu_service_listeners COMMAND guest_icu_service_listeners_tests)
+    set_tests_properties(guest_icu_service_listeners PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_icu_service_listeners PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 if(BUILD_TESTING)
     add_test_executable(guest_icu_converter_ccsid_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ConverterCcsid.cpp)
     target_include_directories(guest_icu_converter_ccsid_tests PRIVATE ${LIBS_INCLUDE_DIR})
