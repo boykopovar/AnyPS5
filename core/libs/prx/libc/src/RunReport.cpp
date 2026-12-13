@@ -546,17 +546,48 @@ std::string FormatOsVersion(std::string_view name, std::string_view versionId, s
     return result;
 }
 
+const char* ToggleSourceName(ToggleSource source) noexcept {
+    switch (source) {
+        case ToggleSource::Default: return "default";
+        case ToggleSource::Environment: return "environment";
+        case ToggleSource::Flag: return "flag";
+    }
+    return "default";
+}
+
+namespace {
+
+std::string FormatToggleDiagnosticValue(std::string_view value) {
+    constexpr std::size_t maxLength = 64u;
+    std::string sanitized;
+    sanitized.reserve(std::min(value.size(), maxLength) + 3u);
+    for (std::size_t index = 0; index < value.size() && index < maxLength; ++index) {
+        const auto ch = static_cast<unsigned char>(value[index]);
+        sanitized.push_back((ch < 0x20u || ch == 0x7fu) ? ' ' : static_cast<char>(ch));
+    }
+    if (value.size() > maxLength) sanitized += "...";
+    return sanitized;
+}
+
+}
+
 Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::string_view> environment) {
     Toggle toggle;
     const auto parse = [&](std::optional<std::string_view> value, std::string_view on, std::string_view off, const char* source) {
         if (!value) return Choice::Default;
         if (*value == on) return Choice::On;
         if (*value == off) return Choice::Off;
-        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + std::string(*value) + "'");
+        toggle.warnings.push_back(std::string("ignoring the invalid ") + source + " value '" + FormatToggleDiagnosticValue(*value) +
+                                  "' (expected " + std::string(on) + " or " + std::string(off) + ")");
         return Choice::Default;
     };
     Choice choice = parse(flag, "on", "off", "--aps5-report");
-    if (choice == Choice::Default) choice = parse(environment, "1", "0", "APS5_REPORT");
+    if (choice != Choice::Default) {
+        toggle.source = ToggleSource::Flag;
+    } else {
+        choice = parse(environment, "1", "0", "APS5_REPORT");
+        toggle.source = choice != Choice::Default ? ToggleSource::Environment : ToggleSource::Default;
+    }
     toggle.enabled = choice != Choice::Off;
     toggle.explicitlyOn = choice == Choice::On;
     return toggle;
@@ -565,7 +596,8 @@ Toggle ResolveToggle(std::optional<std::string_view> flag, std::optional<std::st
 std::optional<std::string> FlagFromArguments(const std::vector<std::string>& arguments) {
     constexpr std::string_view prefix = "--aps5-report=";
     std::optional<std::string> found;
-    for (const auto& argument : arguments) {
+    for (std::size_t index = 1; index < arguments.size(); ++index) {
+        const auto& argument = arguments[index];
         if (std::string_view(argument).substr(0, prefix.size()) == prefix) found = argument.substr(prefix.size());
     }
     return found;

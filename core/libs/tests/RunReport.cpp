@@ -105,24 +105,49 @@ std::string FlagText(const std::vector<std::string>& arguments) {
 
 void ToggleTests() {
     using RunReport::ResolveToggle;
+    using RunReport::ToggleSource;
+    using RunReport::ToggleSourceName;
     const auto flag = [](const char* value) { return std::optional<std::string_view>(value); };
     const std::optional<std::string_view> none;
-    Require(ResolveToggle(none, none).enabled && !ResolveToggle(none, none).explicitlyOn, "the default is not on");
-    Require(!ResolveToggle(flag("off"), none).enabled, "--aps5-report=off did not turn the report off");
-    Require(ResolveToggle(flag("on"), none).enabled && ResolveToggle(flag("on"), none).explicitlyOn, "--aps5-report=on did not turn the report on");
-    Require(!ResolveToggle(none, flag("0")).enabled, "APS5_REPORT=0 did not turn the report off");
-    Require(ResolveToggle(none, flag("1")).explicitlyOn, "APS5_REPORT=1 did not turn the report on");
-    Require(ResolveToggle(flag("on"), flag("0")).enabled, "the environment variable beat the flag");
-    Require(!ResolveToggle(flag("off"), flag("1")).enabled, "the environment variable beat the flag");
+    const auto defaulted = ResolveToggle(none, none);
+    Require(defaulted.enabled && !defaulted.explicitlyOn && defaulted.source == ToggleSource::Default, "the default is not on");
+    Require(std::string(ToggleSourceName(ToggleSource::Default)) == "default" &&
+            std::string(ToggleSourceName(ToggleSource::Environment)) == "environment" &&
+            std::string(ToggleSourceName(ToggleSource::Flag)) == "flag", "toggle source names are wrong");
+    const auto flagOff = ResolveToggle(flag("off"), none);
+    Require(!flagOff.enabled && flagOff.source == ToggleSource::Flag, "--aps5-report=off did not turn the report off");
+    const auto flagOn = ResolveToggle(flag("on"), none);
+    Require(flagOn.enabled && flagOn.explicitlyOn && flagOn.source == ToggleSource::Flag, "--aps5-report=on did not turn the report on");
+    const auto envOff = ResolveToggle(none, flag("0"));
+    Require(!envOff.enabled && envOff.source == ToggleSource::Environment, "APS5_REPORT=0 did not turn the report off");
+    const auto envOn = ResolveToggle(none, flag("1"));
+    Require(envOn.explicitlyOn && envOn.source == ToggleSource::Environment, "APS5_REPORT=1 did not turn the report on");
+    const auto flagBeatsEnvOn = ResolveToggle(flag("on"), flag("0"));
+    Require(flagBeatsEnvOn.enabled && flagBeatsEnvOn.source == ToggleSource::Flag, "the environment variable beat the flag");
+    const auto flagBeatsEnvOff = ResolveToggle(flag("off"), flag("1"));
+    Require(!flagBeatsEnvOff.enabled && flagBeatsEnvOff.source == ToggleSource::Flag, "the environment variable beat the flag");
     const auto invalid = ResolveToggle(flag("maybe"), flag("0"));
-    Require(!invalid.enabled && invalid.warnings.size() == 1, "an invalid flag did not warn and fall to the environment variable");
+    Require(!invalid.enabled && invalid.source == ToggleSource::Environment && invalid.warnings.size() == 1 &&
+            Contains(invalid.warnings[0], "--aps5-report") && Contains(invalid.warnings[0], "expected on or off"),
+            "an invalid flag did not warn with valid alternatives and fall to the environment variable");
     const auto invalidBoth = ResolveToggle(flag("yes"), flag("2"));
-    Require(invalidBoth.enabled && !invalidBoth.explicitlyOn && invalidBoth.warnings.size() == 2, "two invalid values did not warn twice and fall to the default");
+    Require(invalidBoth.enabled && !invalidBoth.explicitlyOn && invalidBoth.source == ToggleSource::Default && invalidBoth.warnings.size() == 2 &&
+            Contains(invalidBoth.warnings[0], "expected on or off") && Contains(invalidBoth.warnings[1], "expected 1 or 0"),
+            "two invalid values did not warn twice and fall to the default");
+    const auto emptyValues = ResolveToggle(flag(""), flag(""));
+    Require(emptyValues.enabled && !emptyValues.explicitlyOn && emptyValues.source == ToggleSource::Default && emptyValues.warnings.size() == 2,
+            "empty flag and environment values were not distinguished from unset");
+    const std::string longControl = std::string("bad\nline\r") + std::string(100, 'x');
+    const auto sanitized = ResolveToggle(std::optional<std::string_view>(longControl), none);
+    Require(sanitized.warnings.size() == 1 && !Contains(sanitized.warnings[0], "\n") && !Contains(sanitized.warnings[0], "\r") &&
+            Contains(sanitized.warnings[0], "..."), "invalid toggle warning did not sanitize control characters or bound length");
     Require(ResolveToggle(std::nullopt, flag("off")).enabled && ResolveToggle(std::nullopt, flag("off")).warnings.size() == 1, "APS5_REPORT=off is not the documented 0|1");
     Require(ResolveToggle(flag("1"), none).enabled && ResolveToggle(flag("1"), none).warnings.size() == 1, "--aps5-report=1 is not the documented on|off");
     const std::vector<std::string> arguments{"game", "--other", "--aps5-report=off", "--aps5-report=on", "--aps5-reports=off"};
     Require(FlagText(arguments) == "on", "the last --aps5-report flag did not win");
     Require(FlagText({"game", "--aps5-reports=off", "aps5-report=off"}) == "<none>", "a look-alike argument was taken for the flag");
+    Require(FlagText({"--aps5-report=off"}) == "<none>", "argv[0] was parsed as a --aps5-report flag");
+    Require(FlagText({"--aps5-report=off", "--aps5-report=on"}) == "on", "argv[1] after look-alike argv[0] was not parsed");
 }
 
 void PrivacyTests() {

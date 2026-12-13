@@ -215,12 +215,16 @@ HostIdentifiers MachineNames(const HostIdentifiers& host, bool forOsVersion);
 std::string FormatOsVersion(std::string_view name, std::string_view versionId, std::string_view kernelRelease);
 
 enum class Choice { Default, On, Off };
+enum class ToggleSource { Default, Environment, Flag };
 
 struct Toggle {
     bool enabled = true;
     bool explicitlyOn = false;
+    ToggleSource source = ToggleSource::Default;
     std::vector<std::string> warnings;
 };
+
+const char* ToggleSourceName(ToggleSource source) noexcept;
 
 using EnvironmentVariables = std::vector<std::pair<std::string, std::string>>;
 
