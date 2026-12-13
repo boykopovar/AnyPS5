@@ -304,6 +304,31 @@ void TestAppMessagingTryReceiveMsg() {
     for (unsigned char byte : message) Require(byte == 0x5a);
 }
 
+void TestAppMessagingEventFlags() {
+    std::uint64_t flags = 0;
+    Require(sceAppMessagingTryGetEventFlag(0, &flags, 0) == 0);
+    Require(flags == 0);
+    Require(sceAppMessagingSetEventFlag(0, 0x5) == 0);
+    Require(sceAppMessagingTryGetEventFlag(0xF, &flags, 0) == 0);
+    Require(flags == 0x5);
+    Require(sceAppMessagingTryGetEventFlag(0x1, &flags, 0) == 0);
+    Require(flags == 0x1);
+    flags = 0x7777;
+    Require(sceAppMessagingTryGetEventFlag(0xF000, &flags, 0) == 0);
+    Require(flags == 0);
+    Require(sceAppMessagingSetEventFlag(0, 0x2) == 0);
+    Require(sceAppMessagingTryGetEventFlag(0xF, &flags, 0) == 0);
+    Require(flags == 0x7);
+    Require(sceAppMessagingTryGetEventFlag(0x3, &flags, 1) == 0);
+    Require(flags == 0x3);
+    Require(sceAppMessagingTryGetEventFlag(0xF, &flags, 0) == 0);
+    Require(flags == 0x4);
+    Require(sceAppMessagingTryGetEventFlag(0xF, nullptr, 0) == appMessagingNullPointer);
+    Require(sceAppMessagingTryGetEventFlag(0xF, reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10}), 0) == appMessagingNullPointer);
+    Require(sceAppMessagingTryGetEventFlag(0xF, &flags, 0) == 0);
+    Require(flags == 0x4);
+}
+
 void TestRunningAppState() {
     TestRunningAppAnswer<bool>(sceLncUtilIsAppSuspended, false, true, LNC_UTIL_ERROR_INVALID_ARGUMENT);
     TestRunningAppAnswer<bool>(sceSystemServiceIsAppSuspended, false, true, LNC_UTIL_ERROR_INVALID_ARGUMENT);
@@ -459,6 +484,7 @@ int main(int argc, char** argv) {
     TestShellCoreUtilLeafCalls();
     TestLncUtilInitialize(argv[0]);
     TestAppMessagingTryReceiveMsg();
+    TestAppMessagingEventFlags();
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
     Require(sceSystemServicePowerTick() == SYSTEM_SERVICE_OK);
     Require(sceSystemServiceReportAbnormalTermination(nullptr) == SYSTEM_SERVICE_OK);
