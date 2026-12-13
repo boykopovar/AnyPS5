@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -50,11 +51,20 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static void StartJournalReplay(VulkanDevice& device) { device.startJournalReplay(); }
+};
+
+}
 
 namespace {
 
@@ -735,6 +745,59 @@ void ReplayRacesDispatchTests() {
     Require(!error, "cannot put the journal back after the raced pipelines");
 }
 
+void ReplayTeardownTests() {
+    using AgcDriver::CompileBudget;
+    using AgcDriver::VulkanDevice;
+    Block output(BlockBytes);
+    const auto code = ComputeCode(0);
+    {
+        const auto recording = OpenVulkanTestDevice();
+        Require(recording != nullptr, "the device recording the teardown pipeline could not be opened");
+        const auto shader = CompileCompute(*recording, code, AddressWords(output), 32);
+        recording->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        recording->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    Require(!AgcDriver::Graphics::ReadJournalComputePipelines(AgcDriver::Graphics::PipelineJournalPath()).empty(), "the teardown pipeline was not journaled");
+    const auto before = AgcDriver::Graphics::PipelineJournalTotals();
+    auto& budget = AgcDriver::BackgroundCompileBudget(VK_DRIVER_ID_MAX_ENUM);
+    Require(budget.Waiting() == 0, "another build is waiting before the replay teardown test");
+    std::unique_ptr<CompileBudget::Hold> held;
+    std::unique_ptr<VulkanDevice> device;
+    std::atomic<bool> destructionStarted{false};
+    std::future<void> teardown;
+    struct ReleaseBudget {
+        std::unique_ptr<CompileBudget::Hold>& held;
+        ~ReleaseBudget() { held.reset(); }
+    } release{held};
+    held = std::make_unique<CompileBudget::Hold>(budget, 1024);
+    device = OpenVulkanTestDevice();
+    Require(device != nullptr, "the replay teardown device could not be opened");
+    AgcDriver::VulkanDeviceTestAccess::StartJournalReplay(*device);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (budget.Waiting() == 0 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(budget.Waiting() != 0, "the replay did not reach the held compile budget");
+    teardown = std::async(std::launch::async, [owned = std::move(device), &destructionStarted]() mutable {
+        destructionStarted.store(true, std::memory_order_release);
+        owned.reset();
+    });
+    while (!destructionStarted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(destructionStarted.load(std::memory_order_acquire), "device destruction did not start");
+    Require(teardown.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout, "device destruction returned while a replay still held its state");
+    held.reset();
+    if (teardown.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        std::fputs("device destruction did not join the released replay\n", stderr);
+        std::_Exit(1);
+    }
+    teardown.get();
+    const auto after = AgcDriver::Graphics::PipelineJournalTotals();
+    Require(budget.Waiting() == 0 && after.replayedCompute == before.replayedCompute + 1 &&
+            after.replayFailed == before.replayFailed && after.replayRejected == before.replayRejected,
+            "device destruction did not finish its pending replay");
+}
+
 void NewestEntriesTests() {
     using namespace NarrowConstantStoreFixture;
     Block compute(BlockBytes);
@@ -1289,6 +1352,8 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
+        const bool replayTeardown = argc == 2 && std::string_view(argv[1]) == "--replay-teardown";
+        if (replayTeardown) SetEnvironment("APS5_BACKGROUND_COMPILE_KIB", "1");
         const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
         if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
         struct Cleanup {
@@ -1314,6 +1379,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--bindless-switch") return BindlessSwitchTests();
         if (cacheSwitches) return PipelineCacheSwitchTests();
+        if (replayTeardown) {
+            ReplayTeardownTests();
+            std::puts("pipeline journal replay teardown passed");
+            return 0;
+        }
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
