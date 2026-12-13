@@ -41,8 +41,11 @@
  */
 
 #include "prx/libwebrtc/include/Api.hpp"
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -51,9 +54,16 @@
 namespace {
 
 std::string GuestStringView(const char* data, std::size_t size, const char* function) {
-    if (!GuestReadable_nid_no_patch(data, size)) GuestFault_nid_no_patch(function);
-    std::string text(size, '\0');
-    if (size != 0 && !GuestCopyIn_nid_no_patch(text.data(), data, size)) GuestFault_nid_no_patch(function);
+    const auto start = reinterpret_cast<std::uintptr_t>(data);
+    if (size != 0 && (start == 0 || size > UINTPTR_MAX - start)) GuestFault_nid_no_patch(function);
+    std::string text;
+    std::array<char, 4096> chunk;
+    for (std::size_t offset = 0; offset < size;) {
+        const std::size_t count = std::min(size - offset, chunk.size());
+        if (!GuestCopyIn_nid_no_patch(chunk.data(), data + offset, count)) GuestFault_nid_no_patch(function);
+        text.append(chunk.data(), count);
+        offset += count;
+    }
     return text;
 }
 
