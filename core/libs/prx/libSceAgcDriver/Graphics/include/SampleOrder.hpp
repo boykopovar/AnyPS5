@@ -93,7 +93,11 @@ std::string DepthAnchorRefusal(const Context& context, const State& state);
 void RecordDepthAnchorExpand(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept);
 void RecordDepthAnchorCollapse(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept);
 void RecordDepthSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept);
-std::array<std::span<const std::uint32_t>, 9> SampleOrderShaderModules();
+void RecordStencilSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept);
+std::string MaskedDepthRestoreRefusal(const Context& context, const State& state);
+std::shared_ptr<void> RecordMaskedDepthSave(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent);
+void RecordMaskedDepthRestore(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkExtent2D extent, std::uint8_t quadPixelMask, const std::shared_ptr<void>& saved, std::vector<std::shared_ptr<void>>& kept);
+std::array<std::span<const std::uint32_t>, 12> SampleOrderShaderModules();
 void ClearSampleOrders(VkDevice device);
 
 }

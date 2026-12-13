@@ -1,9 +1,13 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -114,6 +118,37 @@ Region MapAbutting() {
     return region;
 }
 
+template <typename TCall>
+bool ThrowsInvalid(TCall&& call) {
+    errno = 76;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return errno == 76;
+    }
+    return false;
+}
+
+void* g_trappedCrtPage = nullptr;
+std::size_t g_trappedCrtPageSize = 0;
+unsigned g_trappedCrtReadHooks = 0;
+
+void TrappedCrtReadHook(std::uintptr_t address, std::size_t) {
+    if (g_trappedCrtPage) {
+        const auto base = reinterpret_cast<std::uintptr_t>(g_trappedCrtPage);
+        if (address >= base && address < base + g_trappedCrtPageSize) {
+            ++g_trappedCrtReadHooks;
+#ifdef _WIN32
+            DWORD previous = 0;
+            Require(VirtualProtect(g_trappedCrtPage, g_trappedCrtPageSize, PAGE_READWRITE, &previous) != 0);
+#else
+            Require(mprotect(g_trappedCrtPage, g_trappedCrtPageSize, PROT_READ | PROT_WRITE) == 0);
+#endif
+        }
+    }
+    errno = 93;
+}
+
 void AbuttingChecks() {
     const Region region = MapAbutting();
     std::memset(region.table, 0, 0x50);
@@ -121,6 +156,58 @@ void AbuttingChecks() {
     Fill(region.table->primary, 8, 0x5000);
     Require(_new_setup_nid_postfix(region.table) == 0);
     Require(region.table->primary[7] == 0x5038);
+
+    auto* guard = static_cast<unsigned char*>(region.memory) + region.pageSize;
+    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(guard); }));
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 4;
+    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(reinterpret_cast<const void*>(nearMax)); }));
+
+    auto* straddlingPrimary = reinterpret_cast<Table*>(guard - 0x40);
+    std::memset(straddlingPrimary, 0, 0x40);
+    straddlingPrimary->size = 0x50;
+    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(straddlingPrimary); }));
+
+    std::memset(region.table, 0, 0x50);
+    region.table->size = 0x70;
+    errno = 78;
+    Require(_new_setup_nid_postfix(region.table) == 0);
+    Require(errno == 78);
+
+    std::memset(region.table, 0, 0x50);
+    region.table->size = 0x70;
+    Fill(region.table->primary, 8, 0x5000);
+    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(region.table); }));
+
+    auto* straddlingTrailing = reinterpret_cast<Table*>(guard - 0x70);
+    std::memset(straddlingTrailing, 0, 0x70);
+    straddlingTrailing->size = 0xc0;
+    Fill(straddlingTrailing->primary, 8, 0x6000);
+    Require(ThrowsInvalid([&] { _new_setup_nid_postfix(straddlingTrailing); }));
+
+    auto* trapped = static_cast<Table*>(region.memory);
+    std::memset(trapped, 0, sizeof(*trapped));
+    trapped->size = 0x50;
+    Fill(trapped->primary, 8, 0x7000);
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(region.memory, region.pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(region.memory, region.pageSize, PROT_NONE) == 0);
+#endif
+    g_trappedCrtPage = region.memory;
+    g_trappedCrtPageSize = region.pageSize;
+    g_trappedCrtReadHooks = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(TrappedCrtReadHook);
+    errno = 79;
+    Require(_new_setup_nid_postfix(trapped) == 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    g_trappedCrtPage = nullptr;
+    Require(errno == 79 && g_trappedCrtReadHooks >= 1);
+#ifdef _WIN32
+    Require(VirtualFree(region.memory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(region.memory, region.pageSize * 2) == 0);
+#endif
 }
 
 void ConstantChecks() {

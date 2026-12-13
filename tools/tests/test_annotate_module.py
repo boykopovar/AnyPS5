@@ -1074,6 +1074,20 @@ class InputProtectionTests(unittest.TestCase):
                         if other != suffix:
                             self.assertFalse(Path(str(prefix) + other).exists())
 
+    def test_directory_report_destination_preserves_earlier_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / "input.prx"
+            module.write_bytes(build_module())
+            (root / "report.asm").mkdir()
+            first = root / "report.imports.txt"
+            first.write_bytes(b"previous report")
+            with mock.patch.object(annotate_module, "disassemble", return_value=[]):
+                with self.assertRaisesRegex(annotate_module.ModuleError, "output must be a file"):
+                    annotate_module.annotate(str(module), str(root / "report"), annotate_module.Namer({}))
+            self.assertEqual(first.read_bytes(), b"previous report")
+            self.assertFalse((root / "report.exports.txt").exists())
+
     def test_hardlinked_outputs_preserve_the_input_and_existing_reports(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

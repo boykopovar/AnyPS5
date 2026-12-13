@@ -154,7 +154,18 @@ struct CopiedUnits {
     }
 };
 
-CopiedUnits CopyUnits(const StringImpl* impl, const char* message) {
+struct GuestUnits {
+    const std::uint8_t* data = nullptr;
+    unsigned length = 0;
+    bool is8Bit = true;
+
+    const std::uint8_t* DataOrEmpty() const {
+        static const std::uint8_t empty[2] = {};
+        return data ? data : empty;
+    }
+};
+
+GuestUnits CheckedUnits(const StringImpl* impl, const char* message) {
     if (!impl) return {};
     StringImpl header{};
     if (!CopyIn(impl, header)) throw std::invalid_argument(message);
@@ -166,10 +177,16 @@ CopiedUnits CopyUnits(const StringImpl* impl, const char* message) {
     const std::size_t byteLength = static_cast<std::size_t>(header.length) * unitSize;
     if (byteLength && (!ValidSpan(header.data, byteLength) || !CheckReadable(header.data, byteLength)))
         throw std::invalid_argument(message);
-    CopiedUnits units{{}, header.length, is8Bit};
+    return {byteLength ? static_cast<const std::uint8_t*>(static_cast<const void*>(header.data)) : nullptr, header.length, is8Bit};
+}
+
+CopiedUnits CopyUnits(const StringImpl* impl, const char* message) {
+    const GuestUnits guest = CheckedUnits(impl, message);
+    CopiedUnits units{{}, guest.length, guest.is8Bit};
+    const std::size_t byteLength = static_cast<std::size_t>(guest.length) * (guest.is8Bit ? 1u : 2u);
     if (byteLength) {
         units.bytes.resize(byteLength);
-        if (!CopyInBytes(units.bytes.data(), header.data, byteLength))
+        if (!CopyInBytes(units.bytes.data(), guest.data, byteLength))
             throw std::invalid_argument(message);
     }
     return units;
@@ -364,7 +381,7 @@ int Match(RegularExpressionPrivate* dPtr, RegularExpressionPrivate& dState, cons
         throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private state");
     if (!dState.regExpByteCode) return -1;
     if (!stringRef.impl) return -1;
-    const CopiedUnits input = CopyUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
+    const GuestUnits input = CheckedUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
     int matchedLength = 0;
     const int begin = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, startFrom, &matchedLength);
     if (!CopyOutAtOffset(dPtr, offsetof(RegularExpressionPrivate, lastMatchLength), dState.lastMatchLength))
@@ -545,7 +562,7 @@ int APS5_VABI _ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE(const R
     int lastPos = -1;
     int lastMatchLength = -1;
     if (dState.regExpByteCode && stringRef.impl) {
-        const CopiedUnits input = CopyUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
+        const GuestUnits input = CheckedUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
         int start = 0;
         int pos = -1;
         do {

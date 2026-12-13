@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -199,6 +200,15 @@ int main() {
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(std::uintptr_t{0x10})); }, __LINE__);
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(noAccessPage)); }, __LINE__);
     expectRejected([&] { FcPatternFormat(pattern, reinterpret_cast<const FcChar8*>(unterminated)); }, __LINE__);
+    for (FcPattern* target : {pattern, static_cast<FcPattern*>(nullptr)}) {
+        bool faulted = false;
+        try {
+            FcPatternFormat(target, nullptr);
+        } catch (const std::runtime_error& error) {
+            faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        CHECK(faulted);
+    }
 #ifdef _WIN32
     VirtualFree(guardedPages, 0, MEM_RELEASE);
 #else
