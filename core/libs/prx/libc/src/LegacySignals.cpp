@@ -48,6 +48,10 @@ int LegacySigvec_nid_no_patch(int signal, const GuestSignalVector* replacement, 
         output.mask = std::bit_cast<std::int32_t>(old.mask.bits[0]);
         output.flags = old.flags ^ 2;
         if (!GuestCopyOut_nid_no_patch(previous, &output, sizeof(output))) {
+            access.reset();
+            if (replacement != nullptr) {
+                forward(signal, &old, nullptr);
+            }
             *__error_nid_postfix() = 14;
             return -1;
         }
