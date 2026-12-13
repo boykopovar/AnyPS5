@@ -149,7 +149,7 @@ def regression_plan(output):
         raise ValueError("need distinct full commit IDs")
     subprocess.run(["git", "merge-base", "--is-ancestor", old, new], check=True, timeout=10)
     candidates = subprocess.check_output(["git", "rev-list", "--bisect", old + ".." + new],
-                                         text=True, timeout=10).splitlines()
+                                         text=True, encoding="utf-8", timeout=10).splitlines()
     candidates = [c for c in candidates if c not in (old, new)]
     return dict(baseline=old, candidate=new, untested=candidates,
                 action="Confirm endpoints twice in the same scene before testing the midpoint. No cause established." if candidates else
