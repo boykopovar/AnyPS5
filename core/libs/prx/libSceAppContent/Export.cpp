@@ -102,8 +102,10 @@ std::atomic<std::uint64_t>& Download0QuotaMiB() {
 }
 
 int UpdateDownloadQuota(const char* mountPoint, std::atomic<std::uint64_t>& quota, std::uint64_t requested, bool expand) {
-    const auto directory = ResolvePath_nid_no_patch(mountPoint);
-    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    if (expand) {
+        const auto directory = ResolvePath_nid_no_patch(mountPoint);
+        if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    }
     std::uint64_t current = quota.load();
     while ((expand ? requested > current : requested < current) && !quota.compare_exchange_weak(current, requested)) {}
     return 0;
@@ -550,7 +552,7 @@ int APS5_VABI sceAppContentDownload1Expand(size_t size) {
 
 int APS5_VABI sceAppContentDownload1Shrink(size_t size) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    if (size == 0) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    if (size == 0) NotImplemented_nid_no_patch(__func__);
     return UpdateDownloadQuota("/download1", download1QuotaBytes, size, false);
 }
 

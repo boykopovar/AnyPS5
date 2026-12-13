@@ -232,7 +232,7 @@ int main() {
     { std::ofstream file(download1Data / "used.bin", std::ios::binary); file << std::string(1024, 'x'); }
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
     Require(download1Space == 2047);
-    Require(sceAppContentDownload1Shrink(0) == ErrorParameter);
+    Require(reachesService([&] { sceAppContentDownload1Shrink(0); }));
     Require(sceAppContentDownload1Shrink(3 * 1024 * 1024) == 0);
     Require(sceAppContentDownloadDataGetAvailableSpaceKb(&download1Mount, &download1Space) == 0);
     Require(download1Space == 2047);
