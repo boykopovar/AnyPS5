@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/exceptions/Unwind.hpp"
+#include "prx/libc/include/exceptions/CompactUnwind.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #else
 #include <dlfcn.h>
 #endif
+#include <span>
 #include <string>
 #include <stdexcept>
 #include <typeinfo>
@@ -330,6 +332,106 @@ void CheckPersonalityEdgeCases() {
     );
 }
 
+void CheckCompactUnwindValidation() {
+    LibcUnwind::Rules rules {};
+    Require(!LibcUnwind::CompactUnwindRules(0x02000000u, {}, rules), "frameless encoding with zero stack size was accepted");
+    Require(!LibcUnwind::CompactUnwindRules(0x02010800u, {}, rules), "frameless encoding with stack smaller than saved registers was accepted");
+    const unsigned char zeroImmediate[4] = {0, 0, 0, 0};
+    Require(!LibcUnwind::CompactUnwindRules(0x03000000u, zeroImmediate, rules), "mode 3 encoding with zero immediate was accepted");
+    Require(!LibcUnwind::CompactUnwindRules(0x03002400u, zeroImmediate, rules), "mode 3 encoding with stack smaller than saved registers was accepted");
+    Require(!LibcUnwind::CompactUnwindRules(0x01000001u, {}, rules), "rbp-frame encoding with index >= slot was accepted");
+    Require(!LibcUnwind::CompactUnwindRules(0x01020009u, {}, rules), "rbp-frame encoding with duplicate register was accepted");
+
+    Require(LibcUnwind::CompactUnwindRules(0x01020011u, {}, rules), "valid rbp-frame encoding was rejected");
+    Require(rules.cfaRegister == 6 && rules.cfaOffset == 16, "valid rbp-frame encoding produced wrong cfa");
+    Require(rules.registers[3].kind == 1 && rules.registers[3].offset == -32, "valid rbp-frame encoding produced wrong rbx offset");
+    Require(rules.registers[12].kind == 1 && rules.registers[12].offset == -24, "valid rbp-frame encoding produced wrong r12 offset");
+
+    Require(LibcUnwind::CompactUnwindRules(0x02030800u, {}, rules), "valid frameless encoding was rejected");
+    Require(rules.cfaRegister == 7 && rules.cfaOffset == 24, "valid frameless encoding produced wrong cfa");
+    const unsigned char validImmediate[4] = {0x10, 0, 0, 0};
+    Require(LibcUnwind::CompactUnwindRules(0x03000000u, validImmediate, rules), "valid mode 3 encoding was rejected");
+    Require(rules.cfaRegister == 7 && rules.cfaOffset == 16, "valid mode 3 encoding produced wrong cfa");
+
+    const std::uint32_t wrappedWords[19] = {
+        1u,
+        28u,
+        1u,
+        0u,
+        0u,
+        32u,
+        2u,
+        0x02010000u,
+        0xfffffff0u,
+        56u,
+        0u,
+        0xffffffffu,
+        0u,
+        0u,
+        3u,
+        (2u << 16) | 12u,
+        (0u << 16) | 20u,
+        (0u << 24) | 0x000000u,
+        (0u << 24) | 0x000020u,
+    };
+    unsigned char wrappedBytes[sizeof(wrappedWords)] {};
+    std::memcpy(wrappedBytes, wrappedWords, sizeof(wrappedWords));
+    LibcUnwind::CompactEntry entry {};
+    Require(
+        LibcUnwind::ParseCompactUnwind({wrappedBytes, sizeof(wrappedBytes)}, {}, 0xfffffff8u, nullptr, nullptr, entry) == LibcUnwind::CompactParse::Miss,
+        "compressed pageFunction + offset wrap did not miss"
+    );
+
+    const std::uint32_t wrappedPageWords[13] = {
+        1u,
+        28u,
+        0u,
+        0u,
+        0u,
+        28u,
+        2u,
+        0x1000u,
+        0xfffffffcu,
+        0u,
+        0x2000u,
+        0u,
+        0u,
+    };
+    unsigned char wrappedPageBytes[sizeof(wrappedPageWords)] {};
+    std::memcpy(wrappedPageBytes, wrappedPageWords, sizeof(wrappedPageWords));
+    Require(
+        LibcUnwind::ParseCompactUnwind({wrappedPageBytes, sizeof(wrappedPageBytes)}, {}, 0x1000u, nullptr, nullptr, entry) == LibcUnwind::CompactParse::Miss,
+        "wrapped pageOffset did not miss"
+    );
+
+    const std::uint32_t emptyRangeWords[18] = {
+        1u,
+        28u,
+        0u,
+        0u,
+        0u,
+        28u,
+        2u,
+        0x1000u,
+        52u,
+        0u,
+        0x1000u,
+        0u,
+        0u,
+        2u,
+        (1u << 16) | 8u,
+        0x1000u,
+        0x02010000u,
+        0u,
+    };
+    unsigned char emptyRangeBytes[sizeof(emptyRangeWords)] {};
+    std::memcpy(emptyRangeBytes, emptyRangeWords, sizeof(emptyRangeWords));
+    Require(
+        LibcUnwind::ParseCompactUnwind({emptyRangeBytes, sizeof(emptyRangeBytes)}, {}, 0x1000u, nullptr, nullptr, entry) == LibcUnwind::CompactParse::Miss,
+        "zero-length compact unwind range did not miss"
+    );
+}
+
 int main() {
 #if defined(_WIN32)
     CheckUnicodeModulePath();
@@ -338,4 +440,5 @@ int main() {
     CheckBacktrace();
     CheckUnreadableOutputs();
     CheckPersonalityEdgeCases();
+    CheckCompactUnwindValidation();
 }

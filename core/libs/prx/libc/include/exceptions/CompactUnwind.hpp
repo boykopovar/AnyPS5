@@ -55,9 +55,11 @@ inline bool CompactUnwindRules(std::uint32_t encoding, std::span<const unsigned 
         save(6, -16);
         auto locations = encoding & 0x7fffu;
         const auto slot = static_cast<std::intptr_t>((encoding >> 16) & 0xffu);
+        bool seen[6] = {};
         for (int index = 0; index < 5; ++index) {
             unsigned reg = 0;
-            switch (locations & 7u) {
+            const auto code = locations & 7u;
+            switch (code) {
             case 1: reg = 3; break;
             case 2: reg = 12; break;
             case 3: reg = 13; break;
@@ -66,7 +68,11 @@ inline bool CompactUnwindRules(std::uint32_t encoding, std::span<const unsigned 
             case 0: break;
             default: return false;
             }
-            if (reg) save(reg, -16 - 8 * slot + 8 * index);
+            if (reg) {
+                if (index >= slot || seen[code]) return false;
+                seen[code] = true;
+                save(reg, -16 - 8 * slot + 8 * index);
+            }
             locations >>= 3;
         }
         return true;
@@ -87,7 +93,7 @@ inline bool CompactUnwindRules(std::uint32_t encoding, std::span<const unsigned 
         if (totalStack > 0x10000000ull) return false;
         stackSize = static_cast<std::uint32_t>(totalStack);
     }
-    if (stackSize > 0x10000000u) return false;
+    if (stackSize > 0x10000000u || stackSize < 8u * (regCount + 1u)) return false;
     rules.cfaRegister = 7;
     rules.cfaOffset = static_cast<std::intptr_t>(stackSize);
     unsigned permuted[6] = {};
@@ -170,14 +176,14 @@ inline CompactParse ParseCompactUnwind(std::span<const unsigned char> info, std:
     if (!ok || low >= last) return CompactParse::Miss;
     const auto pageFunction = read(indexOffset + static_cast<std::size_t>(low) * 12u);
     const auto nextFunction = read(indexOffset + static_cast<std::size_t>(low + 1) * 12u);
-    const auto pageOffset = read(indexOffset + static_cast<std::size_t>(low) * 12u + 4u);
+    const auto pageOffset = static_cast<std::size_t>(read(indexOffset + static_cast<std::size_t>(low) * 12u + 4u));
     const auto lsdaOffset = read(indexOffset + static_cast<std::size_t>(low) * 12u + 8u);
     const auto lsdaEnd = read(indexOffset + static_cast<std::size_t>(low + 1) * 12u + 8u);
     if (!ok || pageOffset == 0 || target < pageFunction) return CompactParse::Miss;
     const auto pageKind = read(pageOffset);
     const auto pagePacked = read(pageOffset + 4u);
     if (!ok) return CompactParse::Miss;
-    const auto entryOffset = pagePacked & 0xffffu;
+    const auto entryOffset = static_cast<std::size_t>(pagePacked & 0xffffu);
     const auto entryCount = pagePacked >> 16;
     if (entryCount == 0) return CompactParse::Miss;
     std::uint32_t encoding = 0;
@@ -206,7 +212,7 @@ inline CompactParse ParseCompactUnwind(std::span<const unsigned char> info, std:
     } else if (pageKind == 3) {
         const auto encodingPacked = read(pageOffset + 8u);
         if (!ok) return CompactParse::Miss;
-        const auto encodingsOffset = encodingPacked & 0xffffu;
+        const auto encodingsOffset = static_cast<std::size_t>(encodingPacked & 0xffffu);
         const auto encodingsCount = encodingPacked >> 16;
         const auto pageTarget = target - pageFunction;
         const auto pageLast = entryCount - 1;
@@ -228,9 +234,18 @@ inline CompactParse ParseCompactUnwind(std::span<const unsigned char> info, std:
         if (low >= entryCount) return CompactParse::Miss;
         const auto packed = read(pageOffset + entryOffset + static_cast<std::size_t>(low) * 4u);
         if (!ok) return CompactParse::Miss;
-        functionOffset = pageFunction + (packed & 0x00ffffffu);
-        if (low < pageLast) functionEndOffset = pageFunction + (read(pageOffset + entryOffset + static_cast<std::size_t>(low + 1) * 4u) & 0x00ffffffu);
-        else functionEndOffset = nextFunction;
+        auto addCompressed = [&](std::uint32_t delta, std::uint32_t& out) {
+            if (delta > 0xffffffffu - pageFunction) return false;
+            out = pageFunction + delta;
+            return true;
+        };
+        if (!addCompressed(packed & 0x00ffffffu, functionOffset)) return CompactParse::Miss;
+        if (low < pageLast) {
+            const auto nextPacked = read(pageOffset + entryOffset + static_cast<std::size_t>(low + 1) * 4u);
+            if (!ok || !addCompressed(nextPacked & 0x00ffffffu, functionEndOffset)) return CompactParse::Miss;
+        } else {
+            functionEndOffset = nextFunction;
+        }
         const auto encodingIndex = packed >> 24;
         if (encodingIndex < commonCount) encoding = read(commonOffset + static_cast<std::size_t>(encodingIndex) * 4u);
         else {
@@ -239,7 +254,7 @@ inline CompactParse ParseCompactUnwind(std::span<const unsigned char> info, std:
             encoding = read(pageOffset + encodingsOffset + static_cast<std::size_t>(localIndex) * 4u);
         }
     } else return CompactParse::Miss;
-    if (!ok || target < functionOffset || target > functionEndOffset || functionEndOffset < functionOffset) return CompactParse::Miss;
+    if (!ok || target < functionOffset || target >= functionEndOffset || functionEndOffset <= functionOffset) return CompactParse::Miss;
     const auto mode = encoding & 0x0f000000u;
     if (mode == 0) return CompactParse::Failed;
     if (mode == 0x04000000u) {
