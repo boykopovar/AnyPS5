@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -323,6 +324,10 @@ void CheckFriends() {
     const NpScoreFriendRankingOption rankFive{24, &five, nullptr};
     Require(sceNpScoreGetFriendsRanking(req, 1, 0, nullptr, 0x80, nullptr, 0, nullptr, 0, 0, nullptr, nullptr, &shortOption) == InvalidArgument, "sceNpScoreGetFriendsRanking", "a null rank array was taken");
     Require(sceNpScoreGetFriendsRanking(req, 1, 0, ranks, 0x88, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, &shortOption) == InvalidAlignment, "sceNpScoreGetFriendsRanking", "the rank array size was not checked before the option");
+    const std::uint64_t overflowCount = (std::numeric_limits<std::uint64_t>::max() / 0x80) + 2;
+    const auto* const invalidOption = reinterpret_cast<const NpScoreFriendRankingOption*>(0x10);
+    Require(sceNpScoreGetFriendsRanking(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, overflowCount, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRanking", "an overflowing arrayNum bypassed rank array alignment before reading the option");
+    Require(sceNpScoreGetFriendsRankingAsync(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, overflowCount, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRankingAsync", "an overflowing arrayNum bypassed rank array alignment before reading the option");
     errno = 71;
     Require(sceNpScoreGetFriendsRanking(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, reinterpret_cast<const NpScoreFriendRankingOption*>(0x10)) == InvalidArgument, "sceNpScoreGetFriendsRanking", "unmapped option was taken");
     Require(errno == 71, "sceNpScoreGetFriendsRanking", "errno was not preserved");
@@ -364,6 +369,10 @@ void CheckRangeAndFriendsA() {
     Require(rangeAAsync(req, 1, 1, ranksA, 0x90, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreGetRankingByRangeAAsync", "valid arguments did not return SIGNED_OUT");
     Require(friendsA(req, 1, 1, nullptr, 0x90, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == InvalidArgument, "sceNpScoreGetFriendsRankingA", "a null rank array was taken");
     Require(friendsA(req, 1, 1, ranksA, 0x80, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == InvalidAlignment, "sceNpScoreGetFriendsRankingA", "a rank array size other than 0x90 per friend was taken");
+    const std::uint64_t overflowCountA = (std::numeric_limits<std::uint64_t>::max() / 0x90) + 2;
+    const auto* const invalidOption = reinterpret_cast<const NpScoreFriendRankingOption*>(0x10);
+    Require(friendsA(req, 1, 1, ranksA, 0x110, nullptr, 0, nullptr, 0, overflowCountA, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRankingA", "an overflowing arrayNum bypassed rank array alignment before reading the option");
+    Require(friendsAAsync(req, 1, 1, ranksA, 0x110, nullptr, 0, nullptr, 0, overflowCountA, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRankingAAsync", "an overflowing arrayNum bypassed rank array alignment before reading the option");
     Require(friendsA(req, 1, 1, ranksA, 0x90, nullptr, 0, infos, 400, 1, nullptr, nullptr, nullptr) == InvalidAlignment, "sceNpScoreGetFriendsRankingA", "an info array size other than 200 per friend was taken");
     CheckOffline("sceNpScoreGetFriendsRankingA", friendsA(req, 1, 1, ranksA, 0x120, nullptr, 0, nullptr, 0, 2, nullptr, nullptr, nullptr), req);
     Require(friendsAAsync(req, 1, 0, ranksA, 0x90, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreGetFriendsRankingAAsync", "valid arguments did not return SIGNED_OUT");
@@ -519,6 +528,10 @@ void CheckCrossSave() {
 
     req = NewRequest();
     Require(friends(req, 1, 1, ranks, 0x88, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == InvalidAlignment, "sceNpScoreGetFriendsRankingForCrossSave", "0x88 bytes per friend were taken");
+    const std::uint64_t overflowCount = (std::numeric_limits<std::uint64_t>::max() / 0x80) + 2;
+    const auto* const invalidOption = reinterpret_cast<const NpScoreFriendRankingOption*>(0x10);
+    Require(friends(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, overflowCount, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRankingForCrossSave", "an overflowing arrayNum bypassed rank array alignment before reading the option");
+    Require(friendsAsync(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, overflowCount, nullptr, nullptr, invalidOption) == InvalidAlignment, "sceNpScoreGetFriendsRankingForCrossSaveAsync", "an overflowing arrayNum bypassed rank array alignment before reading the option");
     CheckOffline("sceNpScoreGetFriendsRankingForCrossSave", friends(req, 1, 1, ranks, 0x80, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr), req);
     Require(friendsAsync(req, 1, 0, ranks, 0x80, nullptr, 0, nullptr, 0, 1, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreGetFriendsRankingForCrossSaveAsync", "valid arguments did not return SIGNED_OUT");
     sceNpScoreDeleteRequest(req);

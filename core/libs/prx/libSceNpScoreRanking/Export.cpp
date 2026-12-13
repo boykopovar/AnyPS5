@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -149,7 +150,7 @@ int GetRankingByNpId(int reqId, const void* npIdArray, std::uint64_t npIdArraySi
 
 int GetFriendsRanking(int reqId, int includeSelf, void* rankArray, std::uint64_t rankArraySize, void* commentArray, std::uint64_t commentArraySize, void* infoArray, std::uint64_t infoArraySize, std::uint64_t arrayNum, const NpScoreFriendRankingOption* option, std::uint64_t rankDataSize = RANK_DATA_SIZE) {
     if (!rankArray) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
-    if (rankArraySize != arrayNum * rankDataSize) return SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
+    if (arrayNum > std::numeric_limits<std::uint64_t>::max() / rankDataSize || rankArraySize != arrayNum * rankDataSize) return SCE_NP_COMMUNITY_ERROR_INVALID_ALIGNMENT;
     std::uint32_t startSerialRank = 1;
     if (includeSelf == 0) {
         if (option) return SCE_NP_COMMUNITY_ERROR_INVALID_ARGUMENT;
