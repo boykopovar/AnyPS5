@@ -29,6 +29,7 @@ namespace Graphics {
 class StorageTexture;
 class TextureService;
 struct HtileMaskClear;
+enum class ComputePipelineReplayStatus;
 }
 
 // Stage A of a dispatch's resource build (see VulkanDevice::PrepareDispatch); opaque to callers.
@@ -82,14 +83,42 @@ public:
 class VulkanDevice {
 public:
     explicit VulkanDevice(const PresentationWindow* window = nullptr);
-    struct CompileOnly {};
-    explicit VulkanDevice(CompileOnly);
+    struct CompileOnly {
+        enum class Warm { None, Build, DryRun };
+        Warm warm = Warm::None;
+        bool probe = false;
+    };
+    explicit VulkanDevice(CompileOnly options);
+    struct PipelineWarmTotals {
+        std::uint64_t needed = 0;
+        std::uint64_t created = 0;
+        std::uint64_t resident = 0;
+        std::uint64_t wouldCompile = 0;
+        std::uint64_t unprobed = 0;
+        std::uint64_t skipped = 0;
+        std::uint64_t refused = 0;
+        std::uint64_t cancelled = 0;
+        std::uint64_t failed = 0;
+        double longestMilliseconds = 0;
+    };
+    PipelineWarmTotals WarmPipelineJournal();
+    void CancelPipelineWarm();
+    bool ProbesPipelineCompiles() const;
+    struct RetranslatedBuild {
+        enum class Outcome { Created, Journaled, Refused, Cancelled, MemoryRefused };
+        Outcome outcome;
+        std::string reason;
+        double milliseconds = 0;
+        std::vector<std::byte> graphicsRecipe;
+    };
+    [[nodiscard]] bool BindPipelineJournal();
+    [[nodiscard]] RetranslatedBuild BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    [[nodiscard]] RetranslatedBuild BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout);
+    void FinishRetranslatedBuilds();
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;
-    // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
-    // replay's hook, on its threads): false when the device already holds a pipeline for the module.
-    bool ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    Graphics::ComputePipelineReplayStatus ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     bool HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     bool HasReadyComputePipeline(const ShaderRecompiler::RecompileResult& shader) const;
     enum class ColdIndirectResult : std::uint8_t { Empty, NonEmpty, Unreadable };
@@ -103,6 +132,7 @@ public:
     // Starts the journal replay if the device has not (a headless device starts it at its first
     // draw or dispatch) and joins it (tests; the teardown joins it anyway).
     void WaitForPipelineJournalReplay();
+    bool CanPersistPipelineJournal() const;
     void SavePipelineCache();
     // Compute pipelines this device built, by dispatches and by the journal replay (tests).
     std::uint64_t ComputePipelinesCreated() const;
@@ -451,7 +481,7 @@ public:
     std::uint32_t computeSubgroupSize(const ShaderRecompiler::RecompileResult& shader) const;
     VkPipelineShaderStageCreateFlags computeStageFlags(const ShaderRecompiler::RecompileResult& shader) const;
     ComputePipelineCapture computePipelineCapture(const ShaderRecompiler::RecompileResult& shader, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> bindingFlags, VkShaderStageFlags pushStages) const;
-    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin);
+    std::shared_ptr<ComputePipelineObjects> createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin, bool probe = false);
     bool completionStoresOver(std::uint64_t address, std::size_t bytes) const;
     bool copyWaitsOnCompletions(std::uint64_t address, std::size_t bytes) const;
     struct SplitSlice {
@@ -479,7 +509,8 @@ private:
     static constexpr std::uint32_t SplitSelectWords = SplitSelectArgumentWords + 4u * (SplitSelectMaxTargets + 1u);
     void recordSplitSelect(const Graphics::Context& context, VkCommandBuffer commands, VkDescriptorSet stateSet, const SplitSlice& slice, std::uint64_t listBase);
     std::optional<SplitSlice> splitSlice;
-    VulkanDevice(const PresentationWindow* window, bool compileOnly);
+    VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options);
+    Graphics::ComputePipelineReplayStatus warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     friend struct VulkanDeviceTestAccess;
     void setWorkGroupCountLimitX(std::uint32_t limit);
     std::pair<VkBuffer, std::uint64_t> scratchPoolHeader(const ShaderRecompiler::RecompileResult& shader) const;
