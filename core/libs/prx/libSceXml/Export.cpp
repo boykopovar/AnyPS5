@@ -142,7 +142,6 @@ void XmlTerminate(XmlHandle* self) {
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
     XmlEngineRelease();
-    g_xmlActiveInitializers.store(0);
     if (g_xmlAllocatorWrapper != nullptr) {
         XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
         g_xmlAllocatorWrapper = nullptr;
@@ -150,6 +149,7 @@ void XmlTerminate(XmlHandle* self) {
     XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     localSelf.impl = nullptr;
     CopyOutGuest(self, localSelf);
+    g_xmlActiveInitializers.store(0);
 }
 
 void APS5_VABI XmlMemAllocatorDestroy_nid_no_patch(XmlMemAllocator*) {
