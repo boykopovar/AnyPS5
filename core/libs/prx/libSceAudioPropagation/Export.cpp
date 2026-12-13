@@ -108,9 +108,9 @@ struct SystemAttributes {
 
 struct SourceState {
     SourceInfo info{};
-    std::array<AudioPropagationHandle, MaxPaths> pathHandles{};
-    std::array<PathState, MaxPaths> paths{};
-    std::array<PathRender, MaxPaths> pathRenders{};
+    std::vector<AudioPropagationHandle> pathHandles;
+    std::vector<PathState> paths;
+    std::vector<PathRender> pathRenders;
 };
 
 struct PortalAttributes {
@@ -309,7 +309,7 @@ void requireNoPropagation(bool none, const char* function) {
     if (!none) throw std::runtime_error(std::string(function) + ": rays or audio paths are outside the no-propagation model");
 }
 
-SourceInfo DefaultSourceInfo(AudioPropagationHandle system) {
+SourceInfo DefaultSourceInfo(AudioPropagationHandle system, std::uint32_t pathCapacity) {
     SourceInfo info{};
     info.system = system;
     info.direction[2] = 1.0f;
@@ -321,7 +321,7 @@ SourceInfo DefaultSourceInfo(AudioPropagationHandle system) {
     info.attribute3Values[1] = 30.0f;
     info.attribute3Values[2] = 0.7f;
     info.attribute3Values[3] = 270.0f;
-    info.pathCapacity = MaxPaths;
+    info.pathCapacity = pathCapacity;
     return info;
 }
 
@@ -521,10 +521,11 @@ void commitPathUpdate(SourceState& sourceState, const PreparedPathUpdate& update
     sourceState.pathRenders[update.slot] = update.render;
 }
 
-std::array<PreparedPathUpdate, MaxPaths> prepareCalculatedPaths(const Registry& state, AudioPropagationHandle source, AudioPropagationHandle system, const std::vector<AudioPath>& computed) {
+std::vector<PreparedPathUpdate> prepareCalculatedPaths(const Registry& state, AudioPropagationHandle source, AudioPropagationHandle system, const std::vector<AudioPath>& computed) {
     const auto& sourceState = state.sources.at(source);
-    std::array<PreparedPathUpdate, MaxPaths> prepared{};
-    for (std::uint32_t slot = 0; slot < MaxPaths; ++slot) {
+    const auto capacity = static_cast<std::uint32_t>(sourceState.pathHandles.size());
+    std::vector<PreparedPathUpdate> prepared(capacity);
+    for (std::uint32_t slot = 0; slot < capacity; ++slot) {
         PathState updated{};
         if (slot < computed.size()) {
             updated.data = computed[slot];
@@ -797,6 +798,8 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
     require(outSource != nullptr, __func__);
     auto& state = registry();
     std::lock_guard lock(state.mutex);
+    requireSystem(state, system, __func__);
+    const auto capacity = reinterpret_cast<const SystemState*>(system)->pathCapacityPerSource;
     AudioPropagationHandle source = 0;
     createObjectLocked(state, system, Kind::Source, &source, __func__);
     if (!copyGuestOut(outSource, source)) {
@@ -804,16 +807,19 @@ std::int32_t APS5_VABI sceAudioPropagationSourceCreate(AudioPropagationHandle sy
         return ErrorNullPointer;
     }
     SourceState created{};
-    created.info = DefaultSourceInfo(system);
+    created.info = DefaultSourceInfo(system, capacity);
+    created.pathHandles.resize(capacity);
+    created.paths.resize(capacity);
+    created.pathRenders.resize(capacity);
     std::uint32_t builtCount = 0;
     try {
-        for (; builtCount < MaxPaths; ++builtCount) {
+        for (; builtCount < capacity; ++builtCount) {
             auto& handle = created.pathHandles[builtCount];
             createObjectLocked(state, system, Kind::Path, &handle, __func__, source, builtCount);
             created.paths[builtCount].data.desc = {PathId, sizeof(AudioPath)};
             created.paths[builtCount].data.flags = PathInvalid;
         }
-        state.sources.emplace(source, created);
+        state.sources.emplace(source, std::move(created));
     } catch (...) {
         for (std::uint32_t idx = 0; idx < builtCount; ++idx) {
             state.objects.erase(created.pathHandles[idx]);
@@ -878,7 +884,8 @@ std::int32_t APS5_VABI sceAudioPropagationSourceGetAudioPathCount(AudioPropagati
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     require(count != nullptr, __func__);
-    if (!copyGuestOut(count, static_cast<std::uint32_t>(MaxPaths))) return ErrorNullPointer;
+    const auto capacity = static_cast<std::uint32_t>(state.sources.at(source).pathHandles.size());
+    if (!copyGuestOut(count, capacity)) return ErrorNullPointer;
     return 0;
 }
 
@@ -888,8 +895,9 @@ std::int32_t APS5_VABI sceAudioPropagationSourceGetAudioPath(AudioPropagationHan
     const auto found = state.objects.find(source);
     if (found == state.objects.end() || found->second.kind != Kind::Source || !liveSystem(state, found->second.system)) return ErrorInvalidHandle;
     if (!outPath) return ErrorNullPointer;
-    if (index >= MaxPaths) return ErrorInvalidArgument;
-    if (!copyGuestOut(outPath, state.sources.at(source).pathHandles[index])) return ErrorNullPointer;
+    const auto& owned = state.sources.at(source).pathHandles;
+    if (index >= owned.size()) return ErrorInvalidArgument;
+    if (!copyGuestOut(outPath, owned[index])) return ErrorNullPointer;
     return 0;
 }
 
@@ -1072,9 +1080,9 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPaths(AudioPropagationHa
     const auto sourceSystem = requireObject(state, source, Kind::Source, __func__).system;
     require(count == 0 || entries != nullptr, __func__);
     auto& sourceState = state.sources.at(source);
-    std::array<PreparedPathUpdate, MaxPaths> updates{};
-    std::uint32_t updateCount = 0;
-    std::uint64_t seenMask = 0;
+    std::vector<PreparedPathUpdate> updates;
+    updates.reserve(count);
+    std::vector<bool> seen(sourceState.pathHandles.size(), false);
     for (std::uint32_t index = 0; index < count; ++index) {
         PathEntry entry{};
         require(copyGuestIn(entry, static_cast<const PathEntry*>(entries) + index), __func__);
@@ -1082,12 +1090,12 @@ std::int32_t APS5_VABI sceAudioPropagationSourceSetAudioPaths(AudioPropagationHa
         const auto objIt = state.objects.find(entry.path);
         require(objIt != state.objects.end() && objIt->second.kind == Kind::Path && objIt->second.parentSource == source && liveSystem(state, objIt->second.system), __func__);
         const std::uint32_t slot = objIt->second.pathSlot;
-        require((seenMask & (1ull << slot)) == 0, __func__);
-        seenMask |= (1ull << slot);
+        require(slot < seen.size() && !seen[slot], __func__);
+        seen[slot] = true;
         const auto updated = validatedPathForSystem(state, sourceSystem, entry.data, entry.gain, __func__);
-        updates[updateCount++] = {slot, updated, buildPathRender(state, sourceState, slot, sourceSystem, updated)};
+        updates.push_back({slot, updated, buildPathRender(state, sourceState, slot, sourceSystem, updated)});
     }
-    for (std::uint32_t idx = 0; idx < updateCount; ++idx) commitPathUpdate(sourceState, updates[idx]);
+    for (const auto& update : updates) commitPathUpdate(sourceState, update);
     return 0;
 }
 

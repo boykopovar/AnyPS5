@@ -1,0 +1,5 @@
+# libSceAudioSystem
+
+## change [Unknown NIDs `uoPBJTVWhrg`, `mS9gpe47Eio`, `ds20PmJfSSk` and `FkFcs7NTFDo`]
+
+- [Unknown NIDs `uoPBJTVWhrg`, `mS9gpe47Eio`, `ds20PmJfSSk` and `FkFcs7NTFDo`](../../../core/libs/prx/libSceAudioSystem/Export.cpp) (libSceAudioSystem) - names and the meaning of both values are unknown; the 32-bit parameter types and `int` results come from the bodies, not from a prototype. In firmware 13.42's `libSceAudioSystem.sprx` (SHA-256 `f178318d6bc450277e12ff414759946547ffbbd38183f35e081abd7ec9cb057c`), read from disassembly and not run on a console, all four return 0. `uoPBJTVWhrg` (`0x19e0`) stores its argument in a module value that starts at -1 and `mS9gpe47Eio` (`0x19f0`) writes it to its pointer; `ds20PmJfSSk` (`0x1a00`) stores its argument in a second value, starting at 0, only while that is 0, and `FkFcs7NTFDo` (`0x1a20`) writes it to its pointer and then clears it. Firmware does not check either pointer and faults on a bad one; here that calls `GuestFault_nid_no_patch`, and `FkFcs7NTFDo` then keeps the value.

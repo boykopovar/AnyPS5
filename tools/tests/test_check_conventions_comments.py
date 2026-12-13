@@ -681,15 +681,17 @@ class TestFixtureExportTests(unittest.TestCase):
             )
 
     def test_pragma_once_is_allowed_whatever_its_spacing(self):
-        for directive in ("#pragma once", "#pragma  once", "#pragma\t once", "#  pragma   once"):
+        allowed = ("#pragma once", "#pragma  once", "#pragma\t once", "#  pragma   once")
+        result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
+                             for index, directive in enumerate(allowed)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rejected = ("#pragma pack(1)", "#pragma  pack(1)", "#pragma oncely", "#pragma  once_more")
+        result = self.check({f"core/libs/prx/libSceAjm/include/Port{index}.hpp": f"{directive}\nint Port{index}();\n"
+                             for index, directive in enumerate(rejected)})
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for index, directive in enumerate(rejected):
             with self.subTest(directive=directive):
-                result = self.check("core/libs/prx/libSceAjm/include/Port.hpp", f"{directive}\nint Port();\n")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        for directive in ("#pragma pack(1)", "#pragma  pack(1)", "#pragma oncely", "#pragma  once_more"):
-            with self.subTest(directive=directive):
-                result = self.check("core/libs/prx/libSceAjm/include/Port.hpp", f"{directive}\nint Port();\n")
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("core/libs/prx/libSceAjm/include/Port.hpp:1: error: [extension]", result.stdout)
+                self.assertIn(f"core/libs/prx/libSceAjm/include/Port{index}.hpp:1: error: [extension]", result.stdout)
 
     def test_mock_in_tests_directory_is_not_an_export(self):
         result = self.check("core/libs/prx/libSceAudioOut/tests/Shutdown.cpp",

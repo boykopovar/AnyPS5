@@ -416,6 +416,11 @@ void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClea
         write == ReplacementWrite::PartialCpu ? "a partial CPU store after shared HTILE replacement" :
         write == ReplacementWrite::Fill ? "a plane fill after shared HTILE replacement" :
         "the second binding after shared HTILE replacement";
+    // A whole CPU store is proven through the write tracker, which does not cover a plane the device imports unwatched.
+    if (write == ReplacementWrite::Cpu && !AgcDriver::GuestMemory::Watched(Address(plane), PlaneBytes)) {
+        std::puts("host imports are compared, not watched: a complete CPU store after shared HTILE replacement is not tested");
+        return;
+    }
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), wholeWrite ? 0u : Covered, what);
 }
 
@@ -440,6 +445,10 @@ void SharedReplacementStencilClear(AgcDriver::VulkanDevice& device, const DepthF
     AgcDriver::GuestMemory::StoreOwnBytes(b.stencil, bytes, [&] {
         std::memset(block.Plane(first + 3), 3, bytes);
     });
+    if (wholeStencil && !AgcDriver::GuestMemory::Watched(b.stencil, PlaneBytes)) {
+        std::puts("host imports are compared, not watched: a complete stencil store after shared HTILE replacement is not tested");
+        return;
+    }
     RequireCount(DepthFastClearHarness::Draw(device, shaders, b, {.stencilTest = true, .stencil = equalClear}), wholeStencil ? 0u : Covered,
         wholeStencil ? "a complete stencil store after shared HTILE replacement" : "a partial stencil store after shared HTILE replacement");
     constexpr VkStencilOpState equalStored{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 3u};

@@ -388,6 +388,65 @@ void CheckLegacyModifiers(AgcDriver::VulkanDevice& device) {
     }
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 54> MadCode{
+    0x34020084, 0x34060086, 0xe0381000, 0x80000401, 0xbf8c3f70, 0xd541000a, 0x041a0b04, 0xd541000b,
+    0x0c1a0b04, 0xd541000c, 0x141a0b04, 0xd541000d, 0x1c1a0b04, 0xd541800e, 0x041a0b04, 0xd541800f,
+    0x0c1a0b04, 0xd5418010, 0x141a0b04, 0xd5418011, 0x1c1a0b04, 0x7e240306, 0xd51f0012, 0x00020b04,
+    0x7e260306, 0xd51f0013, 0x08020b04, 0x7e280306, 0xd51f0014, 0x10020b04, 0x7e2a0306, 0xd51f0015,
+    0x18020b04, 0x7e2c0306, 0xd51f8016, 0x00020b04, 0x7e2e0306, 0xd51f8017, 0x08020b04, 0x7e300306,
+    0xd51f8018, 0x10020b04, 0x7e320306, 0xd51f8019, 0x18020b04, 0xe0781000, 0x80010a03, 0xe0781010,
+    0x80010e03, 0xe0781020, 0x80011203, 0xe0781030, 0x80011603, 0xbf810000,
+};
+
+void CheckMadModifiers(AgcDriver::VulkanDevice& device) {
+    struct Row {
+        std::array<std::uint32_t, 3> operands;
+        std::array<std::uint32_t, 4> scaled;
+    };
+    constexpr std::array<Row, 12> rows{{
+        {{0x3e800000u, 0x3f000000u, 0x3f000000u}, {0x3f200000u, 0x3fa00000u, 0x40200000u, 0x3ea00000u}},
+        {{0x3f800000u, 0xbf800000u, 0x3f000000u}, {0xbf000000u, 0xbf800000u, 0xc0000000u, 0xbe800000u}},
+        {{0x3f800001u, 0x3f7fffffu, 0xbf800000u}, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x00800000u, 0x3f800000u, 0x00000000u}, {0x00800000u, 0x01000000u, 0x01800000u, 0x00000000u}},
+        {{0x80800000u, 0x3f800000u, 0x80000000u}, {0x80800000u, 0x81000000u, 0x81800000u, 0x80000000u}},
+        {{0x7f000000u, 0x3f800000u, 0x7e800000u}, {0x7f400000u, 0x7f800000u, 0x7f800000u, 0x7ec00000u}},
+        {{0xff000000u, 0x3f800000u, 0xfe800000u}, {0xff400000u, 0xff800000u, 0xff800000u, 0xfec00000u}},
+        {{0x40490fdbu, 0x3e800000u, 0xbf000000u}, {0x3e921fb6u, 0x3f121fb6u, 0x3f921fb6u, 0x3e121fb6u}},
+        {{0x7f800000u, 0x3f800000u, 0x3f800000u}, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}},
+        {{0xbf800000u, 0x3f800000u, 0x3f800000u}, {0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x80000000u, 0x3f800000u, 0x80000000u}, {0x80000000u, 0x00000000u, 0x00000000u, 0x00000000u}},
+        {{0x3f800000u, 0x3f800000u, 0x3f800000u}, {0x40000000u, 0x40800000u, 0x41000000u, 0x3f800000u}},
+    }};
+    for (std::size_t lane = 0; lane < rows.size(); ++lane) {
+        const auto& operands = rows[lane].operands;
+        std::copy(operands.begin(), operands.end(), Input.begin() + lane * Inputs);
+    }
+    constexpr std::array<std::optional<ShaderRecompiler::ShaderFloatMode>, 6> modes{{
+        std::nullopt,
+        ShaderRecompiler::ShaderFloatMode{0xc0u, true, false, false}, ShaderRecompiler::ShaderFloatMode{0xf0u, true, false, false},
+        ShaderRecompiler::ShaderFloatMode{0xf0u, false, false, false}, ShaderRecompiler::ShaderFloatMode{0xc0u, true, true, false},
+        ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false},
+    }};
+    for (const auto& mode : modes) {
+        Run(device, mode, MadCode);
+        const bool ieee = mode.has_value() && mode->ieeeMode;
+        const std::string modeName = mode.has_value() ? "denorm=" + std::to_string((mode->floatMode >> 4u) & 3u) + " ieee=" + std::to_string(mode->ieeeMode) + " dx10=" + std::to_string(mode->dx10Clamp) : std::string("no float mode");
+        for (std::uint32_t lane = 0; lane < rows.size(); ++lane) {
+            for (std::uint32_t slot = 0; slot < Results; ++slot) {
+                const auto omod = slot % 4;
+                const bool clamp = (slot & 4u) != 0u;
+                auto expected = rows[lane].scaled[ieee ? 0 : omod];
+                if (clamp) {
+                    const float value = std::bit_cast<float>(expected);
+                    expected = value <= 0.0f ? 0u : value >= 1.0f ? 0x3f800000u : expected;
+                }
+                const std::string name = std::string(slot < 8 ? "v_mad_f32" : "v_mac_f32_e64") + " omod=" + std::to_string(omod) + " clamp=" + std::to_string(clamp) + " " + modeName;
+                Expect(lane, Output[lane * Results + slot], expected, name.c_str());
+            }
+        }
+    }
+}
+
 }
 
 int main() {
@@ -406,6 +465,7 @@ int main() {
         Run(*device, ShaderRecompiler::ShaderFloatMode{0xf0u, true, true, false});
         Check(ExpectedIeee, "IEEE=1 f32 denormals kept");
         CheckLegacyModifiers(*device);
+        CheckMadModifiers(*device);
         std::puts("f32 output modifier tests passed");
         return 0;
     } catch (const std::exception& error) {

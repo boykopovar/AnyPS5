@@ -33,6 +33,17 @@ test('search finds exact built-in keyboard and full input bindings', () => {
     assert.deepEqual(actionsForInput('   ', []), new Set());
 });
 
+test('search accepts the same spacing as INI input sources', () => {
+    const {entries, errors} = parseIni('Screenshot = PAD : R1 + L1\nCross = KEY : Keypad :\n');
+    assert.deepEqual(errors, []);
+    assert.deepEqual(actionsForInput('KEY: F7', entries), new Set(['ToggleMouse']));
+    assert.deepEqual(actionsForInput('MOUSE : Left', entries), new Set(['Square']));
+    assert.deepEqual(actionsForInput('WHEEL\t:\tDown', entries), new Set(['Down']));
+    assert.deepEqual(actionsForInput('PAD : R1 + L1', entries), new Set(['Screenshot']));
+    assert.deepEqual(actionsForInput('KEY : Keypad :', entries), new Set(['Cross']));
+    assert.deepEqual(actionsForInput('Keypad :', entries), new Set(['Cross']));
+});
+
 test('search uses configured alternatives in place of built-ins', () => {
     const {entries} = parseIni('Square = KEY:J\nCross = KEY:Return\nCross = MOUSE:Left\nScreenshot = PAD:L1+R1\n');
     assert.deepEqual(actionsForInput('j', entries), new Set(['Square']));
@@ -474,6 +485,20 @@ test('capture maps physical positions and distinguishes modifiers and keypad', (
     assert.equal(captureKey({code: 'KeyQ', key: 'a'}).value, 'Q');
 });
 
+test('dedicated editing keys capture and round trip as SDL scancodes', () => {
+    const keys = {
+        Again: 'Again', Copy: 'Copy', Cut: 'Cut', Find: 'Find', Open: 'Execute',
+        Paste: 'Paste', Props: 'CrSel', Select: 'Select', Undo: 'Undo'
+    };
+    for (const [code, value] of Object.entries(keys)) {
+        const captured = captureKey({code, key: 'Unidentified'});
+        assert.deepEqual(captured, {value}, code);
+        const text = serialize([binding('Cross', 'KEY', captured.value)]);
+        assert.deepEqual(parseIni(text).entries, [binding('Cross', 'KEY', value)], code);
+    }
+    assert.deepEqual(captureKey({code: 'KeyC', key: 'c', ctrlKey: true}), {value: 'C'});
+});
+
 test('captured media and browser keys round trip through INI bindings', () => {
     const keys = {
         MediaTrackNext: 'AudioNext', MediaTrackPrevious: 'AudioPrev', MediaStop: 'AudioStop',
@@ -527,6 +552,9 @@ test('capture rejects out-of-range function keys and numpad keys', () => {
 });
 
 test('capture rejects missing identifiers, composition and unsafe punctuation', () => {
+    const enter = {code: 'Enter', key: 'Enter', isComposing: false};
+    assert.match(captureKey({...enter, keyCode: 229}).error, /Composition and dead keys are ambiguous/u);
+    assert.deepEqual(captureKey({...enter, keyCode: 13}), {value: 'Return'});
     for (const event of [{code: 'Unidentified'}, {key: 'a'}, {code: 'IntlBackslash'}, {code: 'Semicolon'}, {code: 'KeyA', isComposing: true}, {code: 'Quote', key: 'Dead'}, {code: 'KeyA', key: 'Process'}]) {
         assert.ok(captureKey(event).error);
     }
