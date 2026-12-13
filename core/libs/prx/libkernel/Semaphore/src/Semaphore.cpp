@@ -2,7 +2,9 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -133,7 +135,12 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
 
  std::unique_lock<std::mutex> lock(sem->mutex);
  const void* caller = __builtin_return_address(0);
- if (TraceSync()) std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), need, sem->tokenCount, time ? static_cast<long long>(*time) : -1LL, caller);
+ if (TraceSync()) {
+  KernelUseconds tracedTime = 0;
+  const bool readable = time != nullptr && GuestCopyIn_nid_no_patch(&tracedTime, time, sizeof(tracedTime));
+  const long long timeout = time == nullptr ? -1LL : readable ? static_cast<long long>(tracedTime) : -2LL;
+  std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), need, sem->tokenCount, timeout, caller);
+ }
  const auto traceSyncWaitEnd = [&](int result) {
   if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), result, sem->tokenCount, caller);
  };
@@ -146,10 +153,30 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
   traceSyncWaitEnd(KERNEL_SEMA_OK);
   return KERNEL_SEMA_OK;
  }
- if (time != nullptr && *time == 0) {
+ KernelUseconds requestedTime = 0;
+ if (time != nullptr && !GuestCopyIn_nid_no_patch(&requestedTime, time, sizeof(requestedTime))) {
+  traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
+  return SCE_KERNEL_ERROR_EFAULT;
+ }
+ if (time != nullptr && requestedTime == 0) {
   if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
   traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
   return SCE_KERNEL_ERROR_ETIMEDOUT;
+ }
+ if (time != nullptr) {
+  if (!GuestWritable_nid_no_patch(time, sizeof(*time))) {
+   const int savedErrno = errno;
+   bool writable = false;
+   {
+    const GuestArena::HostWrite guard(time, sizeof(*time));
+    writable = guard.Open() && GuestWritable_nid_no_patch(time, sizeof(*time));
+   }
+   errno = savedErrno;
+   if (!writable) {
+    traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
+    return SCE_KERNEL_ERROR_EFAULT;
+   }
+  }
  }
  const std::uint64_t generation = sem->cancelGeneration;
  KernelSemaWaiter waiter{need};
@@ -182,9 +209,14 @@ int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* tim
  if (time == nullptr) {
   sem->condition.Wait(lock, released);
  } else {
-  const std::uint64_t deadline = TimedWait::DeadlineNanos(*time);
+  const std::uint64_t deadline = TimedWait::DeadlineNanos(requestedTime);
   acquired = sem->condition.WaitUntil(lock, deadline, released);
-  *time = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+  const auto remaining = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+  if (!GuestCopyOut_nid_no_patch(time, &remaining, sizeof(remaining))) {
+   traceWait(!acquired);
+   traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
+   return SCE_KERNEL_ERROR_EFAULT;
+  }
  }
  traceWait(!acquired);
  if (waiter.released) {

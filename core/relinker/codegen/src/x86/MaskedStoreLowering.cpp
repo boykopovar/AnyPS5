@@ -83,10 +83,14 @@ void EmitMaskedStore(StubBodyBuilder& body, const MaskedStoreOperands& operands)
         static_cast<std::uint8_t>(0x78 | (operands.Wide ? 4 : 0) | (operands.ElementSize == 8 ? 1 : 0)), 0x50,
         static_cast<std::uint8_t>(0xC8 | (operands.Mask & 7))});
     const auto elements = (operands.Wide ? 32u : 16u) / operands.ElementSize;
+    std::vector<std::uint8_t> probePrefixes;
+    for (const auto prefix : memory.Prefixes)
+        if (prefix != 0x67)
+            probePrefixes.push_back(prefix);
     for (unsigned element = 0; element < elements; ++element) {
         std::vector<std::uint8_t> probes;
         for (const auto offset : {element * operands.ElementSize, element * operands.ElementSize + operands.ElementSize - 1u}) {
-            probes.insert(probes.end(), memory.Prefixes.begin(), memory.Prefixes.end());
+            probes.insert(probes.end(), probePrefixes.begin(), probePrefixes.end());
             probes.insert(probes.end(), {0xF0, 0x80, 0x48, static_cast<std::uint8_t>(offset), 0x00});
         }
         body.Raw(std::array<std::uint8_t, 5>{0xF6, 0xC1, static_cast<std::uint8_t>(1u << element), 0x74, static_cast<std::uint8_t>(probes.size())});

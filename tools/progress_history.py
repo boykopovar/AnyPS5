@@ -352,9 +352,9 @@ def daily(points):
         return ""
     step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
     lowest = min(min(change for _, _, change, _ in bars), 0)
-    height, top = 214, 34
-    base = top + 150 * peak / (peak - lowest)
-    py = lambda v: base - v / (peak - lowest) * 150
+    height, top, plot_height = 214, 34, 150
+    base = top + plot_height * peak / (peak - lowest)
+    py = lambda v: base - v / (peak - lowest) * plot_height
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
     period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
     heading = f"System library functions implemented {period}"
@@ -370,7 +370,9 @@ def daily(points):
         span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{span}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"/>')
+        out.append(f'<rect x="{x}" y="{top}" width="{slot}" height="{plot_height}" fill="transparent">'
+                   f'<title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')

@@ -541,6 +541,7 @@ public:
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
     static std::uint64_t FlushReselectWaitsForTest();
+    static void SetStoreFailureForTest(bool fail);
     static bool OrderedFlushArmedForTest();
     struct DrawnStoreCounts {
         std::uint64_t stores;

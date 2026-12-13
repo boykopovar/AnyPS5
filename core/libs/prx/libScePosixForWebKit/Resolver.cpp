@@ -856,6 +856,12 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         error = resolve(NI_NUMERICHOST);
     }
     if (error) return GuestError(error);
+    if (wantHost && numeric && bytes[1] == 28 && !std::strchr(resolvedHost, '%')) {
+        std::uint32_t scope = 0;
+        std::memcpy(&scope, bytes + 24, sizeof(scope));
+        const auto used = std::strlen(resolvedHost);
+        if (scope != 0) std::snprintf(resolvedHost + used, sizeof(resolvedHost) - used, "%%%u", scope);
+    }
     if (wantService) {
         const auto size = std::strlen(resolvedService) + 1;
         if (size > serviceLength) return 6;
