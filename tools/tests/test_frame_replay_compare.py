@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -774,6 +775,52 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNotNone(result["returncode"])
         self.assertFalse(result["cleanup_failed"])
         self.assertTrue((self.root / "interrupt" / "process.json").is_file())
+
+    @contextlib.contextmanager
+    def denied_group_kill(self, platform, remains):
+        real_killpg = os.killpg
+        signals = []
+
+        def killpg(group, number):
+            signals.append(number)
+            if number == signal.SIGKILL or remains:
+                raise PermissionError("not allowed")
+            real_killpg(group, number)
+
+        with mock.patch.object(runner.processes.sys, "platform", platform), \
+                mock.patch.object(runner.processes.os, "killpg", killpg), \
+                mock.patch.object(runner.processes, "DRAIN_SECONDS", 0.2):
+            yield signals
+
+    def finished_trial(self, name):
+        return runner.execute_replay_trial([sys.executable, "-c", "pass"], self.root / name, dict(os.environ), 5, 1024)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_is_clean_once_the_group_is_gone(self):
+        with self.denied_group_kill("darwin", remains=False) as signals:
+            result = self.finished_trial("gone")
+        self.assertEqual(result["returncode"], 0)
+        self.assertEqual(result["io_errors"], [])
+        self.assertFalse(result["cleanup_failed"])
+        self.assertEqual(signals, [signal.SIGKILL, 0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_fails_cleanup_while_the_group_remains(self):
+        with self.denied_group_kill("darwin", remains=True) as signals:
+            result = self.finished_trial("remains")
+        self.assertTrue(result["cleanup_failed"])
+        self.assertIn("process cleanup failed: command process group remains after termination", result["io_errors"])
+        self.assertEqual(signals[0], signal.SIGKILL)
+        self.assertTrue(signals[1:])
+        self.assertEqual(set(signals[1:]), {0})
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_denied_group_kill_outside_darwin_fails_cleanup(self):
+        with self.denied_group_kill("linux", remains=False) as signals:
+            result = self.finished_trial("linux")
+        self.assertTrue(result["cleanup_failed"])
+        self.assertIn("process cleanup failed: not allowed", result["io_errors"])
+        self.assertEqual(signals, [signal.SIGKILL])
 
 
 if __name__ == "__main__":
