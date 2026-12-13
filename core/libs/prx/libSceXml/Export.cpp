@@ -38,7 +38,7 @@ struct XmlAllocatorWrapper {
 
 static_assert(sizeof(XmlAllocatorWrapper) == XmlAllocatorWrapperSize);
 
-int g_xmlActiveInitializers = 0;
+std::atomic<int> g_xmlActiveInitializers = 0;
 XmlAllocatorWrapper* g_xmlAllocatorWrapper = nullptr;
 std::atomic<int> g_xmlEngineUsers = 0;
 void* g_xmlEngineState = nullptr;
@@ -56,7 +56,10 @@ void XmlDeallocate(XmlMemAllocator* allocator, void* pointer, void* userData) {
 int XmlEngineAcquire() {
     if (g_xmlEngineUsers.fetch_add(1) != 0) return 0;
     g_xmlEngineState = XmlAllocate(g_xmlEngineAllocator, XmlEngineStateSize, g_xmlEngineUserData);
-    if (g_xmlEngineState == nullptr) return XmlErrorEngineNoMemory;
+    if (g_xmlEngineState == nullptr) {
+        g_xmlEngineUsers.fetch_sub(1);
+        return XmlErrorEngineNoMemory;
+    }
     std::memset(g_xmlEngineState, 0, XmlEngineStateSize);
     return 0;
 }
@@ -139,7 +142,7 @@ void XmlTerminate(XmlHandle* self) {
     if (!CopyInGuest(localSelf, self) || localSelf.impl == nullptr) return;
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
     XmlEngineRelease();
-    if (g_xmlActiveInitializers > 0) --g_xmlActiveInitializers;
+    g_xmlActiveInitializers.store(0);
     if (g_xmlAllocatorWrapper != nullptr) {
         XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
         g_xmlAllocatorWrapper = nullptr;
@@ -217,21 +220,34 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (!CopyInGuest(localSelf, self)) return XmlErrorInvalidParameter;
     if (localSelf.impl != nullptr) return XmlAlreadyInitialized;
     if (parameter == nullptr) return XmlErrorInvalidParameter;
-    if (g_xmlActiveInitializers > 0) return XmlAlreadyInitialized;
+    int expected = 0;
+    if (!g_xmlActiveInitializers.compare_exchange_strong(expected, 1)) return XmlAlreadyInitialized;
     XmlInitParameter localParam{};
-    if (!CopyInGuest(localParam, parameter)) return XmlErrorInvalidParameter;
-    if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
+    if (!CopyInGuest(localParam, parameter)) {
+        g_xmlActiveInitializers.store(0);
+        return XmlErrorInvalidParameter;
+    }
+    if (localParam.allocator == nullptr) {
+        g_xmlActiveInitializers.store(0);
+        throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
+    }
     void* impl = XmlAllocate(localParam.allocator, XmlInitializerImplSize, localParam.userData);
-    if (impl == nullptr) return XmlErrorNoMemory;
+    if (impl == nullptr) {
+        g_xmlActiveInitializers.store(0);
+        return XmlErrorNoMemory;
+    }
     std::memcpy(impl, &localParam, XmlInitializerImplSize);
     localSelf.impl = impl;
     if (!CopyOutGuest(self, localSelf)) {
         XmlDeallocate(localParam.allocator, impl, localParam.userData);
+        g_xmlActiveInitializers.store(0);
         return XmlErrorInvalidParameter;
     }
     auto* wrapper = static_cast<XmlAllocatorWrapper*>(XmlAllocate(localParam.allocator, XmlAllocatorWrapperSize, localParam.userData));
     if (wrapper == nullptr) {
-        XmlTerminate(self);
+        XmlDeallocate(localParam.allocator, impl, localParam.userData);
+        ClearHandle(self);
+        g_xmlActiveInitializers.store(0);
         return XmlErrorNoMemory;
     }
     *wrapper = {nullptr, localParam.allocator};
@@ -239,8 +255,16 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;
     const int result = XmlEngineAcquire();
-    if (result < 0) return result;
-    ++g_xmlActiveInitializers;
+    if (result < 0) {
+        XmlDeallocate(localParam.allocator, wrapper, localParam.userData);
+        g_xmlAllocatorWrapper = nullptr;
+        g_xmlEngineAllocator = nullptr;
+        g_xmlEngineUserData = nullptr;
+        XmlDeallocate(localParam.allocator, impl, localParam.userData);
+        ClearHandle(self);
+        g_xmlActiveInitializers.store(0);
+        return result;
+    }
     return result;
 }
 

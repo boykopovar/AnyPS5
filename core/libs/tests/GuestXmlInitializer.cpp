@@ -1,13 +1,16 @@
 #include "prx/libSceXml/include/Api.hpp"
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -113,15 +116,15 @@ void TestInitializer() {
         {"initialize", Initialize, 0, 0, true, "a32 a16 a200 "},
         {"destructor after initialize", Destroy, 0, 0, false, "f5 f4 f3 "},
         {"destructor never initialized", Destroy, 0, 0, false, ""},
-        {"third allocation fails", Initialize, 3, static_cast<int>(0x80851000), true, "a32 a16 a200 "},
-        {"terminate after that", Terminate, 0, 0, false, "f7 f6 "},
+        {"third allocation fails", Initialize, 3, static_cast<int>(0x80851000), false, "a32 a16 a200 f7 f6 "},
+        {"terminate after that", Terminate, 0, static_cast<int>(0x80850002), false, ""},
         {"initialize", Initialize, 0, 0, true, "a32 a16 a200 "},
         {"terminate", Terminate, 0, 0, false, "f10 f9 f8 "},
         {"second allocation fails", Initialize, 2, static_cast<int>(0x80850001), false, "a32 a16 f11 "},
-        {"initialize after that", Initialize, 0, 0, true, "a32 a16 "},
-        {"terminate", Terminate, 0, 0, false, "f13 f12 "},
-        {"initialize again", Initialize, 0, 0, true, "a32 a16 "},
-        {"terminate", Terminate, 0, 0, false, "f15 f14 "},
+        {"initialize after that", Initialize, 0, 0, true, "a32 a16 a200 "},
+        {"terminate", Terminate, 0, 0, false, "f14 f13 f12 "},
+        {"initialize again", Initialize, 0, 0, true, "a32 a16 a200 "},
+        {"terminate", Terminate, 0, 0, false, "f17 f16 f15 "},
     };
     for (const Step& step : steps) {
         allocator.log.clear();
@@ -150,6 +153,7 @@ void TestInitializer() {
 
 struct SharedBlocks {
     std::vector<void*> blocks;
+    std::vector<char> owners;
     std::string log;
 };
 
@@ -171,6 +175,7 @@ void* APS5_VABI NamedAllocate(XmlMemAllocator* self, std::size_t size, void* use
     void* block = std::malloc(size);
     std::memset(block, 0xcd, size);
     allocator->shared->blocks.push_back(block);
+    allocator->shared->owners.push_back(allocator->name);
     return block;
 }
 
@@ -180,6 +185,7 @@ void APS5_VABI NamedDeallocate(XmlMemAllocator* self, void* pointer, void* userD
     std::size_t index = 0;
     while (index < allocator->shared->blocks.size() && allocator->shared->blocks[index] != pointer) ++index;
     Require(index < allocator->shared->blocks.size(), "deallocate receives a live block");
+    Require(allocator->shared->owners[index] == allocator->name, "deallocate receives a block this allocator allocated");
     allocator->shared->log += std::string(1, allocator->name) + "f" + std::to_string(index) + " ";
     std::free(pointer);
     allocator->shared->blocks[index] = nullptr;
@@ -206,12 +212,14 @@ void TestTwoAllocators() {
         const char* log;
     };
     const Pair steps[] = {
-        {"A third allocation fails", &a, &firstParameter, true, 3, static_cast<int>(0x80851000), true, "Aa32 Aa16 Aa200 "},
-        {"B initializes without an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 "},
-        {"A frees B's wrapper with its own allocator", &a, &firstParameter, false, 0, 0, false, "Af3 Af0 "},
-        {"B frees only its own block", &b, &secondParameter, false, 0, 0, false, "Bf2 "},
-        {"B initializes with an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 Ba200 "},
-        {"B terminates", &b, &secondParameter, false, 0, 0, false, "Bf6 Bf5 Bf4 "},
+        {"A initializes", &a, &firstParameter, true, 0, 0, true, "Aa32 Aa16 Aa200 "},
+        {"B initializes while A is active", &b, &secondParameter, true, 0, 0x00850003, false, ""},
+        {"A terminates and frees only its own blocks", &a, &firstParameter, false, 0, 0, false, "Af2 Af1 Af0 "},
+        {"B initializes with its own engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 Ba200 "},
+        {"A terminates again", &a, &firstParameter, false, 0, static_cast<int>(0x80850002), false, ""},
+        {"B terminates and frees only its own blocks", &b, &secondParameter, false, 0, 0, false, "Bf5 Bf4 Bf3 "},
+        {"B engine allocation fails", &b, &secondParameter, true, 3, static_cast<int>(0x80851000), false, "Ba32 Ba16 Ba200 Bf7 Bf6 "},
+        {"B terminate after the failed engine allocation", &b, &secondParameter, false, 0, static_cast<int>(0x80850002), false, ""},
     };
     for (const Pair& step : steps) {
         shared.log.clear();
@@ -225,6 +233,89 @@ void TestTwoAllocators() {
         }
     }
     for (void* block : shared.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+struct PausedAllocator {
+    XmlMemAllocator base;
+    void* userData;
+    std::vector<void*> blocks;
+    std::string log;
+    std::size_t allocations = 0;
+    std::size_t pauseAt = 0;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool paused = false;
+    bool release = false;
+};
+
+void* APS5_VABI PausedAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
+    auto* allocator = reinterpret_cast<PausedAllocator*>(self);
+    Require(userData == allocator->userData, "paused allocate receives this allocator's user data");
+    ++allocator->allocations;
+    allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->pauseAt) {
+        std::unique_lock lock(allocator->mutex);
+        allocator->paused = true;
+        allocator->changed.notify_all();
+        allocator->changed.wait(lock, [allocator] { return allocator->release; });
+    }
+    void* block = std::malloc(size);
+    std::memset(block, 0xcd, size);
+    allocator->blocks.push_back(block);
+    return block;
+}
+
+void APS5_VABI PausedDeallocate(XmlMemAllocator* self, void* pointer, void* userData) {
+    auto* allocator = reinterpret_cast<PausedAllocator*>(self);
+    Require(userData == allocator->userData, "paused deallocate receives this allocator's user data");
+    std::size_t index = 0;
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    Require(index < allocator->blocks.size(), "paused deallocate receives a live block");
+    allocator->log += "f" + std::to_string(index) + " ";
+    std::free(pointer);
+    allocator->blocks[index] = nullptr;
+}
+
+const XmlMemAllocatorVtable g_pausedVtable{TestDestroy, TestDestroy, PausedAllocate, PausedDeallocate};
+
+void TestConcurrentInitialize() {
+    PausedAllocator first{};
+    PausedAllocator second{};
+    first.base.vtable = &g_pausedVtable;
+    first.userData = reinterpret_cast<void*>(0x1234);
+    second.base.vtable = &g_pausedVtable;
+    second.userData = reinterpret_cast<void*>(0x5678);
+    first.pauseAt = 2;
+    const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
+    const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
+    XmlHandle one{nullptr};
+    XmlHandle two{nullptr};
+    int resultOne = -1;
+    std::thread worker([&] {
+        resultOne = Initialize(&one, &firstParameter);
+    });
+    {
+        std::unique_lock lock(first.mutex);
+        first.changed.wait(lock, [&first] { return first.paused; });
+    }
+    const int resultTwo = Initialize(&two, &secondParameter);
+    {
+        std::lock_guard lock(first.mutex);
+        first.release = true;
+    }
+    first.changed.notify_all();
+    worker.join();
+
+    Require(resultOne == 0 && one.impl != nullptr, "the parked initializer completes once its allocator returns");
+    Require(resultTwo == 0x00850003 && two.impl == nullptr, "a concurrent initialize reports the initializer that is already running");
+    Require(second.allocations == 0 && second.blocks.empty(), "the losing initializer never calls its allocator");
+    Require(first.log == "a32 a16 a200 ", "only the winning initializer allocates the wrapper and the engine block");
+    Require(_ZN3sce3Xml11Initializer9terminateEv(&two) == static_cast<int>(0x80850002) && second.log.empty(), "terminating the losing handle frees nothing");
+    Require(_ZN3sce3Xml11Initializer9terminateEv(&one) == 0, "the winning initializer terminates");
+    Require(first.log == "a32 a16 a200 f2 f1 f0 ", "the winning initializer frees its own blocks through its own allocator");
+    for (void* block : first.blocks) {
         if (block != nullptr) std::free(block);
     }
 }
@@ -468,6 +559,7 @@ int main() {
     TestInitializerNullValidation();
     TestSimpleDataConstructors();
     TestTwoAllocators();
+    TestConcurrentInitialize();
     TestInitializer();
     TestSaxSplitUtf8Bom();
     std::puts("guest_xml_initializer: all checks passed");
