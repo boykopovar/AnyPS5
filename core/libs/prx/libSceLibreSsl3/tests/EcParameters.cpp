@@ -147,6 +147,10 @@ struct ExplicitCurve {
 };
 
 constexpr ExplicitCurve ExplicitCurves[] = {
+    {705,
+     "3073020101301a06072a8648ce3d0101020f00db7c2abf62e35e668076bead208b3020040e6127c24c05f38a0aaaf65c"
+     "0ef02c040e51def1815db5ed74fcc34c85d709041d044ba30ab5e892b4e1649dd0928643adcd46f5882e3747def36e95"
+     "6e97020e36df0aafd8b8d7597ca10520d04b020104"},
     {409,
      "3081c7020101302406072a8648ce3d0101021900fffffffffffffffffffffffffffffffeffffffffffffffff304b0418"
      "fffffffffffffffffffffffffffffffefffffffffffffffc041864210519e59c80e70fa7e9ab72243049feb8deecc146"
@@ -662,7 +666,7 @@ void DecodesEachExplicitCurve() {
 
 void AcceptsEquivalentEncodings() {
     const ExplicitParameters standard;
-    Require(standard.Encode() == Hex(ExplicitCurves[1].der));
+    Require(standard.Encode() == Hex(ExplicitCurves[2].der));
 
     ExplicitParameters parameters;
     parameters.seed.clear();

@@ -674,11 +674,8 @@ constexpr unsigned char CharacteristicTwoField[] = {0x2a, 0x86, 0x48, 0xce, 0x3d
 constexpr unsigned char OnBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x01};
 constexpr unsigned char TpBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x02};
 constexpr unsigned char PpBasis[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x02, 0x03, 0x03};
-constexpr std::pair<int, mbedtls_ecp_group_id> SupportedCurves[] = {
-    {409, MBEDTLS_ECP_DP_SECP192R1}, {415, MBEDTLS_ECP_DP_SECP256R1}, {711, MBEDTLS_ECP_DP_SECP192K1}, {712, MBEDTLS_ECP_DP_SECP224K1},
-    {713, MBEDTLS_ECP_DP_SECP224R1}, {714, MBEDTLS_ECP_DP_SECP256K1}, {715, MBEDTLS_ECP_DP_SECP384R1}, {716, MBEDTLS_ECP_DP_SECP521R1},
-    {928, MBEDTLS_ECP_DP_BP256R1}, {932, MBEDTLS_ECP_DP_BP384R1}, {934, MBEDTLS_ECP_DP_BP512R1},
-};
+constexpr int FirstNamedCurve = 409;
+constexpr int LastNamedCurve = 936;
 
 using Bytes = std::span<const unsigned char>;
 
@@ -1462,7 +1459,8 @@ bool DecodeBasePoint(Bytes base, const Mpi& p, const Mpi& a, const Mpi& b, BaseP
 
 std::vector<GroupPointer> CurvesOverPrime(const Mpi& p) {
     std::vector<GroupPointer> curves;
-    for (const auto& [nid, id] : SupportedCurves) {
+    for (int nid = FirstNamedCurve; nid <= LastNamedCurve; ++nid) {
+        if (!LibreSsl3::IsNamedCurve(nid)) continue;
         GroupPointer group(NewNamedGroup(nid));
         if (!group) throw std::runtime_error("d2i_ECParameters: a supported curve could not be loaded");
         if (mbedtls_mpi_cmp_mpi(&group->group.P, p.get()) == 0) curves.push_back(std::move(group));
@@ -1471,7 +1469,7 @@ std::vector<GroupPointer> CurvesOverPrime(const Mpi& p) {
 }
 
 bool SameCurve(const EcGroup& curve, const Mpi& p, const Mpi& a, const Mpi& b, const BasePoint& point, const Mpi& order, const Mpi& cofactor) {
-    if (point.infinity || mbedtls_mpi_cmp_int(cofactor.get(), 1) != 0) return false;
+    if (point.infinity || mbedtls_mpi_cmp_mpi(cofactor.get(), &curve.cofactor) != 0) return false;
     const mbedtls_ecp_group& group = curve.group;
     Mpi curveA;
     if (mbedtls_ecp_group_a_is_minus_3(&group)) Check(mbedtls_mpi_sub_int(curveA.get(), p.get(), 3));
