@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import errno
 import bisect
 import functools
 import io
@@ -848,6 +850,31 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            return report(argv)
+    finally:
+        write_output(output.getvalue())
+
+
+def write_output(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
+def report(argv):
     parser = argparse.ArgumentParser(
         description="list the environment names the code reads, or check them against a reference document")
     output = parser.add_mutually_exclusive_group()

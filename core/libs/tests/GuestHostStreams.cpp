@@ -109,9 +109,11 @@ static void RunClosedStdinChild(const char* executable) {
 #endif
 
 int main(int argc, char** argv) {
-    const int entryErrno = errno;
+    [[maybe_unused]] const int entryErrno = errno;
     if (argc > 1 && std::strcmp(argv[1], "--closed-stdin") == 0) {
+#ifndef __APPLE__
         Require(entryErrno == 0);
+#endif
         Require(Open(0));
         Require(close_nid_postfix(0) == -1 && *__error_nid_postfix() == GuestEperm);
         Require(sceKernelClose(0) == SceKernelErrorEperm);

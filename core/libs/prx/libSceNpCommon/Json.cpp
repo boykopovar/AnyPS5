@@ -401,6 +401,15 @@ private:
     DecodedChar readChar(const char* data, std::size_t remaining) {
         DecodedChar out{};
         if (c->pendingNeed == 0 && c->pendingLength == 0) {
+            if (remaining != 0) {
+                const auto lead = static_cast<unsigned char>(data[0]);
+                if (lead < 0x80 && lead != '\\') {
+                    out.complete = true;
+                    out.bytes[0] = data[0];
+                    out.length = out.raw = out.consumed = 1;
+                    return out;
+                }
+            }
             const std::size_t window = remaining < JSON_CHAR_WINDOW ? remaining : JSON_CHAR_WINDOW;
             if (brokenUtf8Prefix(data, window)) {
                 out.complete = true;
@@ -429,7 +438,7 @@ private:
             const std::size_t want = c->pendingNeed < remaining ? static_cast<std::size_t>(c->pendingNeed) : remaining;
             const bool utf8 = utf8LeadLength(c->pending.bytes[0]) != 0;
             std::size_t fed = 0;
-            while (fed < want && (!utf8 || isUtf8Continuation(data[fed]))) ++fed;
+            while (fed < want && (utf8 ? isUtf8Continuation(data[fed]) : (c->pendingLength + fed < 2 || data[fed] != '"'))) ++fed;
             std::memcpy(c->pending.bytes + c->pendingLength, data, fed);
             c->pendingLength += fed;
             c->pendingNeed -= fed;
@@ -640,6 +649,25 @@ private:
                 ++position;
                 break;
             case STATE_KEY_TEXT: {
+                if (c->pendingNeed == 0 && c->pendingLength == 0) {
+                    const std::size_t keyCap = keySize();
+                    const std::size_t room = keyCap > c->length + 1 ? keyCap - 1 - c->length : 0;
+                    const std::size_t limit = position + (room < total - position ? room : total - position);
+                    const std::size_t start = position;
+                    char* const dst = key() + c->length;
+                    while (position < limit) {
+                        const auto s = static_cast<unsigned char>(data[position]);
+                        if (s >= 0x80 || s == '\\' || s == '"') break;
+                        dst[position - start] = static_cast<char>(s);
+                        ++position;
+                    }
+                    const std::size_t copied = position - start;
+                    if (copied != 0) {
+                        c->length += static_cast<std::uint32_t>(copied);
+                        consume(copied);
+                        if (position == total) break;
+                    }
+                }
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (decoded.complete && (c->length + decoded.length >= keySize() || decoded.IsQuote())) {
                     key()[c->length] = '\0';
@@ -731,6 +759,25 @@ private:
                 ++position;
                 break;
             case STATE_STRING: {
+                if (c->pendingNeed == 0 && c->pendingLength == 0) {
+                    const std::size_t textCap = textSize();
+                    const std::size_t room = textCap > c->length + 1 ? textCap - 1 - c->length : 0;
+                    const std::size_t limit = position + (room < total - position ? room : total - position);
+                    const std::size_t start = position;
+                    char* const dst = text() + c->length;
+                    while (position < limit) {
+                        const auto s = static_cast<unsigned char>(data[position]);
+                        if (s >= 0x80 || s == '\\' || s == '"') break;
+                        dst[position - start] = static_cast<char>(s);
+                        ++position;
+                    }
+                    const std::size_t copied = position - start;
+                    if (copied != 0) {
+                        c->length += static_cast<std::uint32_t>(copied);
+                        consume(copied);
+                        if (position == total) break;
+                    }
+                }
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (!decoded.complete) {
                     consume(decoded.consumed);
@@ -742,8 +789,8 @@ private:
                     const int result = deliver(false, true);
                     if (result < 0) return result;
                     state = STATE_NEXT;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 if (c->length + decoded.length >= textSize()) {
@@ -812,8 +859,8 @@ private:
                 const DecodedChar decoded = readChar(data + position, total - position);
                 if (decoded.IsQuote()) {
                     state = STATE_SKIP;
-                    consume(1);
-                    ++position;
+                    consume(decoded.consumed);
+                    position += decoded.consumed;
                     break;
                 }
                 consume(decoded.consumed);

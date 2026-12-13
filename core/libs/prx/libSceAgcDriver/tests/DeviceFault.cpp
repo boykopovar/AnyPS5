@@ -691,6 +691,92 @@ void IndirectRoundTrip() {
     Require(lines[2] == expectedIndirect, "the indirect args line changed");
 }
 
+std::uint64_t nowGuestAddress = 0;
+bool nowGuestReadable = true;
+AgcDriver::FaultToken nowCheckedToken = 0;
+AgcDriver::DeviceFaultCheckedWords nowChecked = AgcDriver::DeviceFaultCheckedWords::none;
+
+bool FakeGuestWords(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept {
+    nowGuestAddress = address;
+    if (!nowGuestReadable) return false;
+    const std::uint32_t guest[3] = {0x400, 1, 1};
+    for (std::uint32_t i = 0; i < count && i < 3; ++i) words[i] = guest[i];
+    return true;
+}
+
+AgcDriver::DeviceFaultCheckedWords FakeCheckedWords(AgcDriver::FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept {
+    nowCheckedToken = token;
+    if (nowChecked == AgcDriver::DeviceFaultCheckedWords::read) {
+        const std::uint32_t stored[3] = {0x40, 1, 1};
+        for (std::uint32_t i = 0; i < count && i < 3; ++i) words[i] = stored[i];
+    }
+    return nowChecked;
+}
+
+void IndirectNowLine() {
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::FaultToken token = ring.Claim();
+    Require(token != 0, "the indirect-now token is invalid");
+    const std::uint32_t words[4] = {3, 1, 1, 0};
+    ClaimBracketTokenWithArgs(ring, token, 7, 0x12000ull, 9, "dispatch indirect", static_cast<std::uint32_t>(AgcDriver::FaultStage::compute), 0x80000ull, 16, 12, words, 3);
+    const AgcDriver::SubmitBracket bracket{7, 5, token, token};
+    const auto report = [&] { return AgcDriver::DeviceFaultBracketLines(bracket, ring, VK_NULL_HANDLE, AgcDriver::DeviceFaultStageLinesTag{}); };
+    char recordTime[192];
+    std::snprintf(recordTime, sizeof(recordTime), "[device-fault] indirect token %u args 3 words from 0x80000+16 stride 12: 00000003 00000001 00000001 (record-time)", static_cast<unsigned>(token));
+    char expected[224];
+
+    Require(report().size() == 3, "an indirect bracket printed a fault-time line with no reader installed");
+
+    AgcDriver::deviceFaultGuestWords.store(&FakeGuestWords);
+    nowGuestReadable = true;
+    auto lines = report();
+    Require(lines.size() == 4 && lines[2] == recordTime, "the fault-time line displaced the record-time line");
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001", static_cast<unsigned>(token));
+    Require(lines[3] == expected, "the guest-only fault-time line changed");
+    Require(nowGuestAddress == 0x80010ull, "the guest words were not read at the argument address plus its offset");
+
+    AgcDriver::deviceFaultCheckedWords.store(&FakeCheckedWords);
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::read;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001; checked 00000040 00000001 00000001", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the guest and checked fault-time line changed");
+    Require(nowCheckedToken == token, "the checked words were asked for another token");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::deviceLocal;
+    nowGuestReadable = false;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable; checked: unavailable (device-local)", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the unreadable and device-local fault-time line changed");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::released;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable; checked: unavailable (released)", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "the released fault-time line changed");
+
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::none;
+    lines = report();
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 unreadable", static_cast<unsigned>(token));
+    Require(lines.size() == 4 && lines[3] == expected, "a dispatch with no checked buffer printed one");
+
+    nowGuestReadable = true;
+    nowChecked = AgcDriver::DeviceFaultCheckedWords::read;
+    checkpointToken = token;
+    const auto checkpointLines = AgcDriver::DeviceFaultReport(VK_NULL_HANDLE, nullptr, FakeQueue(), MockTokenCheckpointData, 0, nullptr, AgcDriver::SubmitBracket{7, 5, 0, 0}, ring, nullptr);
+    checkpointToken = 0;
+    std::snprintf(expected, sizeof(expected), "[device-fault] indirect token %u now: guest 0x80010 00000400 00000001 00000001; checked 00000040 00000001 00000001", static_cast<unsigned>(token));
+    bool afterRecordTime = false;
+    for (std::size_t i = 0; i + 1 < checkpointLines.size(); ++i) afterRecordTime = afterRecordTime || (checkpointLines[i] == recordTime && checkpointLines[i + 1] == expected);
+    Require(afterRecordTime, "the checkpoint report does not follow the record-time args with the fault-time ones");
+
+    const AgcDriver::FaultToken draw = ring.Claim();
+    ClaimBracketTokenWithArgs(ring, draw, 7, 0x12000ull, 9, "draw indirect", static_cast<std::uint32_t>(AgcDriver::FaultStage::graphics), 0x80000ull, 0, 16, words, 4);
+    const AgcDriver::SubmitBracket drawBracket{7, 5, draw, draw};
+    Require(AgcDriver::DeviceFaultBracketLines(drawBracket, ring, VK_NULL_HANDLE, AgcDriver::DeviceFaultStageLinesTag{}).size() == 3, "an indirect draw printed fault-time dispatch words");
+
+    AgcDriver::deviceFaultGuestWords.store(nullptr);
+    AgcDriver::deviceFaultCheckedWords.store(nullptr);
+}
+
 void MeshStageLine() {
     AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
     const AgcDriver::FaultToken token = ring.Claim();
@@ -969,6 +1055,7 @@ int main() {
         TokenReuse();
         TokenEmission();
         IndirectRoundTrip();
+        IndirectNowLine();
         MeshStageLine();
         ResidencyNeverBound();
         ResidencyNoHistory();

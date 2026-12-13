@@ -106,6 +106,7 @@ static constexpr std::uint32_t VIDEO_OUT_DYNAMIC_RANGE_HDR = 2;
 static constexpr uint64_t VIDEO_OUT_REFRESH_RATE_59_94HZ = 3;
 static constexpr uint64_t VIDEO_OUT_REFRESH_RATE_119_88HZ = 13;
 
+// fw 13.60: class 1 at 720p/1080i/1080p, class 2 at 1440p/2160p/Automatic (4K TV); fullWidth/Height = TV panel.
 static constexpr std::uint32_t VIDEO_OUT_RESOLUTION_1080P = 1;
 static constexpr std::uint32_t VIDEO_OUT_RESOLUTION_2160P = 2;
 
@@ -150,6 +151,7 @@ struct VideoOutConfig {
     bool closing = false;
     bool ps4 = false;
     bool buffersEverRegistered = false;
+    bool shownBufferUnregistered = false;
     std::exception_ptr failure;
     std::stop_token shutdownToken = LibcShutdownToken_nid_postfix();
     int flipRate = 0;
