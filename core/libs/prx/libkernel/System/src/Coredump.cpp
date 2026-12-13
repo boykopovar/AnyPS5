@@ -75,6 +75,8 @@ int APS5_VABI sceCoredumpGetStopInfoGpu_Agc(void* info, size_t size) {
 int APS5_VABI sceCoredumpAttachMemoryRegionAsUserFile(std::uint32_t userValue, const void* mem, std::int32_t size, const char* name) {
     (void)mem;
     if (!name || !validUserFileFlags(userValue)) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
+    std::string guestName;
+    if (const int copied = CopyGuestPath_nid_no_patch(name, guestName); copied != 0 && copied != 63) return SCE_COREDUMP_ERROR_INVALID_ARGUMENT;
     return size < 0 ? 0 : userFileResult();
 }
 
