@@ -661,10 +661,10 @@ void CheckGroup2GetInt() {
     int val = 999;
     Require(_ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, &emptyFirst, &last, 0, 59, &val, &ctype.base) == 3 && val == 999, "empty input returns eofbit|failbit");
 
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(nullptr, &emptyFirst, &last, 0, 59, &val, &ctype.base); }), "_Getint null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, nullptr, &last, 0, 59, &val, &ctype.base); }), "_Getint null first throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, &emptyFirst, &last, 0, 59, &val, nullptr); }), "_Getint null ctype throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "_Getint error paths reported");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(nullptr, &emptyFirst, &last, 0, 59, &val, &ctype.base); }), "_Getint null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, nullptr, &last, 0, 59, &val, &ctype.base); }), "_Getint null first faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetintERS3_S5_iiRiRKSt5ctypeIwE_nid_postfix(&facet.base, &emptyFirst, &last, 0, 59, &val, nullptr); }), "_Getint null ctype faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "_Getint error paths fault without NotImplemented");
 }
 
 template<typename TChar>
@@ -801,13 +801,13 @@ void CheckGroup3Fields() {
     GuestTm tm{};
     std::int32_t state = 0;
     GuestLocale::IosBase ios{};
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "char do_get_time null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "char do_get_year null state throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr); }), "char do_get_monthname null tm throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, &state, nullptr); }), "wide do_get_time null tm throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_year null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_monthname null state throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "Group 3 error paths reported");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "char do_get_time null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "char do_get_year null state faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr); }), "char do_get_monthname null tm faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_timeES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, &state, nullptr); }), "wide do_get_time null tm faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_yearES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_year null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE16do_get_monthnameES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&wideFacet.base, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_monthname null state faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "Group 3 error paths fault without NotImplemented");
 }
 
 struct DispatchEntry {
@@ -965,12 +965,12 @@ void CheckGroup4GetAndGetFmt() {
     std::int32_t state = 0;
     const std::u16string emptyFmt;
     const auto* fmtPtr = reinterpret_cast<const std::uint16_t*>(emptyFmt.data());
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm, fmtPtr, fmtPtr); }), "get null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(&dispatch.base, EndIter(), EndIter(), &ios, nullptr, &tm, fmtPtr, fmtPtr); }), "get null state throws");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm, fmtPtr, fmtPtr); }), "get null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(&dispatch.base, EndIter(), EndIter(), &ios, nullptr, &tm, fmtPtr, fmtPtr); }), "get null state faults");
     Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(&dispatch.base, EndIter(), EndIter(), &ios, &state, &tm, fmtPtr + 1, fmtPtr); }), "get inverted format range throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm, ""); }), "_Getfmt null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(&dispatch.base, EndIter(), EndIter(), &ios, &state, &tm, nullptr); }), "_Getfmt null fmt throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "Group 4 error paths reported");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm, ""); }), "_Getfmt null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(&dispatch.base, EndIter(), EndIter(), &ios, &state, &tm, nullptr); }), "_Getfmt null fmt faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "Group 4 error paths fault without NotImplemented");
 }
 
 struct NarrowFacetVtable {
@@ -1304,15 +1304,15 @@ void CheckGroup5RemainingTimeGet(bool hasLibrary) {
     int intVal = 0;
     GuestLocale::InputIterator dummyFirst = EndIter();
     GuestLocale::InputIterator dummyLast = EndIter();
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetintERS3_S5_iiRiRKSt5ctypeIcE_nid_postfix(nullptr, &dummyFirst, &dummyLast, 0, 99, &intVal, &charCtype.base); }), "char _Getint null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "char do_get_date null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "char do_get_weekday null state throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr, 'H', '\0'); }), "char do_get null tm throws");
-    Require(Throws([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, &tm, nullptr); }), "char _Getfmt null fmt throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_date null self throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_weekday null state throws");
-    Require(Throws([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr, 'H', '\0'); }), "wide do_get null tm throws");
-    Require(NotImplementedCalls_nid_no_patch() > before, "Group 5 error paths reported");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetintERS3_S5_iiRiRKSt5ctypeIcE_nid_postfix(nullptr, &dummyFirst, &dummyLast, 0, 99, &intVal, &charCtype.base); }), "char _Getint null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "char do_get_date null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "char do_get_weekday null state faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr, 'H', '\0'); }), "char do_get null tm faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIcSt19istreambuf_iteratorIcSt11char_traitsIcEEE7_GetfmtES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, &tm, nullptr); }), "char _Getfmt null fmt faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE11do_get_dateES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(nullptr, EndIter(), EndIter(), &ios, &state, &tm); }), "wide do_get_date null self faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE14do_get_weekdayES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tm_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, nullptr, &tm); }), "wide do_get_weekday null state faults");
+    Require(FaultsAsGuest([&] { _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE6do_getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmcc_nid_postfix(&charFacet, EndIter(), EndIter(), &ios, &state, nullptr, 'H', '\0'); }), "wide do_get null tm faults");
+    Require(NotImplementedCalls_nid_no_patch() == before, "Group 5 error paths fault without NotImplemented");
 }
 
 template<typename TCall>

@@ -25,8 +25,8 @@ extern std::int32_t _ZNSt6locale2id7_Id_cntE_nid_postfix;
 
 namespace {
 
-void RequireArgument(bool condition, const char* caller) {
-    if (!condition) NotImplemented_nid_no_patch(caller);
+void RequireGuestInput(bool condition, const char* caller) {
+    if (!condition) GuestFault_nid_no_patch(caller);
 }
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller, const char* what) {
@@ -100,13 +100,13 @@ const GuestLocale::TimeGetVtable* LoadTimeGetVtable(const GuestLocale::Facet* se
 template<typename TSlot>
 TSlot LoadTimeGetSlot(const GuestLocale::TimeGetVtable* vtable, TSlot GuestLocale::TimeGetVtable::*slot, const char* caller) {
     const TSlot function = vtable != nullptr ? Load<TSlot>(&(vtable->*slot), caller, "facet vtable") : nullptr;
-    RequireArgument(function != nullptr, caller);
+    RequireGuestInput(function != nullptr, caller);
     return function;
 }
 
 template<typename TChar>
 std::vector<TChar> CopyFacetTable(const TChar* table, const char* caller) {
-    RequireArgument(table != nullptr, caller);
+    RequireGuestInput(table != nullptr, caller);
     GuestFormat<TChar> source(table, SIZE_MAX, caller, "facet table");
     std::vector<TChar> copy;
     for (std::size_t index = 0;; ++index) {
@@ -534,7 +534,7 @@ std::int32_t GetTimeField(GuestLocale::InputIterator& first, GuestLocale::InputI
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetTimeImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr, caller);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<TChar>::FromStream(stream, hold);
     int dummyDigits = 0;
@@ -561,7 +561,7 @@ GuestLocale::InputIterator DoGetTimeImpl(const GuestLocale::Facet* self, GuestLo
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetYearImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr, caller);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<TChar>::FromStream(stream, hold);
     int ans = 0;
@@ -580,7 +580,7 @@ GuestLocale::InputIterator DoGetYearImpl(const GuestLocale::Facet* self, GuestLo
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetNameFieldImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, std::int32_t* state, GuestTm* time, std::int32_t GuestTm::*field, const TChar* table, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr && table != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr && table != nullptr, caller);
     const std::vector<TChar> names = CopyFacetTable(table, caller);
     const int num = GetLocaleText<TChar>(first, last, 0, names.data());
     if (num < 0) {
@@ -626,7 +626,7 @@ inline constexpr char16_t kWideAmPm[] = u":AM:am:PM:pm";
 
 template<typename TChar>
 std::int32_t GetIntImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator* first, GuestLocale::InputIterator* last, int lo, int hi, int* val, const GuestLocale::Facet* ctype, const char* caller) {
-    RequireArgument(self != nullptr && first != nullptr && last != nullptr && val != nullptr && ctype != nullptr, caller);
+    RequireGuestInput(self != nullptr && first != nullptr && last != nullptr && val != nullptr && ctype != nullptr, caller);
     GuestLocale::InputIterator begin = Load<GuestLocale::InputIterator>(first, caller, "iterator");
     GuestLocale::InputIterator end = first == last ? begin : Load<GuestLocale::InputIterator>(last, caller, "iterator");
     const GuestLocale::InputIterator beginBefore = begin;
@@ -664,7 +664,7 @@ void ParseDateMonth(GuestLocale::InputIterator& first, GuestLocale::InputIterato
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetDateImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr, caller);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<TChar>::FromStream(stream, hold);
     const auto* vtable = LoadTimeGetVtable(self, caller);
@@ -729,7 +729,7 @@ GuestLocale::InputIterator DoGetDateImpl(const GuestLocale::Facet* self, GuestLo
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetFmtImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const char* fmtfirst, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr && fmtfirst != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr && fmtfirst != nullptr, caller);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<TChar>::FromStream(stream, hold);
     const auto* vtable = LoadTimeGetVtable(self, caller);
@@ -764,7 +764,7 @@ GuestLocale::InputIterator DoGetFmtImpl(const GuestLocale::Facet* self, GuestLoc
 
 template<typename TChar>
 GuestLocale::InputIterator DoGetImpl(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, char specifier, const TChar* amPmTable, const char* caller) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr && amPmTable != nullptr, caller);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr && amPmTable != nullptr, caller);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<TChar>::FromStream(stream, hold);
     const auto* vtable = LoadTimeGetVtable(self, caller);
@@ -882,17 +882,17 @@ void APS5_VABI TimeFieldsDeleteWideTimeGet_nid_no_patch(GuestLocale::Facet* self
 }
 
 void APS5_VABI TimeFieldsRetainFacet_nid_no_patch(GuestLocale::Facet* self) {
-    RequireArgument(self != nullptr, __func__);
+    RequireGuestInput(self != nullptr, __func__);
     std::atomic_ref<std::uint32_t>(self->references).fetch_add(1);
 }
 
 GuestLocale::Facet* APS5_VABI TimeFieldsReleaseFacet_nid_no_patch(GuestLocale::Facet* self) {
-    RequireArgument(self != nullptr, __func__);
+    RequireGuestInput(self != nullptr, __func__);
     return std::atomic_ref<std::uint32_t>(self->references).fetch_sub(1) == 1 ? self : nullptr;
 }
 
 std::int32_t APS5_VABI TimeFieldsWideDateOrder_nid_no_patch(const GuestLocale::Facet* self) {
-    RequireArgument(self != nullptr, __func__);
+    RequireGuestInput(self != nullptr, __func__);
     return Load<std::int32_t>(reinterpret_cast<const std::byte*>(self) + offsetof(GuestTimeGetWideFacet, dateOrder), __func__, "facet");
 }
 
@@ -1135,7 +1135,7 @@ GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwS
 }
 
 GuestLocale::InputIterator APS5_VABI _ZNKSt8time_getIwSt19istreambuf_iteratorIwSt11char_traitsIwEEE3getES3_S3_RSt8ios_baseRNSt5_IosbIiE8_IostateEP2tmPKwSE__nid_postfix(const GuestLocale::Facet* self, GuestLocale::InputIterator first, GuestLocale::InputIterator last, GuestLocale::IosBase* stream, std::int32_t* state, GuestTm* time, const std::uint16_t* fmtfirst, const std::uint16_t* fmtlast) {
-    RequireArgument(self != nullptr && state != nullptr && time != nullptr && (fmtfirst == nullptr) == (fmtlast == nullptr) && fmtlast >= fmtfirst, __func__);
+    RequireGuestInput(self != nullptr && state != nullptr && time != nullptr && (fmtfirst == nullptr) == (fmtlast == nullptr) && fmtlast >= fmtfirst, __func__);
     GuestLocale::GlobalLocaleHold hold;
     const GuestLocale::Facet* ctype = CtypeTraits<std::uint16_t>::FromStream(stream, hold);
     const auto* vtable = LoadTimeGetVtable(self, __func__);
