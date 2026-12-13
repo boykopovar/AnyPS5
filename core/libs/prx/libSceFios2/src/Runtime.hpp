@@ -57,6 +57,7 @@ std::int32_t Wait(SceFiosOp op);
 std::int32_t WaitUntil(SceFiosOp op, SceFiosTime deadline);
 bool SyncWait(SceFiosOp op, Completion& completion);
 bool OpDone(SceFiosOp op);
+bool OpPriority(SceFiosOp op, std::int32_t& priority);
 bool DeleteOp(SceFiosOp op);
 bool CancelOp(SceFiosOp op);
 bool OpIsCancelled(SceFiosOp op);
