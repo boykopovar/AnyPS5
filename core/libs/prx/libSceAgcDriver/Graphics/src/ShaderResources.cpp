@@ -696,7 +696,7 @@ void refreshForView(StorageTexture& source, const GuestTextureResource& resource
     else source.Refresh();
 }
 
-std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt);
+std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip, std::uint64_t guestBytes = 0, bool written = false, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers = std::nullopt, bool widenArray = true);
 
 std::uint64_t heldBytes(const StorageTexture& image) {
     return image.BudgetBytes();
@@ -1839,10 +1839,16 @@ std::array<std::uint32_t, 8> SurfaceKey(const Context& context, const GuestTextu
     return {static_cast<std::uint32_t>(resource.baseAddress | resource.pipeBankXor), static_cast<std::uint32_t>(resource.baseAddress >> 32u), resource.width, resource.height, (resource.depthOrLastArray << 16u) | (resource.mipCount & 0xffffu), (static_cast<std::uint32_t>(resource.tileMode) << 12u) | (static_cast<std::uint32_t>(StorageDimension(resource)) << 20u), resource.baseArray, static_cast<std::uint32_t>(StorageFormatForGuest(context, resource.format))};
 }
 
+struct WidestArray {
+    std::uint32_t last = 0;
+    std::uint64_t backing = 0;
+};
+
 struct ExtendedSurfaces {
     AgcDriver::Mutex mutex;
     std::map<std::array<std::uint32_t, 8>, std::uint32_t> levels;
     std::atomic<bool> any{false};
+    std::map<std::array<std::uint32_t, 8>, WidestArray> lastLayers;
 };
 
 ExtendedSurfaces& ExtendedChains() {
@@ -1854,25 +1860,68 @@ std::uint32_t AllocatedLevels(const GuestTextureResource& resource) {
     return resource.allocatedMipCount != 0 ? resource.allocatedMipCount : resource.mipCount;
 }
 
-GuestTextureResource StorageSurface(const Context& context, const GuestTextureResource& viewed) {
+bool ArrayWidens(const GuestTextureResource& surface) {
+    return surface.dimension == TextureDimension::k2DArray && surface.dccAddress == 0 && surface.fmaskCmaskAddress == 0 && surface.samples == 1;
+}
+
+GuestTextureResource StorageArraySurface(const Context& context, const GuestTextureResource& surface) {
+    if (!ArrayWidens(surface)) return surface;
+    const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(surface.baseAddress, false);
+    if (range == nullptr) return surface;
+    auto identity = surface;
+    identity.baseArray = 0;
+    identity.depthOrLastArray = 0;
+    const auto key = SurfaceKey(context, identity);
+    auto& surfaces = ExtendedChains();
+    std::uint32_t last = surface.depthOrLastArray;
+    {
+        std::lock_guard lock(surfaces.mutex);
+        auto& known = surfaces.lastLayers[key];
+        if (known.backing != range->backingSerial) known = {last, range->backingSerial};
+        else known.last = std::max(known.last, last);
+        last = known.last;
+    }
+    if (surface.baseArray == 0 && last == surface.depthOrLastArray) return surface;
+    auto widened = surface;
+    widened.baseArray = 0;
+    widened.depthOrLastArray = last;
+    const auto viewedGeometry = DescribeSurface(surface);
+    const auto widenedGeometry = DescribeSurface(widened);
+    if (viewedGeometry.thick || widenedGeometry.thick || widenedGeometry.layerBytes != viewedGeometry.layerBytes || widenedGeometry.GuestLayerOffset(surface.depthOrLastArray) != viewedGeometry.GuestLayerOffset(surface.depthOrLastArray)) return surface;
+    if (widenedGeometry.guestBytes > range->address + range->bytes - surface.baseAddress) return surface;
+    return widened;
+}
+
+StorageTexture::LayerWindow StorageLayerWindow(const StorageTexture* texture, const GuestTextureResource& resource) {
+    if (texture == nullptr) return {};
+    const auto& own = texture->Descriptor();
+    if (own.baseAddress != resource.baseAddress || own.dimension != TextureDimension::k2DArray || resource.dimension != TextureDimension::k2DArray) return {};
+    if (own.baseArray == resource.baseArray && own.depthOrLastArray == resource.depthOrLastArray) return {};
+    if (own.baseArray != 0 || resource.baseArray > resource.depthOrLastArray || resource.depthOrLastArray > own.depthOrLastArray) return {};
+    return {resource.baseArray, resource.depthOrLastArray - resource.baseArray + 1u};
+}
+
+GuestTextureResource StorageSurface(const Context& context, const GuestTextureResource& viewed, bool widenArray) {
     auto& surfaces = ExtendedChains();
     const bool extended = viewed.mipCount > AllocatedLevels(viewed);
-    if (!extended && !surfaces.any.load(std::memory_order_acquire)) return viewed;
+    if (!extended && !surfaces.any.load(std::memory_order_acquire)) return widenArray ? StorageArraySurface(context, viewed) : viewed;
     auto surface = viewed;
     surface.mipCount = AllocatedLevels(viewed);
     const auto identity = SurfaceKey(context, surface);
-    std::lock_guard lock(surfaces.mutex);
-    if (extended) {
-        auto& levels = surfaces.levels[identity];
-        levels = std::max(levels, viewed.mipCount);
-        surfaces.any.store(true, std::memory_order_release);
-        surface.mipCount = levels;
-    } else if (const auto it = surfaces.levels.find(identity); it != surfaces.levels.end()) {
-        surface.mipCount = it->second;
-    } else {
-        surface.mipCount = viewed.mipCount;
+    {
+        std::lock_guard lock(surfaces.mutex);
+        if (extended) {
+            auto& levels = surfaces.levels[identity];
+            levels = std::max(levels, viewed.mipCount);
+            surfaces.any.store(true, std::memory_order_release);
+            surface.mipCount = levels;
+        } else if (const auto it = surfaces.levels.find(identity); it != surfaces.levels.end()) {
+            surface.mipCount = it->second;
+        } else {
+            surface.mipCount = viewed.mipCount;
+        }
     }
-    return surface;
+    return widenArray ? StorageArraySurface(context, surface) : surface;
 }
 
 struct WrittenStorage {
@@ -1967,7 +2016,7 @@ static void claimStoredMultisampleMemory(const Context& context, const GuestText
 }
 
 // `guestBytes` is the surface size when the caller described the surface already (0: described here).
-std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers) {
+std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& requested, std::uint32_t mip, std::uint64_t guestBytes, bool written, std::optional<std::pair<std::uint32_t, std::uint32_t>> layers, bool widenArray) {
     const auto viewed = ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     if (viewed.baseAddress != requested.baseAddress) guestBytes = 0;
     Require(viewed.dimension != TextureDimension::k2DMsaa, "storage image access to a multisampled texture is not implemented");
@@ -1994,8 +2043,12 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     const bool profile = LookupOutcomes::Profiled();
     auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto& counters = TextureCounts();
-    const auto resource = StorageSurface(context, viewed);
-    const StorageKey key{context.device, SurfaceKey(context, resource)};
+    auto resource = StorageSurface(context, viewed, widenArray);
+    if (resource.depthOrLastArray != viewed.depthOrLastArray || resource.baseArray != viewed.baseArray) {
+        guestBytes = 0;
+        if (!layers) layers = std::pair{viewed.baseArray, viewed.depthOrLastArray - viewed.baseArray + 1u};
+    }
+    StorageKey key{context.device, SurfaceKey(context, resource)};
     auto& cache = StorageTextures();
     std::vector<std::shared_ptr<StorageTexture>> evicted;
     std::shared_ptr<StorageTexture> texture;
@@ -2007,12 +2060,37 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             allocated.mipCount = AllocatedLevels(resource);
             if (const auto found = findStorage(cache, {context.device, SurfaceKey(context, allocated)}); found != cache.entries.end()) evicted.push_back(evictStorage(cache, found));
         }
-        auto it = findStorage(cache, key);
         std::shared_ptr<StorageTexture> detached;
-        if (it != cache.entries.end() && MetadataMoved(*it->texture, resource)) {
-            detached = evictStorage(cache, it, false);
-            evicted.push_back(detached);
-            it = cache.entries.end();
+        const auto lookup = [&] {
+            auto found = findStorage(cache, key);
+            if (found != cache.entries.end() && MetadataMoved(*found->texture, resource)) {
+                detached = evictStorage(cache, found, false);
+                evicted.push_back(detached);
+                found = cache.entries.end();
+            }
+            return found;
+        };
+        auto it = lookup();
+        while (it == cache.entries.end() && resource.depthOrLastArray > viewed.depthOrLastArray) {
+            if (detached != nullptr) {
+                detached->Flush();
+                detached.reset();
+            }
+            --resource.depthOrLastArray;
+            key = {context.device, SurfaceKey(context, resource)};
+            it = lookup();
+        }
+        if (it == cache.entries.end() && widenArray && ArrayWidens(resource) && resource.baseArray == 0) {
+            auto narrower = resource;
+            for (narrower.depthOrLastArray = 0; narrower.depthOrLastArray < resource.depthOrLastArray; ++narrower.depthOrLastArray) {
+                const auto found = findStorage(cache, {context.device, SurfaceKey(context, narrower)});
+                if (found == cache.entries.end()) continue;
+                if (detached != nullptr) {
+                    detached->Flush();
+                    detached.reset();
+                }
+                evicted.push_back(evictStorage(cache, found));
+            }
         }
         if (it != cache.entries.end()) {
             if (layers) it->texture->RefreshLayers(layers->first, layers->second);
@@ -2514,11 +2592,11 @@ const ShaderRecompiler::ImageOverwriteDispatch*& OverwriteDispatch() {
 }
 
 std::shared_ptr<StorageTexture> CachedStorageSurface(const Context& context, const GuestTextureResource& resource) {
-    return cachedStorageTexture(context, {}, resource, 0);
+    return cachedStorageTexture(context, {}, resource, 0, 0, false, std::nullopt, false);
 }
 
 std::shared_ptr<StorageTexture> CachedStorageLayers(const Context& context, const GuestTextureResource& resource, std::uint32_t firstLayer, std::uint32_t layerCount) {
-    return cachedStorageTexture(context, {}, resource, 0, 0, false, std::pair{firstLayer, layerCount});
+    return cachedStorageTexture(context, {}, resource, 0, 0, false, std::pair{firstLayer, layerCount}, false);
 }
 
 bool StorageImageServesKeys(const StorageTexture& image, std::uint64_t dccAddress) {
@@ -2540,7 +2618,7 @@ std::shared_ptr<StorageTexture> RepeatStorageSurface(const Context& context, con
     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
     const bool profile = LookupOutcomes::Profiled();
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const auto resource = StorageSurface(context, viewed);
+    const auto resource = StorageSurface(context, viewed, false);
     auto& cache = StorageTextures();
     std::lock_guard lock(cache.mutex);
     const CacheHold held(storageCacheHeld);
@@ -3637,7 +3715,7 @@ void ShaderResources::buildComplete() {
                         for (auto element = first; element < last; ++element) {
                             const auto index = binding.imageAllocations[element];
                             if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) images.push_back({samplers[index]->Handle(), VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
-                            else if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index]), VK_IMAGE_LAYOUT_GENERAL});
+                            else if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index], storageLayers[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index], storageLayers[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index], storageLayers[index]), VK_IMAGE_LAYOUT_GENERAL});
                             else images.push_back({VK_NULL_HANDLE, textureFirstLayer[index] ? textures[index]->FirstLayerView() : arrayViewTextures.contains(index) ? textures[index]->ArrayView() : textures[index]->View(), textures[index]->Layout()});
                         }
                         if (recorded) runs.emplace_back(write.dstArrayElement, write.descriptorCount);
@@ -3685,7 +3763,7 @@ void ShaderResources::buildComplete() {
                         for (const auto index : binding.imageAllocations) {
                             if (index == std::numeric_limits<std::size_t>::max()) images.push_back(absentImage(binding.layout.binding));
                             else if (storageTextures[index] == nullptr) images.push_back({VK_NULL_HANDLE, multisampleStorageViews[index], VK_IMAGE_LAYOUT_GENERAL});
-                            else images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index]), VK_IMAGE_LAYOUT_GENERAL});
+                            else images.push_back({VK_NULL_HANDLE, storageAtomic64[index] ? storageTextures[index]->Atomic64View(storageMips[index], storageFirstLayer[index], storageLayered[index], storageLayers[index]) : storageAtomic[index] ? storageTextures[index]->AtomicView(storageMips[index], storageFirstLayer[index], storageLayered[index], storageLayers[index]) : storageTextures[index]->StorageView(storageMips[index], storageFirstLayer[index], ShaderRecompiler::RuntimeAbi::UintStorageImageBinding(binding.layout.binding) || storageUint[index], storageLayered[index], storageLayers[index]), VK_IMAGE_LAYOUT_GENERAL});
                         }
                         Require(binding.imageAllocations.size() == binding.layout.descriptorCount, "descriptor allocations disagree with compact binding");
                         break;
@@ -7091,6 +7169,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             storageMips.push_back(0);
             storageKeys.push_back(0);
             storageFirstLayer.push_back(false);
+            storageLayers.push_back({});
             storageLayered.push_back(false);
             storageWritten.push_back(false);
             storageAtomic.push_back(false);
@@ -7118,6 +7197,7 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
         storageMips.push_back(mip);
         storageKeys.push_back(resource.dccAddress);
         storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);
+        storageLayers.push_back(StorageLayerWindow(storageTextures.back().get(), resource));
         storageLayered.push_back(binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DArray && storageTextures.back()->Descriptor().dimension == TextureDimension::k2D);
         storageWritten.push_back(written);
         storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
@@ -7943,6 +8023,7 @@ void ShaderResources::resolveImageTables() {
                 storageMips.push_back(mip);
                 storageKeys.push_back(resource.dccAddress);
                 storageFirstLayer.push_back(firstLayer && storageTextures.back()->Descriptor().dimension != TextureDimension::k2D);
+                storageLayers.push_back(StorageLayerWindow(storageTextures.back().get(), resource));
                 storageLayered.push_back(shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && storageTextures.back()->Descriptor().dimension == TextureDimension::k2D);
                 storageWritten.push_back(true);
                 storageAtomic.push_back(element < binding.imageAtomic.size() && binding.imageAtomic[element]);
@@ -8879,7 +8960,8 @@ void ShaderResources::WriteBack() {
     if (!SkipWriteBack()) {
         for (std::size_t index = 0; index < storageTextures.size(); ++index) {
             if (!storageWritten[index] || storageTextures[index] == nullptr) continue;
-            storageTextures[index]->MarkDirty();
+            if (storageLayers[index].second != 0) storageTextures[index]->MarkSliceDirty(storageLayers[index].first, storageFirstLayer[index] ? 1u : storageLayers[index].second);
+            else storageTextures[index]->MarkDirty();
             static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
         }
     }
@@ -8941,7 +9023,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* draw
     }
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
         if (!storageWritten[index] || storageTextures[index] == nullptr) continue;
-        storageTextures[index]->MarkDirty();
+        if (storageLayers[index].second != 0) storageTextures[index]->MarkSliceDirty(storageLayers[index].first, storageFirstLayer[index] ? 1u : storageLayers[index].second);
+        else storageTextures[index]->MarkDirty();
         static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index], std::ranges::find(wholePlanes, index) != wholePlanes.end()));
     }
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
