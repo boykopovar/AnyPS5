@@ -5,7 +5,19 @@
 #include <stdexcept>
 #include <string>
 
+namespace icu_78 {
+class Normalizer2;
+class UnicodeSet;
+}
+
+namespace Icu {
+struct Normalizer2;
+}
+
 namespace Icu::Normalizer2Guest {
+
+bool TryFilteredParts(const Icu::Normalizer2* normalizer, const icu_78::Normalizer2*& base,
+                      const icu_78::UnicodeSet*& filter);
 
 class Status {
 public:

@@ -76,3 +76,4 @@
 #include "Copy.hpp"
 #include "UtfConversions.hpp"
 #include "ConverterFileSeparator.hpp"
+#include "FilteredNormalizer2Object.hpp"

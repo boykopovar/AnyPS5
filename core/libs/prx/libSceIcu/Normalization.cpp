@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/Normalization.hpp"
+#include "prx/libSceIcu/Normalizer2Guest.hpp"
 #include "prx/libSceIcu/Set.hpp"
 #include "prx/libc/include/General.hpp"
 #include "unicode/normalizer2.h"
@@ -19,13 +20,17 @@
 namespace {
 
 struct FilterStorage {
+    const icu::Normalizer2* base;
     std::unique_ptr<icu::UnicodeSet> filter;
 };
 
 class FilteredNormalizer : private FilterStorage, public icu::FilteredNormalizer2 {
 public:
-    FilteredNormalizer(const icu::Normalizer2& base, std::unique_ptr<icu::UnicodeSet> filterSet)
-        : FilterStorage{std::move(filterSet)}, icu::FilteredNormalizer2(base, *filter) {}
+    FilteredNormalizer(const icu::Normalizer2& baseNorm, std::unique_ptr<icu::UnicodeSet> filterSet)
+        : FilterStorage{&baseNorm, std::move(filterSet)}, icu::FilteredNormalizer2(baseNorm, *filter) {}
+
+    const icu::Normalizer2* Base() const { return base; }
+    const icu::UnicodeSet* Filter() const { return filter.get(); }
 };
 
 UErrorCode& Status(std::int32_t* error) {
@@ -246,6 +251,19 @@ std::int8_t APS5_VABI unorm2_isInert_nid_postfix(const Icu::Normalizer2* normali
 std::int32_t APS5_VABI unorm_compare_nid_postfix(const char16_t* first, std::int32_t firstLength, const char16_t* second,
                                                  std::int32_t secondLength, std::uint32_t options, std::int32_t* error) {
     return unorm_compare(first, firstLength, second, secondLength, options, &Status(error));
+}
+
+}
+
+namespace Icu::Normalizer2Guest {
+
+bool TryFilteredParts(const Icu::Normalizer2* normalizer, const icu::Normalizer2*& base,
+                      const icu::UnicodeSet*& filter) {
+    const auto* owned = dynamic_cast<const FilteredNormalizer*>(reinterpret_cast<const icu::Normalizer2*>(normalizer));
+    if (!owned) return false;
+    base = owned->Base();
+    filter = owned->Filter();
+    return base != nullptr && filter != nullptr;
 }
 
 }
