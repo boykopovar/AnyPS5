@@ -5,12 +5,20 @@
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include "SceTypes.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 namespace {
+
+std::string GuestStringView(const char* data, std::size_t size, const char* function) {
+    std::string text(size, '\0');
+    if (size != 0 && !GuestCopyIn_nid_no_patch(text.data(), data, size)) GuestFault_nid_no_patch(function);
+    return text;
+}
 
 constexpr int GuestClockMonotonic = 4;
 constexpr std::int64_t NanosecondsPerSecond = 1000000000;
@@ -164,9 +172,15 @@ int APS5_VABI _ZN6webrtc24CreateSessionDescriptionENS_7SdpTypeERKNSt8__sce_v212b
     return 0;
 }
 
-int APS5_VABI _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+WebRtcOptionalInt64 APS5_VABI _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(const char* data, std::size_t size, int base) {
+    if (size == 0) return {};
+    const std::string text = GuestStringView(data, size, "rtc::string_to_number_internal::ParseSigned");
+    if ((text[0] < '0' || text[0] > '9') && text[0] != '-') return {};
+    char* end = nullptr;
+    *__error_nid_postfix() = 0;
+    const long long value = strtoll_nid_postfix(text.c_str(), &end, base);
+    if (end != text.c_str() + text.size() || *__error_nid_postfix() != 0) return {};
+    return {value, true};
 }
 
 int APS5_VABI _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(void) {
@@ -179,9 +193,18 @@ int APS5_VABI _ZN3rtc8tokenizeENSt8__sce_v217basic_string_viewIcNS0_11char_trait
     return 0;
 }
 
-int APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+WebRtcOptionalFloat APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(const char* data, std::size_t size) {
+    if (size == 0) return {};
+    const std::string text = GuestStringView(data, size, "rtc::string_to_number_internal::ParseFloatingPoint<float>");
+    if (text[0] == '\0') return {};
+    char* end = nullptr;
+    *__error_nid_postfix() = 0;
+    const float value = strtof_nid_postfix(text.c_str(), &end);
+    if (end != text.c_str() + text.size() || *__error_nid_postfix() != 0) return {};
+    WebRtcOptionalFloat result {};
+    result.storage.value = value;
+    result.engaged = true;
+    return result;
 }
 
 int APS5_VABI _ZN3rtc15CurrentThreadIdEv_nid_postfix(void) {
