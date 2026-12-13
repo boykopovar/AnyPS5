@@ -243,9 +243,6 @@ APS5_EXPORT("FAKxcUW+Pqk", UI_method_get_opener_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("SHA384_Init_nid_no_patch") "jmp *__imp_SHA384_Init_nid_postfix(%rip)\n");
 APS5_EXPORT("FEYYkBx7Yv8", SHA384_Init_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_get_rbio_nid_no_patch") "jmp *__imp_SSL_get_rbio_nid_postfix(%rip)\n");
-APS5_EXPORT("FJJNTde17A8", SSL_get_rbio_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("ERR_remove_thread_state_nid_no_patch") "jmp *__imp_ERR_remove_thread_state_nid_postfix(%rip)\n");
 APS5_EXPORT("FcL+-Kw05rE", ERR_remove_thread_state_nid_no_patch);
 
@@ -374,9 +371,6 @@ APS5_EXPORT("OL6P62kBuqU", EC_GROUP_get_degree_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_CTX_set1_groups_list_nid_no_patch") "jmp *__imp_SSL_CTX_set1_groups_list_nid_postfix(%rip)\n");
 APS5_EXPORT("OZkvQEgICVc", SSL_CTX_set1_groups_list_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("SSL_CIPHER_get_version_nid_no_patch") "jmp *__imp_SSL_CIPHER_get_version_nid_postfix(%rip)\n");
-APS5_EXPORT("ObitwxybGKk", SSL_CIPHER_get_version_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("SSL_get0_param_nid_no_patch") "jmp *__imp_SSL_get0_param_nid_postfix(%rip)\n");
 APS5_EXPORT("OjlHVH8jjsw", SSL_get0_param_nid_no_patch);
@@ -918,9 +912,6 @@ APS5_EXPORT("pbq4TEu+qa0", UI_get0_user_data_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("EC_KEY_set_group_nid_no_patch") "jmp *__imp_EC_KEY_set_group_nid_postfix(%rip)\n");
 APS5_EXPORT("pn25GI6nxCY", EC_KEY_set_group_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("SSL_get_wbio_nid_no_patch") "jmp *__imp_SSL_get_wbio_nid_postfix(%rip)\n");
-APS5_EXPORT("ptYKwIWRtmg", SSL_get_wbio_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("X509_STORE_new_nid_no_patch") "jmp *__imp_X509_STORE_new_nid_postfix(%rip)\n");
 APS5_EXPORT("q6-H-qFeRJk", X509_STORE_new_nid_no_patch);
 
@@ -995,9 +986,6 @@ APS5_EXPORT("tq1e1kFa2s8", UI_create_method_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("ASN1_STRING_to_UTF8_nid_no_patch") "jmp *__imp_ASN1_STRING_to_UTF8_nid_postfix(%rip)\n");
 APS5_EXPORT("tqJIKzoCMXE", ASN1_STRING_to_UTF8_nid_no_patch);
-
-__asm__(APS5_ASM_FUNCTION("SSL_version_nid_no_patch") "jmp *__imp_SSL_version_nid_postfix(%rip)\n");
-APS5_EXPORT("u+8oP5YDJhQ", SSL_version_nid_no_patch);
 
 __asm__(APS5_ASM_FUNCTION("ENGINE_by_id_nid_no_patch") "jmp *__imp_ENGINE_by_id_nid_postfix(%rip)\n");
 APS5_EXPORT("uIV7vlecUPo", ENGINE_by_id_nid_no_patch);

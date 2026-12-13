@@ -2861,6 +2861,10 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::UnboundImageTab
     return out;
 }
 
+std::uint32_t ResourceMaterializer::ImageTableCount(const ShaderInfo& info) {
+    return imageTableCount(info);
+}
+
 std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey) {
     const auto count = imageTableCount(info);
     if (count == 0u) {
