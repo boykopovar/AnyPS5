@@ -3,11 +3,14 @@
 #include "prx/libSceAgcDriver/Execution/include/ComputeCompileHelper.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineCache.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,8 +18,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -27,7 +32,17 @@
 #include <windows.h>
 #include <aclapi.h>
 #include <shellapi.h>
+#else
+#include <unistd.h>
 #endif
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -67,6 +82,14 @@ int FailAsHelper(const std::filesystem::path& capturePath) {
     }
     if (mode == "silent-once") return ranBefore ? 0 : 1;
     if (mode == "silent") return 1;
+#ifndef _WIN32
+    if (mode == "pid") {
+        auto pidPath = capturePath;
+        pidPath += ".pid";
+        std::ofstream(pidPath, std::ios::binary) << getpid() << '\n';
+        return 0;
+    }
+#endif
     if (mode == "message-once") {
         if (ranBefore) return 0;
         std::fprintf(stderr, "%s\ncompute pipeline replay: failed on purpose\n", HelperStartupLine);
@@ -171,6 +194,17 @@ int CheckHelperStops(const char* self) {
     return 0;
 }
 
+bool HelperStarted(const std::filesystem::path& capture) {
+    auto marker = capture;
+    marker += ".ran";
+    const auto deadline = std::chrono::steady_clock::now() + 30s;
+    while (!std::filesystem::exists(marker)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
 #ifdef _WIN32
 bool OnlyCurrentUserReaches(const std::filesystem::path& directory) {
     PACL dacl = nullptr;
@@ -228,6 +262,7 @@ int CheckPrivateHelperDirectory() {
     std::filesystem::remove_all(held, ignored);
     if (!later.empty()) std::filesystem::remove_all(later, ignored);
     Require(removedLater, "a helper directory that could not be removed after its build was not removed by a later build");
+    Require(noexcept(AgcDriver::VulkanDevice::RemoveComputeCompileHelperDirectory(held)), "removing a helper directory can throw, so a cleanup that runs out of memory would end the process from the build's destructor");
     std::cout << "compute compile helper directory is private: " << first.string() << '\n';
     return 0;
 }
@@ -245,7 +280,7 @@ int CheckHelperInheritsOnlyItsOutput(const char* self) {
     Require(CreatePipe(&readEnd, &writeEnd, &security, 0) != 0, "CreatePipe failed with error " + std::to_string(GetLastError()));
     std::string error;
     std::thread run([&] { static_cast<void>(AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "capture.vkcache", error, 5s)); });
-    std::this_thread::sleep_for(1s);
+    const bool started = HelperStarted(capture);
     CloseHandle(writeEnd);
     const auto closed = std::chrono::steady_clock::now();
     char byte = 0;
@@ -256,23 +291,235 @@ int CheckHelperInheritsOnlyItsOutput(const char* self) {
     CloseHandle(readEnd);
     std::error_code ignored;
     std::filesystem::remove_all(directory, ignored);
+    Require(started, "the helper did not start within 30 s, so the test did not cover a running helper");
     Require(!readByte && read == 0, "the parent pipe returned data instead of end-of-file");
     Require(error.find("did not finish in 5 s") != std::string::npos, "the helper did not run until its time limit, so the test did not cover a running helper: " + error);
     Require(waited < 2000, "the parent pipe reached end-of-file only " + std::to_string(waited) + " ms after its write end was closed, so the helper held an inherited handle");
     std::cout << "compute compile helper inherits only its output: the parent pipe reached end-of-file after " << waited << " ms\n";
     return 0;
 }
+#else
+int CheckHelperInheritsOnlyItsOutput(const char* self) {
+#if !defined(__GLIBC__) || __GLIBC__ < 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 34)
+    static_cast<void>(self);
+    std::puts("skipped, this C library has no posix_spawn_file_actions_addclosefrom_np, so the helper inherits descriptors without FD_CLOEXEC");
+    return 77;
+#else
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-inherit-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::ofstream(capture, std::ios::binary) << "sleep\n";
+    int ends[2] = {-1, -1};
+    Require(pipe(ends) == 0, "pipe failed: " + std::string(std::strerror(errno)));
+    std::string error;
+    std::thread run([&] { static_cast<void>(AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(helper, capture, directory / "capture.vkcache", error, 5s)); });
+    const bool started = HelperStarted(capture);
+    close(ends[1]);
+    const auto closed = std::chrono::steady_clock::now();
+    char byte = 0;
+    ssize_t read = -1;
+    do {
+        read = ::read(ends[0], &byte, 1);
+    } while (read < 0 && errno == EINTR);
+    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - closed).count();
+    run.join();
+    close(ends[0]);
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(started, "the helper did not start within 30 s, so the test did not cover a running helper");
+    Require(read == 0, "the parent pipe returned data or an error instead of end-of-file");
+    Require(error.find("did not finish in 5 s") != std::string::npos, "the helper did not run until its time limit, so the test did not cover a running helper: " + error);
+    Require(waited < 2000, "the parent pipe reached end-of-file only " + std::to_string(waited) + " ms after its write end was closed, so the helper held an inherited descriptor");
+    std::cout << "compute compile helper inherits only its standard descriptors: the parent pipe reached end-of-file after " << waited << " ms\n";
+    return 0;
 #endif
+}
+#endif
+
+int CheckCancelledAfterHelperExit(const char* self) {
+#ifdef _WIN32
+    static_cast<void>(self);
+    std::puts("skipped, the test tells a reaped helper from a running one by its process ID, which it checks only on POSIX");
+    return 77;
+#else
+    const auto helper = std::filesystem::absolute(self);
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-reaped-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto capture = directory / "capture.aps5cp";
+    std::ofstream(capture, std::ios::binary) << "pid\n";
+    auto pidPath = capture;
+    pidPath += ".pid";
+    unsigned polls = 0;
+    const auto reaped = [&] {
+        ++polls;
+        pid_t pid = 0;
+        if (!(std::ifstream(pidPath) >> pid) || pid <= 0) return false;
+        return kill(pid, 0) != 0 && errno == ESRCH;
+    };
+    unsigned runs = 0;
+    std::string error;
+    const bool ran = AgcDriver::VulkanDevice::RunComputeCompileHelperOnceMore(helper, capture, directory / "capture.vkcache", error, runs, {}, {}, "0x1234 (5 SPIR-V words)", [](const std::string&) {}, reaped);
+    const bool helperRan = std::filesystem::exists(pidPath);
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(helperRan, "the helper did not run, so the test did not cover a build cancelled after its helper exited: " + error);
+    Require(!ran && runs == 1u && error.find("cancelled") != std::string::npos, "a helper that exited after its build was cancelled was reported as finished, so the build would use or replace its result (" + std::to_string(runs) + " runs, " + std::to_string(polls) + " cancellation checks): " + error);
+    std::cout << "compute compile helper finished after its build was cancelled: " << error << '\n';
+    return 0;
+#endif
+}
+
+ShaderRecompiler::RecompileResult RecompileWriter(AgcDriver::VulkanDevice& device, std::uint32_t salt) {
+    WriterCode[4] = salt;
+    Output = {};
+    OutputDescriptor = {Low(Output.data()), High(Output.data()) & 0xffffu, sizeof(Output), 0x31016facu};
+    const std::array<std::uint32_t, 5> userData{Low(OutputDescriptor.data()), High(OutputDescriptor.data()), salt, 0x55667788u, 0x99aabbccu};
+    const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{
+        {reinterpret_cast<std::uint64_t>(WriterCode.data()), std::as_bytes(std::span(WriterCode))},
+        {reinterpret_cast<std::uint64_t>(OutputDescriptor.data()), std::as_bytes(std::span(OutputDescriptor))},
+    }};
+    ShaderRecompiler::RecompileRequest request{};
+    request.shader = {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uint64_t>(WriterCode.data()), WriterCode, 0, {}};
+    request.context.waveSize = 32;
+    request.context.userDataBaseRegister = 0;
+    request.context.userData = userData;
+    request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{1u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
+    request.context.memory = memory;
+    request.target = device.ComputeTarget(32);
+    request.layout = {0, 0, 0, 128};
+    request.useCache = false;
+    return ShaderRecompiler::Recompile(request);
+}
+
+std::array<AgcDriver::Graphics::GuestMemorySnapshot, 2> WriterSnapshots() {
+    return {{
+        {reinterpret_cast<std::uint64_t>(WriterCode.data()), std::as_bytes(std::span(WriterCode))},
+        {reinterpret_cast<std::uint64_t>(OutputDescriptor.data()), std::as_bytes(std::span(OutputDescriptor))},
+    }};
+}
+
+int CheckCaptureFailureFallsBack() {
+    const char* minWords = std::getenv("APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS");
+    Require(minWords != nullptr && std::string_view(minWords) == "0", "the capture failure test needs APS5_COMPUTE_COMPILE_HELPER_MIN_WORDS=0, or its program is too small to be offered to the helper");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    if (!device->PipelineCreationCacheControl()) {
+        std::puts("skipped, the device lacks pipelineCreationCacheControl, so no build is offered to the helper");
+        return VulkanTestSkipped;
+    }
+    const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
+    auto compiled = RecompileWriter(*device, salt);
+    constexpr std::uint32_t UnusedSpecializationBase = 0x40000000u;
+    for (std::uint32_t index = 0; index <= 4096u; ++index) compiled.specialization.push_back({UnusedSpecializationBase + index, index});
+    const auto created = device->ComputePipelinesCreated();
+    const auto helperBuilds = device->ComputePipelinesCompiledByHelper();
+    const auto snapshots = WriterSnapshots();
+    device->Dispatch(compiled, 1u, 1u, 1u, snapshots, reinterpret_cast<std::uint64_t>(WriterCode.data()));
+    device->WaitIdle();
+    Require(Output[0] == salt && Output[1] == 0x55667788u && Output[2] == 0x99aabbccu, "a program whose helper capture could not be prepared did not run after its in-process compile");
+    Require(device->ComputePipelinesCreated() == created + 1u && device->ComputePipelinesCompiledByHelper() == helperBuilds, "a program whose helper capture could not be prepared was not compiled in process");
+    std::puts("a program whose helper capture could not be prepared was compiled in process");
+    return 0;
+}
+
+int CheckHelperDeclinesOtherDevice() {
+    const char* tool = std::getenv("APS5_COMPUTE_COMPILE_HELPER");
+    Require(tool != nullptr && *tool != '\0', "the other device test needs APS5_COMPUTE_COMPILE_HELPER set to agc_compute_pipeline_replay");
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
+    const auto compiled = RecompileWriter(*device, salt);
+    AgcDriver::VulkanDevice compiler(AgcDriver::VulkanDevice::CompileOnly{});
+    const auto capture = compiler.DescribeComputePipeline(compiled, true);
+    auto other = capture;
+    other.deviceName = "AnyPS5 test device that is not installed";
+    other.vendorId ^= 0xffffu;
+    other.deviceId ^= 0xffffu;
+    other.pipelineCacheUuid[0] ^= 0xffu;
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-compute-helper-device-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(directory);
+    const auto write = [&](const AgcDriver::ComputePipelineCapture& value, const char* name) {
+        const auto path = directory / name;
+        const auto bytes = value.Encode();
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        return path;
+    };
+    const auto samePath = write(capture, "same.aps5cp");
+    const auto otherPath = write(other, "other.aps5cp");
+    std::string sameError;
+    std::string otherError;
+    const bool sameRan = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, samePath, directory / "same.vkcache", sameError);
+    const bool otherRan = AgcDriver::VulkanDevice::RunComputeCompileHelperProcess(tool, otherPath, directory / "other.vkcache", otherError);
+    const bool otherCache = std::filesystem::exists(directory / "other.vkcache");
+    std::error_code ignored;
+    std::filesystem::remove_all(directory, ignored);
+    Require(sameRan, "the helper did not compile a capture made on the device it runs on: " + sameError);
+    Require(!otherRan && !otherCache && otherError.find(other.deviceName) != std::string::npos, "the helper compiled a capture made on another device instead of declining it: " + otherError);
+    std::cout << "compute compile helper declines a capture made on another device: " << otherError << '\n';
+    return 0;
+}
+
+PFN_vkGetDeviceProcAddr liveCacheDeviceProc = nullptr;
+AgcDriver::Graphics::PipelineCacheSynchronization* liveCacheSynchronization = nullptr;
+std::atomic<unsigned> liveCacheCreations{0};
+std::atomic<unsigned> liveCacheUnlocked{0};
+
+VKAPI_ATTR VkResult VKAPI_CALL CheckedLiveCacheCreate(VkDevice, VkPipelineCache, std::uint32_t, const VkComputePipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*) {
+    ++liveCacheCreations;
+    bool merged = false;
+    std::thread merge([&] { merged = liveCacheSynchronization->TryLockForSnapshot().owns_lock(); });
+    merge.join();
+    if (merged) ++liveCacheUnlocked;
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CheckedLiveCacheProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCreateComputePipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(CheckedLiveCacheCreate);
+    return liveCacheDeviceProc(device, name);
+}
+
+int CheckRecorderPipelinesExcludeMerges() {
+    const auto device = OpenVulkanTestDevice();
+    if (!device) return VulkanTestSkipped;
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+    AgcDriver::Graphics::PipelineCacheSynchronization synchronization;
+    liveCacheDeviceProc = context.deviceProc;
+    liveCacheSynchronization = &synchronization;
+    context.pipelineCacheSynchronization = &synchronization;
+    context.deviceProc = CheckedLiveCacheProc;
+    {
+        AgcDriver::Graphics::Recorder recorder(context);
+        Require(!recorder.DispatchArgumentsReady(), "the dispatch argument pipeline was created although its creation failed");
+        bool gatherFailed = false;
+        try {
+            recorder.RecordStorePageGather(VK_NULL_HANDLE, {});
+        } catch (const std::exception&) {
+            gatherFailed = true;
+        }
+        Require(gatherFailed, "the store page gather pipeline was recorded although its creation failed");
+        Require(!recorder.RecordChangedCopy(VK_NULL_HANDLE, 0, 0, 0, 1u), "the changed copy pipeline was recorded although its creation failed");
+        Require(!recorder.RecordBoundChangedCopy(VK_NULL_HANDLE, {}, {}, {}, 1u), "the bound changed copy pipeline was recorded although its creation failed");
+    }
+    const unsigned expected = context.pushDescriptors ? 4u : 3u;
+    Require(liveCacheCreations.load() == expected, "the recorder created " + std::to_string(liveCacheCreations.load()) + " of its " + std::to_string(expected) + " pipelines on the live pipeline cache");
+    Require(liveCacheUnlocked.load() == 0u, std::to_string(liveCacheUnlocked.load()) + " of " + std::to_string(expected) + " recorder pipelines were created on the live pipeline cache while a helper cache could be merged into it");
+    std::cout << "recorder pipelines on the live pipeline cache exclude helper merges: " << expected << " checked\n";
+    return 0;
+}
 
 int CheckHelperScheduler() {
     using AgcDriver::ComputeHelperMemory;
     using AgcDriver::ComputeHelperSlotLimitFor;
     using AgcDriver::ComputeHelperSlots;
     constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
-    Require(ComputeHelperSlotLimitFor(64u, 32u, 64u * GiB, 32u * GiB, 262144u) == 32u, "configured helper job limit was not clamped to 32");
-    Require(ComputeHelperSlotLimitFor(0u, 32u, 32u * GiB, 20u * GiB, 262144u) == 16u, "auto helper job limit did not scale to hardware thread cap");
-    Require(ComputeHelperSlotLimitFor(0u, 32u, 32u * GiB, 10u * GiB, 2000000u) == 1u, "auto helper job limit did not shrink for large shaders");
-    Require(ComputeHelperSlotLimitFor(0u, 32u, 32u * GiB, 2u * GiB, 262144u) == 1u, "auto helper job limit allowed zero jobs below reserve");
+    Require(ComputeHelperSlotLimitFor(64u, 32u, 4u * GiB, 32u * GiB, 262144u) == 32u, "configured helper job limit was not clamped to 32");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, 20u * GiB, 262144u) == 16u, "auto helper job limit did not scale to hardware thread cap");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, 10u * GiB, 2000000u) == 1u, "auto helper job limit did not shrink for large shaders");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, 2u * GiB, 262144u) == 1u, "auto helper job limit allowed zero jobs below reserve");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 0u, 2u * GiB, 262144u) == 2u, "auto helper job limit did not use a configured reserve of zero");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, std::uint64_t{0}, 262144u) == 1u, "auto helper job limit allowed more than one job when host memory was measured with nothing left");
+    Require(ComputeHelperSlotLimitFor(0u, 32u, 4u * GiB, std::nullopt, 262144u) == 2u, "auto helper job limit did not allow two jobs when host memory could not be measured");
 
     ComputeHelperSlots slots;
     std::vector<ComputeHelperSlots::Need> order;
@@ -351,16 +598,17 @@ int CheckHelperScheduler() {
     }
     Require(memory.ChargedBytes() == 0u, "helper memory charge leaked after scopes ended");
     {
-        headroom = Reserve + Cost / 2u;
-        ComputeHelperMemory::Scope waiting(memory, Cost);
-        Require(!waiting.Admit(20ms).room, "a helper build was admitted when host memory was short");
-        std::thread grow([&] {
-            std::this_thread::sleep_for(20ms);
-            headroom = Reserve + Cost;
-        });
-        const auto found = waiting.Admit(5s);
-        grow.join();
-        Require(found.room && found.waited, "a waiting helper build was not admitted when host memory returned");
+        std::atomic<unsigned> probes{0};
+        std::atomic<unsigned> roomFromProbe{std::numeric_limits<unsigned>::max()};
+        ComputeHelperMemory recovering([&] { return std::optional<std::uint64_t>{probes.fetch_add(1) >= roomFromProbe.load() ? Reserve + Cost : Reserve + Cost / 2u}; }, Reserve, 1ms);
+        {
+            ComputeHelperMemory::Scope waiting(recovering, Cost);
+            Require(!waiting.Admit(20ms).room, "a helper build was admitted when host memory was short");
+            roomFromProbe = probes.load() + 1u;
+            const auto found = waiting.Admit(5s);
+            Require(found.room && found.waited, "a waiting helper build was not admitted when host memory returned");
+        }
+        Require(recovering.ChargedBytes() == 0u, "helper memory charge leaked after a waiting build was admitted");
     }
     {
         headroom = Reserve;
@@ -396,14 +644,16 @@ int main(int argc, char** argv) {
 #endif
     }
     try {
-#ifdef _WIN32
         if (argc == 2 && std::strcmp(argv[1], "--inherit") == 0) return CheckHelperInheritsOnlyItsOutput(argv[0]);
-#endif
         if (argc == 2 && std::strcmp(argv[1], "--failing-helper") == 0) return CheckFailingHelperReason(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--silent-helper") == 0) return CheckSilentHelperRunsOnceMore(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--scheduler") == 0) return CheckHelperScheduler();
         if (argc == 2 && std::strcmp(argv[1], "--stops") == 0) return CheckHelperStops(argv[0]);
         if (argc == 2 && std::strcmp(argv[1], "--private-directory") == 0) return CheckPrivateHelperDirectory();
+        if (argc == 2 && std::strcmp(argv[1], "--cancelled-after-exit") == 0) return CheckCancelledAfterHelperExit(argv[0]);
+        if (argc == 2 && std::strcmp(argv[1], "--capture-failure") == 0) return CheckCaptureFailureFallsBack();
+        if (argc == 2 && std::strcmp(argv[1], "--cache-users") == 0) return CheckRecorderPipelinesExcludeMerges();
+        if (argc == 2 && std::strcmp(argv[1], "--other-device") == 0) return CheckHelperDeclinesOtherDevice();
         const char* statisticsEnv = std::getenv("APS5_PIPELINE_STATS");
         const bool statistics = statisticsEnv != nullptr && std::string_view(statisticsEnv) == "1";
         std::unique_ptr<AgcDriver::VulkanDevice> device;
@@ -416,35 +666,13 @@ int main(int argc, char** argv) {
         }
         if (!device) return VulkanTestSkipped;
         const auto salt = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()) | 0x00010001u;
-        WriterCode[4] = salt;
-        Output = {};
-        OutputDescriptor = {Low(Output.data()), High(Output.data()) & 0xffffu, sizeof(Output), 0x31016facu};
-        const std::array<std::uint32_t, 5> userData{Low(OutputDescriptor.data()), High(OutputDescriptor.data()), salt, 0x55667788u, 0x99aabbccu};
-        const std::array<ShaderRecompiler::MemoryRegion, 2> memory{{
-            {reinterpret_cast<std::uint64_t>(WriterCode.data()), std::as_bytes(std::span(WriterCode))},
-            {reinterpret_cast<std::uint64_t>(OutputDescriptor.data()), std::as_bytes(std::span(OutputDescriptor))},
-        }};
-        ShaderRecompiler::RecompileRequest request{};
-        request.shader = {ShaderRecompiler::ShaderStage::Compute, reinterpret_cast<std::uint64_t>(WriterCode.data()), WriterCode, 0, {}};
-        request.context.waveSize = 32;
-        request.context.userDataBaseRegister = 0;
-        request.context.userData = userData;
-        request.context.compute = ShaderRecompiler::ShaderComputeStageInfo{{1u, 1u, 1u}, 0u, {false, false, false}, false, 1u};
-        request.context.memory = memory;
-        request.target = device->ComputeTarget(32);
-        request.layout = {0, 0, 0, 128};
-        request.useCache = false;
-        const auto compiled = ShaderRecompiler::Recompile(request);
-        const std::array<AgcDriver::Graphics::GuestMemorySnapshot, 2> snapshots{{
-            {memory[0].guestAddress, memory[0].bytes},
-            {memory[1].guestAddress, memory[1].bytes},
-        }};
-        device->Dispatch(compiled, 1u, 1u, 1u, snapshots, request.shader.codeAddress);
+        const auto compiled = RecompileWriter(*device, salt);
+        const auto snapshots = WriterSnapshots();
+        device->Dispatch(compiled, 1u, 1u, 1u, snapshots, reinterpret_cast<std::uint64_t>(WriterCode.data()));
         device->WaitIdle();
         Require(Output[0] == salt && Output[1] == 0x55667788u && Output[2] == 0x99aabbccu, "compute dispatch output did not match expected values");
-        WriterCode[4] = salt ^ 0x01000000u;
-        const auto background = ShaderRecompiler::Recompile(request);
-        device->PrebuildComputePipeline(background, request.shader.codeAddress);
+        const auto background = RecompileWriter(*device, salt ^ 0x01000000u);
+        device->PrebuildComputePipeline(background, reinterpret_cast<std::uint64_t>(WriterCode.data()));
         Require(device->HasReadyComputePipeline(background), "the background build was not built");
         Require(AgcDriver::BackgroundCompileBudget(device->DriverId()).PeakBuilds() >= 1u, "a background build of a helper-eligible program did not take the background compile budget");
         const char* helperEnv = std::getenv("APS5_COMPUTE_COMPILE_HELPER");

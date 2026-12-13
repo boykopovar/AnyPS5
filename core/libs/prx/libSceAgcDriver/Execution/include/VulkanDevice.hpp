@@ -114,11 +114,12 @@ public:
     static bool RunComputeCompileHelperProcess(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, std::chrono::milliseconds timeout = std::chrono::seconds(600));
     static bool RunComputeCompileHelperOnceMore(const std::filesystem::path& helper, const std::filesystem::path& capturePath, const std::filesystem::path& cacheOutPath, std::string& error, unsigned& runs, const std::function<void(std::uint64_t)>& observe = {}, const std::function<ComputeHelperMemory::Admission()>& awaitRoom = {}, std::string_view label = {}, const std::function<void(const std::string&)>& log = {}, const std::function<bool()>& cancelled = {});
     static std::filesystem::path CreateComputeCompileHelperDirectory(std::error_code& error);
-    static void RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory);
+    static void RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept;
     ~VulkanDevice();
     VulkanDevice(const VulkanDevice&) = delete;
     VulkanDevice& operator=(const VulkanDevice&) = delete;
     std::string DeviceName() const;
+    bool MatchesCaptureDevice(const ComputePipelineCapture& capture) const;
     bool BindlessImagesEnabled() const;
     const std::string& BindlessUnsupportedReason() const;
     bool TextureServiceRunning() const;

@@ -14,14 +14,13 @@
 
 namespace AgcDriver {
 
-inline std::uint32_t ComputeHelperSlotLimitFor(std::uint32_t configuredJobs, unsigned hardwareThreads, std::uint64_t installedBytes, std::uint64_t availableBytes, std::size_t spirvWords) {
+inline std::uint32_t ComputeHelperSlotLimitFor(std::uint32_t configuredJobs, unsigned hardwareThreads, std::uint64_t reserveBytes, std::optional<std::uint64_t> availableBytes, std::size_t spirvWords) {
     if (configuredJobs != 0u) return std::min(configuredJobs, 32u);
     const auto maxJobs = std::clamp(hardwareThreads / 2u, 2u, 16u);
-    if (availableBytes == 0u) return 2u;
-    const auto reserveBytes = std::max(std::uint64_t{4096} << 20u, installedBytes / 8u);
+    if (!availableBytes.has_value()) return 2u;
     const auto helperEstimateBytes = std::max<std::uint64_t>(std::uint64_t{1024} << 20u, static_cast<std::uint64_t>(spirvWords) * 1800u);
-    if (availableBytes <= reserveBytes) return 1u;
-    const auto byMemory = static_cast<std::uint32_t>((availableBytes - reserveBytes) / helperEstimateBytes);
+    if (*availableBytes <= reserveBytes) return 1u;
+    const auto byMemory = static_cast<std::uint32_t>((*availableBytes - reserveBytes) / helperEstimateBytes);
     return std::clamp(byMemory, 1u, maxJobs);
 }
 

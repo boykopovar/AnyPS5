@@ -706,12 +706,26 @@ std::uint32_t ReadComputeCompileHelperJobs() {
     return std::min(value, 32u);
 }
 
+std::uint64_t ComputeCompileHelperReserve() {
+    static const std::uint64_t reserve = [] {
+        const auto standard = std::max(std::uint64_t{4096} << 20u, InstalledHostMemory() / 8u);
+        const char* text = std::getenv("APS5_COMPUTE_COMPILE_HELPER_RESERVE_MIB");
+        if (text == nullptr || *text == '\0') return standard;
+        std::uint64_t mebibytes = 0;
+        const auto end = text + std::strlen(text);
+        const auto parsed = std::from_chars(text, end, mebibytes);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || mebibytes > (std::numeric_limits<std::uint64_t>::max() >> 20u)) return standard;
+        return mebibytes << 20u;
+    }();
+    return reserve;
+}
+
 std::uint32_t ComputeHelperSlotLimit(std::uint32_t configuredJobs, std::size_t spirvWords) {
-    return ComputeHelperSlotLimitFor(configuredJobs, std::thread::hardware_concurrency(), InstalledHostMemory(), BackgroundCompileHeadroom().value_or(0u), spirvWords);
+    return ComputeHelperSlotLimitFor(configuredJobs, std::thread::hardware_concurrency(), ComputeCompileHelperReserve(), BackgroundCompileHeadroom(), spirvWords);
 }
 
 ComputeHelperMemory& ComputeCompileHelperMemory() {
-    static ComputeHelperMemory memory(BackgroundCompileHeadroom, std::max(std::uint64_t{4096} << 20u, InstalledHostMemory() / 8u));
+    static ComputeHelperMemory memory(BackgroundCompileHeadroom, ComputeCompileHelperReserve());
     return memory;
 }
 
@@ -771,16 +785,23 @@ std::optional<std::uint64_t> HelperPrivateBytes(pid_t process) {
 }
 #endif
 
-void RemoveComputeCompileHelperDirectories(const std::filesystem::path& more = {}) {
+void RemoveComputeCompileHelperDirectories(const std::filesystem::path& more = {}) noexcept {
     static std::mutex mutex;
     static std::vector<std::filesystem::path> left;
-    std::lock_guard lock(mutex);
-    if (!more.empty()) left.push_back(more);
-    std::erase_if(left, [](const std::filesystem::path& path) {
+    try {
+        std::lock_guard lock(mutex);
+        std::erase_if(left, [](const std::filesystem::path& path) {
+            std::error_code failed;
+            std::filesystem::remove_all(path, failed);
+            return !failed;
+        });
+        if (more.empty()) return;
         std::error_code failed;
-        std::filesystem::remove_all(path, failed);
-        return !failed;
-    });
+        std::filesystem::remove_all(more, failed);
+        if (failed) left.push_back(more);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[compute-helper] a helper directory was left in place: %s\n", error.what());
+    }
 }
 
 std::string ComputeCompileHelperLimitText(std::chrono::milliseconds timeout) {
@@ -802,7 +823,7 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
         out.push_back(L'"');
         return out;
     };
-    std::wstring commandLine = quote(helper.wstring()) + L" " + quote(capturePath.wstring()) + L" --cache-out " + quote(cacheOutPath.wstring()) + L" --no-validate --exact-specialization";
+    std::wstring commandLine = quote(helper.wstring()) + L" " + quote(capturePath.wstring()) + L" --cache-out " + quote(cacheOutPath.wstring()) + L" --no-validate --exact-specialization --capture-device";
     std::vector<wchar_t> environment;
     if (wchar_t* block = GetEnvironmentStringsW(); block != nullptr) {
         for (const wchar_t* entry = block; *entry != L'\0';) {
@@ -909,7 +930,8 @@ bool RunComputeCompileHelper(const std::filesystem::path& helper, const std::fil
     char flagCacheOut[] = "--cache-out";
     char flagNoValidate[] = "--no-validate";
     char flagExactSpecialization[] = "--exact-specialization";
-    char* const arguments[] = {helperText.data(), captureText.data(), flagCacheOut, cacheOutText.data(), flagNoValidate, flagExactSpecialization, nullptr};
+    char flagCaptureDevice[] = "--capture-device";
+    char* const arguments[] = {helperText.data(), captureText.data(), flagCacheOut, cacheOutText.data(), flagNoValidate, flagExactSpecialization, flagCaptureDevice, nullptr};
     std::vector<char*> environment;
     for (char** entry = environ; entry != nullptr && *entry != nullptr; ++entry) {
         const std::string_view text(*entry);
@@ -3841,7 +3863,11 @@ bool VulkanDevice::RunComputeCompileHelperOnceMore(const std::filesystem::path& 
         else if (admission.waited || !admission.room) say("[compute-helper] " + name + ": the helper starts" + held);
         std::error_code ignored;
         std::filesystem::remove(cacheOutPath, ignored);
-        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe, cancelled)) return true;
+        if (RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, observe, cancelled)) {
+            if (!cancelled || !cancelled()) return true;
+            error = "the helper finished, but its build was cancelled";
+            return false;
+        }
         const bool silent = error.starts_with("helper exited with code ") && error.find("compute pipeline replay:") == std::string::npos;
         if (runs >= 2 || !silent || (cancelled && cancelled())) {
             if (!first.empty()) error = "the helper failed twice: " + error + "; the first run: " + first;
@@ -3856,7 +3882,7 @@ bool VulkanDevice::RunComputeCompileHelperProcess(const std::filesystem::path& h
     return RunComputeCompileHelper(helper, capturePath, cacheOutPath, error, {}, {}, timeout);
 }
 
-void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) {
+void VulkanDevice::RemoveComputeCompileHelperDirectory(const std::filesystem::path& directory) noexcept {
     RemoveComputeCompileHelperDirectories(directory);
 }
 
@@ -6098,6 +6124,10 @@ std::string VulkanDevice::DeviceName() const {
     return state->properties.deviceName;
 }
 
+bool VulkanDevice::MatchesCaptureDevice(const ComputePipelineCapture& capture) const {
+    return capture.vendorId == state->properties.vendorID && capture.deviceId == state->properties.deviceID && std::equal(capture.pipelineCacheUuid.begin(), capture.pipelineCacheUuid.end(), state->properties.pipelineCacheUUID);
+}
+
 std::string VulkanDevice::DriverInfo() const {
     return state->driverInfo.empty() ? std::to_string(state->properties.driverVersion) : state->driverInfo;
 }
@@ -8016,11 +8046,6 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
             built = true;
         } else if (probe == VK_PIPELINE_COMPILE_REQUIRED_EXT) {
             if (const auto bindingFlags = context.descriptorCache->BindingFlags(setLayout); bindingFlags.has_value()) {
-                auto capture = computePipelineCapture(shader, layoutKey, *bindingFlags, pushStages);
-                for (auto& constant : capture.specialization) {
-                    if (!ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id)) continue;
-                    constant.value = static_cast<std::uint32_t>(context.atomicLockTable >> (32u * (constant.id - ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase)));
-                }
                 const auto cancelled = [this, origin] { return origin == ComputeBuildOrigin::JournalReplay && state->computeHelperJournalCancelled.load(std::memory_order_acquire); };
                 std::error_code tempError;
                 const auto tempDir = CreateComputeCompileHelperDirectory(tempError);
@@ -8031,11 +8056,24 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                     } tempDirectory{tempDir};
                     const auto capturePath = tempDir / "pipeline.aps5cp";
                     const auto cacheOutPath = tempDir / "pipeline.vkcache";
-                    const auto encoded = capture.Encode();
-                    std::ofstream captureStream(capturePath, std::ios::binary | std::ios::trunc);
-                    captureStream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
-                    captureStream.close();
-                    if (captureStream) {
+                    const bool captureWritten = [&] {
+                        try {
+                            auto capture = computePipelineCapture(shader, layoutKey, *bindingFlags, pushStages);
+                            for (auto& constant : capture.specialization) {
+                                if (!ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id)) continue;
+                                constant.value = static_cast<std::uint32_t>(context.atomicLockTable >> (32u * (constant.id - ShaderRecompiler::PipelineSpecialization::AtomicLockTableBase)));
+                            }
+                            const auto encoded = capture.Encode();
+                            std::ofstream captureStream(capturePath, std::ios::binary | std::ios::trunc);
+                            captureStream.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+                            captureStream.close();
+                            return static_cast<bool>(captureStream);
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "[compute-helper] 0x%llx (%zu SPIR-V words): the helper's capture could not be prepared: %s; falling back to in-process compile\n", static_cast<unsigned long long>(programAddress), shader.spirv.size(), error.what());
+                            return false;
+                        }
+                    }();
+                    if (captureWritten) {
                         std::string helperError;
                         bool ran = false;
                         {
@@ -8098,6 +8136,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
                         }
                     }
                 }
+                if (!built && cancelled()) throw ComputeHelperCancelled();
             }
         } else {
             check(probe, "vkCreateComputePipelines");
