@@ -43,7 +43,7 @@ bool Untouched(const std::array<std::uint8_t, BufferSize>& buffer, std::size_t f
 
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
     static_assert(StatusSize == 40, "the vblank status is 40 bytes");
 
@@ -87,3 +87,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }

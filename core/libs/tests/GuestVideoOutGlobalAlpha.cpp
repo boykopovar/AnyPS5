@@ -23,7 +23,7 @@ void Require(bool value, const char* what) {
 
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
     int reserved = 0;
     const std::uint32_t control = 1;
@@ -57,3 +57,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }
