@@ -207,11 +207,6 @@ int APS5_VABI _ZN6webrtc26H264ProfileLevelIdToStringB8__sce_v2ERKNS_18H264Profil
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc14SdpVideoFormatC1ERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEERKNS1_3mapIS7_S7_NS1_4lessIS7_EENS5_INS1_4pairIS8_S7_EEEEEERKN4absl13InlinedVectorINS_15ScalabilityModeELm34ENS5_ISL_EEEE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce_v2Ev_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
