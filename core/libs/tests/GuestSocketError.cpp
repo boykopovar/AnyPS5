@@ -52,7 +52,15 @@ static constexpr ErrorCase Cases[] = {
     HostError(WSA, ENAMETOOLONG, 63),
     HostError(WSA, EHOSTDOWN, 64),
     HostError(WSA, EHOSTUNREACH, 65),
+    HostError(WSA, ENOTEMPTY, 66),
+    HostError(WSA, EPROCLIM, 67),
+    HostError(WSA, EUSERS, 68),
+    HostError(WSA, EDQUOT, 69),
+    HostError(WSA, ESTALE, 70),
+    HostError(WSA, EREMOTE, 71),
     HostError(WSA, ECANCELLED, 85),
+    HostError(WSA_, OPERATION_ABORTED, 85),
+    HostError(WSA_, E_CANCELLED, 85),
 };
 static constexpr int UnmappedHost = WSAEDISCON;
 static constexpr int ShutdownHost = WSAESHUTDOWN;
@@ -102,6 +110,18 @@ static constexpr ErrorCase Cases[] = {
     HostError(, ENAMETOOLONG, 63),
     HostError(, EHOSTDOWN, 64),
     HostError(, EHOSTUNREACH, 65),
+    HostError(, ENOTEMPTY, 66),
+#ifdef EPROCLIM
+    HostError(, EPROCLIM, 67),
+#endif
+#ifdef EUSERS
+    HostError(, EUSERS, 68),
+#endif
+    HostError(, EDQUOT, 69),
+    HostError(, ESTALE, 70),
+#ifdef EREMOTE
+    HostError(, EREMOTE, 71),
+#endif
     HostError(, ECANCELED, 85),
     HostError(, EPROTO, 92),
 };

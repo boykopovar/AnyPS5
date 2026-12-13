@@ -52,7 +52,15 @@ constexpr int GuestErrorFromHost(int hostError) {
         case WSAENAMETOOLONG: return 63;
         case WSAEHOSTDOWN: return 64;
         case WSAEHOSTUNREACH: return 65;
+        case WSAENOTEMPTY: return 66;
+        case WSAEPROCLIM: return 67;
+        case WSAEUSERS: return 68;
+        case WSAEDQUOT: return 69;
+        case WSAESTALE: return 70;
+        case WSAEREMOTE: return 71;
         case WSAECANCELLED: return 85;
+        case WSA_OPERATION_ABORTED: return 85;
+        case WSA_E_CANCELLED: return 85;
 #else
         case EPERM: return 1;
         case EINTR: return 4;
@@ -102,6 +110,18 @@ constexpr int GuestErrorFromHost(int hostError) {
         case ENAMETOOLONG: return 63;
         case EHOSTDOWN: return 64;
         case EHOSTUNREACH: return 65;
+        case ENOTEMPTY: return 66;
+#ifdef EPROCLIM
+        case EPROCLIM: return 67;
+#endif
+#ifdef EUSERS
+        case EUSERS: return 68;
+#endif
+        case EDQUOT: return 69;
+        case ESTALE: return 70;
+#ifdef EREMOTE
+        case EREMOTE: return 71;
+#endif
         case ECANCELED: return 85;
         case EPROTO: return 92;
 #endif
