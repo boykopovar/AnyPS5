@@ -966,6 +966,29 @@ class ArgumentTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 gate.positive(value)
 
+    def refuse(self, extra, message):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "evidence"
+            arguments = ["--baseline", directory, "0" * 40, "--candidate", directory, "0" * 40,
+                         "--output", str(output), "--target", "fixture", "--tests", ".*", "--gpu", "fixture", *extra]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                gate.main(arguments)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"error: {message}", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_repeat_below_one_is_refused_before_output_creation(self):
+        for value in ("0", "-3"):
+            with self.subTest(value=value):
+                self.refuse(["--repeat", value], "--repeat must be positive")
+
+    def test_cmake_arguments_other_than_cache_definitions_are_refused_before_output_creation(self):
+        for value in ("-GNinja", "-DNAME", "-D1NAME=value", "-Dname:bool=ON", "CMAKE_BUILD_TYPE=Debug"):
+            with self.subTest(value=value):
+                self.refuse([f"--cmake-arg={value}"], "--cmake-arg accepts only -D cache definitions")
+        self.refuse(["--cmake-arg=-DNAME=ON", "--cmake-arg=-UNAME"], "--cmake-arg accepts only -D cache definitions")
+
 
 
 class IdentityTests(unittest.TestCase):

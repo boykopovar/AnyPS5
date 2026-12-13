@@ -262,6 +262,42 @@ void FreeKeyData() {
     Require(liveAllocations == 0);
 }
 
+void AssignNullKeySetsBaseType() {
+    const std::array<std::array<int, 2>, 14> types{{{6, 6}, {19, 6}, {28, 28}, {66, 116}, {67, 116}, {70, 116},
+        {113, 116}, {116, 116}, {408, 408}, {855, 855}, {894, 894}, {912, 912}, {950, 950}, {952, 952}}};
+    ERR_clear_error_nid_postfix();
+    for (const auto& [type, baseType] : types) {
+        LibreSsl3EvpPkey* key = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(key != nullptr);
+        errno = 71;
+        Require(EVP_PKEY_assign_nid_postfix(key, type, nullptr) == 0);
+        Require(key->type == baseType && key->key == nullptr && key->method == nullptr && key->references == 1);
+        Require(errno == 71 && ERR_peek_last_error_nid_postfix() == 0);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    }
+
+    LibreSsl3EvpPkey* ecKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(ecKey != nullptr);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(ecKey, nullptr) == 0);
+    Require(ecKey->type == 408 && ecKey->key == nullptr && ERR_peek_last_error_nid_postfix() == 0);
+    LibreSsl3EcKey ec{};
+    ec.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(ecKey, &ec) == 1);
+    Require(ecKey->type == 408 && ecKey->key == &ec && ec.references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
+    Require(ec.references == 1);
+
+    LibreSsl3Rsa aliasRsa{};
+    aliasRsa.references = 2;
+    LibreSsl3EvpPkey* aliasKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(aliasKey != nullptr && EVP_PKEY_assign_nid_postfix(aliasKey, 19, &aliasRsa) == 1);
+    Require(aliasKey->type == 6 && aliasKey->key == &aliasRsa);
+    Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(aliasKey) == &aliasRsa && aliasRsa.references == 3);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(aliasKey);
+    Require(aliasRsa.references == 2);
+    Require(liveAllocations == 0);
+}
+
 std::uintptr_t g_expectedHostWriteAddress = 0;
 std::size_t g_expectedHostWriteHits = 0;
 
@@ -322,7 +358,7 @@ int main() {
     LibreSsl3EvpPkey empty{};
     empty.references = 1;
     Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&empty, nullptr) == 0);
-    Require(empty.type == 0 && empty.key == nullptr);
+    Require(empty.type == 408 && empty.key == nullptr);
 
     LibreSsl3EvpPkey rsaKey{};
     rsaKey.references = 1;
@@ -416,6 +452,7 @@ int main() {
 
     Set1RsaGuestPointers();
     FreeKeyData();
+    AssignNullKeySetsBaseType();
     {
         const ScopedHostWriteHook hostWriteHook;
         static const LibreSsl3EvpPkey readOnlyKey{1};
