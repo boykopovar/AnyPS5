@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_AUDIOOUTSDL_HPP
 #define CORE_LIBS_PRX_LIBSCEAUDIOOUT_INCLUDE_AUDIOOUTSDL_HPP
 
+#include <cerrno>
 #include <cstring>
 #include <string>
 
@@ -14,12 +15,17 @@ inline bool SdlAudioReportsNoOutputEndpoint(const char* driver, int outputDevice
 }
 
 inline std::string SdlDefaultOutputDeviceName() {
-    char* name = nullptr;
+    struct DefaultOutputNameGuard {
+        int savedErrno = errno;
+        char* name = nullptr;
+        ~DefaultOutputNameGuard() {
+            if (name != nullptr) SDL_free(name);
+            errno = savedErrno;
+        }
+    } guard;
     SDL_AudioSpec spec{};
-    if (SDL_GetDefaultAudioInfo(&name, &spec, 0) != 0 || name == nullptr) return {};
-    std::string result(name);
-    SDL_free(name);
-    return result;
+    if (SDL_GetDefaultAudioInfo(&guard.name, &spec, 0) != 0 || guard.name == nullptr) return {};
+    return std::string(guard.name);
 }
 
 #endif
