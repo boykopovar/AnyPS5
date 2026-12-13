@@ -35,10 +35,13 @@ enum class EcRootResult {
     TooManyIterations,
 };
 
-std::uint64_t NewExplicitCurveSerial_nid_no_patch();
-EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named);
+extern "C" {
+
+std::uint64_t ExplicitCurveSerial_nid_no_patch(const mbedtls_ecp_group* parameters, const mbedtls_mpi* cofactor);
 EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactor);
 EcRootResult EcModSqrt_nid_no_patch(mbedtls_mpi& root, const mbedtls_mpi& radicand, const mbedtls_mpi& p);
+
+}
 
 struct EcPoint {
     explicit EcPoint(const NamedCurve& named);

@@ -1556,12 +1556,11 @@ int APS5_VABI EcDerive(LibreSsl3PkeyContext* context, unsigned char* output, std
     const int degree = EC_GROUP_get_degree_nid_postfix(guestEcKey.group);
     if (degree <= 0) return 0;
     const auto fieldSize = static_cast<std::size_t>((degree + 7) / 8);
-    std::array<unsigned char, 66> secret {};
+    std::vector<unsigned char> secret(fieldSize);
     struct SecretWipe {
-        std::array<unsigned char, 66>& data;
+        std::vector<unsigned char>& data;
         ~SecretWipe() noexcept { std::fill(data.begin(), data.end(), 0); }
     } secretWipe {secret};
-    if (fieldSize > secret.size()) return 0;
     const int result = ECDH_compute_key_nid_postfix(secret.data(), fieldSize, guestPeerEcKey.publicKey, ecKey, nullptr);
     if (result <= 0) return 0;
     const auto copied = std::min(incomingLength, static_cast<std::size_t>(result));

@@ -1521,7 +1521,7 @@ GroupPointer CustomGroup(const Mpi& p, const Mpi& a, const Mpi& b, const BasePoi
         Check(mbedtls_mpi_write_binary(point.y.get(), encoded.data() + 1 + fieldLength, fieldLength));
         Check(mbedtls_ecp_point_read_binary(&group, &group.G, encoded.data(), encoded.size()));
     }
-    const NamedCurve curve{0, MBEDTLS_ECP_DP_NONE, NewExplicitCurveSerial_nid_no_patch()};
+    const NamedCurve curve{0, MBEDTLS_ECP_DP_NONE, ExplicitCurveSerial_nid_no_patch(&group, cofactor.get())};
     GroupPointer result(NewEcGroup_nid_no_patch(curve, group, *cofactor.get()));
     result->asn1Flag = ExplicitCurveFlag;
     return result;

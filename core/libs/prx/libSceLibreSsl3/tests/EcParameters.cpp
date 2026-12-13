@@ -935,7 +935,7 @@ void DecodesCurvesThatMatchNoNamedCurve() {
     EcKey* uncompressed = DecodeCustom(parameters.Encode());
     parameters.base = Tlv(0x04, HexOf({"02", P256X}));
     EcKey* compressed = DecodeCustom(parameters.Encode());
-    Require(uncompressed->group->curve != compressed->group->curve);
+    Require(uncompressed->group->curve == compressed->group->curve);
     Require(EC_GROUP_cmp_nid_postfix(uncompressed->group, compressed->group, nullptr) == 0);
     EcKey* copy = EC_KEY_new_nid_postfix();
     Require(copy != nullptr && EC_KEY_set_group_nid_postfix(copy, compressed->group) == 1);
@@ -1009,8 +1009,9 @@ void UsesAnEvenOrderCurve() {
     Require(ECDSA_verify_nid_postfix(0, digest, sizeof(digest), signature.data(), static_cast<int>(length), key) != 1);
     while (ERR_get_error_nid_postfix() != 0) {}
 
-    EcKey* peer = EC_KEY_new_nid_postfix();
-    Require(peer != nullptr && EC_KEY_set_group_nid_postfix(peer, key->group) == 1 && EC_KEY_generate_key_nid_postfix(peer) == 1);
+    EcKey* peer = DecodeCustom(parameters.Encode());
+    Require(peer->group->curve == key->group->curve);
+    Require(EC_KEY_generate_key_nid_postfix(peer) == 1);
     unsigned char first[32];
     unsigned char second[32];
     Require(ECDH_compute_key_nid_postfix(first, sizeof(first), peer->publicKey, key, nullptr) == 32);

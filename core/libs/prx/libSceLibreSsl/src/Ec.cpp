@@ -401,7 +401,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -453,17 +455,28 @@ EcGroup::~EcGroup() {
     mbedtls_mpi_free(&cofactor);
 }
 
-EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named) {
-    return new EcGroup(named);
-}
-
 EcGroup* NewEcGroup_nid_no_patch(const NamedCurve& named, const mbedtls_ecp_group& parameters, const mbedtls_mpi& cofactor) {
     return new EcGroup(named, parameters, cofactor);
 }
 
-std::uint64_t NewExplicitCurveSerial_nid_no_patch() {
-    static std::atomic<std::uint64_t> next{0};
-    return next.fetch_add(1, std::memory_order_relaxed) + 1;
+std::uint64_t ExplicitCurveSerial_nid_no_patch(const mbedtls_ecp_group* parameters, const mbedtls_mpi* cofactor) {
+    std::vector<unsigned char> key;
+    const auto append = [&key](const mbedtls_mpi& number) {
+        const std::size_t length = mbedtls_mpi_size(&number);
+        for (int shift = 24; shift >= 0; shift -= 8) key.push_back(static_cast<unsigned char>(length >> shift));
+        const std::size_t offset = key.size();
+        key.resize(offset + length);
+        if (mbedtls_mpi_write_binary(&number, key.data() + offset, length) != 0)
+            throw std::runtime_error("ExplicitCurveSerial: mbedtls_mpi_write_binary failed");
+    };
+    for (const mbedtls_mpi* number : {&parameters->P, &parameters->A, &parameters->B, &parameters->G.MBEDTLS_PRIVATE(X), &parameters->G.MBEDTLS_PRIVATE(Y),
+             &parameters->G.MBEDTLS_PRIVATE(Z), &parameters->N, cofactor})
+        append(*number);
+    static std::mutex mutex;
+    static std::map<std::vector<unsigned char>, std::uint64_t> serials;
+    const std::lock_guard lock(mutex);
+    const auto [entry, inserted] = serials.try_emplace(std::move(key), serials.size() + 1);
+    return entry->second;
 }
 
 
