@@ -400,6 +400,8 @@ def measure_posix(command):
         capture_output=True,
         check=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     payload = json.loads(completed.stdout)
     scale = 1 if sys.platform == "darwin" else 1024
