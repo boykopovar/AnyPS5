@@ -56,14 +56,17 @@ int GraphicsFieldsRequest(const std::filesystem::path& directory, bool formats) 
     if (!replayed.request.graphics.has_value() || !replayed.request.graphics->specializedImageSelectors) throw std::runtime_error("the request did not record its specialized image selectors");
     if (!replayed.request.target.descriptorLimits.has_value() || replayed.request.target.descriptorLimits->stageStorageBuffers != 7u || replayed.request.target.descriptorLimits->setStorageBuffers != 9u) throw std::runtime_error("the request did not record the device's descriptor limits");
     if (RequestSerializer{}.Serialize(replayed.request) != text) throw std::runtime_error("a request captured with run-time graphics fields did not serialize back to the same text");
-    const auto words = Recompile(request).spirv.Words().size();
+    const auto compiled = Recompile(request);
+    const auto module = compiled.spirv.Words();
     const std::string name = formats ? "graphics_fields_all" : "graphics_fields";
     std::ofstream file(directory / (name + ".req"), std::ios::binary);
     file << text;
-    std::ofstream expected(directory / (name + ".words"), std::ios::binary);
-    expected << words;
+    std::ofstream expected(directory / (name + ".spv"), std::ios::binary);
+    expected.write(reinterpret_cast<const char*>(module.data()), static_cast<std::streamsize>(module.size_bytes()));
+    file.close();
+    expected.close();
     if (!file || !expected) throw std::runtime_error("cannot write synthetic replay request");
-    std::printf("graphics fields request written (%zu SPIR-V words)\n", words);
+    std::printf("graphics fields request written (%zu SPIR-V words)\n", module.size());
     return 0;
 }
 

@@ -166,9 +166,11 @@ int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const A
     if (!first || !second) return -1;
     const Asn1String left = ReadString(first, "ASN1_OCTET_STRING_cmp");
     const Asn1String right = ReadString(second, "ASN1_OCTET_STRING_cmp");
-    if (left.length < 0 || right.length < 0)
-        throw std::invalid_argument("ASN1_OCTET_STRING_cmp: negative length");
-    if (left.length != right.length) return left.length - right.length;
+    const auto lengthDifference = static_cast<std::int64_t>(left.length) - right.length;
+    if (lengthDifference < std::numeric_limits<int>::min() || lengthDifference > std::numeric_limits<int>::max())
+        throw std::overflow_error("ASN1_OCTET_STRING_cmp: length difference overflow");
+    if (lengthDifference) return static_cast<int>(lengthDifference);
+    if (left.length < 0) throw std::invalid_argument("ASN1_OCTET_STRING_cmp: negative length");
     if (left.length) {
         if (!left.data || !right.data)
             throw std::invalid_argument("ASN1_OCTET_STRING_cmp: null nonempty data");

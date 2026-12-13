@@ -38,6 +38,8 @@ bool ThrowsInvalidArgument(TFunction&& function) {
 }
 
 constexpr auto construct = &_ZN3rtc6ThreadC1EPNS_12SocketServerE_nid_postfix;
+constexpr auto constructOwned = &_ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEE_nid_postfix;
+constexpr auto constructOwnedWithInit = &_ZN3rtc6ThreadC2ENSt8__sce_v210unique_ptrINS_12SocketServerENS1_14default_deleteIS3_EEEEb_nid_postfix;
 constexpr auto destroy = &_ZN3rtc6ThreadD2Ev_nid_postfix;
 constexpr auto postTask = &_ZN3rtc6Thread12PostTaskImplEN4absl12AnyInvocableIFvvOEEERKN6webrtc13TaskQueueBase14PostTaskTraitsERKNS5_8LocationE_nid_postfix;
 constexpr auto postDelayedTask =
@@ -59,6 +61,10 @@ struct SocketServer {
     void* networkBinder = nullptr;
     WebRtcNullSocketServer inner{};
     std::vector<void*> queues;
+    void** source = nullptr;
+    bool delegated = false;
+    bool failAttach = false;
+    int deletes = 0;
     std::atomic<int> waits{0};
     std::atomic<int> wakeUps{0};
     std::atomic<std::int64_t> lastWait{0};
@@ -76,7 +82,15 @@ void APS5_VABI ServerUnexpected(SocketServer*) {
 }
 
 void APS5_VABI ServerSetMessageQueue(SocketServer* server, void* queue) {
+    if (queue && server->source) Require(*server->source == (server->delegated ? nullptr : server));
     server->queues.push_back(queue);
+    if (queue && server->failAttach) throw std::invalid_argument("attachment failed");
+}
+
+void APS5_VABI ServerDeletingDestructor(SocketServer* server) {
+    Require(server->source && *server->source == nullptr);
+    Require(server->queues.size() == 2 && server->queues.back() == nullptr);
+    ++server->deletes;
 }
 
 bool APS5_VABI ServerWait(SocketServer* server, std::int64_t maxWaitMicroseconds, bool processIo) {
@@ -96,7 +110,7 @@ void* const serverVtable[] = {
     nullptr,
     nullptr,
     reinterpret_cast<void*>(&ServerUnexpected),
-    reinterpret_cast<void*>(&ServerUnexpected),
+    reinterpret_cast<void*>(&ServerDeletingDestructor),
     reinterpret_cast<void*>(&ServerUnexpected),
     reinterpret_cast<void*>(&ServerSetMessageQueue),
     reinterpret_cast<void*>(&ServerWait),
@@ -223,7 +237,75 @@ void TestConstruction() {
     destroy(thread.get());
     thread.alive = false;
     Require((thread.server.queues == std::vector<void*>{thread.get(), nullptr}));
-    Require(thread.server.wakeUps.load() == 1);
+    Require(thread.server.wakeUps.load() == 1 && thread.server.deletes == 0);
+}
+
+void TestOwnedConstruction() {
+    enum class Init { Default, Immediate, Deferred };
+    for (Init init : {Init::Default, Init::Immediate, Init::Deferred}) {
+        alignas(16) unsigned char thread[512]{};
+        SocketServer server;
+        void* source = &server;
+        server.source = &source;
+        server.delegated = init == Init::Default;
+        if (init == Init::Default) constructOwned(thread, &source);
+        else constructOwnedWithInit(thread, &source, init == Init::Immediate);
+        Require(source == nullptr && _ZN3rtc6Thread12socketserverEv_nid_postfix(thread) == &server);
+        Require(server.queues == std::vector<void*>{thread});
+        if (init == Init::Deferred) _ZN3rtc6Thread6DoInitEv_nid_postfix(thread);
+
+        Record pending;
+        GuestTask task(pending);
+        postTask(thread, &task.invocable, nullptr, nullptr);
+        Require(server.wakeUps.load() == 1 && getDelay(thread) == 0);
+        if (init == Init::Deferred) {
+            _ZN3rtc6Thread9DoDestroyEv_nid_postfix(thread);
+            _ZN3rtc6Thread9DoDestroyEv_nid_postfix(thread);
+            Require((server.queues == std::vector<void*>{thread, nullptr}));
+            Require(pending.disposals.load() == 1 && server.deletes == 0);
+        }
+        destroy(thread);
+        Require((server.queues == std::vector<void*>{thread, nullptr}));
+        Require(server.deletes == 1 && pending.disposals.load() == 1 && pending.runs.load() == 0);
+    }
+}
+
+void TestOwnedNullSocketServer() {
+    alignas(16) unsigned char thread[512]{};
+    auto* server = static_cast<WebRtcNullSocketServer*>(_Znwm_nid_postfix(sizeof(WebRtcNullSocketServer)));
+    _ZN3rtc16NullSocketServerC1Ev_nid_postfix(server);
+    void* source = server;
+    constructOwned(thread, &source);
+    Require(source == nullptr && _ZN3rtc6Thread12socketserverEv_nid_postfix(thread) == server);
+    Record record;
+    GuestTask task(record);
+    postTask(thread, &task.invocable, nullptr, nullptr);
+    Require(processMessages(thread, 0) && record.runs.load() == 1);
+    const int frees = heapFrees.load();
+    destroy(thread);
+    Require(heapFrees.load() == frees + 1 && lastFreed.load() == server);
+}
+
+void TestFailedOwnedAttachment() {
+    alignas(16) unsigned char thread[512]{};
+    void* empty = nullptr;
+    Require(ThrowsInvalidArgument([&] { constructOwned(thread, nullptr); }));
+    Require(ThrowsInvalidArgument([&] { constructOwned(thread, &empty); }));
+    for (bool delegated : {false, true}) {
+        SocketServer server;
+        void* source = &server;
+        server.source = &source;
+        server.delegated = delegated;
+        server.failAttach = true;
+        Require(ThrowsInvalidArgument([&] {
+            if (delegated) constructOwned(thread, &source);
+            else constructOwnedWithInit(thread, &source, true);
+        }));
+        Require(source == (delegated ? nullptr : &server));
+        Require(server.deletes == (delegated ? 1 : 0));
+        Require((server.queues == std::vector<void*>{thread, nullptr}));
+        Require(ThrowsInvalidArgument([&] { getDelay(thread); }));
+    }
 }
 
 void TestTasksOnTheCallingThread() {
@@ -734,6 +816,9 @@ int main() {
     };
     ApplicationHeapRegister_nid_no_patch(heapApi.data());
     TestConstruction();
+    TestOwnedConstruction();
+    TestOwnedNullSocketServer();
+    TestFailedOwnedAttachment();
     TestTheVirtualTable();
     TestTasksOnTheCallingThread();
     TestAWakeUpWithoutATask();
