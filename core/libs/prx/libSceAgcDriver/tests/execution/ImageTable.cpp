@@ -4533,14 +4533,22 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
         return (value > expected ? value - expected : expected - value) < 0.02f;
     };
 
-    Table = {};
-    SetRecord(0, pointSampler, floatImage);
-    SetRecord(1, linearSampler, floatImage);
+    const auto* service = BindlessHeap() ? device.BindlessService() : nullptr;
+    Require(!BindlessHeap() || service != nullptr, "bindless table sampler: the device has no texture service");
     Keys = {};
     Keys[0] = 0u;
     Keys[1] = 1u;
-    const auto* service = BindlessHeap() ? device.BindlessService() : nullptr;
-    Require(!BindlessHeap() || service != nullptr, "bindless table sampler: the device has no texture service");
+    if (service != nullptr) {
+        const std::array<std::uint32_t, 4> zeroSampler{};
+        Table = {};
+        SetRecord(0, zeroSampler, secondImage);
+        SetRecord(1, zeroSampler, secondImage);
+        const auto zeroWords = Run(device, boundaryCode, 2, Lanes, 64);
+        Require(!Faulted(zeroWords), "bindless table sampler: the zero S# table faulted:\n" + zeroWords.log);
+    }
+    Table = {};
+    SetRecord(0, pointSampler, floatImage);
+    SetRecord(1, linearSampler, floatImage);
     const auto beforeFilter = service != nullptr ? service->Totals() : decltype(service->Totals()){};
     const auto filtered = Run(device, boundaryCode, 2, Lanes, 64);
     Require(!Faulted(filtered), "bindless table sampler: filter-only distinction faulted:\n" + filtered.log);
