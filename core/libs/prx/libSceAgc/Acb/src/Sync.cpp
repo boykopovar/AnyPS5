@@ -7,6 +7,7 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceAgc/include/VshTraps.hpp"
 
 extern "C" {
 
@@ -21,6 +22,7 @@ uint32_t APS5_VABI sceAgcAcbCondExecGetSize(void) {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitRegMem(CommandBuffer* buf, std::uint8_t size, std::uint8_t compareFunction, std::uint8_t cachePolicy, const volatile void* address, std::uint64_t reference, std::uint64_t mask, std::uint32_t pollCycles) {
+    APS5_AGC_VSH_TRAP();
     return Agc::Command::WriteWait(buf, true, size, compareFunction, 0, cachePolicy, address, reference, mask, pollCycles, __func__);
 }
 

@@ -6,14 +6,17 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceAgc/include/VshTraps.hpp"
 
 extern "C" {
 
 void* APS5_VABI sceAgcGetRegisterDefaults() {
+    APS5_AGC_VSH_TRAP();
     return Agc::Command::GetRegisterDefaults(13, false, __func__, Agc::Command::RegisterDefaultsTypeLayout::KeyBankPairs);
 }
 
 void* APS5_VABI sceAgcGetRegisterDefaultsInternal() {
+    APS5_AGC_VSH_TRAP();
     return Agc::Command::GetRegisterDefaults(0, true, __func__);
 }
 

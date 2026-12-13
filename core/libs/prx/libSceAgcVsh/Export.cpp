@@ -1,11 +1,14 @@
 #include "prx/libSceAgcVsh/include/Api.hpp"
 
+#include "prx/libSceAgc/include/VshTraps.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
@@ -35,9 +38,12 @@ std::uint32_t* StreamTake(CommandBuffer* buffer, std::uint32_t count) {
 
 extern "C" {
 
+[[noreturn]] void AgcVshTrap_nid_no_patch(const char* funcName) {
+    throw std::runtime_error(std::string(funcName) + "() is not allowed to be called from agc vsh.");
+}
+
 int APS5_VABI sceAgcSuspendPointAndCheckStatus_nid_no_patch(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    AgcVshTrap_nid_no_patch("sceAgcSuspendPointAndCheckStatus");
 }
 APS5_EXPORT("b+fis+WZ3Ig", sceAgcSuspendPointAndCheckStatus_nid_no_patch);
 

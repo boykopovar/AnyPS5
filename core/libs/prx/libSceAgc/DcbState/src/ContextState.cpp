@@ -5,10 +5,12 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceAgc/include/VshTraps.hpp"
 
 extern "C" {
 
 uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+    APS5_AGC_VSH_TRAP();
     if (operation != 1) {
         return sceAgcDcbContextStateOp_0100(buf, operation);
     }

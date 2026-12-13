@@ -12,6 +12,7 @@
 #include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceAgc/include/VshTraps.hpp"
 
 namespace {
 
@@ -45,6 +46,7 @@ std::uint32_t* APS5_VABI sceAgcAcbAtomicGds_0900(CommandBuffer* buf, std::uint32
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbJump(CommandBuffer* buf, std::uint8_t cachePolicy, const std::uint32_t* target, std::uint32_t sizeInDwords) {
+    APS5_AGC_VSH_TRAP();
     return Agc::Command::WriteJump(buf, true, 1, cachePolicy, target, sizeInDwords, __func__);
 }
 
@@ -54,6 +56,7 @@ uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
 
 // Encoded as the custom DISPATCH_RESET NOP packet the driver consumes on compute queues.
 uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, uint32_t op, uint32_t value) {
+    APS5_AGC_VSH_TRAP();
     (void)value;
     Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
     constexpr std::uint32_t OpcodeNop = 0x10;
@@ -65,6 +68,7 @@ uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, uint32_t op, uint32_
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbRewind(CommandBuffer* buf, std::uint32_t initialState) {
+    APS5_AGC_VSH_TRAP();
     return Agc::Command::WriteRewind(buf, initialState, __func__);
 }
 
@@ -73,6 +77,7 @@ std::uint32_t APS5_VABI sceAgcAcbRewindGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, std::uint32_t videoOutHandle, std::uint32_t displayBufferIndex) {
+    APS5_AGC_VSH_TRAP();
     if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     packet[0] = AgcDriver::RenderingWaitPacketHeader;
@@ -83,6 +88,7 @@ std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, 
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t videoOutHandle, std::int32_t displayBufferIndex, std::uint32_t flipMode, std::int64_t flipArg) {
+    APS5_AGC_VSH_TRAP();
     if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::FlipPacketWords, __func__);
     packet[0] = AgcDriver::FlipPacketHeader;
@@ -153,6 +159,7 @@ uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
+    APS5_AGC_VSH_TRAP();
     (void)color;
     auto* packet = Agc::Marker::Push(buf, str, __func__);
     Agc::Marker::Pop(buf, __func__);
@@ -160,6 +167,7 @@ uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {
+    APS5_AGC_VSH_TRAP();
     return sceAgcAcbAtomicGds_0900(buf, control & ~0x80u, mode, gdsOp, src, offset, index, mask, data, compareData, extraData);
 }
 
