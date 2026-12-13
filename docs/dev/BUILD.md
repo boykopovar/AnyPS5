@@ -219,6 +219,8 @@ brew install cmake ninja ccache
 
 The command-line tools provide AppleClang and Git. Homebrew's CMake meets the macOS minimum of 3.24 from the [requirements](#requirements).
 
+Keep the checkout, build and temporary directory paths short. macOS Unix-domain socket paths must fit in `sockaddr_un::sun_path`, which is 104 bytes including the terminating null byte. Tests append their own directory and socket names, so leave room for those too; shortening only the final socket name may not be enough. If a test uses a long temporary path, set `TMPDIR` to an existing short directory before running it.
+
 CPU tests need nothing more. GPU tests and titles also need a Vulkan loader and MoltenVK. Both come with the [LunarG Vulkan SDK for macOS](https://vulkan.lunarg.com/sdk/home), whose libraries contain `x86_64` and `arm64` code, so Rosetta processes load them too. The installer puts the SDK in `~/VulkanSDK/<version>`. Load its environment in each shell that runs GPU tests or titles:
 
 ```sh
@@ -232,6 +234,8 @@ git submodule update --init --recursive
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=x86_64 -DBUILD_TESTING=ON -DANYPS5_VIDEO_OUT_TEST_DRIVER=offscreen -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 cmake --build build --parallel
 ```
+
+The offscreen driver does not provide a Vulkan surface on macOS. To run display-opening VideoOut tests, configure the same build with `cmake -S . -B build -DANYPS5_VIDEO_OUT_TEST_DRIVER=cocoa` and run it in a logged-in desktop session.
 
 A single test needs only its own executable. For example, the ICU comparison test:
 
