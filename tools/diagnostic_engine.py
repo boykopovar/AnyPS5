@@ -617,8 +617,11 @@ def compare_captures(before, after):
                 if category == "missing":
                     key = (category, evidence["library"], evidence["name"])
                 entries[key] = category + "/" + entry["subject"]
-        row.update(new=sorted(new[k] for k in new.keys() - old.keys()),
-                   no_longer_observed=sorted(old[k] for k in old.keys() - new.keys()))
+        for field, entries, previous in (("new", new, old), ("no_longer_observed", old, new)):
+            changed = sorted(entries.keys() - previous.keys(), key=lambda k: (entries[k], k))
+            row[field] = [entries[k] for k in changed]
+            row[field + "_missing"] = [dict(library=k[1], name=k[2], label=entries[k])
+                                        for k in changed if k[0] == "missing"]
         results.append(row)
     if not results:
         raise ValueError("captures have no common artifact type")

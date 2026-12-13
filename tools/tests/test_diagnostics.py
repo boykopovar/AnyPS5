@@ -166,7 +166,12 @@ class DiagnosticsTests(unittest.TestCase):
                                          evidence=dict(library=library, name=name)))
         result = engine.compare_captures(dict(artifacts=[before], errors=[], status="complete"),
                                          dict(artifacts=[after], errors=[], status="complete"))
-        self.assertEqual(result["comparisons"][0]["new"], ["missing/lib!a!b"])
+        row = result["comparisons"][0]
+        self.assertEqual(row["new"], ["missing/lib!a!b"])
+        self.assertEqual(row["no_longer_observed"], row["new"])
+        self.assertEqual(row["new_missing"], [dict(library="lib", name="a!b", label="missing/lib!a!b")])
+        self.assertEqual(row["no_longer_observed_missing"],
+                         [dict(library="lib!a", name="b", label="missing/lib!a!b")])
 
     def test_trace_limits(self):
         presents = [dict(name="present", ph="i", ts=i * 10, tid=1, args=dict(present=i)) for i in range(1500)]
