@@ -291,6 +291,41 @@ class DiagnosticsTests(unittest.TestCase):
         self.cli("capture", "--exe", sys.executable, "--arg=-c", "--arg=raise SystemExit(8)",
                  "--output", self.folder / "failed", code=5)
 
+    def test_validation_handoff(self):
+        import diagnostics
+        import threading
+
+        for mode in ("cancel", "timeout"):
+            folder = self.folder / mode
+            cancel = self.folder / (mode + ".stop")
+            options = diagnostics.arguments(["capture", "--exe", sys.executable, "--output", str(folder),
+                                             "--timeout", "1", "--cancel-file", str(cancel)])
+            stopped = threading.Event()
+            child = mock.Mock()
+            child.poll.return_value = None
+            child.terminate.side_effect = stopped.set
+
+            def launch(*args, **kwargs):
+                (folder / "aps5-summary.jsonl").touch()
+                return child
+
+            def inspect(*args, **kwargs):
+                if mode == "cancel":
+                    cancel.touch()
+                if not stopped.wait(3):
+                    raise AssertionError("readiness blocked termination")
+                return {"state": "invalid"}
+
+            with mock.patch.object(engine.subprocess, "Popen", side_effect=launch), mock.patch.object(
+                    engine.capture, "inspect_capture", side_effect=inspect) as probe:
+                with self.assertRaises(engine.DiagnosticError) as caught:
+                    engine.launch_capture(options)
+                self.assertEqual(caught.exception.code, 6)
+                self.assertIn("cancelled" if mode == "cancel" else "timed out", str(caught.exception))
+                self.assertTrue(probe.call_args.kwargs["metadata_only"])
+                child.terminate.assert_called_once()
+                child.wait.assert_called_once()
+
     def test_capture_links(self):
         linked = self.folder / "linked"
         target = self.folder / "target"
