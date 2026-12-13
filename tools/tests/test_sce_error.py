@@ -83,6 +83,23 @@ class SceErrorScanAndCliTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_definitions(self):
+        from contextlib import redirect_stderr
+
+        path = self.root / "libSceAlpha" / "More.hpp"
+        path.write_text("inline constexpr int SCE_KERNEL_ERROR_EAGAIN = SceKernelError(35);\n"
+                        "inline constexpr int SCE_KERNEL_ERROR_EWOULDBLOCK = SCE_KERNEL_ERROR_EAGAIN;\n"
+                        "constexpr int INVALID_ARGUMENT = -2141900542;\n"
+                        "constexpr int SCE_ERROR_TOO_LOW = -2147483649;\n", encoding="utf-8")
+        codes = {item.name: item.code for item in sce_error.scan_definitions(self.root)}
+        self.assertEqual(codes["SCE_KERNEL_ERROR_EWOULDBLOCK"], 0x80020023)
+        self.assertEqual(codes["INVALID_ARGUMENT"], 0x80553102)
+        self.assertNotIn("SCE_ERROR_TOO_LOW", codes)
+        for root in (path, self.root / "missing"):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                sce_error.main(["--root", str(root), "--conflicts"])
+            self.assertEqual(error.exception.code, 2)
+
     def tearDown(self):
         self.tempdir.cleanup()
 

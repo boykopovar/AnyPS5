@@ -14,8 +14,8 @@ PRX_DIR = ROOT / "core" / "libs" / "prx"
 SOURCE_EXTENSIONS = (".cpp", ".hpp", ".h", ".c")
 SKIP_DIRS = {"test", "tests", "build", ".git", "3rdparty"}
 
-HEX_ERROR = r"(0[xX]8[0-9A-Fa-f]{7})[uUlL]*"
-VALUE_EXPR = rf"(?:static_cast<[^>]+>\s*\(\s*|\(\s*(?:unsigned\s+|signed\s+|std::)?(?:int|int32_t|uint32_t|long)\s*\)\s*|\(\s*)?{HEX_ERROR}\s*\)?"
+ERROR_VALUE = r"(0[xX]8[0-9A-Fa-f]{7}|-[1-9][0-9]{9}|SceKernelError\([0-9]{1,5}\)|SCE_KERNEL_ERROR_[A-Z0-9_]+)[uUlL]*"
+VALUE_EXPR = rf"(?:static_cast<[^>]+>\s*\(\s*|\(\s*(?:unsigned\s+|signed\s+|std::)?(?:int|int32_t|uint32_t|long)\s*\)\s*|\(\s*)?{ERROR_VALUE}\s*\)?"
 
 CONST_DECL = re.compile(
     rf"^\s*(?:inline\s+)?(?:static\s+)?(?:constexpr|const)\s+[A-Za-z0-9_:\s<>]+\b"
@@ -76,7 +76,7 @@ def to_signed_int32(value):
 
 
 def is_error_identifier(name):
-    if name.startswith("SCE_"):
+    if name.startswith(("SCE_", "INVALID_", "NOT_")):
         return True
     return ERROR_NAME_TOKEN.search(name) is not None
 
@@ -143,24 +143,36 @@ def scan_file(path, prx_root, repo_root):
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
-    if "0x8" not in text and "0X8" not in text:
-        return []
     library = library_for_path(path, prx_root)
     try:
         rel_path = path.relative_to(repo_root).as_posix()
     except ValueError:
         rel_path = path.as_posix()
     results = []
+    kernel = {}
     for line_no, line in enumerate(text.splitlines(), 1):
-        if "0x8" not in line and "0X8" not in line:
+        if not any(token in line for token in ("0x8", "0X8", "-", "SCE_KERNEL_ERROR_")):
             continue
         match = CONST_DECL.match(line) or DEFINE_DECL.match(line) or ENUM_DECL.match(line)
         if match is None:
             continue
         name = match.group("name")
-        code = int(match.group(2), 16)
-        if code == 0x80000000:
+        value = match.group(2)
+        if value.startswith("SceKernelError("):
+            number = int(value.removeprefix("SceKernelError(").removesuffix(")"))
+            if number > 0xffff:
+                continue
+            code = 0x80020000 | number
+        elif value.startswith("SCE_KERNEL_ERROR_"):
+            if value not in kernel:
+                continue
+            code = kernel[value]
+        else:
+            code = parse_error_code(value)
+        if code is None or not 0x80000000 < code <= 0x8fffffff:
             continue
+        if name.startswith("SCE_KERNEL_ERROR_"):
+            kernel[name] = code
         if not is_error_identifier(name):
             continue
         results.append(ErrorDefinition(code, name, library, rel_path, line_no))
@@ -378,6 +390,8 @@ def main(argv=None):
         except ValueError as error:
             parser.error(str(error))
 
+    if not args.root.is_dir():
+        parser.error("scan root must be an existing directory")
     repo_root = ROOT if args.root.resolve() == PRX_DIR.resolve() else args.root
     definitions = filter_definitions(
         scan_definitions(args.root, repo_root),
