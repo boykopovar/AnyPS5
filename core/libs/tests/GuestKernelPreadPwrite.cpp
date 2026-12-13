@@ -21,6 +21,7 @@ constexpr int PosixEisdir = 21;
 constexpr int PosixEinval = 22;
 constexpr int PosixEspipe = 29;
 constexpr int PosixEnotty = 25;
+constexpr int GuestSeekData = 3;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -185,14 +186,14 @@ void AuditDescriptorValidation(const std::string& readOnlyPath, const std::strin
         "sceKernelPread on a duplicate of /dev/null must return 0");
     Require(sceKernelPwrite(dupFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
         "sceKernelPwrite on a duplicate of /dev/null must return the length");
-    Require(lseek_nid_postfix(dupFd, 0, SEEK_DATA) == -1 && *__error_nid_postfix() == PosixEnotty,
+    Require(lseek_nid_postfix(dupFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
         "SEEK_DATA on a duplicate of /dev/null must fail with ENOTTY, as on the original descriptor");
     const int targetFd = open_nid_postfix("/dev/null", SCE_KERNEL_O_RDWR, 0);
     Require(targetFd >= 0, "open /dev/null for dup2 failed");
     Require(dup2_nid_postfix(nullFd, targetFd) == targetFd, "dup2 of /dev/null failed");
     Require(sceKernelPwrite(targetFd, nullBuffer, sizeof(nullBuffer), 0) == static_cast<std::int64_t>(sizeof(nullBuffer)),
         "sceKernelPwrite on a dup2 target of /dev/null must return the length");
-    Require(lseek_nid_postfix(targetFd, 0, SEEK_DATA) == -1 && *__error_nid_postfix() == PosixEnotty,
+    Require(lseek_nid_postfix(targetFd, 0, GuestSeekData) == -1 && *__error_nid_postfix() == PosixEnotty,
         "SEEK_DATA on a dup2 target of /dev/null must fail with ENOTTY");
     Require(close_nid_postfix(targetFd) == 0, "close dup2 target of /dev/null failed");
     Require(close_nid_postfix(nullFd) == 0, "close /dev/null failed");
