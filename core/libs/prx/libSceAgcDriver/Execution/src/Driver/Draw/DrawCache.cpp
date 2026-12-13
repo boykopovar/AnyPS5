@@ -275,7 +275,7 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     return drawShapeSightings->SeenBefore(shape);
 }
 
-void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
+bool Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape, bool replaceShape) {
     std::lock_guard cacheLock(drawCacheMutex);
     if (const auto limit = DrawCacheEntryBytes(); limit != 0) {
         std::uint64_t bytes = 0;
@@ -285,7 +285,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         if (bytes > limit) {
             ++drawEntryCounters.oversized;
             drawEntryCounters.oversizedBytes += bytes;
-            return;
+            return false;
         }
     }
     struct CacheUpdate {
@@ -366,6 +366,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
     }
     trimDrawCache();
     update.committed = true;
+    return true;
 }
 
 void Driver::trimDrawCache() {
