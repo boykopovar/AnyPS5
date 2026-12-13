@@ -459,9 +459,12 @@ CacheControl ParseCacheControl(const Headers& headers) {
                 name = trimmed;
             } else if (eq + 1 == trimmed.size()) {
                 name = trimmed.substr(0, eq);
-            } else if (trimmed.find('=', eq + 1) == std::string_view::npos) {
-                name = trimmed.substr(0, eq);
-                value = trimmed.substr(eq + 1);
+            } else {
+                const auto second = trimmed.find('=', eq + 1);
+                if (second == std::string_view::npos || second + 1 == trimmed.size()) {
+                    name = trimmed.substr(0, eq);
+                    value = trimmed.substr(eq + 1, second - eq - 1);
+                }
             }
         }
         if (!value.empty()) {
