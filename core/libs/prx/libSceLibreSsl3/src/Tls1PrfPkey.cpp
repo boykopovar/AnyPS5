@@ -146,8 +146,11 @@ int APS5_VABI Tls1PrfControl(LibreSsl3PkeyContext* context, int type, int first,
         if (first == 0 || !second) return 0;
         state->secret = static_cast<unsigned char*>(calloc_nid_postfix(1, static_cast<std::size_t>(first)));
         if (!state->secret) return 0;
-        if (!GuestCopyIn_nid_no_patch(state->secret, second, static_cast<std::size_t>(first)))
+        if (!GuestCopyIn_nid_no_patch(state->secret, second, static_cast<std::size_t>(first))) {
+            FreeZero(state->secret, static_cast<std::size_t>(first));
+            state->secret = nullptr;
             GuestFault_nid_no_patch("EVP_PKEY_CTX_ctrl: TLS1-PRF secret");
+        }
         state->secretLength = static_cast<std::size_t>(first);
         return 1;
     case ControlSeed:
@@ -221,6 +224,15 @@ int APS5_VABI Tls1PrfDerive(LibreSsl3PkeyContext* context, unsigned char* key, s
     if (!keyLength || !GuestCopyIn_nid_no_patch(&length, keyLength, sizeof(length))) GuestFault_nid_no_patch("EVP_PKEY_derive: TLS1-PRF key length");
     if (!key && length > 0) GuestFault_nid_no_patch("EVP_PKEY_derive: TLS1-PRF null key");
     std::vector<unsigned char> output(length);
+    std::vector<unsigned char> sha1Output;
+    struct OutputWipe {
+        std::vector<unsigned char>& first;
+        std::vector<unsigned char>& second;
+        ~OutputWipe() {
+            Cleanse(first.data(), first.size());
+            Cleanse(second.data(), second.size());
+        }
+    } outputWipe {output, sha1Output};
     EvpMd digest{};
     if (!GuestCopyIn_nid_no_patch(&digest, state->digest, sizeof(digest))) GuestFault_nid_no_patch("EVP_PKEY_derive: TLS1-PRF digest");
     bool ok = false;
@@ -228,16 +240,14 @@ int APS5_VABI Tls1PrfDerive(LibreSsl3PkeyContext* context, unsigned char* key, s
         ok = PHash(state->digest, state->secret, state->secretLength, state->seed, state->seedLength, output.data(), length);
     } else {
         const std::size_t half = state->secretLength - state->secretLength / 2;
-        std::vector<unsigned char> sha1Output(length);
+        sha1Output.resize(length);
         const auto* md5 = static_cast<const EvpMd*>(EVP_get_digestbyname_nid_postfix("MD5"));
         const auto* sha1 = static_cast<const EvpMd*>(EVP_get_digestbyname_nid_postfix("SHA1"));
         ok = PHash(md5, state->secret, half, state->seed, state->seedLength, output.data(), length) &&
              PHash(sha1, state->secret + state->secretLength - half, half, state->seed, state->seedLength, sha1Output.data(), length);
         for (std::size_t i = 0; ok && i < length; ++i) output[i] ^= sha1Output[i];
-        Cleanse(sha1Output.data(), sha1Output.size());
     }
     if (ok && length > 0 && !GuestCopyOut_nid_no_patch(key, output.data(), length)) GuestFault_nid_no_patch("EVP_PKEY_derive: TLS1-PRF key");
-    Cleanse(output.data(), output.size());
     return ok ? 1 : 0;
 }
 

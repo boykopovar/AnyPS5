@@ -168,77 +168,12 @@ void UnsupportedKeyTypes() {
     }
 }
 
-int MethodControl(LibreSsl3PkeyContext* context, int type, int first, const void* second) {
-    const auto* method = static_cast<const LibreSsl3PkeyMethod*>(context->method);
-    return method->control(context, type, first, const_cast<void*>(second));
-}
-
-void LibreSslOnlyContexts() {
-    struct Expected {
-        int keyType;
-        std::int32_t flags;
-        bool data;
-        std::int32_t generationCount;
-    };
-    for (const Expected expected : {Expected {LibreSsl3PkeyDh, 2, true, 2}, Expected {LibreSsl3PkeyDsa, 2, true, 2},
-             Expected {LibreSsl3PkeyCmac, 4, true, 0}, Expected {LibreSsl3PkeyX25519, 0, false, 0},
-             Expected {LibreSsl3PkeyEd25519, 4, false, 0}}) {
-        auto* context = EVP_PKEY_CTX_new_id_nid_postfix(expected.keyType, nullptr);
-        Require(context != nullptr);
-        const auto* method = static_cast<const LibreSsl3PkeyMethod*>(context->method);
-        Require(method == LibreSslOnlyPkeyMethod_nid_no_patch(expected.keyType));
-        Require(method->keyType == expected.keyType && method->flags == expected.flags);
-        Require((context->data != nullptr) == expected.data);
-        Require(context->generationInformationCount == expected.generationCount);
-        Require(context->key == nullptr && context->operation == 0);
+void LibreSslMethodsWithoutNativeContext() {
+    for (const int keyType : {894, 28, 116, 952, 950}) {
+        Require(Throws([&] { EVP_PKEY_CTX_new_id_nid_postfix(keyType, nullptr); }));
         Require(ERR_get_error_nid_postfix() == 0);
-        EVP_PKEY_CTX_free_nid_postfix(context);
         Require(allocations.empty());
     }
-}
-
-void LibreSslOnlyControls() {
-    const void* sha256 = EVP_get_digestbyname_nid_postfix("SHA256");
-    const void* md5 = EVP_get_digestbyname_nid_postfix("MD5");
-    auto* dh = EVP_PKEY_CTX_new_id_nid_postfix(LibreSsl3PkeyDh, nullptr);
-    Require(MethodControl(dh, 0x1001, 255, nullptr) == -2);
-    Require(MethodControl(dh, 0x1001, 2048, nullptr) == 1);
-    Require(MethodControl(dh, 0x1002, 5, nullptr) == 1);
-    Require(MethodControl(dh, 2, 0, nullptr) == 1);
-    Require(MethodControl(dh, 0x1003, 0, nullptr) == -2);
-    Require(static_cast<int*>(dh->data)[0] == 2048 && static_cast<int*>(dh->data)[1] == 5);
-    EVP_PKEY_CTX_free_nid_postfix(dh);
-
-    auto* dsa = EVP_PKEY_CTX_new_id_nid_postfix(LibreSsl3PkeyDsa, nullptr);
-    Require(MethodControl(dsa, 0x1001, 255, nullptr) == -2);
-    Require(MethodControl(dsa, 0x1002, 192, nullptr) == -2);
-    Require(MethodControl(dsa, 0x1002, 0, nullptr) == 1);
-    Require(MethodControl(dsa, 0x1003, 0, md5) == 0);
-    ExpectError(0x0afff06aULL);
-    Require(MethodControl(dsa, 1, 0, md5) == 0);
-    ExpectError(0x0afff06aULL);
-    Require(MethodControl(dsa, 1, 0, sha256) == 1);
-    const void* digest = nullptr;
-    Require(MethodControl(dsa, 13, 0, &digest) == 1 && digest == sha256);
-    Require(MethodControl(dsa, 7, 0, nullptr) == 1);
-    Require(MethodControl(dsa, 2, 0, nullptr) == -2);
-    ExpectError(0x0afff096ULL);
-    EVP_PKEY_CTX_free_nid_postfix(dsa);
-
-    auto* x25519 = EVP_PKEY_CTX_new_id_nid_postfix(LibreSsl3PkeyX25519, nullptr);
-    Require(MethodControl(x25519, 2, 0, nullptr) == 1);
-    Require(MethodControl(x25519, 1, 0, nullptr) == -2);
-    EVP_PKEY_CTX_free_nid_postfix(x25519);
-
-    auto* ed25519 = EVP_PKEY_CTX_new_id_nid_postfix(LibreSsl3PkeyEd25519, nullptr);
-    Require(MethodControl(ed25519, 1, 0, nullptr) == 1);
-    Require(MethodControl(ed25519, 1, 0, sha256) == 0);
-    ExpectError(0x10fff08aULL);
-    Require(MethodControl(ed25519, 7, 0, nullptr) == 1);
-    Require(MethodControl(ed25519, 2, 0, nullptr) == -2);
-    EVP_PKEY_CTX_free_nid_postfix(ed25519);
-    Require(allocations.empty());
-    Require(ERR_get_error_nid_postfix() == 0);
 }
 
 void ContextAllocationFailure() {
@@ -272,8 +207,7 @@ int main() {
     EngineIgnored();
     UndefinedKeyType();
     UnsupportedKeyTypes();
-    LibreSslOnlyContexts();
-    LibreSslOnlyControls();
+    LibreSslMethodsWithoutNativeContext();
     ContextAllocationFailure();
     InitializationFailure();
     Require(allocations.empty());

@@ -2247,8 +2247,8 @@ LibreSsl3PkeyContext* APS5_VABI EVP_PKEY_CTX_new_id_nid_postfix(int keyType, voi
     (void) engine;
     if (keyType == -1) return nullptr;
     const auto* method = FindNativePkeyMethod_nid_no_patch(keyType);
-    if (!method) method = LibreSslOnlyPkeyMethod_nid_no_patch(keyType);
     if (!method) {
+        if (IsLibreSslOnlyPkeyMethod(keyType)) NotImplemented_nid_no_patch(__func__);
         QueueEvpError(ReasonUnsupportedAlgorithm);
         return nullptr;
     }
