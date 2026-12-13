@@ -107,7 +107,7 @@ void CheckKnownTitle(int runningAppId) {
     Require(sceSystemServiceGetAppId("PPSA00000") == runningAppId);
     const char* const otherTitles[] = {"PPSA00001", "PPSA00010", "ppsa00000", "CUSA00000"};
     for (const char* other : otherTitles) {
-        Require(GetAppIdThrows(other));
+        Require(sceSystemServiceGetAppId(other) == LNC_UTIL_ERROR_GAME_PROCESS);
         Require(sceLncUtilIsAppLaunched(other, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     }
     const char* const malformedTitles[] = {"PPSA0000", "PPSA000000", "PPSA00000 ", " PPSA00000", ""};
@@ -154,7 +154,7 @@ void CheckKnownTitle(int runningAppId) {
 void CheckLongTitle(int runningAppId) {
     Require(GetAppIdRejects("PPSA000000"));
     Require(IsAppLaunchedRejects("PPSA000000"));
-    Require(GetAppIdThrows("PPSA00000"));
+    Require(sceSystemServiceGetAppId("PPSA00000") == LNC_UTIL_ERROR_GAME_PROCESS);
     Require(GetAppIdRejects("PPSA0000000"));
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));

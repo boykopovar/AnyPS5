@@ -1,0 +1,9 @@
+# libSceSystemService
+
+## change [sceSystemServiceGetAppId, sceSystemServiceGetAppTitleId, sceLncUtilGetAppTitleId]
+
+- [sceSystemServiceGetAppTitleId, sceLncUtilGetAppTitleId](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - the console's results for an app ID other than the running title are unknown, and so are its errors for null buffers, so those calls throw. The title ID buffer is 10 bytes, so a running title ID of 10 or more characters throws too. The signatures follow [SharpProspero](https://github.com/SvenGDK/SharpProspero/blob/5dfdb4b0b166e83dc9ae275001afb695f12c7174/src/SharpProspero/Interop/SystemService/SystemService.cs#L236-L260), except that `sceLncUtilGetAppTitleId` returns an `int`, as declared in the pending exports, and 0 on success like `sceSystemServiceGetAppTitleId`; SharpProspero names `ErrorNoAppInfo` (0x80A10009) only for `sceSystemServiceGetAppFocusedAppStatus`.
+
+## add Functional
+
+- [sceSystemServiceGetAppId](../../../core/libs/prx/libSceSystemService/Export.cpp) (libSceSystemService) - a null title ID, or one whose length isn't 9, returns -1 before any request, as firmware 13.42's `libSceSystemService.sprx` does ([emulator run](https://github.com/boykopovar/AnyPS5/pull/10801#issuecomment-6403075212)). Otherwise the title ID is compared exactly with the one in `param.json` or `param.sfo`: the running title gets app ID 1, as the running application ID entry says, and any other title ID gets 0x8094000f. A PS5 13.40 returned 0x8094000f to a retail title for its own title ID ([#22077](https://github.com/boykopovar/AnyPS5/pull/22077)), so a game process got no app ID from it; other title IDs were not measured in a title, and a payload process on 13.00 got -1 for a title that is not installed ([#13327](https://github.com/boykopovar/AnyPS5/pull/13327)). Closes when: another installed title's ID is measured from inside a retail title

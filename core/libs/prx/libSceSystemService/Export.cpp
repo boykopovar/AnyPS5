@@ -746,7 +746,9 @@ int APS5_VABI sceSystemServiceGetAppIdOfRunningBigApp(void) {
 }
 
 int APS5_VABI sceSystemServiceGetAppId(const char* titleId) {
- return RunningAppId("sceSystemServiceGetAppId", titleId);
+ std::string localTitle;
+ if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
+ return RunningTitleId() == localTitle ? SYSTEM_SERVICE_RUNNING_APP_ID : LNC_UTIL_ERROR_GAME_PROCESS;
 }
 
 int APS5_VABI sceSystemServiceGetMainAppTitleId(char* titleId) {
@@ -768,14 +770,14 @@ int APS5_VABI sceLncUtilGetAppId(const char* titleId) {
  std::string localTitle;
  if (!ReadTitleId(titleId, &localTitle)) return SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
  if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
- return sceSystemServiceGetAppId(titleId);
+ return RunningAppId("sceLncUtilGetAppId", titleId);
 }
 
 int APS5_VABI sceLncUtilIsAppLaunched(const char* titleId, bool* launched) {
     std::string localTitle;
     if (!ReadTitleId(titleId, &localTitle) || launched == nullptr) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
  if (!LncUtilReady()) return LNC_UTIL_ERROR_NOT_INITIALIZED;
- static_cast<void>(sceSystemServiceGetAppId(titleId));
+ static_cast<void>(RunningAppId("sceLncUtilIsAppLaunched", titleId));
  const bool localLaunched = true;
  const bool copied = GuestCopyOut_nid_no_patch(launched, &localLaunched, sizeof(localLaunched));
  if (!copied) return LNC_UTIL_ERROR_INVALID_ARGUMENT;
