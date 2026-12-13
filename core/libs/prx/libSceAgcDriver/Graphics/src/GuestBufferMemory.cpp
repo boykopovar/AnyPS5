@@ -10223,29 +10223,39 @@ void GuestBufferMemory::unstageResident(Region& region) const {
     region.shadowCopy = nullptr;
 }
 
-bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* const> copies) {
-    const auto landCopies = [&] {
-        for (const auto* region : copies) static_cast<void>(landResidentOver(region->begin, region->end, ResidentLand::Refused));
-    };
+std::vector<GuestBufferMemory::Region*> GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* const> copies) {
+    const auto land = [](const Region& region) { static_cast<void>(landResidentOver(region.begin, region.end, ResidentLand::Refused)); };
+    std::vector<Region*> rest(copies.begin(), copies.end());
     if (!sharedStagingOn()) {
-        landCopies();
-        return false;
+        for (const auto* region : copies) land(*region);
+        return rest;
     }
-    std::vector<std::shared_ptr<PassShadow>> joined;
-    joined.reserve(copies.size());
-    for (const auto* region : copies) {
-        if (!region->deviceLocal || !region->sharedShadow || region->buffer == nullptr || region->sparse || region->mirror != nullptr || region->bufferEnd != 0) break;
-        auto shadow = currentPassShadow(context, recorder, region->begin, region->end, *region->buffer, region->copySource, region->copySourceBase);
-        if (shadow == nullptr) break;
-        joined.push_back(std::move(shadow));
+    const bool partial = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);
+    std::vector<std::shared_ptr<PassShadow>> joined(copies.size());
+    std::size_t count = 0;
+    for (std::size_t index = 0; index < copies.size(); ++index) {
+        const auto* region = copies[index];
+        if (region->deviceLocal && region->sharedShadow && region->buffer != nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) joined[index] = currentPassShadow(context, recorder, region->begin, region->end, *region->buffer, region->copySource, region->copySourceBase);
+        if (joined[index] != nullptr) {
+            ++count;
+        } else if (!partial) {
+            break;
+        }
     }
-    if (copies.empty() || joined.size() != copies.size()) {
-        landCopies();
+    if (count == 0 || (!partial && count != copies.size())) {
+        for (const auto* region : copies) land(*region);
         for (const auto* region : copies) forgetPassShadow(region->begin, region->end);
-        return false;
+        return rest;
     }
+    rest.clear();
     for (std::size_t index = 0; index < copies.size(); ++index) {
         auto* region = copies[index];
+        if (joined[index] == nullptr) {
+            land(*region);
+            forgetPassShadow(region->begin, region->end);
+            rest.push_back(region);
+            continue;
+        }
         region->carriedAliasGeneration = joined[index]->aliasGeneration;
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
@@ -10254,8 +10264,8 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
         recorder.Keep(region->buffer);
         noteReadOverViews(recorder, guestTopology(region->begin, region->end), region->begin, region->end);
     }
-    passShadowsJoined.fetch_add(copies.size(), std::memory_order_relaxed);
-    return true;
+    passShadowsJoined.fetch_add(count, std::memory_order_relaxed);
+    return rest;
 }
 
 void GuestBufferMemory::DeferCopyBacks(Recorder& recorder) {
@@ -10379,7 +10389,9 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
     }
 }
 
-void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh) {
+void GuestBufferMemory::recordGpuCopies(std::span<Region* const> requested, bool addressable, bool fresh) {
+    std::vector<Region*> remaining;
+    std::span<Region* const> copies = requested;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     static const bool capture = std::getenv("APS5_CAPTURE_GPU_COPIES") != nullptr;
     Require(!capture || CaptureTrace::Enabled(), "GPU copy capture requires APS5_CAPTURE_TRACE");
@@ -10402,8 +10414,10 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
     }
     if (capture) {
         for (const auto* region : copies) static_cast<void>(landResidentOver(region->begin, region->end, ResidentLand::Refused));
-    } else if (joinPassShadows(*recorder, copies)) {
-        return;
+    } else {
+        remaining = joinPassShadows(*recorder, copies);
+        if (remaining.empty() && !requested.empty()) return;
+        copies = remaining;
     }
     VkAccessFlags covered = 0;
     VkPipelineStageFlags coveredStages = 0;

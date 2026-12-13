@@ -93,6 +93,7 @@ alignas(256) constexpr std::array<std::uint32_t, 24> FreshMarkedStorePixelCode =
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreOneCode{0x34020082u, 0x4a040081u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreTwoCode{0x34020082u, 0x4a040082u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 7> CopyCode{0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 7> StoreBothCode{0x34020082u, 0x4a040081u, 0xe0701000u, 0x80000201u, 0xe0701000u, 0x80010201u, 0xbf810000u};
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t CopiedRow = 4;
 alignas(256) constexpr std::array<std::uint32_t, 9> FillCode{
@@ -111,6 +112,7 @@ alignas(8) Header FreshMarkedStorePixelHeader{};
 alignas(8) Header StoreOneHeader{};
 alignas(8) Header StoreTwoHeader{};
 alignas(8) Header CopyHeader{};
+alignas(8) Header StoreBothHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -203,6 +205,17 @@ void AppendLaneStore(std::vector<std::uint32_t>& commands, const std::uint32_t* 
         0xc0037600u, 0x207u, lanes, 1u, 1u,
         0xc0017600u, 0x213u, 4u << 1u,
         0xc0047600u, 0x240u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
+        0xc0031500u, 1u, 1u, 1u, 0x41u});
+}
+
+void AppendLaneStoreBoth(std::vector<std::uint32_t>& commands, std::uint64_t first, std::uint64_t second, std::uint32_t lanes) {
+    const auto code = reinterpret_cast<std::uintptr_t>(StoreBothCode.data());
+    commands.insert(commands.end(), {
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u),
+        0xc0037600u, 0x207u, lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 8u << 1u,
+        0xc0087600u, 0x240u, static_cast<std::uint32_t>(first), static_cast<std::uint32_t>((first >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
+        static_cast<std::uint32_t>(second), static_cast<std::uint32_t>((second >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
         0xc0031500u, 1u, 1u, 1u, 0x41u});
 }
 
@@ -639,6 +652,32 @@ std::string DispatchesShareOneShadow(const Scene& scene) {
     return failure;
 }
 
+std::string NewBufferBesideOwedShadow(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    const auto second = scene.fills.Address() + BlockBytes;
+    std::vector<std::uint32_t> commands;
+    AppendLaneStore(commands, StoreTwoCode.data(), scene.fills.Address(), Lanes);
+    AppendLaneStoreBoth(commands, scene.fills.Address(), second, Lanes / 2u);
+    auto failure = scene.Wait(commands);
+    const auto settled = delta.Now();
+    scene.Release();
+    std::size_t wrong = 0;
+    std::string first;
+    for (std::uint32_t lane = 0; lane < Lanes * 2u; ++lane) {
+        const auto expected = lane < Lanes / 2u ? lane + 1u : lane < Lanes ? lane + 2u : Untouched;
+        const auto word = scene.fills.Word(std::size_t{lane} * 4u);
+        if (word != expected && wrong++ == 0) first = " (word " + std::to_string(lane) + " of the owed buffer holds " + Hex(word) + ", not " + Hex(expected) + ")";
+        const auto expectedSecond = lane < Lanes / 2u ? lane + 1u : Untouched;
+        const auto wordSecond = scene.fills.Word(BlockBytes + std::size_t{lane} * 4u);
+        if (wordSecond != expectedSecond && wrong++ == 0) first = " (word " + std::to_string(lane) + " of the new buffer holds " + Hex(wordSecond) + ", not " + Hex(expectedSecond) + ")";
+    }
+    const auto counts = delta.Now();
+    failure = Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words of the two buffers the dispatches stored to are wrong" + first, SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && (settled.joined < 1 || settled.landedRefused != 0)) failure = "the dispatch that also binds a new buffer did not join the owed shadow: " + Describe(settled);
+    return failure;
+}
+
 std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
     std::string failure;
     for (int round = 0; round < 2 && failure.empty(); ++round) {
@@ -679,10 +718,11 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     } restore{configured, configuredPass};
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, scene.resident);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
-    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 11> cases{{
+    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 12> cases{{
         {"two passes storing to one staged buffer", TwoPassesOneShadow},
         {"a submit after a label", SubmitAfterLabelJoins},
         {"a reused build reading a range a draw stored to", ReusedReaderSeesOwedBytes},
+        {"a dispatch binding an owed buffer and a new one", NewBufferBesideOwedShadow},
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
@@ -734,6 +774,7 @@ int main() {
         Registered(StoreOneHeader, StoreOneCode.data(), sizeof(StoreOneCode), 0);
         Registered(StoreTwoHeader, StoreTwoCode.data(), sizeof(StoreTwoCode), 0);
         Registered(CopyHeader, CopyCode.data(), sizeof(CopyCode), 0);
+        Registered(StoreBothHeader, StoreBothCode.data(), sizeof(StoreBothCode), 0);
         Region control(BlockBytes);
         Region targetA(BlockBytes);
         Region targetB(BlockBytes);

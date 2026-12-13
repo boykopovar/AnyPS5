@@ -777,9 +777,9 @@ private:
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
-    void recordGpuCopies(std::span<Region* const> copies, bool addressable, bool fresh);
+    void recordGpuCopies(std::span<Region* const> requested, bool addressable, bool fresh);
     void addAddressStoreSpans();
-    bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
+    std::vector<Region*> joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     bool sharedStagingOn() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> residentJoinKeys(bool addressable) const;
     void landUnjoinedResidents(std::span<const std::pair<std::uint64_t, std::uint64_t>> keys) const;
