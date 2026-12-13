@@ -320,6 +320,10 @@ int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment
     void* result = nullptr;
     const int error = align(&result, alignment, bytes);
     if (error != 0) return error;
+    if (result == nullptr && bytes == 0) {
+        *pointer = nullptr;
+        return 0;
+    }
     requireAllocation(result);
     if (reinterpret_cast<std::uintptr_t>(result) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
     *pointer = result;

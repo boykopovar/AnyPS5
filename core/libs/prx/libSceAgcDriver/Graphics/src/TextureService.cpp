@@ -757,14 +757,18 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
     prepared.clear();
 }
 
-void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit) {
+void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit, bool keepMovedRead) {
     if (tracked.readMapping != memory->MappingSerial()) {
-        if (options.worker) queue.push_back(tracked.id);
-        tracked.pending.clear();
-        tracked.state = TableState::Queued;
-        --preparedTables;
-        changed.notify_all();
-        return;
+        if (keepMovedRead) {
+            mappingSerial = tracked.readMapping;
+        } else {
+            if (options.worker) queue.push_back(tracked.id);
+            tracked.pending.clear();
+            tracked.state = TableState::Queued;
+            --preparedTables;
+            changed.notify_all();
+            return;
+        }
     }
     const auto started = std::chrono::steady_clock::now();
     while (!tracked.pending.empty() && limit != 0) {
@@ -790,6 +794,7 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
 }
 
 void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
+    std::uint32_t commits = 0;
     while (tracked.state != TableState::Done) {
         changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
         if (tracked.state == TableState::Queued) {
@@ -804,7 +809,7 @@ void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& l
                 throw;
             }
         }
-        if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
+        if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size(), ++commits >= ForegroundTableCommits);
     }
 }
 
