@@ -1833,7 +1833,10 @@ struct WriteTracker {
 
     void forgetRewatchedPages(std::uint64_t block, std::uint64_t begin, std::uint64_t end) {
         const auto found = rewatchPages.find(block);
-        if (found == rewatchPages.end()) return;
+        if (found == rewatchPages.end()) {
+            rewatchStamps.erase(block);
+            return;
+        }
         auto& pages = found->second.pages;
         const auto blockStart = blockBegin(block);
         for (auto page = (std::max(begin, blockStart) - blockStart) / WritePageBytes; page < pages.size() && blockStart + page * WritePageBytes < end; ++page) pages[page] = 0;
@@ -2977,7 +2980,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);
     }
-    if (bytes != 0 && !tracker.rewatchPages.empty()) {
+    if (bytes != 0 && !tracker.rewatchStamps.empty()) {
         for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
             tracker.forgetRewatchedPages(block, address, address + bytes);
         }
@@ -3115,8 +3118,7 @@ static void StampRewatchedPages(WriteTracker& tracker, std::uint64_t begin, std:
         }
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
-        if (stored) continue;
-        tracker.rewatchStamps[block] = tracker.stampOf(block);
+        tracker.rewatchStamps[block] = stored ? 0 : tracker.stampOf(block);
         tracker.anyRewatchStamp.store(true, std::memory_order_release);
     }
     tracker.noteCpuStore(begin, end, tracker.generation);
