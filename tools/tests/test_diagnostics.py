@@ -150,6 +150,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.trace.write_bytes(gzip.compress(json.dumps(EVENTS + [EVENTS[-2]]).encode()))
         self.cli("analyze", self.trace, code=7)
 
+    def test_optional_summary(self):
+        path = self.folder / "aps5-summary.jsonl"
+        path.write_text(json.dumps(SUMMARY))
+        item = self.cli("analyze", self.trace)["artifacts"][0]
+        self.assertEqual(item["metadata"]["summary"]["trace"], self.trace.name)
+        for text in ("{", json.dumps(dict(SUMMARY, window=None))):
+            path.write_text(text)
+            item = self.cli("analyze", self.trace, code=7)["artifacts"][0]
+            self.assertEqual(item["kind"], "trace")
+            self.assertIsNone(item["metadata"]["summary"])
+            self.assertIn("Cannot use optional aps5-summary.jsonl", item["quality"]["warnings"])
+
     def test_summary_and_compare(self):
         path = self.folder / "aps5-summary.jsonl"
         path.write_text(json.dumps(SUMMARY), encoding="utf8")
@@ -305,12 +317,20 @@ summary['trace'] = f"aps5-trace-native123-{pid}.json.gz"
                           "--delay", "3", "--duration", "2")
         self.assertEqual(result["state"], "complete")
 
+    def test_omission_paths(self):
+        result = engine.bounded({"a/b": [1, 2], "a": {"b": [1, 2, 3]}}, 1)
+        self.assertEqual(result["omitted"], {"/a~1b": 1, "/a/b": 2})
+
     def test_audio_graph(self):
         log = self.folder / "audio.log"
         log.write_text("[audioout] port 1: device 3 did not drain in 200 ms\n" * 2)
         self.assertEqual(self.cli("analyze", log)["findings"][0]["evidence"]["lines"], 2)
         graph = self.folder / "graph.json"
         graph.write_text(json.dumps(dict(version=1, total_calls=0, dropped_callsite_events=0, edges=[])))
+        self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
+        compressed = graph.with_suffix(".json.gz")
+        compressed.write_bytes(gzip.compress(graph.read_bytes()))
+        graph = compressed
         self.assertEqual(self.cli("analyze", graph)["artifacts"][0]["kind"], "graph")
 
     def test_timeout_cancel(self):
