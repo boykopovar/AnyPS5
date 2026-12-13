@@ -56,27 +56,28 @@ int main() {
     attribute.tiling_mode = TILING_MODE_LINEAR;
     Require(sceVideoOutRegisterBuffers2(handle, 0, 0, &buffers, 1, &attribute, 0, nullptr) == 0);
 
-    VideoOutResolutionStatus status;
-    std::memset(&status, 0xff, sizeof(status));
-    Require(sceVideoOutGetResolutionStatus(handle, &status) == 0);
-    Require(status.fullWidth == 1920 && status.fullHeight == 1080);
-    Require(status.paneWidth == status.fullWidth && status.paneHeight == status.fullHeight);
-    Require(status.screenSizeInInch == 0.0f && status.flags == 0 && status.reserved0 == 0);
-    Require(status.reserved1[0] == 0 && status.reserved1[1] == 0 && status.reserved1[2] == 0);
-
     VideoOutOutputStatus output{};
     Require(sceVideoOutGetOutputStatus(handle, &output) == 0);
-    Require(status.refreshRate == output.refreshRate);
-    Require(status.refreshRate == 3 || status.refreshRate == 13);
     Require(output.refreshRate == 3 || output.refreshRate == 13);
     Require(output.resolution == 1 || output.resolution == 2);
     Require(output.dynamicRange == 1 || output.dynamicRange == 2);
     Require(output.flags == 0);
     Require(output.reserved[0] == 0 && output.reserved[1] == 0 && output.reserved[2] == 0);
+    const std::uint32_t expectedWidth = output.resolution == 2 ? 3840 : 1920;
+    const std::uint32_t expectedHeight = output.resolution == 2 ? 2160 : 1080;
+
+    VideoOutResolutionStatus status;
+    std::memset(&status, 0xff, sizeof(status));
+    Require(sceVideoOutGetResolutionStatus(handle, &status) == 0);
+    Require(status.fullWidth == expectedWidth && status.fullHeight == expectedHeight);
+    Require(status.paneWidth == status.fullWidth && status.paneHeight == status.fullHeight);
+    Require(status.screenSizeInInch == 0.0f && status.flags == 0 && status.reserved0 == 0);
+    Require(status.reserved1[0] == 0 && status.reserved1[1] == 0 && status.reserved1[2] == 0);
+    Require(status.refreshRate == output.refreshRate);
 
     Require(sceVideoOutConfigureOutput(handle, 1, nullptr, nullptr, 0) == 0);
     Require(sceVideoOutGetResolutionStatus(handle, &status) == 0);
-    Require(status.fullWidth == 1920 && status.fullHeight == 1080);
+    Require(status.fullWidth == expectedWidth && status.fullHeight == expectedHeight);
     Require(status.paneWidth == status.fullWidth && status.paneHeight == status.fullHeight);
     Require(status.refreshRate == 3);
     Require(sceVideoOutGetOutputStatus(handle, &output) == 0);
