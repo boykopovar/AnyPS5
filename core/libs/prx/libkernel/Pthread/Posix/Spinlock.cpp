@@ -1,14 +1,11 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Spinlock.hpp"
 #include "SceTypes.hpp"
 #include "Common.hpp"
 #include <atomic>
 #include <new>
 #include <stdexcept>
 #include <thread>
-
-struct PthreadSpinlockPrivate {
-    std::atomic<std::thread::id> owner{};
-};
 
 namespace {
 
