@@ -1301,6 +1301,38 @@ test("Cancel is available while a selected ZIP destination opens", async t => {
   assert.equal(get("archive-name").textContent, "replacement.zip");
 });
 
+for (const mode of ["zip", "disk"]) {
+  for (const reason of ["AbortError", "NotAllowedError"]) {
+    for (const moved of [false, true]) {
+      test(mode + " " + reason + (moved ? " preserves later focus" : " restores Convert focus"), async t => {
+        const picker = deferred();
+        const { get, workers } = await setup(t, "picker-focus-" + mode + reason + moved, {
+          showSaveFilePicker: () => picker.promise,
+          showDirectoryPicker: () => picker.promise
+        });
+        const worker = await selected(get, workers, "app.zip");
+        get("save").value = mode;
+        get("save").listeners.get("change")();
+        document.body = {};
+        const convert = get("convert");
+        document.activeElement = convert;
+        convert.focus = () => {
+          assert.equal(convert.disabled, false);
+          document.activeElement = convert;
+        };
+        const pending = convert.onclick();
+        assert.equal(convert.disabled, true);
+        document.activeElement = moved ? get("locale") : document.body;
+        picker.reject(new DOMException(reason, reason));
+        await pending;
+        assert.equal(document.activeElement, moved ? get("locale") : convert);
+        assert.equal(get("error").hidden, reason === "AbortError");
+        assert.equal(worker.terminated, false);
+      });
+    }
+  }
+}
+
 test("cancelling the ZIP picker does not report a failure", async t => {
   const { get, workers } = await setup(t, "write-cancelled", {
     showSaveFilePicker: async () => { throw Object.assign(new Error("cancelled"), { name: "AbortError" }); }
