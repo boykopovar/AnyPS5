@@ -92,6 +92,7 @@ struct DispatchVariant {
     std::vector<std::pair<std::uint64_t, std::size_t>> spans;
     std::atomic<std::uint64_t> generation{0};
     std::vector<std::shared_ptr<const CapturedChunk>> chunks;
+    bool chunksUnpublished = false;
 };
 
 std::size_t CapturedWordCount(const DispatchVariant& variant);

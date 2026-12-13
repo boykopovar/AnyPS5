@@ -74,6 +74,7 @@ void ShareCapturedWords(DispatchVariant& variant) {
     auto chunks = ChunkCapturedRuns(variant.runs, variant.words);
     if (chunks.empty()) return;
     variant.chunks = std::move(chunks);
+    variant.chunksUnpublished = true;
     std::vector<std::uint32_t>().swap(variant.words);
 }
 
@@ -90,6 +91,8 @@ bool SameVariantWords(const DispatchVariant& left, const DispatchVariant& right)
 }
 
 std::uint64_t CapturedChunkTable::Intern(DispatchVariant& variant) const {
+    const bool unpublished = variant.chunksUnpublished;
+    if (unpublished) variant.chunksUnpublished = false;
     std::uint64_t unheld = 0;
     for (auto& chunk : variant.chunks) {
         const auto bucket = held.find(chunk->hash);
@@ -106,7 +109,7 @@ std::uint64_t CapturedChunkTable::Intern(DispatchVariant& variant) const {
             unheld += CapturedChunkBytes(*chunk);
             continue;
         }
-        if (same->chunk != chunk) chunk = same->chunk;
+        if (unpublished && same->chunk != chunk) chunk = same->chunk;
     }
     return unheld;
 }

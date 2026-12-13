@@ -3753,6 +3753,19 @@ void testDrawCacheSharedPages() {
     check(after->chunks[10] != before->chunks[10] && after->chunks[9] == before->chunks[9], "a page whose content changed was shared with the entry that recorded the old content, or an unchanged page was not shared");
     Access::Clear();
 
+    capture(1, runs, words);
+    auto reused = Access::Variant(runs, words, true);
+    check(Access::Insert(4000, reused), "an entry to reuse was not kept");
+    const auto reusedChunks = reused->chunks;
+    const std::weak_ptr<const CapturedChunk> reusedPage = reused->chunks[5];
+    Access::Erase(4000);
+    auto recaptured = Access::Variant(runs, words, true);
+    check(Access::Insert(4001, recaptured) && recaptured->chunks[5] != reused->chunks[5], "a page group of an evicted entry stayed in the table");
+    check(Access::Insert(4002, reused), "a reused variant was not kept under a new key");
+    check(!reusedPage.expired() && reused->chunks == reusedChunks, "inserting a reused variant again swapped the page groups whose words it had already handed out");
+    check(Access::Validate(*reused) == EntryOutcome::Equal && Access::Validate(*recaptured) == EntryOutcome::Equal, "a reused variant or the recaptured variant over the same pages did not validate");
+    Access::Clear();
+
     std::size_t privateKept = 0;
     for (std::size_t entry = 0; entry < Entries; ++entry) {
         capture(entry, runs, words);

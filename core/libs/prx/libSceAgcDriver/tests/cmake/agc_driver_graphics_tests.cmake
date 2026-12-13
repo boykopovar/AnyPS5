@@ -128,11 +128,17 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pm4_draw_cache_shared_pages COMMAND agc_driver_pm4_tests draw-cache-shared-pages)
     set_tests_properties(agc_driver_pm4_draw_cache_shared_pages PROPERTIES TIMEOUT 60)
     set_property(TEST agc_driver_pm4_draw_cache_shared_pages APPEND PROPERTY ENVIRONMENT "APS5_DRAW_CACHE_BYTES=2097152")
+    set_property(TEST agc_driver_pm4_draw_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_DRAW_CACHE_SHARED_PAGES=unset:")
     add_test(NAME agc_driver_pm4_dispatch_cache_shared_pages COMMAND agc_driver_pm4_tests dispatch-cache-shared-pages)
     set_tests_properties(agc_driver_pm4_dispatch_cache_shared_pages PROPERTIES TIMEOUT 60)
     set_property(TEST agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT "APS5_DISPATCH_CACHE_BYTES=2097152")
+    set_property(TEST agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_NO_DISPATCH_CACHE_SHARED_PAGES=unset:" "APS5_DISPATCH_STAMP_VALIDATE=unset:")
     if(WIN32)
-        set_tests_properties(agc_driver_pm4_context_reg_rmw agc_driver_pm4_draw_cache_shared_pages agc_driver_pm4_dispatch_cache_shared_pages PROPERTIES ENVIRONMENT_MODIFICATION
+        set_property(TEST agc_driver_pm4_draw_cache_shared_pages agc_driver_pm4_dispatch_cache_shared_pages APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    if(WIN32)
+        set_tests_properties(agc_driver_pm4_context_reg_rmw PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     agc_add_default_test(agc_driver_graphics_tests)
