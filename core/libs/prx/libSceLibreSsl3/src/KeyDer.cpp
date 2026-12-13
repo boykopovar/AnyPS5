@@ -355,6 +355,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include <mbedtls/aes.h>
+#include <mbedtls/des.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -1409,6 +1411,304 @@ LibreSsl3X509Algor* DecodePkcs8Algor(std::span<const unsigned char> body) {
     return BuildAlgor(oid.content, oidNid, hasNullParam, paramOidBytes, paramNid);
 }
 
+constexpr int ErrLibPkcs12 = 35;
+constexpr int EvpRBadDecrypt = 100;
+constexpr int EvpRUnsupportedCipher = 107;
+constexpr int EvpRWrongFinalBlockLength = 109;
+constexpr int EvpRDecodeError = 114;
+constexpr int EvpRKeygenFailure = 120;
+constexpr int EvpRUnknownPbeAlgorithm = 121;
+constexpr int EvpRCipherParameterError = 122;
+constexpr int EvpRUnsupportedKeylength = 123;
+constexpr int EvpRUnsupportedKeyDerivationFunction = 124;
+constexpr int EvpRUnsupportedPrf = 125;
+constexpr int EvpRUnsupportedSaltType = 126;
+constexpr int EvpRUnsupportedNumberOfRounds = 135;
+constexpr int Asn1RDataIsWrong = 109;
+constexpr int Pkcs12RDecodeError = 101;
+constexpr int Pkcs12RAlgorCipherInitError = 115;
+constexpr int Pkcs12RCipherFinalError = 116;
+constexpr int Pkcs12RPbeCryptError = 117;
+
+constexpr unsigned char Pkcs5Prefix[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05};
+constexpr unsigned char Pkcs12PbePrefix[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x0c, 0x01};
+constexpr unsigned char HmacPrefix[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02};
+constexpr unsigned char NistAesPrefix[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01};
+constexpr unsigned char NistHashPrefix[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02};
+constexpr unsigned char DesEde3CbcOid[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07};
+constexpr unsigned char DesCbcOid[] = {0x2b, 0x0e, 0x03, 0x02, 0x07};
+
+bool OidWithSuffix(std::span<const unsigned char> oid, std::span<const unsigned char> prefix, unsigned char& suffix) {
+    if (oid.size() != prefix.size() + 1 || !std::equal(prefix.begin(), prefix.end(), oid.begin())) return false;
+    suffix = oid.back();
+    return true;
+}
+
+struct Pkcs8Algorithm {
+    std::span<const unsigned char> oid;
+    std::optional<Tlv> parameter;
+};
+
+bool DecodeAnyAlgorithm(std::span<const unsigned char> body, Pkcs8Algorithm& algorithm) {
+    Tlv oid{};
+    if (!SequencePrimitiveTlv(body, 0x06, oid)) return false;
+    algorithm.oid = oid.content;
+    if (!body.empty()) {
+        Tlv parameter{};
+        if (!ReadTlv(body, parameter)) {
+            PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+            return false;
+        }
+        algorithm.parameter = parameter;
+    }
+    if (!body.empty()) {
+        PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    return true;
+}
+
+bool SequenceAlgorithm(std::span<const unsigned char>& body, Pkcs8Algorithm& algorithm) {
+    Tlv value{};
+    if (!SequencePrimitiveTlv(body, 0x30, value)) return false;
+    if (!DecodeAnyAlgorithm(value.content, algorithm)) {
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    return true;
+}
+
+bool DecodePbe2Parameters(std::span<const unsigned char> input, Pkcs8Algorithm& keyFunction, Pkcs8Algorithm& encryption) {
+    std::span<const unsigned char> body;
+    if (!ReadOuterSequence(input, body)) return false;
+    if (!SequenceAlgorithm(body, keyFunction) || !SequenceAlgorithm(body, encryption)) return false;
+    if (!body.empty()) {
+        PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    return true;
+}
+
+struct Pbkdf2Parameters {
+    Tlv salt{};
+    std::span<const unsigned char> iterations;
+    std::optional<std::span<const unsigned char>> keyLength;
+    std::optional<Pkcs8Algorithm> prf;
+};
+
+bool SequenceSignedInteger(std::span<const unsigned char>& body, std::span<const unsigned char>& content) {
+    Tlv value{};
+    if (!SequencePrimitiveTlv(body, 0x02, value)) return false;
+    if (value.content.empty() || (value.content.size() > 1 && ((value.content[0] == 0 && (value.content[1] & 0x80) == 0) ||
+                                     (value.content[0] == 0xff && (value.content[1] & 0x80) != 0)))) {
+        PutError(ErrLibAsn1, ErrRAsn1LengthMismatch);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    content = value.content;
+    return true;
+}
+
+bool DecodePbkdf2Parameters(std::span<const unsigned char> input, Pbkdf2Parameters& parameters) {
+    std::span<const unsigned char> body;
+    if (!ReadOuterSequence(input, body)) return false;
+    if (body.empty()) {
+        PutError(ErrLibAsn1, Asn1RFieldMissing);
+        return false;
+    }
+    if (!ReadTlv(body, parameters.salt)) {
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    if (parameters.salt.tag != 0x04 && parameters.salt.tag != 0x30) {
+        PutError(ErrLibAsn1, Asn1RWrongTag);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    if (parameters.salt.tag == 0x30) {
+        Pkcs8Algorithm other;
+        if (!DecodeAnyAlgorithm(parameters.salt.content, other)) {
+            PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+            return false;
+        }
+    }
+    if (!SequenceSignedInteger(body, parameters.iterations)) return false;
+    if (!body.empty() && body[0] == 0x02) {
+        std::span<const unsigned char> keyLength;
+        if (!SequenceSignedInteger(body, keyLength)) return false;
+        parameters.keyLength = keyLength;
+    }
+    if (!body.empty()) {
+        Pkcs8Algorithm prf;
+        if (!SequenceAlgorithm(body, prf)) return false;
+        parameters.prf = prf;
+    }
+    if (!body.empty()) {
+        PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    return true;
+}
+
+long IntegerGet(std::span<const unsigned char> content) {
+    const bool negative = (content[0] & 0x80) != 0;
+    if (content.size() > sizeof(long) + (negative ? 0 : 1)) return -1;
+    std::uint64_t magnitude = 0;
+    if (negative) {
+        std::vector<unsigned char> twos(content.begin(), content.end());
+        bool carry = true;
+        for (auto it = twos.rbegin(); it != twos.rend(); ++it) {
+            *it = static_cast<unsigned char>(~*it);
+            if (carry) carry = ++*it == 0;
+        }
+        for (unsigned char byte : twos) magnitude = (magnitude << 8) | byte;
+    } else {
+        for (unsigned char byte : content) magnitude = (magnitude << 8) | byte;
+    }
+    if (magnitude > static_cast<std::uint64_t>(std::numeric_limits<long>::max())) return -1;
+    return negative ? -static_cast<long>(magnitude) : static_cast<long>(magnitude);
+}
+
+enum class Pkcs8Cipher { AesCbc, DesCbc, DesEde3Cbc };
+
+struct Pkcs8CipherChoice {
+    Pkcs8Cipher kind;
+    int keyLength;
+    int ivLength;
+};
+
+std::optional<Pkcs8CipherChoice> CipherFromOid(std::span<const unsigned char> oid) {
+    unsigned char suffix = 0;
+    if (OidWithSuffix(oid, NistAesPrefix, suffix)) {
+        if (suffix == 0x02) return Pkcs8CipherChoice {Pkcs8Cipher::AesCbc, 16, 16};
+        if (suffix == 0x16) return Pkcs8CipherChoice {Pkcs8Cipher::AesCbc, 24, 16};
+        if (suffix == 0x2a) return Pkcs8CipherChoice {Pkcs8Cipher::AesCbc, 32, 16};
+    }
+    if (IsOid(oid, DesEde3CbcOid)) return Pkcs8CipherChoice {Pkcs8Cipher::DesEde3Cbc, 24, 8};
+    if (IsOid(oid, DesCbcOid)) return Pkcs8CipherChoice {Pkcs8Cipher::DesCbc, 8, 8};
+    NotImplemented_nid_no_patch("PKCS5_v2_PBE_keyivgen: a PBES2 cipher other than AES-CBC, DES-CBC and DES-EDE3-CBC");
+}
+
+const EvpMd* PrfDigest(const std::optional<Pkcs8Algorithm>& prf) {
+    unsigned char suffix = 0x07;
+    if (prf) {
+        if (OidWithSuffix(prf->oid, NistHashPrefix, suffix) && suffix >= 0x0d && suffix <= 0x10)
+            NotImplemented_nid_no_patch("PKCS5_v2_PBKDF2_keyivgen: an HMAC-SHA3 PRF");
+        if (!OidWithSuffix(prf->oid, HmacPrefix, suffix)) return nullptr;
+    }
+    switch (suffix) {
+    case 0x06: return reinterpret_cast<const EvpMd*>(EVP_md5_nid_postfix());
+    case 0x07: return reinterpret_cast<const EvpMd*>(EVP_sha1_nid_postfix());
+    case 0x08: return reinterpret_cast<const EvpMd*>(EVP_sha224_nid_postfix());
+    case 0x09: return reinterpret_cast<const EvpMd*>(EVP_sha256_nid_postfix());
+    case 0x0a: return EVP_sha384_nid_postfix();
+    case 0x0b: return EVP_sha512_nid_postfix();
+    case 0x0c: NotImplemented_nid_no_patch("PKCS5_v2_PBKDF2_keyivgen: an HMAC-SHA512/224 PRF");
+    case 0x0d: return EVP_sha512_256_nid_postfix();
+    default: return nullptr;
+    }
+}
+
+bool PbeFailure(int reason) {
+    PutError(ErrLibEvp, reason);
+    PutError(ErrLibEvp, EvpRKeygenFailure);
+    PutError(ErrLibPkcs12, Pkcs12RAlgorCipherInitError);
+    PutError(ErrLibPkcs12, Pkcs12RPbeCryptError);
+    return false;
+}
+
+bool DecryptCbc(const Pkcs8CipherChoice& cipher, const unsigned char* key, unsigned char* iv, std::vector<unsigned char>& data) {
+    int status = 0;
+    if (cipher.kind == Pkcs8Cipher::AesCbc) {
+        mbedtls_aes_context context;
+        mbedtls_aes_init(&context);
+        status = mbedtls_aes_setkey_dec(&context, key, static_cast<unsigned int>(cipher.keyLength * 8));
+        if (status == 0) status = mbedtls_aes_crypt_cbc(&context, MBEDTLS_AES_DECRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_aes_free(&context);
+    } else if (cipher.kind == Pkcs8Cipher::DesCbc) {
+        mbedtls_des_context context;
+        mbedtls_des_init(&context);
+        status = mbedtls_des_setkey_dec(&context, key);
+        if (status == 0) status = mbedtls_des_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_des_free(&context);
+    } else {
+        mbedtls_des3_context context;
+        mbedtls_des3_init(&context);
+        status = mbedtls_des3_set3key_dec(&context, key);
+        if (status == 0) status = mbedtls_des3_crypt_cbc(&context, MBEDTLS_DES_DECRYPT, data.size(), iv, data.data(), data.data());
+        mbedtls_des3_free(&context);
+    }
+    return status == 0;
+}
+
+bool DecryptPbes2(std::span<const unsigned char> parameter, std::optional<unsigned char> parameterTag, const char* password,
+    int passwordLength, std::span<const unsigned char> encrypted, std::vector<unsigned char>& plain) {
+    if (parameterTag != 0x30) return PbeFailure(EvpRDecodeError);
+    Pkcs8Algorithm keyFunction;
+    Pkcs8Algorithm encryption;
+    if (!DecodePbe2Parameters(parameter, keyFunction, encryption)) return PbeFailure(EvpRDecodeError);
+    unsigned char suffix = 0;
+    if (!OidWithSuffix(keyFunction.oid, Pkcs5Prefix, suffix) || suffix != 0x0c) return PbeFailure(EvpRUnsupportedKeyDerivationFunction);
+    const Pkcs8CipherChoice cipher = *CipherFromOid(encryption.oid);
+    std::array<unsigned char, 16> iv {};
+    if (encryption.parameter) {
+        if (encryption.parameter->tag != 0x04) {
+            PutError(ErrLibAsn1, Asn1RDataIsWrong);
+            return PbeFailure(EvpRCipherParameterError);
+        }
+        if (encryption.parameter->content.size() != static_cast<std::size_t>(cipher.ivLength)) return PbeFailure(EvpRCipherParameterError);
+        std::copy(encryption.parameter->content.begin(), encryption.parameter->content.end(), iv.begin());
+    }
+    if (!keyFunction.parameter || keyFunction.parameter->tag != 0x30) return PbeFailure(EvpRDecodeError);
+    Pbkdf2Parameters kdf;
+    const std::vector<unsigned char> kdfEncoded = Wrap(0x30, keyFunction.parameter->content);
+    if (!DecodePbkdf2Parameters(kdfEncoded, kdf)) return PbeFailure(EvpRDecodeError);
+    if (kdf.keyLength && IntegerGet(*kdf.keyLength) != cipher.keyLength) return PbeFailure(EvpRUnsupportedKeylength);
+    const EvpMd* digest = PrfDigest(kdf.prf);
+    if (digest == nullptr) return PbeFailure(EvpRUnsupportedPrf);
+    if (kdf.salt.tag != 0x04) return PbeFailure(EvpRUnsupportedSaltType);
+    const int iterations = static_cast<int>(IntegerGet(kdf.iterations));
+    if (iterations <= 0) return PbeFailure(EvpRUnsupportedNumberOfRounds);
+    if (kdf.salt.content.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        NotImplemented_nid_no_patch("PKCS5_v2_PBKDF2_keyivgen: a salt over INT_MAX bytes");
+    std::array<unsigned char, 32> key {};
+    struct KeyWipe {
+        std::array<unsigned char, 32>& key;
+        ~KeyWipe() { std::fill(key.begin(), key.end(), static_cast<unsigned char>(0)); }
+    } keyWipe {key};
+    if (PKCS5_PBKDF2_HMAC_nid_postfix(password, passwordLength, kdf.salt.content.data(), static_cast<int>(kdf.salt.content.size()),
+            iterations, digest, cipher.keyLength, key.data()) != 1) {
+        PutError(ErrLibEvp, EvpRKeygenFailure);
+        PutError(ErrLibPkcs12, Pkcs12RAlgorCipherInitError);
+        PutError(ErrLibPkcs12, Pkcs12RPbeCryptError);
+        return false;
+    }
+    const std::size_t block = static_cast<std::size_t>(cipher.ivLength);
+    if (encrypted.empty() || encrypted.size() % block != 0) {
+        PutError(ErrLibEvp, EvpRWrongFinalBlockLength);
+        PutError(ErrLibPkcs12, Pkcs12RCipherFinalError);
+        PutError(ErrLibPkcs12, Pkcs12RPbeCryptError);
+        return false;
+    }
+    plain.assign(encrypted.begin(), encrypted.end());
+    if (!DecryptCbc(cipher, key.data(), iv.data(), plain)) throw std::runtime_error("PKCS8_decrypt: the cipher failed");
+    const std::size_t padding = plain.back();
+    bool valid = padding != 0 && padding <= block;
+    for (std::size_t index = 1; valid && index <= padding; ++index) valid = plain[plain.size() - index] == padding;
+    if (!valid) {
+        std::fill(plain.begin(), plain.end(), static_cast<unsigned char>(0));
+        PutError(ErrLibEvp, EvpRBadDecrypt);
+        PutError(ErrLibPkcs12, Pkcs12RCipherFinalError);
+        PutError(ErrLibPkcs12, Pkcs12RPbeCryptError);
+        return false;
+    }
+    plain.resize(plain.size() - padding);
+    return true;
+}
+
 LibreSsl3Pkcs8PrivKeyInfo* DecodePkcs8(std::span<const unsigned char>& input) {
     std::span<const unsigned char> remaining = input;
     std::span<const unsigned char> body;
@@ -1965,4 +2265,63 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI EVP_PKEY2PKCS8_nid_postfix(const LibreSsl3E
     return nullptr;
 }
 
+}
+
+bool DecodeX509Sig_nid_no_patch(const unsigned char* der, std::size_t length, LibreSsl3EncryptedPkcs8& output) {
+    std::span<const unsigned char> remaining(der, length);
+    std::span<const unsigned char> body;
+    Tlv algorithm{};
+    Tlv digest{};
+    if (!ReadOuterSequence(remaining, body)) return false;
+    if (!SequencePrimitiveTlv(body, 0x30, algorithm)) return false;
+    Pkcs8Algorithm decoded;
+    if (!DecodeAnyAlgorithm(algorithm.content, decoded)) {
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    if (!SequencePrimitiveTlv(body, 0x04, digest)) return false;
+    if (!body.empty()) {
+        PutError(ErrLibAsn1, Asn1RSequenceLengthMismatch);
+        PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+        return false;
+    }
+    output.algorithm.assign(algorithm.content.begin(), algorithm.content.end());
+    output.digest.assign(digest.content.begin(), digest.content.end());
+    return true;
+}
+
+LibreSsl3Pkcs8PrivKeyInfo* DecryptPkcs8_nid_no_patch(const LibreSsl3EncryptedPkcs8& input, const char* password,
+    int passwordLength) {
+    Pkcs8Algorithm algorithm;
+    if (!DecodeAnyAlgorithm(input.algorithm, algorithm)) throw std::logic_error("PKCS8_decrypt: a decoded algorithm no longer parses");
+    unsigned char suffix = 0;
+    const bool pkcs5 = OidWithSuffix(algorithm.oid, Pkcs5Prefix, suffix);
+    if (!pkcs5 || suffix != 0x0d) {
+        if ((pkcs5 && (suffix == 0x01 || suffix == 0x03 || suffix == 0x04 || suffix == 0x06 || suffix == 0x0a || suffix == 0x0b ||
+                suffix == 0x0c)) ||
+            (OidWithSuffix(algorithm.oid, Pkcs12PbePrefix, suffix) && suffix >= 0x01 && suffix <= 0x06))
+            NotImplemented_nid_no_patch("EVP_PBE_CipherInit: a PKCS#5 v1, PKCS#12 or bare PBKDF2 algorithm");
+        PutError(ErrLibEvp, EvpRUnknownPbeAlgorithm);
+        PutError(ErrLibPkcs12, Pkcs12RAlgorCipherInitError);
+        PutError(ErrLibPkcs12, Pkcs12RPbeCryptError);
+        return nullptr;
+    }
+    std::span<const unsigned char> parameter;
+    std::optional<unsigned char> parameterTag;
+    std::vector<unsigned char> parameterEncoded;
+    if (algorithm.parameter) {
+        parameterTag = algorithm.parameter->tag;
+        parameterEncoded = Wrap(0x30, algorithm.parameter->content);
+        parameter = parameterEncoded;
+    }
+    std::vector<unsigned char> plain;
+    struct PlainWipe {
+        std::vector<unsigned char>& data;
+        ~PlainWipe() { std::fill(data.begin(), data.end(), static_cast<unsigned char>(0)); }
+    } plainWipe {plain};
+    if (!DecryptPbes2(parameter, parameterTag, password, passwordLength, input.digest, plain)) return nullptr;
+    std::span<const unsigned char> remaining(plain);
+    auto* info = DecodePkcs8(remaining);
+    if (info == nullptr) PutError(ErrLibPkcs12, Pkcs12RDecodeError);
+    return info;
 }

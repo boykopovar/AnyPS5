@@ -75,3 +75,12 @@ bool ReleasePkeyPayload_nid_no_patch(LibreSsl3EvpPkey* key, const LibreSsl3EvpPk
 LibreSsl3EvpPkey* DecodeTraditionalPrivateKey_nid_no_patch(int type, LibreSsl3EvpPkey** output,
     const unsigned char** input, std::int64_t length);
 bool ReadDerObjectFromBio_nid_no_patch(LibreSsl::Bio* bio, std::vector<unsigned char>& result);
+
+struct LibreSsl3EncryptedPkcs8 {
+    std::vector<unsigned char> algorithm;
+    std::vector<unsigned char> digest;
+};
+
+bool DecodeX509Sig_nid_no_patch(const unsigned char* der, std::size_t length, LibreSsl3EncryptedPkcs8& output);
+LibreSsl3Pkcs8PrivKeyInfo* DecryptPkcs8_nid_no_patch(const LibreSsl3EncryptedPkcs8& input, const char* password,
+    int passwordLength);

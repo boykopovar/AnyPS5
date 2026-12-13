@@ -944,18 +944,21 @@ bool RunCipher(const PemCipher& cipher, const unsigned char* key, unsigned char*
     return ok;
 }
 
+int ReadPassword(char* password, LibreSslPemPasswordCallback passwordCallback, void* userData) {
+    const int passwordLength = passwordCallback != nullptr ? passwordCallback(password, PemBufferSize, 0, userData)
+                                                           : DefaultPassword(password, PemBufferSize, userData);
+    if (passwordLength <= 0) PutPemError(PemBadPasswordRead);
+    if (passwordLength > PemBufferSize) NotImplemented_nid_no_patch("PEM_read_bio_PrivateKey: a pass phrase longer than its buffer");
+    return passwordLength;
+}
+
 bool DecryptPem(const PemCipherInfo& info, std::vector<unsigned char>& data, int& length,
     LibreSslPemPasswordCallback passwordCallback, void* userData) {
     if (info.cipher == nullptr) return true;
     char password[PemBufferSize] {};
     const WipeOnExit wipePassword {password, sizeof(password)};
-    const int passwordLength = passwordCallback != nullptr ? passwordCallback(password, PemBufferSize, 0, userData)
-                                                           : DefaultPassword(password, PemBufferSize, userData);
-    if (passwordLength <= 0) {
-        PutPemError(PemBadPasswordRead);
-        return false;
-    }
-    if (passwordLength > PemBufferSize) NotImplemented_nid_no_patch("PEM_do_header: a pass phrase longer than its buffer");
+    const int passwordLength = ReadPassword(password, passwordCallback, userData);
+    if (passwordLength <= 0) return false;
     unsigned char key[32] {};
     const WipeOnExit wipeKey {key, sizeof(key)};
     DeriveMd5Key(reinterpret_cast<const unsigned char*>(password), passwordLength, info.iv.data(), key, info.cipher->keyLength);
@@ -1111,7 +1114,19 @@ LibreSsl3EvpPkey* APS5_VABI PEM_read_bio_PrivateKey_nid_disambig1_nid_postfix(Li
             ReplaceGuestOutput(key, ret.get(), EVP_PKEY_free_nid_disambig1_nid_postfix, "PEM_read_bio_PrivateKey");
         }
     } else if (name == EncryptedPrivateKeyLabel) {
-        EncryptedPrivateKeyUnsupported();
+        LibreSsl3EncryptedPkcs8 encrypted;
+        if (DecodeX509Sig_nid_no_patch(data.data(), static_cast<std::size_t>(length), encrypted)) {
+            char password[PemBufferSize] {};
+            const WipeOnExit wipePassword {password, sizeof(password)};
+            const int passwordLength = ReadPassword(password, passwordCallback, userData);
+            if (passwordLength <= 0) return nullptr;
+            std::unique_ptr<LibreSsl3Pkcs8PrivKeyInfo, decltype(&PKCS8_PRIV_KEY_INFO_free_nid_postfix)> p8inf(
+                DecryptPkcs8_nid_no_patch(encrypted, password, passwordLength), PKCS8_PRIV_KEY_INFO_free_nid_postfix);
+            if (p8inf != nullptr) {
+                ret.reset(EVP_PKCS82PKEY_nid_postfix(p8inf.get()));
+                ReplaceGuestOutput(key, ret.get(), EVP_PKEY_free_nid_disambig1_nid_postfix, "PEM_read_bio_PrivateKey");
+            }
+        }
     } else if ((suffixLength = PemCheckSuffix(name.c_str(), PrivateKeySuffix)) > 0) {
         const PkeyAmeth* ameth = FindAmethByString(name.c_str(), suffixLength);
         if (ameth != nullptr && ameth->oldPrivDecode) {

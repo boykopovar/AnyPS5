@@ -57,6 +57,23 @@ constexpr int PemUnsupportedEncryption = 114;
 constexpr int EvpLibrary = 6;
 constexpr int EvpBadDecrypt = 100;
 constexpr int EvpWrongFinalBlockLength = 109;
+constexpr int Asn1Library = 13;
+constexpr int Pkcs12Library = 35;
+constexpr int PemAsn1Lib = 13;
+constexpr int Asn1DataIsWrong = 109;
+constexpr int EvpUnsupportedKeylength = 123;
+constexpr int EvpUnsupportedKeyDerivationFunction = 124;
+constexpr int EvpUnsupportedPrf = 125;
+constexpr int EvpUnsupportedSaltType = 126;
+constexpr int EvpUnsupportedNumberOfRounds = 135;
+constexpr int EvpDecodeError = 114;
+constexpr int EvpKeygenFailure = 120;
+constexpr int EvpUnknownPbeAlgorithm = 121;
+constexpr int EvpCipherParameterError = 122;
+constexpr int Pkcs12DecodeError = 101;
+constexpr int Pkcs12AlgorCipherInitError = 115;
+constexpr int Pkcs12CipherFinalError = 116;
+constexpr int Pkcs12PbeCryptError = 117;
 constexpr int PemNotEncrypted = 106;
 constexpr int PemNotProcType = 107;
 constexpr int Asn1TooLong = 155;
@@ -414,6 +431,178 @@ constexpr const char* EncryptedEc256Pems[] = {
     "zfJbrG2zyAJVXow3HfQnbomubiC2mif1g6osYM4O7Oc=\n"
     "-----END EC PRIVATE KEY-----\n",
 };
+
+constexpr char Pkcs8Aes128Sha1Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHmMFEGCSqGSIb3DQEFDTBEMCMGCSqGSIb3DQEFDDAWBBCWkq/9K3Gt6LJXmnK0\n"
+    "Ha+oAgID6DAdBglghkgBZQMEAQIEENw/BlaJdXjM1nbtOvUrft4EgZBCnu1mtU6P\n"
+    "cxhLRABaBF233kZ7ye/RMgtLDvmTaqw0U074+b0ClrYQslkVygQ4v8zlvTiw8pqP\n"
+    "MbhFRCWY6KN9jVqYzcI3JeU6W54/ATfEQcdut9IfEs1hr4Lu26acCTQuQd78D1vS\n"
+    "v28mQcb6GgReWZaNR6r0nodtSQkbM27qaVUvjHoHfYjnGxptiT89JxI=\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8Aes192Sha512Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAxDy5EIH+RW1eKo2bO\n"
+    "M+DsAgID6DAMBggqhkiG9w0CCwUAMB0GCWCGSAFlAwQBFgQQ1orwp8We5tjmcQaQ\n"
+    "19rnsgSBkIHdhXqsTUfHHV7/qxQS0Q3WC7Y+7mydfxQ206YD1SvZR0kgkKwBj7io\n"
+    "+5pshe+SUEUn5g3hgMJQYxtzTbG30td0C0M+NI7i2zFTKCf04EU8C4lPqZw6Tgw5\n"
+    "XXrKRbpVx6QXAfLK1rIZQHYRGqBawWUQtIrWU8W3YajaToDRjGmV/IYKdSsxhBKB\n"
+    "lKbkdCrAuQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8Aes256Sha256Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAkEbCR46ode4vBPs0o\n"
+    "YcWBAgID6DAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQlclcCLa4MB8JjKrU\n"
+    "VI0oqQSBkDuJT7qYEZkpHDbbUfI4w8Yp5kOIsMkGLw7bV+QwNfMBqyZQtnfEG34n\n"
+    "MoDEDs2gPJXbSek14y4kUIR3kfNrkQ/cCeYC5XAF+pgSP6bENrIPHDN7iF+jBg6K\n"
+    "P5sJBr/5jdbjErRDx0cMo+zvVAaO4LEOAJAqnVyg9/4SHVfy0l4aGyx7N+jYy9o7\n"
+    "/0v4hIWzNA==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8Aes256Sha224Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDesRLukD2lMOBcojBU\n"
+    "WxHwAgID6DAMBggqhkiG9w0CCAUAMB0GCWCGSAFlAwQBKgQQICD4Ib+4NQDmrAEH\n"
+    "gDp7jQSBkI9GW+IF0CDY9DWUbv35etAA3OAmW3HMmB2AiwBSDtfdBOvXicg9zjJU\n"
+    "sKo20dn9KXFVzRZLp1rtHl1CkqM0VdtjxVdkp3Bet4c4lrqSCAT/3c97ltw1j9AC\n"
+    "m/SA/4fHM2SnewWuo2tuHMhuwPI7A3t+xlpHVXRjQmGTew6v1XvqsfNmeKdv3no5\n"
+    "pWD94bT/eQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8DesEde3Sha384Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHrMFYGCSqGSIb3DQEFDTBJMDEGCSqGSIb3DQEFDDAkBBDMOzoABpJ+kV4sZEnp\n"
+    "1WV7AgID6DAMBggqhkiG9w0CCgUAMBQGCCqGSIb3DQMHBAh+GPKNhdnumgSBkG1V\n"
+    "HZfquJTUioa6F5Z0TeM8H/vhYilPNYS/aQmR0ApIVsR19/ENzcbCfe+ySmd2F/Gx\n"
+    "Gh1t4PHoBvPvj16iPTJRFNeOVIpgqFoOREa0vlDQI1g9Wqlk0dQ5Rx5D1bO4MWnB\n"
+    "uavKFUtg5VoV762IenP0fylfKWnnuEVvMYlNnZAF3V4ZgHPV3zib0Ea+3xrAAg==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8Aes128Md5Pem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBDBhxNMxZLopsrYF5G5\n"
+    "cbGzAgID6DAMBggqhkiG9w0CBgUAMB0GCWCGSAFlAwQBAgQQVNSqNXQXPi4Xvyc+\n"
+    "ZpeE7gSBkGrzQYU4/Zl+q5ti/AJp2NE/xdLOtNQoUAbORe59T4WPKHtZ9dhlR+kY\n"
+    "GsQzZBwdkKaDeNvMrIckAOp+0ar4bEmjqUOxAUU5ulSJU9AkUYLbWyI59dw5UeSw\n"
+    "i0pmeEbuh14V6T9gsRwwqSbI/T9hsmDCTPvHIzPvHlUXJCqJAqjBHDe8l8YCVVAZ\n"
+    "TiSMH5wktg==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8Pkcs12TripleDesPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIGxMBwGCiqGSIb3DQEMAQMwDgQIYEiQyYD6BD0CAggABIGQEgdmdmBGiwYGGDAb\n"
+    "vKRXzf7A0qldUpORt4gLPWMto/+6/5ZIaovPkXtYpKrFR/adN5SB52q7URyxu5bG\n"
+    "HEiXnvaO2d/JDnLS+LeaOkdkKxyddxiVmVBJCXF4lQJCyqXIQDPrAuYv6GgsIH3S\n"
+    "cOIpJ1PKX13+smt1JcxCKoR2BeAod/fmJHeVxBfSbDqPN0mT\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8KeyLengthPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH3MGIGCSqGSIb3DQEFDTBVMDQGCSqGSIb3DQEFDDAnBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIAAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7o\n"
+    "Gj1kAlJrdgSBkOTuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFM\n"
+    "an9ddMGnDqpq4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiB\n"
+    "IIjXmwPf1XPV2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOH\n"
+    "vI4hQpFKgLm5yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8WrongKeyLengthPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH3MGIGCSqGSIb3DQEFDTBVMDQGCSqGSIb3DQEFDDAnBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIAAIBEDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7o\n"
+    "Gj1kAlJrdgSBkOTuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFM\n"
+    "an9ddMGnDqpq4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiB\n"
+    "IIjXmwPf1XPV2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOH\n"
+    "vI4hQpFKgLm5yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8UnknownPbePem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHuMFkGAyoDBDBSMDEGCSqGSIb3DQEFDDAkBBAf2q9VlVjMmFEQay7tvrcJAgII\n"
+    "ADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7oGj1kAlJrdgSB\n"
+    "kOTuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFMan9ddMGnDqpq\n"
+    "4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiBIIjXmwPf1XPV\n"
+    "2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOHvI4hQpFKgLm5\n"
+    "yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8UnknownPrfPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIADAMBggqhkiG9w0CIAUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7oGj1k\n"
+    "AlJrdgSBkOTuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFMan9d\n"
+    "dMGnDqpq4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiBIIjX\n"
+    "mwPf1XPV2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOHvI4h\n"
+    "QpFKgLm5yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8ZeroIterationsPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHzMF4GCSqGSIb3DQEFDTBRMDAGCSqGSIb3DQEFDDAjBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgEAMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBB0SL7D5c+lTugaPWQC\n"
+    "Umt2BIGQ5O4RCGVjAcZzIIIF2d02Zh+a4YrqZOUEgsje6fktcfASXxso4Uxqf110\n"
+    "wacOqmriGZtRd9q/O7SUdKR2mgBaCzxxdSu45jitTOSCkPqS5gxc9ucAmIEgiNeb\n"
+    "A9/Vc9XZyCSzevg34khjbZDIwchlCcce4OLwUnf+BroB6q6vt8IrvzJlg4e8jiFC\n"
+    "kUqAubnJ\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8ShortIvPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHzMF4GCSqGSIb3DQEFDTBRMDEGCSqGSIb3DQEFDDAkBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIADAMBggqhkiG9w0CCQUAMBwGCWCGSAFlAwQBKgQPdEi+w+XPpU7oGj1k\n"
+    "AlJrBIGQ5O4RCGVjAcZzIIIF2d02Zh+a4YrqZOUEgsje6fktcfASXxso4Uxqf110\n"
+    "wacOqmriGZtRd9q/O7SUdKR2mgBaCzxxdSu45jitTOSCkPqS5gxc9ucAmIEgiNeb\n"
+    "A9/Vc9XZyCSzevg34khjbZDIwchlCcce4OLwUnf+BroB6q6vt8IrvzJlg4e8jiFC\n"
+    "kUqAubnJ\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8NullIvPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHkME8GCSqGSIb3DQEFDTBCMDEGCSqGSIb3DQEFDDAkBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIADAMBggqhkiG9w0CCQUAMA0GCWCGSAFlAwQBKgUABIGQ5O4RCGVjAcZz\n"
+    "IIIF2d02Zh+a4YrqZOUEgsje6fktcfASXxso4Uxqf110wacOqmriGZtRd9q/O7SU\n"
+    "dKR2mgBaCzxxdSu45jitTOSCkPqS5gxc9ucAmIEgiNebA9/Vc9XZyCSzevg34khj\n"
+    "bZDIwchlCcce4OLwUnf+BroB6q6vt8IrvzJlg4e8jiFCkUqAubnJ\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8UnknownKdfPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIH0MF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDjAkBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7oGj1k\n"
+    "AlJrdgSBkOTuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFMan9d\n"
+    "dMGnDqpq4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiBIIjX\n"
+    "mwPf1XPV2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOHvI4h\n"
+    "QpFKgLm5yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8NullParametersPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIGiMA0GCSqGSIb3DQEFDQUABIGQ5O4RCGVjAcZzIIIF2d02Zh+a4YrqZOUEgsje\n"
+    "6fktcfASXxso4Uxqf110wacOqmriGZtRd9q/O7SUdKR2mgBaCzxxdSu45jitTOSC\n"
+    "kPqS5gxc9ucAmIEgiNebA9/Vc9XZyCSzevg34khjbZDIwchlCcce4OLwUnf+BroB\n"
+    "6q6vt8IrvzJlg4e8jiFCkUqAubnJ\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8OtherSaltPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHoMFMGCSqGSIb3DQEFDTBGMCUGCSqGSIb3DQEFDDAYMAQGAioDAgIIADAMBggq\n"
+    "hkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7oGj1kAlJrdgSBkOTuEQhl\n"
+    "YwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFMan9ddMGnDqpq4hmbUXfa\n"
+    "vzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiBIIjXmwPf1XPV2cgks3r4\n"
+    "N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOHvI4hQpFKgLm5yQ==\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
+
+constexpr char Pkcs8TruncatedPem[] =
+    "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+    "MIHzMF8GCSqGSIb3DQEFDTBSMDEGCSqGSIb3DQEFDDAkBBAf2q9VlVjMmFEQay7t\n"
+    "vrcJAgIIADAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQdEi+w+XPpU7oGj1k\n"
+    "AlJrdgSBj+TuEQhlYwHGcyCCBdndNmYfmuGK6mTlBILI3un5LXHwEl8bKOFMan9d\n"
+    "dMGnDqpq4hmbUXfavzu0lHSkdpoAWgs8cXUruOY4rUzkgpD6kuYMXPbnAJiBIIjX\n"
+    "mwPf1XPV2cgks3r4N+JIY22QyMHIZQnHHuDi8FJ3/ga6Aequr7fCK78yZYOHvI4h\n"
+    "QpFKgLm5\n"
+    "-----END ENCRYPTED PRIVATE KEY-----\n";
 
 int passwordCallbackCalls = 0;
 int passwordCallbackSize = 0;
@@ -865,14 +1054,6 @@ void TestPasswordCallbackNotCalled() {
 
 void TestEncryptedRejected() {
     bool thrown = false;
-    try {
-        ReadPrivateKey(BytesOf(RsaEncryptedPem), nullptr, CountingPasswordCallback, nullptr);
-    } catch (const std::runtime_error&) {
-        thrown = true;
-    }
-    Require(thrown);
-
-    thrown = false;
     auto* key = KeyFromPkcs8Der(BodyBytes(BytesOf(RsaPkcs8Pem)));
     const void* cipher = EVP_aes_256_cbc_nid_postfix();
     Require(cipher != nullptr);
@@ -991,6 +1172,80 @@ void TestEncryptedTraditional() {
 
     RequireThrowsRead(EncryptedRecord("DES-EDE3-CFB,0011223344556677", "QUJDREVG\n"), SecretPasswordCallback, nullptr);
     RequireThrowsRead(EncryptedEc256Pems[0], nullptr, nullptr);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(plain);
+}
+
+void ExpectPkcs8Failure(const char* record, const std::vector<std::pair<int, int>>& errors,
+    std::source_location location = std::source_location::current()) {
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(record), nullptr, SecretPasswordCallback, nullptr) == nullptr, location);
+    ExpectErrorSequence(errors, location);
+}
+
+void ExpectPkcs8KeygenFailure(const char* record, std::vector<std::pair<int, int>> errors,
+    std::source_location location = std::source_location::current()) {
+    errors.insert(errors.end(), {{EvpLibrary, EvpKeygenFailure}, {Pkcs12Library, Pkcs12AlgorCipherInitError},
+                                    {Pkcs12Library, Pkcs12PbeCryptError}, {PemLibrary, PemAsn1Lib}});
+    ExpectPkcs8Failure(record, errors, location);
+}
+
+void TestEncryptedPkcs8() {
+    auto* plain = ReadPrivateKey(BytesOf(Ec256TraditionalPem), nullptr, nullptr, nullptr);
+    Require(plain != nullptr);
+    const auto* plainEc = static_cast<const EcKey*>(plain->key);
+    char secret[] = "secret";
+    for (const char* record : {Pkcs8Aes128Sha1Pem, Pkcs8Aes192Sha512Pem, Pkcs8Aes256Sha256Pem, Pkcs8Aes256Sha224Pem,
+             Pkcs8DesEde3Sha384Pem, Pkcs8Aes128Md5Pem, Pkcs8KeyLengthPem}) {
+        passwordCallbackCalls = 0;
+        ERR_clear_error_nid_postfix();
+        LibreSsl3EvpPkey* slot = nullptr;
+        auto* key = ReadPrivateKey(BytesOf(record), &slot, SecretPasswordCallback, nullptr);
+        Require(key != nullptr && slot == key && passwordCallbackCalls == 1 && passwordCallbackSize == 1024 &&
+            passwordCallbackFlag == 0);
+        CompareEc(static_cast<const EcKey*>(key->key), plainEc, 415, true);
+        ExpectEmptyQueue();
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+        key = ReadPrivateKey(BytesOf(record), nullptr, nullptr, secret);
+        Require(key != nullptr);
+        CompareEc(static_cast<const EcKey*>(key->key), plainEc, 415, true);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    }
+
+    char wrong[] = "wrong";
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(Pkcs8Aes256Sha256Pem), nullptr, nullptr, wrong) == nullptr);
+    ExpectErrorSequence({{EvpLibrary, EvpBadDecrypt}, {Pkcs12Library, Pkcs12CipherFinalError}, {Pkcs12Library, Pkcs12PbeCryptError},
+        {PemLibrary, PemAsn1Lib}});
+    ExpectPkcs8Failure(Pkcs8TruncatedPem, {{EvpLibrary, EvpWrongFinalBlockLength}, {Pkcs12Library, Pkcs12CipherFinalError},
+                                              {Pkcs12Library, Pkcs12PbeCryptError}, {PemLibrary, PemAsn1Lib}});
+    ExpectPkcs8Failure(Pkcs8UnknownPbePem, {{EvpLibrary, EvpUnknownPbeAlgorithm}, {Pkcs12Library, Pkcs12AlgorCipherInitError},
+                                               {Pkcs12Library, Pkcs12PbeCryptError}, {PemLibrary, PemAsn1Lib}});
+    ExpectPkcs8KeygenFailure(Pkcs8WrongKeyLengthPem, {{EvpLibrary, EvpUnsupportedKeylength}});
+    ExpectPkcs8KeygenFailure(Pkcs8UnknownPrfPem, {{EvpLibrary, EvpUnsupportedPrf}});
+    ExpectPkcs8KeygenFailure(Pkcs8ZeroIterationsPem, {{EvpLibrary, EvpUnsupportedNumberOfRounds}});
+    ExpectPkcs8KeygenFailure(Pkcs8ShortIvPem, {{EvpLibrary, EvpCipherParameterError}});
+    ExpectPkcs8KeygenFailure(Pkcs8NullIvPem, {{Asn1Library, Asn1DataIsWrong}, {EvpLibrary, EvpCipherParameterError}});
+    ExpectPkcs8KeygenFailure(Pkcs8UnknownKdfPem, {{EvpLibrary, EvpUnsupportedKeyDerivationFunction}});
+    ExpectPkcs8KeygenFailure(Pkcs8NullParametersPem, {{EvpLibrary, EvpDecodeError}});
+    ExpectPkcs8KeygenFailure(Pkcs8OtherSaltPem, {{EvpLibrary, EvpUnsupportedSaltType}});
+
+    passwordCallbackCalls = 0;
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf(Pkcs8Aes256Sha256Pem), nullptr, EmptyPasswordCallback, nullptr) == nullptr);
+    Require(passwordCallbackCalls == 1);
+    ExpectErrorSequence({{PemLibrary, PemBadPasswordRead}});
+
+    passwordCallbackCalls = 0;
+    ERR_clear_error_nid_postfix();
+    Require(ReadPrivateKey(BytesOf("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAgEB\n-----END ENCRYPTED PRIVATE KEY-----\n"), nullptr,
+                SecretPasswordCallback, nullptr) == nullptr);
+    Require(passwordCallbackCalls == 0);
+    std::uint64_t last = 0;
+    for (std::uint64_t code = ERR_get_error_nid_postfix(); code != 0; code = ERR_get_error_nid_postfix()) last = code;
+    Require(((last >> 24) & 0xff) == static_cast<std::uint64_t>(PemLibrary) && (last & 0xfff) == static_cast<std::uint64_t>(PemAsn1Lib));
+
+    RequireThrowsRead(Pkcs8Pkcs12TripleDesPem, SecretPasswordCallback, nullptr);
+    RequireThrowsRead(Pkcs8Aes256Sha256Pem, nullptr, nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(plain);
 }
 
@@ -1605,15 +1860,11 @@ void TestRsaPrivateFile() {
         GuestPemFileFixture file(RsaEncryptedPem);
         LibreSsl3Rsa* slot = preserved;
         int callbackCount = 0;
-        bool threw = false;
-        try {
-            PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
-                file.Get(), &slot, CountingRsaFilePasswordCallback, &callbackCount);
-        } catch (const std::runtime_error&) {
-            threw = true;
-        }
-        Require(threw);
-        Require(callbackCount == 0);
+        Require(PEM_read_RSAPrivateKey_nid_disambig1_nid_postfix(
+                    file.Get(), &slot, CountingRsaFilePasswordCallback, &callbackCount) == nullptr);
+        Require(callbackCount == 1);
+        ExpectErrorCode(PemLibrary, PemBadPasswordRead);
+        ExpectEmptyQueue();
         Require(slot == preserved);
         Require(preserved->references == 2);
         file.CloseAndVerify();
@@ -1992,6 +2243,7 @@ int main() {
     TestPasswordCallbackNotCalled();
     TestEncryptedRejected();
     TestEncryptedTraditional();
+    TestEncryptedPkcs8();
     TestHeaders();
     TestLabels();
     TestCorruptTraditionalEc();
