@@ -16165,6 +16165,11 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         GraphicsPipelineRecipe decoded;
         Require(DecodeGraphicsPipelineRecipe(bytes, decoded), "the recipe does not decode");
         Require(EncodeGraphicsPipelineRecipe(decoded) == bytes, "the recipe does not round-trip byte for byte");
+        auto invalidStageBytes = bytes;
+        const auto invalidStage = std::numeric_limits<std::uint32_t>::max();
+        std::memcpy(invalidStageBytes.data() + sizeof(std::uint32_t) + sizeof(std::uint64_t), &invalidStage, sizeof(invalidStage));
+        GraphicsPipelineRecipe invalidStageRecipe;
+        Require(!DecodeGraphicsPipelineRecipe(invalidStageBytes, invalidStageRecipe), "the recipe accepted an unknown shader stage");
         for (auto mode : {RasterDepthClamp::WithoutClip, RasterDepthClamp::WithClip}) {
             auto clampState = state;
             clampState.depthClamp = mode;

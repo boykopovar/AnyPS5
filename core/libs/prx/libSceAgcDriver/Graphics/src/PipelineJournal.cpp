@@ -62,6 +62,21 @@ constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
 constexpr std::uint64_t RecordAlignment = 8u;
 
+bool validShaderStage(ShaderRecompiler::ShaderStage stage) {
+    switch (stage) {
+    case ShaderRecompiler::ShaderStage::Compute:
+    case ShaderRecompiler::ShaderStage::Vertex:
+    case ShaderRecompiler::ShaderStage::TessellationControl:
+    case ShaderRecompiler::ShaderStage::TessellationEvaluation:
+    case ShaderRecompiler::ShaderStage::Geometry:
+    case ShaderRecompiler::ShaderStage::Fragment:
+    case ShaderRecompiler::ShaderStage::Local:
+    case ShaderRecompiler::ShaderStage::Mesh:
+        return true;
+    }
+    return false;
+}
+
 struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
@@ -361,6 +376,7 @@ bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
     for (std::uint64_t index = 0; index < stages; ++index) {
         GraphicsPipelineRecipe::Stage stage{};
         stage.stage = static_cast<ShaderRecompiler::ShaderStage>(reader.U32());
+        if (!validShaderStage(stage.stage)) return false;
         stage.identity.low = reader.U64();
         stage.identity.high = reader.U64();
         stage.pushConstantOffset = reader.U32();
