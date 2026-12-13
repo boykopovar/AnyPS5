@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/WorkerSampler.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
@@ -555,6 +556,11 @@ void Driver::ReportFailure(std::exception_ptr error) {
         if (first) PrintFailure(error);
     }
     changed.notify_all();
+    if (first) FrameRecorder::ReportCaptureFailure(error);
+}
+
+bool Driver::Failed() const {
+    return failed.load(std::memory_order_acquire);
 }
 
 void Driver::rethrowFailure() const {
