@@ -26,20 +26,26 @@ def analyze_lifetimes(events, resources=(), start=0, end=None):
     current = Counter()
     before = Counter()
     samples = defaultdict(list)
+    rising_groups = set()
 
     def change(group, amount, line):
         current[group] += amount
         if line <= start:
             before[group] += amount
-        peak[group] = max(peak[group], current[group])
-        if line > start:
-            samples[group].append((line, current[group]))
+            peak[group] = current[group]
+        else:
+            peak[group] = max(peak[group], current[group])
+            if not samples[group]:
+                rising_groups.add(group)
+            elif current[group] <= samples[group][-1]:
+                rising_groups.discard(group)
+            samples[group] = (samples[group] + [current[group]])[-3:]
 
     for event in events:
         if end is not None and event.line > end:
             break
         op = event.operation
-        if not event.size or not op.startswith(("map ", "unmap", "remap ")):
+        if not event.size or (op != "reserve" and not op.startswith(("map ", "unmap", "remap "))):
             continue
         lo, hi = event.address, event.address + event.size
         kept = []
@@ -48,7 +54,7 @@ def analyze_lifetimes(events, resources=(), start=0, end=None):
             if b <= lo or a >= hi:
                 kept.append((a, b, site, born))
                 continue
-            if op.startswith("map "):
+            if op.startswith("map ") and site != "reserve":
                 warnings.append(dict(line=event.line, issue="overlapping map", previous=born))
             covered += min(b, hi) - max(a, lo)
             if a < lo:
@@ -107,7 +113,7 @@ def analyze_lifetimes(events, resources=(), start=0, end=None):
     results = {}
     for group in counts:
         history = samples[group]
-        rising = len(history) >= 3 and all(x[1] < y[1] for x, y in zip(history, history[1:]))
+        rising = len(history) >= 3 and group in rising_groups
         results[group] = dict(counts[group], start_bytes=before[group], end_bytes=current[group],
                               delta_bytes=current[group] - before[group], peak_bytes=peak[group],
                               sustained_growth=rising and current[group] > before[group],

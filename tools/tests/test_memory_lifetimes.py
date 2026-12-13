@@ -11,6 +11,18 @@ class LifetimeTests(unittest.TestCase):
     def trace(self, *lines):
         return subject.iter_events("[memory] " + line for line in lines)
 
+    def test_interval(self):
+        trace = self.trace("map anon 0x0+0x100", "unmap 0x10+0xf0", "unmap 0x0+0x10")
+        group = subject.analyze_lifetimes(trace, start=2, end=3)["groups"]["guest"]
+        self.assertEqual((group["peak_bytes"], group["end_bytes"]), (16, 0))
+
+    def test_reservation(self):
+        trace = self.trace("reserve 0x0+0x100", "map anon 0x10+0x10", "unmap 0x0+0x100")
+        result = subject.analyze_lifetimes(trace)
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual(result["groups"]["guest"]["peak_bytes"], 256)
+        self.assertEqual(result["groups"]["guest"]["end_bytes"], 0)
+
     def test_split(self):
         result = subject.analyze_lifetimes(self.trace("map anon 0x0+0x100", "unmap 0x10+0x20",
                                                      "unmap 0x10+0x20"), start=1)
