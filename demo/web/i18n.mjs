@@ -126,6 +126,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Cannot load release information ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json is generated during the site build, so it is missing when serving demo/web directly.",
         "invalidReleaseInfo": "Invalid release information",
+        "retryRelease": "Retry loading release information",
         "cannotReachReleaseInfo": "Cannot reach the release information: check the connection and reload the page.",
         "folderUnsupported": "Folder selection is unavailable in this browser. Choose a ZIP instead.",
 
@@ -315,6 +316,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "No se puede cargar la información de la versión ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json se genera durante la compilación del sitio, por lo que falta al servir demo/web directamente.",
         "invalidReleaseInfo": "Información de la versión no válida",
+        "retryRelease": "Volver a cargar los datos de la versión",
         "cannotReachReleaseInfo": "No se puede acceder a la información de la versión: comprueba la conexión y recarga la página.",
         "folderUnsupported": "La selección de carpetas no está disponible en este navegador. Elige un ZIP en su lugar.",
 
@@ -504,6 +506,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Release-Informationen können nicht geladen werden ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json wird während des Site-Builds erzeugt und fehlt deshalb, wenn demo/web direkt bereitgestellt wird.",
         "invalidReleaseInfo": "Ungültige Release-Informationen",
+        "retryRelease": "Versionsinformationen erneut laden",
         "cannotReachReleaseInfo": "Release-Informationen nicht erreichbar: Verbindung prüfen und Seite neu laden.",
         "folderUnsupported": "Ordnerauswahl ist in diesem Browser nicht verfügbar. Wähle stattdessen ein ZIP.",
 
@@ -692,6 +695,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "تعذّر تحميل معلومات الإصدار ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " يُنشأ release.json عند بناء الموقع؛ لذلك لا يتوفر عند تقديم demo/web مباشرة.",
         "invalidReleaseInfo": "معلومات الإصدار غير صالحة",
+        "retryRelease": "إعادة تحميل معلومات الإصدار",
         "cannotReachReleaseInfo": "تعذّر الوصول إلى معلومات الإصدار: تحقق من الاتصال وأعد تحميل الصفحة.",
         "folderUnsupported": "اختيار المجلدات غير متاح في هذا المتصفح. اختر ملف ZIP بدلًا منه.",
 
@@ -882,6 +886,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Impossible de charger les informations de version ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json est généré lors de la génération du site ; il est donc absent quand demo/web est servi directement.",
         "invalidReleaseInfo": "Informations de version invalides",
+        "retryRelease": "Réessayer de charger la version",
         "cannotReachReleaseInfo": "Impossible d’accéder aux informations de version : vérifiez la connexion et rechargez la page.",
         "folderUnsupported": "La sélection de dossier n’est pas disponible dans ce navigateur. Choisissez plutôt un ZIP.",
 
@@ -1071,6 +1076,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Não foi possível carregar as informações da versão ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " O release.json é gerado durante o build do site, por isso não existe quando demo/web é servido diretamente.",
         "invalidReleaseInfo": "Informações da versão inválidas",
+        "retryRelease": "Recarregar dados da versão",
         "cannotReachReleaseInfo": "Não foi possível acessar as informações da versão: verifique a conexão e recarregue a página.",
         "folderUnsupported": "A seleção de pastas não está disponível neste navegador. Escolha um ZIP.",
 
@@ -1258,6 +1264,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Не удалось загрузить информацию о релизе ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json создаётся при сборке сайта, поэтому его нет при прямой раздаче demo/web.",
         "invalidReleaseInfo": "Некорректная информация о релизе",
+        "retryRelease": "Загрузить данные версии ещё раз",
         "cannotReachReleaseInfo": "Не удалось получить информацию о релизе: проверьте соединение и перезагрузите страницу.",
         "folderUnsupported": "Выбор папки недоступен в этом браузере. Выберите ZIP.",
         "unsafeZipPath": "Небезопасный путь в ZIP: {name}",
@@ -1440,6 +1447,7 @@ export const messages = {
         "cannotLoadReleaseInfo": "Sürüm bilgileri yüklenemiyor ({status}).{hint}",
         "cannotLoadReleaseInfoHint": " release.json site derlemesi sırasında oluşturulur, bu nedenle demo/web doğrudan sunulduğunda eksiktir.",
         "invalidReleaseInfo": "Geçersiz sürüm bilgisi",
+        "retryRelease": "Sürüm bilgilerini yeniden yükle",
         "cannotReachReleaseInfo": "Sürüm bilgilerine ulaşılamıyor: bağlantıyı kontrol edin ve sayfayı yenileyin.",
         "folderUnsupported": "Bu tarayıcıda klasör seçimi kullanılamıyor. Bunun yerine bir ZIP seçin.",
         "unsafeZipPath": "Güvenli olmayan ZIP yolu: {name}",
