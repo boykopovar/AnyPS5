@@ -2192,7 +2192,7 @@ void runDeferredBuilds() {
         try {
             std::uint64_t spirvBytes = 0;
             for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
-            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            const CompileMemory::Background admission(PipelineCompileMemory(job->context.compileMemory), spirvBytes);
             failed = !admission.Admitted();
             if (!failed) {
                 const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};

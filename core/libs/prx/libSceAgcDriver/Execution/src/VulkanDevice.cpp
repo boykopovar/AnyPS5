@@ -5853,6 +5853,15 @@ bool VulkanDevice::QueueGraphicsLibrariesAhead(std::span<const Graphics::Compile
     return true;
 }
 
+bool VulkanDevice::PrebuildGraphicsLibrariesAhead(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders) {
+    std::uint64_t spirvBytes = 0;
+    for (const auto& shader : shaders) {
+        if (shader.program != nullptr) spirvBytes += shader.program->spirv.size() * sizeof(std::uint32_t);
+    }
+    const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+    return admission.Admitted() && PrebuildGraphicsLibraries(stages, shaders);
+}
+
 bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderStages& stages, std::span<const Graphics::CompiledShader> shaders, bool queued) {
     if (Graphics::DefersPipelineBuild(shaders)) return false;
     const auto key = GraphicsLibrariesKey(shaders);
