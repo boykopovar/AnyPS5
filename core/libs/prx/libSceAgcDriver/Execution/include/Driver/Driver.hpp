@@ -82,6 +82,7 @@ public:
     void SubmitFlip(const FlipInfo& info);
     void SuspendPoint();
     void WaitDeviceIdle();
+    bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout, bool allowGraphicsLabelWait);
     void ResetReplayQueueState();
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
