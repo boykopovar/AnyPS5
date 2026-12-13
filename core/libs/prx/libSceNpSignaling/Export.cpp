@@ -73,6 +73,12 @@ bool ReadNpId(const void* npId, SignalingNpId& copy) {
     return copied && ValidNpId(copy);
 }
 
+bool SameNpId(const SignalingNpId& lhs, const SignalingNpId& rhs) {
+    return std::strncmp(lhs.handle, rhs.handle, sizeof(lhs.handle)) == 0 &&
+           std::memcmp(lhs.opt, rhs.opt, sizeof(lhs.opt)) == 0 &&
+           std::memcmp(lhs.reserved, rhs.reserved, sizeof(lhs.reserved)) == 0;
+}
+
 int AllocateContextId() {
     int candidate = lastContextId == MAX_CONTEXT_ID ? 1 : lastContextId + 1;
     for (int tried = 0; tried < MAX_CONTEXT_ID; ++tried) {
@@ -106,7 +112,7 @@ int APS5_VABI sceNpSignalingActivateConnection(int ctxId, const void* peerNpId, 
     if (!ReadNpId(peerNpId, peer)) return SCE_NP_SIGNALING_ERROR_INVALID_ARGUMENT;
     const Context* context = FindContext(ctxId);
     if (!context) return SCE_NP_SIGNALING_ERROR_CTX_NOT_FOUND;
-    if (std::memcmp(&context->owner, &peer, sizeof(peer)) == 0) return SCE_NP_SIGNALING_ERROR_OWN_NP_ID;
+    if (SameNpId(context->owner, peer)) return SCE_NP_SIGNALING_ERROR_OWN_NP_ID;
     return SCE_NP_ERROR_SIGNED_OUT;
 }
 

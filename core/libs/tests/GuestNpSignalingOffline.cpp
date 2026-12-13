@@ -177,6 +177,18 @@ int main() {
     Require(sceNpSignalingActivateConnection(99, &tooShort, &connection) == InvalidArgument, "sceNpSignalingActivateConnection", "an invalid peer was not refused before the context");
     Require(sceNpSignalingActivateConnection(99, &peer, &connection) == CtxNotFound, "sceNpSignalingActivateConnection", "an unknown context was taken");
     Require(sceNpSignalingActivateConnection(context, &owner, &connection) == OwnNpId, "sceNpSignalingActivateConnection", "the context's own SignalingNpId did not return OWN_NP_ID");
+    SignalingNpId ownerWithPadding = owner;
+    ownerWithPadding.handle[15] = 'Z';
+    ownerWithPadding.dummy[0] = 1;
+    ownerWithPadding.dummy[1] = 2;
+    ownerWithPadding.dummy[2] = 3;
+    Require(sceNpSignalingActivateConnection(context, &ownerWithPadding, &connection) == OwnNpId, "sceNpSignalingActivateConnection", "own SignalingNpId with non-zero padding or post-NUL handle bytes did not return OWN_NP_ID");
+    SignalingNpId ownerDifferentOpt = owner;
+    ownerDifferentOpt.opt[0] = 1;
+    Require(sceNpSignalingActivateConnection(context, &ownerDifferentOpt, &connection) == SignedOut, "sceNpSignalingActivateConnection", "a SignalingNpId differing in opt returned OWN_NP_ID");
+    SignalingNpId ownerDifferentReserved = owner;
+    ownerDifferentReserved.reserved[0] = 1;
+    Require(sceNpSignalingActivateConnection(context, &ownerDifferentReserved, &connection) == SignedOut, "sceNpSignalingActivateConnection", "a SignalingNpId differing in reserved returned OWN_NP_ID");
     Require(sceNpSignalingActivateConnection(context, &peer, &connection) == SignedOut, "sceNpSignalingActivateConnection", "a valid peer did not return SIGNED_OUT");
     Require(connection == -7, "sceNpSignalingActivateConnection", "a connection id was written");
 
