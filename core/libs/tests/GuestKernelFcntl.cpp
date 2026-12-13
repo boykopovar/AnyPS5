@@ -542,6 +542,58 @@ static void RecordLocksBelongToTheProcess() {
     std::remove("kernel_fcntl_locks.bin");
 }
 
+static void DeviceRecordLocksFollowTheVnodePath() {
+    for (const char* path : {"/dev/random", "/dev/urandom"}) {
+        const int random = sceKernelOpen(path, ReadOnly, 0);
+        Require(random >= 0);
+        GuestLock read{0, 0, 0, ReadLock, FromStart, 0};
+        Require(fcntl_nid_postfix(random, SetLock, &read) == 0);
+        Require(fcntl_nid_postfix(random, SetLockWait, &read) == 0);
+        GuestLock write{0, 0, 0, WriteLock, FromStart, 0};
+        RequireFailure(fcntl_nid_postfix(random, SetLock, &write), GuestEbadf);
+        Require(sceKernelFcntl(random, SetLock, &write) == SceEbadf);
+        GuestLock unlock{0, 0, 0, Unlock, FromStart, 0};
+        Require(fcntl_nid_postfix(random, SetLock, &unlock) == 0);
+        Require(NoConflict(random, {0, 0, 0, WriteLock, FromStart, 7}));
+        GuestLock end{-1, 0, 0, ReadLock, FromEnd, 0};
+        RequireFailure(fcntl_nid_postfix(random, SetLock, &end), GuestEinval);
+        GuestLock endZero{0, 5, 0, ReadLock, FromEnd, 0};
+        Require(fcntl_nid_postfix(random, SetLock, &endZero) == 0);
+        GuestLock badType{0, 0, 0, 7, FromStart, 0};
+        RequireFailure(fcntl_nid_postfix(random, SetLock, &badType), GuestEinval);
+        RequireFailure(fcntl_nid_postfix(random, GetLock, &badType), GuestEinval);
+        GuestLock badCurrent{0, 0, 0, 7, FromCurrent, 0};
+        RequireFailure(fcntl_nid_postfix(random, GetLock, &badCurrent), GuestEinval);
+        GuestLock current{0, 0, 0, ReadLock, FromCurrent, 0};
+        Require(ThrowsWith([random, &current] { fcntl_nid_postfix(random, SetLock, &current); }, "fcntl: a record lock from the current offset on a random device is not implemented"));
+#ifdef _WIN32
+        GuestLock huge{std::numeric_limits<std::int64_t>::max(), 2, 0, ReadLock, FromStart, 0};
+        RequireFailure(fcntl_nid_postfix(random, SetLock, &huge), GuestEoverflow);
+#endif
+        unsigned char old[24];
+        GuestLock oldLock{0, 1, 0, ReadLock, FromStart, 0};
+        std::memcpy(old, &oldLock, sizeof(old));
+        Require(fcntl_nid_postfix(random, OldSetLock, old) == 0);
+        Require(close_nid_postfix(random) == 0);
+    }
+
+    for (const int mode : {ReadOnly, WriteOnly, ReadWrite}) {
+        const int null = sceKernelOpen("/dev/null", mode, 0);
+        Require(null >= 0);
+        GuestLock read{0, 0, 0, ReadLock, FromStart, 0};
+        GuestLock write{0, 0, 0, WriteLock, FromStart, 0};
+        if (mode == WriteOnly) RequireFailure(fcntl_nid_postfix(null, SetLock, &read), GuestEbadf);
+        else Require(fcntl_nid_postfix(null, SetLock, &read) == 0);
+        if (mode == ReadOnly) RequireFailure(fcntl_nid_postfix(null, SetLock, &write), GuestEbadf);
+        else Require(fcntl_nid_postfix(null, SetLock, &write) == 0);
+        Require(NoConflict(null, {0, 0, 0, WriteLock, FromStart, 0}));
+        GuestLock end{-1, 0, 0, ReadLock, FromEnd, 0};
+        RequireFailure(fcntl_nid_postfix(null, GetLock, &end), GuestEinval);
+        Require(NoConflict(null, {0, 0, 0, ReadLock, FromEnd, 0}));
+        Require(close_nid_postfix(null) == 0);
+    }
+}
+
 static void PipeFlagsRoundTrip() {
     int pipe[2];
     Require(pipe_nid_postfix(pipe) == 0);
@@ -791,6 +843,30 @@ static void PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
     Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
 }
 
+static void HostPipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall() {
+    constexpr int GetOwnerCommand = 5;
+    constexpr int SetOwnerCommand = 6;
+    constexpr std::uint64_t GetOwnerRequest = 0x4004667b;
+    int host[2];
+#ifdef _WIN32
+    Require(::_pipe(host, 4096, _O_BINARY) == 0);
+#else
+    Require(::pipe(host) == 0);
+#endif
+    const int copy = dup_nid_postfix(host[0]);
+    const int second = dup_nid_postfix(host[0]);
+    Require(copy > 2 && second > 2);
+    Require(fcntl_nid_postfix(copy, SetOwnerCommand, 4242) == 0);
+    Require(fcntl_nid_postfix(second, GetOwnerCommand) == 4242);
+    Require(fcntl_nid_postfix(host[0], GetOwnerCommand) == 4242);
+    int owner = -1;
+    Require(ioctl_nid_postfix(second, GetOwnerRequest, &owner) == 0 && owner == 4242);
+    Require(fcntl_nid_postfix(host[0], SetOwnerCommand, 77) == 0);
+    Require(fcntl_nid_postfix(copy, GetOwnerCommand) == 77 && fcntl_nid_postfix(second, GetOwnerCommand) == 77);
+    Require(close_nid_postfix(copy) == 0 && close_nid_postfix(second) == 0);
+    Require(close_nid_postfix(host[0]) == 0 && close_nid_postfix(host[1]) == 0);
+}
+
 static void RequireNoDeviceType(int device) {
     for (const auto call : {ioctl_nid_postfix, _ioctl_nid_postfix}) {
         int type = 0x5a5a5a5a;
@@ -822,12 +898,14 @@ int main() {
     LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
     FileFlagsRoundTrip();
     RecordLocksBelongToTheProcess();
+    DeviceRecordLocksFollowTheVnodePath();
     PipeFlagsRoundTrip();
     PipeOwnerRoundTrips();
     RandomDeviceOwnerFailsWithEnotty();
     FileAndDirectoryOwnerFailsWithEnotty();
     PipeOwnerIoctlSharesTheFcntlOwner();
     PipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
+    HostPipeOwnerIsSharedByDuplicatesMadeBeforeTheFirstCall();
     AsyncRequestSetsTheStatusFlag();
 #ifndef _WIN32
     HostSocketFlags();

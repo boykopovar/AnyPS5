@@ -1,6 +1,16 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <array>
 #include <cstdint>
@@ -9,6 +19,8 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace {
 
@@ -80,6 +92,96 @@ void TestLargeHeapUri() {
     Require(frees == before + 1 && lastFreed == raw);
 }
 
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("faults on") != std::string_view::npos, location);
+        return;
+    }
+    Require(false, location);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void Construct(WebRtcRtpExtension* extension, std::string_view uri, std::int32_t id) {
+    _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(extension, uri.data(), uri.size(), id);
+}
+
+void RequireConstructed(std::string_view uri, std::int32_t id, std::size_t capacity, std::source_location location = std::source_location::current()) {
+    WebRtcRtpExtension extension;
+    std::memset(&extension, 0xA5, sizeof(extension));
+    Construct(&extension, uri, id);
+    Require(extension.uri.size == uri.size() && extension.uri.capacity == capacity && extension.id == id && !extension.encrypt, location);
+    const char* data = WebRtcGuestStringData(extension.uri);
+    Require(std::memcmp(data, uri.data(), uri.size()) == 0 && data[uri.size()] == '\0', location);
+    void* expectedFree = capacity + 1 >= 0x1000 ? static_cast<void**>(static_cast<void*>(extension.uri.pointer))[-1] : static_cast<void*>(extension.uri.pointer);
+    const int before = frees;
+    _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(&extension);
+    Require(frees == before + (capacity > 15 ? 1 : 0), location);
+    if (capacity > 15)
+        Require(lastFreed == expectedFree, location);
+}
+
+void TestStringViewConstructor() {
+    RequireConstructed("urn:ietf:params:rtp-hdrext:toffset", 2, 47);
+    RequireConstructed("urn:3gpp:video", 14, 15);
+    RequireConstructed("fifteen-chars-x", 1, 15);
+    RequireConstructed("sixteen-chars-xy", -3, 31);
+    RequireConstructed(std::string_view("a\0b", 3), 255, 15);
+    RequireConstructed({}, 0, 15);
+    const std::string large(4095, 'u');
+    RequireConstructed(large, 7, 4095);
+    const std::string larger(5000, 'v');
+    RequireConstructed(larger, 8, 5007);
+
+    GuardedPages pages;
+    WebRtcRtpExtension extension;
+    std::memset(&extension, 0xA5, sizeof(extension));
+    const int before = frees;
+    RequireFault([&] { _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(&extension, reinterpret_cast<const char*>(pages.Guard()) - 20, 40, 1); });
+    RequireFault([&] { _ZN6webrtc12RtpExtensionC1ENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(&extension, nullptr, 1, 1); });
+    Require(frees == before + 1 && extension.id == static_cast<std::int32_t>(0xA5A5A5A5u));
+    RequireFault([&] { Construct(reinterpret_cast<WebRtcRtpExtension*>(pages.ReadOnly()), "urn:x", 1); });
+    RequireFault([&] { Construct(nullptr, "urn:x", 1); });
+}
+
 void TestNullExtensionThrows() {
     try {
         _ZN6webrtc12RtpExtensionD1Ev_nid_postfix(nullptr);
@@ -102,5 +204,6 @@ int main() {
     TestHeapUri();
     TestLargeHeapUri();
     TestNullExtensionThrows();
+    TestStringViewConstructor();
     return 0;
 }

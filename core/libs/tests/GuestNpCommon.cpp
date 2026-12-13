@@ -10,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <initializer_list>
 #ifdef _WIN32
 #include <windows.h>
@@ -596,6 +598,172 @@ static int testJws() {
     return ok ? 0 : 1;
 }
 
+struct JsonRecord {
+    std::int32_t event;
+    std::uint32_t depth;
+    std::string key;
+    std::uint32_t valueType;
+    std::string value;
+};
+
+struct JsonCapture {
+    std::vector<JsonRecord> records;
+};
+
+static int APS5_VABI recordJsonEvent(void*, std::int32_t event, std::uint32_t depth, std::int32_t,
+    const char* key, const void* value, std::int32_t, void* user) {
+    auto* capture = static_cast<JsonCapture*>(user);
+    JsonRecord entry{event, depth, key != nullptr ? key : "", 0, ""};
+    if (event == 6 && value != nullptr) {
+        std::memcpy(&entry.valueType, value, sizeof(entry.valueType));
+        if (entry.valueType == 4 || entry.valueType == 3) {
+            entry.value = static_cast<const char*>(value) + sizeof(entry.valueType);
+        }
+    }
+    capture->records.push_back(entry);
+    return 0;
+}
+
+static int APS5_VABI recordJsonExEvent(void*, std::int32_t event, std::uint32_t depth, std::int32_t,
+    const char* key, const void* value, std::int32_t, std::uint32_t, void* user) {
+    auto* capture = static_cast<JsonCapture*>(user);
+    JsonRecord entry{event, depth, key != nullptr ? key : "", 0, ""};
+    if (event == 6 && value != nullptr) {
+        struct ExValue {
+            std::uint32_t type;
+            const char* text;
+            std::uint32_t last;
+        };
+        const auto* ex = static_cast<const ExValue*>(value);
+        entry.valueType = ex->type;
+        if (ex->text != nullptr) entry.value = ex->text;
+    }
+    capture->records.push_back(entry);
+    return 0;
+}
+
+static bool runSplitJson(const NpJsonRuleSet* rules, std::initializer_list<const char*> chunks, JsonCapture& capture) {
+    capture.records.clear();
+    alignas(8) std::array<std::uint8_t, 0x760> context{};
+    if (sceNpJsonParseInit(context.data(), rules, recordJsonEvent, &capture) != 0) return false;
+    for (const char* chunk : chunks) {
+        if (sceNpJsonParse(context.data(), chunk, static_cast<int>(std::strlen(chunk))) != 0) return false;
+    }
+    return true;
+}
+
+static bool runSplitJsonEx(const NpJsonRuleSet* rules, std::initializer_list<const char*> chunks, JsonCapture& capture) {
+    capture.records.clear();
+    alignas(8) std::array<std::uint8_t, 0x110> context{};
+    char keyBuf[128]{};
+    char valueBuf[128]{};
+    if (sceNpJsonParseExInit(context.data(), rules, keyBuf, sizeof(keyBuf), valueBuf, sizeof(valueBuf),
+            recordJsonExEvent, &capture) != 0) {
+        return false;
+    }
+    for (const char* chunk : chunks) {
+        if (sceNpJsonParseEx(context.data(), chunk, static_cast<int>(std::strlen(chunk))) != 0) return false;
+    }
+    return true;
+}
+
+static bool hasJsonValue(const JsonCapture& capture, const char* key, const char* value) {
+    for (const auto& record : capture.records) {
+        if (record.event == 6 && record.key == key && record.valueType == 4 && record.value == value) return true;
+    }
+    return false;
+}
+
+static bool hasJsonKey(const JsonCapture& capture, const char* key) {
+    for (const auto& record : capture.records) {
+        if (record.event == 5 && record.key == key) return true;
+    }
+    return false;
+}
+
+static bool hasJsonEvent(const JsonCapture& capture, std::int32_t event) {
+    for (const auto& record : capture.records) {
+        if (record.event == event) return true;
+    }
+    return false;
+}
+
+static int testJson() {
+    static constexpr NpJsonRule ROOT_RULE[] = {{1, nullptr, 1}, {0, nullptr, 0}};
+    static constexpr NpJsonRule AB_RULES[] = {{1, "a", 0}, {1, "b", 0}, {0, nullptr, 0}};
+    static constexpr NpJsonRule KEEP_RULES[] = {{1, "keep", 0}, {0, nullptr, 0}};
+    static constexpr NpJsonRule KEY_ESCAPE_RULES[] = {{1, "k\\u12", 0}, {0, nullptr, 0}};
+    static constexpr const NpJsonRule* AB_LEVELS[] = {ROOT_RULE, AB_RULES};
+    static constexpr const NpJsonRule* KEEP_LEVELS[] = {ROOT_RULE, KEEP_RULES};
+    static constexpr const NpJsonRule* KEY_ESCAPE_LEVELS[] = {ROOT_RULE, KEY_ESCAPE_RULES};
+    const NpJsonRuleSet abRuleSet{AB_LEVELS, 2};
+    const NpJsonRuleSet keepRuleSet{KEEP_LEVELS, 2};
+    const NpJsonRuleSet keyEscapeRuleSet{KEY_ESCAPE_LEVELS, 2};
+
+    JsonCapture capture;
+    bool ok = expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u12", "3\",\"b\":\"ok\"}"}, capture),
+        "split 3-digit malformed escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\\u123") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 3-digit malformed escape corrupted following members");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u12", "3\",\"b\":\"ok\"}"}, capture),
+        "split 3-digit malformed escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\\u123") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 3-digit malformed escape corrupted following members in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u1", "2\",\"b\":\"ok\"}"}, capture),
+        "split 2-digit malformed escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\\u12") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 2-digit malformed escape corrupted following members");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u1", "2\",\"b\":\"ok\"}"}, capture),
+        "split 2-digit malformed escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\\u12") && hasJsonValue(capture, "b", "ok")
+        && hasJsonEvent(capture, 2), "split 2-digit malformed escape corrupted following members in Ex");
+
+    ok &= expect(runSplitJson(&keepRuleSet, {"{\"skip\":\"\\u12", "3\",\"keep\":\"yes\"}"}, capture),
+        "split malformed escape in skipped string did not parse");
+    ok &= expect(!hasJsonKey(capture, "skip") && hasJsonValue(capture, "keep", "yes")
+        && hasJsonEvent(capture, 2), "split malformed escape in skipped string consumed following member");
+
+    ok &= expect(runSplitJsonEx(&keepRuleSet, {"{\"skip\":\"\\u12", "3\",\"keep\":\"yes\"}"}, capture),
+        "split malformed escape in skipped string did not parse in Ex");
+    ok &= expect(!hasJsonKey(capture, "skip") && hasJsonValue(capture, "keep", "yes")
+        && hasJsonEvent(capture, 2), "split malformed escape in skipped string consumed following member in Ex");
+
+    ok &= expect(runSplitJson(&keyEscapeRuleSet, {"{\"k\\u1", "2\":\"val\"}"}, capture),
+        "split malformed escape in key did not parse");
+    ok &= expect(hasJsonKey(capture, "k\\u12") && hasJsonValue(capture, "k\\u12", "val")
+        && hasJsonEvent(capture, 2), "split malformed escape in key corrupted key or value");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"k\\u1", "2\":\"val\"}"}, capture),
+        "split malformed escape in key did not parse in Ex");
+    ok &= expect(hasJsonKey(capture, "k\\u12") && hasJsonValue(capture, "k\\u12", "val")
+        && hasJsonEvent(capture, 2), "split malformed escape in key corrupted key or value in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\", "\"\\\"\"}"} , capture),
+        "valid split escaped quote pair did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "\"\"") && hasJsonEvent(capture, 2),
+        "valid split escaped quote pair decoded wrongly");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\", "\"\\\"\"}"} , capture),
+        "valid split escaped quote pair did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "\"\"") && hasJsonEvent(capture, 2),
+        "valid split escaped quote pair decoded wrongly in Ex");
+
+    ok &= expect(runSplitJson(&abRuleSet, {"{\"a\":\"\\u00", "41\"}"}, capture),
+        "valid split unicode escape did not parse");
+    ok &= expect(hasJsonValue(capture, "a", "A") && hasJsonEvent(capture, 2),
+        "valid split unicode escape decoded wrongly");
+
+    ok &= expect(runSplitJsonEx(nullptr, {"{\"a\":\"\\u00", "41\"}"}, capture),
+        "valid split unicode escape did not parse in Ex");
+    ok &= expect(hasJsonValue(capture, "a", "A") && hasJsonEvent(capture, 2),
+        "valid split unicode escape decoded wrongly in Ex");
+
+    return ok ? 0 : 1;
+}
+
 static int testXml() {
     bool ok = expect(sceNpXmlParseInit(nullptr, nullptr, nullptr, nullptr) == NP_UTIL_INVALID_ARGUMENT,
         "a null context was initialised");
@@ -609,6 +777,7 @@ static int testXml() {
     ok &= expect(cleared, "the parser state was not cleared");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x250) == &arg3, "the third argument was not stored at offset 0x250");
     ok &= expect(*reinterpret_cast<void**>(context.data() + 0x258) == &arg4, "the fourth argument was not stored at offset 0x258");
+    ok &= testJson() == 0;
     return ok ? 0 : 1;
 }
 
