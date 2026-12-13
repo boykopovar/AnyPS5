@@ -256,6 +256,7 @@ void clearCarriedShadows(VkDevice device);
 void clearPassShadows(VkDevice device);
 void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered);
 bool residentOwedOn(VkDevice device, VkBuffer buffer);
+std::vector<ShadowBdaOverlay> residentBdaOverlays(const Context& context, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::vector<std::pair<std::uint64_t, std::uint64_t>>& keys);
 struct RefreshBlock;
 static thread_local GuestBufferMemory* buildingBufferMemory = nullptr;
 static thread_local std::vector<RefreshBlock>* buildingBlocks = nullptr;
@@ -9097,7 +9098,17 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     if (addressable) StoreDepthExpandWrites(context);
     if (heapsEnd > heapsBegin) {
         const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
-        static_cast<void>(LandResidentShadows(heapsBegin, queried, ResidentLand::Access));
+        residentOverlays = false;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> overlaidKeys;
+        auto resident = addressStores || !shadowOverlayAllowed ? std::vector<ShadowBdaOverlay>{} : residentBdaOverlays(context, heapsBegin, heapsEnd, writes, overlaidKeys);
+        {
+            std::optional<ResidentJoinScope> overlaidScope;
+            if (!overlaidKeys.empty()) {
+                overlaidKeys.insert(overlaidKeys.end(), joinKeys.begin(), joinKeys.end());
+                overlaidScope.emplace(overlaidKeys);
+            }
+            static_cast<void>(LandResidentShadows(heapsBegin, queried, ResidentLand::Access));
+        }
         if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
             for (const auto* descriptorRanges : {&writes, &reads}) {
                 for (const auto& [begin, end] : *descriptorRanges) {
@@ -9113,6 +9124,15 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         } else {
             StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
         }
+        for (const auto& overlay : resident) {
+            if (std::any_of(shadowOverlays.begin(), shadowOverlays.end(), [&](const ShadowBdaOverlay& other) { return other.begin < overlay.end && overlay.begin < other.end; })) {
+                static_cast<void>(LandResidentShadows(overlay.begin, static_cast<std::size_t>(overlay.end - overlay.begin), ResidentLand::Access));
+                continue;
+            }
+            shadowOverlays.push_back(overlay);
+            residentOverlays = true;
+        }
+        if (residentOverlays) std::sort(shadowOverlays.begin(), shadowOverlays.end(), [](const ShadowBdaOverlay& a, const ShadowBdaOverlay& b) { return a.begin < b.begin; });
     }
     joinScope.reset();
     landUnjoinedResidents(joinKeys);
@@ -9791,6 +9811,35 @@ bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder,
     return true;
 }
 
+std::vector<ShadowBdaOverlay> residentBdaOverlays(const Context& context, std::uint64_t begin, std::uint64_t end, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::vector<std::pair<std::uint64_t, std::uint64_t>>& keys) {
+    std::vector<ShadowBdaOverlay> overlays;
+    auto* recorder = Recorder::Active();
+    if (recorder == nullptr || !context.bufferDeviceAddress || !RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging)) return overlays;
+    auto owed = owedResidents(begin, end, false);
+    std::sort(owed.begin(), owed.end(), [](const auto& left, const auto& right) { return left->begin < right->begin; });
+    std::uint64_t covered = 0;
+    for (const auto& shadow : owed) {
+        if (shadow->begin < begin || shadow->end > end || shadow->begin < covered) continue;
+        if (shadow->device != context.device || shadow->recorderId != recorder->Id() || shadow->buffer == nullptr || !shadow->buffer->HasDeviceAddress() || shadow->copySourceAddress == 0) continue;
+        if (std::any_of(written.begin(), written.end(), [&](const auto& range) { return range.first < shadow->end && shadow->begin < range.second; })) continue;
+        const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
+        if (AnyShadowedOverlaps(shadow->begin, bytes) || StorageTexture::AnyPendingOverlaps(std::array<std::pair<std::uint64_t, std::uint64_t>, 1>{{{shadow->begin, shadow->end}}})) continue;
+        if (shadow->importSerial == 0 || HostImportSerial(context, shadow->begin, bytes, false) != shadow->importSerial) continue;
+        static_cast<void>(GuestMemory::CollectWrites(shadow->begin, bytes));
+        if (!GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->generation)) continue;
+        {
+            std::lock_guard lock(Passes().mutex);
+            if (!shadow->counted || !shadow->published || shadow->reach.size() != 1 || shadow->reach.front() != std::pair{shadow->begin, shadow->end}) continue;
+        }
+        recorder->Keep(shadow->buffer);
+        noteReadOverViews(*recorder, guestTopology(shadow->begin, shadow->end), shadow->begin, shadow->end);
+        overlays.push_back({shadow->begin, shadow->end, shadow->buffer->DeviceAddress(), shadow->copySourceBase, shadow->copySourceAddress, 0, nullptr, nullptr});
+        keys.emplace_back(shadow->begin, shadow->end);
+        covered = shadow->end;
+    }
+    return overlays;
+}
+
 bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cause, bool wait = false) {
     if (residentOwed.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return false;
     auto owed = owedResidents(address, end, cause == ResidentLand::Access);
@@ -10177,9 +10226,9 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> GuestBufferMemory::StagedJo
 }
 
 std::shared_ptr<Buffer> GuestBufferMemory::regionShadow(Region& region, bool addressable) const {
-    const auto usage = gpuCopyUsage(context, addressable);
     region.sharedEligible = !region.residentOnly && !addressable;
     region.sharedShadow = region.sharedEligible && sharedStagingOn();
+    const auto usage = gpuCopyUsage(context, addressable) | (region.sharedShadow && context.bufferDeviceAddress && RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging) ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
     if (region.sharedShadow) return sharedStagingBuffer(context, region.begin, region.end, usage);
     if (region.residentOnly && !residentSnapshot(region)) {
         residentRefuse(region.begin, region.end);
@@ -11611,6 +11660,7 @@ void GuestBufferMemory::WriteBack() {
     storePageEntries.clear();
     for (auto& ov : shadowOverlays) ov.pin.reset();
     shadowOverlays.clear();
+    residentOverlays = false;
 }
 
 std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {
