@@ -384,11 +384,17 @@ void testRegisterListRuns() {
             }
         }
     }
-    const std::vector<ShaderRegister> invalid{{0x10u, 1}, {0x11u, 2}, {0x10000u, 3}};
-    for (const auto writer : {sceAgcCbSetShRegistersDirect, sceAgcCbSetUcRegistersDirect}) {
+    const std::array<ShaderRegister, 3> wide{{{0x1f18110au, 1u}, {0x18110a03u, 2u}, {0x10000u, 3u}}};
+    const std::array wideWriters{sceAgcCbSetShRegistersDirect, sceAgcCbSetUcRegistersDirect};
+    const std::array wideOpcodes{0x7600u, 0x7900u};
+    for (std::size_t i = 0; i < wideWriters.size(); ++i) {
         std::array<std::uint32_t, 16> words{};
         CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
-        expectFailure([&] { writer(&buffer, invalid.data(), 3); });
+        const auto wideHeader = 0xc0010000u | wideOpcodes[i];
+        const std::array<std::uint32_t, 9> wideExpected{wideHeader, 0x110au, 1u, wideHeader, 0x0a03u, 2u, wideHeader, 0u, 3u};
+        auto* packet = wideWriters[i](&buffer, wide.data(), static_cast<std::uint32_t>(wide.size()));
+        check(packet == words.data() && buffer.cursor_up == packet + wideExpected.size(), "register list with offset bits above 16 allocation mismatch");
+        check(std::equal(wideExpected.begin(), wideExpected.end(), packet), "register list offset was not reduced to its low 16 bits as on the console");
     }
 }
 

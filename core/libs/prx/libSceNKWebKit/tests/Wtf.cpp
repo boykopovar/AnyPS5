@@ -767,6 +767,9 @@ static void TestAccumulatedLogs() {
     Require(AccumulatedLogsEqual("a1\nb\n\n\xE9\n"));
     Require(AccumulatedLogsEqual(""));
 
+    WTFLog(&accumulating, "%p|%p|%ls", nullptr, reinterpret_cast<void*>(0x1234), u"ab");
+    Require(AccumulatedLogsEqual("0|1234|ab\n"));
+
     WTFLog(&accumulating, "c");
     _ZN3WTF20resetAccumulatedLogsEv();
     Require(AccumulatedLogsEqual(""));

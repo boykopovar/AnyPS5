@@ -7,6 +7,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "tests/CommandLineArgument.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 extern "C" {
@@ -533,6 +536,117 @@ void CheckLStrxfrm() {
     Reject([&] { (void)libSceLibcInternalInventory_253_nid_no_patch(wideUnmapped, wideUnmapped + 6, wideSource, wideSource + 4, nullptr); }, "_LStrxfrm<wchar_t> rejects an unwritable buffer");
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr, "VirtualAlloc guarded pages");
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "VirtualProtect read-only");
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED, "mmap guarded pages");
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0, "mprotect read-only");
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "mprotect guard");
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    const long beforeAllocations = liveAllocations;
+    const long beforeFrees = totalFrees;
+    errno = EAGAIN;
+
+    auto* guardFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.Guard());
+    auto* roFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.ReadOnly());
+    auto* straddlingFacet = reinterpret_cast<GuestLocale::CollateFacet*>(pages.Guard() - sizeof(void*));
+    GuestLocale::LocinfoStorage validLocinfo{};
+    _ZNSt8_LocinfoC1EPKc_nid_postfix(&validLocinfo, "C");
+
+    for (GuestLocale::CollateFacet* invalid : {guardFacet, roFacet, straddlingFacet}) {
+        Reject([&] { _ZNSt7collateIcEC1Em_nid_postfix(invalid, 0); }, "C1(size_t) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC1EPKcm_nid_postfix(invalid, "C", 0); }, "C1(name) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(invalid, &validLocinfo, 0); }, "C1(_Locinfo) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2Em_nid_postfix(invalid, 0); }, "C2(size_t) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2EPKcm_nid_postfix(invalid, "C", 0); }, "C2(name) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcEC2ERKSt8_Locinfom_nid_postfix(invalid, &validLocinfo, 0); }, "C2(_Locinfo) rejects unwritable facet");
+        Reject([&] { _ZNSt7collateIcED0Ev_nid_postfix(invalid); }, "D0Ev rejects unwritable facet");
+    }
+
+    FacetStorage validStorage = FilledStorage();
+    Reject([&] { _ZNSt7collateIcEC1ERKSt8_Locinfom_nid_postfix(FacetPtr(validStorage), reinterpret_cast<const GuestLocale::LocinfoStorage*>(pages.Guard()), 0); },
+        "C1(_Locinfo) rejects guarded locinfo");
+    Require(UntouchedStorage(validStorage), "guarded locinfo leaves facet storage untouched");
+
+    _ZNSt7collateIcEC1Em_nid_postfix(FacetPtr(validStorage), 0);
+    auto* guardChars = reinterpret_cast<const char*>(pages.Guard());
+    char* nearGuard = reinterpret_cast<char*>(pages.Guard() - 3);
+    nearGuard[0] = 'a';
+    nearGuard[1] = 'b';
+    nearGuard[2] = '\0';
+    Require(_Strcollx_nid_postfix(nearGuard, "ab", nullptr) == 0, "_Strcollx reads NUL-terminated string right before guard page");
+    nearGuard[2] = 'c';
+    Reject([&] { (void)_Strcollx_nid_postfix(guardChars, "a", nullptr); }, "_Strcollx rejects guarded s1");
+    Reject([&] { (void)_Strcollx_nid_postfix("a", guardChars, nullptr); }, "_Strcollx rejects guarded s2");
+    Reject([&] { (void)_Strcollx_nid_postfix(nearGuard, "a", nullptr); }, "_Strcollx rejects unterminated string running into guard page");
+
+    Reject([&] { (void)sceLibcInternalCollateDoCompare_nid_no_patch(FacetPtr(validStorage), guardChars, guardChars + 2, "a", "a" + 1); },
+        "do_compare rejects guarded first range");
+    Reject([&] { (void)sceLibcInternalCollateDoCompare_nid_no_patch(FacetPtr(validStorage), "a", "a" + 1, guardChars, guardChars + 2); },
+        "do_compare rejects guarded second range");
+    Reject([&] { (void)sceLibcInternalCollateDoHash_nid_no_patch(FacetPtr(validStorage), guardChars, guardChars + 2); },
+        "do_hash rejects guarded range");
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(reinterpret_cast<GuestLocale::String*>(pages.Guard()), FacetPtr(validStorage), "a", "a" + 1); },
+        "do_transform rejects guarded result");
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(reinterpret_cast<GuestLocale::String*>(pages.ReadOnly()), FacetPtr(validStorage), "a", "a" + 1); },
+        "do_transform rejects read-only result");
+    GuestLocale::String validResult{};
+    Reject([&] { (void)sceLibcInternalCollateDoTransform_nid_no_patch(&validResult, FacetPtr(validStorage), guardChars, guardChars + 2); },
+        "do_transform rejects guarded range");
+
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(guardFacet, "a", "a" + 1, "b", "b" + 1); }, "compare rejects guarded facet");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(guardFacet, "a", "a" + 1); }, "hash rejects guarded facet");
+
+    GuestLocale::CollateFacet badVtable{};
+    badVtable.base.vtable = reinterpret_cast<const GuestLocale::FacetVtable*>(pages.Guard());
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(&badVtable, "a", "a" + 1, "b", "b" + 1); }, "compare rejects guarded vtable");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(&badVtable, "a", "a" + 1); }, "hash rejects guarded vtable");
+
+    GuestLocale::CollateVtable nonExecVtable = *reinterpret_cast<const GuestLocale::CollateVtable*>(&_ZTVSt7collateIcE_nid_postfix[2]);
+    nonExecVtable.compare = reinterpret_cast<decltype(nonExecVtable.compare)>(pages.ReadOnly());
+    nonExecVtable.hash = reinterpret_cast<decltype(nonExecVtable.hash)>(pages.ReadOnly());
+    GuestLocale::CollateFacet nonExecFacet{};
+    nonExecFacet.base.vtable = &nonExecVtable.facet;
+    Reject([&] { (void)sceLibcInternalCollateCompare_nid_no_patch(&nonExecFacet, "a", "a" + 1, "b", "b" + 1); }, "compare rejects non-executable vtable entry");
+    Reject([&] { (void)sceLibcInternalCollateHash_nid_no_patch(&nonExecFacet, "a", "a" + 1); }, "hash rejects non-executable vtable entry");
+
+    _ZNSt8_LocinfoD1Ev_nid_postfix(&validLocinfo);
+    Require(liveAllocations == beforeAllocations && totalFrees == beforeFrees && errno == EAGAIN, "guarded pointer checks leak nothing and preserve errno");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -554,6 +668,7 @@ int main(int argc, char** argv) {
     CheckLStrcoll();
     CheckStrcollx();
     CheckLStrxfrm();
+    CheckGuardedPointers();
     if (argc >= 2) CheckLibraryDispatch(ArgumentPath(argv, 1), argc >= 3 && std::strcmp(argv[2], "patched") == 0);
 
     std::puts("libc internal collate<char> member and constructor checks passed");

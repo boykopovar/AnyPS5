@@ -278,13 +278,14 @@ private:
     }
 
     Outcome Conversion() {
-        if (*format == u'%') {
-            ++format;
+        const Directive directive = Parse();
+        if (directive.conversion == u'%') {
             SkipSpace();
             if (input.Peek() < 0) return Outcome::Input;
-            return Literal(u'%');
+            const Outcome outcome = Literal(u'%');
+            if (outcome == Outcome::Done) converted = true;
+            return outcome;
         }
-        const Directive directive = Parse();
         switch (directive.conversion) {
         case u'd': return Integer(directive, 10, true);
         case u'i': return Integer(directive, 0, true);

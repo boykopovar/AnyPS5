@@ -95,14 +95,14 @@ Each action keeps its built-in bindings unless the shared file or the current ti
 | `ToggleMute` | F8 |
 | `ReloadInputMapping` | F1 |
 
-For example, this changes Cross to F or Space, moves the left stick to IJKL, uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
+For example, this changes Cross to V or Space, moves the left stick to U (up), J (left), K (down) and L (right), uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
 
 ```ini
-Cross = KEY:F
+Cross = KEY:V
 Cross = KEY:Space
 LeftStickLeft = KEY:J
 LeftStickRight = KEY:L
-LeftStickUp = KEY:I
+LeftStickUp = KEY:U
 LeftStickDown = KEY:K
 Square = MOUSE:Left
 R2 = MOUSE:Right
@@ -125,6 +125,7 @@ The same file also accepts these settings, each at most once, in the form `Setti
 | `StickModifierScale` | Number from 0.05 to 1, the tilt of keyboard stick bindings while a `StickModifier` binding is held. | `0.5` |
 | `KeyboardRampMs` | Number from 0 to 2000, the milliseconds a keyboard stick binding takes to move the stick from the center to full tilt. 0 tilts at once. | `0` |
 | `TriggerRampMs` | Number from 0 to 2000, the milliseconds a key or mouse button bound to `L2` or `R2` takes to press the trigger from 0 to full. 0 presses it fully at once. | `0` |
+| `TurboRateHz` | Whole number from 1 to 30, the pulses per second of a `TURBO` binding. See [Turbo buttons](#turbo-buttons). | `10` |
 | `ToggleActions` | Comma-separated pad buttons (`Cross`, `Circle`, `Triangle`, `Square`, `L1`, `R1`, `L2`, `R2`, `L3`, `R3`, `Options`, `Up`, `Right`, `Down`, `Left`), each toggled by the keys and mouse buttons bound to it. Stick directions and emulator actions are refused. See [Toggled buttons](#toggled-buttons). | none |
 
 ```ini
@@ -145,9 +146,9 @@ Set `APS5_PAD_INPUT_FILE` as described in [Controller input for test runs](USAGE
 python3 tools/pad_timeline.py menu.json /tmp/anyps5-pad --repeat 3 --gap-ms 500
 ```
 
-Events start relative to when the application first observes the new command. Use button names from `pad_input.py`. Different buttons in one event are pressed together. An empty list or `["release"]` injects no buttons. Each name can appear only once, and `release` must appear alone. An event may also hold `left_stick` and `right_stick` positions as `[x, y]` from 0 to 255 (128 is centred). If an event specifies one stick, the other stays centred for that event. An event that specifies neither keeps both physical stick positions. For example, `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` pushes the left stick right and centres the right stick. Events must be ordered and non-overlapping, hold for 1–5000 ms, and finish within one hour. Repetition adds the specified gap after the last event; at most 4096 events are accepted after repetition, and the command file they produce must not exceed the 64 KiB the runtime reads. The helper validates the entire sequence before atomically replacing the command file.
+Events start relative to when the application first observes the new command. Use button names from `pad_input.py`. Different buttons in one event are pressed together. An empty list or `["release"]` injects no buttons. Each name can appear only once, and `release` must appear alone. An event may also hold `left_stick` and `right_stick` positions as `[x, y]` from 0 to 255 (128 is centred). If an event specifies one stick, the other stays centred for that event. An event that specifies neither keeps both physical stick positions. For example, `{"at_ms":0,"hold_ms":400,"buttons":[],"left_stick":[255,128]}` pushes the left stick right and centres the right stick. Events must be ordered and non-overlapping, hold for 1–5000 ms, and finish within one hour. Each repetition advances by the last event's end time plus `--gap-ms` (200 ms by default). For example, if the first event starts at 100 ms and the last ends at 900 ms, a 200 ms gap places the next first event at 1200 ms. The expanded sequence must still end within one hour, contain at most 4096 events and fit in the 64 KiB the runtime reads. The helper validates the entire sequence before atomically replacing the command file.
 
-The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input: events can be missed while the application is not reading its controller, and it does not reproduce frame timing or game state. Use gaps and holds long enough for the title's input loop.
+The runtime evaluates scheduled events at each controller read, including their automatic releases. A new pulse or timeline replaces the remaining sequence. Physical controller buttons still add to injected buttons. Existing commands at the application's first controller read are ignored. This schedules wall-time input and does not reproduce frame timing or game state. `scePadRead` returns every press and release of the command file that happened since the application's previous `scePadRead` call as its own sample, oldest first, as the controller's sample buffer does, including changes of a pulse or timeline that a newer command replaced; when there are more changes than the call asks for, the oldest are dropped. If physical controller changes are also waiting, the read returns physical and injected changes together in time order, each sample holding the physical and injected input in effect at its time; changes that do not fit in the call stay buffered for the next `scePadRead`, which drops the oldest of them in the same way. When a system dialog or IME starts capturing input, injected changes still waiting from before the capture are returned as captured samples with no buttons, as the physical samples waiting then are discarded. `scePadReadState` and a title that reads one sample per call see only the state at the moment of the read, so events between their reads can be missed: use gaps and holds long enough for the title's input loop.
 
 ### Automated title runs
 
@@ -207,6 +208,17 @@ R2 = KEY:Z
 ```
 
 Here Z presses R2 on the first press and off on the second, and Q (bound to L1 by default) does the same for L1. A listed action with no binding is ignored. A per-game profile that sets `ToggleActions` replaces the list from the shared file, and an empty value or an unknown action is an error.
+
+## Turbo buttons
+
+A source written as `TURBO KEY:F` or `TURBO MOUSE:Right` pulses the pad button while the key or mouse button is held: on for the first half of each period, off for the second half. Each press starts the pulse again from its on half. The rate is set by `TurboRateHz`, a whole number from 1 to 30 pulses per second, 10 by default.
+
+```ini
+TurboRateHz = 8
+Cross = TURBO KEY:F
+```
+
+`TURBO` works only with pad buttons such as `Cross` or `R2`. Other actions, the mouse wheel and `PAD:` sources are invalid lines. A turbo binding does not latch: it pulses only while its key is held, and it does not change the state of a button listed in `ToggleActions`. Losing focus stops every pulse.
 
 ## Shake
 

@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -29,6 +30,23 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+template <typename TWait>
+static void ShortWaitsTimeOutOnTime(TWait wait) {
+    bool prompt = false;
+    for (int batch = 0; batch < 3 && !prompt; ++batch) {
+        const auto started = std::chrono::steady_clock::now();
+        auto fastest = std::chrono::steady_clock::duration::max();
+        for (int round = 0; round < 20; ++round) {
+            const auto before = std::chrono::steady_clock::now();
+            wait();
+            fastest = std::min(fastest, std::chrono::steady_clock::now() - before);
+        }
+        Require(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(38));
+        prompt = fastest < std::chrono::milliseconds(10);
+    }
+    Require(prompt);
+}
 
 template <typename Action>
 static bool ThrowsInvalidArgument(Action action) {
@@ -144,6 +162,16 @@ static void ParkTimesOut() {
     Require(unpark.calls == 1 && !unpark.seen.didUnparkThread && !unpark.seen.mayHaveMoreThreads && !unpark.seen.timeToBeFair);
 }
 
+static void ShortParksTimeOutOnTime() {
+    int address = 0;
+    ShortWaitsTimeOutOnTime([&] {
+        ParkContext context;
+        const ParkResult result = Park(&address, context, MonotonicIn(0.002));
+        Require(!result.wasUnparked && result.token == 0);
+        Require(context.validations == 1 && context.sleeps == 1);
+    });
+}
+
 static void UnparkOneHandsOverTheToken() {
     int address = 0;
     ParkContext context;
@@ -159,6 +187,28 @@ static void UnparkOneHandsOverTheToken() {
     Require(parked.wasUnparked && parked.token == 42 && context.sleeps == 1);
     const UnparkResult none = _ZN3WTF10ParkingLot9unparkOneEPKv(&address);
     Require(!none.didUnparkThread && !none.mayHaveMoreThreads && !none.timeToBeFair);
+}
+
+static void UnparkOneEndsATimedPark() {
+    int address = 0;
+    ParkContext context;
+    ParkResult parked;
+    std::chrono::steady_clock::duration elapsed{};
+    std::thread waiter([&] {
+        const auto started = std::chrono::steady_clock::now();
+        parked = Park(&address, context, MonotonicIn(10.0));
+        elapsed = std::chrono::steady_clock::now() - started;
+    });
+    WaitForParked(context, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    UnparkContext unpark;
+    unpark.token = 7;
+    const UnparkCallbackLambda callback{&OnUnpark, &unpark};
+    _ZN3WTF10ParkingLot13unparkOneImplEPKvRKNS_12ScopedLambdaIFlNS0_12UnparkResultEEEE(&address, &callback);
+    waiter.join();
+    Require(unpark.calls == 1 && unpark.seen.didUnparkThread && !unpark.seen.mayHaveMoreThreads);
+    Require(parked.wasUnparked && parked.token == 7 && context.sleeps == 1);
+    Require(elapsed < std::chrono::seconds(5));
 }
 
 static void UnparkOneReportsMoreThreads() {
@@ -343,6 +393,15 @@ static void BinarySemaphoreSignalsOnce() {
     Require(semaphore.lock.byte == 0);
 }
 
+static void BinarySemaphoreShortWaitsTimeOutOnTime() {
+    BinarySemaphore semaphore{};
+    ShortWaitsTimeOutOnTime([&] {
+        const auto soon = MonotonicIn(0.002);
+        Require(!_ZN3WTF15BinarySemaphore9waitUntilERKNS_24TimeWithDynamicClockTypeE(&semaphore, &soon));
+    });
+    Require(!semaphore.isSet && semaphore.lock.byte == 0);
+}
+
 static void BinarySemaphoreWakesAWaiter() {
     BinarySemaphore semaphore{};
     std::atomic<bool> woke{false};
@@ -355,6 +414,24 @@ static void BinarySemaphoreWakesAWaiter() {
     _ZN3WTF15BinarySemaphore6signalEv(&semaphore);
     waiter.join();
     Require(woke && !semaphore.isSet && semaphore.lock.byte == 0);
+}
+
+static void BinarySemaphoreSignalEndsATimedWait() {
+    BinarySemaphore semaphore{};
+    std::atomic<bool> woke{false};
+    std::chrono::steady_clock::duration elapsed{};
+    std::thread waiter([&] {
+        const auto started = std::chrono::steady_clock::now();
+        const auto later = MonotonicIn(10.0);
+        woke = _ZN3WTF15BinarySemaphore9waitUntilERKNS_24TimeWithDynamicClockTypeE(&semaphore, &later);
+        elapsed = std::chrono::steady_clock::now() - started;
+    });
+    while (!Load(semaphore.condition.hasWaiters)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    _ZN3WTF15BinarySemaphore6signalEv(&semaphore);
+    waiter.join();
+    Require(woke && !semaphore.isSet && semaphore.lock.byte == 0);
+    Require(elapsed < std::chrono::seconds(5));
 }
 
 static void RefusesNull() {
@@ -396,7 +473,9 @@ static void Run(const char* name, Case test) {
 int main() {
     Run("ParkRefusedByValidation", ParkRefusedByValidation);
     Run("ParkTimesOut", ParkTimesOut);
+    Run("ShortParksTimeOutOnTime", ShortParksTimeOutOnTime);
     Run("UnparkOneHandsOverTheToken", UnparkOneHandsOverTheToken);
+    Run("UnparkOneEndsATimedPark", UnparkOneEndsATimedPark);
     Run("UnparkOneReportsMoreThreads", UnparkOneReportsMoreThreads);
     Run("UnparkCountAndAll", UnparkCountAndAll);
     Run("CountsUnderContention<Lock>", CountsUnderContention<Lock>);
@@ -407,7 +486,9 @@ int main() {
     Run("ReadWriteLockSharesAndExcludes", ReadWriteLockSharesAndExcludes);
     Run("ReadWriteLockCounts", ReadWriteLockCounts);
     Run("BinarySemaphoreSignalsOnce", BinarySemaphoreSignalsOnce);
+    Run("BinarySemaphoreShortWaitsTimeOutOnTime", BinarySemaphoreShortWaitsTimeOutOnTime);
     Run("BinarySemaphoreWakesAWaiter", BinarySemaphoreWakesAWaiter);
+    Run("BinarySemaphoreSignalEndsATimedWait", BinarySemaphoreSignalEndsATimedWait);
     Run("RefusesNull", RefusesNull);
     std::puts("WtfParkingLot passed");
     return 0;

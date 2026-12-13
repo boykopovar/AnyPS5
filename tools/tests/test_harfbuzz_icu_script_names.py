@@ -66,6 +66,16 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(refused.exception.code, 2)
         self.assertEqual(source.read_bytes(), header)
 
+    def test_an_unwritable_output_is_reported_without_traceback(self):
+        header = header_text(range(SCRIPT_COUNT))
+        source = self.root / "uscript.h"
+        source.write_bytes(header)
+        argv = ["harfbuzz_icu_script_names.py", str(source), str(self.root / "missing" / "out.hpp")]
+        with mock.patch.object(generator, "ICU_68_2_SHA256", hashlib.sha256(header).hexdigest()):
+            with mock.patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as refused:
+                generator.main()
+        self.assertEqual(refused.exception.code, 2)
+
     def test_missing_header_is_reported_without_traceback(self):
         source = self.root / "missing-uscript.h"
         output = self.root / "IcuScriptNames.hpp"
@@ -84,6 +94,14 @@ class GeneratorTests(unittest.TestCase):
 
     def test_a_header_missing_one_script_code_is_refused_and_nothing_is_written(self):
         codes = [code for code in range(SCRIPT_COUNT) if code != 100]
+        with self.assertRaises(SystemExit) as refused:
+            self.generate(header_text(codes))
+        self.assertEqual(refused.exception.code, 2)
+        self.assertFalse((self.root / "IcuScriptNames.hpp").exists())
+
+    def test_a_header_that_repeats_a_script_code_is_refused_and_nothing_is_written(self):
+        codes = list(range(SCRIPT_COUNT))
+        codes[100] = 5
         with self.assertRaises(SystemExit) as refused:
             self.generate(header_text(codes))
         self.assertEqual(refused.exception.code, 2)

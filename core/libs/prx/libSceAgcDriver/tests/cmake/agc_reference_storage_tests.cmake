@@ -1,5 +1,5 @@
 add_test_executable(agc_reference_storage_tests EXCLUDE_FROM_ALL tests/ReferenceStorage.cpp)
-target_sources(agc_reference_storage_tests PRIVATE Graphics/src/ReferenceStorage.cpp tests/AllocationFailure.cpp)
+target_sources(agc_reference_storage_tests PRIVATE Graphics/src/ReferenceStorage.cpp Execution/src/PerformanceTraceThread.cpp tests/AllocationFailure.cpp)
 target_include_directories(agc_reference_storage_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_reference_storage_tests PRIVATE libc)
 set_target_properties(agc_reference_storage_tests PROPERTIES CXX_EXTENSIONS OFF)
