@@ -7830,7 +7830,107 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessRegistrations() {
+    using namespace ShaderRecompiler;
+    namespace Bindless = BindlessImageAbi;
+    ShaderInfo info;
+    auto& image = info.images.emplace_back();
+    image.table = 0u;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.tableOperation = TableOperation::Supported;
+    image.read = true;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    info.samplers.resize(1u);
+    info.sampledPairs.push_back({0u, 0u});
+    ResourceSnapshot snapshot;
+    snapshot.samplers.push_back({{1u, 2u, 3u, 4u}, 4u, 0xfu});
+    snapshot.tables.tables.resize(2u);
+    auto& column = snapshot.tables.tables.front();
+    column.base = 0x100000u;
+    column.dwords = 8u;
+    column.stride = 32u;
+    column.size = 128u;
+    column.addend = 1u;
+    column.offset = 2u;
+    column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0xffu}});
+    column.codes = SharedValues<std::uint32_t>({0u, 0u, ImageTableAbi::PoisonFlag, 0u});
+    const auto tables = [&] { return ResourceMaterializer::BindlessTables(info, IrShaderStage::Compute, snapshot); };
+    const auto initial = tables();
+    require(initial.size() == 2u && initial[0].base == column.base && initial[0].records == 2u && initial[1].base == column.base + 96u && initial[1].records == 1u, "bindless registrations: lost a run around an unreadable key");
+    RecompileResult original;
+    original.bindlessTables = initial;
+    std::vector<std::byte> bytes;
+    ShaderDiskCache::EncodeResult(original, bytes);
+    RecompileResult restored;
+    require(ShaderDiskCache::DecodeResult(bytes, restored) && std::ranges::equal(restored.bindlessTables, initial), "bindless registrations: the disk cache changed the registrations");
+    const auto before = allocationCount;
+    const auto repeated = tables();
+    const auto allocations = allocationCount - before;
+    require(repeated.data() == initial.data(), "bindless registrations: an unchanged table rebuilt its registrations");
+    require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations == 0u, "bindless registrations: a direct hit allocated");
+    snapshot.samplers.front().dwords[3] = 9u;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    std::array<std::future<decltype(tables())>, 4> workers;
+    for (auto& worker : workers) {
+        worker = std::async(std::launch::async, [&] {
+            ready.wait();
+            return tables();
+        });
+    }
+    start.set_value();
+    const auto direct = workers.front().get();
+    for (std::size_t index = 1u; index < workers.size(); ++index) {
+        require(workers[index].get().data() == direct.data(), "bindless registrations: concurrent misses published different runs");
+    }
+    require(direct.at(0).uses.size() == 1u && initial[0].uses.size() == 1u && direct.at(0).uses.begin()->sampler[3] == 9u && initial[0].uses.begin()->sampler[3] == 4u, "bindless registrations: reused a different direct sampler");
+    column.size = 127u;
+    require(tables().size() == 1u, "bindless registrations: accepted a short final dword");
+    column.size = 128u;
+    column.codes = SharedValues<std::uint32_t>({0u, 1u});
+    require(tables().at(0).records == 1u, "bindless registrations: ignored a new code column");
+    column.words = SharedValues<DescriptorValue>({DescriptorValue{{}, 8u, 0x7fu}, DescriptorValue{{}, 8u, 0xffu}});
+    require(tables().at(0).base == column.base + 32u, "bindless registrations: ignored a partial descriptor");
+    column.indirect = true;
+    column.addresses = {0u, 0x200000u};
+    require(tables().at(0).base == 0x200000u, "bindless registrations: ignored indirect addresses");
+    column.addresses.back() += 32u;
+    require(tables().at(0).base == 0x200020u, "bindless registrations: reused an old indirect address");
+    column.indirect = false;
+    column.codes = SharedValues<std::uint32_t>({1u});
+    column.size = std::uint64_t{1} << 32u;
+    column.addend = 0xffffffe0u;
+    column.offset = 0u;
+    require(tables().at(0).base == column.base + 0xffffffe0u, "bindless registrations: rejected the last complete descriptor");
+    column.addend += 4u;
+    require(tables().empty(), "bindless registrations: accepted an overflowing buffer address");
+    column.addend = 0u;
+    column.offset = 0xfffffffcu;
+    require(tables().at(0).base == column.base + 0xfffffffcu, "bindless registrations: lost wrapped immediate dwords");
+    column.offset = 0u;
+    info.samplers.front().table = 1u;
+    auto& sampler = snapshot.tables.tables.back();
+    sampler.words = SharedValues<DescriptorValue>({DescriptorValue{{11u}, 4u, 0xfu}, DescriptorValue{{12u}, 4u, 0x7u}, DescriptorValue{{13u}, 4u, 0xfu}});
+    sampler.codes = SharedValues<std::uint32_t>({0u, 1u, 0u, ImageTableAbi::PoisonFlag, 3u});
+    require(tables().at(0).uses.size() == 2u, "bindless registrations: included incomplete or unreachable samplers");
+    sampler.pointerKeyed = true;
+    const auto keyed = tables();
+    require(keyed.at(0).uses.size() == 1u && keyed.at(0).uses.begin()->sampler[0] == 11u && keyed.at(0).uses.begin()->samplerClass == Bindless::TableSamplerClass, "bindless registrations: included an unkeyed sampler");
+    sampler.codes = SharedValues<std::uint32_t>({2u});
+    const auto changed = tables();
+    require(changed.at(0).uses.size() == 1u && changed.at(0).uses.begin()->sampler[0] == 13u, "bindless registrations: ignored new sampler keys");
+    sampler.fault = 1u;
+    require(tables().empty(), "bindless registrations: registered a faulted sampler table");
+    sampler.fault = 0u;
+    column.words = {};
+    column.codes = {};
+    require(tables().empty(), "bindless registrations: reused a layout-only table");
+}
+
 void verifyBindlessHeapLowering() {
+    verifyBindlessRegistrations();
     using namespace ShaderRecompiler;
     static TableTexture textures[2];
     alignas(4096) static TableGuest guest;
