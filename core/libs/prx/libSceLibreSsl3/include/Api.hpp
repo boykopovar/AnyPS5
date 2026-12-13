@@ -239,6 +239,7 @@ extern "C" {
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer);
 void APS5_VABI ASN1_OBJECT_free_nid_postfix(Asn1Object_nid_no_patch* object);
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string);
+int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string);
 int APS5_VABI BIO_up_ref_nid_postfix(LibreSsl::Bio* bio);
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen);
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value);
@@ -417,7 +418,9 @@ std::int64_t APS5_VABI SSL_SESSION_set_time_nid_postfix(void* session, std::int6
 std::uint64_t APS5_VABI SSL_SESSION_get_master_key_nid_postfix(const void* session, unsigned char* out, std::uint64_t outLength);
 int APS5_VABI SSL_do_handshake_nid_postfix(LibreSslSsl* ssl);
 const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl);
+void* APS5_VABI SSL_get_wbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
 void* APS5_VABI SSL_get_rbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
+int APS5_VABI SSL_version_nid_disambig1_nid_postfix(const LibreSslSsl* ssl);
 int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* protos, std::uint32_t protosLength);
 using LibreSsl3InfoCallback = void (APS5_VABI*)(const LibreSsl3Ssl* ssl, int type, int value);
 void APS5_VABI SSL_set_info_callback_nid_postfix(LibreSsl3Ssl* ssl, LibreSsl3InfoCallback callback);

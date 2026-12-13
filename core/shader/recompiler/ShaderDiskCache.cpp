@@ -148,7 +148,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 14, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 56, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 57, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
@@ -914,6 +914,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.dimensionQueryOnly);
         out.Value(image.sampledOnly);
         out.Value(image.foldTexelOffsetsOnly);
+        out.Value(image.cubeTexelOffsetsOnly);
         out.Value(image.convertedSamples);
         out.Value(image.remappedDepth1D);
         out.Value(image.gathered);
@@ -1039,6 +1040,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.dimensionQueryOnly);
         in.Value(image.sampledOnly);
         in.Value(image.foldTexelOffsetsOnly);
+        in.Value(image.cubeTexelOffsetsOnly);
         in.Value(image.convertedSamples);
         in.Value(image.remappedDepth1D);
         in.Value(image.gathered);
