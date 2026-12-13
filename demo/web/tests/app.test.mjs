@@ -85,6 +85,22 @@ async function inspect(worker, count, warnings = [{ key: "warnModulesMissing" }]
   await setImmediate();
 }
 
+test("collapsed advanced options identify a selected patch until input changes", async t => {
+  const { get, workers } = await setup(t, "advanced-patch");
+  await selected(get, workers, "app.zip");
+  get("advanced").onclick();
+  assert.equal(get("advanced").ariaExpanded, "true");
+  get("patch").files = [new File(["format = 1"], "local.toml")];
+  await get("patch").onchange();
+  get("advanced").onclick();
+  assert.equal(get("advanced").ariaExpanded, "false");
+  assert.equal(get("patch-active").hidden, false);
+  assert.equal(get("patch-active").textContent, "local.toml");
+  get("change").onclick();
+  assert.equal(get("patch-active").hidden, true);
+  assert.equal(get("patch-active").textContent, "");
+});
+
 test("the unavailable folder picker explains the alternative in the active language", async t => {
   const { get } = await setup(t, "folder-picker-language", { folderSelection: false });
   assert.equal(get("choose-folder").disabled, true);
