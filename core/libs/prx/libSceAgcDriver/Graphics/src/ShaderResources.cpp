@@ -6473,6 +6473,11 @@ bool ShaderResources::Revalidate(std::span<const CompiledShader> shaders, ProofR
         proved.epoch = 0;
         return false;
     }
+    if (guestMemory.HasResidentOverlays()) {
+        if (report != nullptr) *report = {ProofPath::Full, ProofFailure::Other};
+        proved.epoch = 0;
+        return false;
+    }
     guestMemory.LandResidentUses();
     if (EpochProofs() && !perUseTextures) {
         static const bool noFastRevalidate = std::getenv("APS5_NO_FAST_REVALIDATE") != nullptr;

@@ -556,6 +556,7 @@ public:
     bool AllowsAddressStores() const { return addressStores; }
     void AllowShadowOverlay() { shadowOverlayAllowed = true; }
     bool HasShadowOverlays() const { return !shadowOverlays.empty(); }
+    bool HasResidentOverlays() const { return residentOverlays; }
     void FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const;
     void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation = 0, bool complete = true);
     struct StoreSpan {
@@ -863,6 +864,7 @@ private:
     bool addressStores = false;
     bool shadowOverlayAllowed = false;
     std::vector<ShadowBdaOverlay> shadowOverlays;
+    bool residentOverlays = false;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
     std::vector<StorePage> storePageEntries;

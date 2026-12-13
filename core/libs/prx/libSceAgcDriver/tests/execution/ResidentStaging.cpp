@@ -94,6 +94,7 @@ alignas(256) constexpr std::array<std::uint32_t, 5> StoreOneCode{0x34020082u, 0x
 alignas(256) constexpr std::array<std::uint32_t, 5> StoreTwoCode{0x34020082u, 0x4a040082u, 0xe0701000u, 0x80000201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 7> CopyCode{0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreBothCode{0x34020082u, 0x4a040081u, 0xe0701000u, 0x80000201u, 0xe0701000u, 0x80010201u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 9> AddressCopyCode{0x34020082u, 0xdc308000u, 0x02000001u, 0xbf8c3f70u, 0xe0701000u, 0x80010201u, 0xbf810000u, 0xbf810000u, 0xbf810000u};
 constexpr std::uint32_t Lanes = 64;
 constexpr std::uint32_t CopiedRow = 4;
 alignas(256) constexpr std::array<std::uint32_t, 9> FillCode{
@@ -113,6 +114,7 @@ alignas(8) Header StoreOneHeader{};
 alignas(8) Header StoreTwoHeader{};
 alignas(8) Header CopyHeader{};
 alignas(8) Header StoreBothHeader{};
+alignas(8) Header AddressCopyHeader{};
 
 void Registered(Header& header, const std::uint32_t* code, std::size_t bytes, std::uint8_t type) {
     header.shader.file_header = 0x34333231u;
@@ -216,6 +218,17 @@ void AppendLaneStoreBoth(std::vector<std::uint32_t>& commands, std::uint64_t fir
         0xc0017600u, 0x213u, 8u << 1u,
         0xc0087600u, 0x240u, static_cast<std::uint32_t>(first), static_cast<std::uint32_t>((first >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
         static_cast<std::uint32_t>(second), static_cast<std::uint32_t>((second >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
+        0xc0031500u, 1u, 1u, 1u, 0x41u});
+}
+
+void AppendAddressCopy(std::vector<std::uint32_t>& commands, std::uint64_t source, std::uint64_t destination) {
+    const auto code = reinterpret_cast<std::uintptr_t>(AddressCopyCode.data());
+    commands.insert(commands.end(), {
+        0xc0027600u, 0x20cu, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u),
+        0xc0037600u, 0x207u, Lanes, 1u, 1u,
+        0xc0017600u, 0x213u, 8u << 1u,
+        0xc0087600u, 0x240u, static_cast<std::uint32_t>(source), static_cast<std::uint32_t>(source >> 32u), 0u, 0u,
+        static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>((destination >> 32u) & 0xffffu), static_cast<std::uint32_t>(BlockBytes), 0x31016facu,
         0xc0031500u, 1u, 1u, 1u, 0x41u});
 }
 
@@ -678,6 +691,58 @@ std::string NewBufferBesideOwedShadow(const Scene& scene) {
     return failure;
 }
 
+std::string AddressReadSeesOwedShadow(const Scene& scene) {
+    std::string failure;
+    for (int round = 0; round < 2 && failure.empty(); ++round) {
+        scene.Reset();
+        const Delta delta;
+        std::vector<std::uint32_t> draw;
+        AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+        Submit(draw);
+        std::vector<std::uint32_t> copy;
+        AppendAddressCopy(copy, scene.nodes.Address() + std::size_t{CopiedRow} * Pitch, scene.fills.Address());
+        failure = scene.Wait(copy);
+        const auto settled = delta.Now();
+        scene.Release();
+        std::size_t wrong = 0;
+        std::string first;
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            const auto expected = ExpectedRecord(CopiedRow * Width + lane, true, false);
+            const auto word = scene.fills.Word(std::size_t{lane} * 4u);
+            if (word != expected && wrong++ == 0) first = " (lane " + std::to_string(lane) + " read " + Hex(word) + ", not " + Hex(expected) + ")";
+        }
+        const auto counts = delta.Now();
+        failure = Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words an address-based dispatch read out of a buffer a draw stored to do not hold the draw's records" + first, NodeMismatches(scene.nodes, true, false), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+        if (failure.empty() && scene.CountsChecked() && settled.landedAccess != 0) failure = "the address-based dispatch copied the owed shadow back instead of reading it: " + Describe(settled);
+        if (!failure.empty()) failure = (round == 0 ? "first address-based read: " : "repeated address-based read: ") + failure;
+    }
+    return failure;
+}
+
+std::string AddressReadAfterCpuStore(const Scene& scene) {
+    constexpr std::uint32_t StoredLane = 9;
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    AgcDriverWaitIdle_nid_postfix();
+    scene.nodes.Store((std::size_t{CopiedRow} * Width + StoredLane) * 4u, CpuValue);
+    std::vector<std::uint32_t> copy;
+    AppendAddressCopy(copy, scene.nodes.Address() + std::size_t{CopiedRow} * Pitch, scene.fills.Address());
+    auto failure = scene.Wait(copy);
+    scene.Release();
+    std::size_t wrong = 0;
+    std::string first;
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        const auto expected = lane == StoredLane ? CpuValue : ExpectedRecord(CopiedRow * Width + lane, true, false);
+        const auto word = scene.fills.Word(std::size_t{lane} * 4u);
+        if (word != expected && wrong++ == 0) first = " (lane " + std::to_string(lane) + " read " + Hex(word) + ", not " + Hex(expected) + ")";
+    }
+    const auto counts = delta.Now();
+    return Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words an address-based dispatch read after a CPU store into an owed range are not the draw's records with the CPU word" + first, SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+
 std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
     std::string failure;
     for (int round = 0; round < 2 && failure.empty(); ++round) {
@@ -718,11 +783,13 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     } restore{configured, configuredPass};
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, scene.resident);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
-    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 12> cases{{
+    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 14> cases{{
         {"two passes storing to one staged buffer", TwoPassesOneShadow},
         {"a submit after a label", SubmitAfterLabelJoins},
         {"a reused build reading a range a draw stored to", ReusedReaderSeesOwedBytes},
         {"a dispatch binding an owed buffer and a new one", NewBufferBesideOwedShadow},
+        {"an address-based dispatch reading a range a draw stored to", AddressReadSeesOwedShadow},
+        {"an address-based dispatch reading a range after a CPU store into it", AddressReadAfterCpuStore},
         {"a CPU read between two submits", CpuReadsBetweenSubmits},
         {"a CPU store between two submits", CpuStoresBetweenSubmits},
         {"a flush for the CPU between two submits", FlushHookBetweenSubmits},
@@ -775,6 +842,7 @@ int main() {
         Registered(StoreTwoHeader, StoreTwoCode.data(), sizeof(StoreTwoCode), 0);
         Registered(CopyHeader, CopyCode.data(), sizeof(CopyCode), 0);
         Registered(StoreBothHeader, StoreBothCode.data(), sizeof(StoreBothCode), 0);
+        Registered(AddressCopyHeader, AddressCopyCode.data(), sizeof(AddressCopyCode), 0);
         Region control(BlockBytes);
         Region targetA(BlockBytes);
         Region targetB(BlockBytes);
