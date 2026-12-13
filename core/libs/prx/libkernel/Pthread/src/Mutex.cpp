@@ -54,18 +54,21 @@ PthreadMutex resolveMutex(PthreadMutex* mutex, bool initialize) {
     if (const auto current = slot.load(std::memory_order_acquire); isInitializedMutex(current))
         return current;
     std::lock_guard lock(InitializationMutex());
-    const auto current = slot.load(std::memory_order_acquire);
-    if (current == destroyedMutex())
-        return nullptr;
-    if (current && current != adaptiveInitializer())
-        return current;
-    if (!initialize)
-        throw std::runtime_error("Mutex is not initialized");
-    auto* created = new PthreadMutexPrivate();
-    if (current == adaptiveInitializer())
-        created->SetType(MutexType::Adaptive);
-    slot.store(created, std::memory_order_release);
-    return created;
+    auto current = slot.load(std::memory_order_acquire);
+    for (;;) {
+        if (current == destroyedMutex())
+            return nullptr;
+        if (current && current != adaptiveInitializer())
+            return current;
+        if (!initialize)
+            throw std::runtime_error("Mutex is not initialized");
+        auto* created = new PthreadMutexPrivate();
+        if (current == adaptiveInitializer())
+            created->SetType(MutexType::Adaptive);
+        if (slot.compare_exchange_strong(current, created, std::memory_order_acq_rel, std::memory_order_acquire))
+            return created;
+        delete created;
+    }
 }
 
 std::atomic<std::uint64_t> g_mutexYields{0};

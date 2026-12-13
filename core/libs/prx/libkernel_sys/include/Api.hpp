@@ -71,6 +71,7 @@ int APS5_VABI chroot_nid_postfix(const char* path);
 int APS5_VABI symlink_nid_postfix(const char* target, const char* created);
 int APS5_VABI openat_nid_postfix(int fd, const char* path, int flags, ...);
 int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode);
+int APS5_VABI mkfifoat_nid_postfix(int fd, const char* path, std::uint16_t mode);
 int APS5_VABI fchmodat_nid_postfix(int fd, const char* path, int mode, int flag);
 int APS5_VABI lchmod_nid_postfix(const char* path, std::uint16_t mode);
 int APS5_VABI lchflags_nid_postfix(const char* path, std::uint64_t flags);
@@ -119,9 +120,6 @@ int APS5_VABI kmq_setattr_nid_postfix(int descriptor, const GuestMqAttr* attr, G
 std::int64_t APS5_VABI kmq_timedreceive_nid_postfix(int descriptor, char* buffer, std::size_t length, unsigned int* priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_timedsend_nid_postfix(int descriptor, const char* message, std::size_t length, unsigned int priority, const GuestTimespec* abstime);
 int APS5_VABI kmq_unlink_nid_postfix(const char* path);
-int APS5_VABI ksem_close_nid_postfix(void);
-int APS5_VABI ksem_open_nid_postfix(void);
-int APS5_VABI ksem_unlink_nid_postfix(void);
 int APS5_VABI ktrace_nid_postfix(void);
 int APS5_VABI mdbg_call_nid_postfix(void);
 int APS5_VABI mdbg_service_nid_postfix(void);
@@ -481,7 +479,7 @@ int APS5_VABI scePthreadTimedjoin(Pthread thread, void** value, KernelUseconds u
 int APS5_VABI sched_setscheduler_nid_postfix(int pid, int policy, const KernelSchedParam* param);
 int APS5_VABI set_phys_fmem_limit_nid_postfix(void);
 int APS5_VABI setlogin_nid_postfix(const char* name);
-int APS5_VABI sigqueue_nid_postfix(void);
+int APS5_VABI sigqueue_nid_postfix(int pid, int guest, void* value);
 int APS5_VABI sigreturn_nid_postfix(const UserUcontext* context);
 int APS5_VABI statfs_nid_postfix(const char* path, KernelStatfs* buf);
 int APS5_VABI swapon_nid_postfix(const char* name);
