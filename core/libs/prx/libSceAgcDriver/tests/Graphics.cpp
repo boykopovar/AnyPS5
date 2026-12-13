@@ -14206,6 +14206,23 @@ void float11_11_10TargetTests() {
     for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = std::bit_cast<std::uint32_t>(0.25f * static_cast<float>(i + 1u));
     const auto constantBlend = AgcDriver::Graphics::DecodeState(changed);
     Require(constantBlend.color.mergeBlend == 0x40000d01u && AgcDriver::Graphics::ExportTargetMerges(constantBlend).at(0).blendConstants == std::array<std::uint32_t, 4>{std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(1.0f)}, "a CONSTANT_COLOR blend into an 11_11_10 float target did not carry the blend constants in the target's field order");
+    Require(constantBlend.blendConstants == std::array<float, 4>{}, "the blend constants of an 11_11_10 float target reached the host blend constants");
+    {
+        auto nan = changed;
+        nan.context[0x107] = 0x7fc00001u;
+        Require(AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(nan)).at(0).blendConstants[0] == 0x7fc00001u, "a NaN blend constant of an 11_11_10 float target was refused or changed");
+        auto mixed = changed;
+        const auto plain = makeState();
+        for (const auto offset : {0x318u, 0x31bu, 0x31cu, 0x31du}) mixed.context[offset + 0xfu] = plain.context.at(offset);
+        for (const auto offset : {0x390u, 0x3b0u, 0x3b8u}) mixed.context[offset + 1u] = plain.context.at(offset);
+        mixed.context[0x1c5] = (mixed.context.at(0x1c5) & 0xfu) * 0x11u;
+        mixed.context[0x8e] = 0xffu;
+        mixed.context[0x8f] = 0xffu;
+        mixed.context[0x1e1] = 0x40000d01u;
+        const auto both = AgcDriver::Graphics::DecodeState(mixed);
+        Require(both.colors.size() == 2 && both.colors.at(1).packing == ColorExportPacking::None && both.blendConstants == std::array<float, 4>{0.25f, 0.5f, 0.75f, 1.0f}, "an ordinary CONSTANT_COLOR target beside an 11_11_10 float one did not keep its own blend constants");
+        Require(AgcDriver::Graphics::ExportTargetMerges(both).at(0).blendConstants == std::array<std::uint32_t, 4>{std::bit_cast<std::uint32_t>(0.75f), std::bit_cast<std::uint32_t>(0.5f), std::bit_cast<std::uint32_t>(0.25f), std::bit_cast<std::uint32_t>(1.0f)}, "an 11_11_10 float target beside an ordinary one lost its blend constants");
+    }
     changed.context[0x1e0] = 0x65040504u;
     Require(AgcDriver::Graphics::ExportTargetMerges(AgcDriver::Graphics::DecodeState(changed)).at(0).blendConstants == std::array<std::uint32_t, 4>{}, "a blend into an 11_11_10 float target without a constant factor carried the blend constants");
     changed.context[0x1e0] = 0x40000f01u;

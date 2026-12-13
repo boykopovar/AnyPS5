@@ -313,6 +313,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
 
     const bool merged = !setup.hostBlend && (blendControl != 0u || (exportedMask & 7u) != 7u);
     color.mergeBlend = blendControl == 0u || !merged ? 0u : AgcDriver::Graphics::PackedBlendControl(blendControl);
+    color.mergeBlendConstants = {std::bit_cast<std::uint32_t>(BlendConstants[2]), std::bit_cast<std::uint32_t>(BlendConstants[1]), std::bit_cast<std::uint32_t>(BlendConstants[0]), std::bit_cast<std::uint32_t>(BlendConstants[3])};
     color.partialWriteMask = merged ? AgcDriver::Graphics::PackedWriteMask(color.packing, color.componentMapping, exportedMask & 7u) : 0u;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
