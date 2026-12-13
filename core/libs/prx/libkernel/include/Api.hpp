@@ -175,7 +175,7 @@ int APS5_VABI sceKernelStreamWriteDelete(void);
 int APS5_VABI sceKernelStreamWriteRead(void);
 int APS5_VABI sceKernelStreamWriteStat(void);
 int APS5_VABI sceKernelStreamWriteWrite(void);
-int APS5_VABI __Ux86_64_setcontext();
+int APS5_VABI __Ux86_64_setcontext(const UserUcontext* context);
 int APS5_VABI sceKernelAioDeleteRequest(int32_t id, int32_t* ret);
 int APS5_VABI sceKernelAioDeleteRequests(int32_t* id, int32_t num, int32_t* ret);
 int APS5_VABI sceKernelAioCancelRequest(int32_t id, int32_t* state);
