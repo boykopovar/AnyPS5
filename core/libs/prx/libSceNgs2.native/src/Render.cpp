@@ -40,17 +40,22 @@ void Ngs2BindSamplerBlock(Ngs2Voice& voice, bool restartDecoder) {
     block.started = true;
 }
 
+static bool RepeatBlockData(Ngs2Block& block) {
+    if (block.info.num_repeats <= 1) return false;
+    if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
+    block.numRepeated++;
+    block.dataCursor = 0;
+    return true;
+}
+
 bool Ngs2FinishBlock(Ngs2Voice& voice) {
     auto& block = voice.blocks.front();
     if (block.data != nullptr) {
         voice.decodedBytes += block.info.data_size > block.dataCursor ? block.info.data_size - block.dataCursor : 0;
     }
-    const bool repeat = block.info.num_repeats > 1;
+    const bool repeat = RepeatBlockData(block);
     if (repeat) {
-        if (block.info.num_repeats != UINT32_MAX) block.info.num_repeats--;
-        block.numRepeated++;
         block.started = false;
-        block.dataCursor = 0;
         if (voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_ATRAC9) {
             voice.atrac9.restartOnDrain = true;
         }
@@ -93,11 +98,7 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
         if (block.data != nullptr && block.dataCursor >= block.info.data_size) {
             if (voice.blocks.size() == 1 && voice.acceptsBlocks) break;
             const auto samples = static_cast<std::uint64_t>(block.info.num_skip_samples) + block.info.num_samples;
-            if (block.info.num_repeats == UINT32_MAX && voice.blocks.size() > 1 && block.info.data_size != 0 && samples * frameBytes > block.info.data_size) {
-                block.dataCursor = 0;
-                ++block.numRepeated;
-                continue;
-            }
+            if (voice.blocks.size() > 1 && block.info.data_size != 0 && samples * frameBytes > block.info.data_size && RepeatBlockData(block)) continue;
             Ngs2FinishBlock(voice);
             continue;
         }
@@ -115,6 +116,9 @@ std::uint32_t Ngs2ReadSamplerPcm(Ngs2Voice& voice, float* dest, std::uint32_t st
             voice.waveformData = block.data == nullptr ? nullptr : block.data + block.dataCursor;
         }
         if (voice.pcmRemaining == 0) Ngs2FinishBlock(voice);
+    }
+    if (!PS4_LIBRARY && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+        std::atomic_ref<bool>(voice.pcmCursorPossible).store(!voice.blocks.empty() && voice.blocks.front().started, std::memory_order_release);
     }
     return written;
 }
@@ -528,9 +532,7 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
     voice.hasSamples = false;
     const bool pitchShiftActive = (Ngs2HasPitchShift(voice) || voice.IsSampler() || voice.IsMixer()) &&
         (voice.state == Ngs2PlayState::Paused || voice.outputTransition == Ngs2VoiceTransition::Stop || voice.outputTransition == Ngs2VoiceTransition::Kill);
-    const bool frozenSampler = voice.IsSampler() && voice.state == Ngs2PlayState::Paused &&
-        (voice.stateFlags & (SCE_NGS2_VOICE_STATE_FLAG_PAUSED | SCE_NGS2_VOICE_STATE_FLAG_PLAYING)) ==
-        (SCE_NGS2_VOICE_STATE_FLAG_PAUSED | SCE_NGS2_VOICE_STATE_FLAG_PLAYING);
+    const bool frozenSampler = voice.IsSampler() && voice.state == Ngs2PlayState::Paused && voice.pausedAfterDecode;
     if ((voice.state == Ngs2PlayState::Playing || pitchShiftActive) && voice.channels != 0) {
         if (voice.rack->rackId == SCE_NGS2_RACK_ID_SAMPLER || voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SAMPLER) {
             if (frozenSampler) RunFiltersOverSilence(voice, grain);
@@ -743,6 +745,11 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
         for (auto& voice : rack->voices) {
             voice.ApplyPendingControls();
             voice.decodePendingAtGrain = Ngs2DecodePending(voice);
+            if (!PS4_LIBRARY && voice.IsSampler() && voice.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L) {
+                const bool frozen = voice.state == Ngs2PlayState::Paused && voice.pausedAfterDecode;
+                const bool mayStart = ScheduledVoice(voice) && !frozen && voice.outputTransition != Ngs2VoiceTransition::Kill;
+                voice.pcmCursorPossible = !voice.blocks.empty() && (voice.blocks.front().started || mayStart);
+            }
             voice.rendered = false;
             Ngs2PublishSamplerState(voice);
             if (voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_MASTERING) voice.publishedMasteringChannelPeaks = voice.masteringChannelPeaks;
@@ -808,8 +815,13 @@ void Ngs2RenderSystem(Ngs2System& system, const Ngs2RenderBufferInfo* bufferInfo
             if (voice->state == Ngs2PlayState::Stopped) voice->state = Ngs2PlayState::Empty;
             const bool wasPaused = (voice->stateFlags & SCE_NGS2_VOICE_STATE_FLAG_PAUSED) != 0;
             voice->stateFlags = static_cast<std::uint32_t>(voice->state);
-            if (wasPaused && voice->state == Ngs2PlayState::Paused && voice->IsSampler()) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
-            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_EMPTY;
+            voice->pausedAfterDecode = wasPaused && voice->state == Ngs2PlayState::Paused && voice->IsSampler();
+            if (voice->pausedAfterDecode && !PS4_LIBRARY) voice->stateFlags |= SCE_NGS2_VOICE_STATE_FLAG_PLAYING;
+            if (voice->state == Ngs2PlayState::Playing && voice->IsSampler() && voice->samplerStarved && voice->acceptsBlocks) {
+                voice->stateFlags = PS4_LIBRARY
+                    ? static_cast<std::uint32_t>(SCE_NGS2_VOICE_STATE_FLAG_INUSE | SCE_NGS2_VOICE_STATE_FLAG_EMPTY)
+                    : static_cast<std::uint32_t>(voice->stateFlags | SCE_NGS2_VOICE_STATE_FLAG_EMPTY);
+            }
             Ngs2PublishSamplerState(*voice);
         }
         std::vector<std::pair<Ngs2Voice*, Ngs2QueuedCallback>> events;

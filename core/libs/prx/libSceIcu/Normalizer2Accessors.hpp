@@ -7,6 +7,15 @@ struct USet;
 namespace Icu {
 struct Normalizer2;
 struct Normalizer2Impl;
+
+struct SetAdder {
+    USet* set;
+    void (APS5_VABI* add)(USet*, std::int32_t);
+    void (APS5_VABI* addRange)(USet*, std::int32_t, std::int32_t);
+    void (APS5_VABI* addString)(USet*, const char16_t*, std::int32_t);
+    void (APS5_VABI* remove)(USet*, std::int32_t);
+    void (APS5_VABI* removeRange)(USet*, std::int32_t, std::int32_t);
+};
 } // namespace Icu
 
 extern "C" {
@@ -35,6 +44,14 @@ const char16_t* APS5_VABI _ZNK6icu_6815Normalizer2Impl19getRawDecompositionEiPDs
 std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl23hasDecompBoundaryBeforeEi_nid_postfix(const Icu::Normalizer2Impl*, std::int32_t);
 std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl29norm16HasDecompBoundaryBeforeEt_nid_postfix(const Icu::Normalizer2Impl*,
                                                                                               std::uint16_t);
+std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl22hasDecompBoundaryAfterEi_nid_postfix(const Icu::Normalizer2Impl*, std::int32_t);
+std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl28norm16HasDecompBoundaryAfterEt_nid_postfix(const Icu::Normalizer2Impl*,
+                                                                                             std::uint16_t);
+void APS5_VABI _ZNK6icu_6815Normalizer2Impl17addPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix(const Icu::Normalizer2Impl*,
+                                                                                                   const Icu::SetAdder*,
+                                                                                                   std::int32_t*);
+void APS5_VABI _ZNK6icu_6815Normalizer2Impl26addCanonIterPropertyStartsEPK9USetAdderR10UErrorCode_nid_postfix(
+    const Icu::Normalizer2Impl*, const Icu::SetAdder*, std::int32_t*);
 std::int8_t APS5_VABI _ZNK6icu_6815Normalizer2Impl19ensureCanonIterDataER10UErrorCode_nid_postfix(const Icu::Normalizer2Impl*,
                                                                                                  std::int32_t*);
 void APS5_VABI _ZNK6icu_6815Normalizer2Impl12addLcccCharsERNS_10UnicodeSetE_nid_postfix(const Icu::Normalizer2Impl*, USet*);

@@ -1,12 +1,17 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "SceTypes.hpp"
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <source_location>
+#include <thread>
 
 namespace {
 
@@ -24,6 +29,72 @@ void Require(bool condition, std::source_location location = std::source_locatio
         std::fprintf(stderr, "Require failed at line %u\n", static_cast<unsigned>(location.line()));
         std::abort();
     }
+}
+
+std::atomic<std::uintptr_t> guestOutputAddress{0};
+std::atomic<bool> guestOutputEntered{false};
+std::atomic<bool> guestOutputRelease{false};
+
+void HoldGuestOutput(std::uintptr_t address, std::size_t) {
+    if (address != guestOutputAddress.load()) return;
+    guestOutputEntered.store(true);
+    while (!guestOutputRelease.load()) std::this_thread::sleep_for(std::chrono::microseconds(50));
+}
+
+bool WaitFor(const std::atomic<bool>& value, std::chrono::steady_clock::duration timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (value.load()) return true;
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+    return value.load();
+}
+
+int QueryGuestOutput(int kind, Pthread thread, void* destination) {
+    if (kind == 0) return scePthreadGetprio(thread, static_cast<int*>(destination));
+    if (kind == 1) return scePthreadGetaffinity(thread, static_cast<KernelCpumask*>(destination));
+    if (kind == 2) return scePthreadGetname(thread, static_cast<char*>(destination));
+    int policy = -1;
+    const int status = scePthreadGetschedparam(thread, &policy, static_cast<KernelSchedParam*>(destination));
+    if (status == 0) std::memcpy(static_cast<std::uint8_t*>(destination) + sizeof(KernelSchedParam), &policy, sizeof(policy));
+    return status;
+}
+
+void TestThreadGuestOutputsReleaseRegistry() {
+    const Pthread thread = scePthreadSelf();
+    Require(thread != nullptr);
+    for (int kind = 0; kind < 4; ++kind) {
+        std::array<std::uint64_t, 8> firstOutput{};
+        std::array<std::uint64_t, 8> secondOutput{};
+        guestOutputAddress.store(reinterpret_cast<std::uintptr_t>(firstOutput.data()));
+        guestOutputEntered.store(false);
+        guestOutputRelease.store(false);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HoldGuestOutput);
+        std::atomic<int> firstResult{-1};
+        std::atomic<int> secondResult{-1};
+        std::atomic<bool> secondStarted{false};
+        std::atomic<bool> secondFinished{false};
+        std::thread first([&] { firstResult.store(QueryGuestOutput(kind, thread, firstOutput.data())); });
+        Require(WaitFor(guestOutputEntered, std::chrono::seconds(5)));
+        std::thread second([&] {
+            secondStarted.store(true);
+            secondResult.store(QueryGuestOutput(kind, thread, secondOutput.data()));
+            secondFinished.store(true);
+        });
+        const bool started = WaitFor(secondStarted, std::chrono::seconds(5));
+        const bool registryFree = started && WaitFor(secondFinished, std::chrono::seconds(2));
+        guestOutputRelease.store(true);
+        first.join();
+        second.join();
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        guestOutputAddress.store(0);
+        Require(firstResult.load() == 0 && secondResult.load() == 0);
+        Require(started);
+        if (!registryFree) std::fprintf(stderr, "guest output %d held the thread registry lock across a host write\n", kind);
+        Require(registryFree);
+        Require(std::memcmp(firstOutput.data(), secondOutput.data(), firstOutput.size() * sizeof(firstOutput[0])) == 0);
+    }
+    std::printf("thread registry during guest outputs: priority, affinity, name and schedparam released the lock before host writes\n");
 }
 
 void TestThreadPriorityBounds() {
@@ -425,6 +496,7 @@ void TestCpusetAffinityBoundaries() {
 } // namespace
 
 int main() {
+    TestThreadGuestOutputsReleaseRegistry();
     TestThreadPriorityBounds();
     TestSchedulingPolicyBounds();
     TestProcessPriorityAndNice();
