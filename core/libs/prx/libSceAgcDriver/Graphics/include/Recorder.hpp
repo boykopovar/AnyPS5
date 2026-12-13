@@ -431,6 +431,14 @@ public:
         std::array<std::uint64_t, static_cast<std::size_t>(ReadKind::Count)> hits;
     };
     static ReadStatistics ReadCounts();
+    bool TransferLane() const;
+    VkCommandBuffer TransferCommands(VkPipelineStageFlags readerStages);
+    bool CopyOnTransferQueue(const Buffer& source, const Buffer& destination, VkDeviceSize bytes, VkPipelineStageFlags readerStages);
+    void HoldNextTransfer(VkSemaphore semaphore, std::uint64_t value);
+    struct TransferStatistics {
+        std::uint64_t submits, copies, bytes, refused;
+    };
+    static TransferStatistics TransferCounts();
     // Whether the OPEN (unsubmitted) batch writes the range: a wait on such a range must submit it.
     bool OpenWriteOverlaps(std::uint64_t address, std::size_t bytes) const;
     bool OpenCompletionPending() const;
@@ -1006,6 +1014,9 @@ private:
         std::vector<IndirectSite> indirectSites;
         std::uint64_t traceId = 0;
         bool submitted = false;
+        VkCommandBuffer transferCommands = VK_NULL_HANDLE;
+        VkPipelineStageFlags transferReaders = 0;
+        std::uint64_t transferSignal = 0;
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
@@ -1331,6 +1342,13 @@ private:
 
     Context context;
     VkSemaphore timeline = VK_NULL_HANDLE;
+    VkSemaphore transferTimeline = VK_NULL_HANDLE;
+    VkCommandPool transferPool = VK_NULL_HANDLE;
+    std::uint64_t transferValue = 0;
+    VkSemaphore transferHold = VK_NULL_HANDLE;
+    std::uint64_t transferHoldValue = 0;
+    void submitTransfer(Batch& batch);
+    void releaseTransfer(Batch& batch) noexcept;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
     mutable std::atomic<bool> deviceLost{false};

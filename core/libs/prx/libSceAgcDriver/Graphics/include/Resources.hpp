@@ -30,6 +30,9 @@ public:
     // Whether the CPU reads the mapping through its cache; reads of other host memory are very slow.
     bool HostCached() const { return (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; }
     void Invalidate();
+    VkDeviceMemory Memory() const { return memory; }
+    VkDeviceSize MemoryOffset() const { return offset; }
+    std::uint32_t MemoryType() const { return memoryType; }
 
 private:
     Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom);

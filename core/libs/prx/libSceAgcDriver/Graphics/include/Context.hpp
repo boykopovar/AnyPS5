@@ -330,6 +330,9 @@ struct Context {
     std::uint32_t settleFamily = 0;
     std::mutex* settleQueueMutex = nullptr;
     std::mutex* presentQueueMutex = nullptr;
+    VkQueue transferQueue = VK_NULL_HANDLE;
+    std::uint32_t transferFamily = 0;
+    std::mutex* transferQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
     VkDeviceSize (*retainedImageReclaim)(const Context& context, VkDeviceSize bytes) = nullptr;
