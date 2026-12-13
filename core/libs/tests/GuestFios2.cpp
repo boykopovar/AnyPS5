@@ -1102,13 +1102,16 @@ static void CheckCancelBatchDuringResume(const std::string& file) {
     REQUIRE(!sceFiosIsSuspended() && sceFiosIsIdle());
 }
 
+enum class CancelBatchAction { Delete, Cancel, SyncWait, SyncWaitForIO };
+
 struct CancelBatchThreadContext {
     std::mutex mutex;
     std::condition_variable changed;
     std::thread caller;
     std::thread::id batchThread = std::this_thread::get_id();
     SceFiosOp target = 0;
-    bool deleteTarget = false;
+    CancelBatchAction action = CancelBatchAction::Delete;
+    std::int64_t syncResult = SCE_FIOS_ERROR_UNKNOWN;
     bool callerReturned = false;
     bool progressedInCallback = false;
     bool releaseCompletion = false;
@@ -1124,7 +1127,7 @@ static int APS5_VABI TrackBatchTarget(void* context, SceFiosOp, SceFiosOpEvent e
         ++batch.completeCalls;
         batch.completionError = error;
         batch.changed.notify_all();
-        if (!batch.deleteTarget && std::this_thread::get_id() != batch.batchThread) {
+        if (batch.action == CancelBatchAction::Cancel && std::this_thread::get_id() != batch.batchThread) {
             batch.changed.wait_for(lock, std::chrono::seconds(5), [&] { return batch.releaseCompletion; });
         }
     } else if (event == SCE_FIOS_OPEVENT_DELETE) {
@@ -1137,23 +1140,36 @@ static int APS5_VABI ActOnBatchTarget(void* context, SceFiosOp, SceFiosOpEvent e
     if (event != SCE_FIOS_OPEVENT_COMPLETE) return 0;
     auto& batch = *static_cast<CancelBatchThreadContext*>(context);
     batch.caller = std::thread([&batch] {
-        if (batch.deleteTarget) sceFiosOpDelete(batch.target);
-        else sceFiosOpCancel(batch.target);
+        switch (batch.action) {
+        case CancelBatchAction::Delete:
+            sceFiosOpDelete(batch.target);
+            break;
+        case CancelBatchAction::Cancel:
+            sceFiosOpCancel(batch.target);
+            break;
+        case CancelBatchAction::SyncWait:
+            batch.syncResult = sceFiosOpSyncWait(batch.target);
+            break;
+        case CancelBatchAction::SyncWaitForIO:
+            batch.syncResult = sceFiosOpSyncWaitForIO(batch.target);
+            break;
+        }
         const std::lock_guard lock(batch.mutex);
         batch.callerReturned = true;
         batch.changed.notify_all();
     });
     std::unique_lock lock(batch.mutex);
+    const bool holdCompletion = batch.action == CancelBatchAction::Cancel;
     batch.changed.wait_for(lock, std::chrono::seconds(5), [&] {
-        return batch.callerReturned || (!batch.deleteTarget && batch.completeCalls != 0);
+        return batch.callerReturned || (holdCompletion && batch.completeCalls != 0);
     });
-    batch.progressedInCallback = batch.deleteTarget ? batch.callerReturned : batch.completeCalls != 0;
+    batch.progressedInCallback = holdCompletion ? batch.completeCalls != 0 : batch.callerReturned;
     return 0;
 }
 
-static bool CheckCancelBatchFromAnotherThread(const std::string& file, bool deleteTarget) {
+static bool CheckCancelBatchFromAnotherThread(const std::string& file, CancelBatchAction action, const char* actionName) {
     CancelBatchThreadContext batch;
-    batch.deleteTarget = deleteTarget;
+    batch.action = action;
     SceFiosOpAttr firstAttr{};
     firstAttr.pCallback = ActOnBatchTarget;
     firstAttr.pCallbackContext = &batch;
@@ -1174,7 +1190,7 @@ static bool CheckCancelBatchFromAnotherThread(const std::string& file, bool dele
         batch.changed.notify_all();
     }
     batch.caller.join();
-    if (!deleteTarget) {
+    if (action == CancelBatchAction::Cancel) {
         REQUIRE(sceFiosOpWait(batch.target) == SCE_FIOS_ERROR_CANCELLED);
         sceFiosOpDelete(batch.target);
     }
@@ -1184,8 +1200,10 @@ static bool CheckCancelBatchFromAnotherThread(const std::string& file, bool dele
     sceFiosResume();
 
     std::fprintf(stderr, "FIOS2_CANCEL_BATCH_THREAD action=%s progressed=%s completions=%u deletions=%u\n",
-                 deleteTarget ? "delete" : "cancel", batch.progressedInCallback ? "yes" : "no",
-                 batch.completeCalls, batch.deleteCalls);
+                 actionName, batch.progressedInCallback ? "yes" : "no", batch.completeCalls, batch.deleteCalls);
+    if (action == CancelBatchAction::SyncWait || action == CancelBatchAction::SyncWaitForIO) {
+        REQUIRE(batch.syncResult == SCE_FIOS_ERROR_CANCELLED);
+    }
     return batch.progressedInCallback && batch.completeCalls == 1 && batch.deleteCalls == 1 &&
            batch.completionError == SCE_FIOS_ERROR_CANCELLED && firstByte == 'x' && targetByte == 'x' &&
            !sceFiosIsSuspended() && sceFiosIsIdle();
@@ -2142,9 +2160,11 @@ int main(int argc, char** argv) {
     CheckInitialization();
     CheckSuspension(file);
     CheckCancelBatchDuringResume(file);
-    const bool deleteProgressed = CheckCancelBatchFromAnotherThread(file, true);
-    const bool cancelProgressed = CheckCancelBatchFromAnotherThread(file, false);
-    REQUIRE(deleteProgressed && cancelProgressed);
+    const bool deleteProgressed = CheckCancelBatchFromAnotherThread(file, CancelBatchAction::Delete, "delete");
+    const bool cancelProgressed = CheckCancelBatchFromAnotherThread(file, CancelBatchAction::Cancel, "cancel");
+    const bool syncWaitProgressed = CheckCancelBatchFromAnotherThread(file, CancelBatchAction::SyncWait, "sync_wait");
+    const bool syncWaitForIOProgressed = CheckCancelBatchFromAnotherThread(file, CancelBatchAction::SyncWaitForIO, "sync_wait_for_io");
+    REQUIRE(deleteProgressed && cancelProgressed && syncWaitProgressed && syncWaitForIOProgressed);
     CheckMutations(directory.generic_string());
     CheckPathMutations(directory.generic_string());
     CheckDirectoryCreateWithModeAnswers(directory.generic_string());

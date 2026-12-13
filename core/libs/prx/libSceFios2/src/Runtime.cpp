@@ -486,6 +486,8 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     if (found->queued) {
         found->syncRequested = true;
         Global().workAvailable.notify_one();
+    } else if (found->cancelled) {
+        CancelQueuedLocked(lock, found);
     }
 
     Global().finished.Wait(lock, [&] { return found->callbackFinished && !found->callbackExecuting; });
