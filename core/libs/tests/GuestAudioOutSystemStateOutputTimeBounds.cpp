@@ -4,6 +4,7 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/general/VabiMacros.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <source_location>
+#include <type_traits>
 
 namespace {
 
@@ -30,6 +32,16 @@ constexpr int PortTypeVibration = 10;
 constexpr int PortTypeAudio3D = 126;
 constexpr int PortTypeAux = 127;
 
+using GetSystemState = std::int32_t (APS5_VABI*)(AudioOutSystemState*);
+
+static_assert(sizeof(AudioOutSystemState*) == 8);
+static_assert(std::is_same_v<decltype(&sceAudioOutGetSystemState), GetSystemState>);
+static_assert(std::is_standard_layout_v<AudioOutSystemState>);
+static_assert(alignof(AudioOutSystemState) == 8);
+static_assert(std::is_same_v<decltype(AudioOutSystemState::loudness), float>);
+static_assert(sizeof(AudioOutSystemState::loudness) == 4);
+static_assert(std::is_same_v<decltype(AudioOutSystemState::reserved8), std::uint8_t[4]>);
+static_assert(std::is_same_v<decltype(AudioOutSystemState::reserved), std::uint64_t[3]>);
 static_assert(sizeof(AudioOutSystemState) == 32);
 static_assert(offsetof(AudioOutSystemState, loudness) == 0);
 static_assert(offsetof(AudioOutSystemState, reserved8) == 4);
