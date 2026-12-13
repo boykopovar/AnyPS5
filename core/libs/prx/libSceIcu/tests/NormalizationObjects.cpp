@@ -644,8 +644,10 @@ void APS5_VABI PassFree(const void*, void* ptr) {
 void TestGuestAllocationFailure() {
     const auto* nfc = NfcImpl();
     const std::u16string longInput(40, u'\u00E9');
-    GuestUnicodeString src(longInput);
     std::int32_t setupErr = Success;
+    u_setMemoryFunctions_nid_postfix(nullptr, PassAllocate, PassReallocate, PassFree, &setupErr);
+    ExpectInt(setupErr, Success, "install pass allocator");
+    GuestUnicodeString src(longInput);
     u_setMemoryFunctions_nid_postfix(nullptr, FailAllocate, PassReallocate, PassFree, &setupErr);
     ExpectInt(setupErr, Success, "install failing allocator");
 
@@ -756,8 +758,8 @@ int main() {
     TestNormalizer2ImplMethods();
     TestNormalizerStatic();
     TestHeapGrowthNormalization();
-    TestGuestAllocationFailure();
     TestSharedRefCountConcurrentRelease();
+    TestGuestAllocationFailure();
     std::printf("ok\n");
     return 0;
 }

@@ -1,11 +1,25 @@
-// Derived from icu4c/source/common/normalizer2impl.h, normalizer2impl.cpp, and unistr.cpp@049e0d6a420629ac7db77256987d083a563287b5
+// Derived from icu4c/source/common/normalizer2impl.h, normalizer2impl.cpp, unistr.cpp, and normlzr.cpp@049e0d6a420629ac7db77256987d083a563287b5
 // https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/normalizer2impl.cpp
+// https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/unistr.cpp
+// https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/normlzr.cpp
 //
-// The upstream file's notice, verbatim:
+// normalizer2impl.h / normalizer2impl.cpp notice, verbatim:
 //   © 2016 and later: Unicode, Inc. and others.
 //   License & terms of use: http://www.unicode.org/copyright.html
 //   Copyright (C) 2009-2014, International Business Machines
 //   Corporation and others.  All Rights Reserved.
+//
+// unistr.cpp notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 1999-2016, International Business Machines Corporation and
+//   others. All Rights Reserved.
+//
+// normlzr.cpp notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (c) 1996-2012, International Business Machines Corporation and
+//   others. All Rights Reserved.
 
 #include "prx/libSceIcu/NormalizationObjects.hpp"
 #include "prx/libSceIcu/Configuration.hpp"
