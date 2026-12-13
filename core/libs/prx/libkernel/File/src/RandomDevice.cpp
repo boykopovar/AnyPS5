@@ -102,6 +102,11 @@ int LockRandomDevice(int fd, int operation) {
     return AppArchiveLock_nid_no_patch(RANDOM_DEVICE_LOCK, &state->lock, operation);
 }
 
+void RememberNullDevice(int fd) {
+    std::lock_guard lock(g_mutex);
+    g_nullDescriptors.insert(fd);
+}
+
 void ForgetRandomDevice(int fd) {
     std::lock_guard lock(g_mutex);
     g_descriptors.erase(fd);

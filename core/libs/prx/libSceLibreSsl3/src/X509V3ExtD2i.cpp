@@ -57,6 +57,65 @@
  * Hudson (tjh@cryptsoft.com).
  *
  */
+/* Derived from LibreSSL 4.0.0 (openbsd ce488b78e0bd994780569df718596b9776ff681a)
+ * https://github.com/libressl/openbsd/blob/ce488b78e0bd994780569df718596b9776ff681a/src/lib/libcrypto/x509/x509_ncons.c */
+/* $OpenBSD: x509_ncons.c,v 1.11 2024/07/13 15:08:58 tb Exp $ */
+/* Written by Dr Stephen N Henson (steve@openssl.org) for the OpenSSL
+ * project.
+ */
+/* ====================================================================
+ * Copyright (c) 2003 The OpenSSL Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ *
+ * 3. All advertising materials mentioning features or use of this
+ *    software must display the following acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit. (http://www.OpenSSL.org/)"
+ *
+ * 4. The names "OpenSSL Toolkit" and "OpenSSL Project" must not be used to
+ *    endorse or promote products derived from this software without
+ *    prior written permission. For written permission, please contact
+ *    licensing@OpenSSL.org.
+ *
+ * 5. Products derived from this software may not be called "OpenSSL"
+ *    nor may "OpenSSL" appear in their names without prior written
+ *    permission of the OpenSSL Project.
+ *
+ * 6. Redistributions of any form whatsoever must retain the following
+ *    acknowledgment:
+ *    "This product includes software developed by the OpenSSL Project
+ *    for use in the OpenSSL Toolkit (http://www.OpenSSL.org/)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE OpenSSL PROJECT ``AS IS'' AND ANY
+ * EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+ * PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE OpenSSL PROJECT OR
+ * ITS CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
+ * STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ * ====================================================================
+ *
+ * This product includes cryptographic software written by Eric Young
+ * (eay@cryptsoft.com).  This product includes software written by Tim
+ * Hudson (tjh@cryptsoft.com).
+ *
+ */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -142,6 +201,7 @@ enum class Decoder {
     GeneralNames,
     PrecertSctList,
     CertSctList,
+    NameConstraints,
     IpAddrBlocks,
     AuthorityInfoAccess,
     CrlDistPoints,
@@ -189,7 +249,7 @@ constexpr Method Methods[] = {
     {398, Decoder::AuthorityInfoAccess},
     {401, Decoder::Unsupported},
     {430, Decoder::Object},
-    {666, Decoder::Unsupported},
+    {666, Decoder::NameConstraints},
     {747, Decoder::Unsupported},
     {748, Decoder::Integer},
     {770, Decoder::Unsupported},
@@ -2501,6 +2561,174 @@ void* NewAsIdentifiers(std::span<const unsigned char> value) {
     return identifiers.release();
 }
 
+struct GeneralSubtreeValue {
+    LibreSslGeneralName* base;
+    Asn1String* minimum;
+    Asn1String* maximum;
+};
+
+static_assert(sizeof(GeneralSubtreeValue) == 24 && offsetof(GeneralSubtreeValue, maximum) == 16);
+
+struct NameConstraintsValue {
+    LibreSslStack* permitted;
+    LibreSslStack* excluded;
+};
+
+static_assert(sizeof(NameConstraintsValue) == 16 && offsetof(NameConstraintsValue, excluded) == 8);
+
+void FreeGeneralSubtree(GeneralSubtreeValue* subtree) {
+    GENERAL_NAME_free_nid_postfix(subtree->base);
+    ASN1_INTEGER_free_nid_postfix(subtree->minimum);
+    ASN1_INTEGER_free_nid_postfix(subtree->maximum);
+    free_nid_postfix(subtree);
+}
+
+void FreeGeneralSubtrees(LibreSslStack* subtrees) {
+    if (!subtrees) return;
+    for (int index = 0; index < subtrees->num; ++index)
+        FreeGeneralSubtree(reinterpret_cast<GeneralSubtreeValue*>(subtrees->data[index]));
+    sk_free_nid_postfix(subtrees);
+}
+
+void FreeNameConstraints(NameConstraintsValue* constraints) {
+    FreeGeneralSubtrees(constraints->permitted);
+    FreeGeneralSubtrees(constraints->excluded);
+    free_nid_postfix(constraints);
+}
+
+bool ReadSubtreeBound(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, Asn1String*& bound) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutNestedErrors(3);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.constructed) {
+        PutError(TypeNotPrimitive);
+        PutNestedErrors(2);
+        return false;
+    }
+    bound = NewImplicitInteger(body.first(header.length));
+    if (!bound) {
+        PutNestedErrors(2);
+        return false;
+    }
+    body = body.subspan(header.length);
+    return true;
+}
+
+GeneralSubtreeValue* NewGeneralSubtree(std::span<const unsigned char>& input) {
+    Header header;
+    if (CheckTag(input, SequenceTag, 0, false, header) != TagCheck::Present) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    if (!header.constructed) {
+        PutError(SequenceNotConstructed);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("GENERAL_SUBTREE indefinite length");
+    std::span<const unsigned char> body = input.first(header.length);
+    input = input.subspan(header.length);
+    auto* allocated = static_cast<GeneralSubtreeValue*>(calloc_nid_postfix(1, sizeof(GeneralSubtreeValue)));
+    if (!allocated) {
+        PutError(MallocFailure);
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(allocated, FreeGeneralSubtree);
+    if (EndsDefiniteContent(body)) {
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    if (body.empty()) {
+        PutError(FieldMissing);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    subtree->base = NewGeneralName(body);
+    if (!subtree->base) {
+        PutNestedErrors(2);
+        return nullptr;
+    }
+    Asn1String** const bounds[] = {&subtree->minimum, &subtree->maximum};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) {
+            PutNestedErrors(1);
+            return nullptr;
+        }
+        if (body.empty()) return subtree.release();
+        if (!ReadSubtreeBound(body, tag, tag == 0, *bounds[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        PutNestedErrors(1);
+        return nullptr;
+    }
+    return subtree.release();
+}
+
+bool ReadGeneralSubtrees(std::span<const unsigned char>& body, std::uint32_t tag, bool optional, LibreSslStack*& subtrees) {
+    Header header;
+    switch (CheckTag(body, tag, ContextClass, optional, header)) {
+    case TagCheck::Absent:
+        return true;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return false;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("NAME_CONSTRAINTS indefinite subtrees");
+    std::span<const unsigned char> content = body.first(header.length);
+    body = body.subspan(header.length);
+    LibreSslStack* allocated = sk_new_nid_postfix(nullptr);
+    if (!allocated) {
+        PutError(MallocFailure);
+        return false;
+    }
+    std::unique_ptr<LibreSslStack, void (*)(LibreSslStack*)> list(allocated, FreeGeneralSubtrees);
+    while (!content.empty()) {
+        if (EndsDefiniteContent(content)) return false;
+        std::unique_ptr<GeneralSubtreeValue, void (*)(GeneralSubtreeValue*)> subtree(NewGeneralSubtree(content), FreeGeneralSubtree);
+        if (!subtree) return false;
+        if (sk_push_nid_postfix(list.get(), subtree.get()) == 0) {
+            PutError(MallocFailure);
+            return false;
+        }
+        subtree.release();
+    }
+    subtrees = list.release();
+    return true;
+}
+
+void* NewNameConstraints(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "NAME_CONSTRAINTS indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<NameConstraintsValue*>(calloc_nid_postfix(1, sizeof(NameConstraintsValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<NameConstraintsValue, void (*)(NameConstraintsValue*)> constraints(allocated, FreeNameConstraints);
+    LibreSslStack** const lists[] = {&constraints->permitted, &constraints->excluded};
+    for (std::uint32_t tag = 0; tag < 2; ++tag) {
+        if (EndsDefiniteContent(body)) return nullptr;
+        if (body.empty()) return constraints.release();
+        if (!ReadGeneralSubtrees(body, tag, tag == 0, *lists[tag])) return nullptr;
+    }
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return constraints.release();
+}
+
 struct IpRangeValue {
     Asn1String* min;
     Asn1String* max;
@@ -2844,6 +3072,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewSctList(value, SctSourceX509V3Extension);
     case Decoder::CertSctList:
         return NewSctList(value, SctSourceOcspStapledResponse);
+    case Decoder::NameConstraints:
+        return NewNameConstraints(value);
     case Decoder::IpAddrBlocks:
         return NewIpAddrBlocks(value);
     case Decoder::AuthorityInfoAccess:
