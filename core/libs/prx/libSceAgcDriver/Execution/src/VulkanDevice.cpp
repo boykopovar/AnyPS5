@@ -5858,7 +5858,7 @@ bool VulkanDevice::PrebuildGraphicsLibrariesAhead(const Graphics::ShaderStages& 
     for (const auto& shader : shaders) {
         if (shader.program != nullptr) spirvBytes += shader.program->spirv.size() * sizeof(std::uint32_t);
     }
-    const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+    const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes, state->prebuildStop.get_token());
     return admission.Admitted() && PrebuildGraphicsLibraries(stages, shaders);
 }
 
