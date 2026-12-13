@@ -65,9 +65,15 @@ void ensureTitleLoaded() {
     std::lock_guard lock(g_metadataMutex);
     if (g_titleLoaded) return;
     const auto parsed = parseParams(ResolvePath_nid_no_patch(AppMetadataParamJsonGuestPath), ResolvePath_nid_no_patch(AppMetadataParamSfoGuestPath));
-    copyToFixedBuffer(g_title, sizeof(g_title), parsed.title);
-    copyToFixedBuffer(g_titleId, sizeof(g_titleId), parsed.titleId);
-    if (!parsed.contentVersion.empty() && parsed.contentVersion.size() < sizeof(g_contentVersion)) copyToFixedBuffer(g_contentVersion, sizeof(g_contentVersion), parsed.contentVersion);
+    char title[sizeof(g_title)] = {};
+    char titleId[sizeof(g_titleId)] = {};
+    char contentVersion[sizeof(g_contentVersion)] = {};
+    copyToFixedBuffer(title, sizeof(title), parsed.title);
+    copyToFixedBuffer(titleId, sizeof(titleId), parsed.titleId);
+    if (!parsed.contentVersion.empty() && parsed.contentVersion.size() < sizeof(contentVersion)) copyToFixedBuffer(contentVersion, sizeof(contentVersion), parsed.contentVersion);
+    std::memcpy(g_title, title, sizeof(g_title));
+    std::memcpy(g_titleId, titleId, sizeof(g_titleId));
+    std::memcpy(g_contentVersion, contentVersion, sizeof(g_contentVersion));
     g_downloadDataSizeMiB = parsed.downloadDataSizeMiB;
     g_applicationCategoryType = parsed.applicationCategoryType;
     g_attribute3 = parsed.attribute3;
@@ -81,6 +87,7 @@ void ensureTitleLoaded() {
 }
 
 bool ProvideRunReportGame(RunReportGame* game) {
+    if (game == nullptr) return false;
     try {
         ensureTitleLoaded();
     } catch (const std::exception&) {
@@ -150,9 +157,11 @@ const bool g_dataMounted = [] {
 void ensureIconLoaded() {
     std::lock_guard lock(g_metadataMutex);
     if (g_iconAttempted) return;
-    g_iconAttempted = true;
     const auto resolvedPath = ResolvePath_nid_no_patch(AppMetadataIconGuestPath);
-    if (!fileExists(resolvedPath)) return;
+    if (!fileExists(resolvedPath)) {
+        g_iconAttempted = true;
+        return;
+    }
     std::ifstream file(resolvedPath, std::ios::binary);
     if (!file.is_open()) throw std::runtime_error("failed to open icon0.png");
     file.seekg(0, std::ios::end);
@@ -166,6 +175,7 @@ void ensureIconLoaded() {
     if (bytes.size() < 8 || std::memcmp(bytes.data(), PngSignature, sizeof(PngSignature)) != 0) throw std::runtime_error("icon0.png is not a valid PNG file");
     g_iconBytes = std::move(bytes);
     g_iconLoaded = true;
+    g_iconAttempted = true;
 }
 
 }
@@ -190,6 +200,7 @@ std::uint32_t GetAppAttribute3_nid_no_patch() {
 }
 
 bool GetAppParamSfoAttribute_nid_no_patch(std::uint32_t* attribute) {
+    if (attribute == nullptr) return false;
     ensureTitleLoaded();
     if (!g_paramSfoAttribute) return false;
     *attribute = *g_paramSfoAttribute;

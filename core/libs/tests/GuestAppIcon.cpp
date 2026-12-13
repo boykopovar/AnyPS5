@@ -1,6 +1,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
 #include "tests/CommandLineArgument.hpp"
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -47,27 +48,64 @@ int CheckValidIcon(const std::filesystem::path& root) {
     return 0;
 }
 
+void RequireIconThrow(std::string_view expectedMessage) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool threw = false;
+        try {
+            HasAppIcon_nid_postfix();
+        } catch (const std::runtime_error& error) {
+            threw = std::string_view(error.what()).find(expectedMessage) != std::string_view::npos;
+        }
+        Require(threw);
+    }
+}
+
 int CheckEmptyIcon(const std::filesystem::path& root) {
     std::filesystem::current_path(root);
-    bool threw = false;
-    try {
-        HasAppIcon_nid_postfix();
-    } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find("icon0.png is empty or unreadable") != std::string_view::npos;
-    }
-    Require(threw);
+    RequireIconThrow("icon0.png is empty or unreadable");
     return 0;
 }
 
 int CheckCorruptPng(const std::filesystem::path& root) {
     std::filesystem::current_path(root);
-    bool threw = false;
+    RequireIconThrow("icon0.png is not a valid PNG file");
+    return 0;
+}
+
+std::string BuildParamSfoWithAttribute(std::uint32_t attribute) {
+    const char title[] = "Example";
+    const char titleId[] = "CUSA00000";
+    const char keys[28] = "ATTRIBUTE\0TITLE\0TITLE_ID\0\0";
+    unsigned char bytes[118] = {
+        0, 'P', 'S', 'F', 1, 1, 0, 0, 68, 0, 0, 0, 96, 0, 0, 0, 3, 0, 0, 0,
+        0, 0, 4, 4, 4, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        10, 0, 4, 2, 8, 0, 0, 0, 8, 0, 0, 0, 4, 0, 0, 0,
+        16, 0, 4, 2, 10, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0
+    };
+    std::memcpy(bytes + 68, keys, sizeof(keys));
+    std::memcpy(bytes + 96, &attribute, sizeof(attribute));
+    std::memcpy(bytes + 100, title, sizeof(title));
+    std::memcpy(bytes + 108, titleId, sizeof(titleId));
+    return std::string(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+}
+
+int CheckNullAttributeNoMetadata(const std::filesystem::path& root) {
+    std::filesystem::current_path(root);
     try {
-        HasAppIcon_nid_postfix();
-    } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find("icon0.png is not a valid PNG file") != std::string_view::npos;
+        Require(!GetAppParamSfoAttribute_nid_no_patch(nullptr));
+    } catch (const std::exception&) {
+        return 1;
     }
-    Require(threw);
+    return 0;
+}
+
+int CheckNullAttributeWithParamSfo(const std::filesystem::path& root) {
+    std::filesystem::current_path(root);
+    Require(!GetAppParamSfoAttribute_nid_no_patch(nullptr));
+    std::uint32_t attribute = 0;
+    Require(GetAppParamSfoAttribute_nid_no_patch(&attribute));
+    Require(attribute == 0x12345678u);
+    Require(!GetAppParamSfoAttribute_nid_no_patch(nullptr));
     return 0;
 }
 
@@ -114,6 +152,8 @@ int main(int argc, char** argv) {
         if (mode == "--empty-icon") return CheckEmptyIcon(ArgumentPath(argv, 2));
         if (mode == "--corrupt-png") return CheckCorruptPng(ArgumentPath(argv, 2));
         if (mode == "--concurrent") return CheckConcurrentAccess(ArgumentPath(argv, 2));
+        if (mode == "--null-attribute-no-metadata") return CheckNullAttributeNoMetadata(ArgumentPath(argv, 2));
+        if (mode == "--null-attribute-with-sfo") return CheckNullAttributeWithParamSfo(ArgumentPath(argv, 2));
         return 1;
     }
 
@@ -128,6 +168,8 @@ int main(int argc, char** argv) {
     RunCase(ArgumentPath(argv, 0), "--corrupt-png", {{"icon0.png", corruptPng}});
     RunCase(ArgumentPath(argv, 0), "--corrupt-png", {{"icon0.png", shortPng}});
     RunCase(ArgumentPath(argv, 0), "--concurrent", {{"icon0.png", validPng}});
+    RunCase(ArgumentPath(argv, 0), "--null-attribute-no-metadata", {});
+    RunCase(ArgumentPath(argv, 0), "--null-attribute-with-sfo", {{"param.sfo", BuildParamSfoWithAttribute(0x12345678u)}});
 
     return 0;
 }
