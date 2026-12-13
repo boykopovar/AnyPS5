@@ -147,6 +147,7 @@
  */
 /* $OpenBSD: ssl_cert.c,v 1.64 2017/02/07 02:08:38 beck Exp $ */
 
+#include "prx/libSceLibreSsl/include/SslIdentity.hpp"
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
@@ -163,32 +164,6 @@ using namespace SslLayout;
 
 namespace {
 
-struct CertificateKey {
-    void* certificate;
-    void* privateKey;
-    const void* digest;
-};
-
-struct Certificate {
-    CertificateKey* key;
-    int valid;
-    std::uint64_t maskKeyExchange;
-    std::uint64_t maskAuthentication;
-    void* dhTemporary;
-    void* dhTemporaryCallback;
-    int dhTemporaryAuto;
-    void* ecdhTemporary;
-    void* ecdhTemporaryCallback;
-    int ecdhTemporaryAuto;
-    CertificateKey keys[7];
-    int references;
-};
-
-static_assert(sizeof(CertificateKey) == 24);
-static_assert(sizeof(Certificate) == 256);
-static_assert(offsetof(Certificate, valid) == 8);
-static_assert(offsetof(Certificate, keys) == 80);
-static_assert(offsetof(Certificate, references) == 248);
 static_assert(offsetof(LibreSslCtx, internal) == 112);
 static_assert(offsetof(LibreSslSsl, internal) == 224);
 static_assert(offsetof(LibreSslSslInternal, rwstate) == 156);
@@ -259,42 +234,6 @@ LibreSslCtxInternal& InternalOf(LibreSslCtx& ctx, const char* function) {
 LibreSslSslInternal& InternalOf(LibreSslSsl& ssl, const char* function) {
     if (!ssl.internal) throw std::invalid_argument(std::string(function) + ": null internal state");
     return *ssl.internal;
-}
-
-Certificate* NewCertificate() {
-    auto* certificate = static_cast<Certificate*>(calloc_nid_postfix(1, sizeof(Certificate)));
-    if (!certificate) return nullptr;
-    certificate->key = &certificate->keys[0];
-    certificate->references = 1;
-    return certificate;
-}
-
-Certificate* DuplicateCertificate(const Certificate& source) {
-    if (source.dhTemporary || source.ecdhTemporary) NotImplemented_nid_no_patch("SSL_new: duplicating temporary DH or ECDH parameters");
-    for (const CertificateKey& key : source.keys)
-        if (key.certificate || key.privateKey) NotImplemented_nid_no_patch("SSL_new: duplicating a certificate or private key");
-    if (!source.key) throw std::invalid_argument("SSL_new: certificate without an active key");
-    auto* copy = static_cast<Certificate*>(calloc_nid_postfix(1, sizeof(Certificate)));
-    if (!copy) return nullptr;
-    copy->key = &copy->keys[source.key - &source.keys[0]];
-    copy->valid = source.valid;
-    copy->maskKeyExchange = source.maskKeyExchange;
-    copy->maskAuthentication = source.maskAuthentication;
-    copy->dhTemporaryCallback = source.dhTemporaryCallback;
-    copy->dhTemporaryAuto = source.dhTemporaryAuto;
-    copy->ecdhTemporaryCallback = source.ecdhTemporaryCallback;
-    copy->ecdhTemporaryAuto = source.ecdhTemporaryAuto;
-    copy->references = 1;
-    return copy;
-}
-
-void FreeCertificate(Certificate* certificate) {
-    if (!certificate) return;
-    if (std::atomic_ref<int>(certificate->references).fetch_sub(1) - 1 > 0) return;
-    if (certificate->dhTemporary || certificate->ecdhTemporary) NotImplemented_nid_no_patch("freeing temporary DH or ECDH parameters");
-    for (const CertificateKey& key : certificate->keys)
-        if (key.certificate || key.privateKey) NotImplemented_nid_no_patch("freeing a certificate or private key");
-    free_nid_postfix(certificate);
 }
 
 LibreSslStack* NewEmptyStack() {
@@ -412,7 +351,7 @@ void DestroySsl(LibreSslSsl& ssl, bool methodReady, bool releaseExData) {
     FreeStackShell(static_cast<LibreSslStack*>(ssl.cipherList));
     if (ssl.session) NotImplemented_nid_no_patch("SSL_free: SSL_SESSION");
     LibreSslClearCipherState_nid_no_patch(ssl, internal, "SSL_free");
-    FreeCertificate(static_cast<Certificate*>(ssl.cert));
+    FreeCertificate(static_cast<Certificate*>(ssl.cert), "SSL_free");
     free_nid_postfix(ssl.tlsextHostname);
     SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(ssl.initialCtx));
     FreeStackWithElements(Read<LibreSslStack*>(&internal, InternalClientCa), "SSL_free: client CA list");
@@ -440,7 +379,7 @@ bool PopulateSsl(LibreSslSsl& ssl, LibreSslCtx& ctx, LibreSslCtxInternal& ctxInt
     internal.mode = ctxInternal.mode;
     internal.maxCertList = ctxInternal.maxCertList;
     if (ctxInternal.cert) {
-        ssl.cert = DuplicateCertificate(*static_cast<const Certificate*>(ctxInternal.cert));
+        ssl.cert = DuplicateCertificate(*static_cast<const Certificate*>(ctxInternal.cert), "SSL_new");
         if (!ssl.cert) return false;
     } else {
         ssl.cert = nullptr;
@@ -625,7 +564,7 @@ void APS5_VABI SSL_CTX_free_nid_postfix(LibreSslCtx* ctx) {
     X509_STORE_free_nid_postfix(static_cast<LibreSslX509Store*>(context.certStore));
     FreeStackShell(static_cast<LibreSslStack*>(context.cipherList));
     FreeStackShell(static_cast<LibreSslStack*>(internal.cipherListById));
-    FreeCertificate(static_cast<Certificate*>(internal.cert));
+    FreeCertificate(static_cast<Certificate*>(internal.cert), "SSL_CTX_free");
     FreeStackWithElements(static_cast<LibreSslStack*>(internal.clientCa), "SSL_CTX_free: client CA list");
     FreeStackWithElements(static_cast<LibreSslStack*>(context.extraCerts), "SSL_CTX_free: extra certificates");
     if (internal.srtpProfiles) NotImplemented_nid_no_patch("SSL_CTX_free: SRTP profiles");
@@ -696,12 +635,12 @@ LibreSslCtx* APS5_VABI SSL_set_SSL_CTX_nid_postfix(LibreSslSsl* ssl, LibreSslCtx
     const auto* source = static_cast<const Certificate*>(CopyGuestRecord(&InternalOf(target, __func__), __func__).cert);
     if (!source) throw std::invalid_argument(std::string(__func__) + ": context without a certificate");
     auto* previous = static_cast<Certificate*>(connection.cert);
-    auto* certificate = DuplicateCertificate(*source);
+    auto* certificate = DuplicateCertificate(*source, "SSL_set_SSL_CTX");
     connection.cert = certificate;
     if (previous) {
         if (certificate)
             for (std::size_t i = 0; i < std::size(certificate->keys); ++i) certificate->keys[i].digest = previous->keys[i].digest;
-        FreeCertificate(previous);
+        FreeCertificate(previous, "SSL_set_SSL_CTX");
     }
     std::atomic_ref<int>(target.references).fetch_add(1);
     SSL_CTX_free_nid_postfix(static_cast<LibreSslCtx*>(connection.ctx));
