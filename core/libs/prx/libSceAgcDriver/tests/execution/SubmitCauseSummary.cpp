@@ -169,7 +169,7 @@ void WriteLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::u
     const std::array<std::byte, 4> bytes{std::byte{value}, std::byte{0}, std::byte{0}, std::byte{0}};
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, value, 0);
+        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, 4, value, 0);
         Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
     }
     Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");

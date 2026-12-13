@@ -80,7 +80,7 @@ void GpuLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::siz
     const auto fill = block.Address() + FillOffset;
     const auto address = static_cast<std::uint64_t>(static_cast<std::int64_t>(fill) + offset);
     const std::vector<std::uint32_t> label(labelBytes / 4, 0x5a5a5a5au);
-    Require(device.WriteLabelOnGpu(address, std::as_bytes(std::span(label)), 10, 0, false) == 0, "the label was not stored on the GPU");
+    Require(device.WriteLabelOnGpu(address, std::as_bytes(std::span(label)), 4, 10, 0, false) == 0, "the label was not stored on the GPU");
     Recorder::CloseLabelGroup(AgcDriver::GuestMemory::TrackerGeneration());
     if (submitted) device.SubmitRecorded(false);
     const auto ran = std::make_shared<bool>(false);
@@ -136,9 +136,9 @@ void CpuLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block, const st
     const auto fill = block.Address() + FillOffset;
     const std::uint32_t value = 0x5a5a5a5au;
     const auto bytes = std::as_bytes(std::span(&value, 1));
-    Require(device.WriteLabelOnGpu(fill, bytes, 10, 0, false) == 0, "the preceding GPU label was not recorded");
+    Require(device.WriteLabelOnGpu(fill, bytes, 4, 10, 0, false) == 0, "the preceding GPU label was not recorded");
     const auto address = overlaps ? fill + 12 : fill - 4;
-    recorder->AfterCompletions(address, bytes, 11, 0, false);
+    recorder->AfterCompletions(address, bytes, 4, 11, 0, false);
     const auto ran = std::make_shared<bool>(false);
     Require(device.AfterRecordedWork([ran] { *ran = true; }, false), "the completion observer was not queued");
     Require(recorder->CompletionLabelIn(address, 4), "the CPU label is not pending");

@@ -83,7 +83,7 @@ void Check(AgcDriver::VulkanDevice& device, GuestBlock& block, const std::string
         Require(device.FillBuffer(block.Address(BlockBytes - 16), 16, zero), "stale packet flush: old batch did not open");
         if (mode == "stale-deadline") {
             const auto bytes = std::as_bytes(std::span{&Value, 1});
-            const int outcome = device.WriteLabelOnGpu(block.Address(128), bytes, 1, 0, false);
+            const int outcome = device.WriteLabelOnGpu(block.Address(128), bytes, sizeof(Value), 1, 0, false);
             Require(outcome == 0 || outcome == 5, "stale packet flush: old label was not recorded on the GPU");
             Require(Recorder::PendingLabelSince().has_value(), "stale packet flush: old label has no deadline");
         } else {
@@ -94,7 +94,7 @@ void Check(AgcDriver::VulkanDevice& device, GuestBlock& block, const std::string
     const auto before = device.SubmittedEpoch();
     auto& deferred = deferredLabels();
     Require(deferred.labels.empty(), "stale packet flush: unexpected queued labels");
-    DeferredLabel label{block.Address(256), sizeof(Value), {}};
+    DeferredLabel label{block.Address(256), sizeof(Value), sizeof(Value), {}};
     std::memcpy(label.bytes.data(), &Value, sizeof(Value));
     deferred.labels.push_back(label);
     deferred.since = mode == "queued-overdue" ? std::chrono::steady_clock::now() - std::chrono::seconds(120) : std::chrono::steady_clock::now() + std::chrono::hours(1);

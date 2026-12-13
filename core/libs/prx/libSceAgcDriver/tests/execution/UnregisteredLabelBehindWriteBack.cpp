@@ -116,7 +116,7 @@ void WaitForGpu(AgcDriver::VulkanDevice& device, std::uint64_t epoch) {
 Outcome StoreAsDriver(AgcDriver::VulkanDevice& device, std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp) {
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
     Outcome outcome;
-    outcome.reason = device.WriteLabelOnGpu(address, bytes, stamp, 0, false);
+    outcome.reason = device.WriteLabelOnGpu(address, bytes, 4, stamp, 0, false);
     if (outcome.OnGpu()) {
         outcome.epoch = device.SubmitAndEpoch();
         return outcome;
@@ -186,7 +186,7 @@ bool StoreAfterCompletionStore(AgcDriver::VulkanDevice& device, const HostBlock&
     std::uint64_t firstEpoch = 0;
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(direct.Address() + 0x2000, std::as_bytes(std::span(&earlier, 1)), 3, 0, false);
+        const int reason = device.WriteLabelOnGpu(direct.Address() + 0x2000, std::as_bytes(std::span(&earlier, 1)), 4, 3, 0, false);
         if (reason != 5) {
             if (reason != 1) device.WaitIdle();
             AgcDriver::GuestMemory::Write(direct.Address() + 0x2000, std::as_bytes(std::span(&earlier, 1)), 4);

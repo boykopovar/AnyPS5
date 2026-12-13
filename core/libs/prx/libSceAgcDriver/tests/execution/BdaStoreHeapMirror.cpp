@@ -352,7 +352,7 @@ LabelOutcome StoreBesideLabel(AgcDriver::VulkanDevice& device, const GuestHeap& 
         heap.Store(labelOffset, Reused);
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto counted = Recorder::PendingCompletionLabels();
-        recorder->AfterCompletions(heap.Address() + labelOffset, label, 1, 0, true);
+        recorder->AfterCompletions(heap.Address() + labelOffset, label, 4, 1, 0, true);
         outcome.countedLabels = Recorder::PendingCompletionLabels() - counted;
     });
     outcome.overLabels = Recorder::WriteBacksOverLabels() - overBefore;
