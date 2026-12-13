@@ -1052,6 +1052,8 @@ static void CheckSuspension(const std::string& file) {
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second) && !sceFiosIsIdle());
     sceFiosOpRescheduleWithPriority(first, nullptr, 127);
     sceFiosOpRescheduleWithPriority(second, nullptr, -127);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
+    REQUIRE(sceFiosOpGetAttr(second)->priority == -127);
     sceFiosOpReschedule(INT32_MAX, nullptr);
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second));
     REQUIRE(sceFiosOpGetError(first) == 1 && g_completed == 0);

@@ -639,6 +639,13 @@ std::int32_t SetOpBuffer(SceFiosOp op, void* buffer) {
     return SCE_FIOS_OK;
 }
 
+void SetOpPriority(SceFiosOp op, std::int32_t priority) {
+    const std::lock_guard lock(Global().mutex);
+    const auto found = FindOp(Global(), op);
+    if (!found || found->done) return;
+    found->attr.priority = std::clamp<std::int32_t>(priority, -128, 127);
+}
+
 const SceFiosOpAttr* OpAttr(SceFiosOp op) {
     const std::lock_guard lock(Global().mutex);
     const auto found = FindOp(Global(), op);

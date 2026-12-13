@@ -397,8 +397,8 @@ bool APS5_VABI sceFiosIsValidHandle(SceFiosHandle handle) {
     return Fios::IsValidHandle(handle);
 }
 
-void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t) {
-    if (Fios::OpAttr(op) == nullptr || Fios::OpDone(op)) return;
+void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t priority) {
+    Fios::SetOpPriority(op, priority);
 }
 
 void APS5_VABI sceFiosOpReschedule(SceFiosOp op, const void* scheduler) {
