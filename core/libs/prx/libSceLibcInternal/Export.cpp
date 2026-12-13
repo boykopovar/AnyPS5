@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -226,105 +227,11 @@ int APS5_VABI sceLibcInternalPending4_130_nid_no_patch() {
 }
 APS5_EXPORT("mU88GYCirhI", sceLibcInternalPending4_130_nid_no_patch);
 
-int APS5_VABI sceLibcInternalPending4_131_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("5afBJmEfUQI", sceLibcInternalPending4_131_nid_no_patch);
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC1ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC1Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb0EEC2Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-void APS5_VABI _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
-}
-
-int APS5_VABI sceLibcInternalPending4_138_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("3cW6MrkCKt0", sceLibcInternalPending4_138_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_139_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("mbGmSOLXgN0", sceLibcInternalPending4_139_nid_no_patch);
-
 int APS5_VABI sceLibcInternalPending4_140_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("BuxsERsopss", sceLibcInternalPending4_140_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_141_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("9S960jA8tB0", sceLibcInternalPending4_141_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_142_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("TRn3cMU4mjY", sceLibcInternalPending4_142_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_143_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("nbTAoMwiO38", sceLibcInternalPending4_143_nid_no_patch);
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2EPKcm_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2ERKSt8_Locinfomb_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EEC2Em_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-void APS5_VABI _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix(void* self) {
-    _ZdlPv_nid_postfix(self);
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceLibcInternalPending4_150_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -446,9 +353,9 @@ struct GentimeText {
     int length;
 };
 
-GentimeText GentimeField(const char* guest, int index) {
+GentimeText GentimeField(const char* guest, int index, const char* function = "_Gentime") {
     std::string copy;
-    if (CopyGuestString_nid_no_patch(guest, 0x10000, copy) != 0) throw std::invalid_argument("_Gentime: an unreadable time information string");
+    if (CopyGuestString_nid_no_patch(guest, 0x10000, copy) != 0) throw std::invalid_argument(std::string(function) + ": an unreadable time information string");
     if (copy.empty()) return {guest, 0};
     const char separator = copy[0];
     std::size_t start = 1;
@@ -1018,35 +925,12 @@ int APS5_VABI _Getstr_nid_postfix() {
 }
 
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len) {
-    if (s == nullptr) {
-        if (len != nullptr) *len = 0;
-        return "";
-    }
-    const char sep = *s;
-    if (sep == '\0' || n < 0) {
-        while (*s != '\0') ++s;
-        if (len != nullptr) *len = 0;
-        return s;
-    }
-    ++s;
-    for (; 0 < n; --n) {
-        while (*s != '\0' && *s != sep) {
-            ++s;
-        }
-        if (*s == '\0') {
-            if (len != nullptr) *len = 0;
-            return s;
-        }
-        ++s;
-    }
-    const char* start = s;
-    while (*s != '\0' && *s != sep) {
-        ++s;
-    }
-    if (len != nullptr) {
-        *len = static_cast<int>(s - start);
-    }
-    return start;
+    const int savedErrno = errno;
+    const GentimeText field = s == nullptr ? GentimeText{"", 0} : GentimeField(s, n < 0 ? std::numeric_limits<int>::max() : n, "_Gettime");
+    const bool stored = len == nullptr || GuestCopyOut_nid_no_patch(len, &field.length, sizeof(field.length));
+    errno = savedErrno;
+    if (!stored) throw std::invalid_argument("_Gettime: an unwritable length");
+    return field.text;
 }
 
 const char* APS5_VABI _Getzone_nid_postfix() {

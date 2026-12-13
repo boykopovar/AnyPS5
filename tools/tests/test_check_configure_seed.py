@@ -67,6 +67,18 @@ class Tests(unittest.TestCase):
         seed.write_bytes(b'set("HAVE_B_H" "0" CACHE INTERNAL "Have include b.h")\nset("HAVE_A_H" "1" CACHE INTERNAL "Have include a.h")\n')
         self.assertEqual(self.run_tool(cache, seed).returncode, 1)
 
+    def test_byte_comparison_rejects_crlf_and_bom_without_rewriting(self):
+        cache, seed = self.root / "cache", self.root / "seed"
+        cache.write_bytes(b"//Have include a.h\nHAVE_A_H:INTERNAL=1\n")
+        canonical = b'set("HAVE_A_H" "1" CACHE INTERNAL "Have include a.h")\n'
+        for modified in (canonical.replace(b"\n", b"\r\n"), b"\xef\xbb\xbf" + canonical):
+            with self.subTest(modified=modified):
+                seed.write_bytes(modified)
+                result = self.run_tool(cache, seed)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("stale seed", result.stdout)
+                self.assertEqual(seed.read_bytes(), modified)
+
     def test_missing_cache_is_usage_error(self):
         result = self.run_tool(self.root / "nocache", self.root / "seed")
         self.assertEqual(result.returncode, 2)
