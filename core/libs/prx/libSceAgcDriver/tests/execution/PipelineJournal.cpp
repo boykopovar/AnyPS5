@@ -1254,6 +1254,26 @@ int CompileOnlyReplayTests() {
         const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
         Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
                 warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
+        using Outcome = AgcDriver::VulkanDevice::RetranslatedBuild::Outcome;
+        constexpr std::uint32_t OpCapability = 17u;
+        constexpr std::uint32_t KernelCapability = 6u;
+        auto newer = shader;
+        auto words = shader.spirv.Copy();
+        words[1] = warm.Target().spirvVersion + 0x100u;
+        newer.spirv = words;
+        const auto version = warm.BuildRetranslatedCompute(newer, push);
+        Require(version.outcome == Outcome::Refused && version.reason == "the re-translated SPIR-V version exceeds enabled device support",
+                "a re-translated module with a newer SPIR-V version than the device enables was not refused: " + version.reason);
+        auto kernel = shader;
+        words = shader.spirv.Copy();
+        std::size_t cursor = 5;
+        while (cursor < words.size() && (words[cursor] & 0xffffu) != OpCapability) cursor += words[cursor] >> 16u;
+        Require(cursor + 1u < words.size(), "the compiled module declares no capability");
+        words[cursor + 1u] = KernelCapability;
+        kernel.spirv = words;
+        const auto capability = warm.BuildRetranslatedCompute(kernel, push);
+        Require(capability.outcome == Outcome::Refused && capability.reason == "the re-translated SPIR-V capability is not enabled",
+                "a re-translated module with a capability the device does not enable was not refused: " + capability.reason);
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
