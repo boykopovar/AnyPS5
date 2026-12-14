@@ -26,6 +26,7 @@ OPERATIONS = (
     "reserve within existing reservation",
     "reserve",
 )
+OPERATION = re.compile("(" + "|".join(map(re.escape, OPERATIONS)) + ") ")
 
 
 @dataclass(frozen=True)
@@ -43,15 +44,18 @@ def parse_events(lines):
 
 def iter_events(lines):
     for number, line in enumerate(lines, 1):
+        if "[memory]" not in line:
+            continue
         for text in line.rstrip("\r\n").split("\r"):
             match = TRACE_PREFIX.match(text)
             if match is None:
                 continue
             detail = text[match.end():]
-            operation = next((item for item in OPERATIONS if detail.startswith(item + " ")), None)
-            if operation is None:
+            token = OPERATION.match(detail)
+            if token is None:
                 continue
-            address = RANGE.match(detail, len(operation) + 1)
+            operation = token[1]
+            address = RANGE.match(detail, token.end())
             if address is None:
                 raise ValueError(f"line {number}: {operation} event has no address range")
             start = 0 if address["address"] == "(nil)" else int(address["address"], 16)

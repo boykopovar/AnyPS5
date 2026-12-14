@@ -92,6 +92,9 @@ constexpr int errnoNotDir = 20;
 constexpr int freebsdGroupsMax = 1023;
 std::mutex supplementaryGroupsMutex;
 std::vector<std::uint32_t> supplementaryGroups{0};
+constexpr int cpumodeForGameMode0 = 1;
+constexpr int cpumodeForGameMode1 = 5;
+std::atomic<int> gameCpumode{1};
 std::mutex processPropertiesMutex;
 std::map<std::array<char, 32>, std::array<std::int64_t, 4>> processProperties;
 constexpr unsigned freebsdWaitOptions = 0x8000003Fu;
@@ -815,17 +818,15 @@ int WaitProcess_nid_no_patch(int pid, int* status, int options, GuestResourceUsa
         case 7: guestSignal = 10; break;
         case 10: guestSignal = 30; break;
         case 12: guestSignal = 31; break;
+        case 16: guestSignal = 10; break;
         case 17: guestSignal = 20; break;
         case 18: guestSignal = 19; break;
         case 19: guestSignal = 17; break;
         case 20: guestSignal = 18; break;
         case 23: guestSignal = 16; break;
         case 29: guestSignal = 23; break;
+        case 30: guestSignal = 65; break;
         case 31: guestSignal = 12; break;
-        case 16:
-        case 30:
-            NotImplemented_nid_no_patch("waitpid: a child stopped or died with a signal without a guest equivalent");
-            return -1;
         default: break;
         }
 #endif
@@ -1088,7 +1089,15 @@ int APS5_VABI sceKernelGetMainSocId(void) {
 }
 
 int APS5_VABI sceKernelGetCpumode(void) {
-    return 0;
+    return gameCpumode.load(std::memory_order_relaxed) == 0 ? cpumodeForGameMode0 : cpumodeForGameMode1;
+}
+
+int KernelGetCpumodeGame_nid_no_patch() {
+    return gameCpumode.load(std::memory_order_relaxed);
+}
+
+void KernelSetCpumodeGame_nid_no_patch(int mode) {
+    gameCpumode.store(mode, std::memory_order_relaxed);
 }
 
 std::uint64_t APS5_VABI sceKernelGetGPI(void) {

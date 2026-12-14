@@ -321,12 +321,15 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     const auto budget = Driver::DrawCacheBytes();
     const auto before = driver.DrawCacheCounters();
     std::uint64_t most = 0;
+    std::uint64_t copyBytes = 0;
     std::size_t entries = 0;
     for (std::size_t key = 0; key < DrawKeys; ++key) {
         for (std::size_t sight = 0; sight < 2; ++sight) {
             Draw(block, key);
             const auto size = driver.DrawCacheSize();
+            const auto pages = driver.DrawCacheChunks();
             Require(size.variantBytes <= budget, "image table draw cache bounds: after draw " + std::to_string(2 * key + sight) + " the draw cache kept " + std::to_string(size.entries) + " entries holding " + std::to_string(size.variantBytes >> 10u) + " KiB, over its budget of " + std::to_string(budget >> 10u) + " KiB");
+            if (size.entries != 0) copyBytes = std::max(copyBytes, (size.variantBytes - pages.bytes + pages.referencedBytes) / size.entries);
             most = std::max(most, size.variantBytes);
             entries = std::max(entries, size.entries);
         }
@@ -335,10 +338,10 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     const auto inserts = filled.inserts - before.inserts;
     const auto evictions = filled.evictions - before.evictions;
     const auto byteEvictions = filled.byteEvictions - before.byteEvictions;
-    const auto counts = " (" + std::to_string(inserts) + " inserts, " + std::to_string(evictions) + " evictions, " + std::to_string(byteEvictions) + " over the byte budget, at most " + std::to_string(entries) + " entries holding " + std::to_string(most >> 10u) + " KiB)";
+    const auto counts = " (" + std::to_string(inserts) + " inserts, " + std::to_string(evictions) + " evictions, " + std::to_string(byteEvictions) + " over the byte budget, at most " + std::to_string(entries) + " entries holding " + std::to_string(most >> 10u) + " KiB, " + std::to_string(driver.DrawCacheChunks().chunks) + " shared page groups)";
     Require(BrightestColor(block) == 3u, "image table draw cache bounds: the draws through the table wrote " + std::to_string(BrightestColor(block)) + ", expected 3");
     Require(entries >= 2 && inserts >= DrawKeys / 2, "image table draw cache bounds: the draws were not kept in the draw cache" + counts);
-    Require(inserts * (most / entries) > 2 * budget, "image table draw cache bounds: the draws did not insert more than twice the budget" + counts);
+    Require(inserts * copyBytes > 2 * budget, "image table draw cache bounds: the draws did not capture more than twice the budget, counting every entry's pages as its own (" + std::to_string(copyBytes >> 10u) + " KiB per entry)" + counts);
     Require(byteEvictions >= 1 && byteEvictions == evictions, "image table draw cache bounds: the draw cache was not bounded by its byte budget" + counts);
 
     fill(9u);
