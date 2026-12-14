@@ -64,6 +64,14 @@ void ReplaceDescriptor(ShaderRecompiler::RecompileResult& compiled, const Descri
     }
 }
 
+bool HeldDescriptor(const ShaderRecompiler::RecompileResult& compiled, const Descriptor& words) {
+    if (BoundBuffer(compiled, words)) return true;
+    return std::any_of(compiled.bindings.begin(), compiled.bindings.end(), [&](const auto& binding) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::FlattenedSrt && binding.role != ShaderRecompiler::DescriptorRole::ShaderData) return false;
+        return std::search(binding.guestDescriptor.begin(), binding.guestDescriptor.end(), words.begin(), words.end()) != binding.guestDescriptor.end();
+    });
+}
+
 bool HoldsWord(const ShaderRecompiler::RecompileResult& compiled, std::uint32_t value) {
     for (std::size_t at = 0; at + sizeof(std::uint32_t) <= compiled.pushConstants.size(); at += sizeof(std::uint32_t)) {
         std::uint32_t word = 0;
@@ -109,7 +117,7 @@ void Driver::addDispatchDonor(std::uint64_t identity, std::uint64_t key, std::sp
     if (donors.size() > MaxDonorsPerProgram) donors.pop_back();
 }
 
-std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, DispatchRelocationCounters& counters) {
+std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, std::span<const std::uint32_t> userData, DispatchRelocationCounters& counters) {
     if (donor.compiled == nullptr || donor.linking != nullptr || donor.memory != nullptr || donor.runBases.size() != donor.runs.size()) return nullptr;
     for (const auto& move : moves) {
         if (move.descriptor) continue;
@@ -184,7 +192,13 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
                 ++counters.descriptorChanged;
                 return false;
             }
-            if (known == descriptors.end()) addDescriptor(from, to);
+            if (known == descriptors.end()) {
+                if (!HeldDescriptor(*donor.compiled, from)) {
+                    ++counters.contentChanged;
+                    return false;
+                }
+                addDescriptor(from, to);
+            }
             at += DescriptorWords;
         }
         return true;
@@ -222,6 +236,12 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
             ++counters.descriptorSplit;
             return nullptr;
         }
+    }
+    for (std::size_t at = 0; at + DescriptorWords <= userData.size() && !descriptors.empty(); ++at) {
+        const auto kept = std::any_of(descriptors.begin(), descriptors.end(), [&](const auto& pair) { return std::equal(pair.first.begin(), pair.first.begin() + 3, userData.begin() + static_cast<std::ptrdiff_t>(at)); });
+        if (!kept) continue;
+        ++counters.descriptorSplit;
+        return nullptr;
     }
     if (!descriptors.empty() && UsesAddressTables(*donor.compiled)) {
         ++counters.descriptorChanged;
@@ -355,7 +375,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
         auto entry = std::make_shared<DispatchEntry>();
         for (const auto& variant : candidate.entry->variants) {
             if (variant == nullptr) continue;
-            if (auto copy = relocatedVariant(*variant, moves, userDescriptors, counters); copy != nullptr) {
+            if (auto copy = relocatedVariant(*variant, moves, userDescriptors, userData, counters); copy != nullptr) {
                 entry->variants.push_back(std::move(copy));
                 break;
             }

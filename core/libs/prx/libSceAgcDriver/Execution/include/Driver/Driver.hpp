@@ -288,7 +288,7 @@ private:
     static bool dispatchRelocationEnabled();
     void learnDispatchRelocation(std::uint64_t identity, std::uint64_t key, const DispatchVariant& variant, std::span<const std::uint32_t> userData);
     void addDispatchDonor(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData);
-    static std::shared_ptr<DispatchVariant> relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, DispatchRelocationCounters& counters);
+    static std::shared_ptr<DispatchVariant> relocatedVariant(const DispatchVariant& donor, std::span<const DispatchUserMove> moves, std::span<const DispatchDescriptorMove> userDescriptors, std::span<const std::uint32_t> userData, DispatchRelocationCounters& counters);
     void relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, std::span<const std::uint32_t> userData);
     void reportDispatchRelocation();
     static bool sameVertexInfo(const ShaderRecompiler::ShaderVertexStageInfo& a, const ShaderRecompiler::ShaderVertexStageInfo& b);
