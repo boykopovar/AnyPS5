@@ -32,6 +32,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -813,6 +814,35 @@ std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
     return failure;
 }
 
+std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    auto* driverRecorder = AgcDriver::Graphics::Recorder::Active();
+    std::string failure;
+    {
+        const auto other = OpenVulkanTestDevice();
+        Require(other != nullptr, "resident staging: cannot open a second device");
+        const auto device = AgcDriver::VulkanDeviceTestAccess::ContextOf(*other).device;
+        AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", device);
+        const auto labelled = delta.Now();
+        if (scene.CountsChecked() && (labelled.owed != 1 || labelled.landed != 0 || labelled.trapped != 0 || labelled.lost != 0)) failure = "a label on another device settled the driver's owed shadow: " + Describe(labelled);
+    }
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (driverRecorder != nullptr) driverRecorder->Activate();
+    }
+    scene.Release();
+    const auto counts = delta.Now();
+    failure = Join({failure, NodeMismatches(scene.nodes, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+    if (failure.empty() && scene.CountsChecked() && (idle.owed != 1 || counts.landedAccess != 1)) failure = "the driver's recorder did not copy back the shadow left owed across the second device: " + Describe(counts);
+    return failure;
+}
+
 void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);
     const bool configuredPass = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
@@ -826,7 +856,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     } restore{configured, configuredPass};
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, scene.resident);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
-    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 15> cases{{
+    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 16> cases{{
         {"two passes storing to one staged buffer", TwoPassesOneShadow},
         {"a submit after a label", SubmitAfterLabelJoins},
         {"a reused build reading a range a draw stored to", ReusedReaderSeesOwedBytes},
@@ -842,6 +872,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a copy packet reading a buffer a draw stored to", CopyPacketReadsShaderBytes},
         {"a second staged buffer past the cap", EvictionCopiesBackFirst},
         {"two dispatches filling one staged buffer", DispatchesShareOneShadow},
+        {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
     }};
     const char* mode = scene.resident ? "with resident staging" : "without resident staging";
     for (const auto& [name, test] : cases) {
