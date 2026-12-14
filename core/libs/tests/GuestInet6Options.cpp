@@ -118,6 +118,14 @@ static void CheckOptionWrites(int only) {
     if (selected(20)) Require(Faults([&] { inet6_opt_finish_nid_postfix(frozen + page - 4, 8, 3); }));
     if (selected(21)) Require(Faults([&] { inet6_opt_finish_nid_postfix(guarded + page, 8, -3); }));
     if (selected(22)) Require(inet6_opt_finish_nid_postfix(nullptr, 0, 3) == 8 && inet6_opt_finish_nid_postfix(nullptr, 0, 0) == 0);
+    if (selected(24)) {
+        std::uint8_t storage[64];
+        std::memset(storage, 0xEE, sizeof(storage));
+        void* appended = nullptr;
+        Require(inet6_opt_append_nid_postfix(storage + 32, 32, -11, 5, 8, 8, &appended) == 8);
+        Require(storage[20] == 0xEE && storage[21] == 1 && storage[22] == 7 && storage[23] == 0 && storage[29] == 0);
+        Require(storage[30] == 5 && storage[31] == 8 && appended == &storage[32] && storage[32] == 0xEE);
+    }
     if (selected(23)) {
         std::uint8_t ext[16];
         std::memset(ext, 0xEE, sizeof(ext));
@@ -134,8 +142,8 @@ int main(int argc, char** argv) {
     if (argc > 1) {
         char* end = nullptr;
         const long selector = std::strtol(argv[1], &end, 10);
-        if (end == argv[1] || *end != 0 || selector < 0 || selector > 23) {
-            std::fprintf(stderr, "inet6 options: the case selector must be 0 to 23\n");
+        if (end == argv[1] || *end != 0 || selector < 0 || selector > 24) {
+            std::fprintf(stderr, "inet6 options: the case selector must be 0 to 24\n");
             return 2;
         }
         CheckValueCopies(static_cast<int>(selector));

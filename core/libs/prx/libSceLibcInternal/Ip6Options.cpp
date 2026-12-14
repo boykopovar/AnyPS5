@@ -294,7 +294,7 @@ extern "C" int APS5_VABI inet6_opt_append_nid_postfix(void* extbuf, std::uint32_
     if (extlen && static_cast<std::uint32_t>(currentlen) > extlen) return -1;
     if (extbuf) {
         std::uint8_t* optp = static_cast<std::uint8_t*>(extbuf) + offset;
-        std::uint8_t record[9] = {};
+        std::uint8_t record[17] = {};
         int used = 0;
         if (padlen == 1) {
             record[used++] = Ip6OptPad1;
