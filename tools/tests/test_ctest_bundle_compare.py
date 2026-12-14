@@ -266,6 +266,8 @@ class BundleValidationTests(BundleFixture, unittest.TestCase):
                     "test.step_outcome: unsupported outcome")
         self.reject(lambda manifest: manifest["test"].update(exit_code="0"),
                     "test.exit_code: expected an integer or null")
+        self.reject(lambda manifest: manifest["test"].update(exit_code=True),
+                    "test.exit_code: expected an integer or null")
 
     def test_pr_heads_and_numbers_must_align_and_be_well_formed(self):
         self.reject(lambda manifest: manifest["test"].update(pr_numbers=["1"]),
@@ -292,6 +294,22 @@ class BundleValidationTests(BundleFixture, unittest.TestCase):
                     "source_matches_preparation: expected a boolean or null")
         self.reject(lambda manifest: manifest["source_at_collection"].update(head="e" * 40),
                     "source_matches_preparation contradicts source evidence")
+        for field, value in (("tracked_dirty", True), ("error", "synthetic failure")):
+            with self.subTest(field=field):
+                self.reject(
+                    lambda manifest, field=field, value=value: (
+                        manifest["source"].update({field: value}),
+                        manifest["source_at_collection"].update({field: value})),
+                    "source_matches_preparation contradicts source evidence")
+
+    def test_a_declared_mismatch_is_not_a_contradiction(self):
+        manifest = self.valid()
+        manifest["source_at_collection"]["head"] = "e" * 40
+        manifest["source_matches_preparation"] = False
+        try:
+            subject._validate_manifest(manifest)
+        except ValueError as error:
+            self.fail(f"a declared mismatch was rejected: {error}")
 
 
 class OutcomeTests(BundleFixture, unittest.TestCase):
