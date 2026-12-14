@@ -9718,6 +9718,7 @@ struct PassShadow {
     std::weak_ptr<void> owedToken;
     std::optional<Context> context;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
+    std::uint64_t reachSerial = 0;
     bool counted = false;
     bool trapped = false;
     bool published = false;
@@ -9795,9 +9796,36 @@ bool joinExempt(const PassShadow& shadow) {
     return keys != nullptr && std::find(keys->begin(), keys->end(), std::pair{shadow.begin, shadow.end}) != keys->end();
 }
 
+void assignReach(PassShadow& shadow, const GuestTopology& topology) {
+    shadow.reach.assign(1, {shadow.begin, shadow.end});
+    for (const auto& view : topology.views) {
+        if (view != std::pair{shadow.begin, shadow.end}) shadow.reach.push_back(view);
+    }
+    shadow.reachSerial = topology.serial;
+}
+
+void refreshResidentReach() {
+    const auto serial = GuestAliasSerial();
+    if (serial == 0) return;
+    std::vector<std::shared_ptr<PassShadow>> stale;
+    auto& shadows = Passes();
+    {
+        std::lock_guard lock(shadows.mutex);
+        for (const auto& [range, shadow] : shadows.entries) {
+            if (shadow->counted && shadow->reachSerial != serial) stale.push_back(shadow);
+        }
+    }
+    for (const auto& shadow : stale) {
+        const auto topology = guestTopology(shadow->begin, shadow->end);
+        std::lock_guard lock(shadows.mutex);
+        if (shadow->counted && shadow->reachSerial != serial) assignReach(*shadow, topology);
+    }
+}
+
 std::vector<std::shared_ptr<PassShadow>> owedResidents(std::uint64_t address, std::uint64_t end, bool honourExempt) {
     std::vector<std::shared_ptr<PassShadow>> found;
     if (residentOwed.load(std::memory_order_acquire) == 0) return found;
+    refreshResidentReach();
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
     for (const auto& [range, shadow] : shadows.entries) {
@@ -9975,10 +10003,7 @@ void markResidentOwed(const std::shared_ptr<PassShadow>& shadow, const Context& 
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
     shadow->context = context;
-    shadow->reach.assign(1, {shadow->begin, shadow->end});
-    for (const auto& view : topology.views) {
-        if (view != std::pair{shadow->begin, shadow->end}) shadow->reach.push_back(view);
-    }
+    assignReach(*shadow, topology);
     if (shadow->counted) return;
     shadow->counted = true;
     residentOwed.fetch_add(1, std::memory_order_acq_rel);

@@ -33,6 +33,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -286,10 +287,43 @@ public:
         Fill(Untouched);
         GuestAllocations::Mutation().Add(data, bytes, true, true, true);
     }
+#ifdef _WIN32
+    struct Shared {};
+    Region(std::size_t bytes, Shared) : bytes(bytes), arena(true) {
+        section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, static_cast<DWORD>(bytes), nullptr);
+        Require(section != nullptr, "resident staging: cannot create the shared section");
+        data = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
+        Require(data != nullptr, "resident staging: cannot allocate the shared guest region");
+        GuestArena::GuestArenaMap_nid_postfix(data, bytes, section, 0, PAGE_READWRITE);
+        Fill(Untouched);
+        GuestAllocations::Mutation().Add(data, bytes, true, true, true);
+    }
+    std::uint64_t MapView() {
+        Require(section != nullptr, "resident staging: only a shared region takes one more view");
+        if (view != nullptr) return reinterpret_cast<std::uintptr_t>(view);
+        view = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, BlockBytes));
+        Require(view != nullptr, "resident staging: cannot allocate the second guest view");
+        GuestArena::GuestArenaMap_nid_postfix(view, bytes, section, 0, PAGE_READWRITE);
+        GuestAllocations::Mutation().Add(view, bytes, true, true, true);
+        return reinterpret_cast<std::uintptr_t>(view);
+    }
+#endif
     ~Region() {
+#ifdef _WIN32
+        if (view != nullptr) {
+            GuestAllocations::Mutation().Remove(view);
+            GuestArena::GuestArenaReset_nid_postfix(view, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(view, bytes);
+        }
+#endif
         GuestAllocations::Mutation().Remove(data);
 #ifdef _WIN32
-        if (arena) {
+        if (section != nullptr) {
+            GuestArena::GuestArenaReset_nid_postfix(data, bytes);
+            GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+        } else if (arena) {
             GuestArena::GuestArenaReset_nid_postfix(data, bytes);
             GuestArena::GuestArenaRelease_nid_postfix(data, bytes);
         } else {
@@ -318,6 +352,10 @@ public:
 private:
     bool arena;
     std::uint8_t* data = nullptr;
+#ifdef _WIN32
+    HANDLE section = nullptr;
+    std::uint8_t* view = nullptr;
+#endif
 };
 
 void Import(const Region& region) {
@@ -347,15 +385,19 @@ std::uint32_t ExpectedRecord(std::uint32_t index, bool plain, bool marked) {
     return written ? ((y << 16u) | x) | (inMarked ? StoreMark : 0u) : Untouched;
 }
 
-std::string NodeMismatches(const Region& nodes, bool plain, bool marked, std::uint32_t cpuWord = Untouched) {
+std::string NodeMismatchesAt(std::uint64_t nodes, bool plain, bool marked, std::uint32_t cpuWord = Untouched) {
     std::size_t wrong = 0;
     std::string first;
     for (std::uint32_t index = 0; index < Nodes; ++index) {
         const auto expected = index == CpuIndex ? cpuWord : ExpectedRecord(index, plain, marked);
-        const auto record = nodes.Word(std::size_t{index} * 4u);
+        const auto record = std::atomic_ref<std::uint32_t>(*reinterpret_cast<std::uint32_t*>(nodes + std::size_t{index} * 4u)).load(std::memory_order_acquire);
         if (record != expected && wrong++ == 0) first = " (record " + std::to_string(index) + " is " + Hex(record) + ", not " + Hex(expected) + ")";
     }
     return wrong == 0 ? std::string{} : std::to_string(wrong) + " node records do not hold what the draws and the CPU stored" + first;
+}
+
+std::string NodeMismatches(const Region& nodes, bool plain, bool marked, std::uint32_t cpuWord = Untouched) {
+    return NodeMismatchesAt(nodes.Address(), plain, marked, cpuWord);
 }
 
 std::string TargetMismatches(const Region& target) {
@@ -412,9 +454,11 @@ struct Scene {
     bool resident;
     bool deferrable;
     bool traps;
+    Region* shared = nullptr;
 
     void Reset() const {
         for (const auto* region : {&control, &targetA, &targetB, &nodes, &otherNodes, &fills}) region->Fill(Untouched);
+        if (shared != nullptr) shared->Fill(Untouched);
     }
     bool CountsChecked() const { return resident && deferrable && StagingExpected(); }
     void SettleRecorded() const {
@@ -814,6 +858,33 @@ std::string ReusedReaderSeesOwedBytes(const Scene& scene) {
     return failure;
 }
 
+#ifdef _WIN32
+std::string LaterViewSeesOwedBytes(const Scene& scene) {
+    if (scene.shared == nullptr) return {};
+    auto& shared = *scene.shared;
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), shared.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    const auto view = shared.MapView();
+    AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
+    const auto viewed = delta.Now();
+    auto failure = NodeMismatchesAt(view, true, false);
+    if (!failure.empty()) failure = "read through the view mapped after the draw: " + failure;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (viewed.landedAccess != 1 || viewed.owed != 0) failure = "the access through the later view did not copy the owed shadow back: " + Describe(viewed);
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
+#endif
+
 std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
     scene.Reset();
     const Delta delta;
@@ -869,7 +940,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     } restore{configured, configuredPass};
     RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, scene.resident);
     RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
-    const std::array<std::pair<const char*, std::string (*)(const Scene&)>, 16> cases{{
+    const std::vector<std::pair<const char*, std::string (*)(const Scene&)>> cases{
         {"two passes storing to one staged buffer", TwoPassesOneShadow},
         {"a submit after a label", SubmitAfterLabelJoins},
         {"a reused build reading a range a draw stored to", ReusedReaderSeesOwedBytes},
@@ -885,8 +956,11 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"a copy packet reading a buffer a draw stored to", CopyPacketReadsShaderBytes},
         {"a second staged buffer past the cap", EvictionCopiesBackFirst},
         {"two dispatches filling one staged buffer", DispatchesShareOneShadow},
+#ifdef _WIN32
+        {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
+#endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
-    }};
+    };
     const char* mode = scene.resident ? "with resident staging" : "without resident staging";
     for (const auto& [name, test] : cases) {
         Reported.clear();
@@ -938,15 +1012,22 @@ int main() {
         Region otherNodes(NodeBytes);
         Region fills(NodeBytes);
         for (const auto* region : {&targetA, &targetB, &nodes, &otherNodes}) Import(*region);
+        std::optional<Region> shared;
+#ifdef _WIN32
+        if (AgcDriver::GuestMemory::WriteWatched()) {
+            shared.emplace(NodeBytes, Region::Shared{});
+            Import(*shared);
+        }
+#endif
         if (!AgcDriver::GuestMemory::Watched(targetA.Address(), TargetBytes)) {
             std::puts("resident staging tests skipped, the device does not keep host imports write-watched");
             return VulkanTestSkipped;
         }
         std::vector<std::string> failures;
 #ifdef _WIN32
-        RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps}, failures);
+        RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, shared ? &*shared : nullptr}, failures);
 #endif
-        RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, false, deferrable, traps}, failures);
+        RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, false, deferrable, traps, shared ? &*shared : nullptr}, failures);
         if (!failures.empty()) {
             std::string message = "resident staging: a staged buffer that GPU work stored to did not hold the stored bytes, or its shadow was copied in or back at the wrong time:";
             for (const auto& failure : failures) message += "\n  " + failure;
