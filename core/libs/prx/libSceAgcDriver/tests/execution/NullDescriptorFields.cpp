@@ -365,7 +365,11 @@ int main() {
             section(setting.name + ": buffers", [&] { Buffers(*device, setting, index * 2u); });
             section(setting.name + ": dispatch order", [&] { BufferOrder(*device, setting, index * 2u + 1u); });
             section(setting.name + ": image loads", [&] { LoadImages(*device, setting, index); });
-            section(setting.name + ": image samples", [&] { SampleImages(*device, setting, index); });
+            if (device->SamplerFilterMinmax()) {
+                section(setting.name + ": image samples", [&] { SampleImages(*device, setting, index); });
+            } else {
+                std::printf("null descriptor fields: %s: image samples skipped, the device has no min/max sampler reduction\n", setting.name.c_str());
+            }
             ++index;
         }
         GuestAllocations::Mutation().Remove(Texels.data());
