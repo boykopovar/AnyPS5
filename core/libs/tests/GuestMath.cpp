@@ -3134,6 +3134,37 @@ static void CheckConversionEndPointers() {
 
 static bool Near(double value, double expected, double tolerance) { return std::abs(value - expected) <= tolerance * std::abs(expected); }
 
+static void CheckTinyInverseTrig() {
+    const RestoreFloatingPointState saved;
+    const unsigned savedCsr = _mm_getcsr();
+    const int rounding[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        Require(std::fesetenv(FE_DFL_ENV) == 0 && std::fesetround(rounding[mode]) == 0);
+        for (unsigned denorm : {0u, 0x40u, 0x8000u, 0x8040u}) {
+            const unsigned control = 0x1f84u | (mode << 13) | denorm;
+            const auto check = [&](auto call, std::uint64_t input, std::uint64_t expected, unsigned flags) {
+                GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | 1u));
+                _mm_setcsr(control);
+                errno = 37;
+                const auto bits = std::bit_cast<std::uint64_t>(call(std::bit_cast<double>(input)));
+                Require(bits == expected && errno == 37);
+                Require(_mm_getcsr() == (control | flags));
+                Require((GuestCpu::X87Status() & 0x3fu) == 1u);
+            };
+            for (const auto sign : {0ull, 0x8000000000000000ull}) {
+                for (auto call : {asin_nid_postfix, atan_nid_postfix}) {
+                    check(call, sign, sign, 0);
+                    check(call, sign | 1u, sign | 1u, (denorm & 0x40u) != 0 ? 0u : 0x22u);
+                    check(call, sign | 0x3e3fffffffffffffull, sign | 0x3e3fffffffffffffull, 0x20u);
+                }
+                check(asin_nid_postfix, sign | 0x3e4fffffffffffffull, sign | 0x3e4fffffffffffffull, 0x20u);
+                check([](double y) { return atan2_nid_postfix(y, 2.0); }, sign | 0x3d70000000000000ull, sign | 0x3d60000000000000ull, 0x20u);
+            }
+        }
+    }
+    _mm_setcsr(savedCsr);
+}
+
 static void CheckAsin() {
     const double pi = 3.14159265358979323846;
     const double pi_2 = pi / 2;
@@ -6282,6 +6313,7 @@ int main() {
         }
     }
     std::feclearexcept(FE_ALL_EXCEPT);
+    CheckTinyInverseTrig();
     CheckAsin();
     const auto quotient = div_nid_postfix(7, 2);
     CheckAsinfErrno();
