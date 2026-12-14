@@ -93,9 +93,6 @@ APS5_EXPORT("5KUuEEmBTpo", RAND_load_file_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("EVP_MD_size_nid_no_patch") "jmp *__imp_EVP_MD_size_nid_postfix(%rip)\n");
 APS5_EXPORT("5VpbYYKsV38", EVP_MD_size_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("ASN1_STRING_type_nid_no_patch") "jmp *__imp_ASN1_STRING_type_nid_postfix(%rip)\n");
-APS5_EXPORT("5XfwSMKO0lA", ASN1_STRING_type_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("PEM_read_bio_X509_AUX_nid_no_patch") "jmp *__imp_PEM_read_bio_X509_AUX_nid_postfix(%rip)\n");
 APS5_EXPORT("5tmv0sLeWpU", PEM_read_bio_X509_AUX_nid_no_patch);
 

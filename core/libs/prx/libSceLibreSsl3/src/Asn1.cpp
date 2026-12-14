@@ -177,6 +177,11 @@ int APS5_VABI ASN1_STRING_to_UTF8_nid_disambig1_nid_postfix(unsigned char** outp
     return static_cast<int>(size);
 }
 
+int APS5_VABI ASN1_STRING_type_nid_disambig1_nid_postfix(const Asn1String* string) {
+    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
+    return ReadString(string, __func__).type;
+}
+
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer) {
     if (!integer) return;
     const Asn1String fields = ReadString(integer, __func__);
