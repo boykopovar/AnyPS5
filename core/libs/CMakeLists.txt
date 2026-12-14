@@ -2034,7 +2034,9 @@ if(BUILD_TESTING)
     target_link_libraries(guest_division_prx_abi_tests PRIVATE ${CMAKE_DL_LIBS})
     add_custom_target(guest_division_prx_library DEPENDS ${LIBC_PATCHED})
     add_dependencies(guest_division_prx_abi_tests guest_division_prx_library)
-    add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_division_prx_abi")
+    add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/guest_division_prx_abi")
     set_tests_properties(guest_division_prx_abi PROPERTIES TIMEOUT 20)
 
 endif()
