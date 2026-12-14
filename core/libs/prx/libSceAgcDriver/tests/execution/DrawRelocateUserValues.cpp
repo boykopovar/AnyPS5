@@ -34,14 +34,14 @@ namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
     static void SetPendingRelocation(std::uint64_t key, std::uint64_t alias, std::uint64_t identity, const std::shared_ptr<DrawEntry>& donor) {
-        auto& pending = Driver::Get().drawRelocationPending;
+        auto& pending = Driver::Get().drawRelocationsPending[key];
         pending = {};
         pending.key = key;
         pending.alias = alias;
         pending.identity = identity;
         pending.donor = donor;
     }
-    static void LearnPendingRelocation() { Driver::Get().learnPendingRelocation(); }
+    static void LearnPendingRelocation(std::uint64_t key) { Driver::Get().learnPendingRelocation(key); }
     static std::shared_ptr<const DrawRelocation> Relocation(std::uint64_t identity) {
         const auto found = Driver::Get().drawRelocations.find(identity);
         return found == Driver::Get().drawRelocations.end() ? nullptr : found->second;
@@ -390,7 +390,7 @@ void HighCalleeWordsLearnDeltaOffsets() {
 
     constexpr std::uint64_t DonorKey = 0x48494748ull, DonorAlias = 0x444f4e4f52ull, DonorIdentity = 0x5348415045ull;
     DriverTestAccess::SetPendingRelocation(DonorKey, DonorAlias, DonorIdentity, entry);
-    DriverTestAccess::LearnPendingRelocation();
+    DriverTestAccess::LearnPendingRelocation(DonorKey);
     const auto learned = DriverTestAccess::Relocation(DonorIdentity);
     Require(learned != nullptr, "the data donor did not teach a relocation shape");
     const auto& words = learned->words;
@@ -401,7 +401,7 @@ void HighCalleeWordsLearnDeltaOffsets() {
     constexpr std::uint64_t Keyed = 0x4b45594544ull, Aliased = 0x414c494153ull, Identity = 0x4944454e54ull;
     DriverTestAccess::InsertDraw(Keyed, entry);
     DriverTestAccess::SetPendingRelocation(Keyed, Aliased, Identity, {});
-    DriverTestAccess::LearnPendingRelocation();
+    DriverTestAccess::LearnPendingRelocation(Keyed);
     const auto keyed = DriverTestAccess::Relocation(Identity);
     Require(keyed != nullptr && keyed->words.size() == 1u && keyed->words[0].reads == expected, "the keyed entry learned different reads than the donor");
     Require(DriverTestAccess::AliasedKey(Aliased) == Keyed && DriverTestAccess::AliasedKey(DonorAlias) == DonorKey, "the learned aliases did not record their draw keys");
