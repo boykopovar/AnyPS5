@@ -3549,7 +3549,6 @@ void Driver::RegisterShader(const Shader* shader) {
     snapshot.header.resize(fields.header_size);
     std::memcpy(snapshot.header.data(), static_cast<const void*>(shader), fields.header_size);
 
-    transaction.Hold();
     {
         std::lock_guard lock(mutex);
         rethrowFailure();
@@ -3626,8 +3625,21 @@ void Driver::RegisterShader(const Shader* shader) {
         std::fprintf(stderr, "\n");
     }
     const auto published = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
+    transaction.Hold();
     std::lock_guard lock(mutex);
     rethrowFailure();
+    if (shaders != nullptr) {
+        const auto found = shaders->find(published->codeAddress);
+        if (found != shaders->end()) {
+            for (const auto& current : found->second) {
+                if (current->headerAddress == published->headerAddress && current->type == published->type && current->code == published->code && current->header == published->header && !RegisteredPreparationFailed(*current)) {
+                    PublishRegisteredShader(shaders, current);
+                    transaction.Commit();
+                    return;
+                }
+            }
+        }
+    }
     PublishRegisteredShader(shaders, published);
     if (shaders->find(NullPixelProgramAddress()) == shaders->end()) {
         PublishRegisteredShader(shaders, std::make_shared<const ShaderSnapshot>(PrepareNullPixelProgram(*localDevice)));
