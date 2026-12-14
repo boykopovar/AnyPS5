@@ -843,6 +843,162 @@ static void CheckTimedWriterTimeoutWakesWaiters() {
     Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
 }
 
+struct CrossThreadUnlockContext {
+    PthreadRwlock* lockA = nullptr;
+    PthreadRwlock* lockOther = nullptr;
+    std::atomic<bool> acquired{false};
+    std::atomic<bool> release{false};
+};
+
+static void* APS5_VABI AcquireBiasedOnly(void* arg) {
+    auto& ctx = *static_cast<CrossThreadUnlockContext*>(arg);
+    Require(scePthreadRwlockRdlock(ctx.lockA) == SCE_OK);
+    ctx.acquired.store(true, std::memory_order_release);
+    while (!ctx.release.load(std::memory_order_acquire)) std::this_thread::yield();
+    return nullptr;
+}
+
+static void* APS5_VABI HoldCountedRead(void* arg) {
+    auto& ctx = *static_cast<CrossThreadUnlockContext*>(arg);
+    Require(scePthreadRwlockRdlock(ctx.lockOther) == SCE_OK);
+    Require(scePthreadRwlockRdlock(ctx.lockA) == SCE_OK);
+    ctx.acquired.store(true, std::memory_order_release);
+    while (!ctx.release.load(std::memory_order_acquire)) std::this_thread::yield();
+    Require(scePthreadRwlockUnlock(ctx.lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockOther) == SCE_OK);
+    return nullptr;
+}
+
+static void* APS5_VABI UnlockFromOtherThread(void* arg) {
+    auto* rwlock = static_cast<PthreadRwlock*>(arg);
+    Require(scePthreadRwlockUnlock(rwlock) == SCE_OK);
+    return nullptr;
+}
+
+static void CheckCrossThreadBiasedUnlock() {
+    PthreadRwlock lockA = nullptr;
+    PthreadRwlock lockOther = nullptr;
+    Require(scePthreadRwlockInit(&lockA, nullptr, "cross_a") == SCE_OK);
+    Require(scePthreadRwlockInit(&lockOther, nullptr, "cross_other") == SCE_OK);
+    WarmBias(&lockA);
+    WarmBias(&lockOther);
+
+    CrossThreadUnlockContext t1Ctx{&lockA, nullptr};
+    Pthread t1 = nullptr;
+    Require(scePthreadCreate(&t1, nullptr, AcquireBiasedOnly, &t1Ctx, nullptr) == SCE_OK);
+    while (!t1Ctx.acquired.load(std::memory_order_acquire)) std::this_thread::yield();
+    Pthread t2 = nullptr;
+    Require(scePthreadCreate(&t2, nullptr, UnlockFromOtherThread, &lockA, nullptr) == SCE_OK);
+    Require(scePthreadJoin(t2, nullptr) == SCE_OK);
+    t1Ctx.release.store(true, std::memory_order_release);
+    Require(scePthreadJoin(t1, nullptr) == SCE_OK);
+    Require(scePthreadRwlockWrlock(&lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&lockA) == SCE_KERNEL_ERROR_EPERM);
+
+    WarmBias(&lockA);
+    WarmBias(&lockOther);
+    CrossThreadUnlockContext biasedCtx{&lockA, nullptr};
+    CrossThreadUnlockContext countedCtx{&lockA, &lockOther};
+    Pthread biasedThread = nullptr;
+    Pthread countedThread = nullptr;
+    Require(scePthreadCreate(&biasedThread, nullptr, AcquireBiasedOnly, &biasedCtx, nullptr) == SCE_OK);
+    while (!biasedCtx.acquired.load(std::memory_order_acquire)) std::this_thread::yield();
+    Require(scePthreadCreate(&countedThread, nullptr, HoldCountedRead, &countedCtx, nullptr) == SCE_OK);
+    while (!countedCtx.acquired.load(std::memory_order_acquire)) std::this_thread::yield();
+
+    Pthread remoteUnlocker = nullptr;
+    Require(scePthreadCreate(&remoteUnlocker, nullptr, UnlockFromOtherThread, &lockA, nullptr) == SCE_OK);
+    Require(scePthreadJoin(remoteUnlocker, nullptr) == SCE_OK);
+    Require(scePthreadRwlockTrywrlock(&lockA) == SCE_KERNEL_ERROR_EBUSY);
+
+    WaitingWriter writer{&lockA};
+    StartWaitingWriter(writer);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Require(!writer.acquired.load(std::memory_order_acquire));
+
+    countedCtx.release.store(true, std::memory_order_release);
+    Require(scePthreadJoin(countedThread, nullptr) == SCE_OK);
+    Require(scePthreadJoin(writer.thread, nullptr) == SCE_OK);
+    Require(writer.acquired.load(std::memory_order_acquire));
+
+    biasedCtx.release.store(true, std::memory_order_release);
+    Require(scePthreadJoin(biasedThread, nullptr) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&lockA) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&lockOther) == SCE_OK);
+}
+
+struct DrainCycleContext {
+    PthreadRwlock* lockA = nullptr;
+    PthreadRwlock* lockB = nullptr;
+    std::atomic<bool> holdingA{false};
+    std::atomic<bool> holdingB{false};
+    std::atomic<bool> startCycle{false};
+    std::atomic<bool> t1Done{false};
+    std::atomic<bool> t2Done{false};
+};
+
+static void* APS5_VABI DrainCycleT1(void* arg) {
+    auto& ctx = *static_cast<DrainCycleContext*>(arg);
+    Require(scePthreadRwlockRdlock(ctx.lockA) == SCE_OK);
+    ctx.holdingA.store(true, std::memory_order_release);
+    while (!ctx.startCycle.load(std::memory_order_acquire)) std::this_thread::yield();
+    Require(scePthreadRwlockWrlock(ctx.lockB) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockB) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockA) == SCE_OK);
+    ctx.t1Done.store(true, std::memory_order_release);
+    return nullptr;
+}
+
+static void* APS5_VABI DrainCycleT2(void* arg) {
+    auto& ctx = *static_cast<DrainCycleContext*>(arg);
+    Require(scePthreadRwlockRdlock(ctx.lockB) == SCE_OK);
+    ctx.holdingB.store(true, std::memory_order_release);
+    while (!ctx.startCycle.load(std::memory_order_acquire)) std::this_thread::yield();
+    Require(scePthreadRwlockRdlock(ctx.lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockB) == SCE_OK);
+    ctx.t2Done.store(true, std::memory_order_release);
+    return nullptr;
+}
+
+static void CheckDrainCycleNoDeadlock() {
+    PthreadRwlock lockA = nullptr;
+    PthreadRwlock lockB = nullptr;
+    Require(scePthreadRwlockInit(&lockA, nullptr, "cycle_a") == SCE_OK);
+    Require(scePthreadRwlockInit(&lockB, nullptr, "cycle_b") == SCE_OK);
+    WarmBias(&lockA);
+    WarmBias(&lockB);
+
+    DrainCycleContext ctx{&lockA, &lockB};
+    Pthread t1 = nullptr;
+    Pthread t2 = nullptr;
+    Require(scePthreadCreate(&t1, nullptr, DrainCycleT1, &ctx, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&t2, nullptr, DrainCycleT2, &ctx, nullptr) == SCE_OK);
+    while (!ctx.holdingA.load(std::memory_order_acquire) || !ctx.holdingB.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    WaitingWriter writer{&lockA};
+    StartWaitingWriter(writer);
+    RefusalProbe probe{&lockA};
+    Pthread prober = nullptr;
+    Require(scePthreadCreate(&prober, nullptr, ProbeRefusal, &probe, nullptr) == SCE_OK);
+    Require(scePthreadJoin(prober, nullptr) == SCE_OK);
+    Require(probe.result.load() == GUEST_EBUSY);
+
+    ctx.startCycle.store(true, std::memory_order_release);
+    Require(scePthreadJoin(t2, nullptr) == SCE_OK);
+    Require(scePthreadJoin(t1, nullptr) == SCE_OK);
+    Require(scePthreadJoin(writer.thread, nullptr) == SCE_OK);
+    Require(ctx.t1Done.load(std::memory_order_acquire));
+    Require(ctx.t2Done.load(std::memory_order_acquire));
+    Require(writer.acquired.load(std::memory_order_acquire));
+
+    Require(scePthreadRwlockDestroy(&lockA) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&lockB) == SCE_OK);
+}
+
 int main() {
     CheckBadPointers();
     CheckDestroyGuestSlots();
@@ -854,6 +1010,8 @@ int main() {
     CheckWaitingWriterHoldsBackNewReaders();
     CheckBiasedReadWriteExclusion();
     CheckExemptReaderDuringBiasDrainAndWriterQueue();
+    CheckCrossThreadBiasedUnlock();
+    CheckDrainCycleNoDeadlock();
     CheckTimedWriterTimeoutWakesWaiters();
     CheckConcurrentFirstWrlockExcludes();
     CheckDeadlinesBeyondTheClockRange();
