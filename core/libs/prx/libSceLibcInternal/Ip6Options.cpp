@@ -294,11 +294,19 @@ extern "C" int APS5_VABI inet6_opt_append_nid_postfix(void* extbuf, std::uint32_
     if (extlen && static_cast<std::uint32_t>(currentlen) > extlen) return -1;
     if (extbuf) {
         std::uint8_t* optp = static_cast<std::uint8_t*>(extbuf) + offset;
-        GuestWritePad(optp, padlen, __func__);
-        optp += padlen;
-        const std::uint8_t header[2] = {type, static_cast<std::uint8_t>(len)};
-        GuestStore(optp, header, sizeof(header), __func__);
-        optp += sizeof(header);
+        std::uint8_t record[9] = {};
+        int used = 0;
+        if (padlen == 1) {
+            record[used++] = Ip6OptPad1;
+        } else if (padlen > 0) {
+            record[0] = Ip6OptPadN;
+            record[1] = static_cast<std::uint8_t>(padlen - 2);
+            used = padlen;
+        }
+        record[used++] = type;
+        record[used++] = static_cast<std::uint8_t>(len);
+        GuestStore(optp, record, static_cast<std::size_t>(used), __func__);
+        optp += used;
         void* const data = optp;
         GuestStore(databufp, &data, sizeof(data), __func__);
     }
