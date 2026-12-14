@@ -188,8 +188,8 @@ class HostOnlyTestTargetsTests(unittest.TestCase):
         self.directory.cleanup()
 
     def target(self, name, kind="EXECUTABLE", source_dir="core/libs/prx/libX/tests",
-               sources=("core/libs/prx/libX/tests/t.cpp",), fragments=(), artifacts=()):
-        return {"id": name, "name": name, "type": kind, "paths": {"source": source_dir},
+               sources=("core/libs/prx/libX/tests/t.cpp",), fragments=(), artifacts=(), identifier=None):
+        return {"id": identifier or name, "name": name, "type": kind, "paths": {"source": source_dir},
                 "sources": [{"path": path} for path in sources], "dependencies": [],
                 "artifacts": [{"path": artifact} for artifact in artifacts],
                 "link": {"commandFragments": [{"fragment": fragment} for fragment in fragments]}}
@@ -245,8 +245,14 @@ class HostOnlyTestTargetsTests(unittest.TestCase):
         self.assertEqual(self.select([self.target("a")], ["docs/notes.md"]), [])
 
     def test_names_are_sorted_case_folded_and_deduplicated(self):
-        self.assertEqual(self.select([self.target("Beta"), self.target("alpha"), self.target("Beta")]),
-                         ["alpha", "Beta"])
+        targets = [self.target("Beta", identifier="beta_one"), self.target("alpha"),
+                   self.target("Beta", identifier="beta_two")]
+        self.assertEqual(self.select(targets), ["alpha", "Beta"])
+
+    def test_the_changed_path_selection_also_deduplicates(self):
+        targets = [self.target("Beta", identifier="beta_one", sources=("core/libs/prx/libX/tests/a.cpp",)),
+                   self.target("Beta", identifier="beta_two", sources=("core/libs/prx/libX/tests/a.cpp",))]
+        self.assertEqual(self.select(targets, ["core/libs/prx/libX/tests/a.cpp"]), ["Beta"])
 
 
 class TargetDocumentTests(unittest.TestCase):
