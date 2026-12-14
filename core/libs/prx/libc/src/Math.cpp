@@ -977,7 +977,6 @@ float APS5_VABI exp2f_nid_postfix(float x) {
         0x1.0000000000000p+0, 0x1.0b5586cf9890fp+0, 0x1.172b83c7d517bp+0, 0x1.2387a6e756238p+0,
         0x1.306fe0a31b715p+0, 0x1.3dea64c123422p+0, 0x1.4bfdad5362a27p+0, 0x1.5ab07dd485429p+0,
     };
-    static volatile float huge = 0x1p100f;
     static volatile float twom100 = 0x1p-100f;
     const float redux = 0x1.8p23f / 16;
     const float P1 = 0x1.62e430p-1f;
@@ -991,13 +990,11 @@ float APS5_VABI exp2f_nid_postfix(float x) {
             return (ix & 0x7fffff) != 0 || (hx & 0x80000000) == 0 ? x + x : 0.0f;
         }
         if (x >= 0x1.0p7f) {
-            errno = ERANGE;
-            volatile float overflow = huge * huge;
-            (void)overflow;
+            _Feraise_nid_postfix(0x08);
             return std::numeric_limits<float>::infinity();
         }
         if (x <= -0x1.2cp7f) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x10);
             return twom100 * twom100;
         }
     } else if (ix <= 0x33000000) {
@@ -1178,7 +1175,6 @@ double APS5_VABI exp2_nid_postfix(double x) {
     const double P3 = 0x1.c6b08d704a0a6p-5;
     const double P4 = 0x1.3b2ab88f70400p-7;
     const double P5 = 0x1.5d88003875c74p-10;
-    static volatile double huge = 0x1p1000;
     static volatile double twom1000 = 0x1p-1000;
     const std::uint64_t bits = std::bit_cast<std::uint64_t>(x);
     const std::uint32_t hx = static_cast<std::uint32_t>(bits >> 32);
@@ -1191,13 +1187,11 @@ double APS5_VABI exp2_nid_postfix(double x) {
             return 0.0;
         }
         if (x >= 0x1.0p10) {
-            errno = ERANGE;
-            volatile double overflow = huge * huge;
-            (void)overflow;
+            _Feraise_nid_postfix(0x08);
             return std::numeric_limits<double>::infinity();
         }
         if (x <= -0x1.0ccp10) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x10);
             return twom1000 * twom1000;
         }
     } else if (ix < 0x3c900000) {
@@ -1449,8 +1443,14 @@ double APS5_VABI acos_nid_postfix(double x) {
     const double w = AsinRational(z) * s + c;
     return 2.0 * (df + w);
 }
-double APS5_VABI sqrt_nid_postfix(double x) { return std::sqrt(x); }
-float APS5_VABI sqrtf_nid_postfix(float x) { return std::sqrt(x); }
+double APS5_VABI sqrt_nid_postfix(double x) {
+    if (std::isless(x, 0.0)) _Feraise_nid_postfix(0x01);
+    return std::sqrt(x);
+}
+float APS5_VABI sqrtf_nid_postfix(float x) {
+    if (std::isless(x, 0.0f)) _Feraise_nid_postfix(0x01);
+    return std::sqrt(x);
+}
 double APS5_VABI fabs_nid_postfix(double x) { return std::fabs(x); }
 float APS5_VABI fabsf_nid_postfix(float x) { return std::fabs(x); }
 long double APS5_VABI fabsl_nid_postfix(long double x) { return std::fabs(x); }
@@ -2469,7 +2469,7 @@ double APS5_VABI lgamma_r_nid_postfix(double x, int* signgamp) {
     errno = savedErrno;
     if (!written) throw std::invalid_argument("lgamma_r: unwritable signgamp");
     const double result = LgammaMsun(x);
-    if (std::isinf(result) && std::isfinite(x) && x <= 0 && std::floor(x) == x) errno = ERANGE;
+    if (std::isinf(result) && std::isfinite(x) && x <= 0 && std::floor(x) == x) _Feraise_nid_postfix(0x04);
     return result;
 }
 
@@ -3463,9 +3463,8 @@ static float LgammaMsunFloat(float x, int& sign) {
     sign = 1;
     if (ix >= 0x7f800000) return x * x;
     if (ix == 0 || (bits < 0 && ix >= 0x3f800000 && std::floor(x) == x)) {
-        errno = ERANGE;
-        static const volatile float zero = 0.0f;
-        return one / zero;
+        _Feraise_nid_postfix(0x04);
+        return std::numeric_limits<float>::infinity();
     }
     if (ix < 0x35000000) {
         if (bits < 0) sign = -1;
@@ -4140,12 +4139,11 @@ double APS5_VABI atanh_nid_postfix(double x) {
 float APS5_VABI atanhf_nid_postfix(float x) {
     const std::uint32_t magnitude = std::bit_cast<std::uint32_t>(x) & 0x7fffffffu;
     if (magnitude > 0x3f800000u) {
-        std::feraiseexcept(FE_INVALID);
-        errno = EDOM;
+        _Feraise_nid_postfix(0x01);
         return (x - x) / (x - x);
     }
     if (magnitude == 0x3f800000u) {
-        errno = ERANGE;
+        _Feraise_nid_postfix(0x04);
         return x / 0.0f;
     }
     if (magnitude < 0x31800000u && 1.0e30f + x > 0.0f) return x;
