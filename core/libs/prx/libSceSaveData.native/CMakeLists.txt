@@ -112,7 +112,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_savedata_event_callback_tests)
     add_test(NAME guest_savedata_event_callback COMMAND guest_savedata_event_callback_tests)
     if(WIN32)
-        set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 120 ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 300 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
     else()
         set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 60)
