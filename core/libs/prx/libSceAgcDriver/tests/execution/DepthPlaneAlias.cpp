@@ -102,6 +102,14 @@ int main() {
         draw();
         store();
         Require(Held(plane, Overwritten, 0.5f) == UnitTexels, "a depth draw after a write through another address was not stored");
+        const Surface mirrored{reinterpret_cast<std::uintptr_t>(other), 0, 0, false, VK_FORMAT_D32_SFLOAT, 0, 0, swizzle};
+        DrawOptions older = write;
+        older.minDepth = older.maxDepth = 0.25f;
+        Require(Draw(*device, shaders, mirrored, older, PlaneExtent, Colors) == PlaneTexels, "the draw through the second view did not cover the plane");
+        draw();
+        static_cast<void>(AgcDriver::Graphics::FlushDepthPlanes(mirrored.depth, PlaneBytes));
+        store();
+        Require(Held(plane, Overwritten, 0.5f) == UnitTexels, "an older depth plane saved through another address kept a newer one from being stored");
         std::cout << "depth plane alias tests passed\n";
         return 0;
     } catch (const std::exception& error) {

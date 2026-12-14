@@ -33,7 +33,7 @@ void AliasWrittenRanges(std::uint64_t address, std::size_t bytes, std::uint64_t 
         for (std::size_t offset = 0; offset < alias.bytes;) {
             const auto at = alias.alias + offset;
             const auto length = std::min<std::size_t>(alias.bytes - offset, WriteBlockBytes - at % WriteBlockBytes);
-            if (WrittenSince(at, length, generation)) {
+            if (WrittenBesidesImageSavesSince(at, length, generation)) {
                 const auto begin = static_cast<std::uint64_t>(alias.address) + offset;
                 if (!ranges.empty() && ranges.back().second == begin) ranges.back().second = begin + length;
                 else ranges.emplace_back(begin, begin + length);

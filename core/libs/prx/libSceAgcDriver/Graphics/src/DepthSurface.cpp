@@ -1492,7 +1492,7 @@ public:
         if (stencilBaseline.size() != static_cast<std::size_t>(end - begin) || (written && !GuestMemory::EqualsCommittedUnsynced(begin, stencilBaseline))) TakeStencilBaseline();
         stencilStale = true;
         stencilMark = nextPlaneSerial();
-        stencilWrittenAt = GuestMemory::TrackerGeneration();
+        if (written || stencilWrittenAt == 0) stencilWrittenAt = GuestMemory::TrackerGeneration();
         noteStalePlane(begin, end);
     }
 
@@ -1507,7 +1507,10 @@ public:
         ForgetClear(aspects);
         pendingClear |= aspects;
         if ((aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u) NoteDepthWork();
-        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) MarkStencilStale();
+        if ((aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u) {
+            stencilWrittenAt = GuestMemory::TrackerGeneration();
+            MarkStencilStale();
+        }
     }
 
     void NotePlaneFill(VkImageAspectFlagBits aspect, float depth, std::uint8_t stencil) {
