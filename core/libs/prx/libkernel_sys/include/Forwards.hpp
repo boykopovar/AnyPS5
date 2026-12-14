@@ -6,7 +6,7 @@
 
 extern "C" {
 
-int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(void);
+int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(const UserUcontext* context);
 int APS5_VABI __elf_phdr_match_addr_nid_disambig2_nid_postfix(const ModuleInfoEx* module, void* addr);
 int* APS5_VABI __error_nid_disambig2_nid_postfix(void);
 const char* APS5_VABI __inet_ntop_nid_disambig2_nid_postfix(int family, const void* source, char* destination, std::uint32_t capacity);

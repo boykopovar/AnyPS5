@@ -634,7 +634,6 @@ int APS5_VABI sysctl_nid_no_patch(const int* name, std::uint32_t nameLength, voi
         return -1;
     }
     if (name[0] < 0 || (name[0] >= 10 && name[0] < 256)) {
-        if (newValue != nullptr) throw std::runtime_error(std::string(__func__) + ": writing MIB under absent top-level node " + std::to_string(name[0]));
         *__error_nid_postfix() = 2;
         return -1;
     }

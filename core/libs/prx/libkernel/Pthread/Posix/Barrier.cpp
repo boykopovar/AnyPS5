@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Barrier.hpp"
 #include "prx/libc/include/General.hpp"
 #include <climits>
 #include <condition_variable>

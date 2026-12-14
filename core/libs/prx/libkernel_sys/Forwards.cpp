@@ -9,8 +9,8 @@ extern "C" {
 
 
 
-int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(void) {
-    return __Ux86_64_setcontext_nid_no_patch();
+int APS5_VABI __Ux86_64_setcontext_nid_disambig1_nid_postfix(const UserUcontext* context) {
+    return __Ux86_64_setcontext_nid_no_patch(context);
 }
 
 int APS5_VABI __elf_phdr_match_addr_nid_disambig2_nid_postfix(const ModuleInfoEx* module, void* addr) {

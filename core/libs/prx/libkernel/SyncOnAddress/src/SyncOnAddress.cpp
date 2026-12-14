@@ -594,7 +594,7 @@ int MutexWake2(void* object, std::uint64_t value) {
         while ((current & UMUTEX_CONTESTED) == 0 && (queue.size() > 1 || (current & ~UMUTEX_CONTESTED) != 0) &&
                !owner.compare_exchange_weak(current, current | UMUTEX_CONTESTED)) {
         }
-        if ((current & ~UMUTEX_CONTESTED) != 0) {
+        if ((current & ~UMUTEX_CONTESTED) != 0 && current != UMUTEX_RB_OWNERDEAD && current != UMUTEX_RB_NOTRECOV) {
             return;
         }
         AddressWaiter* waiter = queue.front();

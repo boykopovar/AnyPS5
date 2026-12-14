@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Spinlock.hpp"
 #include "SceTypes.hpp"
 #include "Common.hpp"
 #include <atomic>

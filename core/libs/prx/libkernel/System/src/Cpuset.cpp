@@ -111,8 +111,8 @@ int APS5_VABI cpuset_getid_nid_no_patch(int level, int which, std::int64_t id, i
     if (which < WhichThread || which > WhichDomain || which == WhichIrq || which == WhichDomain) {
         return Fail(GuestEinval);
     }
-    if (which != WhichProcess && which != WhichCpuset && which != WhichThread) {
-        NotImplemented_nid_no_patch("cpuset_getid other than process, thread or cpuset");
+    if (which == WhichJail) {
+        return Fail(GuestEsrch);
     }
     int resultId = 0;
     if (which == WhichProcess) {
