@@ -55,6 +55,16 @@ int APS5_VABI FT_Done_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary* libra
 }
 APS5_EXPORT("dH02CpEEcYk", FT_Done_FreeTypeForward_nid_no_patch);
 
+int APS5_VABI FT_ClassicKern_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FT_ClassicKern_Validate_nid_postfix(face, validationFlags, ckernTable);
+}
+APS5_EXPORT("pO0sA7m+UKY", FT_ClassicKern_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_ClassicKern_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_ClassicKern_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("exDiYq9Q1GM", FT_ClassicKern_FreeForward_nid_no_patch);
+
 void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph) {
     return FT_Done_Glyph_nid_postfix(glyph);
 }
