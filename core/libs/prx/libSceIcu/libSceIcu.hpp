@@ -54,6 +54,7 @@
 #include "Normalizer2Accessors.hpp"
 #include "FilteredNormalizerQueries.hpp"
 #include "Hangul.hpp"
+#include "LocaleKeywords.hpp"
 #include "Normalizer2ImplQueries.hpp"
 #include "FilteredNormalizerChecks.hpp"
 #include "Normalizer2Factories.hpp"

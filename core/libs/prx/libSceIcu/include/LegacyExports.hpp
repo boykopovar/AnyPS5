@@ -727,7 +727,6 @@ int APS5_VABI _ZN6icu_687UVector6assignERKS0_PFvP8UElementS4_ER10UErrorCode_nid_
 int APS5_VABI sceIcuLegacyUnknown_N757y37H3kg_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_N7JkETORE2E_nid_no_patch();
 int APS5_VABI _ZN6icu_6810Normalizer12setIndexOnlyEi_nid_postfix();
-int APS5_VABI _ZNK6icu_686Locale14createKeywordsER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_68plERKNS_13UnicodeStringES2__nid_postfix();
 int APS5_VABI _ZNK6icu_686Locale18getDisplayLanguageERKS0_RNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZThn8_N6icu_6813UnicodeFilter7matchesERKNS_11ReplaceableERiia_nid_postfix();
@@ -1003,7 +1002,6 @@ int APS5_VABI sceIcuLegacyUnknown_XfxCiapy168_nid_no_patch();
 int APS5_VABI _ZN6icu_686UStack16getStaticClassIDEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6813UnicodeString9getLengthEv_nid_postfix();
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKciP10UConverterR10UErrorCode_nid_postfix();
-int APS5_VABI _ZNK6icu_686Locale21createUnicodeKeywordsER10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6810StringPairC1ERKNS_13UnicodeStringES3__nid_postfix();
 int APS5_VABI _ZN6icu_6810UnicodeSetC1Eii_nid_postfix();
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EEC1Ev_nid_postfix();

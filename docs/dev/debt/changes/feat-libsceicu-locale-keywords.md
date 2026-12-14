@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [Locale keyword enumerations](../../../core/libs/prx/libSceIcu/LocaleKeywords.cpp) are unverified on a console. `Locale::createKeywords` and `createUnicodeKeywords` build 68.2's internal `KeywordEnumeration` and `UnicodeKeywordEnumeration` ([locid.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/locid.cpp)) in its 208-byte x86-64 layout on this module's `StringEnumeration`, with RTTI-free vtables. Keyword names come from the bundled ICU 78.1 `ulocimp_getKeywords`, and keys map through this module's `uloc_toUnicodeLocaleKey` with 78.1 tables. As in 68.2, a key without a Unicode form sets `U_ILLEGAL_ARGUMENT_ERROR` and `clone` returns a `KeywordEnumeration`. If the keyword buffer allocation fails, 68.2 returns it with a null buffer that `count` and `next` dereference, and deleting its `clone` frees the class ID byte; here the buffer stays empty and the destructor skips that free. Closes when: compared with the console.
