@@ -8,6 +8,7 @@
 #include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
+#include "CharStringClone.hpp"
 #include "Mutex.hpp"
 #include "Enumeration.hpp"
 #include "List.hpp"
