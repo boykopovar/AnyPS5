@@ -275,14 +275,10 @@ class StripCommentsAndRawTests(unittest.TestCase):
         self.assertNotIn("dropped", stripped)
 
     def test_a_raw_string_is_blanked_with_its_prefix(self):
-        text = 'auto s = R"x(a // b)x";\n'
-        stripped = self.strip(text)
-        self.assertNotIn("a // b", stripped)
-        self.assertNotIn('R"x(', stripped)
-        self.assertEqual(len(stripped), len(text))
+        self.assertEqual(self.strip('auto s = R"x(a // b)x";\n'), "auto s = " + " " * 13 + ";\n")
 
     def test_a_prefixed_raw_string_is_recognised(self):
-        self.assertNotIn("line", self.strip('auto s = u8R"q(line)q";\n'))
+        self.assertEqual(self.strip('auto s = u8R"q(line)q";\n'), "auto s = " + " " * 13 + ";\n")
 
     def test_a_char_literal_keeps_its_quote_from_starting_a_string(self):
         stripped = self.strip("char q = '\"'; // first\nchar r = '\"'; // second\n")
