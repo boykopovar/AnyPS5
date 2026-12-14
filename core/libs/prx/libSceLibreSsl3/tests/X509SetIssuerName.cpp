@@ -247,6 +247,26 @@ void AllocationFailuresKeepThePreviousName() {
 }
 
 
+void CopiesEmptyAndZeroLengthValues() {
+    LibreSslStack empty{0, nullptr, 0, 0, nullptr};
+    LibreSslX509Name emptyName{&empty, 0, nullptr, nullptr, 0};
+    auto* copy = X509_NAME_dup_nid_no_patch(&emptyName);
+    Require(copy != nullptr && copy->entries->num == 0);
+    Require(copy->entries->numAlloc == 4 && copy->entries->data != nullptr);
+    X509_NAME_free_nid_no_patch(copy);
+    Require(allocations.empty());
+
+    TestName source;
+    source.SetCommonNameLength(0);
+    copy = X509_NAME_dup_nid_no_patch(source.Get());
+    Require(copy != nullptr);
+    const auto* entry = reinterpret_cast<const LibreSslX509NameEntry*>(copy->entries->data[1]);
+    const auto* value = static_cast<const Asn1String*>(entry->value);
+    Require(value->length == 0 && value->data != nullptr && value->data[0] == 0);
+    X509_NAME_free_nid_no_patch(copy);
+    Require(allocations.empty());
+}
+
 struct DynamicObjectName {
     Asn1Object_nid_no_patch object{};
     Asn1String value{2, 12, reinterpret_cast<unsigned char*>(const_cast<char*>("xx")), 0};
@@ -302,5 +322,6 @@ int main() {
     DeepCopiesValuesAndObjects();
     AllocationFailuresKeepThePreviousName();
     PartialAllocationFailuresReachDynamicObjectFields();
+    CopiesEmptyAndZeroLengthValues();
     std::puts("libSceLibreSsl3 X509_set_issuer_name tests passed");
 }

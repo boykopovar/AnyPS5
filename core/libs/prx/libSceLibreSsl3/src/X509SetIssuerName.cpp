@@ -46,16 +46,23 @@ Asn1String* DuplicateString(const Asn1String* source) {
         free_nid_postfix(copy);
         throw std::invalid_argument("X509_NAME_dup: negative string length");
     }
-    if (source->data && source->length != 0) {
-        auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(source->length)));
+    if (source->data) {
+        const auto length = static_cast<std::size_t>(source->length);
+        auto* data = static_cast<unsigned char*>(malloc_nid_postfix(length + 1));
         if (!data) {
             free_nid_postfix(copy);
             return nullptr;
         }
+        data[length] = 0;
         copy->data = data;
         copy->length = source->length;
-        CopyGuestBytes(data, source->data, static_cast<std::size_t>(source->length),
-            "X509_NAME_dup: unreadable string data");
+        try {
+            CopyGuestBytes(data, source->data, length, "X509_NAME_dup: unreadable string data");
+        } catch (...) {
+            free_nid_postfix(data);
+            free_nid_postfix(copy);
+            throw;
+        }
     }
     return copy;
 }
@@ -74,8 +81,10 @@ Asn1Object_nid_no_patch* DuplicateObject(const Asn1Object_nid_no_patch* source) 
     auto* copy = static_cast<Asn1Object_nid_no_patch*>(calloc_nid_postfix(1, sizeof(Asn1Object_nid_no_patch)));
     if (!copy) return nullptr;
     Asn1Object_nid_no_patch fields{};
-    if (!GuestCopyIn_nid_no_patch(&fields, source, sizeof(fields)))
+    if (!GuestCopyIn_nid_no_patch(&fields, source, sizeof(fields))) {
+        free_nid_postfix(copy);
         NotImplemented_nid_no_patch("X509_NAME_dup: unreadable object");
+    }
     *copy = fields;
     copy->flags = ObjectDynamic;
     copy->data = nullptr;
@@ -84,36 +93,41 @@ Asn1Object_nid_no_patch* DuplicateObject(const Asn1Object_nid_no_patch* source) 
         ASN1_OBJECT_free_nid_postfix(copy);
         throw std::invalid_argument("X509_NAME_dup: negative object data length");
     }
-    if (fields.flags & DynamicStrings) {
-        copy->flags |= DynamicStrings;
-        copy->shortName = nullptr;
-        copy->longName = nullptr;
-        if (fields.shortName) {
-            copy->shortName = DuplicateText(fields.shortName);
-            if (!copy->shortName) {
+    try {
+        if (fields.flags & DynamicStrings) {
+            copy->flags |= DynamicStrings;
+            copy->shortName = nullptr;
+            copy->longName = nullptr;
+            if (fields.shortName) {
+                copy->shortName = DuplicateText(fields.shortName);
+                if (!copy->shortName) {
+                    ASN1_OBJECT_free_nid_postfix(copy);
+                    return nullptr;
+                }
+            }
+            if (fields.longName) {
+                copy->longName = DuplicateText(fields.longName);
+                if (!copy->longName) {
+                    ASN1_OBJECT_free_nid_postfix(copy);
+                    return nullptr;
+                }
+            }
+        }
+        if (fields.length != 0) {
+            auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(fields.length)));
+            if (!data) {
                 ASN1_OBJECT_free_nid_postfix(copy);
                 return nullptr;
             }
+            copy->data = data;
+            copy->length = fields.length;
+            copy->flags |= DynamicData;
+            CopyGuestBytes(data, fields.data, static_cast<std::size_t>(fields.length),
+                "X509_NAME_dup: unreadable object data");
         }
-        if (fields.longName) {
-            copy->longName = DuplicateText(fields.longName);
-            if (!copy->longName) {
-                ASN1_OBJECT_free_nid_postfix(copy);
-                return nullptr;
-            }
-        }
-    }
-    if (fields.length != 0) {
-        auto* data = static_cast<unsigned char*>(malloc_nid_postfix(static_cast<std::size_t>(fields.length)));
-        if (!data) {
-            ASN1_OBJECT_free_nid_postfix(copy);
-            return nullptr;
-        }
-        copy->data = data;
-        copy->length = fields.length;
-        copy->flags |= DynamicData;
-        CopyGuestBytes(data, fields.data, static_cast<std::size_t>(fields.length),
-            "X509_NAME_dup: unreadable object data");
+    } catch (...) {
+        ASN1_OBJECT_free_nid_postfix(copy);
+        throw;
     }
     return copy;
 }
@@ -162,12 +176,11 @@ LibreSslStack* DuplicateEntries(const LibreSslStack* source) {
         throw std::invalid_argument("X509_NAME_dup: negative entry count");
     }
     copy->num = source->num;
-    copy->numAlloc = source->num;
-    if (source->num == 0) return copy;
-    if (!source->data) {
+    copy->numAlloc = source->num < 4 ? 4 : source->num;
+    if (source->num != 0 && !source->data) {
         throw std::invalid_argument("X509_NAME_dup: null entry array");
     }
-    copy->data = static_cast<char**>(calloc_nid_postfix(static_cast<std::size_t>(source->num), sizeof(char*)));
+    copy->data = static_cast<char**>(calloc_nid_postfix(static_cast<std::size_t>(copy->numAlloc), sizeof(char*)));
     if (!copy->data) {
         free_nid_postfix(copy);
         return nullptr;
@@ -212,8 +225,14 @@ Buffer* DuplicateBuffer(const Buffer* source) {
     copy->data = data;
     copy->length = source->length;
     copy->capacity = source->capacity;
-    CopyGuestBytes(data, source->data, static_cast<std::size_t>(source->length),
-        "X509_NAME_dup: unreadable encoded name buffer");
+    try {
+        CopyGuestBytes(data, source->data, static_cast<std::size_t>(source->length),
+            "X509_NAME_dup: unreadable encoded name buffer");
+    } catch (...) {
+        free_nid_postfix(data);
+        free_nid_postfix(copy);
+        throw;
+    }
     return copy;
 }
 
