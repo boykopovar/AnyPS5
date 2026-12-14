@@ -966,6 +966,24 @@ int main(int argc, char** argv) {
     Resolve(ot.setRenderer, library, patched, "Yu9oXRVmTTo", "sceFreeTypeOtSetRenderer_nid_no_patch");
     Require(ot.setRenderer(nullptr, nullptr, 0, nullptr) == FT_Set_Renderer(nullptr, nullptr, 0, nullptr),
             "reject a missing library");
+    decltype(&FT_ClassicKern_Validate_nid_no_patch) validateClassicKern = nullptr;
+    Resolve(validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_Validate_nid_no_patch");
+    bool classicKernThrew = false;
+    try {
+        static_cast<void>(validateClassicKern(nullptr, 0, nullptr));
+    } catch (const std::exception&) {
+        classicKernThrew = true;
+    }
+    Require(classicKernThrew, "a classic kern validation did not throw");
+    decltype(&FT_ClassicKern_Free_nid_no_patch) freeClassicKern = nullptr;
+    Resolve(freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_Free_nid_no_patch");
+    classicKernThrew = false;
+    try {
+        freeClassicKern(nullptr, nullptr);
+    } catch (const std::exception&) {
+        classicKernThrew = true;
+    }
+    Require(classicKernThrew, "a classic kern free did not throw");
 #ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else

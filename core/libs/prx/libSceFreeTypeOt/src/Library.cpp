@@ -19,6 +19,16 @@ int APS5_VABI FT_New_Library_nid_postfix(FreeType::GuestMemoryRec* memory, FreeT
     return FreeTypeNewLibrary_nid_no_patch(memory, alibrary);
 }
 
+int APS5_VABI FT_ClassicKern_Validate_nid_no_patch(FreeType::GuestFaceRec*, std::uint32_t, const std::uint8_t**) {
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("pO0sA7m+UKY", FT_ClassicKern_Validate_nid_no_patch);
+
+void APS5_VABI FT_ClassicKern_Free_nid_no_patch(FreeType::GuestFaceRec*, const std::uint8_t*) {
+    NotImplemented_nid_no_patch(__func__);
+}
+APS5_EXPORT("exDiYq9Q1GM", FT_ClassicKern_Free_nid_no_patch);
+
 }
 
 namespace {
