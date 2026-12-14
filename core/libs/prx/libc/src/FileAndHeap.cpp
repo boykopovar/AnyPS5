@@ -28,6 +28,7 @@
 #include "prx/libc/include/WindowsDescriptor.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -559,14 +560,17 @@ static std::FILE* OpenDirectoryHandle(const std::filesystem::path& path) {
     return native;
 }
 
-static FileStream* OpenDirectoryStream(const std::filesystem::path& path) {
+static FileStream* OpenDirectoryStream(const std::filesystem::path& path, bool archived = false) {
     const auto release = [](void* pointer) { ::operator delete(pointer); };
     std::unique_ptr<void, decltype(release)> storage(::operator new(sizeof(FileStream)), release);
     auto preallocatedGate = std::make_shared<std::recursive_mutex>();
     auto* native = OpenDirectoryHandle(path);
     if (!native) return nullptr;
     auto* stream = new (storage.get()) FileStream(native, true, FileStream::Registration::Deferred);
-    stream->MarkDirectory();
+    if (archived)
+        stream->MarkArchivedDirectory();
+    else
+        stream->MarkDirectory();
     stream->Register_nid_no_patch(std::move(preallocatedGate));
     storage.release();
     return stream;
@@ -677,7 +681,31 @@ static std::optional<FileStream*> OpenArchivedStream(const std::filesystem::path
     if (!AppArchiveLookup_nid_no_patch(path, &node)) throw std::logic_error("fopen: " + path.string() + " left app0.zar while opening");
     if (parsed.exclusive) { errno = 17; return nullptr; }
     if (parsed.writes) { errno = 30; return nullptr; }
-    if (node.Directory) NotImplemented_nid_no_patch(("fopen of the app0.zar directory " + path.string()).c_str());
+    if (node.Directory) {
+#ifdef _WIN32
+        return OpenDirectoryStream(path, true);
+#else
+        const int placeholder = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (placeholder < 0) {
+            errno = GuestErrnoFromHost_nid_no_patch(errno);
+            return nullptr;
+        }
+        std::FILE* directory = ::fdopen(placeholder, "r");
+        if (!directory) {
+            const int error = GuestErrnoFromHost_nid_no_patch(errno);
+            ::close(placeholder);
+            errno = error;
+            return nullptr;
+        }
+        std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(directory, std::fclose);
+        auto preallocatedGate = std::make_shared<std::recursive_mutex>();
+        auto stream = std::make_unique<FileStream>(handle.get(), true, FileStream::Registration::Deferred);
+        stream->MarkArchivedDirectory();
+        stream->Register_nid_no_patch(std::move(preallocatedGate));
+        handle.release();
+        return stream.release();
+#endif
+    }
     const int descriptor = AppArchiveMaterialize_nid_no_patch(node, 0, node.Size);
 #ifdef _WIN32
     std::FILE* native = ::_fdopen(descriptor, "rb");

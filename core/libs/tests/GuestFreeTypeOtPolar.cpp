@@ -48,6 +48,15 @@ template <typename TCall> bool Throws(TCall call) {
     return false;
 }
 
+template <typename TCall> bool Overflows(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("signed 64-bit overflow") != std::string_view::npos;
+    }
+    return false;
+}
+
 std::int64_t Length(std::int64_t x, std::int64_t y) {
     GuestVector vector{x, y};
     return sceFreeTypeOtVectorLength_nid_no_patch(&vector);
@@ -72,6 +81,13 @@ void Lengths() {
     Require(Length(0x12345, -0x6789) == 79136 && Length(100000000, 3) == 100000002, "the 2.4.11 CORDIC lengths are kept");
     Require(Length(0, -7) == 7 && Length(-9, 0) == 9 && Length(0, 0) == 0, "an axis vector returns the absolute component");
     Require(Length(0, std::numeric_limits<std::int64_t>::max()) == std::numeric_limits<std::int64_t>::max(), "the axis shortcut takes any magnitude");
+    Require(Length(527858757, 1038467225) == 1164924484, "lengths above 2^27 keep the FT_LONG64 downscale rounding");
+    Require(Length(1LL << 33, 3LL << 32) == 15485724848LL && Length(-(1LL << 34), 5) == 17179869184LL && Length(1LL << 34, 1LL << 34) == 24296004080LL &&
+            Length(-8589934599LL, 4294967299LL) == 9603838896LL,
+        "components above 32 bits are shifted right by 4, as 2.4.11 normalizes them");
+    Require(Overflows([] { Length(1LL << 35, 1LL << 35); }) && Overflows([] { Length(1LL << 36, 1); }), "a downscale product above INT64_MAX throws");
+    Require(Overflows([] { Length(std::numeric_limits<std::int64_t>::min(), 0); }) && Overflows([] { Length(5, std::numeric_limits<std::int64_t>::min()); }),
+        "an INT64_MIN component throws");
     Require(Throws([] { sceFreeTypeOtVectorLength_nid_no_patch(nullptr); }), "a null vector throws");
     Require(Throws([] { sceFreeTypeOtVectorLength_nid_no_patch(reinterpret_cast<GuestVector*>(0x10)); }), "an unreadable vector throws");
 }
@@ -80,6 +96,9 @@ void Polarize() {
     Require(Polar(3 * Degree, 4 * Degree, 5 * Degree, 3481920), "a 3-4-5 vector has its CORDIC angle");
     Require(Polar(-64, 0, 64, 180 * Degree) && Polar(0, -64, 64, -90 * Degree), "axis vectors have exact angles");
     Require(Polar(-100, 100, 141, 135 * Degree) && Polar(1000, -1, 1000, -3744), "the length is truncated and the angle padded to 32");
+    Require(Polar(527858757, 1038467225, 1164924484, 4132416) && Polar(3LL << 32, -(4LL << 32), 21474836480LL, -3481920) &&
+            Polar(-(1LL << 34), 5, 17179869184LL, 180 * Degree),
+        "large vectors keep the FT_LONG64 downscale and the shift of 2.4.11");
     GuestVector zero{0, 0};
     std::int64_t length = 11;
     std::int64_t angle = 22;
@@ -90,6 +109,11 @@ void Polarize() {
     Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, &length, nullptr); }) && length == 11, "a null angle throws before writing");
     Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, reinterpret_cast<std::int64_t*>(0x10), &angle); }) && angle == 22, "an unwritable length throws without mutating angle");
     Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&vector, &length, reinterpret_cast<std::int64_t*>(0x10)); }) && length == 11, "an unwritable angle throws without mutating length");
+    GuestVector huge{1LL << 36, 1};
+    Require(Overflows([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&huge, &length, &angle); }) && length == 11 && angle == 22,
+        "an overflowing downscale throws before writing");
+    GuestVector minimum{std::numeric_limits<std::int64_t>::min(), 1};
+    Require(Overflows([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(&minimum, &length, &angle); }) && length == 11 && angle == 22, "an INT64_MIN component throws");
     Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(nullptr, &length, &angle); }), "a null vector throws");
     Require(Throws([&] { sceFreeTypeOtVectorPolarize_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), &length, &angle); }), "an unreadable vector throws");
 }
@@ -103,6 +127,16 @@ void Rotate() {
     Require(Rotates({5 * Degree, 0}, 1, {5 * Degree, 0}), "a tiny turn keeps the vector");
     Require(Rotates({7, -9}, 0, {7, -9}) && Rotates({0, 0}, 45 * Degree, {0, 0}), "a zero angle or vector is unchanged");
     Require(Rotates({0x7FFFFFFFFFFFLL, 3}, 0, {0x7FFFFFFFFFFFLL, 3}), "a zero angle takes any magnitude");
+    Require(Rotates({1 << 30, 0}, 30 * Degree, {929887680, 536870952}) && Rotates({527858757, 1038467225}, -60 * Degree, {1163268368, 62094564}),
+        "large vectors keep the FT_LONG64 downscale rounding");
+    Require(Rotates({1LL << 34, 0}, 90 * Degree, {-3248, 17179869184LL}) && Rotates({-(1LL << 35), 0}, 30 * Degree, {-29756405856LL, -17179869984LL}),
+        "components above 32 bits are shifted right by 4 before the CORDIC");
+    GuestVector overflowing{1LL << 36, 0};
+    Require(Overflows([&] { sceFreeTypeOtVectorRotate_nid_no_patch(&overflowing, 30 * Degree); }) && overflowing.x == 1LL << 36 && overflowing.y == 0,
+        "an overflowing downscale throws before writing");
+    GuestVector minimum{std::numeric_limits<std::int64_t>::min(), 0};
+    Require(Overflows([&] { sceFreeTypeOtVectorRotate_nid_no_patch(&minimum, 1); }) && minimum.x == std::numeric_limits<std::int64_t>::min(),
+        "an INT64_MIN component throws");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, Degree); }), "a null vector throws");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree); }), "an unwritable vector throws");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, 0); }) && Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), 0); }), "a zero angle still reads the vector first");
@@ -112,6 +146,10 @@ void Rotate() {
     Require(vector.x == 56756 && vector.y == 32768, "FT_Vector_From_Polar rotates the length");
     sceFreeTypeOtVectorFromPolar_nid_no_patch(&vector, -5, 0);
     Require(vector.x == -5 && vector.y == 0, "FT_Vector_From_Polar with no angle stores the length");
+    sceFreeTypeOtVectorFromPolar_nid_no_patch(&vector, 1LL << 34, 30 * Degree);
+    Require(vector.x == 14878202880LL && vector.y == 8589935040LL, "FT_Vector_From_Polar takes lengths above 32 bits");
+    Require(Overflows([&] { sceFreeTypeOtVectorFromPolar_nid_no_patch(&vector, 1LL << 40, 45 * Degree); }) && vector.x == 14878202880LL && vector.y == 8589935040LL,
+        "FT_Vector_From_Polar throws for an overflowing downscale before writing");
     Require(Throws([] { sceFreeTypeOtVectorFromPolar_nid_no_patch(nullptr, Degree, 0); }), "FT_Vector_From_Polar throws for a null vector");
     Require(Throws([] { sceFreeTypeOtVectorFromPolar_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree, 0); }), "an unwritable vector throws");
 }
