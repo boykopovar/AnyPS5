@@ -132,7 +132,7 @@ TextureDetiler::TextureDetiler(const Context& context) : context(context) {
         pipelineLayoutInfo.pPushConstantRanges = &pushRange;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &pipelineLayoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout");
         module = CreateShaderModule(context, TEXTURE_DETILE_SPV, sizeof(TEXTURE_DETILE_SPV), "vkCreateShaderModule");
-        std::array<VkDescriptorSetLayoutBinding, 3> depthBindings{};
+        std::array<VkDescriptorSetLayoutBinding, 4> depthBindings{};
         for (std::uint32_t index = 0; index < depthBindings.size(); ++index) {
             depthBindings[index].binding = index;
             depthBindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -215,6 +215,7 @@ void TextureDetiler::adopt(TextureDetiler& other) noexcept {
     depthConvertModule = std::exchange(other.depthConvertModule, VK_NULL_HANDLE);
     depthConvertPipeline = std::exchange(other.depthConvertPipeline, VK_NULL_HANDLE);
     depthConvertDescriptorSets = std::exchange(other.depthConvertDescriptorSets, {});
+    d16S8D24Lookup = std::move(other.d16S8D24Lookup);
 }
 
 void TextureDetiler::release() noexcept {
@@ -228,6 +229,7 @@ void TextureDetiler::release() noexcept {
     if (depthConvertModule) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, depthConvertModule, nullptr);
     if (depthConvertPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, depthConvertPipelineLayout, nullptr);
     if (depthConvertDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, depthConvertDescriptorLayout, nullptr);
+    d16S8D24Lookup.reset();
     if (readbackPipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, readbackPipelineLayout, nullptr);
     if (readbackDescriptorLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, readbackDescriptorLayout, nullptr);
     for (const auto pool : cmaskDescriptorSets.pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
@@ -471,10 +473,11 @@ void TextureDetiler::DispatchRepack(VkCommandBuffer commands, VkBuffer source, s
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, static_cast<std::uint32_t>((std::min(words, rowWords) + 63u) / 64u), static_cast<std::uint32_t>(rows), 1);
 }
 
-void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint32_t width, std::uint32_t rows, std::uint32_t sourceRowPitchBytes, std::uint32_t destinationRowPitchBytes, VkFormat depthFormat, bool toDepth, const std::function<void(std::function<void()>)>& registerValidation) {
+void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint32_t width, std::uint32_t rows, std::uint32_t sourceRowPitchBytes, std::uint32_t destinationRowPitchBytes, VkFormat depthFormat, bool toDepth, const std::function<void(std::function<void()>)>& registerValidation, bool useD16S8D24Lookup) {
     Require(static_cast<bool>(registerValidation), "a depth conversion needs a validation owner");
     Require(commands != VK_NULL_HANDLE && source != VK_NULL_HANDLE && destination != VK_NULL_HANDLE, "a depth conversion needs a command buffer and its buffers");
     Require(depthFormat == VK_FORMAT_D24_UNORM_S8_UINT || depthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT, "a depth conversion needs D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT");
+    Require(!useD16S8D24Lookup || (toDepth && depthFormat == VK_FORMAT_D24_UNORM_S8_UINT && d16S8D24Lookup != nullptr), "a D16S8-to-D24 lookup needs its prepared table and a forward D24 conversion");
     Require(width != 0 && rows != 0, "a depth conversion needs a non-empty rectangle");
     Require(sourceOffset % 4u == 0 && destinationOffset % 4u == 0, "a depth conversion needs word-aligned buffers");
     const std::uint32_t pairCount = (width + 1u) / 2u;
@@ -511,18 +514,19 @@ void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer sou
     const std::uint32_t groupsX = (pairCount + 7u) / 8u;
     const std::uint32_t groupsY = (rows + 7u) / 8u;
     Require(64u <= context.limits.maxComputeWorkGroupInvocations && groupsX <= context.limits.maxComputeWorkGroupCount[0] && groupsY <= context.limits.maxComputeWorkGroupCount[1], "a depth conversion exceeds the device's dispatch limits");
-    const auto set = allocateFrom(depthConvertDescriptorSets, depthConvertDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 3}}, "vkCreateDescriptorPool depth convert", "vkAllocateDescriptorSets depth convert", "vkResetDescriptorPool depth convert");
+    const auto set = allocateFrom(depthConvertDescriptorSets, depthConvertDescriptorLayout, {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64 * 4}}, "vkCreateDescriptorPool depth convert", "vkAllocateDescriptorSets depth convert", "vkResetDescriptorPool depth convert");
     const VkDescriptorBufferInfo sourceInfo{source, sourceDescriptorOffset, sourceRange};
     const VkDescriptorBufferInfo destinationInfo{destination, destinationDescriptorOffset, destinationRange};
     const VkDescriptorBufferInfo faultInfo{fault->Handle(), 0, 4};
-    std::array<VkWriteDescriptorSet, 3> writes{};
+    const VkDescriptorBufferInfo lookupInfo = useD16S8D24Lookup ? VkDescriptorBufferInfo{d16S8D24Lookup->Handle(), 0, d16S8D24Lookup->Size()} : sourceInfo;
+    std::array<VkWriteDescriptorSet, 4> writes{};
     for (std::uint32_t index = 0; index < writes.size(); ++index) {
         writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[index].dstSet = set;
         writes[index].dstBinding = index;
         writes[index].descriptorCount = 1;
         writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[index].pBufferInfo = index == 0 ? &sourceInfo : index == 1 ? &destinationInfo : &faultInfo;
+        writes[index].pBufferInfo = index == 0 ? &sourceInfo : index == 1 ? &destinationInfo : index == 2 ? &faultInfo : &lookupInfo;
     }
     context.Resolved(&DeviceFunctions::updateDescriptorSets, "vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     registerValidation([fault] {
@@ -533,7 +537,7 @@ void TextureDetiler::DispatchDepthConvert(VkCommandBuffer commands, VkBuffer sou
     });
     context.BindComputePipeline(commands, depthConvertPipeline);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, depthConvertPipelineLayout, 0, 1, &set, 0, nullptr);
-    const std::array<std::uint32_t, 8> push{static_cast<std::uint32_t>(sourceBase), static_cast<std::uint32_t>(destinationBase), pairCount, rows, sourceWordsPerRow, destinationWordsPerRow, width, mode};
+    const std::array<std::uint32_t, 8> push{static_cast<std::uint32_t>(sourceBase), static_cast<std::uint32_t>(destinationBase), pairCount, rows, sourceWordsPerRow, destinationWordsPerRow, width, useD16S8D24Lookup ? 4u : mode};
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, depthConvertPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, groupsX, groupsY, 1);
@@ -547,7 +551,7 @@ std::uint32_t TextureDetiler::CmaskErrors() {
     return codes;
 }
 
-void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask, std::uint64_t cmaskOffset, std::size_t cmaskBytes, VkImageView view, std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, const std::array<std::uint32_t, 2>& clearWords, bool write) {
+void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask, std::uint64_t cmaskOffset, std::size_t cmaskBytes, VkImageView view, std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, const std::array<std::uint32_t, 2>& clearWords, bool write, std::uint32_t slice) {
     Require(commands != VK_NULL_HANDLE && cmask != VK_NULL_HANDLE && view != VK_NULL_HANDLE, "a CMASK clear needs a command buffer, the CMASK buffer and the target view");
     Require(elementBytes == 1 || elementBytes == 2 || elementBytes == 4 || elementBytes == 8, "a CMASK clear of this element size is not modeled");
     Require(cmaskOffset % 4 == 0 && cmaskBytes % 4 == 0 && cmaskBytes != 0, "a CMASK clear needs a word-aligned CMASK");
@@ -563,7 +567,7 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
         layoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
         layoutInfo.pBindings = bindings.data();
         Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &cmaskDescriptorLayout), "vkCreateDescriptorSetLayout CMASK clear");
-        const VkPushConstantRange pushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, 7 * sizeof(std::uint32_t)};
+        const VkPushConstantRange pushRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 * sizeof(std::uint32_t)};
         VkPipelineLayoutCreateInfo pipelineLayoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         pipelineLayoutInfo.setLayoutCount = 1;
         pipelineLayoutInfo.pSetLayouts = &cmaskDescriptorLayout;
@@ -618,7 +622,7 @@ void TextureDetiler::DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask
     context.BindComputePipeline(commands, cmaskPipeline);
     context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, cmaskPipelineLayout, 0, 1, &set, 0, nullptr);
     const std::uint32_t mask = elementBytes >= 4 ? 0xffffffffu : (1u << (elementBytes * 8u)) - 1u;
-    const std::array<std::uint32_t, 7> push{static_cast<std::uint32_t>(base), width, height, (width + 1023u) / 1024u, clearWords[0] & mask, elementBytes == 8 ? clearWords[1] : 0u, write ? 1u : 0u};
+    const std::array<std::uint32_t, 8> push{static_cast<std::uint32_t>(base), width, height, (width + 1023u) / 1024u, clearWords[0] & mask, elementBytes == 8 ? clearWords[1] : 0u, write ? 1u : 0u, slice};
     context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, cmaskPipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push.data());
     context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (width + 7u) / 8u, (height + 7u) / 8u, 1);
     barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, anyAccess);

@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -213,9 +214,16 @@ void TestOpus(std::uint32_t context, std::uint32_t mappingFamily = 0) {
     DecodeSideband first{};
     RunDecode(context, instance, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, small.data(), small.size() * sizeof(std::int16_t), first);
     Require(first.result == 0 && static_cast<std::size_t>(first.inputConsumed) == sizeof(OPUS_STEREO) - offset && first.outputWritten == 512 * 2 * 2);
+    std::array<std::int16_t, 4> shortPcm{};
+    shortPcm.fill(12345);
+    DecodeSideband partial{};
+    RunDecode(context, instance, OPUS_STEREO + sizeof(OPUS_STEREO), 0, shortPcm.data(), 7, partial);
+    Require(partial.result == 0 && partial.inputConsumed == 0 && partial.outputWritten == 4);
+    Require(shortPcm[2] == 12345 && shortPcm[3] == 12345);
+
     DecodeSideband rest{};
     RunDecode(context, instance, OPUS_STEREO + sizeof(OPUS_STEREO), 0, small.data(), small.size() * sizeof(std::int16_t), rest);
-    Require(rest.result == 0 && rest.inputConsumed == 0 && rest.outputWritten == (960 - 512) * 2 * 2);
+    Require(rest.result == 0 && rest.inputConsumed == 0 && rest.outputWritten == (960 - 512 - 1) * 2 * 2);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 

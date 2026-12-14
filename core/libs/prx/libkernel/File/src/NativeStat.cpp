@@ -286,10 +286,50 @@ bool FillFileStatFromDescriptor(int fd, FileStat* sb) {
     return true;
 }
 
+namespace {
+
+bool TraversesArchivedNonDirectory(const std::filesystem::path& nativePath) {
+    std::filesystem::path prefix;
+    for (const auto& part : nativePath) {
+        if (!prefix.empty()) {
+            FileStat parentStat{};
+            if (File::FillArchivedStat(prefix, &parentStat) && (parentStat.st_mode & 0170000) != 0040000) {
+                return true;
+            }
+        }
+        prefix /= part;
+    }
+    return false;
+}
+
+}
+
 bool FillLinkStat(const std::filesystem::path& nativePath, FileStat* sb) {
+    FileStat archived{};
+    if (FillArchivedStat(nativePath, &archived)) {
+        if ((!nativePath.has_filename() && (archived.st_mode & 0170000) != 0040000) ||
+            TraversesArchivedNonDirectory(nativePath)) {
+            errno = ENOTDIR;
+            return false;
+        }
+        *sb = archived;
+        return true;
+    }
     NativeStat st{};
     if (DoLstat(nativePath, &st) != 0) return false;
     CopyNativeStat(st, sb);
+    return true;
+}
+
+bool TryReadFileIdentity(const std::filesystem::path& nativePath, FileIdentity* identity) {
+    NativeStat st{};
+    if (DoStat(nativePath, &st) != 0) return false;
+#ifdef _WIN32
+    if (!st.hasIdentity) return false;
+    *identity = FileIdentity{st.identity.dwVolumeSerialNumber, (static_cast<std::uint64_t>(st.identity.nFileIndexHigh) << 32) | st.identity.nFileIndexLow, false};
+#else
+    *identity = FileIdentity{static_cast<std::uint64_t>(st.st_dev), static_cast<std::uint64_t>(st.st_ino), false};
+#endif
     return true;
 }
 

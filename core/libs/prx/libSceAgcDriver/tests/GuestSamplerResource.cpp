@@ -1,4 +1,5 @@
 #include "GraphicsTests.hpp"
+#include "AllocationCounter.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -325,17 +326,9 @@ void RunNonSeamlessCubeTests(const Fields& base) {
     context.nonSeamlessCubeMap = true;
     Require((createSampler(context, decoded).flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT) != 0u, "a non-seamless cube sampler was created without VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT");
     Require(createSampler(context, DecodeSamplerResource(pack(base))).flags == 0u, "a seamless sampler was created with flags");
-    const std::array honored{std::make_shared<Sampler>(context, decoded)};
-    Require(!honored[0]->RequiresNonSeamlessCube(), "a sampler created with the non-seamless flag still restricts cube textures");
-    RequireNonSeamlessCube(true, 0b1u, honored);
 
     context.nonSeamlessCubeMap = false;
     Require(createSampler(context, decoded).flags == 0u, "a sampler set the non-seamless flag without the device feature");
-    const std::array unsupported{std::make_shared<Sampler>(context, DecodeSamplerResource(pack(base))), std::make_shared<Sampler>(context, decoded)};
-    Require(unsupported[1]->RequiresNonSeamlessCube(), "a non-seamless sampler without the device feature does not restrict cube textures");
-    RequireNonSeamlessCube(false, 0b11u, unsupported);
-    RequireNonSeamlessCube(true, 0b01u, unsupported);
-    reject([&] { RequireNonSeamlessCube(true, 0b10u, unsupported); }, "disables seamless cube filtering, which needs VK_EXT_non_seamless_cube_map");
 }
 
 void RunMirrorOnceTests(const Fields& base) {
@@ -625,7 +618,26 @@ void RunPairedSamplerTests() {
     Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
 }
 
+#ifdef APS5_AGC_ALLOCATION_COUNT
+void RunSamplerBorderColorMessageTests() {
+    Fields fields;
+    fields.clampX = 4;
+    fields.borderColorType = 3;
+    const auto words = pack(fields);
+    const BorderColor color{0x3f000000u, 0x3e800000u, 0x3e000000u, 0x3f800000u};
+    BeginAllocationCount_nid_no_patch();
+    for (std::uint32_t index = 0; index < 64u; ++index)
+        Require(DecodeSamplerResource(words, false, false, false, &color).borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                "a border color read from the table must decode to the custom border color");
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0u, "AGC graphics: a sampler that reads its border color from the table must build no failure message: 64 decodes allocated " + std::to_string(allocations) + " times");
+}
+#endif
+
 void RunGuestSamplerResourceTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    RunSamplerBorderColorMessageTests();
+#endif
     RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));

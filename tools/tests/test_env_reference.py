@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import io
 import sys
 import tempfile
@@ -967,6 +968,14 @@ class EnvReferenceTests(unittest.TestCase):
         python = root / "core" / "settings.py"
         python.write_text('getenv("APS5_PYTHON")\n', encoding="utf-8")
         self.assertIn("APS5_PYTHON", env_reference.reads([root / "core"]))
+    def test_closed_output_keeps_the_exit_status_without_a_traceback(self):
+        class ClosedOutput(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        root = self.fixture()
+        with contextlib.redirect_stdout(ClosedOutput()):
+            self.assertEqual(env_reference.main(["--root", str(root / "core"), "--table"]), 0)
 
 
 class KindOfTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 #include "GuardedBuffer.hpp"
 #include "prx/libc/include/LibcxxIstream.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -446,6 +453,82 @@ void TestInaccessible() {
     missing.stream.ios.buffer = nullptr;
     RequireInaccessible([&] { missing.Get(); });
     missing.Expect(0, 0);
+
+    Fixture lowVtable;
+    lowVtable.stream.vtable = reinterpret_cast<const std::int64_t*>(std::uintptr_t{8});
+    errno = 71;
+    RequireInaccessible([&] { lowVtable.Peek(); });
+    Require(errno == 71);
+
+    Fixture wrapOffset;
+    const std::array<std::int64_t, 5> negativeTable{-std::numeric_limits<std::int64_t>::max(), 0, 0, 0, 0};
+    wrapOffset.stream.vtable = negativeTable.data() + 3;
+    errno = 72;
+    RequireInaccessible([&] { wrapOffset.Peek(); });
+    Require(errno == 72);
+
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 4;
+    errno = 73;
+    RequireInaccessible([&] { _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEE4peekEv_nid_postfix(reinterpret_cast<void*>(nearMax)); });
+    Require(errno == 73);
+
+    Fixture selfTied;
+    selfTied.stream.ios.tie = &selfTied.stream;
+    errno = 74;
+    RequireInaccessible([&] { selfTied.Peek(); });
+    Require(errno == 74);
+
+    Fixture cycleA;
+    Fixture cycleB;
+    cycleA.stream.ios.tie = &cycleB.stream;
+    cycleB.stream.ios.tie = &cycleA.stream;
+    errno = 75;
+    RequireInaccessible([&] { cycleA.Get(); });
+    Require(errno == 75);
+
+    std::array<Ostream, 10> deepChain{};
+    std::array<Buffer, 10> deepBuffers{};
+    for (std::size_t i = 0; i < deepChain.size(); ++i) {
+        deepBuffers[i] = Buffer{.vtable = BufferMethods.data()};
+        deepChain[i] = Ostream{.vtable = OstreamTable.data() + 3, .ios = {.buffer = &deepBuffers[i]}};
+    }
+    for (std::size_t i = 0; i + 1 < deepChain.size(); ++i) deepChain[i].ios.tie = &deepChain[i + 1];
+    Fixture deepTied;
+    deepTied.stream.ios.tie = &deepChain[0];
+    Require(deepTied.Peek() == 'a');
+    for (const auto& buf : deepBuffers) Require(buf.log == "s");
+
+    deepChain.back().ios.tie = &deepChain[2];
+    errno = 78;
+    RequireInaccessible([&] { deepTied.Peek(); });
+    Require(errno == 78);
+
+    std::array<const void*, 14> nullMethods = BufferMethods;
+    nullMethods[6] = nullptr;
+    nullMethods[8] = nullptr;
+    nullMethods[9] = nullptr;
+    nullMethods[10] = nullptr;
+    nullMethods[11] = nullptr;
+
+    Fixture badMethod;
+    badMethod.buffer.vtable = nullMethods.data();
+    badMethod.buffer.getCurrent = badMethod.buffer.getEnd;
+    errno = 76;
+    RequireInaccessible([&] { badMethod.Peek(); });
+    RequireInaccessible([&] { badMethod.Get(); });
+    char outByte = 0;
+    RequireInaccessible([&] { badMethod.Read(&outByte, 1); });
+    badMethod.buffer.getStart = badMethod.buffer.getCurrent;
+    RequireInaccessible([&] { badMethod.Unget(); });
+    Require(errno == 76);
+
+    Fixture badUngetPtr;
+    badUngetPtr.buffer.getStart = reinterpret_cast<char*>(std::uintptr_t{1});
+    badUngetPtr.buffer.getCurrent = nullptr;
+    errno = 77;
+    RequireInaccessible([&] { badUngetPtr.Unget(); });
+    RequireInaccessible([&] { badUngetPtr.PutBack('a'); });
+    Require(errno == 77);
 }
 
 }
