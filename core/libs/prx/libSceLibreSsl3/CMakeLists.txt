@@ -679,10 +679,16 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_bio_method PROPERTIES TIMEOUT 20)
     add_test_executable(guest_libressl3_init_ssl_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/InitSsl.cpp)
     target_include_directories(guest_libressl3_init_ssl_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_libressl3_init_ssl_tests PRIVATE libSceLibreSsl3)
+    target_link_libraries(guest_libressl3_init_ssl_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
     configure_windows_unwind(guest_libressl3_init_ssl_tests)
     add_test(NAME guest_libressl3_init_ssl COMMAND guest_libressl3_init_ssl_tests)
-    set_tests_properties(guest_libressl3_init_ssl PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_libressl3_init_ssl_load COMMAND guest_libressl3_init_ssl_tests load)
+    add_test(NAME guest_libressl3_init_ssl_missing COMMAND guest_libressl3_init_ssl_tests missing)
+    add_test(NAME guest_libressl3_init_ssl_failure COMMAND guest_libressl3_init_ssl_tests failure)
+    set_tests_properties(guest_libressl3_init_ssl guest_libressl3_init_ssl_load guest_libressl3_init_ssl_missing PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_libressl3_init_ssl_failure PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "Auto configuration failed[\r\n]+[0-9]+:error:"
+        FAIL_REGULAR_EXPRESSION "returned after a failed configuration")
     add_test_executable(guest_libressl3_x509_algor_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509Algor.cpp)
     target_include_directories(guest_libressl3_x509_algor_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libressl3_x509_algor_tests PRIVATE libSceLibreSsl3)
@@ -696,7 +702,7 @@ if(BUILD_TESTING)
     add_test(NAME guest_libressl3_time_new COMMAND guest_libressl3_time_new_tests)
     set_tests_properties(guest_libressl3_time_new PROPERTIES TIMEOUT 20)
     if(WIN32)
-        set_tests_properties(guest_crypto_memcmp guest_libressl3_digest guest_libressl3_asn1 guest_libressl3_key_reference guest_libressl3_evp guest_libressl3_version guest_libressl3_x509_pubkey_param guest_libressl3_bignum_divide guest_libressl3_bio_fields guest_libressl3_bio_method guest_libressl3_init_ssl guest_libressl3_x509_algor guest_libressl3_time_new PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_crypto_memcmp guest_libressl3_digest guest_libressl3_asn1 guest_libressl3_key_reference guest_libressl3_evp guest_libressl3_version guest_libressl3_x509_pubkey_param guest_libressl3_bignum_divide guest_libressl3_bio_fields guest_libressl3_bio_method guest_libressl3_init_ssl guest_libressl3_init_ssl_load guest_libressl3_init_ssl_missing guest_libressl3_init_ssl_failure guest_libressl3_x509_algor guest_libressl3_time_new PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 
