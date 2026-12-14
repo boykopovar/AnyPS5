@@ -1242,6 +1242,8 @@ int APS5_VABI sceNetCtlGetInfoV6(std::uint32_t code, NetCtlInfoV6* info) {
 }
 
 void APS5_VABI sceNetCtlTerm(void) {
+    std::lock_guard lock(g_callbackLock);
+    for (auto& slot : g_callbacks) slot = {};
 }
 
 int APS5_VABI sceNetCtlUnregisterCallback(int cid) {
@@ -1599,8 +1601,7 @@ int APS5_VABI sceInetStatInit() {
     return sceNetCtlInit();
 }
 
-int APS5_VABI sceInetStatTerm() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI sceInetStatTerm() {
 }
 
 int APS5_VABI sceNetConnSwitcherStop() {
