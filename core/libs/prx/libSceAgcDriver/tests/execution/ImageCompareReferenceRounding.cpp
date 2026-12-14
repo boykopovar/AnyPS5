@@ -216,6 +216,7 @@ int main(int argc, char** argv) {
         const auto unitTexture = PlaneDescriptor(UnitTexels.data(), Format32Float);
 
         if (trace) AgcDriver::PerformanceTrace::Present(Size, Size, device.get());
+        ShaderRecompiler::PipelineIdentity previousSingle, previousPair;
         for (const auto bytes : {128u, 0u}) {
             const auto before = device->ComputePipelinesCreated();
             FillInput(0.4, true);
@@ -230,6 +231,8 @@ int main(int argc, char** argv) {
             const auto one = !first.Empty() && first == second && first == third;
             const auto built = device->ComputePipelinesCreated() - before;
             std::cout << "compare 16_UNORM/32_FLOAT/16_UNORM: 96 reads, push=" << bytes << ", one identity=" << one << ", pipelines=" << built << '\n';
+            Require(one && built == (first == previousSingle ? 0u : 1u), "unexpected pipeline count for direct comparison formats");
+            previousSingle = first;
 
             const auto prior = device->ComputePipelinesCreated();
             ShaderRecompiler::PipelineIdentity identity;
@@ -248,6 +251,8 @@ int main(int argc, char** argv) {
             }
             const auto count = device->ComputePipelinesCreated() - prior;
             std::cout << "two comparison images: 320 reads, push=" << bytes << ", one identity=" << shared << ", pipelines=" << count << '\n';
+            Require(shared && count == (identity == previousPair ? 0u : 1u), "unexpected pipeline count for paired comparison formats");
+            previousPair = identity;
         }
 
         if (trace) {
