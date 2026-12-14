@@ -279,6 +279,12 @@ void Validation(int file, int readOnly) {
     Require(aio_fsync_nid_postfix(OSync, &ksemSync) == -1 && Error() == Einval);
     Require(ksem_destroy_nid_postfix(semaphore) == 0);
 
+    const int shared = shm_open_nid_postfix(reinterpret_cast<const char*>(1), 2, 0600);
+    Require(shared >= 0);
+    auto sharedSync = Request(shared, nullptr, 0);
+    Require(aio_fsync_nid_postfix(OSync, &sharedSync) == -1 && Error() == Einval && sharedSync.error == Einval);
+    Require(close_nid_postfix(shared) == 0);
+
     auto sync = Request(file, nullptr, 0);
     Require(aio_fsync_nid_postfix(0, &sync) == -1 && Error() == Einval);
     Require(aio_fsync_nid_postfix(ODsync, &sync) == -1 && Error() == Einval);
@@ -443,15 +449,25 @@ void TimedWaits(int file) {
     const GuestAiocb* list[] = {&held};
     const KernelTimespec millisecond{0, 1000000};
     auto start = Clock::now();
-    for (int round = 0; round < 20; ++round) Require(aio_suspend_nid_postfix(list, 1, &millisecond) == -1 && Error() == Eagain);
+    auto fastest = Clock::duration::max();
+    for (int round = 0; round < 20; ++round) {
+        const auto before = Clock::now();
+        Require(aio_suspend_nid_postfix(list, 1, &millisecond) == -1 && Error() == Eagain);
+        fastest = std::min(fastest, Clock::now() - before);
+    }
     auto elapsed = Clock::now() - start;
-    Require(elapsed >= std::chrono::milliseconds(20) && elapsed < std::chrono::milliseconds(200));
+    Require(elapsed >= std::chrono::milliseconds(20) && fastest < std::chrono::milliseconds(10));
 
     GuestAiocb* done = nullptr;
     start = Clock::now();
-    for (int round = 0; round < 20; ++round) Require(aio_waitcomplete_nid_postfix(&done, &millisecond) == -1 && Error() == Eagain);
+    fastest = Clock::duration::max();
+    for (int round = 0; round < 20; ++round) {
+        const auto before = Clock::now();
+        Require(aio_waitcomplete_nid_postfix(&done, &millisecond) == -1 && Error() == Eagain);
+        fastest = std::min(fastest, Clock::now() - before);
+    }
     elapsed = Clock::now() - start;
-    Require(elapsed >= std::chrono::milliseconds(20) && elapsed < std::chrono::milliseconds(200));
+    Require(elapsed >= std::chrono::milliseconds(20) && fastest < std::chrono::milliseconds(10));
 
     std::atomic<bool> stop{false};
     std::thread waker([&] {

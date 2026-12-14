@@ -141,8 +141,10 @@ std::vector<HostVolume> ScanSysfsVolumes(const std::filesystem::path& mountInfo,
         if (separator - fields.begin() < 6 || fields.end() - separator < 3) continue;
         const auto fileSystem = FileSystemOf(separator[1]);
         if (!fileSystem || fields[3] != "/" || devices.contains(fields[2])) continue;
-        devices.emplace(fields[2]);
-        if (auto volume = Describe(sysRoot, fields[2], Unescape(fields[4]), *fileSystem, ReadOnly(fields[5]))) volumes.push_back(std::move(*volume));
+        if (auto volume = Describe(sysRoot, fields[2], Unescape(fields[4]), *fileSystem, ReadOnly(fields[5]))) {
+            devices.emplace(fields[2]);
+            volumes.push_back(std::move(*volume));
+        }
     }
     return volumes;
 }

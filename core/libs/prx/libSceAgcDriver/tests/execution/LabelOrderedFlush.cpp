@@ -217,7 +217,9 @@ void RefreshAfterStore(const Surface& surface) {
 
 int main(int argc, char** argv) {
     try {
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef _WIN32
+        Require(_putenv_s("APS5_NO_LABEL_READ_TRAP", "1") == 0, "label ordered flush: the label read traps could not be switched off");
+#else
         Require(setenv("APS5_NO_LABEL_READ_TRAP", "1", 1) == 0, "label ordered flush: the label read traps could not be switched off");
 #endif
         {
@@ -256,12 +258,15 @@ int main(int argc, char** argv) {
         } unregisterOutput;
         const int refreshRuns = mode == Mode::Enabled ? 64 : 2;
         StorageTexture::OrderedSkipCounts refreshCounts{};
-        for (int run = 0; run < refreshRuns; ++run) {
+        {
             Surface surface;
-            RefreshAfterStore(surface);
-            const auto counts = StorageTexture::TakeOrderedSkipCounts();
-            refreshCounts.refreshes += counts.refreshes;
-            if (refreshCounts.refreshes != 0) break;
+            for (int run = 0; run < refreshRuns; ++run) {
+                std::fill(surface.Texels(), surface.Texels() + SurfaceBytes / 4u, Untouched);
+                RefreshAfterStore(surface);
+                const auto counts = StorageTexture::TakeOrderedSkipCounts();
+                refreshCounts.refreshes += counts.refreshes;
+                if (refreshCounts.refreshes != 0) break;
+            }
         }
         if (mode == Mode::Enabled) Require(refreshCounts.refreshes != 0, "label ordered flush: no storage refresh took the GPU-ordered flush over the pending image");
         else Require(refreshCounts.refreshes == 0, "label ordered flush: a storage refresh skipped its writer wait with the ordered refresh off or no host import");

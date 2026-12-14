@@ -1,5 +1,6 @@
 #include <elfpatcher/linux/LinuxDesktopEntryWriter.hpp>
 #include <domain/Types.hpp>
+#include <io/FileWriter.hpp>
 #include <io/NativePath.hpp>
 #include <io/PngValidation.hpp>
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
@@ -66,9 +67,12 @@ std::string title(const std::filesystem::path& paramJsonPath, const std::filesys
 
 std::string escapeValue(const std::string& value) {
     std::string result;
+    bool leading = true;
     for (const char c : value) {
         if (c == '\\') result += "\\\\";
+        else if (c == ' ' && leading) result += "\\s";
         else result += c;
+        leading = leading && c == ' ';
     }
     return result;
 }
@@ -117,15 +121,9 @@ std::optional<LinuxDesktopEntry> LinuxDesktopEntryWriter::Prepare(const std::fil
 }
 
 std::filesystem::path LinuxDesktopEntryWriter::Write(const LinuxDesktopEntry& entry) const {
-    std::ofstream icon(entry.IconPath, std::ios::binary);
-    icon.write(reinterpret_cast<const char*>(entry.Icon.data()), static_cast<std::streamsize>(entry.Icon.size()));
-    icon.close();
-    if (!icon) throw Domain::RelinkerException("Failed to write icon '" + Io::Utf8Path(entry.IconPath) + "'");
-
-    std::ofstream text(entry.EntryPath, std::ios::binary);
-    text << entry.Text;
-    text.close();
-    if (!text) throw Domain::RelinkerException("Failed to write desktop entry '" + Io::Utf8Path(entry.EntryPath) + "'");
+    Io::FileWriter writer;
+    writer.Write(Io::Utf8Path(entry.IconPath), entry.Icon);
+    writer.Write(Io::Utf8Path(entry.EntryPath), std::vector<std::uint8_t>(entry.Text.begin(), entry.Text.end()));
 
     std::error_code error;
     std::filesystem::permissions(entry.EntryPath, std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec, std::filesystem::perm_options::add, error);

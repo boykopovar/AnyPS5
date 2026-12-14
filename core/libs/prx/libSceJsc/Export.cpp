@@ -509,10 +509,6 @@ int APS5_VABI _ZN7bmalloc9Allocator16allocateSlowCaseEmNS_13FailureActionE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI JSWeakObjectMapCreate() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC27threadSpecificAssemblerDataEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -664,10 +660,6 @@ int APS5_VABI _ZN3WTF11ThreadGroup16addCurrentThreadEv() {
 }
 
 int APS5_VABI _ZN3WTF7RunLoop14initializeMainEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN9Inspector22RemoteAutomationTargetC2ERKS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1149,19 +1141,11 @@ int APS5_VABI _ZN3JSC6JSCell11analyzeHeapEPS0_RNS_12HeapAnalyzerE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC6JSCell11getCallDataEPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC6JSCell12dumpToStreamEPKS0_RN3WTF11PrintStreamE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN3JSC6JSCell13estimatedSizeEPS0_RNS_2VME() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC6JSCell16getConstructDataEPS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -1237,14 +1221,6 @@ int APS5_VABI _ZN3JSC7Options9setOptionEPKc() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC8FreeList14initializeBumpEPcj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC8FreeList14initializeListEPNS_8FreeCellEmj() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC8JSObject10putByIndexEPNS_6JSCellEPNS_14JSGlobalObjectEjNS_7JSValueEb() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1317,15 +1293,7 @@ int APS5_VABI _ZN3JSC8evaluateEPNS_14JSGlobalObjectERKNS_10SourceCodeENS_7JSValu
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC9CallFrame15isAnyWasmCalleeEv() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC9CodeCache5writeERNS_2VME() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC9HandleSet12writeBarrierEPNS_7JSValueERKS1_() {
     NotImplemented_nid_no_patch(__func__);
 }
 

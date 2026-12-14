@@ -1,8 +1,10 @@
 #ifndef CODEGEN_CODEGENTYPES_HPP
 #define CODEGEN_CODEGENTYPES_HPP
 
+#include <codegen/AddressMap.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTypes.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -27,6 +29,7 @@ struct AddressAdjustment {
 struct RewriteResult {
     std::vector<std::uint8_t> Bytes;
     std::vector<AddressAdjustment> Adjustments;
+    AddressMap Mapping;
 };
 
 struct TrampolineSite {

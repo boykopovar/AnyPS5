@@ -1,8 +1,11 @@
 #include "prx/libSceFreeType/include/GuestSfntTables.hpp"
 #include "FreeTypeFontFixture.hpp"
+#include "Type1Fixture.hpp"
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "FontFixture.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -21,6 +24,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -33,6 +37,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using FreeType::GuestOutline;
@@ -92,6 +98,20 @@ void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "libSceFreeTypeOt: %s\n", message);
     std::exit(1);
+}
+
+bool IsGuestFault(const std::exception& error) {
+    return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+}
+
+void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
+    std::array<std::uint8_t, 120> validator;
+    validator.fill(0xA5);
+    const auto original = validator;
+    Require(run(validator.data()) == -1, "validator run returns failure");
+    Require(validator == original, "validator run leaves its argument unchanged");
+    Require(run(nullptr) == -1, "validator run ignores a null argument");
+    Require(run(reinterpret_cast<void*>(1)) == -1, "validator run ignores an inaccessible argument");
 }
 
 struct ForwardedExports {
@@ -162,13 +182,46 @@ void ValidatorErrors(decltype(&ft_validator_error_nid_postfix) report) {
         Require(fixture.before == canary && fixture.after == canary, "validator error preserves surrounding storage");
     }
     for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
         try {
             report(bad, 3);
-        } catch (const std::exception&) {
-            continue;
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
         }
-        Require(false, "validator error rejects an inaccessible record");
+        Require(faulted, "validator error faults on an inaccessible record");
     }
+}
+
+void ValidatorErrorStoresBeforeFault(decltype(&ft_validator_error_nid_postfix) report) {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr, "allocate validator pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(base + page, page, PAGE_NOACCESS, &previous) != 0, "protect the jump buffer page");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED, "allocate validator pages");
+    auto* base = static_cast<std::uint8_t*>(mapped);
+    Require(mprotect(base + page, page, PROT_NONE) == 0, "protect the jump buffer page");
+#endif
+    auto* validator = reinterpret_cast<ValidatorFixture*>(base + page - offsetof(ValidatorFixture, jumpBuffer));
+    validator->error = 0;
+    bool faulted = false;
+    try {
+        report(validator, 9);
+    } catch (const std::exception& error) {
+        faulted = IsGuestFault(error);
+    }
+    Require(faulted && validator->error == 9, "validator error stores the error before reading the jump buffer");
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, 2 * page);
+#endif
 }
 
 void* APS5_VABI Allocate(FreeType::GuestMemoryRec* memory, std::int64_t size) {
@@ -443,7 +496,8 @@ void Variations() {
     FT_Long nativeDesign = design;
     Require(variations.mmDesign(face, 1, &design) == FT_Set_MM_Design_Coordinates(oracle, 1, &nativeDesign), "MM design result");
     FT_Fixed nativeBlend = blend;
-    Require(variations.mmBlend(face, 1, &blend) == FT_Set_MM_Blend_Coordinates(oracle, 1, &nativeBlend), "MM blend result");
+    Require(variations.mmBlend(face, 1, &blend) == 0 && FT_Set_Var_Blend_Coordinates(oracle, 1, &nativeBlend) == 0, "MM blend result");
+    Require((face->face_flags & FT_FACE_FLAG_VARIATION) && (oracle->face_flags & FT_FACE_FLAG_VARIATION), "MM blend variation flag");
     Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release native variation face and library");
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release variation face and library");
 }
@@ -468,6 +522,54 @@ int APS5_VABI GuestLine(const GuestVector* to, void* user) { return Add(user, 2,
 int APS5_VABI GuestConic(const GuestVector* control, const GuestVector* to, void* user) { return Add(user, 3, *control, *to); }
 int APS5_VABI GuestCubic(const GuestVector* first, const GuestVector* second, const GuestVector* to, void* user) {
     return Add(user, 4, *first, *second, *to);
+}
+
+struct TrackKerningExports {
+    decltype(&FT_Get_Track_Kerning_nid_postfix) query;
+    decltype(&FT_Init_FreeType_nid_postfix) init;
+    decltype(&FT_Done_FreeType_nid_postfix) finish;
+    decltype(&FT_New_Memory_Face_nid_postfix) newMemoryFace;
+    decltype(&FT_Done_Face_nid_postfix) doneFace;
+};
+
+void TrackKerning(const TrackKerningExports& api) {
+    const auto font = Type1Fixture::Font();
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(api.init(&library) == 0, "initialize guest track kerning library");
+    Require(api.newMemoryFace(library, font.data(), font.size(), 0, &face) == 0, "open guest Type 1 face");
+
+    FT_Library nativeLibrary = nullptr;
+    FT_Face nativeFace = nullptr;
+    Require(FT_Init_FreeType(&nativeLibrary) == 0, "initialize native track kerning library");
+    Require(FT_New_Memory_Face(nativeLibrary, font.data(), static_cast<FT_Long>(font.size()), 0, &nativeFace) == 0,
+            "open native Type 1 face");
+
+    std::string afm = Type1Fixture::Afm();
+    afm.insert(afm.find("StartKernPairs"), "StartTrackKern 1\nTrackKern -1 8 -2 16 2\nEndTrackKern\n");
+    FT_Open_Args args{};
+    args.flags = FT_OPEN_MEMORY;
+    args.memory_base = reinterpret_cast<const FT_Byte*>(afm.data());
+    args.memory_size = static_cast<FT_Long>(afm.size());
+    Require(FT_Attach_Stream(static_cast<FreeType::GuestFace*>(face->internal)->host, &args) == 0, "attach guest AFM track");
+    Require(FT_Attach_Stream(nativeFace, &args) == 0, "attach native AFM track");
+
+    constexpr std::int64_t sentinel = 0x123456789a;
+    for (const FT_Fixed pointSize : {6L << 16, 10L << 16, 12L << 16, 18L << 16}) {
+        FT_Fixed expected = 37;
+        std::int64_t actual = sentinel;
+        Require(FT_Get_Track_Kerning(nativeFace, pointSize, -1, &expected) == 0 && expected != 37, "compute native track kerning");
+        Require(api.query(face, pointSize, -1, &actual) == 0 && actual == expected, "match native track kerning");
+    }
+    FT_Fixed nativeMissing = 37;
+    std::int64_t guestMissing = sentinel;
+    Require(FT_Get_Track_Kerning(nativeFace, 12 << 16, 1, &nativeMissing) == 0 && nativeMissing == 37, "native missing track preserves output");
+    Require(api.query(face, 12 << 16, 1, &guestMissing) == 0 && guestMissing == sentinel, "guest missing track preserves output");
+    Require(api.query(nullptr, 12 << 16, -1, &guestMissing) == FT_Err_Invalid_Face_Handle && guestMissing == sentinel,
+            "invalid face preserves output");
+
+    Require(api.doneFace(face) == 0 && api.finish(library) == 0, "release guest track kerning library");
+    Require(FT_Done_Face(nativeFace) == 0 && FT_Done_FreeType(nativeLibrary) == 0, "release native track kerning library");
 }
 
 void Trigonometry() {
@@ -590,6 +692,18 @@ void CharVariantIndex(decltype(&FT_Face_GetCharVariantIndex_nid_postfix) query) 
     Require(forwarded.finish(guestLibrary) == 0 && FT_Done_FreeType(nativeLibrary) == 0, "release selector libraries");
 }
 
+void FontFormat(decltype(&FT_Get_Font_Format_nid_postfix) getFormat) {
+    Require(getFormat(nullptr) == nullptr, "null face font format");
+    FreeType::GuestLibrary* library = nullptr;
+    FreeType::GuestFaceRec* face = nullptr;
+    Require(forwarded.init(&library) == 0, "init font format library");
+    const auto font = SquareGlyphFont('A', 800);
+    Require(forwarded.newMemoryFace(library, font.data(), font.size(), 0, &face) == 0, "open font format face");
+    const char* format = getFormat(face);
+    Require(format && std::strcmp(format, "TrueType") == 0, "font format TrueType");
+    Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release font format face and library");
+}
+
 void Outlines() {
     std::vector<GuestVector> points{{0, 0}, {640, 0}, {640, 640}, {0, 640}, {64, 64}, {320, 576}, {576, 64}, {320, 32}, {200, 100}};
     std::vector<unsigned char> tags{FT_CURVE_TAG_ON, FT_CURVE_TAG_ON, FT_CURVE_TAG_CONIC, FT_CURVE_TAG_ON,
@@ -617,7 +731,8 @@ void Outlines() {
     std::vector<GuestVector> copiedPoints(points.size());
     std::vector<unsigned char> copiedTags(tags.size());
     std::vector<std::uint16_t> copiedContours(contours.size());
-    GuestOutline copy{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER};
+    auto copyPtr = std::make_unique<GuestOutline>(GuestOutline{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER});
+    auto& copy = *copyPtr;
     Require(ot.copy(&outline, &copy) == FT_Err_Ok, "copy");
     for (std::size_t index = 0; index < points.size(); ++index) {
         Require(copiedPoints[index].x == points[index].x && copiedPoints[index].y == points[index].y && copiedTags[index] == tags[index], "copied points");
@@ -730,6 +845,40 @@ void Resolve(Function& function, void* library, bool patched, const char* nid, c
     Require(function != nullptr, "missing export");
 }
 
+void ValidatorInitialization(decltype(&ft_validator_init_nid_postfix) initialize) {
+    struct Validator {
+        const std::uint8_t* base;
+        const std::uint8_t* limit;
+        std::int32_t level;
+        std::int32_t error;
+        std::array<std::uint8_t, 96> jumpBuffer;
+    };
+    const std::array<std::uint8_t, 8> table{1, 2, 3, 4, 5, 6, 7, 8};
+    Validator validator{};
+    validator.jumpBuffer.fill(0xA5);
+    const auto originalJumpBuffer = validator.jumpBuffer;
+    for (const std::int32_t level : {0, 1, 2, -1}) {
+        validator.error = 0x08;
+        initialize(&validator, table.data(), table.data() + table.size(), level);
+        Require(validator.base == table.data() && validator.limit == table.data() + table.size(), "validator table bounds");
+        Require(validator.level == level && validator.error == 0, "validator level and cleared error");
+        Require(validator.jumpBuffer == originalJumpBuffer, "validator jump buffer left alone");
+    }
+    initialize(&validator, nullptr, nullptr, 0);
+    Require(validator.base == nullptr && validator.limit == nullptr && validator.level == 0 && validator.error == 0,
+            "validator stores null bounds");
+    Require(validator.jumpBuffer == originalJumpBuffer, "reinitialization preserves jump buffer");
+    for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
+        try {
+            initialize(bad, table.data(), table.data() + table.size(), 0);
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
+        }
+        Require(faulted, "validator init faults on an inaccessible destination");
+    }
+}
+
 }
 
 static void SfntTables(void* library, void* dependency, bool patched) {
@@ -789,12 +938,15 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    void* library = LoadLibraryA(argv[1]);
+    void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
 #endif
     Require(library != nullptr, "load requested library");
+    decltype(&ft_validator_init_nid_postfix) initializeValidator = nullptr;
+    Resolve(initializeValidator, library, patched, "2WLueaP8Qyc", "ft_validator_init_nid_postfix");
+    ValidatorInitialization(initializeValidator);
     Resolve(ot.outlineBitmap, library, patched, "4RRjK-Wd1lU", "sceFreeTypeOtOutlineGetBitmap_nid_no_patch");
     Require(ot.outlineBitmap(nullptr, nullptr, nullptr) == FT_Outline_Get_Bitmap(nullptr, nullptr, nullptr),
             "outline bitmap without library");
@@ -824,6 +976,7 @@ int main(int argc, char** argv) {
     decltype(&ft_validator_error_nid_postfix) validatorError = nullptr;
     Resolve(validatorError, library, patched, "CfkNVHnT78w", "ft_validator_error_nid_postfix");
     ValidatorErrors(validatorError);
+    ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
         Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "FT_Library_Version_nid_postfix");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
@@ -858,6 +1011,19 @@ int main(int argc, char** argv) {
     for (auto setter : {variations.mmBlend, variations.mmDesign, variations.varBlend, variations.varDesign})
         Require(setter(nullptr, 0, nullptr) == FT_Err_Invalid_Face_Handle, "reject missing variation face");
     if (forwards) Variations();
+    TrackKerningExports track{};
+#ifdef _WIN32
+    constexpr const char* trackSymbol = "FT_Get_Track_KerningForward_nid_no_patch";
+#else
+    constexpr const char* trackSymbol = "FT_Get_Track_Kerning_nid_postfix";
+#endif
+    Require(dependency != nullptr, "locate the guest FreeType dependency for track kerning");
+    Resolve(track.query, library, patched, "e2KoMPOAdZg", trackSymbol);
+    Resolve(track.init, dependency, patched, "GNsiLzm4SH8", "FT_Init_FreeType_nid_postfix");
+    Resolve(track.finish, dependency, patched, "dH02CpEEcYk", "FT_Done_FreeType_nid_postfix");
+    Resolve(track.newMemoryFace, dependency, patched, "40Wa2neSLM0", "FT_New_Memory_Face_nid_postfix");
+    Resolve(track.doneFace, dependency, patched, "OgFczHko0w8", "FT_Done_Face_nid_postfix");
+    TrackKerning(track);
     Resolve(ot.sin, library, patched, "L1uHkWTazkI", "FT_Sin_nid_postfix");
     Resolve(ot.tan, library, patched, "dojyaLKzKN0", "FT_Tan_nid_postfix");
     Resolve(ot.vectorUnit, library, patched, "3WpTQrvGUcU", "FT_Vector_Unit_nid_postfix");
@@ -890,6 +1056,13 @@ int main(int argc, char** argv) {
     Resolve(getVariantsOfChar, library, patched, "mGMeRKWGTL4", "FT_Face_GetVariantsOfChar_nid_postfix");
 #endif
     VariantSelectors(getCharsOfVariant, getVariantSelectors, getVariantsOfChar);
+    decltype(&FT_Get_Font_Format_nid_postfix) fontFormat = nullptr;
+#ifdef _WIN32
+    Resolve(fontFormat, library, patched, "N1S26TrBLLk", "FT_Get_Font_FormatForward_nid_no_patch");
+#else
+    Resolve(fontFormat, library, patched, "N1S26TrBLLk", "FT_Get_Font_Format_nid_postfix");
+#endif
+    FontFormat(fontFormat);
     Resolve(ot.decompose, library, patched, "++lgV9pRsO4", "FT_Outline_Decompose_nid_postfix");
     decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) charVariantIsDefault = nullptr;
 #ifdef _WIN32
@@ -912,6 +1085,9 @@ int main(int argc, char** argv) {
     Trigonometry();
     Outlines();
     if (forwards) Strokers();
+    decltype(&ft_validator_run_nid_postfix) runValidator = nullptr;
+    Resolve(runValidator, library, patched, "5DQUuOYK190", "ft_validator_run_nid_postfix");
+    ValidatorRun(runValidator);
     std::puts("libSceFreeTypeOt: trigonometry, outline helpers and forwarded exports match FreeType");
     return 0;
 }

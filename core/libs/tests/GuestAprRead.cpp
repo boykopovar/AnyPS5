@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
@@ -442,6 +443,32 @@ std::uint64_t LoadValue(std::uint64_t* address) {
     return std::atomic_ref<std::uint64_t>(*address).load(std::memory_order_acquire);
 }
 
+void TestCompletionStore() {
+    alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::uint64_t done = 0;
+    std::atomic_ref<std::uint64_t> completion(done);
+    std::atomic<unsigned> started = 0;
+    std::atomic<unsigned> consumed = 0;
+    std::vector<std::uint8_t> commands;
+    Append(commands, WriteValue(&done, 1));
+    const auto bytes = static_cast<std::uint32_t>(commands.size());
+    const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, 1, bytes, commands.data()};
+    std::jthread consumer([&](std::stop_token stop) {
+        for (unsigned round = 1; !stop.stop_requested(); ++round) {
+            while (started.load(std::memory_order_acquire) != round && !stop.stop_requested()) {}
+            while (completion.load(std::memory_order_acquire) == 0 && !stop.stop_requested()) {}
+            if (stop.stop_requested()) return;
+            completion.store(0, std::memory_order_release);
+            consumed.store(round, std::memory_order_release);
+        }
+    });
+    for (unsigned round = 1; round <= 10000; ++round) {
+        started.store(round, std::memory_order_release);
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "cannot submit the APR completion store");
+        while (consumed.load(std::memory_order_acquire) != round) std::this_thread::yield();
+        Require(completion.load(std::memory_order_acquire) == 0, "APR rewrote a completion after the consumer cleared it");
+    }
+}
+
 void TestPriorities() {
     alignas(8) static std::uint64_t release = 0;
     alignas(8) static std::uint64_t waiterDone = 0;
@@ -666,6 +693,28 @@ void TestNativeReads() {
     reject(malformed, 20);
 }
 
+void TestCompactWriteAddress() {
+    const DirectBuffer storage;
+    auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    if ((address >> 40u) != 0u) {
+        Require(GuestArena::GuestAddressOffset != 0, "APR compact write-address test needs a target below 2^40");
+        std::puts("APR compact write-address checks skipped: the ASan guest arena offset places guest memory above the 40-bit address field");
+        return;
+    }
+    for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
+        std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
+        const std::array<std::uint32_t, 3> record{
+            0x205u | (value << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address), 0u};
+        alignas(8) std::array<std::uint8_t, sizeof(record)> memory{};
+        std::memcpy(memory.data(), record.data(), sizeof(record));
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
+        Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
+    }
+}
+
 #ifdef _WIN32
 std::uintptr_t faultBegin = 0;
 std::size_t faultBytes = 0;
@@ -768,9 +817,12 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+        } else if (mode == "completion_store") {
+            TestCompletionStore();
         } else if (mode == "native") {
             TestNativeReadFailures(fixture);
             TestNativeReads();
+            TestCompactWriteAddress();
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;

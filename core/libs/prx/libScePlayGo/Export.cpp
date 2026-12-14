@@ -11,11 +11,14 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <regex>
+#include <limits>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <libxml/parser.h>
 
 // The game is fully installed on the host, so every chunk is local and nothing is pending.
 static constexpr int SCE_PLAYGO_ERROR_BAD_POINTER = static_cast<int>(0x80B2000A);
@@ -28,6 +31,7 @@ static constexpr uint64_t PLAYGO_LANGUAGE_MASK_ALL = ~0ull;
 static constexpr uint64_t PLAYGO_OPTIONAL_CHUNK_MASK_ALL = ~0ull;
 static constexpr int32_t PLAYGO_INSTALL_SPEED_FULL = 2;
 static constexpr uint32_t PLAYGO_SCENARIO_CHUNK_COUNT = 1000;
+static constexpr uint16_t NoPlayGoFilesChunkBound = 1000;
 
 static std::mutex g_settingsMutex;
 static int32_t g_installSpeed = PLAYGO_INSTALL_SPEED_FULL;
@@ -102,6 +106,53 @@ static bool ReadExplicitChunks(ChunkTable& table) {
     return true;
 }
 
+static uint16_t ParseChunkId(const xmlChar* value, const char* field) {
+    const std::string_view text(reinterpret_cast<const char*>(value));
+    std::uint32_t id = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
+        id > std::numeric_limits<uint16_t>::max()) {
+        throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml " + std::string(field) + " " + std::string(text)
+            + " is not a chunk id from 0 to 65535");
+    }
+    return static_cast<uint16_t>(id);
+}
+
+static void ReadChunkElements(ChunkTable& table, const xmlNode* node, bool& foundDefault) {
+    for (; node; node = node->next) {
+        if (node->type != XML_ELEMENT_NODE) continue;
+        using Attribute = std::unique_ptr<xmlChar, xmlFreeFunc>;
+        if (xmlStrEqual(node->name, BAD_CAST "chunk")) {
+            const Attribute id(xmlGetNoNsProp(node, BAD_CAST "id"), xmlFree);
+            if (id) table.ids.insert(ParseChunkId(id.get(), "chunk id"));
+        }
+        if (!foundDefault) {
+            const Attribute value(xmlGetNoNsProp(node, BAD_CAST "default_chunk"), xmlFree);
+            if (value) {
+                const auto last = ParseChunkId(value.get(), "default_chunk");
+                for (std::uint32_t id = 0; id <= last; ++id) table.ids.insert(static_cast<uint16_t>(id));
+                foundDefault = true;
+            }
+        }
+        ReadChunkElements(table, node->children, foundDefault);
+    }
+}
+
+static void ReadChunkDefinitions(ChunkTable& table, std::istream& file) {
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (text.size() > std::numeric_limits<int>::max())
+        throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml is too large to parse");
+    constexpr int flags = XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING;
+    const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+        xmlReadMemory(text.data(), static_cast<int>(text.size()), "playgo-chunkdefs.xml", nullptr, flags), xmlFreeDoc);
+    if (!doc) throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml is not well-formed XML");
+    if (doc->intSubset || doc->extSubset)
+        throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml document type declarations are unsupported");
+    bool foundDefault = false;
+    ReadChunkElements(table, xmlDocGetRootElement(doc.get()), foundDefault);
+    table.defined = true;
+}
+
 struct ErrnoGuard {
     int saved = errno;
     ~ErrnoGuard() { errno = saved; }
@@ -114,37 +165,20 @@ static const ChunkTable& Chunks() {
         std::ifstream file(ResolvePath_nid_no_patch("/app0/playgo-chunkdefs.xml"));
         if (!file) {
             if (ReadPackageChunks(table)) return table;
+            if (ReadExplicitChunks(table)) return table;
             table.scenario = std::ifstream(ResolvePath_nid_no_patch("/app0/sce_sys/playgo-scenario.json")).good();
             if (table.scenario) {
                 for (uint32_t id = 1; id < PLAYGO_SCENARIO_CHUNK_COUNT; ++id) table.ids.insert(static_cast<uint16_t>(id));
                 return table;
             }
             RejectUnreadablePlayGoFiles();
-            ReadExplicitChunks(table);
+            const char* configured = std::getenv("APS5_PLAYGO_UNLISTED_CHUNKS");
+            if (configured == nullptr || configured[0] == '\0') {
+                for (uint16_t id = 1; id < NoPlayGoFilesChunkBound; ++id) table.ids.insert(id);
+            }
             return table;
         }
-        table.defined = true;
-        auto& result = table.ids;
-        const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        static const std::regex chunk(R"re(<chunk\s+id="(\d+)")re");
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), chunk); it != std::sregex_iterator(); ++it) {
-            const auto token = (*it)[1].str();
-            std::uint32_t parsed = 0;
-            const auto parse = std::from_chars(token.data(), token.data() + token.size(), parsed);
-            if (parse.ec != std::errc{} || parsed > 0xFFFF)
-                throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml chunk id " + token + " is not a chunk id from 0 to 65535");
-            result.insert(static_cast<uint16_t>(parsed));
-        }
-        static const std::regex defaultChunk(R"re(default_chunk="(\d+)")re");
-        std::smatch match;
-        if (std::regex_search(text, match, defaultChunk)) {
-            const auto token = match[1].str();
-            std::uint32_t last = 0;
-            const auto parse = std::from_chars(token.data(), token.data() + token.size(), last);
-            if (parse.ec != std::errc{} || last > 0xFFFF)
-                throw std::runtime_error("scePlayGo: playgo-chunkdefs.xml default_chunk " + token + " is not a chunk id from 0 to 65535");
-            for (std::uint32_t id = 0; id <= last; ++id) result.insert(static_cast<uint16_t>(id));
-        }
+        ReadChunkDefinitions(table, file);
         return table;
     }();
     return chunks;
@@ -166,8 +200,6 @@ static UnlistedChunkAnswer UnlistedChunks() {
     return answer;
 }
 
-constexpr uint16_t NoPlayGoFilesChunkBound = 1000;
-
 static bool IsKnownChunk(uint16_t id) {
     const auto& chunks = Chunks();
     if (chunks.ids.contains(id)) return true;
@@ -178,8 +210,8 @@ static bool IsKnownChunk(uint16_t id) {
     case UnlistedChunkAnswer::Stop: break;
     }
     if (chunks.scenario)
-        throw std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is missing and sce_sys/playgo-scenario.json lists no chunks, so chunk ID " + std::to_string(id) + " outside the listed ids 0 to " + std::to_string(PLAYGO_SCENARIO_CHUNK_COUNT - 1) + " cannot be checked; set APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent to answer for this dump");
-    return id < NoPlayGoFilesChunkBound;
+        throw std::runtime_error("scePlayGo: sce_sys/playgo-chunk.dat is missing and sce_sys/playgo-scenario.json lists no chunks, so chunk ID " + std::to_string(id) + " outside the listed ids 0 to " + std::to_string(PLAYGO_SCENARIO_CHUNK_COUNT - 1) + " cannot be checked; set APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent, or give a comma-separated list of installed chunk ids");
+    return false;
 }
 
 static int ValidateChunks(const uint16_t* chunk_ids, uint32_t number_of_entries) {
@@ -399,9 +431,10 @@ int APS5_VABI scePlayGoSetLanguageMask(int handle, uint64_t language_mask) {
     return 0;
 }
 
-int APS5_VABI scePlayGoSnapshot() {
+int APS5_VABI scePlayGoSnapshot(int handle, const char* filename) {
+    static_cast<void>(handle);
+    static_cast<void>(filename);
     NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 }
