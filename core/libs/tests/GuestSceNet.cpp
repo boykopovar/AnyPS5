@@ -1049,6 +1049,14 @@ static void CheckListenerShutdown() {
 #ifdef _WIN32
     const int client = sceNetSocket("listener-shutdown-client", 2, 1, 6);
     Require(client >= 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int epoll = sceNetEpollCreate("listener-shutdown", 0);
+    Require(epoll >= 0);
+    NetEpollEvent registration{};
+    registration.events = 1;
+    Require(sceNetEpollControl(epoll, 1, listener, &registration) == 0);
+    NetEpollEvent ready{};
+    Require(sceNetEpollWait(epoll, &ready, 1, 1000000) == 1 && (ready.events & 1u) != 0);
+    Require(sceNetEpollDestroy(epoll) == 0);
     const int queued = sceNetAccept(listener, nullptr, nullptr);
     Require(queued >= 0);
     for (const int descriptor : {queued, client}) Require(sceNetSocketClose(descriptor) == 0);
