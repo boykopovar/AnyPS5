@@ -217,6 +217,19 @@ void RecordClear(const Context& context, Recorder& recorder, const std::shared_p
 }
 
 #ifdef _WIN32
+PFN_vkGetDeviceProcAddr resolveDeviceProc = nullptr;
+bool failFenceResets = false;
+
+VKAPI_ATTR VkResult VKAPI_CALL ResetFences(VkDevice device, std::uint32_t count, const VkFence* fences) {
+    if (failFenceResets) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return reinterpret_cast<PFN_vkResetFences>(resolveDeviceProc(device, "vkResetFences"))(device, count, fences);
+}
+
+PFN_vkVoidFunction VKAPI_CALL FailingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkResetFences") == 0) return reinterpret_cast<PFN_vkVoidFunction>(ResetFences);
+    return resolveDeviceProc(device, name);
+}
+
 bool RunFirstUse(AgcDriver::VulkanDevice& device) {
     auto context = device.graphicsContext();
     if (context.hostImportAlignment == 0) {
@@ -255,21 +268,43 @@ bool RunFirstUse(AgcDriver::VulkanDevice& device) {
     }
     const auto valueOf = [](unsigned run) { return static_cast<std::uint8_t>(0x21 + run); };
     const auto bytesOf = [&](unsigned run) { return static_cast<std::size_t>(images[run]->GuestBytes()); };
+    const auto holds = [&](unsigned run, std::uint8_t value) {
+        const auto* first = block.Data() + (runAt(run) - block.Address());
+        return static_cast<std::size_t>(std::count(first, first + bytesOf(run), value)) >= TexelBytes;
+    };
+    auto imageContext = context;
+    resolveDeviceProc = context.deviceProc;
+    imageContext.deviceProc = FailingDeviceProc;
     for (unsigned run = 0; run < RunsRemembered; ++run) {
         const bool drawn = run % 2 != 0;
         const auto* import = HostImportFor(context, runAt(run), Unit);
         Require(import != nullptr && import->base == runAt(run) && import->bytes == Unit, Text("a 64 KiB run was not imported on its own"));
-        images.push_back(StorageTexture::Create(context, detiler, ImageResource(runAt(run), drawn ? TextureTileMode::kLinear : TextureTileMode::kStandard4KB), 0));
+        const bool failing = run < 2;
+        failFenceResets = failing;
+        Require(!failing || !SettleOwnImports(imageContext, runAt(run), Unit), Text("a failed read of a new import was reported as done"));
+        images.push_back(StorageTexture::Create(imageContext, detiler, ImageResource(runAt(run), drawn ? TextureTileMode::kLinear : TextureTileMode::kStandard4KB), 0));
         Require(bytesOf(run) <= StorageTexture::SmallStoreBytes, Text("the image is not a small storage image"));
         images[run]->Refresh();
-        RecordClear(context, recorder, images[run], valueOf(run));
-        if (drawn) {
-            static_cast<void>(images[run]->MarkDrawn(0, 1, {{0, 0}, {Side, Side}}));
-            Require(StorageTexture::StoreDrawnLinear("label") == 0, Text("a label stored a drawn linear image over a new import"));
-        } else {
+        const auto label = [&](std::uint8_t value) {
+            RecordClear(context, recorder, images[run], value);
+            if (drawn) {
+                static_cast<void>(images[run]->MarkDrawn(0, 1, {{0, 0}, {Side, Side}}));
+                return StorageTexture::StoreDrawnLinear("label");
+            }
             images[run]->MarkDirty();
             StorageTexture::StoreReadbackBeforeLabel("readback before label", context.device);
+            return std::size_t{0};
+        };
+        if (failing) {
+            const auto value = static_cast<std::uint8_t>(0x81 + run);
+            const auto stored = label(value);
+            failFenceResets = false;
+            Require(!Trapped(runAt(run), bytesOf(run)), Text("a label trapped the reads of an image though reading its new import failed"));
+            Require(stored == (drawn ? 1 : 0), Text("a label did not store the drawn linear image whose new import could not be read"));
+            recorder.Sync();
+            Require(holds(run, value), Text("a label did not store the image whose new import could not be read"));
         }
+        Require(label(valueOf(run)) == 0, Text("a label stored a drawn linear image over a new import"));
         Require(Trapped(runAt(run), bytesOf(run)), Text("a label did not trap the reads of an image over a new import"));
         Require(!import->unwatched, Text("a label trapped the reads of an image before the GPU had read its new import"));
     }
@@ -277,8 +312,7 @@ bool RunFirstUse(AgcDriver::VulkanDevice& device) {
     for (unsigned run = 0; run < RunsRemembered; ++run) Require(StorageTexture::FlushPending(runAt(run), bytesOf(run), nullptr, "memory access", PublishScope::None), Text("storing a trapped image over a new import stored nothing"));
     recorder.Sync();
     for (unsigned run = 0; run < RunsRemembered; ++run) {
-        const auto* first = block.Data() + (runAt(run) - block.Address());
-        Require(!Trapped(runAt(run), bytesOf(run)) && static_cast<std::size_t>(std::count(first, first + bytesOf(run), valueOf(run))) >= TexelBytes, Text("storing a trapped image over a new import did not publish it"));
+        Require(!Trapped(runAt(run), bytesOf(run)) && holds(run, valueOf(run)), Text("storing a trapped image over a new import did not publish it"));
     }
     return true;
 }
