@@ -23,6 +23,7 @@ constexpr std::array<std::array<float, 4>, 3> positions{{{-1, -1, 0, 1}, {3, -1,
 constexpr std::array<std::uint32_t, 6> vertexCode{0xe0382000u, 0x80000005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
 
 void CheckPackedRtzExport(AgcDriver::VulkanDevice& device, const RecompileResult& vertex, AgcDriver::Graphics::State state, const AgcDriver::Pm4::DrawParameters& draw, bool predicated) {
+    const auto vertexPush = static_cast<std::uint32_t>(vertex.pushConstants.size());
     constexpr std::array<std::array<std::uint32_t, 6>, 8> cases{{
         {0x38800000u, 0xb8801fffu, 0xc77fffffu, 0x477fffffu, 0x84000400u, 0x7bfffbffu},
         {0x00000000u, 0x80000000u, 0x337fffffu, 0xb3800000u, 0x80000000u, 0x80010000u},
@@ -49,11 +50,11 @@ void CheckPackedRtzExport(AgcDriver::VulkanDevice& device, const RecompileResult
     state.colors[0].componentMapping = state.colors[1].componentMapping = 0xe4u;
     const AgcDriver::Registers registers{{0x1b6, 0x8000}, {0x1b3, 0x100u}, {0x1b4, 0x100u}, {0x203, 0}, {0x1c5, 0x4004u}};
     const auto pixel = AgcDriver::Graphics::DecodePixelStageInfo(registers, AgcDriver::Graphics::ExportMappings(state));
-    RecompileRequest request{{ShaderStage::Fragment, 0x30000, code, 0, {}}, {32, 0, descriptor, {}, pixel, {}, {}}, device.Target(), PixelPushLayout(0u, device.Target())};
+    RecompileRequest request{{ShaderStage::Fragment, 0x30000, code, 0, {}}, {32, 0, descriptor, {}, pixel, {}, {}}, device.Target(), PixelPushLayout(vertexPush, device.Target())};
     request.useCache = false;
     request.context.floatMode = ShaderFloatMode{0xc0u, true, false, false};
     const auto fragment = Recompile(request);
-    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderStage::Vertex, &vertex, 0}, {ShaderStage::Fragment, &fragment, PixelPushOffset(0u, device.Target())}}};
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderStage::Vertex, &vertex, 0}, {ShaderStage::Fragment, &fragment, PixelPushOffset(vertexPush, device.Target())}}};
     pixels.fill(0xdeadbeefu);
     otherPixels.fill(0xbaadf00du);
     device.Draw(state, draw, shaders);
@@ -67,10 +68,11 @@ void Run(AgcDriver::VulkanDevice& device, bool integer) {
     const std::array<std::uint32_t, 4> users{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u) | (16u << 16u), 3, 0x01016facu};
     RecompileRequest vertexRequest{{ShaderStage::Vertex, 0x10000, vertexCode, 0, {}}, {32, 0, users, {}, {}, ShaderVertexStageInfo{}, {}}, device.Target(), {0, 0, 0, 128}};
     const auto vertex = Recompile(vertexRequest);
+    const auto vertexPush = static_cast<std::uint32_t>(vertex.pushConstants.size());
     const std::array<std::uint32_t, 4> values = integer ? std::array<std::uint32_t, 4>{11, 22, 33, 44} : std::array<std::uint32_t, 4>{0, 0x3e800000u, 0x3f000000u, 0x3f800000u};
     const std::array<std::uint32_t, 13> code{0x7e0002ffu, values[0], 0x7e0202ffu, values[1], 0x7e0402ffu, values[2], 0x7e0602ffu, values[3], 0xf800100fu, 0x03020100u, 0xf800183fu, 0x03020100u, 0xbf810000u};
     AgcDriver::Registers context{{0x1b6, 0x8000}, {0x1b3, 0}, {0x1b4, 0}, {0x203, 0}, {0x1c5, integer ? 0x7007u : 0x9009u}};
-    RecompileRequest request{{ShaderStage::Fragment, 0x20000, code, 0, {}}, {32, 0, {}, {}, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), {}, {}}, device.Target(), PixelPushLayout(0u, device.Target())};
+    RecompileRequest request{{ShaderStage::Fragment, 0x20000, code, 0, {}}, {32, 0, {}, {}, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), {}, {}}, device.Target(), PixelPushLayout(vertexPush, device.Target())};
     const auto handle = PrepareShader(request);
     const auto& artifact = GetPreparedArtifact(*handle);
     std::uint32_t scalarType = 0;
@@ -139,7 +141,7 @@ void Run(AgcDriver::VulkanDevice& device, bool integer) {
         }
         request.useCache = true;
         if (integer) continue;
-        const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderStage::Vertex, &vertex, 0}, {ShaderStage::Fragment, pixel.get(), PixelPushOffset(0u, device.Target())}}};
+        const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{{ShaderStage::Vertex, &vertex, 0}, {ShaderStage::Fragment, pixel.get(), PixelPushOffset(vertexPush, device.Target())}}};
         pixels.fill(0xdeadbeef);
         otherPixels.fill(0xdeadbeef);
         device.Draw(state, draw, shaders);

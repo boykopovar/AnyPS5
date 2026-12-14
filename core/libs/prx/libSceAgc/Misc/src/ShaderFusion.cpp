@@ -14,6 +14,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderConstants.hpp"
 #include "prx/libSceAgc/Shader/include/ShaderUtils.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
@@ -46,6 +47,10 @@ bool ValidHalves(const Shader* front, const Shader* back) {
     const auto backType = static_cast<ShaderBinaryType>(back->type);
     return (frontType == ShaderBinaryType::GsFront && backType == ShaderBinaryType::GsBack) ||
            (frontType == ShaderBinaryType::HsFront && backType == ShaderBinaryType::HsBack);
+}
+
+bool CopyHalfHeaders(const Shader* front, const Shader* back, Shader& frontHeader, Shader& backHeader) {
+    return GuestCopyIn_nid_no_patch(&frontHeader, front, sizeof(Shader)) && GuestCopyIn_nid_no_patch(&backHeader, back, sizeof(Shader));
 }
 
 bool GeometryHalves(const Shader* front) {
@@ -406,19 +411,30 @@ int APS5_VABI sceAgcFuseShaderHalves_nid_postfix(Shader* fused_result, const Sha
 
 int APS5_VABI sceAgcGetFusedShaderSize_0080(SizeAlign* dst, const Shader* front, const Shader* back) {
     if (dst == nullptr || front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!ValidHalves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
-    if (GeometryHalves(front)) ComputeGeometryLayout("sceAgcGetFusedShaderSize_0080", front, back);
-    dst->m_size = std::uint64_t{back->num_sh_registers} * sizeof(ShaderRegister);
-    dst->m_align = 4;
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    if (GeometryHalves(&frontHeader)) ComputeGeometryLayout("sceAgcGetFusedShaderSize_0080", &frontHeader, &backHeader);
+    const SizeAlign answer{std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister), 4};
+    const GuestArena::HostWrite guard(dst, sizeof(answer));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, sizeof(answer))) APS5_INVALID_ARG_EX;
+    std::memcpy(dst, &answer, sizeof(answer));
     return 0;
 }
 
 int APS5_VABI sceAgcGetFusedShaderSize(SizeAlign* dst, const Shader* front, const Shader* back) {
     if (front == nullptr || back == nullptr) APS5_INVALID_ARG_EX;
-    if (!ValidHalves(front, back)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
+    Shader frontHeader;
+    Shader backHeader;
+    if (!CopyHalfHeaders(front, back, frontHeader, backHeader)) APS5_INVALID_ARG_EX;
+    if (!ValidHalves(&frontHeader, &backHeader)) return GRAPHICS5_ERROR_INVALID_SHADER_HALVES;
     if (dst == nullptr) APS5_INVALID_ARG_EX;
-    dst->m_size = std::uint64_t{back->num_sh_registers} * sizeof(ShaderRegister);
+    const std::uint64_t size = std::uint64_t{backHeader.num_sh_registers} * sizeof(ShaderRegister);
     const std::uint32_t align = 4;
+    const GuestArena::HostWrite guard(dst, offsetof(SizeAlign, m_align) + sizeof(align));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(dst, offsetof(SizeAlign, m_align) + sizeof(align))) APS5_INVALID_ARG_EX;
+    std::memcpy(&dst->m_size, &size, sizeof(size));
     std::memcpy(&dst->m_align, &align, sizeof(align));
     return 0;
 }

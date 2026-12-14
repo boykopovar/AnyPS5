@@ -391,6 +391,7 @@ struct Request::State {
     std::atomic<bool> deleted{false};
     int streamFailure = 0;
     bool started = false;
+    std::vector<std::uint8_t> partialBody;
     bool callbackActive = false;
     bool inParser = false;
     bool closeSession = false;
@@ -438,9 +439,10 @@ struct Request::State {
     std::exception_ptr failure;
     std::exception_ptr callbackFailure;
     Clock::time_point totalDeadline;
+    bool ignoresTotalTimeout = false;
 
-    State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target)
-        : id(id), url(Parse(target)), version(version == 3 && !url.secure ? 2 : version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)) {
+    State(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings options, std::string verb, std::string target, bool ignoresOverallTimeout)
+        : id(id), url(Parse(target)), version(version == 3 && !url.secure ? 2 : version), sslContext(context), capacity(std::move(capacity)), settings(std::move(options)), method(std::move(verb)), ignoresTotalTimeout(ignoresOverallTimeout) {
         Require(!method.empty() && nghttp2_check_method(reinterpret_cast<const std::uint8_t*>(method.data()), method.size()),
             "sceHttp2CreateRequestWithURL: invalid method");
         Require(version >= 1 && version <= 3, "sceHttp2: unsupported version");
@@ -468,10 +470,10 @@ struct Request::State {
     Limit Deadline(std::uint32_t duration, int code) const {
         Require(duration != 0, "sceHttp2: zero timeout semantics are unknown");
         const auto phase = Clock::now() + std::chrono::microseconds(duration);
-        return phase < totalDeadline ? Limit{phase, code} : Total();
+        return ignoresTotalTimeout || phase < totalDeadline ? Limit{phase, code} : Total();
     }
 
-    Limit Total() const { return {totalDeadline, TimedOut}; }
+    Limit Total() const { return {ignoresTotalTimeout ? Clock::time_point::max() : totalDeadline, TimedOut}; }
 
     [[noreturn]] void Raise(int code, const char* message) const {
         Require(code != 0, message);
@@ -1201,8 +1203,8 @@ struct Request::State {
     }
 };
 
-Request::Request(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url)
-    : state(std::make_unique<State>(id, version, context, std::move(capacity), std::move(settings), std::move(method), std::move(url))) {}
+Request::Request(int id, int version, int context, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout)
+    : state(std::make_unique<State>(id, version, context, std::move(capacity), std::move(settings), std::move(method), std::move(url), ignoresTotalTimeout)) {}
 Request::~Request() = default;
 
 int Request::Send(const void* data, std::size_t size) {
@@ -1212,7 +1214,9 @@ int Request::Send(const void* data, std::size_t size) {
     Require(!state->started, "sceHttp2SendRequest: request reuse is not implemented");
     Require(data || size == 0, "sceHttp2SendRequest: null body");
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
-    Require(disconnected || state->settings.noContentLength || size == state->settings.contentLength, "sceHttp2SendRequest: body length mismatch");
+    const bool declared = !disconnected && !state->settings.noContentLength && !state->cancelled.load();
+    const std::size_t collected = state->partialBody.size();
+    Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
     std::vector<std::uint8_t> nativeBody;
     if (size) {
@@ -1228,6 +1232,19 @@ int Request::Send(const void* data, std::size_t size) {
             return InvalidValue;
         }
     }
+    if (declared) {
+        const bool complete = collected + size == state->settings.contentLength;
+        if (!complete || collected) {
+            try {
+                state->partialBody.insert(state->partialBody.end(), nativeBody.begin(), nativeBody.end());
+            } catch (const std::bad_alloc&) {
+                return InvalidValue;
+            }
+            if (!complete) return 0;
+            nativeBody = std::move(state->partialBody);
+        }
+    }
+    state->partialBody.clear();
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1235,8 +1252,8 @@ int Request::Send(const void* data, std::size_t size) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
         }
-        const void* payload = size ? nativeBody.data() : data;
-        std::size_t payloadSize = size;
+        const void* payload = nativeBody.empty() ? data : nativeBody.data();
+        std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
@@ -1446,8 +1463,8 @@ std::shared_ptr<Capacity> CreateCapacity_nid_no_patch(int maximum) {
     return std::make_shared<Capacity>(maximum);
 }
 
-std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url) {
-    return std::make_shared<Request>(id, version, sslContext, std::move(capacity), std::move(settings), std::move(method), std::move(url));
+std::shared_ptr<Request> CreateRequest_nid_no_patch(int id, int version, int sslContext, std::shared_ptr<Capacity> capacity, Settings settings, std::string method, std::string url, bool ignoresTotalTimeout) {
+    return std::make_shared<Request>(id, version, sslContext, std::move(capacity), std::move(settings), std::move(method), std::move(url), ignoresTotalTimeout);
 }
 
 }

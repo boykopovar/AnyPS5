@@ -410,6 +410,7 @@ struct SpirvTarget {
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
+    bool splitWaveGroups = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -434,6 +435,8 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    bool twoLaneSpanReadInline = false;
+    bool allowBdaLookupUnroll = false;
 };
 
 struct BindingLayout {
@@ -771,6 +774,7 @@ struct DescriptorBinding {
     std::vector<std::uint64_t> imageSamplers;
     ElementFlags bufferRead;
     std::vector<std::uint32_t> bufferExtent;
+    std::vector<std::uint32_t> bufferReadBound;
     std::vector<ImageOverwrite> imageOverwrites;
 };
 
@@ -977,6 +981,7 @@ struct CompiledShaderArtifact {
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
     bool windowSelects = false;
+    std::uint32_t groupMultiplier = 1;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     bool dispatchThreadLimit = false;
@@ -1093,6 +1098,9 @@ struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
 void SetResultMemoBudget(std::uint64_t bytes);
 [[nodiscard]] std::uint64_t ResultMemoBytes();
+[[nodiscard]] std::uint64_t ResultMemoBudget();
+void SetResultMemoGrowth(bool enabled);
+void SetResultMemoGrowthCap(std::uint64_t bytes);
 void SetResultMemoTrimHook(std::function<void()> hook);
 struct ResourcePlanCounters {
     std::uint64_t heldBytes = 0;
