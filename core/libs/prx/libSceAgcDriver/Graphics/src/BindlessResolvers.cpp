@@ -153,6 +153,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
             if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
         } else if (state->samplerClass != Heap::DirectSamplerClass) {
             throw BindlessKeyRefusal("AGC graphics: a bindless key names the unknown sampler class " + Hex(state->samplerClass));
+        } else if ((state->sampler[0] & (1u << 15u)) != 0u) {
+            throw BindlessKeyRefusal("AGC graphics: an unnormalized direct sampler is unsupported on the bindless heap");
         }
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
     }
@@ -198,6 +200,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         RequireBorderSwizzle(state->resource.bcSwizzle, 1u, paired);
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
+    }
+    resolution.backings[0] = {texture->AllocationIdentity(), static_cast<std::size_t>(texture->RetainedBytes())};
+    if (const auto& source = texture->SharedStorageSource(); source != nullptr) {
+        resolution.backings[1] = {source.get(), static_cast<std::size_t>(source->BudgetBytes())};
     }
     resolution.owner = std::move(texture);
     return resolution;

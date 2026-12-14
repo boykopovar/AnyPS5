@@ -123,3 +123,48 @@ foreach(mode IN ITEMS --prepare --materialize)
         message(FATAL_ERROR "${mode} ignored --wave-lds-memory-barriers\n${baseline}")
     endif()
 endforeach()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR NOT output MATCHES "include a capture with APS5_RUNTIME_DESCRIPTOR_FIELDS on; replaying them with it on" OR output MATCHES "warning" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "replay did not follow a request captured with run-time descriptor fields: ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env APS5_RUNTIME_DESCRIPTOR_FIELDS=0 "${TOOL}" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR output MATCHES "replaying them with it on" OR NOT output MATCHES "runtime_fields.req: warning: captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on, replayed with it off" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "replay did not keep an explicit APS5_RUNTIME_DESCRIPTOR_FIELDS=0: ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env APS5_RUNTIME_DESCRIPTOR_FIELDS=1 "${TOOL}" "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "0" OR output MATCHES "replaying them" OR NOT output MATCHES "inactive.req: warning: captured with APS5_RUNTIME_DESCRIPTOR_FIELDS off, replayed with it on" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "replay did not keep an explicit APS5_RUNTIME_DESCRIPTOR_FIELDS=1 for a request captured with it off: ${code}\n${output}${errors}")
+endif()
+
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${CAPTURE}/inactive.req" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "2" OR NOT output MATCHES "error: 1 request was captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on and 1 with it off"
+        OR NOT output MATCHES "  on: [^\r\n]*runtime_fields.req" OR NOT output MATCHES "  off: [^\r\n]*inactive.req" OR output MATCHES "recompiled|replaying them")
+    message(FATAL_ERROR "replay did not refuse a batch captured with both run-time descriptor field modes: ${code}\n${output}${errors}")
+endif()
+
+foreach(setting IN ITEMS 0 1)
+    if(setting STREQUAL "0")
+        set(state "off")
+        set(mismatch "runtime_fields.req: warning: captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on, replayed with it off")
+    else()
+        set(state "on")
+        set(mismatch "inactive.req: warning: captured with APS5_RUNTIME_DESCRIPTOR_FIELDS off, replayed with it on")
+    endif()
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env APS5_RUNTIME_DESCRIPTOR_FIELDS=${setting} "${TOOL}" "${CAPTURE}/inactive.req" "${CAPTURE}/runtime_fields.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+    if(NOT code STREQUAL "0" OR NOT output MATCHES "warning: 1 request was captured with APS5_RUNTIME_DESCRIPTOR_FIELDS on and 1 with it off"
+            OR NOT output MATCHES "replaying them all with it ${state}, as the environment sets it" OR NOT output MATCHES "${mismatch}"
+            OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words[^\n]*\n.*recompiled: [0-9]+ SPIR-V words")
+        message(FATAL_ERROR "replay did not report a mixed batch under APS5_RUNTIME_DESCRIPTOR_FIELDS=${setting}: ${code}\n${output}${errors}")
+    endif()
+endforeach()
+
+file(READ "${CAPTURE}/runtime_fields.req" header LIMIT 16)
+set(truncated "${CAPTURE}/truncated-runtime-fields.req")
+file(WRITE "${truncated}" "${header}\n")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${truncated}" "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)
+if(NOT code STREQUAL "1" OR output MATCHES "include a capture with APS5_RUNTIME_DESCRIPTOR_FIELDS on" OR NOT output MATCHES "recompiled: [0-9]+ SPIR-V words")
+    message(FATAL_ERROR "a truncated request influenced the mode of a readable request: ${code}\n${output}${errors}")
+endif()

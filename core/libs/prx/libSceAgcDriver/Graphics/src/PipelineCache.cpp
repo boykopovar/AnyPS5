@@ -121,7 +121,7 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, bool readOnly) : context(context), properties(properties), readOnly(readOnly) {
     static_assert(sizeof(FileHeader) == 24);
     const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
     saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
@@ -162,7 +162,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
+        if (!path.empty() && saving && !readOnly) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -274,7 +274,7 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
 }
 
 void PipelineCache::save(bool final, bool waitForPipelines) try {
-    if (path.empty() || !saving) return;
+    if (path.empty() || readOnly || !saving) return;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
