@@ -2151,6 +2151,26 @@ class SessionTests(unittest.TestCase):
         except ChildProcessError:
             pass
 
+    @unittest.skipUnless(os.name == "nt", "native handles are Windows-specific")
+    @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
+    def test_kill_releases_the_native_job_and_process_handles(self):
+        get_handle_information = title_run.kernel32.GetHandleInformation
+        get_handle_information.argtypes = (title_run.wintypes.HANDLE, ctypes.POINTER(title_run.wintypes.DWORD))
+        flags = title_run.wintypes.DWORD()
+        for interactive in (False, True):
+            with self.subTest(interactive=interactive):
+                session = self.start("import time; time.sleep(30)", interactive=interactive)
+                self.assertIn(session.process.pid, session.process_ids())
+                handles = (session.job, session.handles[session.process.pid])
+                for handle in handles:
+                    self.assertTrue(get_handle_information(handle, ctypes.byref(flags)))
+                session.kill()
+                for handle in handles:
+                    self.assertFalse(get_handle_information(handle, ctypes.byref(flags)), "native handle remained open")
+                    self.assertEqual(ctypes.get_last_error(), 6)
+                self.assertFalse(session.alive())
+                session.kill()
+
     @unittest.skipUnless(os.name == "nt", "LoadExec hand-over is Windows-specific")
     @unittest.skipIf(ALIAS_INTERPRETER, ALIAS_REASON)
     def test_exit_code_of_the_last_process(self):
