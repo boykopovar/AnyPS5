@@ -19,15 +19,10 @@ using namespace FreeType;
 
 namespace {
 
-constexpr std::uint64_t Int32Max = 0x7FFFFFFF;
 constexpr int InvalidArgument = 0x06;
 constexpr int OrientationTrueType = 0;
 constexpr int OrientationPostScript = 1;
 constexpr int OrientationNone = 2;
-
-std::uint64_t Magnitude(std::int64_t value) {
-    return value < 0 ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
-}
 
 std::int64_t Narrow(__int128 value, const char* function);
 
@@ -39,15 +34,10 @@ std::int64_t MulFix(std::int64_t a, std::int64_t b, const char* function) {
 }
 
 std::int64_t MulDiv(std::int64_t a, std::int64_t b, std::int64_t c, const char* function) {
-    const std::uint64_t x = Magnitude(a);
-    const std::uint64_t y = Magnitude(b);
-    const std::uint64_t z = Magnitude(c);
-    if (x > Int32Max || y > Int32Max || z > Int32Max || (z == 0 && (x == 0 || y == 0))) {
-        NotImplemented_nid_no_patch(function);
-    }
-    const std::uint64_t quotient = z == 0 ? Int32Max : (x * y + (z >> 1)) / z;
-    if (quotient > 0xFFFFFFFF) NotImplemented_nid_no_patch(function);
-    const auto result = static_cast<std::int64_t>(quotient);
+    const std::int64_t x = Narrow(a < 0 ? -static_cast<__int128>(a) : a, function);
+    const std::int64_t y = Narrow(b < 0 ? -static_cast<__int128>(b) : b, function);
+    const std::int64_t z = Narrow(c < 0 ? -static_cast<__int128>(c) : c, function);
+    const std::int64_t result = z > 0 ? Narrow(static_cast<__int128>(x) * y + (z >> 1), function) / z : 0x7FFFFFFF;
     return ((a < 0) != (b < 0)) != (c < 0) ? -result : result;
 }
 
