@@ -17,9 +17,11 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
@@ -28,6 +30,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -6139,6 +6142,11 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
             return std::any_of(lease.begin(), lease.end(), [&](const auto& range) { return range->address == blockAddress; });
         };
         Require(registered(), "guest heap block is not registered");
+        std::array<std::byte, 64> hidden{};
+        {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(hidden.data(), hidden.size(), false, false, false);
+        }
         const auto before = AddressSpaceCounters();
         for (int build = 0; build < 2; ++build) {
             GuestBufferMemory leased(context);
@@ -6155,10 +6163,34 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
         }
         const auto after = AddressSpaceCounters();
         if (after.enabled) Require(after.hits == before.hits + 1 && after.rebuiltFirst + after.rebuiltGeneration + after.rebuiltWaiterDrop + after.rebuiltEpoch + after.rebuiltDevice == before.rebuiltFirst + before.rebuiltGeneration + before.rebuiltWaiterDrop + before.rebuiltEpoch + before.rebuiltDevice + 1, "second build did not take the cached address space");
+        if (after.enabled) {
+            const auto waits = LeaseCounters().contentionWaits;
+            std::future<void> waiting;
+            {
+                const auto pin = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                waiting = std::async(std::launch::async, [&] {
+                    GuestAllocations::Mutation mutation;
+                    mutation.RequireUnpinned(hidden.data() + 16, 8);
+                });
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (LeaseCounters().contentionWaits == waits && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+                Require(LeaseCounters().contentionWaits > waits, "an unreadable range did not reach the lease waiter");
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                Require(AddressSpaceCounters().waiterDrops == after.waiterDrops, "a wait outside the cached lease dropped the address space");
+                GuestBufferMemory next(context);
+                next.AcquireRegistered();
+                next.Upload(true);
+                next.WriteBack();
+                Require(AddressSpaceCounters().hits == after.hits + 1, "an address-based build during an unrelated wait missed the cache");
+            }
+            waiting.get();
+        }
         GuestHeap::GuestHeapFree_nid_postfix(block);
         Require(!registered(), "freed guest heap block remains registered");
         const auto dropped = AddressSpaceCounters();
         if (dropped.enabled) Require(dropped.waiterDrops == after.waiterDrops + 1 && LeaseCounters().cacheDrops == dropped.waiterDrops, "the free did not drop the cached address space");
+        GuestAllocations::Mutation mutation;
+        mutation.Remove(hidden.data());
     }
     importCrossingTests(context, access);
     readTrappableImportTests(context);
