@@ -80,6 +80,11 @@ void sliceTests() {
     Require(!ResidentPresentSlice(image, 2 * slice, 2, image, 2 * slice), "a display buffer the size of two slices has a slice");
     Require(!ResidentPresentSlice(image, 2 * slice, 2, image, slice / 2), "a display buffer of half a slice has a slice");
     Require(!ResidentPresentSlice(image, 2 * slice + 1, 2, image, slice), "an image whose bytes do not divide into its slices has a slice");
+    constexpr std::uint64_t tall = 0x870000ull;
+    constexpr std::uint64_t display = 0x7f8000ull;
+    Require(ResidentPresentSlice(image, tall, 1, image, display) == 0u, "a 1080-row display buffer at the start of a 1152-row image is not its slice 0");
+    Require(!ResidentPresentSlice(image, tall, 1, image + 0x10000, display), "a display buffer inside a taller image but past its start has a slice");
+    Require(!ResidentPresentSlice(image, display, 1, image, tall), "a display buffer larger than a one-slice image has a slice");
     Require(!ResidentPresentSlice(image, 0, 0, image, slice) && !ResidentPresentSlice(image, slice, 1, image, 0), "an empty image or display buffer has a slice");
 }
 

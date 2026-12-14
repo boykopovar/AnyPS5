@@ -14,23 +14,11 @@ static constexpr int VIDEO_OUT_ERROR_INVALID_VALUE = static_cast<int>(0x80290001
 static void Require(bool value) { if (!value) std::abort(); }
 
 static bool RejectsHandle(int handle, int rate) {
-    try {
-        sceVideoOutSetFlipRate(handle, rate);
-    } catch (const std::runtime_error&) {
-        return true;
-    }
-    return false;
+    return sceVideoOutSetFlipRate(handle, rate) == static_cast<int>(0x8029000Bu);
 }
 
 int main() {
     VideoOutTestEnvironment environment;
-
-    Require(RejectsHandle(0, 0));
-    Require(RejectsHandle(-1, 0));
-    Require(RejectsHandle(NEVER_OPENED_HANDLE, 0));
-    Require(RejectsHandle(0, -1));
-    Require(RejectsHandle(-1, -1));
-    Require(RejectsHandle(NEVER_OPENED_HANDLE, 3));
 
     int handle = 0;
     try {
@@ -41,6 +29,13 @@ int main() {
         return 77;
     }
     Require(handle > 0);
+
+    Require(RejectsHandle(0, 0));
+    Require(RejectsHandle(-1, 0));
+    Require(RejectsHandle(NEVER_OPENED_HANDLE, 0));
+    Require(RejectsHandle(0, -1));
+    Require(RejectsHandle(-1, -1));
+    Require(RejectsHandle(NEVER_OPENED_HANDLE, 3));
 
     Require(sceVideoOutSetFlipRate(handle, 0) == 0);
     Require(sceVideoOutSetFlipRate(handle, 1) == 0);
