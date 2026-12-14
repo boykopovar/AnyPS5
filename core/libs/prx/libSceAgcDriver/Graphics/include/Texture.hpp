@@ -871,7 +871,8 @@ private:
     bool clearByKeysFill(DccKeys keys, std::uint8_t key);
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
     bool pendingUnitsOverlap(std::uint64_t address, std::size_t bytes) const;
-    static bool trapReadsAtLabel(const StorageTexture* texture);
+    static bool trapReadsAtLabel(const StorageTexture* texture, bool* eager = nullptr);
+    static std::size_t storeEagerOrTrap(const std::vector<std::pair<std::uint64_t, std::size_t>>& eager, const char* reason);
     static bool trapResidentReads(std::uint64_t address, std::size_t bytes);
     // Whether the image is live (not released) and overlaps the fill: the test that gives ClassifyFill
     // its overlapping images, and that NoteKeysFill and ClearByKeysFill use to bound the key match.

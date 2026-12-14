@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReadbackRings.hpp"
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <semaphore>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -221,6 +223,12 @@ ReadbackRings::Decision Arm(int index, bool trapped, std::uint64_t flip) {
     return ReadbackRings::AtLabel(RangeAt(index), RangeAt(index) + RangeBytes, trapped, flip);
 }
 
+bool StoredEagerly(int index, std::uint64_t flip) {
+    if (Arm(index, false, flip) != ReadbackRings::Decision::Store) return false;
+    ReadbackRings::Stored(RangeAt(index), RangeAt(index) + RangeBytes);
+    return true;
+}
+
 void HitRange(int index, std::uint64_t flip) {
     ReadbackRings::Hit(RangeAt(index), RangeAt(index) + RangeBytes, flip);
 }
@@ -243,7 +251,7 @@ void PromotesAfterThreeReadsInARow() {
         ReadFrames(0, 1, 0);
     }
     Require(PromotedRange(0), "three trapped reads in a row did not promote the range");
-    Require(Arm(0, false, 0) == ReadbackRings::Decision::Store, "a promoted range was trapped at its label");
+    Require(StoredEagerly(0, 0), "a promoted range was trapped at its label");
     Require(ReadbackRings::Counts().promoted == 1 && ReadbackRings::Counts().eagerStores == 1, "the rings did not count the promotion and the eager copy-back");
 }
 
@@ -291,7 +299,7 @@ void ProbeStaysTrappedUntilItEnds() {
     constexpr std::uint32_t Interval = 2;
     const RingScope scope(true, Interval);
     Promote(0, 0);
-    for (std::uint32_t store = 0; store < Interval; ++store) Require(Arm(0, false, 0) == ReadbackRings::Decision::Store, "a promoted range was trapped before its probe was due");
+    for (std::uint32_t store = 0; store < Interval; ++store) Require(StoredEagerly(0, 0), "a promoted range was trapped before its probe was due");
     Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
     const auto eager = ReadbackRings::Counts().eagerStores;
     for (std::uint64_t flip = 0; flip <= 3; ++flip) Require(Arm(0, true, flip) == ReadbackRings::Decision::Trap, "a label copied back a probed range whose trap was still in place");
@@ -304,23 +312,82 @@ void ProbeOpenAcrossFlipsDemotes() {
     constexpr std::uint32_t Interval = 1;
     const RingScope scope(true, Interval);
     Promote(0, 20);
-    Require(Arm(0, false, 20) == ReadbackRings::Decision::Store, "a promoted range was not copied back eagerly");
+    Require(StoredEagerly(0, 20), "a promoted range was not copied back eagerly");
     Require(Arm(0, false, 20) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
     Require(Arm(0, true, 23) == ReadbackRings::Decision::Trap && ReadbackRings::Counts().demoted == 0, "a probe left unread for three flips was demoted");
     Require(Arm(0, true, 24) == ReadbackRings::Decision::Trap && ReadbackRings::Counts().demoted == 1, "a probe left unread across four flips did not demote the range");
     HitRange(0, 24);
     Require(!PromotedRange(0), "a late read of a demoted probe promoted the range again");
     Promote(1, 30);
-    Require(Arm(1, false, 30) == ReadbackRings::Decision::Store, "a promoted range was not copied back eagerly");
+    Require(StoredEagerly(1, 30), "a promoted range was not copied back eagerly");
     Require(Arm(1, false, 30) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
     HitRange(1, 35);
     Require(!PromotedRange(1) && ReadbackRings::Counts().demoted == 2, "a probe the CPU hit only five flips later did not demote the range");
     Promote(2, 40);
-    Require(Arm(2, false, 40) == ReadbackRings::Decision::Store, "a promoted range was not copied back eagerly");
+    Require(StoredEagerly(2, 40), "a promoted range was not copied back eagerly");
     Require(Arm(2, false, 40) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
     HitRange(2, 43);
     Require(PromotedRange(2) && ReadbackRings::Counts().demoted == 2, "a probe the CPU hit three flips later demoted the range");
-    Require(Arm(2, false, 43) == ReadbackRings::Decision::Store, "a range whose probe was hit was not copied back eagerly again");
+    Require(StoredEagerly(2, 43), "a range whose probe was hit was not copied back eagerly again");
+}
+
+void LateHitStartsNoStreak() {
+    const RingScope scope(true, 1);
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "an unpromoted range was not trapped at its label");
+    HitRange(0, 4);
+    ReadFrames(0, PromoteAfter - 1, 10);
+    Require(!PromotedRange(0), "a hit four flips after its trap was armed counted toward the streak");
+    ReadFrames(0, 1, 10);
+    Require(PromotedRange(0), "three timely hits after a late one did not promote the range");
+    Require(StoredEagerly(0, 10), "a promoted range was not copied back eagerly");
+    Require(Arm(0, false, 10) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
+    HitRange(0, 14);
+    Require(!PromotedRange(0), "a probe hit four flips later did not demote the range");
+    ReadFrames(0, PromoteAfter - 1, 20);
+    Require(!PromotedRange(0), "a late probe hit counted toward the next streak");
+    ReadFrames(0, 1, 20);
+    Require(PromotedRange(0), "three timely hits after a late probe did not promote the range");
+}
+
+void FailedTrapResetsTheStreak() {
+    const RingScope scope(true, 1000);
+    ReadFrames(0, PromoteAfter - 1, 0);
+    Require(Arm(0, false, 0) == ReadbackRings::Decision::Trap, "the third label did not trap the range");
+    ReadbackRings::Disarm(RangeAt(0), RangeAt(0) + RangeBytes);
+    ReadFrames(0, 1, 0);
+    Require(!PromotedRange(0), "a trap that could not be installed did not reset the streak");
+    ReadFrames(0, PromoteAfter - 1, 0);
+    Require(PromotedRange(0), "three hits in a row after a failed trap did not promote the range");
+}
+
+void OnlyRecordedCopiesCountTowardTheProbe() {
+    constexpr std::uint32_t Interval = 1;
+    const RingScope scope(true, Interval);
+    Promote(0, 0);
+    for (int label = 0; label < 3; ++label) Require(Arm(0, false, 0) == ReadbackRings::Decision::Store, "a promoted range whose copy-back was not recorded was probed");
+    Require(ReadbackRings::Counts().eagerStores == 0, "a copy-back that was not recorded was counted");
+    ReadbackRings::Rearm(RangeAt(0), RangeAt(0) + RangeBytes, 1);
+    Require(Arm(0, true, 2) == ReadbackRings::Decision::Trap, "a range trapped in place of its copy-back was not kept trapped");
+    HitRange(0, 2);
+    Require(PromotedRange(0) && ReadbackRings::Counts().demoted == 0, "a hit on a range trapped in place of its copy-back demoted it");
+    Require(StoredEagerly(0, 2), "a promoted range was not copied back eagerly after its stand-in trap was hit");
+    Require(ReadbackRings::Counts().eagerStores == 1, "a recorded copy-back was not counted once");
+    Require(Arm(0, false, 2) == ReadbackRings::Decision::Trap && ReadbackRings::Counts().probes == 1, "the probe was not due after one recorded copy-back");
+}
+
+void LabelsDemoteAProbeLeftInPlace() {
+    constexpr std::uint32_t Interval = 1;
+    const RingScope scope(true, Interval);
+    Promote(0, 20);
+    Require(StoredEagerly(0, 20), "a promoted range was not copied back eagerly");
+    Require(Arm(0, false, 20) == ReadbackRings::Decision::Trap, "the due probe did not trap the range");
+    ReadbackRings::StillTrapped(RangeAt(0), RangeAt(0) + RangeBytes, 23);
+    Require(PromotedRange(0) && ReadbackRings::Counts().demoted == 0, "a probe left in place for three flips was demoted");
+    ReadbackRings::StillTrapped(RangeAt(0), RangeAt(0) + RangeBytes, 24);
+    Require(!PromotedRange(0) && ReadbackRings::Counts().demoted == 1, "a label four flips after the probe did not demote the range");
+    Promote(1, 30);
+    ReadbackRings::StillTrapped(RangeAt(1), RangeAt(1) + RangeBytes, 40);
+    Require(PromotedRange(1), "a label demoted a promoted range that had no probe in place");
 }
 
 void FullTableKeepsPromotedRanges() {
@@ -456,6 +523,55 @@ void CpuStoreIntoPromotedRingIsKept() {
     }
 }
 
+void QueuedReadKeepsThePromotedImageTrapped() {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    if (DrawPipeline::Depth() == 0) {
+        std::puts("queued read case skipped, the draw pipeline is off");
+        return;
+    }
+    const RingScope scope(true, 1000);
+    ArenaSurface surface;
+    const auto begin = AddressOf(surface.Texels());
+    int frame = 0;
+    const auto expected = Promote(surface.Texels(), frame, "queued read");
+    std::vector<std::uint32_t> words;
+    Store(words, surface.Texels(), frame);
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    AgcDriver::Submit(&packet, 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!Pending(surface.Texels())) {
+        Require(std::chrono::steady_clock::now() < deadline, Frame("queued read", frame) + ": the dispatch never left the image pending");
+        std::this_thread::yield();
+    }
+    const auto before = ReadbackRings::Counts();
+    std::binary_semaphore release{0};
+    auto& pipeline = DrawPipeline::Queue0();
+    pipeline.Enqueue([&] { release.acquire(); }, {}, 0, {}, {{begin, begin + Block}});
+    bool held = false;
+    bool trapped = false;
+    try {
+        held = DrawPipeline::HeldReads(begin, Block);
+        StorageTexture::StoreReadbackBeforeLabel("label");
+        trapped = Trapped(surface.Texels());
+    } catch (...) {
+        release.release();
+        pipeline.Drain(DrawPipeline::DrainReason::Submission);
+        throw;
+    }
+    release.release();
+    pipeline.Drain(DrawPipeline::DrainReason::Submission);
+    Require(held, "the queued item does not hold a read of the image");
+    Require(trapped, Frame("queued read", frame) + ": a label whose copy-back a queued draw held left the promoted image untrapped");
+    const auto after = ReadbackRings::Counts();
+    Require(after.eagerStores == before.eagerStores, "a copy-back the queued draw held was counted as an eager copy-back");
+    const auto texelsRead = Read(surface.Texels());
+    Require(StoredAt(texelsRead, Literal(frame)).size() == expected && StoredAt(texelsRead, Literal(frame + 1)).empty(), Frame("queued read", frame) + ": the CPU read of the image trapped in place of its copy-back did not see this frame's results");
+    Require(Untrapped(surface.Texels()), Frame("queued read", frame) + ": the CPU read did not store the image and give back its pages");
+    Require(ReadbackRings::Promoted(begin, begin + Block) && ReadbackRings::Counts().demoted == 0, "a timely read of the stand-in trap demoted the image");
+    ++frame;
+    ReadEagerFrame(surface.Texels(), frame, expected, "queued read");
+}
+
 void StoppedReadsDemoteWhileOtherTrapsChurn() {
     constexpr int Interval = 2;
     const RingScope scope(true, Interval);
@@ -508,6 +624,10 @@ int main() {
         ReadsFramesApartDoNotPromote();
         ProbeStaysTrappedUntilItEnds();
         ProbeOpenAcrossFlipsDemotes();
+        LateHitStartsNoStreak();
+        FailedTrapResetsTheStreak();
+        OnlyRecordedCopiesCountTowardTheProbe();
+        LabelsDemoteAProbeLeftInPlace();
         FullTableKeepsPromotedRanges();
         SwitchedOffTracksNothing();
         {
@@ -536,6 +656,7 @@ int main() {
         ProbeEndedByAGpuReaderDemotes();
         StoppedReadsDemoteWhileOtherTrapsChurn();
         CpuStoreIntoPromotedRingIsKept();
+        QueuedReadKeepsThePromotedImageTrapped();
         AgcDriverShutdown_nid_postfix();
         std::puts("readback ring tests passed");
         return 0;
