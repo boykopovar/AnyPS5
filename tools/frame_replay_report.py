@@ -34,6 +34,7 @@ HOST_KEYS = {
     "gpu": {"device", "type", "vendor_id", "device_id", "vulkan_api", "driver",
             "driver_info", "driver_version", "driver_version_raw", "subgroup_size",
             "device_local_mib", "candidates", "present_modes", "present_mode_requested"},
+    "memory": {"host_visible_device_local_mib", "host_import_alignment", "placed_maps"},
     "shader_cache": {"state", "size_mib"},
 }
 HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
@@ -170,6 +171,10 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if report["gpu"]["device"] != "none selected":
             if set(report["gpu"]) != HOST_KEYS["gpu"] or "vulkan" not in report:
                 raise ValueError("selected GPU host report is incomplete")
+        elif "memory" in report:
+            raise ValueError("host report lists memory facts without a GPU")
+        if "memory" in report and set(report["memory"]) != HOST_KEYS["memory"]:
+            raise ValueError("host report memory is incomplete")
         if not report["environment"]:
             raise ValueError("host report environment is incomplete")
         if report["environment"] == {"none": ""}:

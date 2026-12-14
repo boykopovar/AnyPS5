@@ -386,6 +386,17 @@ class FrameReplayReportTests(unittest.TestCase):
             self.assertEqual(parsed["environment"], {"ANYPS5_GPU": "", "APS5_TRACE": "", "ANYPS5_HOST_REPORT": "1"})
             self.assertEqual(parsed["raw"], raw)
 
+        with self.subTest("memory facts are optional and complete"):
+            memory = "[memory]\nhost_visible_device_local_mib: 256\nhost_import_alignment: 4096\nplaced_maps: unsupported\n"
+            raw = HOST.replace("[vulkan]\n", memory + "[vulkan]\n")
+            parsed = report.parse_replay_host_report(raw, COMMIT)
+            self.assertEqual(parsed["memory"], {"host_visible_device_local_mib": "256", "host_import_alignment": "4096", "placed_maps": "unsupported"})
+            self.assertNotIn("memory", report.parse_replay_host_report(HOST, COMMIT))
+            with self.assertRaisesRegex(ValueError, "host report memory is incomplete"):
+                report.parse_replay_host_report(raw.replace("placed_maps: unsupported\n", ""), COMMIT)
+            with self.assertRaisesRegex(ValueError, "unknown host report memory field"):
+                report.parse_replay_host_report(raw.replace("placed_maps", "resizable_bar"), COMMIT)
+
         with self.subTest("a diagnostic after the environment ends the host report"):
             parsed = report.parse_replay_host_report(HOST + "agc_frame_replay: the GPU lacks shaderInt64\n", COMMIT)
             self.assertEqual(parsed["environment"], {"ANYPS5_HOST_REPORT": "1"})
