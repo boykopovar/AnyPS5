@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <jemalloc/jemalloc.h>
 #include <limits>
 #include <memory>
@@ -183,6 +184,17 @@ void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned 
         std::fwrite("sceJemspaceCreate(): flags must be 0\n", 37, 1, stderr);
         return nullptr;
     }
+    char copiedName[32] = {};
+    if (name) {
+        for (std::size_t index = 0;; ++index) {
+            if (reinterpret_cast<std::uintptr_t>(name) > std::numeric_limits<std::uintptr_t>::max() - index)
+                GuestFault_nid_no_patch(__func__);
+            char byte = 0;
+            if (!GuestCopyIn_nid_no_patch(&byte, name + index, 1)) GuestFault_nid_no_patch(__func__);
+            if (index < sizeof(copiedName) - 1) copiedName[index] = byte;
+            if (byte == '\0') break;
+        }
+    }
     auto* s = static_cast<Space*>(malloc_nid_postfix(sizeof(Space)));
     if (!s) {
         std::fputs("sceJemspaceCreate(): Failed to allocate memory\n", stderr);
@@ -190,10 +202,7 @@ void* APS5_VABI sceJemspaceCreate(const char* name, std::size_t limit, unsigned 
     }
     s->hooks = Hooks();
     s->name.fill(0);
-    if (name) {
-        const auto n = std::min<std::size_t>(std::strlen(name), 31);
-        std::memcpy(s->name.data(), name, n);
-    }
+    std::memcpy(s->name.data(), copiedName, sizeof(copiedName) - 1);
     s->limit = limit;
     s->committed = 0;
     s->reserved = 0;

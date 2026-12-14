@@ -587,8 +587,20 @@ void CheckPosixMemalignThrowReleases() {
 
 }
 
+void CheckUnreadableCreateName() {
+    bool thrown = false;
+    try {
+        sceJemspaceCreate(reinterpret_cast<const char*>(0x10), 0, 0);
+    } catch (const std::runtime_error& error) {
+        const std::string message = error.what();
+        thrown = message.starts_with("sceJemspaceCreate") && message.find("faults on") != std::string::npos;
+    }
+    Require(thrown, "Create must fault on an unreadable name");
+}
+
 int main() {
     InitializeGuestHeap();
+    CheckUnreadableCreateName();
     Require(sceJemspaceCreate("invalid", 0, 1) == nullptr, "Create must reject nonzero flags");
     Require(sceJemspaceCreate("tiny", 1, 0) == nullptr, "A limit below arena metadata must reject creation");
     Require(sceJemspaceDestroy(nullptr) == 22, "Destroy must reject a null arena");
