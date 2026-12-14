@@ -1955,7 +1955,11 @@ static int disconnect_datagram(const Sock& socket) {
 #else
     sockaddr unspecified{};
     unspecified.sa_family = AF_UNSPEC;
-    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) return fail(native_error());
+    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) {
+        const int error = native_error();
+        peer_length = sizeof(peer);
+        if (::getpeername(value, reinterpret_cast<sockaddr*>(&peer), &peer_length) == 0 || errno != ENOTCONN) return fail(error);
+    }
 #endif
     sockaddr_storage current{};
     NativeLength current_length = sizeof(current);
