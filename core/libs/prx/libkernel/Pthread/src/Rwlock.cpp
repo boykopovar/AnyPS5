@@ -55,8 +55,10 @@ constexpr std::uint64_t RWAIT_ONE = 1ULL << RWAIT_SHIFT;
 constexpr std::uint64_t RWAIT_MASK = ((1ULL << 16) - 1ULL) << RWAIT_SHIFT;
 constexpr unsigned WAKER_SHIFT = 53;
 constexpr std::uint64_t WAKER_ONE = 1ULL << WAKER_SHIFT;
-constexpr std::uint64_t WAKER_MASK = ((1ULL << 11) - 1ULL) << WAKER_SHIFT;
-constexpr std::uint64_t ACTIVE_MASK = WRITER_BIT | READER_MASK | WWAIT_MASK | RWAIT_MASK;
+constexpr std::uint64_t WAKER_MASK = ((1ULL << 10) - 1ULL) << WAKER_SHIFT;
+constexpr std::uint64_t DRAINING_BIT = 1ULL << 63;
+constexpr std::uint64_t WRITER_BLOCK_MASK = WRITER_BIT | DRAINING_BIT | READER_MASK;
+constexpr std::uint64_t ACTIVE_MASK = WRITER_BIT | DRAINING_BIT | READER_MASK | WWAIT_MASK | RWAIT_MASK;
 constexpr std::uint64_t LIVE_MASK = ACTIVE_MASK | WAKER_MASK;
 
 constexpr std::size_t VRT_SLOTS = 64;
@@ -106,6 +108,10 @@ inline ThreadRwlockState& LocalState() noexcept {
 
 inline bool HoldsAnyReadLock(const ThreadRwlockState& tls) noexcept {
     return (tls.readLocksHeld | tls.biasedDepth) != 0;
+}
+
+inline bool ReaderMayEnter(std::uint64_t s, const ThreadRwlockState& tls) noexcept {
+    return (s & WRITER_BIT) == 0 && ((s & (WWAIT_MASK | DRAINING_BIT)) == 0 || HoldsAnyReadLock(tls));
 }
 
 inline void SpinPause() noexcept {
@@ -288,7 +294,7 @@ inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
     std::uint64_t s = lock->_state.load(std::memory_order_acquire);
     for (;;) {
         const bool wakeWriter = (s & WWAIT_MASK) != 0;
-        const bool wakeReaders = !wakeWriter && (s & RWAIT_MASK) != 0;
+        const bool wakeReaders = (s & RWAIT_MASK) != 0;
         const bool needWake = wakeWriter || wakeReaders;
         if (needWake && (s & WAKER_MASK) == WAKER_MASK) {
             SpinPause();
@@ -299,13 +305,34 @@ inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
         if (lock->_state.compare_exchange_weak(s, next,
                                                needWake ? std::memory_order_seq_cst : std::memory_order_release,
                                                std::memory_order_acquire)) {
-            if (wakeWriter) {
-                WakeWriter(lock);
-                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
-            } else if (wakeReaders) {
-                WakeReaders(lock);
-                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
-            }
+            if (wakeWriter) WakeWriter(lock);
+            if (wakeReaders) WakeReaders(lock);
+            if (needWake) lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            return;
+        }
+    }
+}
+
+[[gnu::noinline]] void ReleaseDrainingSlot(PthreadRwlockPrivate* lock, bool clearRevoking) noexcept {
+    const std::uint64_t clearMask = DRAINING_BIT | (clearRevoking ? REVOKING_BIT : 0ULL);
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    for (;;) {
+        const std::uint64_t released = s & ~clearMask;
+        const bool wakeWriter = (released & WRITER_BLOCK_MASK) == 0 && (released & WWAIT_MASK) != 0;
+        const bool wakeReaders = (released & WRITER_BIT) == 0 && (released & RWAIT_MASK) != 0;
+        const bool needWake = wakeWriter || wakeReaders;
+        if (needWake && (released & WAKER_MASK) == WAKER_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_acquire);
+            continue;
+        }
+        const std::uint64_t next = released + (needWake ? WAKER_ONE : 0ULL);
+        if (lock->_state.compare_exchange_weak(s, next,
+                                               needWake ? std::memory_order_seq_cst : std::memory_order_release,
+                                               std::memory_order_acquire)) {
+            if (wakeWriter) WakeWriter(lock);
+            if (wakeReaders) WakeReaders(lock);
+            if (needWake) lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
             return;
         }
     }
@@ -316,7 +343,7 @@ inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
     for (;;) {
         const std::uint64_t withoutMe = s - WWAIT_ONE;
         const bool hasWaitingWriter = (withoutMe & WWAIT_MASK) != 0;
-        const bool wakeWriter = (withoutMe & (WRITER_BIT | READER_MASK)) == 0 && hasWaitingWriter;
+        const bool wakeWriter = (withoutMe & WRITER_BLOCK_MASK) == 0 && hasWaitingWriter;
         const bool wakeReaders = (withoutMe & WRITER_BIT) == 0 && !hasWaitingWriter && (withoutMe & RWAIT_MASK) != 0;
         const bool needWake = wakeWriter || wakeReaders;
 #ifdef __linux__
@@ -343,7 +370,7 @@ inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
             } else if (rearmWriter) {
 #ifdef __linux__
                 lock->_writerWake.store(1, std::memory_order_seq_cst);
-                if ((lock->_state.load(std::memory_order_seq_cst) & (WRITER_BIT | READER_MASK)) == 0) {
+                if ((lock->_state.load(std::memory_order_seq_cst) & WRITER_BLOCK_MASK) == 0) {
                     ForceWakeWriter(lock);
                 }
 #endif
@@ -355,12 +382,12 @@ inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
 }
 
 inline void MaybeEnableBias(PthreadRwlockPrivate* lock, std::uint64_t stateAfterAcquire, ThreadRwlockState& tls) noexcept {
-    if ((stateAfterAcquire & (RBIAS_BIT | REVOKING_BIT | WWAIT_MASK)) != 0) [[likely]] return;
+    if ((stateAfterAcquire & (RBIAS_BIT | REVOKING_BIT | WWAIT_MASK | DRAINING_BIT)) != 0) [[likely]] return;
     if ((stateAfterAcquire & READER_MASK) > READER_ONE || (++tls.unbiasedReads & 7u) == 0) {
         const std::uint32_t cooldown = lock->_biasCooldown.load(std::memory_order_relaxed);
         if (cooldown == 0) {
             std::uint64_t expected = stateAfterAcquire;
-            while ((expected & (WRITER_BIT | RBIAS_BIT | REVOKING_BIT | WWAIT_MASK)) == 0 &&
+            while ((expected & (WRITER_BIT | RBIAS_BIT | REVOKING_BIT | WWAIT_MASK | DRAINING_BIT)) == 0 &&
                    (expected & READER_MASK) != 0) {
                 if (lock->_state.compare_exchange_weak(expected, expected | RBIAS_BIT,
                                                        std::memory_order_release, std::memory_order_relaxed)) {
@@ -397,7 +424,7 @@ inline bool TryAcquireBiased(PthreadRwlockPrivate* lock, ThreadRwlockState& tls)
 
 inline bool TryAcquireReadUnbiased(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
     std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
-    while ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls))) {
+    while (ReaderMayEnter(s, tls)) {
         if ((s & READER_MASK) == READER_MASK) return false;
         if (lock->_state.compare_exchange_weak(s, s + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed)) {
             ++tls.readLocksHeld;
@@ -408,44 +435,60 @@ inline bool TryAcquireReadUnbiased(PthreadRwlockPrivate* lock, ThreadRwlockState
     return false;
 }
 
-inline bool TryFinishWriteAcquire(PthreadRwlockPrivate* lock, std::uint64_t newState, std::uint64_t tid,
-                                  const std::uint64_t* deadlineNanos, bool tryOnly) noexcept {
-    if ((newState & REVOKING_BIT) != 0) {
-        if (!DrainBiasedReaders(lock, deadlineNanos, tryOnly)) {
-            ReleaseWriteSlot(lock);
-            return false;
-        }
-        lock->_state.fetch_and(~REVOKING_BIT, std::memory_order_release);
+enum class WriteAcquireStatus {
+    Acquired,
+    Busy,
+    Aborted,
+};
+
+inline WriteAcquireStatus FinishDrainWrite(PthreadRwlockPrivate* lock, std::uint64_t tid,
+                                           const std::uint64_t* deadlineNanos, bool tryOnly, bool registeredWaiter) noexcept {
+    if (!DrainBiasedReaders(lock, deadlineNanos, tryOnly)) {
+        ReleaseDrainingSlot(lock, false);
+        return WriteAcquireStatus::Aborted;
     }
-    lock->_writer.store(tid, std::memory_order_release);
-    BumpBiasCooldown(lock);
-    return true;
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    while ((s & READER_MASK) == 0) {
+        const std::uint64_t base = registeredWaiter ? (s - WWAIT_ONE) : s;
+        const std::uint64_t next = (base & ~(DRAINING_BIT | REVOKING_BIT)) | WRITER_BIT;
+        if (lock->_state.compare_exchange_weak(s, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+#ifdef __linux__
+            if (registeredWaiter && (next & WWAIT_MASK) != 0) {
+                lock->_writerWake.store(1, std::memory_order_release);
+            }
+#endif
+            lock->_writer.store(tid, std::memory_order_release);
+            BumpBiasCooldown(lock);
+            return WriteAcquireStatus::Acquired;
+        }
+    }
+    ReleaseDrainingSlot(lock, true);
+    return WriteAcquireStatus::Busy;
 }
 
-inline bool TryAcquireWriteNow(PthreadRwlockPrivate* lock, std::uint64_t tid,
-                               const std::uint64_t* deadlineNanos, bool tryOnly, bool& revokedAbort) noexcept {
-    revokedAbort = false;
+inline WriteAcquireStatus TryAcquireWriteNow(PthreadRwlockPrivate* lock, std::uint64_t tid,
+                                             const std::uint64_t* deadlineNanos, bool tryOnly) noexcept {
     std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
-    while ((s & (WRITER_BIT | READER_MASK)) == 0) {
-        std::uint64_t next = s | WRITER_BIT;
-        const bool clearingBias = (s & RBIAS_BIT) != 0;
-        if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+    while ((s & WRITER_BLOCK_MASK) == 0) {
+        const bool needsDrain = (s & (RBIAS_BIT | REVOKING_BIT)) != 0;
+        const std::uint64_t next = needsDrain ? ((s & ~RBIAS_BIT) | REVOKING_BIT | DRAINING_BIT) : (s | WRITER_BIT);
         if (lock->_state.compare_exchange_weak(s, next,
-                                               clearingBias ? std::memory_order_seq_cst : std::memory_order_acquire,
+                                               needsDrain ? std::memory_order_seq_cst : std::memory_order_acquire,
                                                std::memory_order_relaxed)) {
-            if (TryFinishWriteAcquire(lock, next, tid, deadlineNanos, tryOnly)) {
-                return true;
+            if (!needsDrain) {
+                lock->_writer.store(tid, std::memory_order_release);
+                BumpBiasCooldown(lock);
+                return WriteAcquireStatus::Acquired;
             }
-            revokedAbort = true;
-            return false;
+            return FinishDrainWrite(lock, tid, deadlineNanos, tryOnly, false);
         }
     }
-    return false;
+    return WriteAcquireStatus::Busy;
 }
 
 inline bool TryAcquireReadFromWait(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
     std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
-    while ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+    while (ReaderMayEnter(cur, tls) && (cur & READER_MASK) != READER_MASK) {
         const std::uint64_t next = (cur - RWAIT_ONE) + READER_ONE;
         if (lock->_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_seq_cst)) {
             ++tls.readLocksHeld;
@@ -456,27 +499,29 @@ inline bool TryAcquireReadFromWait(PthreadRwlockPrivate* lock, ThreadRwlockState
     return false;
 }
 
-inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid,
-                                   const std::uint64_t* deadlineNanos, bool& matched) noexcept {
-    matched = false;
+inline WriteAcquireStatus TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid,
+                                                  const std::uint64_t* deadlineNanos) noexcept {
     std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
-    while ((cur & (WRITER_BIT | READER_MASK)) == 0) {
-        std::uint64_t next = (cur - WWAIT_ONE) | WRITER_BIT;
-        const bool clearingBias = (cur & RBIAS_BIT) != 0;
-        if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+    while ((cur & WRITER_BLOCK_MASK) == 0) {
+        const bool needsDrain = (cur & (RBIAS_BIT | REVOKING_BIT)) != 0;
+        const std::uint64_t next = needsDrain ? ((cur & ~RBIAS_BIT) | REVOKING_BIT | DRAINING_BIT) : ((cur - WWAIT_ONE) | WRITER_BIT);
         if (lock->_state.compare_exchange_weak(cur, next,
-                                               clearingBias ? std::memory_order_seq_cst : std::memory_order_acq_rel,
+                                               needsDrain ? std::memory_order_seq_cst : std::memory_order_acq_rel,
                                                std::memory_order_seq_cst)) {
-            matched = true;
+            if (!needsDrain) {
 #ifdef __linux__
-            if ((next & WWAIT_MASK) != 0) {
-                lock->_writerWake.store(1, std::memory_order_release);
-            }
+                if ((next & WWAIT_MASK) != 0) {
+                    lock->_writerWake.store(1, std::memory_order_release);
+                }
 #endif
-            return TryFinishWriteAcquire(lock, next, tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+                lock->_writer.store(tid, std::memory_order_release);
+                BumpBiasCooldown(lock);
+                return WriteAcquireStatus::Acquired;
+            }
+            return FinishDrainWrite(lock, tid, deadlineNanos, false, true);
         }
     }
-    return SCE_OK;
+    return WriteAcquireStatus::Busy;
 }
 
 [[gnu::noinline]] int RdlockSlow(PthreadRwlockPrivate* lock, ThreadRwlockState& tls, const std::uint64_t* deadlineNanos) noexcept {
@@ -493,7 +538,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
         for (unsigned round = 0; round < SPIN_ROUNDS; ++round) {
             for (unsigned p = 0; p < pauses; ++p) SpinPause();
             const std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
-            if ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls))) {
+            if (ReaderMayEnter(s, tls)) {
                 if (TryAcquireReadUnbiased(lock, tls)) return SCE_OK;
             }
             if (pauses < SPIN_MAX_PAUSES) pauses <<= 1;
@@ -502,7 +547,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
 
     std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
     for (;;) {
-        if ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (s & READER_MASK) != READER_MASK) {
+        if (ReaderMayEnter(s, tls) && (s & READER_MASK) != READER_MASK) {
             if (lock->_state.compare_exchange_weak(s, s + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed)) {
                 ++tls.readLocksHeld;
                 MaybeEnableBias(lock, s + READER_ONE, tls);
@@ -529,7 +574,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
         }
         lock->_readerWake.store(1, std::memory_order_seq_cst);
         const std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
-        if ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+        if (ReaderMayEnter(cur, tls) && (cur & READER_MASK) != READER_MASK) {
             continue;
         }
         if (!FutexWait(lock->_readerWake, 1, deadlineNanos)) {
@@ -542,7 +587,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
     std::unique_lock guard(lock->_waitMutex);
     for (;;) {
         std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
-        while ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+        while (ReaderMayEnter(cur, tls) && (cur & READER_MASK) != READER_MASK) {
             const std::uint64_t next = (cur - RWAIT_ONE) + READER_ONE;
             if (lock->_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_seq_cst)) {
                 guard.unlock();
@@ -552,8 +597,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
             }
         }
         auto ready = [&] {
-            const std::uint64_t v = lock->_state.load(std::memory_order_acquire);
-            return (v & WRITER_BIT) == 0 && ((v & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls));
+            return ReaderMayEnter(lock->_state.load(std::memory_order_acquire), tls);
         };
         if (deadlineNanos == nullptr) {
             lock->_readerChanged.Wait(guard, ready);
@@ -573,9 +617,9 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
         return SCE_KERNEL_ERROR_ETIMEDOUT;
     }
 
-    bool revokedAbort = false;
-    if (TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false, revokedAbort)) return SCE_OK;
-    if (revokedAbort) return SCE_KERNEL_ERROR_ETIMEDOUT;
+    const WriteAcquireStatus initial = TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false);
+    if (initial == WriteAcquireStatus::Acquired) return SCE_OK;
+    if (initial == WriteAcquireStatus::Aborted) return SCE_KERNEL_ERROR_ETIMEDOUT;
     if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) return SCE_KERNEL_ERROR_ETIMEDOUT;
 
     if (MultiCoreHost()) {
@@ -583,9 +627,10 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
         for (unsigned round = 0; round < SPIN_ROUNDS; ++round) {
             for (unsigned p = 0; p < pauses; ++p) SpinPause();
             const std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
-            if ((s & (WRITER_BIT | READER_MASK)) == 0) {
-                if (TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false, revokedAbort)) return SCE_OK;
-                if (revokedAbort) return SCE_KERNEL_ERROR_ETIMEDOUT;
+            if ((s & WRITER_BLOCK_MASK) == 0) {
+                const WriteAcquireStatus status = TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false);
+                if (status == WriteAcquireStatus::Acquired) return SCE_OK;
+                if (status == WriteAcquireStatus::Aborted) return SCE_KERNEL_ERROR_ETIMEDOUT;
             }
             if (pauses < SPIN_MAX_PAUSES) pauses <<= 1;
         }
@@ -593,15 +638,11 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
 
     std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
     for (;;) {
-        if ((s & (WRITER_BIT | READER_MASK)) == 0) {
-            std::uint64_t next = s | WRITER_BIT;
-            const bool clearingBias = (s & RBIAS_BIT) != 0;
-            if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
-            if (lock->_state.compare_exchange_weak(s, next,
-                                                   clearingBias ? std::memory_order_seq_cst : std::memory_order_acquire,
-                                                   std::memory_order_relaxed)) {
-                return TryFinishWriteAcquire(lock, next, tls.tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
-            }
+        if ((s & WRITER_BLOCK_MASK) == 0) {
+            const WriteAcquireStatus status = TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false);
+            if (status == WriteAcquireStatus::Acquired) return SCE_OK;
+            if (status == WriteAcquireStatus::Aborted) return SCE_KERNEL_ERROR_ETIMEDOUT;
+            s = lock->_state.load(std::memory_order_relaxed);
             continue;
         }
         if ((s & WWAIT_MASK) == WWAIT_MASK) {
@@ -619,18 +660,21 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
 
 #ifdef __linux__
     for (;;) {
-        bool matched = false;
-        const int result = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos, matched);
-        if (matched) return result;
+        const WriteAcquireStatus status = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos);
+        if (status == WriteAcquireStatus::Acquired) return SCE_OK;
+        if (status == WriteAcquireStatus::Aborted) {
+            UnregisterWaitingWriter(lock);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
         if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) {
             UnregisterWaitingWriter(lock);
             return SCE_KERNEL_ERROR_ETIMEDOUT;
         }
         lock->_writerWake.store(1, std::memory_order_seq_cst);
-        if ((lock->_state.load(std::memory_order_seq_cst) & (WRITER_BIT | READER_MASK)) == 0) continue;
+        if ((lock->_state.load(std::memory_order_seq_cst) & WRITER_BLOCK_MASK) == 0) continue;
         if (!FutexWait(lock->_writerWake, 1, deadlineNanos)) {
-            const int retry = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos, matched);
-            if (matched) return retry;
+            const WriteAcquireStatus retry = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos);
+            if (retry == WriteAcquireStatus::Acquired) return SCE_OK;
             UnregisterWaitingWriter(lock);
             return SCE_KERNEL_ERROR_ETIMEDOUT;
         }
@@ -639,19 +683,19 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
     std::unique_lock guard(lock->_waitMutex);
     for (;;) {
         std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
-        while ((cur & (WRITER_BIT | READER_MASK)) == 0) {
-            std::uint64_t next = (cur - WWAIT_ONE) | WRITER_BIT;
-            const bool clearingBias = (cur & RBIAS_BIT) != 0;
-            if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
-            if (lock->_state.compare_exchange_weak(cur, next,
-                                                   clearingBias ? std::memory_order_seq_cst : std::memory_order_acq_rel,
-                                                   std::memory_order_seq_cst)) {
-                guard.unlock();
-                return TryFinishWriteAcquire(lock, next, tls.tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+        if ((cur & WRITER_BLOCK_MASK) == 0) {
+            guard.unlock();
+            const WriteAcquireStatus status = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos);
+            if (status == WriteAcquireStatus::Acquired) return SCE_OK;
+            if (status == WriteAcquireStatus::Aborted) {
+                UnregisterWaitingWriter(lock);
+                return SCE_KERNEL_ERROR_ETIMEDOUT;
             }
+            guard.lock();
+            continue;
         }
         auto ready = [&] {
-            return (lock->_state.load(std::memory_order_acquire) & (WRITER_BIT | READER_MASK)) == 0;
+            return (lock->_state.load(std::memory_order_acquire) & WRITER_BLOCK_MASK) == 0;
         };
         if (deadlineNanos == nullptr) {
             lock->_writerChanged.Wait(guard, ready);
@@ -670,7 +714,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
         if ((s & WRITER_BIT) != 0 || (s & READER_MASK) == 0) return SCE_KERNEL_ERROR_EPERM;
         const bool lastReader = (s & READER_MASK) == READER_ONE;
         const bool wakeWriter = lastReader && (s & WWAIT_MASK) != 0;
-        const bool wakeReaders = lastReader && !wakeWriter && (s & RWAIT_MASK) != 0;
+        const bool wakeReaders = lastReader && (s & RWAIT_MASK) != 0;
         const bool needWake = wakeWriter || wakeReaders;
         if (needWake && (s & WAKER_MASK) == WAKER_MASK) {
             SpinPause();
@@ -684,7 +728,7 @@ inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid
             if (tls.readLocksHeld != 0) --tls.readLocksHeld;
             if (needWake) {
                 if (wakeWriter) WakeWriter(lock);
-                else WakeReaders(lock);
+                if (wakeReaders) WakeReaders(lock);
                 lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
             }
             return SCE_OK;
@@ -821,8 +865,7 @@ int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
         return SCE_OK;
     }
     if (OwnsWrite(lock, tls.tid)) return SCE_KERNEL_ERROR_EBUSY;
-    bool revokedAbort = false;
-    return TryAcquireWriteNow(lock, tls.tid, nullptr, true, revokedAbort) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
+    return TryAcquireWriteNow(lock, tls.tid, nullptr, true) == WriteAcquireStatus::Acquired ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
 }
 
 int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {

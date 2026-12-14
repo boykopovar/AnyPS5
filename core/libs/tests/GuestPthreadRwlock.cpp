@@ -590,7 +590,7 @@ static void CheckSceTryLocks() {
 }
 
 static void WarmBias(PthreadRwlock* rwlock) {
-    for (int i = 0; i < 64; ++i) {
+    for (int i = 0; i < 300; ++i) {
         Require(scePthreadRwlockRdlock(rwlock) == SCE_OK);
         Require(scePthreadRwlockUnlock(rwlock) == SCE_OK);
     }
@@ -643,6 +643,7 @@ static void* APS5_VABI BiasedStressWriter(void* arg) {
 
 struct TimedWaitWakeState {
     PthreadRwlock* rwlock = nullptr;
+    KernelUseconds timeoutUsec = 150000;
     std::atomic<bool> started{false};
     std::atomic<bool> acquired{false};
     std::atomic<int> result{-1};
@@ -651,7 +652,7 @@ struct TimedWaitWakeState {
 static void* APS5_VABI TimedWriterWorker(void* arg) {
     auto& state = *static_cast<TimedWaitWakeState*>(arg);
     state.started.store(true, std::memory_order_release);
-    state.result.store(scePthreadRwlockTimedwrlock(state.rwlock, 15000), std::memory_order_release);
+    state.result.store(scePthreadRwlockTimedwrlock(state.rwlock, state.timeoutUsec), std::memory_order_release);
     return nullptr;
 }
 
@@ -728,11 +729,83 @@ static void CheckBiasedReadWriteExclusion() {
     Require(scePthreadRwlockDestroy(&stress.rwlock) == SCE_OK);
 }
 
+struct ExemptWaiterContext {
+    PthreadRwlock* lockA;
+    PthreadRwlock* lockB;
+    std::atomic<bool> ready{false};
+    std::atomic<bool> acquiredA{false};
+    std::atomic<bool> releaseA{false};
+};
+
+static void* APS5_VABI ExemptWaiterWorker(void* arg) {
+    auto& ctx = *static_cast<ExemptWaiterContext*>(arg);
+    Require(scePthreadRwlockRdlock(ctx.lockB) == SCE_OK);
+    ctx.ready.store(true, std::memory_order_release);
+    Require(scePthreadRwlockRdlock(ctx.lockA) == SCE_OK);
+    ctx.acquiredA.store(true, std::memory_order_release);
+    while (!ctx.releaseA.load(std::memory_order_acquire)) std::this_thread::yield();
+    Require(scePthreadRwlockUnlock(ctx.lockA) == SCE_OK);
+    Require(scePthreadRwlockUnlock(ctx.lockB) == SCE_OK);
+    return nullptr;
+}
+
+static void CheckExemptReaderDuringBiasDrainAndWriterQueue() {
+    PthreadRwlock lockA = nullptr;
+    PthreadRwlock lockB = nullptr;
+    Require(scePthreadRwlockInit(&lockA, nullptr, "exempt_a") == SCE_OK);
+    Require(scePthreadRwlockInit(&lockB, nullptr, "exempt_b") == SCE_OK);
+    WarmBias(&lockA);
+    WarmBias(&lockB);
+
+    Holder biasedReaderA{&lockA, false};
+    Start(biasedReaderA);
+
+    WaitingWriter drainingWriter{&lockA};
+    StartWaitingWriter(drainingWriter);
+
+    RefusalProbe probe{&lockA};
+    Pthread prober = nullptr;
+    Require(scePthreadCreate(&prober, nullptr, ProbeRefusal, &probe, nullptr) == SCE_OK);
+    Require(scePthreadJoin(prober, nullptr) == SCE_OK);
+    Require(probe.result.load() == GUEST_EBUSY);
+
+    Require(scePthreadRwlockRdlock(&lockB) == SCE_OK);
+    Require(scePthreadRwlockRdlock(&lockA) == SCE_OK);
+    Require(!drainingWriter.acquired.load(std::memory_order_acquire));
+    biasedReaderA.release.store(true, std::memory_order_release);
+    Require(scePthreadJoin(biasedReaderA.thread, nullptr) == SCE_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Require(!drainingWriter.acquired.load(std::memory_order_acquire));
+    Require(scePthreadRwlockUnlock(&lockA) == SCE_OK);
+    Require(scePthreadJoin(drainingWriter.thread, nullptr) == SCE_OK);
+    Require(drainingWriter.acquired.load(std::memory_order_acquire));
+    Require(scePthreadRwlockUnlock(&lockB) == SCE_OK);
+
+    Require(scePthreadRwlockWrlock(&lockA) == SCE_OK);
+    ExemptWaiterContext exempt{&lockA, &lockB};
+    Pthread exemptThread = nullptr;
+    Require(scePthreadCreate(&exemptThread, nullptr, ExemptWaiterWorker, &exempt, nullptr) == SCE_OK);
+    while (!exempt.ready.load(std::memory_order_acquire)) std::this_thread::yield();
+
+    WaitingWriter queuedWriter{&lockA};
+    StartWaitingWriter(queuedWriter);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    Require(scePthreadRwlockUnlock(&lockA) == SCE_OK);
+    exempt.releaseA.store(true, std::memory_order_release);
+    Require(scePthreadJoin(exemptThread, nullptr) == SCE_OK);
+    Require(exempt.acquiredA.load(std::memory_order_acquire));
+    Require(scePthreadJoin(queuedWriter.thread, nullptr) == SCE_OK);
+    Require(queuedWriter.acquired.load(std::memory_order_acquire));
+
+    Require(scePthreadRwlockDestroy(&lockA) == SCE_OK);
+    Require(scePthreadRwlockDestroy(&lockB) == SCE_OK);
+}
+
 static void CheckTimedWriterTimeoutWakesWaiters() {
     PthreadRwlock rwlock = nullptr;
     Require(scePthreadRwlockInit(&rwlock, nullptr, "timed_wake") == SCE_OK);
     Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
-    TimedWaitWakeState timedWriter{&rwlock};
+    TimedWaitWakeState timedWriter{&rwlock, 150000};
     Pthread wt = nullptr;
     Require(scePthreadCreate(&wt, nullptr, TimedWriterWorker, &timedWriter, nullptr) == SCE_OK);
     while (!timedWriter.started.load(std::memory_order_acquire)) std::this_thread::yield();
@@ -744,6 +817,7 @@ static void CheckTimedWriterTimeoutWakesWaiters() {
     TimedWaitWakeState blockedReader{&rwlock};
     Pthread rt = nullptr;
     Require(scePthreadCreate(&rt, nullptr, BlockedReaderWorker, &blockedReader, nullptr) == SCE_OK);
+    while (!blockedReader.started.load(std::memory_order_acquire)) std::this_thread::yield();
     Require(scePthreadJoin(wt, nullptr) == SCE_OK);
     Require(timedWriter.result.load(std::memory_order_acquire) == SCE_KERNEL_ERROR_ETIMEDOUT);
     Require(scePthreadJoin(rt, nullptr) == SCE_OK);
@@ -751,7 +825,7 @@ static void CheckTimedWriterTimeoutWakesWaiters() {
     Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
 
     Require(scePthreadRwlockWrlock(&rwlock) == SCE_OK);
-    TimedWaitWakeState timedWriter2{&rwlock};
+    TimedWaitWakeState timedWriter2{&rwlock, 50000};
     TimedWaitWakeState blockedWriter{&rwlock};
     Pthread wt2 = nullptr;
     Pthread bw = nullptr;
@@ -779,6 +853,7 @@ int main() {
     CheckAttrType();
     CheckWaitingWriterHoldsBackNewReaders();
     CheckBiasedReadWriteExclusion();
+    CheckExemptReaderDuringBiasDrainAndWriterQueue();
     CheckTimedWriterTimeoutWakesWaiters();
     CheckConcurrentFirstWrlockExcludes();
     CheckDeadlinesBeyondTheClockRange();

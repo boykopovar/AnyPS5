@@ -443,7 +443,7 @@ void RwlockReaderWorker(Worker& worker) {
 
 void RwlockMixedWorker(Worker& worker) {
     auto& shared = *worker.shared;
-    long observed = 0;
+    std::uint64_t observed = 0;
     for (long round = 0; round < shared.rounds; ++round) {
         if (shared.writeEvery != 0 && ((static_cast<unsigned long>(round) + static_cast<unsigned long>(worker.index) * 131UL) % shared.writeEvery) == 0) {
             Require(scePthreadRwlockWrlock(&shared.rwlock) == 0, "rwlock wrlock");
@@ -451,11 +451,11 @@ void RwlockMixedWorker(Worker& worker) {
             Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
         } else {
             Require(scePthreadRwlockRdlock(&shared.rwlock) == 0, "rwlock rdlock");
-            observed += shared.counter;
+            observed += static_cast<std::uint64_t>(shared.counter);
             Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
         }
     }
-    static std::atomic<long> sink{0};
+    static std::atomic<std::uint64_t> sink{0};
     sink.fetch_add(observed, std::memory_order_relaxed);
 }
 
