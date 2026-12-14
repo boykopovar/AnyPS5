@@ -417,8 +417,8 @@ GuestRuns GuestNonzeroBlocks(const GuestRuns& candidates) {
     GuestRuns runs;
     for (const auto& [first, last] : candidates) {
         if (first >= last) continue;
-        const auto maybe = possiblyNonzero(first, last);
         const auto generation = GuestMemory::WriteWatched() ? GuestMemory::CollectWrites(first, static_cast<std::size_t>(last - first)) : 0u;
+        const auto maybe = possiblyNonzero(first, last);
         std::size_t at = 0;
         for (auto block = first / BlockSize * BlockSize; block < last; block += BlockSize) {
             const auto from = std::max(first, block);
