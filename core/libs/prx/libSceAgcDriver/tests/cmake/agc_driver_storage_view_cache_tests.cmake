@@ -1,0 +1,12 @@
+if(BUILD_TESTING AND (MINGW OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)))
+    target_compile_definitions(agc_driver_storage_view_cache_tests PRIVATE APS5_AGC_ALLOCATION_COUNT=1)
+endif()
+
+if(BUILD_TESTING)
+    set_tests_properties(agc_driver_storage_view_cache PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASSERT_GPU_LOCK=1" FAIL_REGULAR_EXPRESSION "VUID-" TIMEOUT 30)
+    add_test(NAME agc_driver_storage_view_cache_no_import COMMAND agc_driver_storage_view_cache_tests)
+    set_tests_properties(agc_driver_storage_view_cache_no_import PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_ASSERT_GPU_LOCK=1;APS5_NO_HOST_IMPORT=1" FAIL_REGULAR_EXPRESSION "VUID-" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_storage_view_cache_no_import PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
