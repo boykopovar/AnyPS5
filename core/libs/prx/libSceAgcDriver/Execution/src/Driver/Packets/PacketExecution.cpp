@@ -737,13 +737,19 @@ void Driver::execute(Submission& submission) {
     PerformanceContext endContext(endTimingFrame);
     PerformanceTimer endTiming("Driver.EndSubmission");
     static const bool submitAtEnd = std::getenv("APS5_SUBMIT_AT_END") != nullptr;
-    if (pipelined && orderedCompletion && deferredLabels().labels.empty()) {
+    const bool orderedEnd = pipelined && orderedCompletion && deferredLabels().labels.empty();
+    if (submission.rewindTail != nullptr && submission.queue == 0 && !flipHold.working && !submitAtEnd && (!pipelined || orderedEnd)) {
+        endTiming.Finish();
+        executeRewindTail(submission, true);
+        return;
+    }
+    if (orderedEnd) {
         if (submission.rewindTail == nullptr) {
             flipHold.working = false;
             deferCompletion(submission);
             return;
         }
-        if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(submission.rewindTail - 1)).load(std::memory_order_acquire) & 0x80000000u) != 0) {
+        if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(submission.rewindTail - 1)).load(std::memory_order_acquire) & Pm4::RewindValid) != 0) {
             const bool holdsFlip = std::exchange(flipHold.working, false);
             DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::SubmitEnd, [this, holdsFlip, flipWork = submission.flipWork, progress = submission.progress] {
                 if (holdsFlip) finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::OpenWork));
@@ -751,7 +757,7 @@ void Driver::execute(Submission& submission) {
                 wakeQueueZeroForCompletions();
             }, {});
             endTiming.Finish();
-            executeRewindTail(submission);
+            executeRewindTail(submission, false);
             return;
         }
     }
@@ -776,7 +782,7 @@ void Driver::execute(Submission& submission) {
     endTiming.Finish();
     if (submission.rewindTail != nullptr) {
         if (submission.progress) submitOpenWork(submission.progress, SubmitCause::OpenWork);
-        executeRewindTail(submission);
+        executeRewindTail(submission, false);
     }
 }
 
