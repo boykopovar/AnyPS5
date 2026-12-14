@@ -415,8 +415,17 @@ public:
     VkCommandBuffer TransferCommands(VkPipelineStageFlags readerStages);
     bool CopyOnTransferQueue(const Buffer& source, const Buffer& destination, VkDeviceSize bytes, VkPipelineStageFlags readerStages);
     void HoldNextTransfer(VkSemaphore semaphore, std::uint64_t value);
+    struct LaneBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        bool hostAllocation = false;
+        VkDeviceSize offset = 0;
+    };
+    bool CopyBackLane() const;
+    bool CopyBackAfterBatch(const LaneBuffer& source, const LaneBuffer& destination, std::span<const VkBufferCopy> regions, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::shared_ptr<void> sourceOwner);
     struct TransferStatistics {
-        std::uint64_t submits, copies, bytes, refused;
+        std::uint64_t submits, copies, bytes, refused, copyBacks, copyBackBytes, copyBackRefused, copyBackWaits, mirrorsBehindCopyBack;
     };
     static TransferStatistics TransferCounts();
     // Whether the OPEN (unsubmitted) batch writes the range: a wait on such a range must submit it.
@@ -954,6 +963,11 @@ private:
         VkCommandBuffer transferCommands = VK_NULL_HANDLE;
         VkPipelineStageFlags transferReaders = 0;
         std::uint64_t transferSignal = 0;
+        VkCommandBuffer copyBackCommands = VK_NULL_HANDLE;
+        std::uint64_t copyBackSignal = 0;
+        std::uint64_t copyBackWait = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> copyBackRanges;
+        std::vector<const void*> copyBackSources;
         bool guestWork = false;
         std::atomic<bool> submitStarted{false};
         // The GpuMutex queue tag of the thread that opened the batch, and when it was submitted
@@ -1250,8 +1264,22 @@ private:
     std::uint64_t transferValue = 0;
     VkSemaphore transferHold = VK_NULL_HANDLE;
     std::uint64_t transferHoldValue = 0;
+    struct CopyBackInFlight {
+        std::uint64_t signal = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+        std::vector<const void*> sources;
+    };
+    std::vector<CopyBackInFlight> copyBacksInFlight;
+    std::uint64_t copyBackNewest = 0;
+    mutable std::uint64_t transferReached = 0;
     void submitTransfer(Batch& batch);
     void releaseTransfer(Batch& batch) noexcept;
+    VkCommandBuffer beginTransferCommands();
+    std::uint64_t readTransfer() const;
+    bool copyBackReached(const Batch& batch) const;
+    std::uint64_t copyBackHazard(const Batch& batch);
+    void submitCopyBack(Batch& batch);
+    void waitCopyBack(const Batch& batch) const noexcept;
     bool fenceless = false;
     mutable std::uint64_t reachedSerial = 0;
     VkSemaphore submitHold = VK_NULL_HANDLE;
