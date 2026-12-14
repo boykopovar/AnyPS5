@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -356,7 +357,7 @@ void Driver::applyShaderDataPatches(DispatchVariant& variant) {
     for (const auto& [binding, word, value] : variant.descriptorPatches) {
         if (binding < rebased->bindings.size() && word < rebased->bindings[binding].guestDescriptor.size()) rebased->bindings[binding].guestDescriptor[word] = value;
     }
-    variant.compiled = std::move(rebased);
+    variant.compiled = Graphics::RecordCopiedGraphicsPipelineStage(*variant.compiled, std::move(rebased));
     variant.shaderDataPatches.clear();
     variant.descriptorPatches.clear();
 }
