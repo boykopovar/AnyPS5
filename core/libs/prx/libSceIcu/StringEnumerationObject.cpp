@@ -22,7 +22,9 @@
 #include "prx/libSceIcu/include/RttiClassIds.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -244,20 +246,22 @@ std::int32_t* ReferenceCount(const char16_t* array) {
     return reinterpret_cast<std::int32_t*>(const_cast<char16_t*>(array)) - 1;
 }
 
+std::int32_t References(const char16_t* array, std::int32_t delta, const char* caller) {
+    const auto references = Icu::UnicodeStringReferences_nid_no_patch(array, delta);
+    if (!references) GuestFault_nid_no_patch(caller);
+    return *references;
+}
+
 std::int32_t RefCount(const StringField& string, const char* caller) {
-    return Read<std::int32_t>(ReferenceCount(Array(string)), caller);
+    return References(Array(string), 0, caller);
 }
 
 void AddRef(const StringField& string, const char* caller) {
-    std::int32_t* count = ReferenceCount(Array(string));
-    Write(count, Read<std::int32_t>(count, caller) + 1, caller);
+    References(Array(string), 1, caller);
 }
 
 std::int32_t RemoveRef(char16_t* array, const char* caller) {
-    std::int32_t* count = ReferenceCount(array);
-    const std::int32_t references = Read<std::int32_t>(count, caller) - 1;
-    Write(count, references, caller);
-    return references;
+    return References(array, -1, caller);
 }
 
 void ReleaseArray(const StringField& string, const char* caller) {
@@ -612,6 +616,23 @@ void APS5_VABI WrappedReset(UEnumeration* enumeration, std::int32_t* status) {
     Virtual<void(APS5_VABI*)(void*, std::int32_t*)>(object, ResetSlot, __func__)(object, status);
 }
 
+}
+
+const void* const* Icu::UnicodeStringVtable_nid_no_patch() {
+    return StringTable().slots;
+}
+
+std::optional<std::int32_t> Icu::UnicodeStringReferences_nid_no_patch(const char16_t* array, std::int32_t delta) {
+    if (!array) return std::nullopt;
+    auto* count = reinterpret_cast<std::int32_t*>(const_cast<char16_t*>(array)) - 1;
+    if (reinterpret_cast<std::uintptr_t>(count) % std::atomic_ref<std::int32_t>::required_alignment != 0) return std::nullopt;
+    if (delta == 0) {
+        if (!GuestReadable_nid_no_patch(count, sizeof(*count))) return std::nullopt;
+        return std::atomic_ref<std::int32_t>(*count).load(std::memory_order_acquire);
+    }
+    const GuestArena::HostWrite guard(count, sizeof(*count));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(count, sizeof(*count))) return std::nullopt;
+    return std::atomic_ref<std::int32_t>(*count).fetch_add(delta) + delta;
 }
 
 extern "C" {

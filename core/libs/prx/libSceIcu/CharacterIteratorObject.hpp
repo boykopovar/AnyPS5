@@ -36,6 +36,26 @@ void APS5_VABI _ZN6icu_6822UCharCharacterIteratorD1Ev_nid_postfix(void*);
 void APS5_VABI _ZN6icu_6822UCharCharacterIteratorD2Ev_nid_postfix(void*);
 void* APS5_VABI _ZNK6icu_6822UCharCharacterIterator5cloneEv_nid_postfix(const void*);
 std::int8_t APS5_VABI _ZNK6icu_6822UCharCharacterIteratoreqERKNS_24ForwardCharacterIteratorE_nid_postfix(const void*, const void*);
+void APS5_VABI _ZN6icu_6822UCharCharacterIterator7getTextERNS_13UnicodeStringE_nid_postfix(void*, void*);
 
 const void* APS5_VABI _ZN6icu_6823StringCharacterIterator16getStaticClassIDEv_nid_postfix();
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC1Ev_nid_postfix(void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC2Ev_nid_postfix(void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKNS_13UnicodeStringE_nid_postfix(void*, const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC2ERKNS_13UnicodeStringE_nid_postfix(void*, const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKNS_13UnicodeStringEi_nid_postfix(void*, const void*, std::int32_t);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC2ERKNS_13UnicodeStringEi_nid_postfix(void*, const void*, std::int32_t);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKNS_13UnicodeStringEiii_nid_postfix(void*, const void*, std::int32_t, std::int32_t, std::int32_t);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC2ERKNS_13UnicodeStringEiii_nid_postfix(void*, const void*, std::int32_t, std::int32_t, std::int32_t);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC1ERKS0__nid_postfix(void*, const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorC2ERKS0__nid_postfix(void*, const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorD0Ev_nid_postfix(void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorD1Ev_nid_postfix(void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIteratorD2Ev_nid_postfix(void*);
+void* APS5_VABI _ZN6icu_6823StringCharacterIteratoraSERKS0__nid_postfix(void*, const void*);
+std::int8_t APS5_VABI _ZNK6icu_6823StringCharacterIteratoreqERKNS_24ForwardCharacterIteratorE_nid_postfix(const void*, const void*);
+void* APS5_VABI _ZNK6icu_6823StringCharacterIterator5cloneEv_nid_postfix(const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIterator7setTextERKNS_13UnicodeStringE_nid_postfix(void*, const void*);
+void APS5_VABI _ZN6icu_6823StringCharacterIterator7getTextERNS_13UnicodeStringE_nid_postfix(void*, void*);
+const void* APS5_VABI _ZNK6icu_6823StringCharacterIterator17getDynamicClassIDEv_nid_postfix(const void*);
 }

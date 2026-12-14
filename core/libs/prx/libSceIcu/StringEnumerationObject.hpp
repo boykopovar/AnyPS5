@@ -1,6 +1,7 @@
 #pragma once
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cstdint>
+#include <optional>
 
 struct UEnumeration;
 
@@ -32,4 +33,11 @@ const void* APS5_VABI _ZN6icu_6818UStringEnumeration16getStaticClassIDEv_nid_pos
 void* APS5_VABI _ZN6icu_6818UStringEnumeration16fromUEnumerationEP12UEnumerationR10UErrorCode_nid_postfix(UEnumeration*, std::int32_t*);
 
 UEnumeration* APS5_VABI uenum_openFromStringEnumeration_nid_postfix(void*, std::int32_t*);
+}
+
+namespace Icu {
+
+const void* const* UnicodeStringVtable_nid_no_patch();
+std::optional<std::int32_t> UnicodeStringReferences_nid_no_patch(const char16_t* array, std::int32_t delta);
+
 }
