@@ -443,7 +443,7 @@ static void PollsAResetStream() {
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 static void PollsANeverConnectedStream() {
     constexpr short IgnoreEof = 0x2000;
     for (const int family : {2, 28}) {
@@ -802,6 +802,8 @@ int main() {
     PollsAPipeClosedDuringTheWait();
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
+#endif
+#if defined(__linux__) || defined(__APPLE__)
     PollsANeverConnectedStream();
 #endif
     PollsAHungUpSocketWithoutPollout();

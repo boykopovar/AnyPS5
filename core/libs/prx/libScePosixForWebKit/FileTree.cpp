@@ -130,12 +130,15 @@ int Visit(Walk& walk, const std::string& path, const std::string& access, const 
 }
 
 extern "C" int APS5_VABI nftw_nid_postfix(const char* path, int (APS5_VABI *fn)(const char*, const void*, int, void*), int nopenfd, int flags) {
-    if (path == nullptr || fn == nullptr) throw std::invalid_argument("nftw: null path or function");
+    if (path == nullptr) {
+        *__error_nid_postfix() = GuestEinval;
+        return -1;
+    }
+    if (fn == nullptr) throw std::invalid_argument("nftw: null function");
     if (nopenfd < 1) {
         *__error_nid_postfix() = GuestEinval;
         return -1;
     }
-    if (flags & ~(FtwPhys | FtwMount | FtwDepth | FtwChdir)) NotImplemented_nid_no_patch(__func__);
     std::string copy;
     if (const int error = CopyGuestPath_nid_no_patch(path, copy)) {
         *__error_nid_postfix() = error;

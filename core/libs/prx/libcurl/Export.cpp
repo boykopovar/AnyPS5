@@ -1,4 +1,5 @@
 #include "prx/libcurl/src/CurlHost.hpp"
+#include "prx/libcurl/src/CurlFormat.hpp"
 #include "prx/libcurl/src/CurlSockets.hpp"
 #include "prx/libcurl/include/InventoryExports.hpp"
 #include "prx/libcurl/include/Api.hpp"
@@ -15,6 +16,7 @@
 #include <climits>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -110,6 +112,22 @@ void AddFormOption(std::vector<curl_forms>& options, CURLformoption option, cons
 
 bool IsFormLengthOption(CURLformoption option) {
     return option == CURLFORM_NAMELENGTH || option == CURLFORM_CONTENTSLENGTH || option == CURLFORM_BUFFERLENGTH;
+}
+
+bool IsParseTimeStringOption(CURLformoption option) {
+    return option == CURLFORM_FILECONTENT || option == CURLFORM_FILE || option == CURLFORM_CONTENTTYPE ||
+           option == CURLFORM_FILENAME || option == CURLFORM_BUFFER;
+}
+
+bool GuestStringReadable(const char* text) {
+    constexpr std::uintptr_t Page = 4096;
+    auto address = reinterpret_cast<std::uintptr_t>(text);
+    for (;;) {
+        const std::size_t span = Page - address % Page;
+        if (!GuestReadable_nid_no_patch(reinterpret_cast<const void*>(address), span)) return false;
+        if (std::memchr(reinterpret_cast<const void*>(address), 0, span)) return true;
+        address += span;
+    }
 }
 
 bool IsFormPointerOption(CURLformoption option) {
@@ -287,6 +305,7 @@ struct CallbackSlot {
 struct EasyContext {
     CurlSockets::Easy sockets;
     std::array<CallbackSlot, 314> slots{};
+    std::shared_ptr<const HostForm> form;
     void* errorStream = &_Stderr_nid_postfix;
     EasyContext() {
         slots[1].data = &_Stdout_nid_postfix;
@@ -736,6 +755,23 @@ CURLcode SetEasyPointer(CURL* easy, CURLoption option, void* value, EasyContext*
     default: break;
     }
     switch (option) {
+    case CURLOPT_HTTPPOST: {
+        std::shared_ptr<HostForm> form;
+        curl_httppost* head = nullptr;
+        try {
+            form = std::make_shared<HostForm>();
+            head = HostFormFromGuest(static_cast<const guest_curl_httppost*>(value), *form);
+        } catch (const std::bad_alloc&) {
+            return CURLE_OUT_OF_MEMORY;
+        }
+        if (form->cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
+        for (const auto& node : form->nodes) {
+            if (node.flags & CURL_HTTPPOST_CALLBACK) NotImplemented_nid_no_patch(__func__);
+        }
+        auto result = ::curl_easy_setopt(easy, option, head);
+        if (result == CURLE_OK) context->form = std::move(form);
+        return result;
+    }
     case CURLOPT_WRITEFUNCTION: {
         auto result = ::curl_easy_setopt(easy, option, Write);
         if (result == CURLE_OK) context->slots[1].function = value;
@@ -1148,6 +1184,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
     std::uint64_t epoch = 0;
     try {
         copy = std::make_shared<EasyContext>(*source);
+        ForgetEasyMime(easy);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
@@ -1185,9 +1222,6 @@ char* APS5_VABI curl_pushheader_byname_nid_postfix(struct curl_pushheaders* h, c
 }
 
 std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** httppost, struct guest_curl_httppost** last_post, ...) {
-    if (!httppost || !last_post) NotImplemented_nid_no_patch(__func__);
-    guest_curl_httppost* last = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     std::vector<curl_forms> options;
     bool nullArray = false;
     bool unreadableArray = false;
@@ -1222,8 +1256,33 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         }
     }
     CURL_ARGS_END();
-    if (unreadableArray) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::size_t faultingOption = options.size();
+    for (std::size_t index = 0; index < options.size(); ++index) {
+        if (!IsParseTimeStringOption(options[index].option) || !options[index].value) continue;
+        if (GuestStringReadable(options[index].value)) continue;
+        faultingOption = index;
+        break;
+    }
     options.push_back({CURLFORM_END, nullptr});
+    if (unreadableArray || faultingOption + 1 < options.size()) {
+        static char placeholder[] = "x";
+        static curl_slist placeholderList{placeholder, nullptr};
+        std::vector<curl_forms> checked(options.begin(), options.begin() + static_cast<std::ptrdiff_t>(std::min(faultingOption + 1, options.size() - 1)));
+        checked.push_back({CURLFORM_END, nullptr});
+        for (curl_forms& entry : checked) {
+            if (IsFormLengthOption(entry.option) || entry.option == CURLFORM_CONTENTLEN)
+                entry.value = entry.value ? reinterpret_cast<const char*>(std::uintptr_t{1}) : nullptr;
+            else if (entry.value && IsFormPointerOption(entry.option))
+                entry.value = entry.option == CURLFORM_CONTENTHEADER ? reinterpret_cast<const char*>(&placeholderList) : placeholder;
+        }
+        curl_httppost* head = nullptr;
+        curl_httppost* tail = nullptr;
+        const auto earlier = ::curl_formadd(&head, &tail, CURLFORM_ARRAY, checked.data(), CURLFORM_END);
+        ::curl_formfree(head);
+        if (earlier == CURL_FORMADD_OPTION_TWICE || earlier == CURL_FORMADD_NULL || earlier == CURL_FORMADD_UNKNOWN_OPTION || earlier == CURL_FORMADD_ILLEGAL_ARRAY)
+            return earlier;
+        GuestFault_nid_no_patch(__func__);
+    }
 
     curl_httppost* hostHead = nullptr;
     curl_httppost* hostTail = nullptr;
@@ -1233,10 +1292,15 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return result == CURL_FORMADD_OK ? CURL_FORMADD_NULL : result;
     }
     if (!hostHead) return result;
+    guest_curl_httppost* last = nullptr;
+    if (!last_post || !GuestCopyIn_nid_no_patch(&last, last_post, sizeof(last))) {
+        ::curl_formfree(hostHead);
+        GuestFault_nid_no_patch(__func__);
+    }
     guest_curl_httppost** const link = last ? &last->next : httppost;
     if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
         ::curl_formfree(hostHead);
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     }
     auto* const guest = GuestFormFromHost(hostHead);
     if (!guest) {
@@ -1245,7 +1309,7 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
     }
     FreeHostFormNodes(hostHead);
     if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        GuestFault_nid_no_patch(__func__);
     return result;
 }
 
@@ -1321,19 +1385,25 @@ int APS5_VABI curl_mfprintf_nid_postfix(std::FILE* whereto, const char* format, 
 }
 
 int APS5_VABI curl_mvsprintf_nid_postfix(char* buffer, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatUnbounded(buffer, format, args);
 }
 
 int APS5_VABI curl_msprintf_nid_postfix(char* buffer, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatUnbounded(buffer, format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 int APS5_VABI curl_mvsnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatBounded(buffer, maxlength, format, args);
 }
 
 int APS5_VABI curl_msnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatBounded(buffer, maxlength, format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 int APS5_VABI curl_mvprintf_nid_postfix(const char* format, VaList* args) {
@@ -1345,11 +1415,14 @@ int APS5_VABI curl_mprintf_nid_postfix(const char* format, ...) {
 }
 
 char* APS5_VABI curl_mvaprintf_nid_postfix(const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatAllocated(format, args);
 }
 
 char* APS5_VABI curl_maprintf_nid_postfix(const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    char* const result = CurlFormat::FormatAllocated(format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 std::int32_t APS5_VABI curl_share_cleanup_nid_postfix(CURLSH* share_handle) {
@@ -1442,9 +1515,6 @@ std::int32_t APS5_VABI curl_easy_setopt_nid_postfix(CURL* handle, std::int32_t g
     const auto option = static_cast<CURLoption>(guestOption);
     if (!handle) return CURLE_BAD_FUNCTION_ARGUMENT;
     switch (option) {
-    case CURLOPT_HTTPPOST:
-        if constexpr (sizeof(long) != 8) throw std::invalid_argument("CURLOPT_HTTPPOST");
-        break;
     case CURLOPT_SSL_CTX_FUNCTION: throw std::invalid_argument("CURLOPT_SSL_CTX_FUNCTION");
     case CURLOPT_SSL_CTX_DATA: throw std::invalid_argument("CURLOPT_SSL_CTX_DATA");
     default: break;
@@ -1522,6 +1592,7 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {
@@ -1586,6 +1657,7 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     }
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {
