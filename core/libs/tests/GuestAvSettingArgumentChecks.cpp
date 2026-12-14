@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <stdexcept>
 
 namespace {
 
@@ -66,6 +67,24 @@ void CheckSimulate() {
     }
 }
 
+void CheckMeasuredMonitorAnswers() {
+    auto throws = [](auto&& action) {
+        try {
+            action();
+        } catch (const std::runtime_error&) {
+            return true;
+        }
+        return false;
+    };
+    std::uint8_t buffer[16]{};
+    Require(sceAvSettingNotifyResponseForSocialScreen(nullptr) == static_cast<int>(0x802A00FFu), "SocialScreen answers 0x802A00FF for null");
+    Require(sceAvSettingNotifyResponseForSocialScreen(buffer) == Error0002, "SocialScreen answers 0x802A0002 for a buffer");
+    Require(throws([] { sceAvSettingIsVrSupportedByHdmiMonitorInfo2(nullptr); }), "VrSupported faults for null");
+    Require(sceAvSettingIsVrSupportedByHdmiMonitorInfo2(buffer) == NotInitialized, "VrSupported answers 0x802A001A for a buffer");
+    Require(throws([] { sceAvSettingNotifyUmdEvent(nullptr); }), "UmdEvent faults for null");
+    Require(sceAvSettingNotifyUmdEvent(buffer) == static_cast<int>(0x8a4a3635u), "UmdEvent answers 0x8a4a3635 for a buffer");
+}
+
 } // namespace
 
 int main() {
@@ -74,5 +93,6 @@ int main() {
     CheckMetadata();
     CheckPointerCalls();
     CheckSimulate();
+    CheckMeasuredMonitorAnswers();
     return 0;
 }
