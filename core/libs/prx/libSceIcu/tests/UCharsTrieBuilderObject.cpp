@@ -533,6 +533,105 @@ void Nodes() {
     ExpectInt(liveAllocations, before, "deleteCompactBuilder deletes the registered nodes");
 }
 
+void* OldString(unsigned char* raw, std::int32_t references) {
+    auto* block = static_cast<std::int32_t*>(uprv_malloc_nid_postfix(sizeof(std::int32_t) + 8 * sizeof(char16_t)));
+    Expect(block != nullptr, "allocating the old string buffer");
+    block[0] = references;
+    auto* array = reinterpret_cast<char16_t*>(block + 1);
+    const std::u16string old = u"old";
+    std::memcpy(array, old.data(), old.size() * sizeof(char16_t));
+    Write<std::uint64_t>(raw, 0, 0x1122334455667788);
+    Write<std::int16_t>(raw, 8, static_cast<std::int16_t>(4 | (3 << 5)));
+    Write<std::int32_t>(raw, 16, 8);
+    Write<char16_t*>(raw, 24, array);
+    return block;
+}
+
+void CheckAlias(const unsigned char* raw, const void* builder, const std::u16string& expected) {
+    const auto length = static_cast<std::int32_t>(expected.size());
+    ExpectInt(Read<std::uint64_t>(raw, 0), 0x1122334455667788, "the result keeps its vtable");
+    if (length <= 0x3ff) {
+        ExpectInt(Read<std::int16_t>(raw, 8), static_cast<std::int16_t>(8 | (length << 5)), "a short read-only alias");
+    } else {
+        ExpectInt(Read<std::int16_t>(raw, 8), static_cast<std::int16_t>(0xffe8), "a long read-only alias");
+        ExpectInt(Read<std::int32_t>(raw, 12), length, "the long length");
+    }
+    ExpectInt(Read<std::int32_t>(raw, 16), length, "the alias capacity is the trie length");
+    const auto* uchars = Read<const char16_t*>(builder, UChars);
+    const auto capacity = Read<std::int32_t>(builder, UCharsCapacity);
+    ExpectInt(Read<std::int32_t>(builder, UCharsLength), length, "the builder keeps the trie");
+    Expect(Read<const char16_t*>(raw, 24) == uchars + (capacity - length), "the result aliases the builder's units");
+    Expect(std::u16string(Read<const char16_t*>(raw, 24), expected.size()) == expected, "the result holds the trie units");
+}
+
+void BuildsUnicodeString() {
+    const int before = liveAllocations;
+    const Entries small{{u"ab", 1}, {u"abc", 0x12345}, {u"b", -3}, {u"xyz", 0x7fffffff}};
+    const Entries large{{std::u16string(1500, u'x'), 7}, {u"y", 8}};
+    for (const Entries* entries : {&small, &large}) {
+        for (const std::int32_t option : {Fast, Small}) {
+            const std::u16string expected = Expected(*entries, option);
+            BuilderMemory memory;
+            std::int32_t status = Success;
+            _ZN6icu_6817UCharsTrieBuilderC1ER10UErrorCode_nid_postfix(memory.get(), &status);
+            alignas(8) unsigned char result[64];
+            std::memset(result, 0x5c, sizeof(result));
+            OldString(result, 1);
+            unsigned char untouched[64];
+            std::memcpy(untouched, result, sizeof(result));
+            Expect(_ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+                       memory.get(), option, result, &status) == result,
+                   "buildUnicodeString returns the result");
+            ExpectInt(status, IndexOutOfBounds, "an empty builder");
+            Expect(std::memcmp(result, untouched, sizeof(result)) == 0, "a failed build leaves the result alone");
+
+            status = Success;
+            for (const auto& [text, value] : *entries) Add(memory.get(), text, value, status);
+            status = IllegalArgument;
+            _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+                memory.get(), option, result, &status);
+            ExpectInt(status, IllegalArgument, "a failed status stays");
+            Expect(std::memcmp(result, untouched, sizeof(result)) == 0 && Read<char16_t*>(memory.get(), UChars) == nullptr,
+                   "a failed status builds nothing");
+
+            status = Success;
+            const int withOld = liveAllocations;
+            _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+                memory.get(), option, result, &status);
+            ExpectInt(status, Success, "building into a string");
+            ExpectInt(liveAllocations, withOld, "the old buffer is released and the builder array allocated");
+            CheckAlias(result, memory.get(), expected);
+            CheckLookups(expected, *entries);
+
+            alignas(8) unsigned char shared[64];
+            std::memset(shared, 0x5c, sizeof(shared));
+            auto* block = static_cast<std::int32_t*>(OldString(shared, 2));
+            _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+                memory.get(), option, shared, &status);
+            ExpectInt(status, Success, "building again");
+            ExpectInt(block[0], 1, "a shared buffer loses one reference");
+            CheckAlias(shared, memory.get(), expected);
+            uprv_free_nid_postfix(block);
+
+            alignas(8) unsigned char open[64];
+            std::memset(open, 0x5c, sizeof(open));
+            block = static_cast<std::int32_t*>(OldString(open, 1));
+            Write<std::int16_t>(open, 8, static_cast<std::int16_t>(4 | 16 | (3 << 5)));
+            unsigned char openBefore[64];
+            std::memcpy(openBefore, open, sizeof(open));
+            _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+                memory.get(), option, open, &status);
+            ExpectInt(status, Success, "building beside an open buffer");
+            Expect(std::memcmp(open, openBefore, sizeof(open)) == 0 && block[0] == 1, "a string with an open buffer stays as it is");
+            uprv_free_nid_postfix(block);
+
+            Expect(memory.CanaryIntact(), "the builder stays within 112 bytes");
+            _ZN6icu_6817UCharsTrieBuilderD1Ev_nid_postfix(memory.get());
+        }
+    }
+    ExpectInt(liveAllocations, before, "every buffer is released");
+}
+
 }
 
 int main() {
@@ -546,6 +645,7 @@ int main() {
     VirtualDispatch();
     Writes();
     Nodes();
+    BuildsUnicodeString();
     ExpectInt(liveAllocations, 0, "every object from uprv_malloc is released");
     std::puts("guest ICU UCharsTrieBuilder object tests passed");
 }

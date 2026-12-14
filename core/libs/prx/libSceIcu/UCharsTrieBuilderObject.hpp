@@ -28,6 +28,7 @@ void APS5_VABI _ZN6icu_6817UCharsTrieBuilderD2Ev_nid_postfix(void*);
 void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder3addERKNS_13UnicodeStringEiR10UErrorCode_nid_postfix(void*, const void*, std::int32_t, std::int32_t*);
 void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder5buildE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(void*, std::int32_t, std::int32_t*);
 void APS5_VABI _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(void*, std::int32_t, std::int32_t*);
+void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(void*, std::int32_t, void*, std::int32_t*);
 std::int32_t APS5_VABI _ZNK6icu_6817UCharsTrieBuilder17countElementUnitsEiii_nid_postfix(const void*, std::int32_t, std::int32_t, std::int32_t);
 void* APS5_VABI _ZNK6icu_6817UCharsTrieBuilder21createLinearMatchNodeEiiiPNS_17StringTrieBuilder4NodeE_nid_postfix(const void*, std::int32_t, std::int32_t,
                                                                                                                      std::int32_t, void*);

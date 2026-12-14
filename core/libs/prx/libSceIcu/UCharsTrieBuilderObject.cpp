@@ -1318,6 +1318,22 @@ void APS5_VABI _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOpti
     if (!LoadOutput(self).uchars) *status = MemoryAllocationError;
 }
 
+void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder18buildUnicodeStringE22UStringTrieBuildOptionRNS_13UnicodeStringER10UErrorCode_nid_postfix(
+    void* self, std::int32_t buildOption, void* result, std::int32_t* status) {
+    _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(self, buildOption, status);
+    if (*status > 0) return result;
+    const Output output = LoadOutput(self);
+    auto string = Load<StringsField>(result);
+    if (Flags(string) & OpenGetBuffer) return result;
+    Release(string);
+    SetFlags(string, BufferIsReadonly);
+    SetLength(string, output.length);
+    SetField(string, ArrayOffset, output.uchars + (output.capacity - output.length));
+    SetField(string, CapacityOffset, output.length);
+    Store(result, string);
+    return result;
+}
+
 void* APS5_VABI _ZN6icu_6817UCharsTrieBuilder5buildE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(void* self, std::int32_t buildOption,
                                                                                                      std::int32_t* status) {
     _ZN6icu_6817UCharsTrieBuilder11buildUCharsE22UStringTrieBuildOptionR10UErrorCode_nid_postfix(self, buildOption, status);
