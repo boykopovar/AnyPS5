@@ -223,8 +223,8 @@ int CompareObjectsImpl(const LibreSslX509Object* first, const LibreSslX509Object
 }
 
 bool SameCertificate(const LibreSslX509Object* first, const LibreSslX509Object* second, const char* function) {
-    const auto& firstEncoding = ObjectCertificateInfo(first, function).encoding;
-    const auto& secondEncoding = ObjectCertificateInfo(second, function).encoding;
+    const auto& firstEncoding = ObjectCertificateInfo(first, function).enc;
+    const auto& secondEncoding = ObjectCertificateInfo(second, function).enc;
     if (firstEncoding.modified != 0 || secondEncoding.modified != 0)
         throw std::invalid_argument(std::string(function) + ": modified certificate info");
     if (firstEncoding.len < 0) throw std::invalid_argument(std::string(function) + ": negative certificate info length");

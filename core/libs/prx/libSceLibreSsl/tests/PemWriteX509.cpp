@@ -16,17 +16,6 @@ namespace {
 using LibreSsl::Bio;
 using LibreSsl::BioMethod;
 
-struct Asn1Type {
-    std::int32_t type;
-    std::int32_t padding;
-    const void* value;
-};
-
-struct X509Algor {
-    const LibreSslAsn1Object* algorithm;
-    const Asn1Type* parameter;
-};
-
 void Require(bool condition, const char* message) {
     if (condition) return;
     std::fprintf(stderr, "failed: %s\n", message);
@@ -107,10 +96,10 @@ void Run() {
     algorithm->data = AllocateBytes(oidBytes, sizeof(oidBytes));
     algorithm->length = static_cast<std::int32_t>(sizeof(oidBytes));
 
-    auto* parameter = AllocateOne<Asn1Type>();
+    auto* parameter = AllocateOne<LibreSslAsn1Type>();
     parameter->type = 5;
 
-    auto* algor = AllocateOne<X509Algor>();
+    auto* algor = AllocateOne<LibreSslX509Algorithm>();
     algor->algorithm = algorithm;
     algor->parameter = parameter;
     certificate->signatureAlgorithm = algor;

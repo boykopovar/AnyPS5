@@ -1439,8 +1439,8 @@ void StoreLocations() {
         Require(original && added && original->certificateInfo && added->certificateInfo, "both expected certificates decode");
         RequireNoCodes("reading both expected certificates queues nothing");
         const auto matches = [](const LibreSslX509* actual, const LibreSslX509* expected) {
-            const auto& stored = actual->certificateInfo->encoding;
-            const auto& fixture = expected->certificateInfo->encoding;
+            const auto& stored = actual->certificateInfo->enc;
+            const auto& fixture = expected->certificateInfo->enc;
             return stored.enc && fixture.enc && stored.len > 0 && stored.len == fixture.len &&
                 std::memcmp(stored.enc, fixture.enc, static_cast<std::size_t>(stored.len)) == 0;
         };
