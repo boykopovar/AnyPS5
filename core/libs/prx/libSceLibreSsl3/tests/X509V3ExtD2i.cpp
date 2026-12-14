@@ -1353,6 +1353,289 @@ void TestSctLists() {
     }
 }
 
+struct CrlIdValue {
+    Asn1String* url;
+    Asn1String* number;
+    Asn1String* time;
+};
+
+void FreeCrlId(void* value) {
+    auto* id = static_cast<CrlIdValue*>(value);
+    ASN1_OCTET_STRING_free_nid_postfix(id->url);
+    FreeInteger(id->number);
+    ASN1_OCTET_STRING_free_nid_postfix(id->time);
+    free_nid_postfix(id);
+}
+
+std::vector<int> TopLevelQueue(int nid, const Bytes& bytes) {
+    Require(DecodeValue(nid, bytes) == nullptr);
+    std::vector<int> queue = DrainReasons();
+    Require(!queue.empty());
+    return queue;
+}
+
+std::vector<int> Nested(std::vector<int> queue, int count) {
+    queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+    return queue;
+}
+
+void TestCrlId() {
+    const Bytes url = Element(0xa0, Element(0x16, {'u', 'r', 'l'}));
+    const Bytes number = Element(0xa1, FromHex("020107"));
+    const Bytes time = Element(0xa2, Element(0x18, {'2', '0', '2', '6', '1', '2', '1', '1', '1', '2', '0', '0', '0', '0', 'Z'}));
+    auto* full = static_cast<CrlIdValue*>(DecodeValue(367, Element(0x30, Joined({url, number, time}))));
+    Require(full != nullptr);
+    RequireQueue({});
+    RequireString(full->url, 22, {'u', 'r', 'l'});
+    Require(full->number->type == 2 && full->number->length == 1 && full->number->data[0] == 7);
+    Require(full->time->type == 24 && full->time->length == 15);
+    FreeCrlId(full);
+    Require(allocations.empty());
+    for (const Bytes& bytes : {FromHex("3000"), Element(0x30, time), Element(0x30, Joined({url, time}))}) {
+        auto* partial = static_cast<CrlIdValue*>(DecodeValue(367, bytes));
+        Require(partial != nullptr);
+        RequireQueue({});
+        Require(partial->number == nullptr);
+        Require((partial->time != nullptr) == (bytes.size() > 2));
+        FreeCrlId(partial);
+        Require(allocations.empty());
+    }
+    auto* collected = static_cast<CrlIdValue*>(DecodeValue(367, FromHex("300aa0083603160161160162")));
+    Require(collected != nullptr);
+    RequireQueue({});
+    RequireString(collected->url, 22, {'a', 'b'});
+    FreeCrlId(collected);
+    Require(allocations.empty());
+    const std::vector<int> wrongInteger = TopLevelQueue(88, FromHex("040107"));
+    const std::vector<int> badTime = TopLevelQueue(142, FromHex("18023132"));
+    RequireMalformed(367, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("300480021600"), {120}},
+        {FromHex("3004a3020500"), {168, 58}},
+        {Element(0x30, Joined({number, url})), {168, 58}},
+        {FromHex("3004a0020500"), {168, 58, 58, 58}},
+        {FromHex("3005a103040107"), Nested(wrongInteger, 2)},
+        {FromHex("3006a20418023132"), Nested(badTime, 2)},
+        {FromHex("3007a00516017505" "00"), {148}},
+        {Element(0x30, Joined({url, number, time, FromHex("0500")})), {148}},
+        {Element(0x30, Joined({url, FromHex("0000")})), {159}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(367, Element(0x30, Joined({url, number, time})), FreeCrlId))
+        Require(!queue.empty());
+}
+
+struct GeneralSubtreeValue {
+    LibreSslGeneralName* base;
+    Asn1String* minimum;
+    Asn1String* maximum;
+};
+
+struct NameConstraintsValue {
+    LibreSslStack* permitted;
+    LibreSslStack* excluded;
+};
+
+void FreeSubtreeList(LibreSslStack* subtrees) {
+    if (!subtrees) return;
+    for (int index = 0; index < sk_num_nid_postfix(subtrees); ++index) {
+        auto* subtree = static_cast<GeneralSubtreeValue*>(sk_value_nid_postfix(subtrees, index));
+        GENERAL_NAME_free_nid_postfix(subtree->base);
+        FreeInteger(subtree->minimum);
+        FreeInteger(subtree->maximum);
+        free_nid_postfix(subtree);
+    }
+    sk_free_nid_postfix(subtrees);
+}
+
+void FreeNameConstraints(void* value) {
+    auto* constraints = static_cast<NameConstraintsValue*>(value);
+    FreeSubtreeList(constraints->permitted);
+    FreeSubtreeList(constraints->excluded);
+    free_nid_postfix(constraints);
+}
+
+const GeneralSubtreeValue* SubtreeAt(const LibreSslStack* subtrees, int index) {
+    const auto* subtree = static_cast<const GeneralSubtreeValue*>(sk_value_nid_postfix(subtrees, index));
+    Require(subtree && subtree->base);
+    return subtree;
+}
+
+void TestNameConstraints() {
+    const Bytes dns = Element(0x30, Element(0x82, {'a'}));
+    const Bytes bounded = Element(0x30, Joined({Element(0x82, {'b'}), FromHex("800100"), FromHex("810105")}));
+    const Bytes permitted = Element(0xa0, dns);
+    const Bytes excluded = Element(0xa1, bounded);
+    auto* both = static_cast<NameConstraintsValue*>(DecodeValue(666, Element(0x30, Joined({permitted, excluded}))));
+    Require(both != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(both->permitted) == 1 && sk_num_nid_postfix(both->excluded) == 1);
+    const GeneralSubtreeValue* first = SubtreeAt(both->permitted, 0);
+    Require(first->base->type == 2 && first->minimum == nullptr && first->maximum == nullptr);
+    RequireString(first->base->value, 22, {'a'});
+    const GeneralSubtreeValue* second = SubtreeAt(both->excluded, 0);
+    RequireString(second->base->value, 22, {'b'});
+    Require(second->minimum && second->minimum->length == 1 && second->minimum->data[0] == 0);
+    Require(second->maximum && second->maximum->length == 1 && second->maximum->data[0] == 5);
+    FreeNameConstraints(both);
+    Require(allocations.empty());
+    for (const Bytes& bytes : {FromHex("3000"), FromHex("3002a000"), Element(0x30, excluded)}) {
+        auto* partial = static_cast<NameConstraintsValue*>(DecodeValue(666, bytes));
+        Require(partial != nullptr);
+        RequireQueue({});
+        Require((partial->permitted != nullptr) == (bytes.size() == 4));
+        Require((partial->excluded != nullptr) == (bytes.size() > 4));
+        if (partial->permitted) Require(sk_num_nid_postfix(partial->permitted) == 0);
+        FreeNameConstraints(partial);
+        Require(allocations.empty());
+    }
+    const unsigned char emptyInteger[] = {0x02, 0x00};
+    const unsigned char* cursor = emptyInteger;
+    Require(d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, 2) == nullptr);
+    std::vector<int> emptyBound = DrainReasons();
+    Require(!emptyBound.empty());
+    emptyBound.insert(emptyBound.end(), {58, 58});
+    const auto inPermitted = [](const Bytes& subtreeContent) {
+        return Element(0x30, Element(0xa0, Element(0x30, subtreeContent)));
+    };
+    RequireMalformed(666, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("3002a200"), {168, 58}},
+        {FromHex("3004a0020500"), {168, 58, 58}},
+        {FromHex("3004a0020000"), {159}},
+        {FromHex("3004a0021000"), {149, 58}},
+        {FromHex("3004a0023000"), {121, 58}},
+        {inPermitted(FromHex("0500")), {143, 58, 58}},
+        {inPermitted(FromHex("0000")), {159, 58}},
+        {inPermitted(FromHex("820161a00100")), {231, 58, 58}},
+        {inPermitted(FromHex("8201618000")), emptyBound},
+        {inPermitted(FromHex("8201610500")), {168, 58, 58, 58}},
+        {inPermitted(FromHex("8201618001008101010500")), {148, 58}},
+        {inPermitted(FromHex("8201610000")), {159, 58}},
+        {Element(0x30, Joined({permitted, FromHex("a1000500")})), {148}},
+        {FromHex("3004a100a000"), {148}},
+    });
+    for (const std::vector<int>& queue :
+         AllocationFailures(666, Element(0x30, Joined({permitted, excluded})), FreeNameConstraints))
+        Require(!queue.empty());
+}
+
+struct IpRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+struct IpChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+struct IpFamilyValue {
+    Asn1String* addressFamily;
+    IpChoiceValue* choice;
+};
+
+void FreeIpFamilies(void* value) {
+    auto* families = static_cast<LibreSslStack*>(value);
+    for (int index = 0; index < sk_num_nid_postfix(families); ++index) {
+        auto* family = static_cast<IpFamilyValue*>(sk_value_nid_postfix(families, index));
+        ASN1_OCTET_STRING_free_nid_postfix(family->addressFamily);
+        if (family->choice && family->choice->type == 1) {
+            auto* entries = static_cast<LibreSslStack*>(family->choice->value);
+            for (int entryIndex = 0; entryIndex < sk_num_nid_postfix(entries); ++entryIndex) {
+                auto* entry = static_cast<IpChoiceValue*>(sk_value_nid_postfix(entries, entryIndex));
+                if (entry->type == 0) ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(entry->value));
+                if (entry->type == 1) {
+                    auto* range = static_cast<IpRangeValue*>(entry->value);
+                    ASN1_OCTET_STRING_free_nid_postfix(range->min);
+                    ASN1_OCTET_STRING_free_nid_postfix(range->max);
+                    free_nid_postfix(range);
+                }
+                free_nid_postfix(entry);
+            }
+            sk_free_nid_postfix(entries);
+        }
+        free_nid_postfix(family->choice);
+        free_nid_postfix(family);
+    }
+    sk_free_nid_postfix(families);
+}
+
+void RequireBits(const void* value, const Bytes& data) {
+    const auto* bits = static_cast<const Asn1String*>(value);
+    Require(bits && bits->type == 3 && bits->length == static_cast<std::int32_t>(data.size()));
+    Require(std::memcmp(bits->data, data.data(), data.size()) == 0);
+}
+
+void TestIpAddrBlocks() {
+    const Bytes ipv4 = FromHex("04020001");
+    const Bytes prefix = FromHex("0303000a00");
+    const Bytes range = Element(0x30, FromHex("0302000a2304030200" "0b"));
+    const Bytes listed = Element(0x30, Joined({ipv4, Element(0x30, Joined({prefix, range}))}));
+    const Bytes inherited = Element(0x30, FromHex("040200020500"));
+    auto* families = static_cast<LibreSslStack*>(DecodeValue(290, Element(0x30, Joined({listed, inherited}))));
+    Require(families != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(families) == 2);
+    const auto* first = static_cast<const IpFamilyValue*>(sk_value_nid_postfix(families, 0));
+    Require(first->addressFamily->type == 4 && first->addressFamily->length == 2 && first->addressFamily->data[1] == 1);
+    Require(first->choice && first->choice->type == 1);
+    const auto* entries = static_cast<const LibreSslStack*>(first->choice->value);
+    Require(sk_num_nid_postfix(entries) == 2);
+    const auto* prefixEntry = static_cast<const IpChoiceValue*>(sk_value_nid_postfix(entries, 0));
+    Require(prefixEntry->type == 0);
+    RequireBits(prefixEntry->value, {0x0a, 0x00});
+    const auto* rangeEntry = static_cast<const IpChoiceValue*>(sk_value_nid_postfix(entries, 1));
+    Require(rangeEntry->type == 1);
+    RequireBits(static_cast<const IpRangeValue*>(rangeEntry->value)->min, {0x0a});
+    RequireBits(static_cast<const IpRangeValue*>(rangeEntry->value)->max, {0x0b});
+    const auto* second = static_cast<const IpFamilyValue*>(sk_value_nid_postfix(families, 1));
+    Require(second->choice && second->choice->type == 0);
+    Require(second->choice->value == reinterpret_cast<void*>(std::uintptr_t{1}));
+    FreeIpFamilies(families);
+    Require(allocations.empty());
+    auto* empty = static_cast<LibreSslStack*>(DecodeValue(290, FromHex("3000")));
+    Require(empty != nullptr && sk_num_nid_postfix(empty) == 0);
+    RequireQueue({});
+    FreeIpFamilies(empty);
+    Require(allocations.empty());
+    Require(DecodeValue(83, FromHex("0300")) == nullptr);
+    const std::vector<int> emptyBits = DrainReasons();
+    Require(!emptyBits.empty());
+    const auto bitsNested = [&](int count) {
+        std::vector<int> queue = emptyBits;
+        queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+        return queue;
+    };
+    const auto withFamily = [&](const Bytes& rest) { return Element(0x30, Element(0x30, Joined({ipv4, rest}))); };
+    RequireMalformed(290, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("30020000"), {159}},
+        {FromHex("30020500"), {168, 58, 58}},
+        {FromHex("30021000"), {149, 58}},
+        {FromHex("30023000"), {121, 58}},
+        {FromHex("300430020500"), {168, 58, 58, 58}},
+        {withFamily({}), {121, 58}},
+        {withFamily(FromHex("0000")), {159, 58}},
+        {withFamily(FromHex("050100")), {144, 58, 58, 58, 58}},
+        {withFamily(FromHex("0400")), {143, 58, 58}},
+        {withFamily(FromHex("05000500")), {148, 58}},
+        {withFamily(FromHex("30020000")), {159, 58, 58, 58}},
+        {withFamily(FromHex("30020400")), {143, 58, 58, 58, 58}},
+        {withFamily(FromHex("30020300")), bitsNested(6)},
+        {withFamily(FromHex("300630040302000a")), {121, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("30023000")), {121, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("30021000")), {149, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("300430020400")), {168, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {withFamily(FromHex("300c300a0302000a0302000b0500")), {148, 58, 58, 58, 58, 58, 58}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(290, Element(0x30, listed), FreeIpFamilies))
+        Require(!queue.empty());
+}
+
 void TestCertificateIssuerAndAcceptableResponses() {
     LibreSslStack* names = DecodeGeneralNames(771, FromHex("3003820161"));
     Require(sk_num_nid_postfix(names) == 1);
@@ -2658,6 +2941,124 @@ void TestCertificatePolicies() {
     for (const std::vector<int>& queue : otherIntFailures) Require(!queue.empty());
 }
 
+struct AsRangeValue {
+    Asn1String* min;
+    Asn1String* max;
+};
+
+struct AsChoiceValue {
+    std::int32_t type;
+    void* value;
+};
+
+struct AsIdentifiersValue {
+    AsChoiceValue* asnum;
+    AsChoiceValue* rdi;
+};
+
+void FreeAsEntries(LibreSslStack* entries) {
+    for (int index = 0; index < sk_num_nid_postfix(entries); ++index) {
+        auto* entry = static_cast<AsChoiceValue*>(sk_value_nid_postfix(entries, index));
+        if (entry->type == 0) FreeInteger(static_cast<Asn1String*>(entry->value));
+        if (entry->type == 1) {
+            auto* range = static_cast<AsRangeValue*>(entry->value);
+            FreeInteger(range->min);
+            FreeInteger(range->max);
+            free_nid_postfix(range);
+        }
+        free_nid_postfix(entry);
+    }
+    sk_free_nid_postfix(entries);
+}
+
+void FreeAsChoice(AsChoiceValue* choice) {
+    if (!choice) return;
+    if (choice->type == 1) FreeAsEntries(static_cast<LibreSslStack*>(choice->value));
+    free_nid_postfix(choice);
+}
+
+void FreeAsIdentifiers(void* value) {
+    auto* identifiers = static_cast<AsIdentifiersValue*>(value);
+    FreeAsChoice(identifiers->asnum);
+    FreeAsChoice(identifiers->rdi);
+    free_nid_postfix(identifiers);
+}
+
+void RequireAsNumber(const void* value, unsigned char expected) {
+    const auto* integer = static_cast<const Asn1String*>(value);
+    Require(integer && integer->type == 2 && integer->length == 1 && integer->data[0] == expected);
+}
+
+void TestAsIdentifiers() {
+    const Bytes ranges = Element(0xa0, Element(0x30, Joined({FromHex("020105"), Element(0x30, FromHex("020107020109"))})));
+    const Bytes inherit = Element(0xa1, FromHex("0500"));
+    auto* both = static_cast<AsIdentifiersValue*>(DecodeValue(291, Element(0x30, Joined({ranges, inherit}))));
+    Require(both != nullptr);
+    RequireQueue({});
+    Require(both->asnum && both->asnum->type == 1);
+    const auto* entries = static_cast<const LibreSslStack*>(both->asnum->value);
+    Require(sk_num_nid_postfix(entries) == 2);
+    const auto* id = static_cast<const AsChoiceValue*>(sk_value_nid_postfix(entries, 0));
+    Require(id->type == 0);
+    RequireAsNumber(id->value, 5);
+    const auto* range = static_cast<const AsChoiceValue*>(sk_value_nid_postfix(entries, 1));
+    Require(range->type == 1);
+    RequireAsNumber(static_cast<const AsRangeValue*>(range->value)->min, 7);
+    RequireAsNumber(static_cast<const AsRangeValue*>(range->value)->max, 9);
+    Require(both->rdi && both->rdi->type == 0 && both->rdi->value == reinterpret_cast<void*>(std::uintptr_t{1}));
+    FreeAsIdentifiers(both);
+    Require(allocations.empty());
+    for (const Bytes& bytes : {FromHex("3000"), Element(0x30, inherit), FromHex("3004a0023000")}) {
+        auto* partial = static_cast<AsIdentifiersValue*>(DecodeValue(291, bytes));
+        Require(partial != nullptr);
+        RequireQueue({});
+        Require((partial->asnum != nullptr) == (bytes.size() > 2 && bytes[2] == 0xa0));
+        Require((partial->rdi != nullptr) == (bytes.size() > 2 && bytes[2] == 0xa1));
+        if (partial->asnum) Require(partial->asnum->type == 1 && sk_num_nid_postfix(static_cast<LibreSslStack*>(partial->asnum->value)) == 0);
+        FreeAsIdentifiers(partial);
+        Require(allocations.empty());
+    }
+    const unsigned char emptyInteger[] = {0x02, 0x00};
+    const unsigned char* cursor = emptyInteger;
+    Require(d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, 2) == nullptr);
+    const std::vector<int> emptyContent = DrainReasons();
+    Require(!emptyContent.empty());
+    const auto withNesting = [&](int count) {
+        std::vector<int> queue = emptyContent;
+        queue.insert(queue.end(), static_cast<std::size_t>(count), 58);
+        return queue;
+    };
+    const auto inAsnum = [](const Bytes& list) { return Element(0x30, Element(0xa0, Element(0x30, list))); };
+    RequireMalformed(291, {
+        {FromHex("3100"), {168, 58}},
+        {FromHex("1000"), {149}},
+        {FromHex("30020000"), {159}},
+        {FromHex("3002a200"), {168, 58}},
+        {FromHex("30028000"), {120}},
+        {FromHex("3002a000"), {102, 58, 58, 58, 58, 58}},
+        {FromHex("3004a0020400"), {143, 58, 58}},
+        {FromHex("3004a0022500"), {231, 58, 58, 58, 58}},
+        {FromHex("3005a003050100"), {144, 58, 58, 58, 58}},
+        {FromHex("3006a00405003000"), {148}},
+        {FromHex("3004a0023005"), {155, 58, 58, 58, 58}},
+        {inAsnum(FromHex("0000")), {159, 58, 58, 58}},
+        {inAsnum(FromHex("0400")), {143, 58, 58, 58, 58}},
+        {inAsnum(FromHex("2200")), {231, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("0200")), withNesting(6)},
+        {inAsnum(FromHex("1000")), {149, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("3000")), {121, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("3003020101")), {121, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30020000")), {159, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30020400")), {168, 58, 58, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30050201012200")), {231, 58, 58, 58, 58, 58, 58, 58}},
+        {inAsnum(FromHex("30050201010200")), withNesting(7)},
+        {inAsnum(FromHex("30080201010201020500")), {148, 58, 58, 58, 58, 58, 58}},
+        {Element(0x30, Joined({inherit, FromHex("0500")})), {148}},
+    });
+    for (const std::vector<int>& queue : AllocationFailures(291, Element(0x30, Joined({ranges, inherit})), FreeAsIdentifiers))
+        Require(!queue.empty());
+}
+
 void TestUnsupported() {
     Fixture serviceLocator(371, {0x30, 0x00});
     RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&serviceLocator.extension); });
@@ -2856,10 +3257,14 @@ int main() {
     TestNidResolution();
     TestGeneralNames();
     TestSctLists();
+    TestCrlId();
+    TestNameConstraints();
+    TestIpAddrBlocks();
     TestCertificateIssuerAndAcceptableResponses();
     TestAuthorityInfoAccess();
     TestCrlDistPoints();
     TestCertificatePolicies();
+    TestAsIdentifiers();
     TestUnsupported();
     TestUnknownExtensions();
     TestMethodTable();

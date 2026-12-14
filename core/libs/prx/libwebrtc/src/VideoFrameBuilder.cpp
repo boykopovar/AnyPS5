@@ -176,23 +176,28 @@ WebRtcVideoFrame* APS5_VABI _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(W
     if (!buffer)
         throw std::invalid_argument("VideoFrame::Builder::build requires a frame buffer");
     VirtualFunction(buffer, AddRefSlot, "VideoFrame::Builder::build requires a frame buffer with a virtual AddRef");
+    WebRtcVideoFrame frame{};
+    if (!GuestPtr<WebRtcVideoFrame>(result).CopyIn(frame) || !GuestWritable_nid_no_patch(result, sizeof(frame)))
+        throw std::invalid_argument("VideoFrame::Builder::build requires a writable result");
     if (checked.packetInfos) {
         if (!GuestWritable_nid_no_patch(checked.packetInfos, sizeof(WebRtcRtpPacketInfosData)))
             throw std::invalid_argument("VideoFrame::Builder::build requires writable packet infos");
         static_cast<WebRtcRtpPacketInfosData*>(checked.packetInfos)->refCount.fetch_add(1, std::memory_order_relaxed);
     }
     CallReference(buffer, AddRefSlot, "VideoFrame::Builder::build requires a frame buffer with a virtual AddRef");
-    result->id = checked.id;
-    result->videoFrameBuffer = buffer;
-    result->timestampRtp = checked.timestampRtp;
-    result->ntpTimeMs = checked.ntpTimeMs;
-    result->timestampUs = checked.timestampUs;
-    result->presentationTimestamp = checked.presentationTimestamp;
-    result->referenceTime = checked.referenceTime;
-    std::memcpy(reinterpret_cast<unsigned char*>(result) + SharedTailOffset,
+    frame.id = checked.id;
+    frame.videoFrameBuffer = buffer;
+    frame.timestampRtp = checked.timestampRtp;
+    frame.ntpTimeMs = checked.ntpTimeMs;
+    frame.timestampUs = checked.timestampUs;
+    frame.presentationTimestamp = checked.presentationTimestamp;
+    frame.referenceTime = checked.referenceTime;
+    std::memcpy(reinterpret_cast<unsigned char*>(&frame) + SharedTailOffset,
         reinterpret_cast<const unsigned char*>(&checked) + SharedTailOffset, SharedTailSize);
-    reinterpret_cast<unsigned char*>(result->processingTime)[0] = 0;
-    result->hasProcessingTime = false;
+    reinterpret_cast<unsigned char*>(frame.processingTime)[0] = 0;
+    frame.hasProcessingTime = false;
+    if (!GuestPtr<WebRtcVideoFrame>(result).CopyOut(frame))
+        throw std::invalid_argument("VideoFrame::Builder::build requires a writable result");
     return result;
 }
 

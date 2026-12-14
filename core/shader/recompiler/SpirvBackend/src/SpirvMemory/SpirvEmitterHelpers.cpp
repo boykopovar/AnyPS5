@@ -223,7 +223,7 @@ void DefineInputs(SpirvEmitterState& state) {
             }
         }
     }
-    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange) {
+    if (state.laneCount == 2u || state.spannedWave || state.narrowReadFirstLaneExchange || state.narrowWave) {
         addBuiltin(StageInputKind::LocalInvocationIndex, 1u, "gl_LocalInvocationIndex");
         if (state.splitWaves > 1u) {
             std::erase_if(state.inputs, [](const SpirvInputBinding& input) {
