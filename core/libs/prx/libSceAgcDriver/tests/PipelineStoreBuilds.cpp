@@ -1,3 +1,5 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include <array>
@@ -93,9 +95,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL Resolve(VkDevice, const char* name) {
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected shared, independent, cached, failure or exception");
+    Check(argc == 2, "expected shared, independent, cached, failure, exception or clock");
     const std::string_view mode(argv[1]);
-    Check(mode == "shared" || mode == "independent" || mode == "cached" || mode == "failure" || mode == "exception", "unknown mode");
+    Check(mode == "shared" || mode == "independent" || mode == "cached" || mode == "failure" || mode == "exception" || mode == "clock", "unknown mode");
     Context context{};
     context.device = reinterpret_cast<VkDevice>(std::uintptr_t{1});
     context.deviceProc = Resolve;
@@ -109,6 +111,58 @@ int main(int argc, char** argv) {
         state.cullMode = cull;
         return CachedPipeline(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders, VK_IMAGE_LAYOUT_GENERAL, created, storeHash);
     };
+    if (mode == "clock") {
+        using AgcDriver::DriverDetail::DrawPipeline;
+        Check(KernelGuestClockPauseEnabled_nid_no_patch(), "the guest clock hold must be enabled");
+        const auto clockHeld = [] {
+            const auto before = KernelGuestClockPauseGeneration_nid_no_patch();
+            KernelPauseGuestClock_nid_no_patch();
+            KernelResumeGuestClock_nid_no_patch();
+            return KernelGuestClockPauseGeneration_nid_no_patch() == before;
+        };
+        const auto initial = KernelGuestClockPauseGeneration_nid_no_patch();
+        auto& queue = DrawPipeline::Queue0();
+        blocking = true;
+        std::shared_ptr<Pipeline> built;
+        std::thread background([&] { built = build(0, nullptr); });
+        {
+            std::unique_lock lock(gate);
+            Check(changed.wait_for(lock, 3s, [] { return entered; }), "background build did not start");
+            Check(KernelGuestClockPauseGeneration_nid_no_patch() == initial, "a background build held the guest clock");
+        }
+        std::shared_ptr<Pipeline> waited;
+        queue.Enqueue([&] { waited = build(0, nullptr); }, {}, 0, {}, {}, true);
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (KernelGuestClockPauseGeneration_nid_no_patch() == initial && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
+        Check(KernelGuestClockPauseGeneration_nid_no_patch() == initial + 1 && clockHeld(), "same-key wait did not hold the guest clock");
+        {
+            std::lock_guard lock(gate);
+            released = true;
+        }
+        changed.notify_all();
+        background.join();
+        queue.Drain(DrawPipeline::DrainReason::Submission);
+        Check(waited && waited == built && attempts == 1, "the waiter did not reuse the completed pipeline");
+        Check(KernelGuestClockPauseGeneration_nid_no_patch() == initial + 1 && !clockHeld(), "the wait did not release the guest clock");
+        const auto beforeFailure = KernelGuestClockPauseGeneration_nid_no_patch();
+        entered = false;
+        throwing = true;
+        bool caught = false;
+        queue.Enqueue([&] {
+            static_cast<void>(Pipeline::Prebuild(context, State{}, VertexInputLayout{}, PipelineSetLayouts{}, shaders));
+            Check(KernelGuestClockPauseGeneration_nid_no_patch() == beforeFailure, "a library prebuild held the guest clock");
+            try { static_cast<void>(build(VK_CULL_MODE_BACK_BIT, nullptr)); }
+            catch (const std::runtime_error& error) { caught = std::string_view(error.what()) == "injected pipeline exception"; }
+        }, {}, 0, {}, {}, true);
+        queue.Stop();
+        Check(caught && attempts == 2, "the queue did not reach the injected exception");
+        Check(KernelGuestClockPauseGeneration_nid_no_patch() == beforeFailure + 1 && !clockHeld(), "a failed build did not hold and release the guest clock");
+        waited.reset();
+        built.reset();
+        ClearCachedPipelines(context.device);
+        Check(live == 0, "pipeline store leaked Vulkan objects");
+        return 0;
+    }
     std::shared_ptr<Pipeline> warm;
     if (mode == "cached") warm = build(VK_CULL_MODE_BACK_BIT, nullptr);
     const auto before = attempts.load();

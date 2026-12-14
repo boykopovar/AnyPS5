@@ -463,9 +463,11 @@ void JournalTests() {
     }
     Require(std::filesystem::exists(journalPath) && std::filesystem::file_size(journalPath) > 0, "the journal file was not written");
     {
+        const auto beforeReplay = KernelGuestClockPauseGeneration_nid_no_patch();
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the second device could not be opened");
         device->WaitForPipelineJournalReplay();
+        Require(KernelGuestClockPauseGeneration_nid_no_patch() == beforeReplay, "pipeline journal replay held the guest clock");
         const auto replayed = Snapshot();
         Require(replayed.journal.loadedRecipes == 2 && replayed.journal.loadedModules == 3 && replayed.journal.droppedRecords == 0, "the second run did not load the two recorded pipelines and their three modules");
         Require(replayed.journal.replayedGraphics == 1 && replayed.journal.replayedCompute == 1 && replayed.journal.replayRejected == 0 && replayed.journal.replayFailed == 0 && replayed.journal.replayPresent == 0, "the replay did not build one graphics and one compute pipeline");
@@ -1354,6 +1356,11 @@ int main(int argc, char** argv) {
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {
             UndecodableModuleIsNotExpanded();
             std::puts("pipeline journal undecodable module passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--replay-clock") {
+            Require(KernelGuestClockPauseEnabled_nid_no_patch(), "the test needs pipeline clock holds enabled");
+            JournalTests();
             return 0;
         }
         JournalTests();
