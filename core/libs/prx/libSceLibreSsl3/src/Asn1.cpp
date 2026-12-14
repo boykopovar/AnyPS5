@@ -28,6 +28,11 @@ Asn1String ReadString(const Asn1String* string, const char* function) {
 }
 
 extern "C" {
+unsigned char* APS5_VABI ASN1_STRING_data_nid_disambig1_nid_postfix(const Asn1String* string) {
+    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
+    return ReadString(string, __func__).data;
+}
+
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string) {
     if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
     return ReadString(string, __func__).data;
