@@ -235,7 +235,7 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
 
 extern const FT_Module_Class gxv_module_class;
 
-int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+int APS5_VABI FreeTypeClassicKernValidate_nid_no_patch(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
     const GuestFace* owner = FaceOf(face);
     if (!owner || !ckernTable) return FT_ClassicKern_Validate(owner ? owner->host : nullptr, validationFlags, nullptr);
 #ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
@@ -252,9 +252,17 @@ int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint3
     return error;
 }
 
-void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+void APS5_VABI FreeTypeClassicKernFree_nid_no_patch(GuestFaceRec* face, const std::uint8_t* table) {
     const GuestFace* owner = FaceOf(face);
     FT_ClassicKern_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
+int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FreeTypeClassicKernValidate_nid_no_patch(face, validationFlags, ckernTable);
+}
+
+void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    FreeTypeClassicKernFree_nid_no_patch(face, table);
 }
 
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {
