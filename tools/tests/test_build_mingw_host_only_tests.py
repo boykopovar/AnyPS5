@@ -179,6 +179,82 @@ class LinksProductLibraryTests(unittest.TestCase):
             target, {"probe": target, "wrapper": wrapper, "libX": product}, self.ROOT))
 
 
+class HostOnlyTestTargetsTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name).resolve()
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def target(self, name, kind="EXECUTABLE", source_dir="core/libs/prx/libX/tests",
+               sources=("core/libs/prx/libX/tests/t.cpp",), fragments=(), artifacts=(), identifier=None):
+        return {"id": identifier or name, "name": name, "type": kind, "paths": {"source": source_dir},
+                "sources": [{"path": path} for path in sources], "dependencies": [],
+                "artifacts": [{"path": artifact} for artifact in artifacts],
+                "link": {"commandFragments": [{"fragment": fragment} for fragment in fragments]}}
+
+    def product(self, name="libY"):
+        return self.target(name, kind="STATIC_LIBRARY", source_dir="core/libs/prx/libY",
+                           sources=("core/libs/prx/libY/a.cpp",),
+                           artifacts=(f"core/libs/prx/libY/lib{name}.a",))
+
+    def select(self, targets, changed_paths=None):
+        return build_mingw_host_only_tests.host_only_test_targets(
+            self.root, {target["id"]: target for target in targets}, changed_paths)
+
+    def test_only_a_core_libs_test_executable_qualifies(self):
+        targets = [self.target("good"),
+                   self.target("library", kind="STATIC_LIBRARY"),
+                   self.target("outside", source_dir="tools/x"),
+                   self.target("no_test_source", sources=("core/libs/prx/libX/src/a.cpp",))]
+        self.assertEqual(self.select(targets), ["good"])
+
+    def test_the_fixture_root_is_already_resolved(self):
+        self.assertEqual(self.root, self.root.resolve())
+
+    def test_a_generated_source_is_not_a_test_source(self):
+        target = self.target("generated", sources=())
+        target["sources"] = [{"path": "core/libs/prx/libX/tests/generated.cpp", "isGenerated": True}]
+        self.assertEqual(self.select([target]), [])
+
+    def test_a_target_that_links_the_guest_libc_is_not_selected(self):
+        self.assertEqual(self.select([self.target("probe", fragments=("libs/libc.prx",))]), [])
+        self.assertEqual(self.select([self.target("libc")]), [])
+
+    def test_a_product_library_link_disqualifies(self):
+        self.assertEqual(self.select([self.target("probe", fragments=("out/core/libs/prx/libY/liblibY.a",)),
+                                      self.product()]), [])
+
+    def test_without_changed_paths_every_selected_target_is_returned(self):
+        self.assertEqual(self.select([self.target("b"), self.target("a")], None), ["a", "b"])
+
+    def test_a_broad_change_returns_every_selected_target(self):
+        targets = [self.target("a"), self.target("b")]
+        for path in ("CMakeLists.txt", ".gitmodules", "cmake/Platform.cmake",
+                     "core/libs/prx/libX/include/Api.hpp", "core/libs/prx/libX/CMakeLists.txt"):
+            with self.subTest(path=path):
+                self.assertEqual(self.select(targets, [path]), ["a", "b"])
+
+    def test_a_specific_change_selects_only_the_target_that_reaches_it(self):
+        targets = [self.target("a", sources=("core/libs/prx/libX/tests/a.cpp",)),
+                   self.target("b", sources=("core/libs/prx/libY/tests/b.cpp",))]
+        self.assertEqual(self.select(targets, ["core/libs/prx/libY/tests/b.cpp"]), ["b"])
+
+    def test_a_change_that_no_target_reaches_selects_nothing(self):
+        self.assertEqual(self.select([self.target("a")], ["docs/notes.md"]), [])
+
+    def test_names_are_sorted_case_folded_and_deduplicated(self):
+        targets = [self.target("Beta", identifier="beta_one"), self.target("alpha"),
+                   self.target("Beta", identifier="beta_two")]
+        self.assertEqual(self.select(targets), ["alpha", "Beta"])
+
+    def test_the_changed_path_selection_also_deduplicates(self):
+        targets = [self.target("Beta", identifier="beta_one", sources=("core/libs/prx/libX/tests/a.cpp",)),
+                   self.target("Beta", identifier="beta_two", sources=("core/libs/prx/libX/tests/a.cpp",))]
+        self.assertEqual(self.select(targets, ["core/libs/prx/libX/tests/a.cpp"]), ["Beta"])
+
+
 class TargetDocumentTests(unittest.TestCase):
     def test_minimal_and_full_targets_are_accepted(self):
         full = {"name": "t", "link": {"commandFragments": [{}]}, "artifacts": [{}], "sources": [{}]}

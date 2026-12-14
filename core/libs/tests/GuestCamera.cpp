@@ -257,6 +257,7 @@ void CheckClose() {
         Require(sceCameraStop(handle) == ErrorNotOpen, "stop must reject a stale or fabricated handle");
         Require(sceCameraStopByHandle(handle) == ErrorNotOpen, "stop by handle must reject a stale or fabricated handle");
         Require(sceCameraIsValidFrameData(handle, &frame) == ErrorNotOpen, "frame validation must reject a stale or fabricated handle");
+        Require(sceCameraSetForceActivate(handle) == ErrorNotOpen, "force activate must reject a stale or fabricated handle");
         Require(sceCameraStop(2) == 0, "the second session must remain open");
     }
     const int third = sceCameraOpen(SystemUser, 0, 0, nullptr);
