@@ -961,8 +961,9 @@ void TestThrowingWrapperDeallocationLeavesNoStaleWrapper() {
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "wrapper") == 0) {
-        TestPreservedWrapperRelease();
         TestWrapperOwnership();
+    } else if (argc > 1 && std::strcmp(argv[1], "preserved") == 0) {
+        TestPreservedWrapperRelease();
     } else {
         TestRetainedFailedHandleDoesNotReleaseOtherClaim();
         TestMemAllocatorBase();
