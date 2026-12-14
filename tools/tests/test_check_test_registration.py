@@ -233,6 +233,9 @@ class CheckTestRegistrationTests(unittest.TestCase):
         self.assertEqual(check_test_registration._unrun_scripts_from(files, [])[1], ["tools/tests/test_a.py"])
         self.assertEqual(check_test_registration._unrun_scripts_from(files, ["other/tests/test_a.py"])[1],
                          ["tools/tests/test_a.py"])
+        boundary = ["tools/tests/test_a.py", "tools/mytests/test_a.py"]
+        self.assertEqual(check_test_registration._unrun_scripts_from(boundary, ["tests/test_a.py"])[1],
+                         ["tools/mytests/test_a.py"])
 
     def _classes(self, source):
         import tempfile
