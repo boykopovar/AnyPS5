@@ -3380,6 +3380,11 @@ void verifyPureFlatSlots() {
     plan.descriptorSources.push_back(source);
     using Pure = std::vector<std::uint8_t>;
     require(Detail::ComputePureFlatSlots(plan) == Pure{1, 0, 0, 1}, "pure flat slots: the address cone or the descriptor source was not excluded");
+    auto& buffer = plan.info.buffers.emplace_back();
+    buffer.baseFormattedReads = true;
+    buffer.baseReadZeroMasks = {{3u, 0x7fu}};
+    require(Detail::ComputePureFlatSlots(plan) == Pure{1, 0, 0, 0}, "pure flat slots: a formatted read offset was not excluded independently of unrelated payloads");
+    plan.info.buffers.clear();
     plan.controlFlow.push_back({&readConst(3), {}, {}});
     require(Detail::ComputePureFlatSlots(plan) == Pure{1, 0, 0, 0}, "pure flat slots: a control-flow condition was not excluded");
     plan.controlFlow.clear();
@@ -15480,6 +15485,8 @@ void verifyBaseFormattedReadExtent() {
     for (const auto& [word, extent] : std::array<std::pair<std::uint32_t, std::uint32_t>, 4>{{{0x15u, 12u}, {0x35u, 0u}, {0xfffff015u, 12u}, {0x15u, 12u}}}) {
         attribute = word;
         const auto capture = CaptureResources(runtimeRequest, capturedRuntime, *runtimePrepared);
+        const auto& pure = capture->plan->pureFlatSlots;
+        require(pure.size() == 1u && pure[0] == 0u && capture->readTrace.leaves.empty(), "formatted read extent: runtime offset admitted a data-only SRT update");
         const auto result = MaterializeShader(runtimeRequest, *capture, *runtimePrepared);
         bool found = false;
         for (const auto& binding : result->bindings) {
