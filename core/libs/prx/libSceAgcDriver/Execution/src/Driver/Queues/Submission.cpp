@@ -596,6 +596,11 @@ void Driver::readRegisterLists(Submission& submission) {
 }
 
 void Driver::waitForFlipRoom(const Submission& submission) {
+    waitForFlipRoom(submission, [] {});
+}
+
+template<typename BeforeWait>
+void Driver::waitForFlipRoom(const Submission& submission, BeforeWait beforeWait) {
     ScanPackets(submission, [&](std::size_t cursor) {
         if (submission.commands[cursor] != FlipPacketHeader) return true;
         std::shared_ptr<IVideoOutput> output;
@@ -605,6 +610,7 @@ void Driver::waitForFlipRoom(const Submission& submission) {
             require(found != outputs.end(), "flip references an unregistered video output");
             output = found->second;
         }
+        beforeWait();
         output->WaitForFlipRoom();
         return true;
     });
@@ -892,12 +898,19 @@ std::vector<std::uint64_t> BoundGraphicsPrograms(const Submission& submission) {
 
 }
 
-void Driver::executeRewindTail(const Submission& stalled) {
+void Driver::executeRewindTail(Submission& stalled, bool continueBatch) {
+    const auto submitPrefix = [&] {
+        if (!continueBatch) return;
+        if (DrawPipeline::Active()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Submission, 0x100, "rewind_wait");
+        submitOpenWork(stalled.progress, SubmitCause::EndOfSubmission);
+        continueBatch = false;
+    };
     PerformanceTimer timing("Driver.Rewind");
     static const bool ring = ReadSubmissionRingSettings();
     if (ring) PrepareSubmissionRing(stalled.queue);
     std::atomic_ref<std::uint32_t> control(*const_cast<std::uint32_t*>(stalled.rewindTail - 1));
     if ((control.load(std::memory_order_acquire) & Pm4::RewindValid) == 0) {
+        submitPrefix();
         noteRewindWaitFields(stalled.queue);
         noteWaitBlocked(stalled.queue, reinterpret_cast<std::uint64_t>(stalled.rewindTail - 1), true);
         struct BlockedWait {
@@ -944,7 +957,8 @@ void Driver::executeRewindTail(const Submission& stalled) {
     if (registry != nullptr) AwaitReferencedPreparations(*registry, scan.addresses);
     if (LibraryPrebuildsWaiting()) PrioritizeLibraryPrebuilds(BoundGraphicsPrograms(tail));
     if (APS5_ENABLE_TIMING_LOG) tail.validatedAt = std::chrono::steady_clock::now();
-    waitForFlipRoom(tail);
+    waitForFlipRoom(tail, submitPrefix);
+    if (continueBatch) tail.progress = stalled.progress;
     if (APS5_ENABLE_TIMING_LOG) tail.roomReadyAt = std::chrono::steady_clock::now();
     auto* const capture = SubmissionCapture::Active();
     auto captured = capture != nullptr ? SubmissionCapture::Prepare(tail.queue, SubmissionKind::Rewind, tail.commands, tail.conditionalEnds) : CapturedSubmission{};
@@ -958,15 +972,16 @@ void Driver::executeRewindTail(const Submission& stalled) {
         tail.shaders = shaders;
         tail.serial = stalled.serial;
         tail.received = ++eventSerial;
+        auto& worker = workers[tail.queue];
+        for (const auto dword : tail.labelWrites) ++worker.unfinishedWrites[dword];
         if (QueueCensusEnabled()) {
-            auto& worker = workers.at(tail.queue);
             worker.executingPacket.store(0, std::memory_order_relaxed);
             worker.census = censusSegment(tail);
         }
         if (LabelLedgerEnabled()) {
             for (const auto& [offset, flip] : tail.flips) ledgerFlips.push_back(offset);
         }
-        const auto& waiting = workers[tail.queue].pending;
+        const auto& waiting = worker.pending;
         retiredTakes = waiting.empty() ? tail.received : std::min(tail.received, waiting.front().received);
         if (capture != nullptr) capture->Take(captured, tail.serial, captureTime(), tail.heldAtSubmit);
         if (ring) RecordSubmission(tail.queue, tail.serial, tail.commands, stalled.rewindTail, true);
@@ -976,7 +991,11 @@ void Driver::executeRewindTail(const Submission& stalled) {
     timing.Finish();
     if (LabelLedgerEnabled()) LedgerQueued(tail.queue, tail.serial, ledgerHits, ledgerFlips, true);
     retireLabelTakes(tail.queue, retiredTakes);
+    stalled.labelWrites.insert(stalled.labelWrites.end(), tail.labelWrites.begin(), tail.labelWrites.end());
+    tail.labelWrites = std::move(stalled.labelWrites);
     execute(tail);
+    stalled.labelWrites = std::move(tail.labelWrites);
+    if (tail.progress && tail.rewindTail == nullptr && !completionDeferred()) submitOpenWork(tail.progress, SubmitCause::EndOfSubmission);
 }
 
 void Driver::SubmitFlip(const FlipInfo& info) {
