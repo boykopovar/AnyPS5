@@ -12,10 +12,12 @@
 #include <freetype/internal/ftobjs.h>
 
 #include <cstdint>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <vector>
 
 using FreeType::GuestLibrary;
 using namespace LegacyFreeTypeOlRendererExpected;
@@ -133,6 +135,212 @@ static FT_GlyphSlotRec MakeSlot(FT_Library library, OutlineData& data, FT_GlyphS
     slot.outline.contours = data.contours;
     slot.outline.flags = 0;
     return slot;
+}
+
+struct GuardMemory {
+    static constexpr std::size_t Prefix = 64;
+    static constexpr std::size_t Suffix = 4096;
+    static constexpr std::uint64_t Magic = 0x4c45474143594755ull;
+
+    struct Header {
+        std::size_t size;
+        std::uint64_t magic;
+    };
+    static_assert(sizeof(Header) <= Prefix);
+
+    long broken = 0;
+    long failSize = 0;
+    bool failOnce = false;
+
+    static void Check(GuardMemory& state, void* pointer, const char* what) {
+        if (!pointer) return;
+        auto* block = static_cast<unsigned char*>(pointer) - Prefix;
+        Header header{};
+        std::memcpy(&header, block, sizeof(header));
+        if (header.magic != Magic) {
+            std::fprintf(stderr, "guard: bad header on %s\n", what);
+            ++state.broken;
+            return;
+        }
+        for (std::size_t index = sizeof(Header); index < Prefix; ++index) {
+            if (block[index] != 0xAB) {
+                std::fprintf(stderr, "guard: underrun on %s at -%zu\n", what, Prefix - index);
+                ++state.broken;
+                break;
+            }
+        }
+        const unsigned char* suffix = block + Prefix + header.size;
+        for (std::size_t index = 0; index < Suffix; ++index) {
+            if (suffix[index] != 0xCD) {
+                std::fprintf(stderr, "guard: overrun on %s at +%zu\n", what, index + 1);
+                ++state.broken;
+                break;
+            }
+        }
+    }
+
+    static void* Alloc(FT_Memory memory, long size) {
+        auto* state = static_cast<GuardMemory*>(memory->user);
+        if (state->failSize && size == state->failSize) {
+            if (state->failOnce) state->failSize = 0;
+            return nullptr;
+        }
+        const std::size_t bytes = size > 0 ? static_cast<std::size_t>(size) : 1;
+        auto* block = static_cast<unsigned char*>(std::malloc(Prefix + bytes + Suffix));
+        if (!block) return nullptr;
+        Header header{bytes, Magic};
+        std::memcpy(block, &header, sizeof(header));
+        std::memset(block + sizeof(header), 0xAB, Prefix - sizeof(header));
+        std::memset(block + Prefix + bytes, 0xCD, Suffix);
+        return block + Prefix;
+    }
+
+    static void Free(FT_Memory memory, void* pointer) {
+        if (!pointer) return;
+        auto* state = static_cast<GuardMemory*>(memory->user);
+        Check(*state, pointer, "free");
+        std::free(static_cast<unsigned char*>(pointer) - Prefix);
+    }
+
+    static void* Realloc(FT_Memory memory, long current, long size, void* pointer) {
+        auto* state = static_cast<GuardMemory*>(memory->user);
+        if (state->failSize && size == state->failSize) {
+            if (state->failOnce) state->failSize = 0;
+            return nullptr;
+        }
+        void* replacement = Alloc(memory, size);
+        if (!replacement) return nullptr;
+        if (pointer) {
+            const std::size_t copy = static_cast<std::size_t>(current < size ? current : size);
+            std::memcpy(replacement, pointer, copy);
+            Free(memory, pointer);
+        }
+        return replacement;
+    }
+};
+
+struct GuardedLibraries {
+    GuardMemory memory;
+    GuestLibrary guest{};
+    FT_MemoryRec_ memoryRec{&memory, GuardMemory::Alloc, GuardMemory::Free, GuardMemory::Realloc};
+
+    GuardedLibraries() {
+        REQUIRE(FT_New_Library(&memoryRec, &guest.host) == 0);
+        FT_Add_Default_Modules(guest.host);
+    }
+    ~GuardedLibraries() {
+        REQUIRE(FT_Done_Library(guest.host) == 0);
+        REQUIRE(memory.broken == 0);
+    }
+};
+
+struct LargeOutline {
+    std::vector<FT_Vector> points;
+    std::vector<unsigned char> tags;
+    std::vector<unsigned short> contours;
+    unsigned flags = 0;
+};
+
+static LargeOutline MakeOutline(const std::int32_t* xy, std::size_t pointCount, const unsigned char* tags,
+                                const unsigned short* contours, std::size_t contourCount, unsigned flags) {
+    LargeOutline data;
+    data.points.resize(pointCount);
+    for (std::size_t index = 0; index < pointCount; ++index)
+        data.points[index] = FT_Vector{xy[2 * index], xy[2 * index + 1]};
+    data.tags.assign(tags, tags + pointCount);
+    data.contours.resize(contourCount);
+    for (std::size_t index = 0; index < contourCount; ++index)
+        data.contours[index] = contours[index];
+    data.flags = flags;
+    return data;
+}
+
+static FT_GlyphSlotRec MakeSlot(FT_Library library, LargeOutline& data, FT_GlyphSlot_InternalRec& internal) {
+    FT_GlyphSlotRec slot{};
+    slot.internal = &internal;
+    slot.library = library;
+    slot.format = FT_GLYPH_FORMAT_OUTLINE;
+    slot.outline.n_points = static_cast<short>(data.points.size());
+    slot.outline.n_contours = static_cast<short>(data.contours.size());
+    slot.outline.points = data.points.data();
+    slot.outline.tags = data.tags.data();
+    slot.outline.contours = data.contours.data();
+    slot.outline.flags = 0;
+    return slot;
+}
+
+static std::uint64_t BitmapHash(const FT_Bitmap& bitmap) {
+    if (!bitmap.buffer || bitmap.rows == 0) return 0;
+    const std::size_t pitch = static_cast<std::size_t>(bitmap.pitch < 0 ? -bitmap.pitch : bitmap.pitch);
+    const std::size_t bytes = static_cast<std::size_t>(bitmap.rows) * pitch;
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::size_t index = 0; index < bytes; ++index) {
+        hash ^= bitmap.buffer[index];
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static const std::int32_t Glyph376Xy[] = {
+    136, 0, 136, 680, 680, 680, 680, 0, 153, 17, 663, 17, 663, 663, 153, 663,
+};
+static const unsigned char Glyph376Tags[] = {1, 1, 1, 1, 1, 1, 1, 1};
+static const unsigned short Glyph376Contours[] = {3, 7};
+static constexpr unsigned Glyph376Flags = 256;
+
+static const std::int32_t Glyph496Xy[] = {
+    264, 0, 264, 1320, 1320, 1320, 1320, 0, 297, 33, 1287, 33, 1287, 1287, 297, 1287,
+};
+static const unsigned char Glyph496Tags[] = {1, 1, 1, 1, 1, 1, 1, 1};
+static const unsigned short Glyph496Contours[] = {3, 7};
+static constexpr unsigned Glyph496Flags = 0;
+
+static void TestRaster5Guard() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    const struct {
+        const std::int32_t* xy;
+        const unsigned char* tags;
+        const unsigned short* contours;
+        unsigned points;
+        unsigned contourCount;
+        unsigned flags;
+        int originX;
+        int originY;
+        unsigned width;
+        unsigned rows;
+        unsigned pitch;
+        unsigned pixelMode;
+        int left;
+        int top;
+        std::uint64_t hash;
+    } cases[] = {
+        {Glyph376Xy, Glyph376Tags, Glyph376Contours, 8, 2, Glyph376Flags, -79, -69, 8, 11, 8, 2, 1, 10,
+         0x67d2daa5cc74b9fbull},
+        {Glyph496Xy, Glyph496Tags, Glyph496Contours, 8, 2, Glyph496Flags, -137, 173, 16, 20, 16, 2, 2, 23,
+         0x6eec8ecd1e7c1103ull},
+    };
+    for (const auto& entry : cases) {
+        LargeOutline outline = MakeOutline(entry.xy, entry.points, entry.tags, entry.contours, entry.contourCount, entry.flags);
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+        FT_Vector origin{entry.originX, entry.originY};
+        FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+        const FT_Error error = renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, &origin);
+        REQUIRE(error == 0);
+        REQUIRE(slot.bitmap.width == entry.width);
+        REQUIRE(slot.bitmap.rows == entry.rows);
+        REQUIRE(slot.bitmap.pitch == entry.pitch);
+        REQUIRE(slot.bitmap.pixel_mode == entry.pixelMode);
+        REQUIRE(slot.bitmap_left == entry.left);
+        REQUIRE(slot.bitmap_top == entry.top);
+        REQUIRE(slot.bitmap.buffer != nullptr);
+        GuardMemory::Check(libraries.memory, slot.bitmap.buffer, "bitmap");
+        REQUIRE(libraries.memory.broken == 0);
+        REQUIRE(BitmapHash(slot.bitmap) == entry.hash);
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+        REQUIRE(libraries.memory.broken == 0);
+    }
 }
 
 static void TestFailurePaths() {
@@ -371,6 +579,7 @@ int main() {
     TestNullArguments();
     TestGuestSelection();
     TestRendering();
+    TestRaster5Guard();
     TestFailurePaths();
     TestTransformAndCBox();
     TestLifecycle();

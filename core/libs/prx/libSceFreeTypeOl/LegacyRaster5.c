@@ -2598,6 +2598,8 @@ extern const FT_Raster_Funcs legacy_ft_standard_raster;
           ras.gray_max_x = last_cell - 1;
           over = 1;
         }
+        else if ( ras.gray_max_x > last_cell )
+          ras.gray_max_x = last_cell;
 
         if ( ras.gray_min_x < 0 )
           ras.gray_min_x = 0;
