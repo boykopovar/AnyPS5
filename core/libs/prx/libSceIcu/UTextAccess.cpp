@@ -1,5 +1,5 @@
 // Derived from icu4c/source/common/utext.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2): the UText
-// framework, the UChar string provider and the accessors below.
+// framework, the UChar string and UTF-8 providers and the accessors below.
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utext.cpp
 //
 // The upstream file's notice, verbatim:
@@ -13,7 +13,9 @@
 #include "prx/libSceIcu/Configuration.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libSceIcu/TerminateBuffer.hpp"
+#include "prx/libc/include/General.hpp"
 #include "unicode/utf16.h"
+#include "unicode/utf8.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -260,6 +262,388 @@ const UTextFuncs StringFunctions = {
     nullptr,
 };
 
+constexpr std::int32_t Utf8ChunkSize = 32;
+constexpr std::int32_t IndexOutOfBounds = 8;
+constexpr char EmptyBytes[] = {0};
+
+struct Utf8Buffer {
+    std::int32_t nativeStart;
+    std::int32_t nativeLimit;
+    std::int32_t startIndex;
+    std::int32_t limitIndex;
+    std::int32_t nativeIndexingLimit;
+    std::int32_t toUCharsMapStart;
+    char16_t units[Utf8ChunkSize + 4];
+    std::uint8_t mapToNative[Utf8ChunkSize + 4];
+    std::uint8_t mapToUChars[Utf8ChunkSize * 3 + 6];
+    std::int32_t align;
+};
+
+static_assert(sizeof(Utf8Buffer) == 240);
+
+constexpr std::int32_t MapToUCharsSize = static_cast<std::int32_t>(sizeof(Utf8Buffer::mapToUChars));
+
+Utf8Buffer* CurrentBuffer(const UText* text) {
+    return static_cast<Utf8Buffer*>(const_cast<void*>(text->p));
+}
+
+Utf8Buffer* AlternateBuffer(const UText* text) {
+    return static_cast<Utf8Buffer*>(const_cast<void*>(text->q));
+}
+
+Utf8Buffer* SwapBuffers(UText* text) {
+    Utf8Buffer* buffer = AlternateBuffer(text);
+    text->q = text->p;
+    text->p = buffer;
+    text->chunkContents = &buffer->units[buffer->startIndex];
+    text->chunkLength = buffer->limitIndex - buffer->startIndex;
+    text->chunkNativeStart = buffer->nativeStart;
+    text->chunkNativeLimit = buffer->nativeLimit;
+    text->nativeIndexingLimit = buffer->nativeIndexingLimit;
+    return buffer;
+}
+
+std::int8_t SwapToIndex(UText* text, std::int32_t index) {
+    const Utf8Buffer* buffer = SwapBuffers(text);
+    text->chunkOffset = buffer->mapToUChars[index - buffer->toUCharsMapStart] - buffer->startIndex;
+    return 1;
+}
+
+std::int8_t SwapAndFail(UText* text, std::int32_t index) {
+    const Utf8Buffer* buffer = SwapBuffers(text);
+    text->chunkOffset = index == buffer->nativeLimit ? text->chunkLength : 0;
+    return 0;
+}
+
+std::int8_t StubAndFail(UText* text, std::int32_t index) {
+    Utf8Buffer* buffer = AlternateBuffer(text);
+    buffer->nativeStart = index;
+    buffer->nativeLimit = index;
+    buffer->startIndex = 0;
+    buffer->limitIndex = 0;
+    buffer->nativeIndexingLimit = 0;
+    buffer->toUCharsMapStart = index;
+    buffer->mapToNative[0] = 0;
+    buffer->mapToUChars[0] = 0;
+    return SwapAndFail(text, index);
+}
+
+std::int8_t FillForward(UText* text, std::int32_t index) {
+    const auto* bytes = static_cast<const std::uint8_t*>(text->context);
+    U8_SET_CP_START(bytes, 0, index);
+    Utf8Buffer* buffer = AlternateBuffer(text);
+    text->q = text->p;
+    text->p = buffer;
+    std::int32_t stringLength = text->b;
+    bool terminated = false;
+    if (stringLength < 0) {
+        stringLength = 0x7fffffff;
+        terminated = true;
+    }
+    std::int32_t destination = 0;
+    std::int32_t source = index;
+    bool seenNonAscii = false;
+    UChar32 c = 0;
+    while (destination < Utf8ChunkSize) {
+        c = bytes[source];
+        if (c > 0 && c < 0x80) {
+            buffer->units[destination] = static_cast<char16_t>(c);
+            buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - index);
+            buffer->mapToUChars[source - index] = static_cast<std::uint8_t>(destination);
+            ++source;
+            ++destination;
+        } else {
+            if (!seenNonAscii) {
+                seenNonAscii = true;
+                buffer->nativeIndexingLimit = destination;
+            }
+            std::int32_t characterStart = source;
+            std::int32_t unit = destination;
+            const std::int32_t firstUnit = destination;
+            U8_NEXT_OR_FFFD(bytes, source, stringLength, c);
+            if (c == 0 && terminated) {
+                --source;
+                break;
+            }
+            U16_APPEND_UNSAFE(buffer->units, destination, c);
+            do {
+                buffer->mapToNative[unit++] = static_cast<std::uint8_t>(characterStart - index);
+            } while (unit < destination);
+            do {
+                buffer->mapToUChars[characterStart++ - index] = static_cast<std::uint8_t>(firstUnit);
+            } while (characterStart < source);
+        }
+        if (source >= stringLength) break;
+    }
+    buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - index);
+    buffer->mapToUChars[source - index] = static_cast<std::uint8_t>(destination);
+    buffer->nativeStart = index;
+    buffer->nativeLimit = source;
+    buffer->startIndex = 0;
+    buffer->limitIndex = destination;
+    if (!seenNonAscii) buffer->nativeIndexingLimit = destination;
+    buffer->toUCharsMapStart = buffer->nativeStart;
+    text->chunkContents = buffer->units;
+    text->chunkOffset = 0;
+    text->chunkLength = buffer->limitIndex;
+    text->chunkNativeStart = buffer->nativeStart;
+    text->chunkNativeLimit = buffer->nativeLimit;
+    text->nativeIndexingLimit = buffer->nativeIndexingLimit;
+    if (terminated && source > text->c) {
+        text->c = source;
+        if (c == 0) {
+            text->b = source;
+            text->providerProperties &= ~ProviderLengthIsExpensive;
+        }
+    }
+    return 1;
+}
+
+std::int8_t FillReverse(UText* text, std::int32_t index) {
+    const auto* bytes = static_cast<const std::uint8_t*>(text->context);
+    if (index != text->b) U8_SET_CP_START(bytes, 0, index);
+    Utf8Buffer* buffer = AlternateBuffer(text);
+    text->q = text->p;
+    text->p = buffer;
+    const std::int32_t mapStart = index - MapToUCharsSize + 1;
+    std::int32_t destination = Utf8ChunkSize + 2;
+    std::int32_t source = index;
+    std::int32_t indexingLimit = destination;
+    buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - mapStart);
+    buffer->mapToUChars[source - mapStart] = static_cast<std::uint8_t>(destination);
+    while (destination > 2 && source - mapStart > 5 && source > 0) {
+        --source;
+        --destination;
+        UChar32 c = bytes[source];
+        if (c < 0x80) {
+            buffer->units[destination] = static_cast<char16_t>(c);
+            buffer->mapToUChars[source - mapStart] = static_cast<std::uint8_t>(destination);
+            buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - mapStart);
+        } else {
+            std::int32_t last = source;
+            c = utf8_prevCharSafeBody(bytes, 0, &source, c, -3);
+            if (c < 0x10000) {
+                buffer->units[destination] = static_cast<char16_t>(c);
+                buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - mapStart);
+            } else {
+                buffer->units[destination] = U16_TRAIL(c);
+                buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - mapStart);
+                buffer->units[--destination] = U16_LEAD(c);
+                buffer->mapToNative[destination] = static_cast<std::uint8_t>(source - mapStart);
+            }
+            do {
+                buffer->mapToUChars[last-- - mapStart] = static_cast<std::uint8_t>(destination);
+            } while (last >= source);
+            indexingLimit = destination;
+        }
+    }
+    buffer->nativeStart = source;
+    buffer->nativeLimit = index;
+    buffer->startIndex = destination;
+    buffer->limitIndex = Utf8ChunkSize + 2;
+    buffer->nativeIndexingLimit = indexingLimit - buffer->startIndex;
+    buffer->toUCharsMapStart = mapStart;
+    text->chunkContents = &buffer->units[buffer->startIndex];
+    text->chunkLength = buffer->limitIndex - buffer->startIndex;
+    text->chunkOffset = text->chunkLength;
+    text->chunkNativeStart = buffer->nativeStart;
+    text->chunkNativeLimit = buffer->nativeLimit;
+    text->nativeIndexingLimit = buffer->nativeIndexingLimit;
+    return 1;
+}
+
+std::int64_t APS5_VABI Utf8Length(UText* text) {
+    if (text->b < 0) {
+        const auto* string = static_cast<const char*>(text->context);
+        const char* end = string + text->c;
+        while (*end != 0) ++end;
+        text->b = end - string < 0x7fffffff ? static_cast<std::int32_t>(end - string) : 0x7fffffff;
+        text->providerProperties &= ~ProviderLengthIsExpensive;
+    }
+    return text->b;
+}
+
+std::int8_t APS5_VABI Utf8Access(UText* text, std::int64_t nativeIndex, std::int8_t forward) {
+    const auto* bytes = static_cast<const std::uint8_t*>(text->context);
+    std::int32_t length = text->b;
+    auto index = static_cast<std::int32_t>(nativeIndex);
+    if (nativeIndex < 0) {
+        index = 0;
+    } else if (nativeIndex > 0x7fffffff) {
+        index = 0x7fffffff;
+    }
+    if (index > length) {
+        if (length >= 0) {
+            index = length;
+        } else if (index >= text->c) {
+            while (text->c < index && bytes[text->c] != 0) ++text->c;
+            if (bytes[text->c] == 0) {
+                index = text->c;
+                text->b = text->c;
+                length = text->c;
+                text->providerProperties &= ~ProviderLengthIsExpensive;
+            }
+        }
+    }
+    const Utf8Buffer* alternate = AlternateBuffer(text);
+    if (forward != 0) {
+        if (index == text->chunkNativeLimit && index == length) {
+            text->chunkOffset = text->chunkLength;
+            return 0;
+        }
+        if (index >= alternate->nativeStart && index < alternate->nativeLimit) return SwapToIndex(text, index);
+        if (index == length) {
+            if (index == text->chunkNativeLimit) {
+                text->chunkOffset = text->chunkLength;
+                return 0;
+            }
+            if (index == alternate->nativeLimit) return SwapAndFail(text, index);
+            return StubAndFail(text, index);
+        }
+        if (index < text->chunkNativeStart || index >= text->chunkNativeLimit) return FillForward(text, index);
+        const Utf8Buffer* current = CurrentBuffer(text);
+        text->chunkOffset = current->mapToUChars[index - current->toUCharsMapStart] - current->startIndex;
+        return 1;
+    }
+    if (index == text->chunkNativeStart && index == 0) {
+        text->chunkOffset = 0;
+        return 0;
+    }
+    if (index > alternate->nativeStart && index <= alternate->nativeLimit) return SwapToIndex(text, index);
+    if (index == 0) return alternate->nativeStart == 0 ? SwapAndFail(text, index) : StubAndFail(text, index);
+    if (index <= text->chunkNativeStart || index > text->chunkNativeLimit) return FillReverse(text, index);
+    const Utf8Buffer* current = CurrentBuffer(text);
+    text->chunkOffset = current->mapToUChars[index - current->toUCharsMapStart] - current->startIndex;
+    return static_cast<std::int8_t>(text->chunkOffset != 0);
+}
+
+std::int32_t Utf16FromUtf8(char16_t* destination, std::int32_t capacity, const char* source, std::int32_t sourceLength,
+    std::int32_t* status) {
+    char16_t* output = destination;
+    const char16_t* outputLimit = destination != nullptr ? destination + capacity : nullptr;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(source);
+    std::int32_t index = 0;
+    std::int32_t required = 0;
+    UChar32 c = 0;
+    while (index < sourceLength && output < outputLimit) {
+        c = bytes[index++];
+        if (c <= 0x7f) {
+            *output++ = static_cast<char16_t>(c);
+        } else {
+            c = utf8_nextCharSafeBody(bytes, &index, sourceLength, c, -3);
+            if (U_IS_BMP(c)) {
+                *output++ = static_cast<char16_t>(c);
+            } else {
+                *output++ = U16_LEAD(c);
+                if (output < outputLimit) {
+                    *output++ = U16_TRAIL(c);
+                } else {
+                    ++required;
+                    break;
+                }
+            }
+        }
+    }
+    while (index < sourceLength) {
+        c = bytes[index++];
+        if (c <= 0x7f) {
+            ++required;
+        } else {
+            c = utf8_nextCharSafeBody(bytes, &index, sourceLength, c, -3);
+            required += U16_LENGTH(c);
+        }
+    }
+    required += static_cast<std::int32_t>(output - destination);
+    u_terminateUChars_nid_postfix(destination, capacity, required, status);
+    return required;
+}
+
+std::int32_t APS5_VABI Utf8Extract(UText* text, std::int64_t start, std::int64_t limit, char16_t* destination,
+    std::int32_t destinationCapacity, std::int32_t* status) {
+    if (*status > 0) return 0;
+    if (destinationCapacity < 0 || (destination == nullptr && destinationCapacity > 0)) {
+        *status = Icu::IllegalArgument;
+        return 0;
+    }
+    const std::int32_t length = text->b;
+    std::int32_t start32 = Pin(start, length);
+    std::int32_t limit32 = Pin(limit, length);
+    if (start32 > limit32) {
+        *status = IndexOutOfBounds;
+        return 0;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(text->context);
+    if (start32 < text->chunkNativeLimit) {
+        for (int step = 0; step < 3; ++step) {
+            if (U8_IS_SINGLE(bytes[start32]) || U8_IS_LEAD(bytes[start32]) || start32 == 0) break;
+            --start32;
+        }
+    }
+    if (limit32 < text->chunkNativeLimit) {
+        for (int step = 0; step < 3; ++step) {
+            if (U8_IS_SINGLE(bytes[limit32]) || U8_IS_LEAD(bytes[limit32]) || limit32 == 0) break;
+            --limit32;
+        }
+    }
+    const std::int32_t written = Utf16FromUtf8(destination, destinationCapacity,
+        static_cast<const char*>(text->context) + start32, limit32 - start32, status);
+    Utf8Access(text, limit32, 1);
+    return written;
+}
+
+std::int64_t APS5_VABI Utf8MapOffsetToNative(const UText* text) {
+    const Utf8Buffer* buffer = CurrentBuffer(text);
+    return buffer->mapToNative[text->chunkOffset + buffer->startIndex] + buffer->toUCharsMapStart;
+}
+
+std::int32_t APS5_VABI Utf8MapNativeIndexToUTF16(const UText* text, std::int64_t nativeIndex) {
+    const Utf8Buffer* buffer = CurrentBuffer(text);
+    const auto index = static_cast<std::int32_t>(nativeIndex);
+    return buffer->mapToUChars[index - buffer->toUCharsMapStart] - buffer->startIndex;
+}
+
+UText* APS5_VABI Utf8Clone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
+    destination = ShallowClone(destination, source, status);
+    if (deep != 0 && !Failed(status)) {
+        const auto length = static_cast<std::int32_t>(utext_nativeLength_nid_postfix(const_cast<UText*>(source)));
+        auto* copy = static_cast<char*>(uprv_malloc_nid_postfix(static_cast<std::size_t>(length) + 1));
+        if (copy == nullptr) {
+            *status = MemoryAllocationError;
+        } else {
+            std::memcpy(copy, source->context, static_cast<std::size_t>(length) + 1);
+            destination->context = copy;
+            destination->providerProperties |= ProviderOwnsText;
+        }
+    }
+    return destination;
+}
+
+void APS5_VABI Utf8Close(UText* text) {
+    if ((text->providerProperties & ProviderOwnsText) != 0) {
+        ReleaseText(const_cast<void*>(text->context));
+        text->context = nullptr;
+    }
+}
+
+const UTextFuncs Utf8Functions = {
+    sizeof(UTextFuncs),
+    0,
+    0,
+    0,
+    Utf8Clone,
+    Utf8Length,
+    Utf8Access,
+    Utf8Extract,
+    nullptr,
+    nullptr,
+    Utf8MapOffsetToNative,
+    Utf8MapNativeIndexToUTF16,
+    Utf8Close,
+    nullptr,
+    nullptr,
+    nullptr,
+};
+
 void Access(UText* text, std::int64_t index, std::int8_t forward, std::int8_t* result) {
     *result = text->pFuncs->access(text, index, forward);
 }
@@ -361,6 +745,29 @@ UText* APS5_VABI utext_openUChars_nid_postfix(UText* text, const char16_t* sourc
         text->chunkOffset = 0;
         text->nativeIndexingLimit = text->chunkLength;
     }
+    return text;
+}
+
+UText* APS5_VABI utext_openUTF8_nid_postfix(UText* text, const char* source, std::int64_t length, std::int32_t* status) {
+    if (status == nullptr) GuestFault_nid_no_patch(__func__);
+    if (*status > 0) return nullptr;
+    if (source == nullptr && length == 0) source = EmptyBytes;
+    if (source == nullptr || length < -1 || length > INT32_MAX) {
+        *status = Icu::IllegalArgument;
+        return nullptr;
+    }
+    text = utext_setup_nid_postfix(text, static_cast<std::int32_t>(sizeof(Utf8Buffer) * 2), status);
+    if (Failed(status)) return text;
+    text->pFuncs = &Utf8Functions;
+    text->context = source;
+    text->b = static_cast<std::int32_t>(length);
+    text->c = static_cast<std::int32_t>(length);
+    if (text->c < 0) {
+        text->c = 0;
+        text->providerProperties |= ProviderLengthIsExpensive;
+    }
+    text->p = text->pExtra;
+    text->q = reinterpret_cast<char*>(text->pExtra) + sizeof(Utf8Buffer);
     return text;
 }
 

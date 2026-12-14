@@ -1653,6 +1653,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_utext PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+    add_test_executable(guest_icu_utext_utf8_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UTextUtf8.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/UTextUtf8Host.cpp)
+    target_include_directories(guest_icu_utext_utf8_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_utext_utf8_tests PRIVATE libSceIcu libc libkernel icu_common)
+    configure_windows_unwind(guest_icu_utext_utf8_tests)
+    add_test(NAME guest_icu_utext_utf8 COMMAND guest_icu_utext_utf8_tests)
+    set_tests_properties(guest_icu_utext_utf8 PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_icu_utext_utf8 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
     add_test_executable(guest_icu_converter_ccsid_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ConverterCcsid.cpp)
     target_include_directories(guest_icu_converter_ccsid_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_converter_ccsid_tests PRIVATE libSceIcu libc libkernel)
