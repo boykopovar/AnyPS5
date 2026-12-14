@@ -52,7 +52,6 @@ int APS5_VABI _Cnd_init_nid_disambig1_nid_postfix(void** handle) {
 }
 
 
-
 int APS5_VABI _Cnd_signal_nid_disambig1_nid_postfix(void** handle) {
     return _Cnd_signal_nid_postfix(handle);
 }
@@ -88,7 +87,6 @@ short APS5_VABI _FExp_nid_disambig1_nid_postfix(float* value, float y, short off
 float APS5_VABI _FSinh_nid_disambig1_nid_postfix(float x, float y) {
     return _FSinh_nid_postfix(x, y);
 }
-
 
 
 const short* APS5_VABI _Getpctype_nid_disambig1_nid_postfix(void) {
@@ -214,7 +212,6 @@ void APS5_VABI _ZNSt13runtime_errorD2Ev_nid_disambig1_nid_postfix(LibcException:
 
 
 
-
 void APS5_VABI _ZNSt4_Pad7_LaunchEPP7pthread_nid_disambig1_nid_postfix(GuestPad* pad, void** thread) {
     _ZNSt4_Pad7_LaunchEPP7pthread_nid_postfix(pad, thread);
 }
@@ -226,7 +223,6 @@ void APS5_VABI _ZNSt4_Pad8_ReleaseEv_nid_disambig1_nid_postfix(GuestPad* pad) {
 void APS5_VABI _ZNSt4_PadC2Ev_nid_disambig1_nid_postfix(GuestPad* pad) {
     _ZNSt4_PadC2Ev_nid_postfix(pad);
 }
-
 
 
 GuestLocale::Implementation* APS5_VABI _ZNSt6locale16_GetgloballocaleEv_nid_disambig1_nid_postfix(void) {
@@ -264,7 +260,6 @@ std::size_t APS5_VABI _ZNSt7collateIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_dis
 std::size_t APS5_VABI _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_disambig1_nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* a1) {
     return _ZNSt7num_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE7_GetcatEPPKNSt6locale5facetEPKS5__nid_postfix(facet, a1);
 }
-
 
 
 
@@ -320,7 +315,6 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_disambig1_nid_postfix(int code) {
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_disambig1_nid_postfix(const char* message) {
     _ZSt14_Xout_of_rangePKc_nid_postfix(message);
 }
-
 
 
 
@@ -561,10 +555,6 @@ float APS5_VABI cbrtf_nid_disambig1_nid_postfix(float x) {
     return cbrtf_nid_postfix(x);
 }
 
-int64_t APS5_VABI clock_nid_disambig1_nid_postfix(void) {
-    return clock_nid_postfix();
-}
-
 
 
 double APS5_VABI cos_nid_disambig1_nid_postfix(double x) {
@@ -620,7 +610,6 @@ int APS5_VABI fclose_nid_disambig1_nid_postfix(FileStream* stream) {
 }
 
 
-
 int APS5_VABI feof_nid_disambig1_nid_postfix(FileStream* stream) {
     return feof_nid_postfix(stream);
 }
@@ -658,7 +647,6 @@ int APS5_VABI fopen_s_nid_disambig1_nid_postfix(FileStream** result, const char*
 }
 
 
-
 int APS5_VABI fprintf_nid_disambig1_nid_postfix(FileStream* stream, const char* format, ...) {
     APS5_VA_BEGIN(format);
     const int result = vfprintf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
@@ -669,7 +657,6 @@ int APS5_VABI fprintf_nid_disambig1_nid_postfix(FileStream* stream, const char* 
 int APS5_VABI fputc_nid_disambig1_nid_postfix(int value, FileStream* stream) {
     return fputc_nid_postfix(value, stream);
 }
-
 
 
 size_t APS5_VABI fread_nid_disambig1_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
@@ -881,8 +868,6 @@ float APS5_VABI nextafterf_nid_disambig1_nid_postfix(float x, float y) {
 
 
 
-
-
 void APS5_VABI perror_nid_disambig1_nid_postfix(const char* prefix) {
     perror_nid_postfix(prefix);
 }
@@ -1065,7 +1050,6 @@ int APS5_VABI sprintf_s_nid_disambig1_nid_postfix(char* buffer, size_t size, con
     APS5_VA_END();
     return result;
 }
-
 
 
 void APS5_VABI srand_nid_disambig1_nid_postfix(unsigned int seed) {
@@ -1388,7 +1372,6 @@ void APS5_VABI _Unwind_Resume_nid_disambig1_nid_postfix(_Unwind_Exception* a0) {
 GuestTm* APS5_VABI localtime_s_nid_disambig1_nid_postfix(const int64_t* timer, GuestTm* result) {
     return localtime_s_nid_postfix(timer, result);
 }
-
 
 
 void* APS5_VABI __dynamic_cast_nid_disambig1_nid_postfix(const void* source, const __cxxabiv1::__class_type_info* sourceType, const __cxxabiv1::__class_type_info* destinationType, std::ptrdiff_t a3) {

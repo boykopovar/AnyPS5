@@ -143,7 +143,6 @@ int APS5_VABI bcmp_nid_disambig1_nid_postfix(const void* s1, const void* s2, siz
 void* APS5_VABI calloc_nid_disambig1_nid_postfix(size_t count, size_t size);
 double APS5_VABI cbrt_nid_disambig1_nid_postfix(double x);
 float APS5_VABI cbrtf_nid_disambig1_nid_postfix(float x);
-int64_t APS5_VABI clock_nid_disambig1_nid_postfix(void);
 double APS5_VABI cos_nid_disambig1_nid_postfix(double x);
 float APS5_VABI cosf_nid_disambig1_nid_postfix(float x);
 double APS5_VABI cosh_nid_disambig1_nid_postfix(double x);

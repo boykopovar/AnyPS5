@@ -195,7 +195,6 @@ int main(int argc, char** argv) {
         {"calloc", "_nid_disambig1"},
         {"cbrt", "_nid_disambig1"},
         {"cbrtf", "_nid_disambig1"},
-        {"clock", "_nid_disambig1"},
         {"cos", "_nid_disambig1"},
         {"cosf", "_nid_disambig1"},
         {"cosh", "_nid_disambig1"},
