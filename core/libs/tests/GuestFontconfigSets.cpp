@@ -112,8 +112,8 @@ template <typename Fn> static void ExpectThrowsPreservingErrno(Fn&& fn, int line
     bool threw = false;
     try {
         fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw && errno == 71, line);
 }
@@ -128,6 +128,14 @@ void CheckGuestPointerSafety() {
     auto* unmappedSet = reinterpret_cast<FcFontSet*>(std::uintptr_t{0x10});
     EXPECT_REJECTED(FcFontSetAdd(unmappedSet, pattern));
     EXPECT_REJECTED(FcFontSetDestroy(unmappedSet));
+    EXPECT_REJECTED(FcObjectSetDestroy(reinterpret_cast<FcObjectSet*>(std::uintptr_t{0x10})));
+    FcObjectSet* objectsWithUnmappedArray = FcObjectSetBuild("family", nullptr);
+    assert(objectsWithUnmappedArray);
+    const char** const objectArray = objectsWithUnmappedArray->objects;
+    objectsWithUnmappedArray->objects = reinterpret_cast<const char**>(std::uintptr_t{0x10});
+    EXPECT_REJECTED(FcObjectSetDestroy(objectsWithUnmappedArray));
+    objectsWithUnmappedArray->objects = objectArray;
+    FcObjectSetDestroy(objectsWithUnmappedArray);
     EXPECT_REJECTED(FcObjectSetDestroy(reinterpret_cast<FcObjectSet*>(std::uintptr_t{0x10})));
     assert(destroyed == duplicatesBefore);
 

@@ -495,6 +495,8 @@ public:
     void SyncThrough(std::uint64_t address, std::size_t bytes, bool waitUnlocked = false);
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
+    std::exception_ptr ReapForSubmission();
+    void RequestStorageReclaim() { storageReclaimRequested = true; }
     std::uint64_t Submissions() const { return submissions; }
     std::uint64_t TimingPoolsCreated() const { return timingPoolsCreated; }
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
@@ -1217,6 +1219,7 @@ private:
     std::uint64_t holdKeptSerial = 0;
     std::deque<std::unique_ptr<Batch>> inFlight;
     std::exception_ptr validationFailure;
+    bool storageReclaimRequested = false;
     // Batches popped from inFlight whose completions have not run yet: their writes stay in the
     // snapshot (a rebuild from inside a completion must not drop them) until finish returns.
     std::vector<const Batch*> finishing;
