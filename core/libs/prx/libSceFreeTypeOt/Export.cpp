@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include "SceTypes.hpp"
 #include "prx/libSceFreeTypeOt/include/Calc.hpp"
@@ -19,16 +20,19 @@ std::uint64_t Magnitude(std::int64_t value) {
     return value < 0 ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
 }
 
+[[noreturn]] void SignedOverflow(const char* function) {
+    throw std::runtime_error(std::string(function) + ": signed 64-bit overflow, undefined in FreeType 2.4.11, is not implemented");
+}
+
 std::int64_t CheckedMulDiv(std::int64_t a, std::int64_t b, std::int64_t c, bool rounded, const char* function) {
-    const std::uint64_t x = Magnitude(a);
-    const std::uint64_t y = Magnitude(b);
+    constexpr std::int64_t Min = std::numeric_limits<std::int64_t>::min();
+    if (a == Min || b == Min || c == Min) SignedOverflow(function);
     const std::uint64_t z = Magnitude(c);
-    if (x > 0x7FFFFFFF || y > 0x7FFFFFFF || z > 0x7FFFFFFF || (z == 0 && (x == 0 || y == 0))) {
-        NotImplemented_nid_no_patch(function);
-    }
-    const std::uint64_t quotient = z == 0 ? 0x7FFFFFFF : (x * y + (rounded ? z >> 1 : 0)) / z;
-    if (quotient > 0xFFFFFFFF) {
-        NotImplemented_nid_no_patch(function);
+    std::uint64_t quotient = 0x7FFFFFFF;
+    if (z != 0) {
+        const unsigned __int128 dividend = static_cast<unsigned __int128>(Magnitude(a)) * Magnitude(b) + (rounded ? z >> 1 : 0);
+        if (dividend > static_cast<unsigned __int128>(std::numeric_limits<std::int64_t>::max())) SignedOverflow(function);
+        quotient = static_cast<std::uint64_t>(dividend / z);
     }
     const auto result = static_cast<std::int64_t>(quotient);
     return ((a < 0) != (b < 0)) != (c < 0) ? -result : result;
@@ -36,7 +40,7 @@ std::int64_t CheckedMulDiv(std::int64_t a, std::int64_t b, std::int64_t c, bool 
 
 std::int64_t ScaledDivisor(std::int64_t scaling, const char* function) {
     if (scaling > std::numeric_limits<std::int64_t>::max() / 0x10000 || scaling < std::numeric_limits<std::int64_t>::min() / 0x10000) {
-        NotImplemented_nid_no_patch(function);
+        SignedOverflow(function);
     }
     return scaling * 0x10000;
 }
@@ -308,12 +312,12 @@ void APS5_VABI FT_Vector_Transform_Scaled_nid_postfix(FreeType::GuestVector* vec
     std::uint64_t jumpBuffer[12];
     const auto address = reinterpret_cast<std::uintptr_t>(validator);
     if (!validator || address > std::numeric_limits<std::uintptr_t>::max() - (JumpBufferOffset + sizeof(jumpBuffer) - 1))
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 
     const auto* guestBuffer = reinterpret_cast<const void*>(address + JumpBufferOffset);
     auto* guestError = reinterpret_cast<void*>(address + ErrorOffset);
-    if (!GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer)) ||
-        !GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(guestError, &error, sizeof(error)) ||
+        !GuestCopyIn_nid_no_patch(jumpBuffer, guestBuffer, sizeof(jumpBuffer))) GuestFault_nid_no_patch(__func__);
     longjmp_nid_postfix(jumpBuffer, 1);
 }
 
@@ -392,7 +396,7 @@ void APS5_VABI ft_validator_init_nid_postfix(void* validator, const std::uint8_t
     };
     static_assert(sizeof(Fields) == 24 && offsetof(Fields, level) == 16 && offsetof(Fields, error) == 20);
     const Fields fields{base, limit, level, 0};
-    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) NotImplemented_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(validator, &fields, sizeof(fields))) GuestFault_nid_no_patch(__func__);
 }
 
 }

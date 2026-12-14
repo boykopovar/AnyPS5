@@ -16,11 +16,13 @@ int APS5_VABI sceOpusMultistreamDecDecode(void* state, const void* data, std::ui
 int APS5_VABI sceOpusMultistreamDecDecodeFloat(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity);
 int APS5_VABI sceOpusMultistreamDecDecodeWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority);
 int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriority(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority);
-int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority);
-int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority);
+int APS5_VABI sceOpusMultistreamDecDecodeWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
+                                                               std::uint32_t timeout, std::uint32_t* result);
+int APS5_VABI sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity, std::int32_t priority,
+                                                                    std::uint32_t timeout, std::uint32_t* result);
 int APS5_VABI sceOpusMultistreamDecDestroy(void* state);
 int APS5_VABI sceOpusMultistreamDecCancel(void* state);
-int APS5_VABI sceOpusMultistreamDecCtl(void* state);
+int APS5_VABI sceOpusMultistreamDecCtl(void* state, int request, ...);
 int APS5_VABI sceOpusMultistreamDecGetAjmContext(const void* state, std::uint32_t* ajmContext);
 
 }

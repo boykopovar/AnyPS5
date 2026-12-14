@@ -234,8 +234,11 @@ static int CheckNoPlayGoFile(const std::filesystem::path& root) {
     Require(scePlayGoGetLocus(handle, onlyDeclared, 2, loci) == 0 && loci[0] == 3 && loci[1] == 3);
     std::uint32_t chunkCount = 0;
     errno = 71;
-    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1);
+    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1000);
     Require(errno == 71);
+    std::vector<std::uint16_t> installed(chunkCount, 0xFFFF);
+    Require(scePlayGoGetInstallChunkId(handle, installed.data(), chunkCount, &chunkCount) == 0 && chunkCount == installed.size());
+    for (std::size_t index = 0; index < installed.size(); ++index) Require(installed[index] == index);
     errno = 71;
     Require(scePlayGoGetChunkId(handle, nullptr, 0, reinterpret_cast<std::uint32_t*>(0x10)) == badPointer);
     Require(errno == 71);
@@ -451,25 +454,23 @@ static int CheckPackageChunkTableExplicit(const std::filesystem::path& root) {
 
 static int CheckScenarioWithoutChunkTableExplicit(const std::filesystem::path& root) {
     constexpr int badChunkId = static_cast<int>(0x80B2000C);
-    SetUnlistedChunks("0,1");
+    SetUnlistedChunks("1,1000");
     std::filesystem::current_path(root);
     PlayGoInitParams init{};
     int handle = 0;
     Require(scePlayGoInitialize(&init) == 0);
     Require(scePlayGoOpen(&handle, nullptr) == 0);
-    const std::uint16_t listed[2] = {0, 999};
-    std::int8_t loci[2] = {0, 0};
-    Require(scePlayGoGetLocus(handle, listed, 2, loci) == 0 && loci[0] == 3 && loci[1] == 3);
+    const std::uint16_t listed[3] = {0, 1, 1000};
+    std::int8_t loci[3] = {};
+    Require(scePlayGoGetLocus(handle, listed, 3, loci) == 0 && loci[0] == 3 && loci[1] == 3 && loci[2] == 3);
     std::uint32_t chunkCount = 0;
-    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1000);
-    const std::uint16_t unlisted = 1000;
-    bool threw = false;
-    try {
-        scePlayGoGetLocus(handle, &unlisted, 1, loci);
-    } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find("APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent") != std::string_view::npos;
+    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 3);
+    std::uint16_t ids[3] = {};
+    Require(scePlayGoGetChunkId(handle, ids, 3, &chunkCount) == 0 && chunkCount == 3);
+    for (std::size_t i = 0; i < 3; ++i) Require(ids[i] == listed[i]);
+    for (const std::uint16_t unlisted : {999, 1001}) {
+        Require(scePlayGoGetLocus(handle, &unlisted, 1, loci) == badChunkId);
     }
-    Require(threw);
     Require(scePlayGoClose(handle) == 0);
     return 0;
 }

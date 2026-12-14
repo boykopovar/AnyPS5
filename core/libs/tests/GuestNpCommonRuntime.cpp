@@ -521,7 +521,7 @@ PanicChildResult RunSemaphorePanicChild(const char* program, const char* mode, c
     const pid_t child = ::fork();
     Require(child >= 0, "the panic child forks");
     if (child == 0) {
-        const rlimit core {0, 0};
+        const rlimit core {1, 1};
         setrlimit(RLIMIT_CORE, &core);
         ::execl(std::filesystem::absolute(program).c_str(), program, mode, marker.c_str(), static_cast<char*>(nullptr));
         ::_exit(127);
@@ -963,6 +963,49 @@ void TestRingBufBounds() {
     Require(refused && expanding.ringBuf.bufSize == 4 && expanding.ringBuf.buf == original,
         "an expansion whose new size overflows is refused before the storage is reallocated");
     _ZN3sce2np13RingBufMemory7DestroyEv(&expanding);
+    NpRingBuf wrapping {};
+    _ZN3sce2np7RingBufC1Ev(&wrapping);
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 3), 8);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && wrapping.buf == nullptr && wrapping.bufSize == 0,
+        "storage whose end wraps the address space is refused and not recorded");
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&wrapping, reinterpret_cast<std::uint8_t*>(UINTPTR_MAX - 8), 8) == 0
+            && _ZNK3sce2np7RingBuf11GetFreeSizeEv(&wrapping) == 8,
+        "storage that ends at the last address is accepted");
+    _ZN3sce2np7RingBuf7DestroyEv(&wrapping);
+
+    std::uint8_t ringStorage[8] = {};
+    const auto offsetOf = [&](std::uintptr_t offset) {
+        return reinterpret_cast<std::uint8_t*>(reinterpret_cast<std::uintptr_t>(ringStorage) + offset);
+    };
+    NpRingBuf corrupted {};
+    _ZN3sce2np7RingBufC1Ev(&corrupted);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&corrupted, ringStorage, sizeof(ringStorage)) == 0,
+        "a ring buffer takes storage for the pointer checks");
+    corrupted.writePointer = offsetOf(9);
+    std::size_t corruptedBlock = 77;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.writePointer == offsetOf(9),
+        "a write pointer past the storage is refused before a block is handed out");
+    corrupted.readPointer = offsetOf(9);
+    corrupted.writePointer = ringStorage;
+    refused = false;
+    try {
+        _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&corrupted, &corruptedBlock);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    Require(refused && corruptedBlock == 77 && corrupted.readPointer == offsetOf(9) && corrupted.writePointer == ringStorage,
+        "a write block that would pass the storage is refused before a block is handed out");
     sceNpMemoryHeapDestroy(&memoryHeap);
 }
 
@@ -1841,6 +1884,18 @@ void TestJid() {
         "a refused jid is cleared");
     Require(sceNpUtilParseJid(&jid, nullptr, buffer, sizeof(buffer), &length) == NpUtilInvalid, "parsing needs text");
     Require(sceNpUtilParseJid(&jid, "a@b", nullptr, 0, nullptr) == NpUtilInvalid, "parsing needs a buffer or a length");
+    errno = 71;
+    Require(sceNpUtilParseJid(&jid, reinterpret_cast<const char*>(0x10), buffer, sizeof(buffer), &length) == NpUtilInvalid && errno == 71,
+        "unreadable jid text is refused and errno is kept");
+    Require(sceNpUtilParseJid(reinterpret_cast<NpJid*>(0x10), "a@b", buffer, sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", reinterpret_cast<char*>(0x10), sizeof(buffer), &length) == NpUtilInvalid
+            && sceNpUtilParseJid(&jid, "a@b", buffer, sizeof(buffer), reinterpret_cast<std::size_t*>(0x10)) == NpUtilInvalid && errno == 71,
+        "an unwritable jid, buffer or length is refused");
+    alignas(4096) static char pages[8192];
+    std::memcpy(pages + 4090, "user@dom/res", 13);
+    Require(sceNpUtilParseJid(&jid, pages + 4090, buffer, sizeof(buffer), &length) == 0 && Equals(jid.user, "user") && Equals(jid.domain, "dom")
+            && Equals(jid.resource, "res") && length == 13,
+        "jid text across a page boundary is read whole");
 
     NpIdFull npId{};
     std::memset(&npId, 0xCC, sizeof(npId));
@@ -2034,6 +2089,40 @@ private:
     std::size_t guard = 0;
 };
 
+template <class Call>
+bool FaultsLikeTheConsole(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void RequireAtomicFaults(std::int32_t* counter, const char* what) {
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicInc32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicDec32(counter); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 0, 1); }), what);
+    Require(FaultsLikeTheConsole([&] { sceNpAtomicCas32(counter, 7, 1); }), what);
+}
+
+void TestAtomicGuestPointers() {
+    RequireAtomicFaults(nullptr, "a null counter faults like the console");
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10}), "an unmapped counter faults like the console");
+
+    GuardedPage noAccess;
+    RequireAtomicFaults(reinterpret_cast<std::int32_t*>(noAccess.End()), "a counter on a no-access page faults like the console");
+
+    GuardedPage readOnly;
+    readOnly.ReadOnly();
+    auto* locked = reinterpret_cast<std::int32_t*>(readOnly.End() - sizeof(std::int32_t));
+    RequireAtomicFaults(locked, "a counter on a read-only page faults like the console, also for a compare-and-swap that would not store");
+    Require(*locked == 0, "a read-only counter is left unchanged");
+
+    std::int32_t value = 5;
+    Require(sceNpAtomicInc32(&value) == 5 && value == 6, "a writable counter is still incremented");
+}
+
 void TestUtilGuestPointers() {
     constexpr int NullArgument = static_cast<int>(0x80550003);
     const auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
@@ -2085,6 +2174,53 @@ void TestUtilGuestPointers() {
     readOnly.ReadOnly();
     Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(readOnly.End() - sizeof(std::uint32_t))) == NpUtilInvalid && errno == 71,
         "a read-only encode size is refused and keeps errno");
+
+    alignas(std::size_t) char overlapPrefix[32]{};
+    Require(sceNpUtilJsonUnescape(overlapPrefix, sizeof(overlapPrefix), "0123456789", 10,
+                reinterpret_cast<std::size_t*>(overlapPrefix)) == 0,
+        "overlapping length at output start succeeds");
+    std::size_t observedPrefixLen = 0;
+    std::memcpy(&observedPrefixLen, overlapPrefix, sizeof(observedPrefixLen));
+    Require(observedPrefixLen == 11 && overlapPrefix[8] == '8' && overlapPrefix[9] == '9' && overlapPrefix[10] == '\0',
+        "overlapping length at output start preserves byte then length then terminator order");
+
+    const std::string longPlain(264, 'a');
+    alignas(std::size_t) char overlapTail[280]{};
+    std::memset(overlapTail, 0x5A, sizeof(overlapTail));
+    Require(sceNpUtilJsonUnescape(overlapTail, sizeof(overlapTail), longPlain.data(), longPlain.size(),
+                reinterpret_cast<std::size_t*>(overlapTail + 264)) == 0,
+        "overlapping length at terminator boundary succeeds");
+    Require(std::memcmp(overlapTail, longPlain.data(), 264) == 0 && overlapTail[264] == '\0' &&
+                static_cast<unsigned char>(overlapTail[265]) == 0x01,
+        "terminator overwrites low byte of overlapping reported length after length publication");
+
+    char* const termGuardDst = page.End() - 3;
+    std::memset(termGuardDst, 'X', 3);
+    length = 0;
+    Require(sceNpUtilJsonUnescape(termGuardDst, 8, "abc", 3, &length) == NpUtilInvalid &&
+                std::memcmp(termGuardDst, "abc", 3) == 0 && length == 4,
+        "protected terminator still publishes decoded bytes and reported length");
+
+    char lenGuardBuf[8]{};
+    std::memset(lenGuardBuf, 0x5A, sizeof(lenGuardBuf));
+    Require(sceNpUtilJsonUnescape(lenGuardBuf, sizeof(lenGuardBuf), "abc", 3,
+                reinterpret_cast<std::size_t*>(page.End())) == NpUtilInvalid &&
+                std::memcmp(lenGuardBuf, "abc", 3) == 0 && static_cast<unsigned char>(lenGuardBuf[3]) == 0x5A,
+        "protected length publishes decoded bytes without writing terminator");
+
+    char* const bodyGuardDst = page.End() - 2;
+    std::memset(bodyGuardDst, 'X', 2);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(bodyGuardDst, 10, "abcd", 4, &length) == NpUtilInvalid &&
+                std::memcmp(bodyGuardDst, "ab", 2) == 0 && length == 99,
+        "protected body boundary publishes writable prefix without updating length");
+
+    char* const smallGuardDst = page.End() - 3;
+    std::memset(smallGuardDst, 'X', 3);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(smallGuardDst, 3, "abc", 3, &length) == NpUtilBufferTooSmall &&
+                std::memcmp(smallGuardDst, "abc", 3) == 0 && length == 99,
+        "exact non-terminated capacity near guard page reports buffer too small and leaves length untouched");
 }
 
 void TestGuestHexPointers() {
@@ -2765,6 +2901,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     TestAtomics();
+    TestAtomicGuestPointers();
     TestSemaphoresAndFlags();
     TestEventFlagClearAndCancel();
     TestSharedEventFlags();

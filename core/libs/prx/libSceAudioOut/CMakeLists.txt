@@ -237,11 +237,10 @@ if(BUILD_TESTING)
     configure_windows_unwind(audio_out_ex_tests)
     add_test(NAME audio_out_ex COMMAND audio_out_ex_tests)
     add_test(NAME audio_out_ex_foreign_shutdown COMMAND audio_out_ex_tests --foreign-shutdown)
-    set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES TIMEOUT 10)
+    add_test(NAME audio_out_ex_late_shutdown COMMAND audio_out_ex_tests --late-shutdown)
+    set_tests_properties(audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES TIMEOUT 10)
     if(WIN32)
-        set_tests_properties(audio_out_ex PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
-        set_tests_properties(audio_out_ex_foreign_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(audio_out_ex audio_out_ex_foreign_shutdown audio_out_ex_late_shutdown PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
@@ -464,6 +463,16 @@ if(BUILD_TESTING)
     add_test(NAME guest_audio_out2_latency_attributes_bounds COMMAND guest_audio_out2_latency_attributes_bounds_tests)
     if(WIN32)
         set_tests_properties(guest_audio_out2_latency_attributes_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+
+    add_test_executable(guest_audio_out2_volume_format_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioOut2VolumeFormatBounds.cpp)
+    target_include_directories(guest_audio_out2_volume_format_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_audio_out2_volume_format_bounds_tests PRIVATE libSceAudioOut libc)
+    configure_windows_unwind(guest_audio_out2_volume_format_bounds_tests)
+    add_test(NAME guest_audio_out2_volume_format_bounds COMMAND guest_audio_out2_volume_format_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_audio_out2_volume_format_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
