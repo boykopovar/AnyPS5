@@ -31,6 +31,7 @@
 #include "SpirvBackend/SpirvOutline.hpp"
 #include "SavedExecMaskLoop.hpp"
 #include "ShaderDiskCache.hpp"
+#include "ShaderCacheDirectory.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -42,6 +43,7 @@
 #include <limits>
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
+#include <filesystem>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -455,6 +457,134 @@ void verifySpecializedModuleRelease() {
     require(shared.spirv.data() == again.spirv.data(), "specialized module release: a second result of a live module copied its words");
 }
 
+void verifySpecializedModuleDisk() {
+    using namespace ShaderRecompiler;
+    require(ShaderDiskCache::Enabled(), "specialized module disk: the shader disk cache is off");
+    const std::array<std::uint32_t, 1> color{0x3f800000u};
+    const std::vector<std::uint32_t> code{0xbf800003u, 0x7e000200u, 0xf800180fu, 0u, 0xbf810000u};
+    auto pixel = FrontendRequest(code, color);
+    pixel.shader.stage = ShaderStage::Fragment;
+    pixel.context.compute.reset();
+    pixel.context.pixel = ShaderPixelStageInfo{};
+    pixel.context.pixel->wave32 = true;
+    pixel.context.pixel->targetOutputMode[0] = 9u;
+    pixel.context.waveSize = 32u;
+    pixel.useCache = true;
+    std::uint64_t specializationId = 0;
+    std::vector<std::uint32_t> words;
+    {
+        const auto first = Recompile(pixel);
+        require(first.specializationId != 0u, "specialized module disk: the pixel fixture was not specialized");
+        specializationId = first.specializationId;
+        words = first.spirv.Copy();
+    }
+    ShaderDiskCache::Flush();
+    const auto again = [&](const char* step) {
+        SharedSpirv::Weak released;
+        {
+            const auto result = Recompile(pixel);
+            require(result.specializationId == specializationId && std::ranges::equal(result.spirv.Words(), words), step);
+            released = result.spirv.Weaken();
+        }
+        require(released.Expired(), "specialized module disk: a module no result uses kept its words");
+        ShaderDiskCache::Flush();
+    };
+    constexpr std::string_view tag = "specialized-spirv";
+    const auto* tagBegin = reinterpret_cast<const std::byte*>(tag.data());
+    constexpr std::size_t headerBytes = 2u * sizeof(std::uint32_t) + 5u * sizeof(std::uint64_t);
+    constexpr std::size_t payloadBytesOffset = 2u * sizeof(std::uint32_t) + 2u * sizeof(std::uint64_t);
+    constexpr std::size_t payloadHashOffset = 2u * sizeof(std::uint32_t) + 4u * sizeof(std::uint64_t);
+    std::filesystem::path entry;
+    std::vector<std::byte> file;
+    for (const auto& item : std::filesystem::directory_iterator(ShaderDiskCache::EntryDirectory())) {
+        std::vector<std::byte> bytes;
+        if (!item.is_regular_file() || !ReadWholeFile(item.path(), bytes)) continue;
+        if (bytes.size() < headerBytes + tag.size() || !std::equal(tagBegin, tagBegin + tag.size(), bytes.begin() + headerBytes)) continue;
+        require(entry.empty(), "specialized module disk: the fixture stored more than one specialized module");
+        entry = item.path();
+        file = std::move(bytes);
+    }
+    require(!entry.empty(), "specialized module disk: the first build stored no specialized module with its key after the entry header");
+    std::uint64_t payloadBytes = 0;
+    std::memcpy(&payloadBytes, file.data() + payloadBytesOffset, sizeof(payloadBytes));
+    require(payloadBytes == words.size() * sizeof(std::uint32_t) && payloadBytes <= file.size() - headerBytes, "specialized module disk: the entry does not hold the module's words");
+    const auto payload = std::span(file).last(static_cast<std::size_t>(payloadBytes));
+    require(std::memcmp(payload.data(), words.data(), payload.size()) == 0, "specialized module disk: the entry holds other words than the first build");
+
+    auto before = SpecializedWordsTotals();
+    again("specialized module disk: a module loaded from the disk cache has other words or another specialization ID");
+    auto after = SpecializedWordsTotals();
+    require(after.reloaded == before.reloaded + 1 && after.reloadedBytes == before.reloadedBytes + words.size() * sizeof(std::uint32_t) && after.rebuilt == before.rebuilt, "specialized module disk: a module whose words were released was specialized again instead of loaded from the disk cache");
+
+    auto corrupt = file;
+    corrupt[corrupt.size() - 3u] ^= std::byte{0x40};
+    require(WriteFileAtomically(entry, corrupt), "specialized module disk: cannot damage the entry");
+    before = after;
+    again("specialized module disk: a module rebuilt past a corrupt entry has other words or another specialization ID");
+    after = SpecializedWordsTotals();
+    require(after.diskMisses == before.diskMisses + 1 && after.rebuilt == before.rebuilt + 1 && after.reloaded == before.reloaded, "specialized module disk: a corrupt entry was not counted as a miss and specialized again");
+    before = after;
+    again("specialized module disk: a module loaded from a rewritten entry has other words");
+    after = SpecializedWordsTotals();
+    require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past a corrupt entry did not rewrite it");
+
+    auto mismatched = file;
+    const auto mismatchedPayload = std::span(mismatched).last(payload.size());
+    mismatchedPayload.back() ^= std::byte{0x01};
+    const auto payloadHash = HashBytes(mismatchedPayload);
+    std::memcpy(mismatched.data() + payloadHashOffset, &payloadHash, sizeof(payloadHash));
+    require(WriteFileAtomically(entry, mismatched), "specialized module disk: cannot write the mismatched entry");
+    before = after;
+    again("specialized module disk: a module rebuilt past a mismatched entry has other words or another specialization ID");
+    after = SpecializedWordsTotals();
+    require(after.mismatches == before.mismatches + 1 && after.rebuilt == before.rebuilt + 1 && after.reloaded == before.reloaded, "specialized module disk: an entry with other words was used or not counted as a mismatch");
+    before = after;
+    again("specialized module disk: a module loaded from a rewritten entry has other words");
+    after = SpecializedWordsTotals();
+    require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past a mismatched entry did not rewrite it");
+
+    auto oversized = file;
+    oversized.insert(oversized.end(), sizeof(std::uint32_t), std::byte{0});
+    const std::uint64_t oversizedBytes = payloadBytes + sizeof(std::uint32_t);
+    std::memcpy(oversized.data() + payloadBytesOffset, &oversizedBytes, sizeof(oversizedBytes));
+    const auto oversizedHash = HashBytes(std::span(oversized).last(static_cast<std::size_t>(oversizedBytes)));
+    std::memcpy(oversized.data() + payloadHashOffset, &oversizedHash, sizeof(oversizedHash));
+    require(WriteFileAtomically(entry, oversized), "specialized module disk: cannot write the oversized entry");
+    before = after;
+    again("specialized module disk: a module rebuilt past an oversized entry has other words or another specialization ID");
+    after = SpecializedWordsTotals();
+    require(after.diskMisses == before.diskMisses + 1 && after.rebuilt == before.rebuilt + 1 && after.reloaded == before.reloaded, "specialized module disk: an entry one word longer than its module was not counted as a miss and specialized again");
+    before = after;
+    again("specialized module disk: a module loaded from a rewritten entry has other words");
+    after = SpecializedWordsTotals();
+    require(after.reloaded == before.reloaded + 1 && after.rebuilt == before.rebuilt, "specialized module disk: specializing past an oversized entry did not rewrite it");
+
+    const std::vector<std::byte> queuedKey{std::byte{0x71}, std::byte{0x75}, std::byte{0x65}, std::byte{0x75}, std::byte{0x65}};
+    const auto queued = [&](std::uint32_t round) {
+        auto key = queuedKey;
+        key.push_back(static_cast<std::byte>(round));
+        return std::pair{key, std::vector<std::uint32_t>{0x07230203u, 0x00010600u, round, 16u, 0u, 0x00020011u, 1u}};
+    };
+    ShaderDiskCache::HoldWrites(true);
+    bool answeredFromQueue = true;
+    for (std::uint32_t round = 0; round < 64u; ++round) {
+        const auto [key, queuedWords] = queued(round);
+        ShaderDiskCache::StoreSpecialized(key, queuedWords);
+        std::vector<std::uint32_t> loaded;
+        bool pending = false;
+        answeredFromQueue = answeredFromQueue && ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && pending && loaded == queuedWords;
+    }
+    ShaderDiskCache::HoldWrites(false);
+    require(answeredFromQueue, "specialized module disk: words stored for the disk and not yet written were not answered by the write queue");
+    ShaderDiskCache::Flush();
+    for (std::uint32_t round = 0; round < 64u; ++round) {
+        const auto [key, queuedWords] = queued(round);
+        std::vector<std::uint32_t> loaded;
+        bool pending = true;
+        require(ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && !pending && loaded == queuedWords, "specialized module disk: a written entry was not loaded from disk, or the write queue still answered for it");
+    }
+}
+
 void verifyLayerSpecializationRelease() {
     using namespace ShaderRecompiler;
     const std::array<std::uint32_t, 10> code{
@@ -600,6 +730,18 @@ bool compileResultMemoBuffer(std::uint32_t address, std::uint32_t stride) {
     bool hit = false;
     static_cast<void>(Recompile(request, *capture, &hit));
     return hit;
+}
+
+void verifyResultMemoTableSize() {
+    using namespace ShaderRecompiler;
+    const auto before = ResultMemoTableBytes();
+    require(!compileResultMemoPixel(7001u) && compileResultMemoPixel(7001u), "result memo table size: the memo did not keep a result");
+    const auto held = ResultMemoTableBytes() - before;
+    require(held != 0u && held <= 4096u, std::string("result memo table size: a shader source with one memoized result holds " + std::to_string(held) + " bytes of memo tables").c_str());
+    for (std::uint32_t value = 7002u; value < 7200u; ++value) static_cast<void>(compileResultMemoPixel(value));
+    for (std::uint32_t value = 7100u; value < 7200u; ++value) require(compileResultMemoPixel(value), "result memo table size: a growing table lost a recent result");
+    const auto grown = ResultMemoTableBytes() - before;
+    require(grown > held, std::string("result memo table size: table accounting did not increase after growth and rehashing: " + std::to_string(grown) + " bytes").c_str());
 }
 
 void verifyResultMemoWays() {
@@ -6767,6 +6909,34 @@ void verifyImageTableKeyBounds() {
     }
 }
 
+void verifyImageTableRegistrationResult() {
+    using namespace ShaderRecompiler;
+    static TableTexture texture;
+    alignas(4096) static TableGuest guest;
+    std::fill(guest.heap.begin(), guest.heap.end(), std::array<std::uint32_t, 8>{});
+    guest.heap[0] = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    FillTableSrt(guest, guest.heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const std::vector<std::uint32_t> loadCode{0xf4080100u, 0xfa000000u, 0x7e200500u, 0x8f108510u, 0xf42c0502u, 0x20000000u, 0xf0000f08u, 0x00050200u, 0xf800180fu, 0x05040302u, 0xbf810000u};
+    ShaderPixelStageInfo pixel{};
+    pixel.inputAddr = PixelInputBit(PixelInput::PerspectiveCenter);
+    pixel.hasPerspectiveCenterVgpr = true;
+    pixel.targetOutputMode[0] = 9u;
+    pixel.targetExportMapping.fill(0xe4u);
+    auto request = TableRequest(loadCode, userData);
+    request.shader.stage = ShaderStage::Fragment;
+    request.context.compute.reset();
+    request.context.pixel = pixel;
+    request.target.registrationModules = true;
+    const auto plan = GetResourcePlan(request);
+    require(plan->info.images.size() == 1u && plan->info.images[0].table != NoTable, "image table registration result: the pixel program does not read its T# through a table");
+    const auto handle = PrepareShader(request);
+    const auto registration = RegistrationResult(request, *handle);
+    require(registration != nullptr && !registration->spirv.empty(), "image table registration result: a pixel shader with an image table has no registration result");
+    const auto drawn = CompileTable(request);
+    require(drawn.result->spirv == registration->spirv, "image table registration result: the draw does not use the module built at registration");
+}
+
 void verifyImageTableRegistration() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -11911,6 +12081,32 @@ void verifyUnnormalizedSamplers() {
         const auto masks = sampleMasks(recompile(computed, userData(normalized), 0u, true).spirv.Words());
         require(!masks.empty() && std::ranges::all_of(masks, [](std::uint32_t mask) { return (mask & spv::ImageOperandsOffsetMask) != 0u; }), "unnormalized texel offsets: a normalized computed offset lost its Offset operand");
     }
+    const auto offsetOperands = [](std::span<const std::uint32_t> words) {
+        std::uint32_t accesses = 0u;
+        std::uint32_t offsets = 0u;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0 && count <= words.size() - cursor, "cube texel offsets: truncated SPIR-V instruction");
+            const auto op = words[cursor] & 0xffffu;
+            const std::size_t mask = op == spv::OpImageSampleExplicitLod ? 5u : op == spv::OpImageGather ? 6u : 0u;
+            if (mask != 0u) {
+                ++accesses;
+                if (count > mask && (words[cursor + mask] & (spv::ImageOperandsOffsetMask | spv::ImageOperandsConstOffsetMask)) != 0u) ++offsets;
+            }
+            cursor += count;
+        }
+        return std::pair{accesses, offsets};
+    };
+    const auto cubeSample = offsetProgram(0xf0dc0f18u, 0x100u, 0u);
+    const auto cube = recompile(cubeSample, imageData(normalized, TypeCube, Format8888UNorm, 5u));
+    const auto [cubeAccesses, cubeOffsets] = offsetOperands(cube.spirv.Words());
+    require(cubeAccesses != 0u && cubeOffsets == 0u, "cube texel offsets: a computed offset through a cube T# was not dropped without maintenance8");
+    expectFailure([&] { static_cast<void>(recompile(cubeSample, imageData(normalized, Type2DArray, Format8888UNorm, 5u))); }, "takes only images an unnormalized S# can sample or cube images", "cube texel offsets: a computed offset through a normalized S# and a 2D-array T# was accepted without maintenance8");
+    auto lineSampleGather = offsetProgram(0xf0dc0f00u, 0x100u, 0u);
+    lineSampleGather.insert(lineSampleGather.begin() + 8, {0xf15c0100u, 0x00400c01u, 0xe0700010u, 0x80030c00u});
+    for (const auto& sampler : {normalized, unnormalized}) {
+        expectFailure([&] { static_cast<void>(recompile(lineSampleGather, imageData(sampler, Type1D, Format8888UNorm, 0u))); }, "texel offset that is not a constant", "cube texel offsets: a computed offset through a 1D T#, whose S# also serves a gather, was accepted without maintenance8");
+    }
 
     const auto gradient = program(0xf0880f08u);
     const auto gradientAddress = nextAddress += 0x1000u;
@@ -15280,6 +15476,18 @@ void verifyTableKeep() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--specialized-module-disk") {
+#ifdef _WIN32
+            _putenv_s("APS5_KEEP_SPECIALIZED_MIB", "0");
+            _putenv_s("APS5_NO_SPECIALIZED_CACHE", "");
+#else
+            setenv("APS5_KEEP_SPECIALIZED_MIB", "0", 1);
+            unsetenv("APS5_NO_SPECIALIZED_CACHE");
+#endif
+            verifySpecializedModuleDisk();
+            std::cout << "A specialized module whose words were released is loaded from the shader disk cache, and specialized again past a corrupt or mismatched entry\n";
+            return 0;
+        }
 #ifdef _WIN32
         _putenv_s("ANYPS5_NO_SHADER_CACHE", "1");
 #else
@@ -15339,6 +15547,11 @@ int main(int argc, char** argv) {
             std::cout << "Empty image table resolutions preserve errors and survive their resolving threads\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-registration-result") {
+            verifyImageTableRegistrationResult();
+            std::cout << "A pixel shader with an image table has a registration result with the module its draw uses\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--shared-runtime-image-modes") {
             verifySharedRuntimeImageModes();
             std::cout << "ShaderInfos with identical images share one copy of each image's runtime modes\n";
@@ -15383,6 +15596,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-budget-masked") {
             verifyResultMemoBudgetMasked();
             std::cout << "The result memo budget counts and trims the masked table's entries\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--result-memo-table-size") {
+            verifyResultMemoTableSize();
+            std::cout << "A result memo table starts at one set and grows with the results it holds\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-ways") {

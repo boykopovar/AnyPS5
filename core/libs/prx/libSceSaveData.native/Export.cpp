@@ -1219,6 +1219,15 @@ static int deleteSave(const SaveDataDelete* del, std::string* traceDir) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (traceDir != nullptr) *traceDir = dirName;
+    if (localDel.title_id != nullptr) {
+        SceSaveDataTitleId localTitle{};
+        if (!readGuest(localDel.title_id, localTitle)) {
+            return SAVE_DATA_ERROR_PARAMETER;
+        }
+        if (std::strncmp(localTitle.data, GetAppTitleId_nid_postfix().value, sizeof(localTitle.data)) != 0) {
+            return SAVE_DATA_ERROR_NOT_FOUND;
+        }
+    }
     const std::string path = save_root() + "/" + dirName;
     std::lock_guard lock(g_slots_mutex);
     const int recovery = recover_publication_if_needed();

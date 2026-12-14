@@ -1752,6 +1752,22 @@ static int ExpiredConnectError(const Sock& socket) {
     return PeerConnected(socket) ? NET_EISCONN : NET_ECONNREFUSED;
 }
 
+static int GuestAddressError(const Sock& socket, const std::array<std::uint8_t, sizeof(sockaddr_storage)>& address,
+    std::uint32_t& length, bool mapped) {
+    const std::uint32_t expected = socket.family == NET_AF_INET ? 16 : 28;
+    if (length != expected) {
+        constexpr std::uint8_t prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        int ipv6Only = 1;
+        NativeLength size = sizeof(ipv6Only);
+        const bool longMapped = mapped && socket.family == NET_AF_INET6 && socket.type == NET_SOCK_DGRAM && length > expected &&
+            address[1] == NET_AF_INET6 && std::memcmp(address.data() + 8, prefix, sizeof(prefix)) == 0 &&
+            ::getsockopt(socket.native->value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&ipv6Only), &size) == 0 && ipv6Only == 0;
+        if (!longMapped) return NET_EINVAL;
+        length = expected;
+    }
+    return address[1] == socket.family ? 0 : NET_EAFNOSUPPORT;
+}
+
 int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) {
     Sock socket;
     {
@@ -1764,6 +1780,7 @@ int APS5_VABI sceNetBind_nid_postfix(int s, const void* addr, uint32_t addrlen) 
     if (socket.guestType == NET_SOCK_STREAM_P2P) NotImplemented_nid_no_patch(__func__);
     std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
+    if (const int error = GuestAddressError(socket, address, addrlen, true)) return fail(error);
     std::uint16_t vport = 0;
     if (socket.guestType == NET_SOCK_DGRAM_P2P) std::memcpy(&vport, address.data() + 8, sizeof(vport));
     sockaddr_storage native{};
@@ -1831,12 +1848,21 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     if (!listener.listening) return fail(NET_EINVAL);
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
+    bool readShut = false;
     const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
         peer_length = sizeof(peer);
-        return ::accept(listener.native->value,
+        const NativeSocket result = ::accept(listener.native->value,
             addr ? reinterpret_cast<sockaddr*>(&peer) : nullptr, addr ? &peer_length : nullptr);
+        if (result != INVALID_NATIVE_SOCKET || (listener.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) == 0) return result;
+#ifdef _WIN32
+        readShut = WSAGetLastError() == WSAEWOULDBLOCK;
+        if (readShut) WSASetLastError(WSAECONNABORTED);
+#else
+        readShut = errno == EINVAL || errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+        return result;
     }, false);
-    if (accepted == INVALID_NATIVE_SOCKET) return fail(native_error());
+    if (accepted == INVALID_NATIVE_SOCKET) return fail(readShut ? (listener.native->nonblock ? NET_EAGAIN : NET_ECONNABORTED) : native_error());
     std::shared_ptr<NativeSocketHandle> handle;
     try {
         handle = std::make_shared<NativeSocketHandle>(accepted, true);
@@ -1929,7 +1955,11 @@ static int disconnect_datagram(const Sock& socket) {
 #else
     sockaddr unspecified{};
     unspecified.sa_family = AF_UNSPEC;
-    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) return fail(native_error());
+    if (::connect(value, &unspecified, sizeof(unspecified)) != 0) {
+        const int error = native_error();
+        peer_length = sizeof(peer);
+        if (::getpeername(value, reinterpret_cast<sockaddr*>(&peer), &peer_length) == 0 || errno != ENOTCONN) return fail(error);
+    }
 #endif
     sockaddr_storage current{};
     NativeLength current_length = sizeof(current);
@@ -2069,8 +2099,10 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     if (const int error = ReadGuestAddress(addr, addrlen, address)) return fail(error);
     if (socket.type == NET_SOCK_DGRAM && address[1] == 0) {
         if (const int error = disconnect_datagram(socket)) return error;
-        return fail(NET_EAFNOSUPPORT);
+        return fail(GuestAddressError(socket, address, addrlen, true));
     }
+    if (socket.listening) return fail(NET_EOPNOTSUPP);
+    if (const int error = GuestAddressError(socket, address, addrlen, true)) return fail(error);
     sockaddr_storage native{};
     NativeLength native_length = 0;
     if (!guest_to_native_address(address.data(), addrlen, native, native_length)) return fail(NET_EINVAL);
@@ -2080,7 +2112,6 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
     LoopbackForUnspecifiedInet(native);
     if (socket.type == NET_SOCK_STREAM) RefuseClosedLoopbackAtOnce_nid_no_patch(socket.native->value, reinterpret_cast<const sockaddr*>(&native));
 #endif
-    if (socket.listening) return fail(NET_EOPNOTSUPP);
     if (socket.type == NET_SOCK_STREAM && MulticastAddress(native) && !PeerConnected(socket)) return fail(NET_EAFNOSUPPORT);
     if (native.ss_family != (socket.family == NET_AF_INET ? AF_INET : AF_INET6)) return fail(NET_EAFNOSUPPORT);
     if ((socket.type == NET_SOCK_STREAM || socket.type == NET_SOCK_DGRAM) && native_port(native) == 0) {
@@ -2482,9 +2513,13 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
 #endif
     } else {
         if (tolen > 255) return fail(NET_ENAMETOOLONG);
+        if (tolen < 2) return fail(NET_EINVAL);
         std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
         const auto address_length = std::min<std::uint32_t>(tolen, address.size());
         if (address_length && !GuestSocketReadGuest_nid_no_patch(address.data(), to, address_length)) return fail(NET_EFAULT);
+        std::uint32_t checked = tolen;
+        if (const int error = GuestAddressError(socket, address, checked, false))
+            return fail(socket.type == NET_SOCK_DGRAM && !GuestBufferReadable(buf, len) ? NET_EFAULT : error);
         sockaddr_storage destination{};
         NativeLength destination_length = 0;
         if (!guest_to_native_address(address.data(), address_length, destination, destination_length)) return fail(NET_EINVAL);
@@ -2656,6 +2691,14 @@ int APS5_VABI sceNetShutdown(int s, int how) {
         socket = it->second;
     }
     if (how < 0 || how > 2) return fail(NET_EINVAL);
+    sockaddr_storage peer{};
+    NativeLength peerLength = sizeof(peer);
+    const bool unconnected = socket.listening || (socket.type == NET_SOCK_DGRAM &&
+        ::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&peer), &peerLength) != 0);
+    unsigned flags = 0;
+    if (how != 1) flags |= KernelSocketPoll::ReceiveShut;
+    if (how != 0) flags |= KernelSocketPoll::SendShut;
+    const unsigned previous = socket.native->shutdownFlags.fetch_or(flags);
     if (::shutdown(socket.native->value, how) != 0) {
         const int error = native_error();
 #if defined(_WIN32) || defined(__APPLE__)
@@ -2669,17 +2712,16 @@ int APS5_VABI sceNetShutdown(int s, int how) {
             }
         }
 #endif
-        return fail(error);
+        if (!unconnected) {
+            socket.native->shutdownFlags.fetch_and(~(flags & ~previous));
+            return fail(error);
+        }
     }
-    unsigned flags = 0;
-    if (how != 1) flags |= KernelSocketPoll::ReceiveShut;
-    if (how != 0) flags |= KernelSocketPoll::SendShut;
-    socket.native->shutdownFlags.fetch_or(flags);
     if (how != 1) {
         std::lock_guard lk(g_mutex);
         g_cv.NotifyAll();
     }
-    return 0;
+    return unconnected ? fail(NET_ENOTCONN) : 0;
 }
 
 int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval, uint32_t optlen) {
