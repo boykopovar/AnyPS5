@@ -1,4 +1,5 @@
 // Derived from FreeType src/smooth/ftgrays.c (FreeType 2.4.12, commit cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9).
+// https://github.com/freetype/freetype/blob/cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9/src/smooth/ftgrays.c
 // Copyright 2000-2003, 2005-2013 by David Turner, Robert Wilhelm, and Werner Lemberg.
 // This file is part of the FreeType project, and may only be used, modified, and distributed
 // under the terms of the FreeType project license, LICENSE.TXT. By continuing to use, modify,
@@ -93,18 +94,12 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
 #define FT_ERROR( varformat )   FT_Message varformat
 #endif
 
-#define FT_Err_e                               \
-          ( FT_Throw( FT_ERR_CAT( ErrRaster, e ),   \
-                      __LINE__,                     \
-                      __FILE__ )                  | \
-            FT_ERR_CAT( ErrRaster, e )            )
 
 #else
 
 #define FT_TRACE5( x )  do { } while ( 0 )
 #define FT_TRACE7( x )  do { } while ( 0 )
 #define FT_ERROR( x )   do { } while ( 0 )
-#define FT_Err_e   FT_ERR_CAT( ErrRaster_, e )
 
 #endif
 

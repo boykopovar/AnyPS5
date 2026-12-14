@@ -1,4 +1,6 @@
 // Derived from FreeType src/smooth/ftsmooth.c and src/raster/ftrend1.c (FreeType 2.4.12, commit cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9).
+// https://github.com/freetype/freetype/blob/cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9/src/smooth/ftsmooth.c
+// https://github.com/freetype/freetype/blob/cecf93ef90c660a8b0b45e5adbbfb5ea443fb6b9/src/raster/ftrend1.c
 // Copyright 2000-2006, 2009-2013 by David Turner, Robert Wilhelm, and Werner Lemberg.
 // Copyright 1996-2003, 2005-2013 by David Turner, Robert Wilhelm, and Werner Lemberg.
 // This file is part of the FreeType project, and may only be used, modified, and distributed
