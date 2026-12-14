@@ -114,12 +114,15 @@ void GuestWritePad(std::uint8_t* destination, int length, const char* name) {
         GuestStore(destination, &Ip6OptPad1, 1, name);
         return;
     }
-    const std::uint8_t header[2] = {Ip6OptPadN, static_cast<std::uint8_t>(length - 2)};
-    GuestStore(destination, header, sizeof(header), name);
-    static constexpr std::uint8_t zeros[4096] = {};
-    for (int done = 0; done < length - 2;) {
-        const int count = std::min(length - 2 - done, static_cast<int>(sizeof(zeros)));
-        GuestStore(destination + 2 + done, zeros, static_cast<std::size_t>(count), name);
+    std::uint8_t block[4096];
+    for (int done = 0; done < length;) {
+        const int count = std::min(length - done, static_cast<int>(sizeof(block)));
+        std::memset(block, 0, static_cast<std::size_t>(count));
+        if (done == 0) {
+            block[0] = Ip6OptPadN;
+            block[1] = static_cast<std::uint8_t>(length - 2);
+        }
+        GuestStore(destination + done, block, static_cast<std::size_t>(count), name);
         done += count;
     }
 }
