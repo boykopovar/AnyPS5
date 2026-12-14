@@ -82,7 +82,7 @@ static void NarrowNullDestination() { strxfrm_nid_postfix(nullptr, "abc", 8); }
 
 template<class Character>
 static void Controls(const Character* abc, const Character* four) {
-    using Transform = std::size_t (*)(Character*, const Character*, std::size_t);
+    using Transform = std::size_t (APS5_VABI *)(Character*, const Character*, std::size_t);
     Transform transform = nullptr;
     if constexpr (sizeof(Character) == 1) transform = reinterpret_cast<Transform>(strxfrm_nid_postfix);
     else transform = reinterpret_cast<Transform>(wcsxfrm_nid_postfix);
