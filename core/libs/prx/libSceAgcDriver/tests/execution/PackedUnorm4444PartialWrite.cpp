@@ -687,6 +687,16 @@ std::size_t CountedKill(AgcDriver::VulkanDevice& device, Block& block, Block& de
     Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
     ExpectWords(device, block, layout, expected, mixed, std::string("a killing MAX blend between two full writes counted through ") + path);
 
+    const auto rejected = Fill(block, gpu ? 705u : 706u);
+    expected = rejected;
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(under), {0u, 0u, TriangleAt(1.0f), depth.Address(), false});
+    Require(Draw(device, maximal, 0xfu, Float32Export, Float32Program(larger, Kill::BeforeExport), {PositionInputs, LateKill}) == 0xffffu, "a MAX blend that kills under late tests did not merge the whole packed word");
+    const auto blendSurvivors = maximum(checker, Packed(larger));
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(over), {0u, 0u, TriangleAt(1.0f), depth.Address(), false});
+    intervals.push_back({"a full write at z 1.0 that every stored depth rejects, a MAX blend of the whole packed word without depth or stencil tests that kills a checkerboard, then another full write at z 1.0 that every stored depth rejects", 0u, blendSurvivors});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectWords(device, block, layout, expected, rejected, std::string("a killing MAX blend between two depth-rejected full writes counted through ") + path);
+
     constexpr std::uint64_t seed = 0xfffff000u;
     std::memcpy(block.data, uniform.data(), block.bytes);
     device.WaitIdle();
