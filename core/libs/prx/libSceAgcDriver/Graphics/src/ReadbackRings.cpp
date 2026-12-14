@@ -114,9 +114,7 @@ Decision AtLabel(std::uint64_t begin, std::uint64_t end, bool alreadyTrapped, st
         entry.streak = 0;
     }
     if (entry.promoted && entry.storesSinceProbe < probeEvery.load(std::memory_order_relaxed)) {
-        ++entry.storesSinceProbe;
         entry.armed = false;
-        eagerStores.fetch_add(1, std::memory_order_relaxed);
         return Decision::Store;
     }
     if (entry.promoted) {
@@ -140,18 +138,44 @@ void Hit(std::uint64_t begin, std::uint64_t end, std::uint64_t flip) {
         const bool inRow = consecutive(entry, flip);
         if (entry.probing) {
             entry.probing = false;
-            if (!inRow) {
-                demote(entry);
-                entry.streak = 1;
-            }
+            if (!inRow) demote(entry);
             continue;
         }
-        entry.streak = inRow ? entry.streak + 1 : 1;
+        entry.streak = inRow ? entry.streak + 1 : 0;
         if (entry.promoted || entry.streak < PromoteAfter) continue;
         entry.promoted = true;
         entry.storesSinceProbe = 0;
         promotions.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void Stored(std::uint64_t begin, std::uint64_t end) {
+    if (end <= begin || !Enabled()) return;
+    auto& table = Rings();
+    std::lock_guard lock(table.mutex);
+    auto* entry = find(table, begin, end);
+    if (entry == nullptr || !entry->promoted) return;
+    ++entry->storesSinceProbe;
+    eagerStores.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Rearm(std::uint64_t begin, std::uint64_t end, std::uint64_t flip) {
+    if (end <= begin || !Enabled()) return;
+    auto& table = Rings();
+    std::lock_guard lock(table.mutex);
+    if (auto* entry = find(table, begin, end)) {
+        entry->armed = true;
+        entry->probing = false;
+        entry->armedFlip = flip;
+    }
+}
+
+void StillTrapped(std::uint64_t begin, std::uint64_t end, std::uint64_t flip) {
+    if (end <= begin || !Enabled()) return;
+    auto& table = Rings();
+    std::lock_guard lock(table.mutex);
+    auto* entry = find(table, begin, end);
+    if (entry != nullptr && entry->armed && entry->probing && !consecutive(*entry, flip)) demote(*entry);
 }
 
 void Disarm(std::uint64_t begin, std::uint64_t end) {
@@ -161,6 +185,7 @@ void Disarm(std::uint64_t begin, std::uint64_t end) {
     if (auto* entry = find(table, begin, end)) {
         entry->armed = false;
         entry->probing = false;
+        entry->streak = 0;
     }
 }
 
