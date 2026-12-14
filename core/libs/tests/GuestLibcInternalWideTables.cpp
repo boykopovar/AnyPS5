@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <type_traits>
 
@@ -32,6 +33,16 @@ void Require(bool condition, const char* message) {
     std::abort();
 }
 
+template<typename Fn>
+void RequireThrowsInvalidArgument(Fn&& fn, const char* message) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, message);
+}
+
 using Lookup = std::uint64_t (APS5_VABI *)(const char*);
 static_assert(std::is_same_v<decltype(&wctype_nid_disambig1_nid_postfix), Lookup>);
 static_assert(std::is_same_v<decltype(&wctrans_nid_disambig1_nid_postfix), Lookup>);
@@ -39,15 +50,24 @@ static_assert(std::is_same_v<decltype(&iswctype_nid_disambig1_nid_postfix), int 
 static_assert(std::is_same_v<decltype(&towctrans_nid_disambig1_nid_postfix), std::uint32_t (APS5_VABI *)(std::uint32_t, std::uint64_t)>);
 
 void CheckPropertyLookup(Lookup lookup, const char* token, std::uint64_t descriptor, const char* unknown) {
-    Require(lookup(nullptr) == 0 && lookup(unknown) == 0, "null and unrecognized property names have no descriptor");
+    RequireThrowsInvalidArgument([&] { static_cast<void>(lookup(nullptr)); }, "null property name throws");
+    Require(lookup("") == 0 && lookup(unknown) == 0, "unrecognized property names have no descriptor");
 
     GuardedBuffer pages;
     const std::size_t bytes = std::strlen(token) + 1;
+    auto* tooLong = pages.At<char>(bytes + 1);
+    std::memcpy(tooLong, token, bytes - 1);
+    tooLong[bytes - 1] = '!';
+    tooLong[bytes] = '\0';
+    Require(lookup(tooLong) == 0, "over-length readable property names have no descriptor");
+
     auto* name = pages.At<char>(bytes);
     std::memcpy(name, token, bytes);
     Require(lookup(name) == descriptor, "the longest valid property is accepted at a page boundary");
     name[bytes - 1] = '!';
-    Require(lookup(name) == 0, "an unterminated property is rejected at a page boundary");
+    Require(lookup(name) == 0, "an unterminated property reaching the byte bound is rejected");
+    RequireThrowsInvalidArgument([&] { static_cast<void>(lookup(name + 1)); },
+                                 "an incomplete shorter suffix at page end throws");
 }
 
 template<std::size_t N>
@@ -111,12 +131,22 @@ void CheckClassification() {
         Require(descriptors[i] == i + 1, "wctype returns the enumerated class descriptor");
     }
     const auto alphaMask = wctype_nid_postfix("alpha");
-    Require(alphaMask != descriptors[1] && iswctype_nid_postfix('A', alphaMask) != 0 &&
-            iswctype_nid_disambig1_nid_postfix('A', alphaMask) == 0, "bundled libc uses a different class descriptor");
+    Require(alphaMask != descriptors[1] && alphaMask >= 13 && iswctype_nid_postfix('A', alphaMask) != 0,
+            "bundled libc uses a foreign out-of-range class mask");
+    RequireThrowsInvalidArgument([&] { static_cast<void>(iswctype_nid_disambig1_nid_postfix('A', alphaMask)); },
+                                 "foreign libc class mask throws");
     Require(wctype_nid_postfix("rune") != 0 && wctype_nid_disambig1_nid_postfix("rune") == 0,
             "the legacy table excludes FreeBSD-only properties");
-    Require(iswctype_nid_disambig1_nid_postfix('A', 0) == 0 && iswctype_nid_disambig1_nid_postfix('A', 13) == 0 &&
-            iswctype_nid_disambig1_nid_postfix('A', 0x100000002ull) == 0, "invalid descriptors do not classify letters");
+    Require(iswctype_nid_disambig1_nid_postfix('A', 0) == 0 &&
+            iswctype_nid_disambig1_nid_postfix(0x10000u, 0) == 0,
+            "zero descriptor does not classify characters");
+    RequireThrowsInvalidArgument([] { static_cast<void>(iswctype_nid_disambig1_nid_postfix('A', 13)); },
+                                 "first invalid nonzero classification descriptor throws");
+    RequireThrowsInvalidArgument([] { static_cast<void>(iswctype_nid_disambig1_nid_postfix('A', 0x100000002ull)); },
+                                 "huge classification descriptor throws");
+    RequireThrowsInvalidArgument([] {
+        static_cast<void>(iswctype_nid_disambig1_nid_postfix('A', std::numeric_limits<std::uint64_t>::max()));
+    }, "maximum classification descriptor throws");
 
     for (std::uint32_t c = 0; c <= 0xffff; ++c) {
         const bool upper = c >= 'A' && c <= 'Z';
@@ -154,8 +184,21 @@ void CheckTranslation() {
     const auto lowerDescriptor = wctrans_nid_disambig1_nid_postfix("tolower");
     const auto upperDescriptor = wctrans_nid_disambig1_nid_postfix("toupper");
     Require(lowerDescriptor == 1 && upperDescriptor == 2, "wctrans returns the measured case descriptors");
-    Require(towctrans_nid_disambig1_nid_postfix('a', 0) == 'a' && towctrans_nid_disambig1_nid_postfix('a', 3) == 'a' &&
-            towctrans_nid_disambig1_nid_postfix('a', 0x100000002ull) == 'a', "invalid descriptors do not translate letters");
+    Require(towctrans_nid_disambig1_nid_postfix('A', 0) == 'A' &&
+            towctrans_nid_disambig1_nid_postfix('a', 0) == 'a' &&
+            towctrans_nid_disambig1_nid_postfix(0x10041u, 0) == 0x10041u,
+            "zero descriptor leaves characters unchanged");
+    const auto foreignMask = wctype_nid_postfix("alpha");
+    Require(foreignMask >= 3, "bundled libc class mask is outside the translation table");
+    RequireThrowsInvalidArgument([&] { static_cast<void>(towctrans_nid_disambig1_nid_postfix('a', foreignMask)); },
+                                 "foreign libc mask throws in towctrans");
+    RequireThrowsInvalidArgument([] { static_cast<void>(towctrans_nid_disambig1_nid_postfix('a', 3)); },
+                                 "first invalid nonzero translation descriptor throws");
+    RequireThrowsInvalidArgument([] { static_cast<void>(towctrans_nid_disambig1_nid_postfix('a', 0x100000002ull)); },
+                                 "huge translation descriptor throws");
+    RequireThrowsInvalidArgument([] {
+        static_cast<void>(towctrans_nid_disambig1_nid_postfix('a', std::numeric_limits<std::uint64_t>::max()));
+    }, "maximum translation descriptor throws");
 
     for (std::uint32_t c = 0; c <= 0xffff; ++c) {
         const auto lower = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;

@@ -2,9 +2,14 @@
 #include "prx/libc/include/General.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <new>
+#include <stdexcept>
 #include <string>
 
 namespace {
+
+constexpr int GuestNameTooLong = 63;
+constexpr int GuestOutOfMemory = 12;
 
 struct TableEntry {
     const void* data;
@@ -49,7 +54,10 @@ constexpr TableEntry TranslationTable[] = {
 template<std::size_t N>
 std::uint64_t LookupDescriptor(const TableEntry (&table)[N], const char* property, std::size_t maxBytes) {
     std::string name;
-    if (CopyGuestString_nid_no_patch(property, maxBytes, name) != 0) return 0;
+    const int status = CopyGuestString_nid_no_patch(property, maxBytes, name);
+    if (status == GuestNameTooLong) return 0;
+    if (status == GuestOutOfMemory) throw std::bad_alloc();
+    if (status != 0) throw std::invalid_argument("unreadable wide property name");
     for (std::size_t index = 1; index + 1 < N; ++index) {
         if (name == static_cast<const char*>(table[index].data)) return static_cast<std::uint64_t>(index);
     }
@@ -58,7 +66,8 @@ std::uint64_t LookupDescriptor(const TableEntry (&table)[N], const char* propert
 
 template<std::size_t N>
 const std::uint16_t* FindRangeTriplet(const TableEntry (&table)[N], std::uint64_t descriptor, std::uint32_t character) {
-    if (descriptor == 0 || descriptor >= N - 1) return nullptr;
+    if (descriptor == 0) return nullptr;
+    if (descriptor >= N - 1) throw std::invalid_argument("out-of-range wide character descriptor");
     const auto* ranges = static_cast<const std::uint16_t*>(table[0].data);
     for (auto offset = table[descriptor].offset; offset < table[descriptor + 1].offset; offset += 3) {
         if (character >= static_cast<std::uint32_t>(ranges[offset]) &&
