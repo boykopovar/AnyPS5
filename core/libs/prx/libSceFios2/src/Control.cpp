@@ -111,6 +111,18 @@ std::string NormalizeOverlayPath(const std::string& path) {
     return normalized.empty() && absolute ? "/" : normalized;
 }
 
+std::string_view DirectorySyntax(std::string_view path) {
+    std::size_t keep = path.size();
+    while (keep != 0) {
+        const std::size_t slash = path.find_last_of('/', keep - 1);
+        if (slash == std::string_view::npos) break;
+        const std::string_view part = path.substr(slash + 1, keep - slash - 1);
+        if (!part.empty() && part != ".") break;
+        keep = slash;
+    }
+    return path.substr(keep);
+}
+
 std::shared_ptr<const std::vector<ResolvedOverlay>> OverlaySnapshot() {
     const std::lock_guard lock(g_overlaysMutex);
     if (g_overlaySnapshot) return g_overlaySnapshot;
@@ -201,7 +213,10 @@ void ClearIOFilters() {
 namespace Fios {
 std::string ResolveOverlay(const std::string& path, std::int32_t flag) {
     auto target = OverlayTarget(path, flag);
-    return target ? std::move(*target) : path;
+    if (!target) return path;
+    const std::string_view syntax = DirectorySyntax(path);
+    *target += !target->empty() && target->back() == '/' && !syntax.empty() ? syntax.substr(1) : syntax;
+    return std::move(*target);
 }
 }
 
@@ -397,14 +412,14 @@ bool APS5_VABI sceFiosIsValidHandle(SceFiosHandle handle) {
     return Fios::IsValidHandle(handle);
 }
 
-void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t) {
-    if (Fios::OpAttr(op) == nullptr || Fios::OpDone(op)) return;
+void APS5_VABI sceFiosOpRescheduleWithPriority(SceFiosOp op, const void*, std::int32_t priority) {
+    Fios::SetOpPriority(op, priority);
 }
 
 void APS5_VABI sceFiosOpReschedule(SceFiosOp op, const void* scheduler) {
-    const SceFiosOpAttr* attr = Fios::OpAttr(op);
-    if (attr == nullptr || Fios::OpDone(op)) return;
-    sceFiosOpRescheduleWithPriority(op, scheduler, attr->priority);
+    std::int32_t priority = 0;
+    if (!Fios::OpPriority(op, priority)) return;
+    sceFiosOpRescheduleWithPriority(op, scheduler, priority);
 }
 
 void APS5_VABI sceFiosCacheFlushSync() {}

@@ -16,6 +16,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <link.h>
 #endif
@@ -217,6 +219,35 @@ int main(int argc, char** argv) {
     Require(dlopen_nid_postfix("anyps5-missing-module-for-test.prx", 2) == nullptr);
     const char* missing = dlerror_nid_postfix();
     Require(missing != nullptr && std::strstr(missing, "--module-dir") == nullptr);
+    Require(dlopen_nid_postfix(reinterpret_cast<const char*>(static_cast<std::uintptr_t>(0x10)), 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t guardPageSize = sysInfo.dwPageSize;
+    auto* const guardedMemory = static_cast<char*>(VirtualAlloc(nullptr, 2 * guardPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guardedMemory != nullptr);
+    DWORD previousProtect = 0;
+    Require(VirtualProtect(guardedMemory + guardPageSize, guardPageSize, PAGE_NOACCESS, &previousProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t guardPageSize = static_cast<std::size_t>(rawPageSize);
+    auto* const guardedMemory = static_cast<char*>(mmap(nullptr, 2 * guardPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guardedMemory != MAP_FAILED);
+    Require(mprotect(guardedMemory + guardPageSize, guardPageSize, PROT_NONE) == 0);
+#endif
+    char* const unterminatedPath = guardedMemory + guardPageSize - 4;
+    std::memcpy(unterminatedPath, "abcd", 4);
+    Require(dlopen_nid_postfix(guardedMemory + guardPageSize, 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+    Require(dlopen_nid_postfix(unterminatedPath, 2) == nullptr);
+    Require(dlerror_nid_postfix() != nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(guardedMemory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guardedMemory, 2 * guardPageSize) == 0);
+#endif
     void* mainSymbol = nullptr;
     const int mainResult = sceKernelDlsym(0, "GuestDefaultScopeOnly", &mainSymbol);
     std::fprintf(stderr, "sceKernelDlsym(0, GuestDefaultScopeOnly): result=0x%08x, symbol=%p\n", static_cast<unsigned>(mainResult), mainSymbol);

@@ -155,6 +155,10 @@ void CheckCallbacks() {
     Require(g_self.calls == 1);
 
     Require(sceNetCtlRegisterCallback(RecordSecond, &secondProbe, &second) == 0 && second == 1);
+    sceInetStatTerm();
+    Require(sceNetCtlUnregisterCallback(second) == 0);
+    Require(sceNetCtlRegisterCallback(RecordSecond, &secondProbe, &second) == 0 && second == 1);
+    Require(NetCtlInitCalls_nid_no_patch() == initCalls + 1);
     sceNetCtlTerm();
     Require(sceNetCtlCheckCallback() == 0);
     Require(g_first.calls == 1 && g_second.calls == 1 && g_v6.calls == 1);
