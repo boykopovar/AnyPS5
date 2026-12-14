@@ -6562,6 +6562,14 @@ void AlphaToCoverageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage");
         Require(AgcDriver::Graphics::DrawRejection(queue, false).find("alpha-to-coverage") != std::string::npos, "the precheck accepted unsupported alpha-to-coverage");
     }
+    for (const auto control : {0x16c00u, 0xaa00u, 0x8700u}) {
+        queue.context[0x2dc] = control;
+        Require(!AgcDriver::Graphics::DecodeState(queue).alphaToCoverage, "alpha-to-coverage decoded from a word whose enable bit is clear");
+        Require(AgcDriver::Graphics::DrawRejection(queue, false).empty(), "the precheck rejected a word whose alpha-to-coverage enable bit is clear");
+    }
+    queue.context[0x2dc] = 0x16c01u;
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "alpha-to-coverage");
+    Require(AgcDriver::Graphics::DrawRejection(queue, false).find("alpha-to-coverage") != std::string::npos, "the precheck accepted a rounded alpha-to-coverage word whose enable bit is set");
     queue.context[0x2dc] = 0xaa01;
     const std::uint32_t exportFormat = queue.context.at(0x1c5);
     for (const auto format : {3u, 4u, 5u, 6u, 9u}) {
