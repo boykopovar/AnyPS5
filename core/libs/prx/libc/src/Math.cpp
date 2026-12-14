@@ -1931,7 +1931,7 @@ double APS5_VABI log_nid_postfix(double x) {
     std::int32_t k = 0;
     if (hx < 0x00100000) {
         if (((hx & 0x7fffffff) | lx) == 0) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x04);
             return -two54 / vzero;
         }
         if (hx < 0) {
@@ -2088,6 +2088,11 @@ static float Log1pfMsun(float x) {
     float f = 0.0f;
     float c = 0.0f;
     if (hx < 0x3ed413d0) {
+        if (ax >= 0x3f800000) {
+            if (ax == 0x3f800000) return -std::numeric_limits<float>::infinity();
+            _Feraise_nid_postfix(0x01);
+            return (x - x) / (x - x);
+        }
         if (ax < 0x38000000) {
             volatile float two25 = Two25;
             if (two25 + x > 0.0f && ax < 0x33800000) return x;
@@ -2099,6 +2104,7 @@ static float Log1pfMsun(float x) {
             hu = 1;
         }
     }
+    if (hx >= 0x7f800000) return x + x;
     if (k != 0) {
         float u;
         if (hx < 0x5a000000) {
@@ -2142,7 +2148,6 @@ static float Log1pfMsun(float x) {
     return static_cast<float>(k) * Ln2High - ((hfsq - (s * (hfsq + R) + (static_cast<float>(k) * Ln2Low + c))) - f);
 }
 float APS5_VABI log1pf_nid_postfix(float x) {
-    if (!std::isfinite(x) || x <= -1.0f) return std::log1p(x);
     return Log1pfMsun(x);
 }
 static double Expm1(double x) {
@@ -4928,7 +4933,7 @@ static float LogfMsun(float x, bool fused) {
     std::int32_t ix = std::bit_cast<std::int32_t>(x);
     if (ix < 0x00800000) {
         if ((ix & 0x7fffffff) == 0) {
-            errno = ERANGE;
+            _Feraise_nid_postfix(0x04);
             return -two25 / vzero;
         }
         if (ix < 0) {
