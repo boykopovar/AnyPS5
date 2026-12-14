@@ -13,6 +13,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/RemoveTree.hpp"
+#include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "SceTypes.hpp"
@@ -101,6 +102,10 @@ void ThreadAndSessionTests(int descriptor) {
     Require(socketDescriptor >= 0);
     Require(tcsetsid_nid_postfix(socketDescriptor, session) == -1 && Error() == 49);
     Require(close_nid_postfix(socketDescriptor) == 0);
+    int localPair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, localPair) == 0);
+    Require(tcsetsid_nid_postfix(localPair[0], session) == -1 && Error() == 45);
+    Require(close_nid_postfix(localPair[0]) == 0 && close_nid_postfix(localPair[1]) == 0);
 }
 
 bool ChrootThrows(const std::string& path) {
@@ -713,10 +718,12 @@ void CheckCondattrClock() {
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Realtime);
     Require(scePthreadCondattrSetclock(&attr, Monotonic) == 0);
     Require(scePthreadCondattrGetclock(&attr, &clock) == 0 && clock == Monotonic);
-    Require(scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
-    bool getclockThrew = false;
-    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::invalid_argument&) { getclockThrew = true; }
-    Require(getclockThrew);
+    bool unwritableFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, reinterpret_cast<KernelClockid*>(0x10)); } catch (const std::runtime_error& error) { unwritableFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(unwritableFaulted);
+    bool nullFaulted = false;
+    try { scePthreadCondattrGetclock(&attr, nullptr); } catch (const std::runtime_error& error) { nullFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr; }
+    Require(nullFaulted);
     Require(scePthreadCondattrDestroy(&attr) == 0 && attr == nullptr);
     clock = -1;
     Require(scePthreadCondattrGetclock(&attr, &clock) == SCE_KERNEL_ERROR_EINVAL && clock == -1);
@@ -1189,6 +1196,10 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(fchdir_nid_postfix(target) == 0 && readMarker(-100) == 'o');
     Require(chdir_nid_postfix(previous) == 0);
     Require(mkdirat_nid_postfix(target, "created", 0755) == 0);
+#ifndef _WIN32
+    Require(mkfifoat_nid_postfix(-100, (moved / "pipe").string().c_str(), 0600) == 0 && std::filesystem::is_fifo(moved / "pipe"));
+    Require(std::filesystem::remove(moved / "pipe"));
+#endif
     Require(std::filesystem::is_directory(moved / "created") && !std::filesystem::exists(original / "created"));
     Require(unlinkat_nid_postfix(duplicate, "created", 0x800) == 0);
     Require(sceKernelRename(moved.string().c_str(), twice.string().c_str()) == 0);
@@ -1207,6 +1218,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
 #ifndef _WIN32
     if (::geteuid() != 0) {
+#ifndef __APPLE__
         const auto nativeSource = parent / "native-rename-source";
         const auto nativeTarget = parent / "native-rename-target";
         Require(std::filesystem::create_directory(nativeSource));
@@ -1214,6 +1226,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         std::filesystem::permissions(nativeTarget, std::filesystem::perms::none);
         Require(::rename(nativeSource.c_str(), nativeTarget.c_str()) == 0);
         Require(!std::filesystem::exists(nativeSource) && std::filesystem::is_directory(nativeTarget));
+#endif
         const auto guestSource = parent / "guest-rename-source";
         const auto guestTarget = parent / "guest-rename-target";
         Require(std::filesystem::create_directory(guestSource));
@@ -1227,10 +1240,32 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         const auto directSource = parent / "direct-rename-source";
         const auto directTarget = parent / "direct-rename-target";
         Require(std::filesystem::create_directory(directSource));
+        const auto directMode = std::filesystem::status(directSource).permissions();
         Require(std::filesystem::create_directory(directTarget));
         std::filesystem::permissions(directTarget, std::filesystem::perms::none);
         Require(rename_nid_postfix(directSource.string().c_str(), directTarget.string().c_str()) == 0);
         Require(!std::filesystem::exists(directSource) && std::filesystem::is_directory(directTarget));
+        Require(std::filesystem::status(directTarget).permissions() == directMode);
+        const auto lockedSource = parent / "locked-rename-source";
+        const auto otherParent = parent / "locked-rename-parent";
+        const auto keptTarget = otherParent / "target";
+        constexpr auto keptMode = std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec;
+        Require(std::filesystem::create_directory(lockedSource));
+        Require(std::filesystem::create_directories(keptTarget));
+        std::filesystem::permissions(keptTarget, keptMode);
+        std::filesystem::permissions(otherParent, keptMode);
+        struct stat keptBefore{};
+        struct stat keptAfter{};
+        Require(::stat(keptTarget.c_str(), &keptBefore) == 0);
+        Require(rename_nid_postfix(lockedSource.string().c_str(), keptTarget.string().c_str()) == -1 && Error() == 13);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        const int lockedBase = sceKernelOpen(parent.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(lockedBase >= 0);
+        Require(renameat_nid_postfix(lockedBase, "locked-rename-source", lockedBase, "locked-rename-parent/target") == -1 && Error() == 13);
+        Require(sceKernelClose(lockedBase) == 0);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        std::filesystem::permissions(otherParent, std::filesystem::perms::owner_all);
+        Require(std::filesystem::remove(lockedSource) && std::filesystem::remove(keptTarget) && std::filesystem::remove(otherParent));
     }
 #endif
 }
@@ -1473,6 +1508,18 @@ void CheckRawGetcwdPathLimit() {
         length += component.size() + 1;
         ++depth;
     }
+
+    Require(getcwd_nid_postfix(current.data(), current.size()) == current.data());
+    std::string climb;
+    for (std::size_t level = 0; level < depth + 4; ++level) climb += "../";
+    const std::string inside = std::string(current.data() + 1) + "/" + std::string(1023 - climb.size() - length, 'e');
+    std::error_code hostError;
+    const auto host = NativeVerbatimPath_nid_no_patch(inside, hostError);
+    Require(!hostError);
+    Require(mkdirat_nid_postfix(-100, (climb + inside).c_str(), 0755) == 0);
+    Require(std::filesystem::is_directory(host));
+    Require(unlinkat_nid_postfix(-100, ("/../../" + inside).c_str(), 0x800) == 0);
+    Require(!std::filesystem::exists(host));
 
     std::array<char, 4096> buffer;
     for (const std::size_t target : {std::size_t{1023}, std::size_t{1024}}) {

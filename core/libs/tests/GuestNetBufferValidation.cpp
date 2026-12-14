@@ -68,6 +68,41 @@ int main() {
             std::uintptr_t native = 0;
             Require(KernelFindSocketNative_nid_no_patch(socket, &owner, &native));
             for (const int option : {0x1001, 0x1002}) {
+                int value = 0;
+                std::uint32_t size = sizeof(value);
+                Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0);
+                Require(value == (type == 1 ? (option == 0x1001 ? 32768 : 65536) : (option == 0x1001 ? 9216 : 42080)));
+                const int capped = 524289;
+                Require(sceNetSetsockopt(socket, 0xffff, option, &capped, sizeof(capped)) == 0);
+                size = sizeof(value);
+                Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && value == 524288);
+                const int reserved = 5592406;
+                Require(sceNetSetsockopt(socket, 0xffff, option, &reserved, sizeof(reserved)) == static_cast<int>(0x80410137u));
+                Require(*sceNetErrnoLoc() == 55);
+                size = sizeof(value);
+                Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && value == 524288);
+            }
+            if (family == 2 && type == 1) {
+                const int listenerSend = 16384;
+                const int listenerReceive = 24576;
+                Require(sceNetSetsockopt(socket, 0xffff, 0x1001, &listenerSend, sizeof(listenerSend)) == 0);
+                Require(sceNetSetsockopt(socket, 0xffff, 0x1002, &listenerReceive, sizeof(listenerReceive)) == 0);
+                std::uint8_t address[16]{16, 2, 0, 0, 127, 0, 0, 1};
+                Require(sceNetBind_nid_postfix(socket, address, sizeof(address)) == 0 && sceNetListen(socket, 1) == 0);
+                std::uint32_t addressSize = sizeof(address);
+                Require(sceNetGetsockname(socket, address, &addressSize) == 0);
+                const int client = sceNetSocket("buffer-client", 2, 1, 6);
+                Require(client >= 0 && sceNetConnect(client, address, sizeof(address)) == 0);
+                const int accepted = sceNetAccept(socket, nullptr, nullptr);
+                Require(accepted >= 0);
+                int value = 0;
+                std::uint32_t size = sizeof(value);
+                Require(sceNetGetsockopt(accepted, 0xffff, 0x1001, &value, &size) == 0 && value == listenerSend);
+                size = sizeof(value);
+                Require(sceNetGetsockopt(accepted, 0xffff, 0x1002, &value, &size) == 0 && value == listenerReceive);
+                Require(sceNetSocketClose(accepted) == 0 && sceNetSocketClose(client) == 0);
+            }
+            for (const int option : {0x1001, 0x1002}) {
                 const auto nativeBuffer = [&] {
                     int value = 0;
 #ifdef _WIN32

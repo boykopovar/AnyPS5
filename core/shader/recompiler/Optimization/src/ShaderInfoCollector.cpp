@@ -577,7 +577,7 @@ void AddTargetMerge(const ShaderPixelInputInfo& pixel, ShaderInfo& info) {
         image.numericClass = merge.blend.enabled ? IrTextureNumericClass::Float : IrTextureNumericClass::Uint;
         image.dimension = pixel.mergeSamples > 1u ? RdnaImageDimension::Dim2DMsaa : merge.layered ? RdnaImageDimension::Dim2DArray : RdnaImageDimension::Dim2D;
         info.images.push_back(image);
-        info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+        info.runtimeImageModes.push_back(ResourceMaterializer::SharedRuntimeImageModes(image));
     }
     AddInput(info, StageInputKind::FragCoord, 0, 4, "gl_FragCoord");
     if (pixel.mergeSamples > 1u) AddInput(info, StageInputKind::SampleId, 0, 1, "gl_SampleID");
@@ -658,6 +658,15 @@ void ShaderInfoCollector::Collect(IrProgram& program, const ShaderStageInputInfo
     if (program.Resources().stage == IrShaderStage::Pixel && !inputInfo.pixel->merges.empty()) AddTargetMerge(*inputInfo.pixel, next);
     if ((program.Resources().stage == IrShaderStage::Vertex || program.Resources().stage == IrShaderStage::Mesh) && inputInfo.vertex != nullptr && inputInfo.vertex->pointList) AddOutput(next, StageOutputKind::PointSize, 0, 0, "gl_PointSize");
     CollectSamplerUses(program, next);
+    bool cubeOffsetsOnly = false;
+    for (const auto& pair : next.sampledPairs) {
+        auto& image = next.images.at(pair.image);
+        const auto& sampler = next.samplers.at(pair.sampler);
+        if (!image.foldTexelOffsetsOnly || image.cubeTexelOffsetsOnly || !sampler.foldTexelOffsetsOnly || FoldsTexelOffsets(sampler)) continue;
+        image.cubeTexelOffsetsOnly = true;
+        cubeOffsetsOnly = true;
+    }
+    if (cubeOffsetsOnly) ResourceMaterializer::PrepareImageModes(next);
     program.Info() = std::move(next);
     program.Metadata().shaderInfoComplete = true;
 }

@@ -161,6 +161,7 @@ int LibreSslBioDescriptor_nid_no_patch(const LibreSsl::Bio* bio);
 bool LibreSslIsSocketBio_nid_no_patch(const LibreSsl::Bio* bio);
 
 void LibreSslClear_nid_no_patch(LibreSslSsl* ssl);
+void LibreSslClearCipherState_nid_no_patch(LibreSslSsl& ssl, LibreSslSslInternal& internal, const char* function);
 void LibreSslReleaseConnection_nid_no_patch(const LibreSslSsl* ssl);
 std::size_t LibreSslConnectionCount_nid_no_patch();
 int APS5_VABI LibreSslConnect_nid_no_patch(LibreSslSsl* ssl);

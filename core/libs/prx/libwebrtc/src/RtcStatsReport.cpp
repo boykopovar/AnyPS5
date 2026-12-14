@@ -44,6 +44,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/libc.hpp"
 
 #include <algorithm>
@@ -61,10 +62,18 @@ constexpr int MaximumTreeHeight = 128;
 
 using DeletingDestructor = void(APS5_VABI*)(void*);
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
 void RequireWritable(const void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
-    if (!GuestWritable_nid_no_patch(const_cast<void*>(address), bytes))
+    ErrnoGuard guard;
+    auto* const writable = const_cast<void*>(address);
+    const GuestArena::HostWrite hostWrite(writable, bytes);
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(writable, bytes))
         throw std::invalid_argument(message);
 }
 

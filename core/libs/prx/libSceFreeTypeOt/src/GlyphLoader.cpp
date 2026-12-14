@@ -9,6 +9,7 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 
@@ -34,7 +35,7 @@ std::int64_t Required(std::int64_t used, std::uint32_t requested) {
 }
 
 GuestGlyphLoaderRec* Require(GuestGlyphLoaderRec* loader, const char* function) {
-    if (!loader) NotImplemented_nid_no_patch(function);
+    if (!loader) GuestFault_nid_no_patch(function);
     return loader;
 }
 
@@ -87,16 +88,41 @@ void AdjustSubglyphs(GuestGlyphLoaderRec* loader) {
     loader->current.subglyphs = Offset(static_cast<GuestSubGlyphRec*>(loader->base.subglyphs), loader->base.num_subglyphs);
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct LoaderGuard {
+    GuestMemoryRec* memory;
+    GuestGlyphLoaderRec* loader;
+    ~LoaderGuard() {
+        if (!loader) return;
+        try {
+            ft_mem_free_nid_postfix(memory, loader);
+        } catch (...) {
+        }
+    }
+};
+
 }
 
 extern "C" {
 
 std::int32_t APS5_VABI FT_GlyphLoader_New_nid_postfix(GuestMemoryRec* memory, GuestGlyphLoaderRec** aloader) {
+    if (!aloader) GuestFault_nid_no_patch(__func__);
     std::int32_t error = 0;
     auto* loader = static_cast<GuestGlyphLoaderRec*>(ft_mem_alloc_nid_postfix(memory, sizeof(GuestGlyphLoaderRec), &error));
     if (!error) {
         loader->memory = memory;
-        *aloader = loader;
+        bool copied = false;
+        {
+            ErrnoGuard errnoGuard{};
+            LoaderGuard loaderGuard{memory, loader};
+            copied = GuestCopyOut_nid_no_patch(aloader, &loader, sizeof(loader));
+            if (copied) loaderGuard.loader = nullptr;
+        }
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     return error;
 }
