@@ -14,6 +14,9 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -219,7 +222,7 @@ void RunGuestTextureResourceMessageTests() {
 
 static void RunUnmappedArrayViewTests() {
     constexpr std::size_t registeredBytes = 65536;
-    static std::array<std::uint8_t, registeredBytes * 2> backing{};
+    std::vector<std::uint8_t> backing(registeredBytes * 2);
     const auto backingAddress = reinterpret_cast<std::uintptr_t>(backing.data());
     auto* const registered = backing.data() + ((registeredBytes - backingAddress % registeredBytes) % registeredBytes);
     {
@@ -245,11 +248,25 @@ static void RunUnmappedArrayViewTests() {
     auto mapped = view;
     mapped.baseAddress = reinterpret_cast<std::uintptr_t>(registered);
     Require(UnmappedArrayViewSlice(mapped).depthOrLastArray == 5248u, "a huge array view starting in a registered allocation was clamped");
+#ifndef _WIN32
+    auto backed = view;
+    backed.depthOrLastArray = 80;
+    const auto backedBytes = static_cast<std::size_t>(SurfaceGuestBytes(backed));
+    Require(backedBytes >= (1ull << 30u), "the readable unregistered view test needs a view of at least 1 GiB");
+    void* const unregistered = mmap(nullptr, backedBytes, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    Require(unregistered != MAP_FAILED, "the unmapped view test could not map its unregistered backing");
+    backed.baseAddress = reinterpret_cast<std::uintptr_t>(unregistered);
+    const bool kept = UnmappedArrayViewSlice(backed).depthOrLastArray == 80u;
+    munmap(unregistered, backedBytes);
+    Require(kept, "a huge array view in readable memory with no registered allocation was clamped");
+#endif
     auto plain = view;
     plain.dimension = TextureDimension::k2D;
     plain.baseArray = 0;
     plain.depthOrLastArray = 0;
     Require(UnmappedArrayViewSlice(plain).depthOrLastArray == 0u, "a 2D view was changed by the unmapped array view clamp");
+    GuestAllocations::Mutation mutation;
+    mutation.Remove(registered);
 }
 
 void RunGuestTextureResourceTests() {
