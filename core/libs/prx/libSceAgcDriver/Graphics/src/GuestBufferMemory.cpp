@@ -9827,6 +9827,10 @@ void releaseTrapAfterCopyBack(const std::shared_ptr<PassShadow>& shadow, Recorde
     recorder.OnComplete(action);
 }
 
+bool ownedElsewhere(const PassShadow& shadow, VkDevice device, const Recorder* recorder) {
+    return (device != VK_NULL_HANDLE && shadow.device != device) || (recorder != nullptr && shadow.device != recorder->Device());
+}
+
 bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder, ResidentLand cause) {
     {
         std::lock_guard lock(Passes().mutex);
@@ -10226,7 +10230,7 @@ ResidentAliasFence::~ResidentAliasFence() {
 
 }
 
-void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes)) {
+void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_t bytes), VkDevice device) {
     if (residentOwed.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return;
     auto owed = owedResidents(0, std::numeric_limits<std::uint64_t>::max(), false);
     if (owed.empty()) return;
@@ -10241,6 +10245,7 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
     std::lock_guard gpu(GuestMemory::GpuMutex());
     auto* recorder = Recorder::Active();
     for (const auto& shadow : owed) {
+        if (ownedElsewhere(*shadow, device, recorder)) continue;
         bool keep = false;
         const auto bytes = static_cast<std::size_t>(shadow->end - shadow->begin);
         if (trap != nullptr && recorder != nullptr && shadow->context.has_value() && !blocksImport(*shadow) && (shadow->trapped || ReadTrappableHostImportCovers(*shadow->context, shadow->begin, bytes, 4096))) {

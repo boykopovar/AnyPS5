@@ -7273,9 +7273,9 @@ bool StorageTexture::trapResidentReads(std::uint64_t address, std::size_t bytes)
 
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device, bool completionLabel) {
 #ifdef _WIN32
-    SettleResidentShadowsAtLabel(LabelTrapsEnabled() ? &StorageTexture::trapResidentReads : nullptr);
+    SettleResidentShadowsAtLabel(LabelTrapsEnabled() ? &StorageTexture::trapResidentReads : nullptr, device);
 #else
-    SettleResidentShadowsAtLabel(nullptr);
+    SettleResidentShadowsAtLabel(nullptr, device);
 #endif
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
     if (disabled) return;
