@@ -919,6 +919,66 @@ static void ExpectMeasuredGains(const std::vector<float>& out, std::uint32_t cha
     for (std::size_t i = 0; i < frames.size(); i++) Require(out[frames[i] * channels] == source * gains[i]);
 }
 
+static void TestStandardMasteringGainRamp() {
+    constexpr std::uint32_t channels = 6;
+    for (const std::uint32_t grain : {128u, 192u, 256u}) {
+        GainRig rig(grain, channels, 8192, 7 * grain);
+        const auto gain = [&](float fbw, float lfe) {
+            Control(rig.master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, fbw, lfe});
+        };
+        const auto expect = [&](float oldFbw, float newFbw, float oldLfe, float newLfe) {
+            const auto out = rig.Render();
+            const auto fbw = EightLaneRamp(oldFbw, newFbw, grain);
+            const auto lfe = EightLaneRamp(oldLfe, newLfe, grain);
+            for (std::uint32_t frame = 0; frame < grain; frame++) {
+                for (std::uint32_t channel = 0; channel < channels; channel++) {
+                    Require(out[frame * channels + channel] == 0.25f * (channel == 3 ? lfe[frame] : fbw[frame]));
+                }
+            }
+        };
+
+        rig.Render();
+        gain(0.3f, 0.75f);
+        expect(0.3f, 0.3f, 0.75f, 0.75f);
+        gain(0.61f, -0.2f);
+        expect(0.3f, 0.61f, 0.75f, -0.2f);
+        expect(0.61f, 0.61f, -0.2f, -0.2f);
+        gain(0.61f, 0.0f);
+        expect(0.61f, 0.61f, -0.2f, 0.0f);
+        Control(rig.master, SCE_NGS2_MASTERING_VOICE_PARAM_SETUP, Ngs2MasteringVoiceSetupParam{{}, channels, 0});
+        Event(rig.master, SCE_NGS2_VOICE_EVENT_PLAY);
+        gain(0.5f, 2.0f);
+        expect(0.5f, 0.5f, 2.0f, 2.0f);
+    }
+}
+
+static void APS5_VABI SetGainAfterBlock(const Ngs2VoiceCallbackInfo* info) {
+    Require(info->flag == SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END);
+    Control(info->callback_data, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 1.5f, 1.0f});
+}
+
+static void TestStandardMasteringGainAfterCallback() {
+    const auto system = CreateSystem();
+    const std::vector<std::int16_t> silence{0};
+    const std::vector<std::int16_t> pcm(3 * Grain, 8192);
+    const auto trigger = Sampler(system, silence, 0);
+    const auto source = Sampler(system, pcm, 0);
+    const auto master = Mastering(system, 1);
+    Patch(trigger, master);
+    Patch(source, master);
+    Control(master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 0.5f, 1.0f});
+    Control(trigger, SCE_NGS2_VOICE_PARAM_CALLBACK, Ngs2VoiceCallbackParam{{}, SetGainAfterBlock, master, SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END, 0});
+    Event(trigger, SCE_NGS2_VOICE_EVENT_PLAY);
+    Event(source, SCE_NGS2_VOICE_EVENT_PLAY);
+    std::vector<float> out(Grain);
+    const Ngs2RenderBufferInfo output{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+    Require(sceNgs2SystemRender(system, &output, 1) == SCE_NGS2_OK);
+    Require(out.back() == 0.125f);
+    Require(sceNgs2SystemRender(system, &output, 1) == SCE_NGS2_OK);
+    for (std::uint32_t frame = 0; frame < Grain; frame++) Require(out[frame] == 0.25f * (0.5f + static_cast<float>(frame) / Grain));
+    Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+}
+
 static void TestPortVolumeRampLikePs5() {
     for (const std::uint32_t grain : {256u, 128u, 512u}) {
         GainRig rig(grain, 1, 16384, grain * 4);
@@ -1251,14 +1311,11 @@ static void TestPortVolumeClampedLikePs5() {
     uintptr_t system = 0;
     const auto sampler = preset(system);
     const std::vector<Ngs2VoiceCommand> mixed{Ngs2VoiceCommand{2, 0, 4, 0, {.u = SCE_NGS2_VOICE_EVENT_PLAY}}, PortVolumeCommand(8, 2.0f)};
-    bool threw = false;
-    try { sceNgs2VoiceRunCommands(sampler, mixed.data(), mixed.size()); } catch (const std::invalid_argument&) { threw = true; }
-    Require(threw);
+    Require(sceNgs2VoiceRunCommands(sampler, mixed.data(), mixed.size()) == SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX);
+    Require(SameBits(PortVolume(sampler, 0), 0.5f));
     const auto master = Mastering(system, 1);
     const auto masterVolume = PortVolumeCommand(0, 2.0f);
-    threw = false;
-    try { sceNgs2VoiceRunCommands(master, &masterVolume, 1); } catch (const std::invalid_argument&) { threw = true; }
-    Require(threw);
+    Require(sceNgs2VoiceRunCommands(master, &masterVolume, 1) == SCE_NGS2_ERROR_INVALID_VOICE_OUTPUT_INDEX);
     Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
 }
 
@@ -3545,7 +3602,12 @@ struct Ps4FilterResult {
     std::vector<float> out;
 };
 
-static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<std::uint8_t>>& params, std::uint32_t rate = 48000) {
+static int APS5_VABI WriteConstantFilterInput(Ngs2UserFxProcessContext* context) {
+    std::fill_n(context->channel_data[0], context->num_grain_samples, 0.25f);
+    return SCE_NGS2_OK;
+}
+
+static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<std::uint8_t>>& params, std::uint32_t rate = 48000, bool filterAfterUserFx = false) {
     const auto system = CreateSystem();
     if (rate != 48000) Require(sceNgs2SystemSetSampleRate(system, rate) == SCE_NGS2_OK);
     const auto master = Mastering(system, 1);
@@ -3559,8 +3621,9 @@ static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<s
         option.custom_rack_option.rack_option.max_matrices = 1;
         option.custom_rack_option.rack_option.max_ports = 1;
         option.custom_rack_option.num_buffers = 1;
-        option.custom_rack_option.num_modules = 1;
-        option.custom_rack_option.module[0].module_id = SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
+        option.custom_rack_option.num_modules = filterAfterUserFx ? 2 : 1;
+        option.custom_rack_option.module[0].module_id = filterAfterUserFx ? SCE_NGS2_CUSTOM_MODULE_ID_USER_FX : SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
+        if (filterAfterUserFx) option.custom_rack_option.module[1].module_id = SCE_NGS2_CUSTOM_MODULE_ID_FILTER;
         option.max_channel_works = 1;
         option.max_waveform_blocks = 1;
         Ngs2ContextBufferInfo query{};
@@ -3569,6 +3632,9 @@ static Ps4FilterResult Ps4FilterRun(bool custom, const std::vector<std::vector<s
         Require(sceNgs2RackCreate(system, SCE_NGS2_RACK_ID_CUSTOM_SAMPLER, &option.custom_rack_option.rack_option, &info, &rack) == SCE_NGS2_OK);
         voice = Voice(rack);
         Control(voice, SCE_NGS2_CUSTOM_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
+        if (filterAfterUserFx) {
+            Control(voice, SCE_NGS2_CUSTOM_VOICE_PARAM_USER_FX | 1, Ngs2CustomVoiceUserFxParam{{}, WriteConstantFilterInput, 0, 0, 0});
+        }
     } else {
         voice = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER));
         Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
@@ -3728,6 +3794,19 @@ static void TestPs4FilterParams() {
 
     const auto customCanonical = Ps4FilterRun(true, {Ps4CustomFilter(0, 1, 1000.0f)});
     Require(customCanonical.codes == std::vector<int>{SCE_NGS2_OK} && customCanonical.out == canonical.out);
+    const auto ordered = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f)}, 48000, true);
+    const auto bypassed = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f), Ps4CustomFilter(1, 0, 1000.0f)}, 48000, true);
+    Require(ordered.codes == std::vector<int>{SCE_NGS2_OK});
+    Require(bypassed.codes == std::vector<int>({SCE_NGS2_OK, SCE_NGS2_OK}));
+    constexpr std::size_t firstPcmFrame = 3;
+    Require(none[firstPcmFrame] > 0.0f);
+    const auto onset = std::find_if(bypassed.out.begin(), bypassed.out.end(), [](float sample) { return sample > 0.0f; });
+    Require(onset != bypassed.out.end());
+    Require(std::abs(bypassed.out.back() - 0.25f) < 0.0001f);
+    const float orderedStep = ordered.out[onset - bypassed.out.begin()] / *onset;
+    const float referenceStep = canonical.out[firstPcmFrame] / none[firstPcmFrame];
+    Require(std::abs(orderedStep - referenceStep) < 0.0001f);
+    Require(std::abs(ordered.out.back() - bypassed.out.back()) < 0.005f);
     Require(Ps4FilterRun(true, {}).out == none);
     for (std::size_t size = 0x10; size <= 0x40; size += 4) {
         if (size == 0x28 || size == 0x30) continue;
@@ -3801,6 +3880,274 @@ static void TestPs4FilterParams() {
     Require(Ps4FilterRun(true, {Ps4SamplerFilter(0, 1, 1, 1000.0f)}).out == none && Ps4FilterRun(false, {Ps4CustomFilter(0, 1, 1000.0f)}).out == none);
 }
 
+static std::uintptr_t nestedRenderSystem = 0;
+static int nestedRenderCalls = 0;
+static void APS5_VABI OnBlockNestedRender(const Ngs2VoiceCallbackInfo* info) {
+    if ((info->flag & SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END) == 0 || nestedRenderCalls != 0) return;
+    ++nestedRenderCalls;
+    std::vector<float> nestedOut(Grain, -1.0f);
+    const Ngs2RenderBufferInfo buf{nestedOut.data(), nestedOut.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+    Require(sceNgs2SystemRender(nestedRenderSystem, &buf, 1) == SCE_NGS2_OK);
+}
+
+static void TestRenderScratchAndChunkedPcm() {
+    const auto firstBuf = usedBuffers;
+    {
+        const auto system = CreateSystem();
+        const auto sampRack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+        Ngs2SubmixerRackOption subOpt{};
+        subOpt.rack_option.size = sizeof(subOpt);
+        subOpt.rack_option.max_grain_samples = 512;
+        subOpt.rack_option.max_voices = 4;
+        subOpt.rack_option.max_matrices = 1;
+        subOpt.rack_option.max_ports = 4;
+        subOpt.max_channels = 2;
+        subOpt.max_inputs = 2;
+        subOpt.num_peak_meter_blocks = 8;
+        Ngs2ContextBufferInfo subQuery{};
+        Require(sceNgs2RackQueryBufferSize(SCE_NGS2_RACK_ID_SUBMIXER, &subOpt.rack_option, &subQuery) == SCE_NGS2_OK);
+        const auto subBuffer = Buffer(subQuery);
+        std::uintptr_t subRack = 0;
+        Require(TestRackCreate(system, SCE_NGS2_RACK_ID_SUBMIXER, &subOpt.rack_option, &subBuffer, &subRack) == SCE_NGS2_OK);
+        const auto master = Mastering(system, 2);
+
+        std::vector<std::int16_t> pcm(Grain * 4);
+        for (std::size_t i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>((i & 1u) == 0 ? 4096 : -2048);
+        const Ngs2WaveformBlock block{0, pcm.size() * sizeof(std::int16_t), UINT32_MAX, 0, static_cast<std::uint32_t>(pcm.size() / 2), 0, 1};
+
+        std::array<std::uintptr_t, 4> subs{};
+        for (std::size_t i = 0; i < subs.size(); ++i) {
+            Require(sceNgs2RackGetVoiceHandle(subRack, static_cast<std::uint32_t>(i), &subs[i]) == SCE_NGS2_OK);
+            Control(subs[i], SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+            Control(subs[i], SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 0, 0, master});
+            Control(subs[i], SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, 0.25f});
+            Event(subs[i], SCE_NGS2_VOICE_EVENT_PLAY);
+        }
+        for (std::uint32_t i = 0; i < 16; ++i) {
+            std::uintptr_t v = 0;
+            Require(sceNgs2RackGetVoiceHandle(sampRack, i, &v) == SCE_NGS2_OK);
+            Control(v, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+            Control(v, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), 0, 1, &block});
+            Control(v, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 0, 0, subs[i % subs.size()]});
+            Control(v, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 0, 0.125f});
+            if (i == 0) {
+                Control(v, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 1, 0, subs[0]});
+                Control(v, SCE_NGS2_VOICE_PARAM_PORT_VOLUME, Ngs2VoicePortVolumeParam{{}, 1, 0.125f});
+            }
+            Event(v, SCE_NGS2_VOICE_EVENT_PLAY);
+        }
+
+        std::vector<float> out0(Grain * 2, 9.0f);
+        std::vector<float> out1(Grain * 2, 9.0f);
+        const std::array<Ngs2RenderBufferInfo, 2> infos{{
+            {out0.data(), out0.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2},
+            {out1.data(), out1.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2},
+        }};
+        for (int grainIndex = 0; grainIndex < 4; ++grainIndex) {
+            std::fill(out1.begin(), out1.end(), 9.0f);
+            Require(sceNgs2SystemRender(system, infos.data(), 2) == SCE_NGS2_OK);
+            for (const float s : out1) Require(s == 0.0f);
+        }
+        const float expectedL = 17.0f * (4096.0f / 32768.0f) * 0.125f * 0.25f;
+        const float expectedR = 17.0f * (-2048.0f / 32768.0f) * 0.125f * 0.25f;
+        for (std::uint32_t i = 0; i < Grain; ++i) {
+            Require(std::abs(out0[i * 2] - expectedL) < 1e-5f);
+            Require(std::abs(out0[i * 2 + 1] - expectedR) < 1e-5f);
+        }
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        const auto sampRack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+        const auto voice = Voice(sampRack);
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 1, 48000, 0, 0, 0}});
+        std::vector<std::int16_t> pcm(Grain * 2, 8192);
+        const std::array<Ngs2WaveformBlock, 2> blocks{{
+            {0, pcm.size() * sizeof(std::int16_t), 1, Grain + 10, Grain - 10, 0, 0x11},
+            {0, 0, 1, 0, Grain + 32, 0, 0x22},
+        }};
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE, 1, &blocks[0]});
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcm.data(), SCE_NGS2_WAVEFORM_BLOCKS_FLAG_SILENCE, 1, &blocks[1]});
+        Patch(voice, master);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<float> out(Grain, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Ngs2SamplerVoiceState state{};
+        Require(sceNgs2VoiceGetState(voice, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+        Require(state.num_decoded_samples == 0 && state.decoded_data_size == Grain * sizeof(std::int16_t));
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(sceNgs2VoiceGetState(voice, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+        Require(state.num_decoded_samples == Grain - 10);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(sceNgs2VoiceGetState(voice, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+        Require(state.num_decoded_samples == Grain - 10 + Grain && state.waveform_data == nullptr);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        const auto sub = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(sub, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        Patch(sub, master);
+        Ngs2SubmixerVoiceCompressorParam comp{};
+        comp.flags = 0;
+        comp.threshold = 0.25f;
+        comp.ratio = 0.25f;
+        comp.attack_time = 0.2f;
+        comp.release_time = 0.2f;
+        comp.knee = 0.0f;
+        comp.level = 1.0f;
+        Control(sub, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, comp);
+        Event(sub, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<std::int16_t> loud(Grain * 8, 24576);
+        const auto voice = Sampler(system, loud, UINT32_MAX);
+        Patch(voice, sub);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<float> slowOut(Grain, 0.0f);
+        const Ngs2RenderBufferInfo slowInfo{slowOut.data(), slowOut.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+        Require(sceNgs2SystemRender(system, &slowInfo, 1) == SCE_NGS2_OK);
+        const float afterSlow = slowOut.back();
+
+        comp.attack_time = 0.001f;
+        Control(sub, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, comp);
+        std::vector<float> fastOut(Grain, 0.0f);
+        const Ngs2RenderBufferInfo fastInfo{fastOut.data(), fastOut.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+        Require(sceNgs2SystemRender(system, &fastInfo, 1) == SCE_NGS2_OK);
+        Require(fastOut.back() < afterSlow - 0.1f);
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 1);
+        std::vector<std::int16_t> pcm(Grain, 4096);
+        const auto voice = Sampler(system, pcm, 1);
+        nestedRenderSystem = system;
+        nestedRenderCalls = 0;
+        Control(voice, SCE_NGS2_VOICE_PARAM_CALLBACK, Ngs2VoiceCallbackParam{{}, OnBlockNestedRender, 0, SCE_NGS2_VOICE_CALLBACK_FLAG_BLOCK_END, 0});
+        Patch(voice, master);
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<float> out(Grain, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(nestedRenderCalls == 1);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        nestedRenderSystem = 0;
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 2);
+        const auto rackA = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+        const auto rackB = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+        const auto voiceA = Voice(rackA);
+        const auto voiceB = Voice(rackB);
+        std::vector<std::int16_t> pcmA(Grain * 4 * 2, 8192);
+        std::vector<std::int16_t> pcmB(Grain * 4 * 2, 4096);
+        const Ngs2WaveformBlock blockA{0, pcmA.size() * sizeof(std::int16_t), UINT32_MAX, 0, Grain * 4, 0, 1};
+        const Ngs2WaveformBlock blockB{0, pcmB.size() * sizeof(std::int16_t), UINT32_MAX, 0, Grain * 4, 0, 2};
+        Control(voiceA, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+        Control(voiceA, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcmA.data(), 0, 1, &blockA});
+        Patch(voiceA, master);
+        Event(voiceA, SCE_NGS2_VOICE_EVENT_PLAY);
+        Control(voiceB, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2, 48000, 0, 0, 0}});
+        Control(voiceB, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, pcmB.data(), 0, 1, &blockB});
+        Patch(voiceB, master);
+        Event(voiceB, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<float> out(Grain * 2, 0.0f);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(float), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2};
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(Near(out[20], 0.375f));
+
+        Control(voiceB, SCE_NGS2_VOICE_PARAM_PATCH, Ngs2VoicePatchParam{{}, 0, 0, 0});
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(Near(out[20], 0.25f));
+
+        Require(sceNgs2RackDestroy(rackA, nullptr) == SCE_NGS2_OK);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(Near(out[20], 0.0f));
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+
+    {
+        const auto system = CreateSystem();
+        const auto master = Mastering(system, 2);
+        const auto sub = Voice(CreateRack(system, SCE_NGS2_RACK_ID_SUBMIXER));
+        Control(sub, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+        Patch(sub, master);
+        Ngs2SubmixerVoiceCompressorParam comp{};
+        comp.flags = 0;
+        comp.threshold = 0.2f;
+        comp.ratio = 0.25f;
+        comp.attack_time = 0.005f;
+        comp.release_time = 0.05f;
+        comp.knee = 0.0f;
+        comp.level = 1.0f;
+        Control(sub, SCE_NGS2_SUBMIXER_VOICE_PARAM_COMPRESSOR, comp);
+        Event(sub, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        const auto rack = CreateRack(system, SCE_NGS2_RACK_ID_SAMPLER);
+        const auto voiceF32 = Voice(rack);
+        uintptr_t voiceU8 = 0;
+        Require(sceNgs2RackGetVoiceHandle(rack, 1, &voiceU8) == SCE_NGS2_OK && voiceU8 != 0);
+        std::vector<float> f32Data((Grain * 2 + 5) * 2);
+        for (std::size_t i = 0; i < Grain * 2 + 5; ++i) {
+            f32Data[i * 2] = 0.4f;
+            f32Data[i * 2 + 1] = -0.4f;
+        }
+        const Ngs2WaveformBlock f32Block{0, f32Data.size() * sizeof(float), UINT32_MAX, 0, Grain * 2 + 5, 0, 1};
+        Control(voiceF32, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 2, 48000, 0, 0, 0}});
+        Control(voiceF32, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, f32Data.data(), 0, 1, &f32Block});
+        Control(voiceF32, SCE_NGS2_SAMPLER_VOICE_PARAM_PITCH, Ngs2SamplerVoicePitchParam{{}, 1.25f});
+        Patch(voiceF32, sub);
+        Event(voiceF32, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<std::uint8_t> u8Data((Grain + 3) * 2);
+        for (std::size_t i = 0; i < Grain + 3; ++i) {
+            u8Data[i * 2] = 192;
+            u8Data[i * 2 + 1] = 64;
+        }
+        const Ngs2WaveformBlock u8Block{0, u8Data.size(), UINT32_MAX, 0, Grain + 3, 0, 2};
+        Control(voiceU8, SCE_NGS2_SAMPLER_VOICE_PARAM_SETUP, Ngs2SamplerVoiceSetupParam{{}, {SCE_NGS2_WAVEFORM_TYPE_PCM_U8, 2, 48000, 0, 0, 0}});
+        Control(voiceU8, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS, Ngs2SamplerVoiceWaveformBlocksParam{{}, u8Data.data(), 0, 1, &u8Block});
+        Patch(voiceU8, sub);
+        Event(voiceU8, SCE_NGS2_VOICE_EVENT_PLAY);
+
+        std::vector<std::int16_t> out(Grain * 2, 0);
+        const Ngs2RenderBufferInfo info{out.data(), out.size() * sizeof(std::int16_t), SCE_NGS2_WAVEFORM_TYPE_PCM_I16L, 2};
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        Require(sceNgs2SystemRender(system, &info, 1) == SCE_NGS2_OK);
+        const float attack = std::exp(-1.0f / static_cast<float>(static_cast<std::int32_t>(0.005f * 48000.0f)));
+        const float target = (0.2f + (0.9f - 0.2f) * 0.25f) / 0.9f;
+        float expectedGain = 1.0f;
+        for (std::uint32_t i = 0; i < Grain; ++i) expectedGain = attack * expectedGain + (1.0f - attack) * target;
+        for (std::uint32_t i = 0; i < Grain; ++i) {
+            expectedGain = attack * expectedGain + (1.0f - attack) * target;
+            if (i >= 8) {
+                Require(out[i * 2] > 0 && out[i * 2 + 1] < 0);
+                Require(std::abs(static_cast<int>(out[i * 2]) + static_cast<int>(out[i * 2 + 1])) <= 1);
+            }
+            if (i == 32 || i == 128 || i == Grain - 1) {
+                const int expected = static_cast<int>(0.9f * expectedGain * 32767.0f);
+                Require(std::abs(static_cast<int>(out[i * 2]) - expected) <= 1);
+                Require(std::abs(static_cast<int>(out[i * 2 + 1]) + expected) <= 1);
+            }
+        }
+        Require(sceNgs2SystemDestroy(system, nullptr) == SCE_NGS2_OK);
+    }
+    ResetBuffers(firstBuf);
+}
+
 int main() {
     Require(std::atexit(RenderAfterStaticTeardown) == 0);
     TestErrorsAndInfo();
@@ -3831,6 +4178,8 @@ int main() {
     TestSystemOptionFlags();
 
     if (!Ps4Library) {
+        TestStandardMasteringGainRamp();
+        TestStandardMasteringGainAfterCallback();
         TestMasteringGainAfterRemap();
         TestDefaultMapLikePs5();
     }
@@ -3892,6 +4241,7 @@ int main() {
     TestSilentRenderValidation();
     TestAllocator();
     TestCustomSamplerRackWithoutWaveformBlocks();
+    TestRenderScratchAndChunkedPcm();
     exitSystem = CreateSystem();
     return 0;
 }

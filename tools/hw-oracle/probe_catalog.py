@@ -30,6 +30,7 @@ PS5_CHIP_ID = 0x13fc
 PS5_TARGET = "gfx1013"
 IDENTIFIER = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 INSTRUCTION = re.compile(r"[a-z][a-z0-9_]*\Z")
+LOCAL_LABEL = re.compile(r"\.L[A-Za-z0-9_]+:")
 DECIMAL_WORD = re.compile(r"[0-9]+\Z")
 HEX_WORD = re.compile(r"0[xX][0-9a-fA-F]+\Z")
 
@@ -76,7 +77,7 @@ def validate_probe(probe, index):
         raise ValueError(f"probe {probe_id} description must be nonempty text")
     body = probe["body"]
     body_lines = [line.strip() for line in body.splitlines() if line.strip()] if isinstance(body, str) else []
-    mnemonics = [line.split()[0] for line in body_lines]
+    mnemonics = [line.split()[0] for line in body_lines if not LOCAL_LABEL.fullmatch(line)]
     if not body_lines or mnemonics.count(instruction) != 1 or any(
             not INSTRUCTION.fullmatch(mnemonic) or mnemonic == "s_endpgm" for mnemonic in mnemonics) or any(
             marker in line for line in body_lines for marker in ("#", ";")):

@@ -62,9 +62,11 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -101,6 +103,19 @@ template<typename T>
 void WriteGuest(T* address, const T& value, const char* message) {
     if (!GuestPtr<T>(address).CopyOut(value))
         throw std::invalid_argument(message);
+}
+
+bool GuestWritableWithHostWrite(void* address, std::size_t size) {
+    if (!address)
+        return false;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(address, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 template<typename TValue>
@@ -152,12 +167,12 @@ VectorPlan<TValue> PrepareVectorWrite(const WebRtcNackVector<TValue>& vector, co
         plan.newEnd = grown + size;
         plan.newCapacityEnd = grown + size;
         plan.oldToFree = vector.begin;
-        if (!GuestWritable_nid_no_patch(grown, size * sizeof(TValue)) ||
+        if (!GuestWritableWithHostWrite(grown, size * sizeof(TValue)) ||
             !GuestBytes(grown).CopyOut(values, size * sizeof(TValue)))
             throw std::invalid_argument("Nack vector destination is not writable");
         return plan;
     }
-    if (!GuestWritable_nid_no_patch(vector.begin, size * sizeof(TValue)))
+    if (!GuestWritableWithHostWrite(vector.begin, size * sizeof(TValue)))
         throw std::invalid_argument("Nack vector destination is not writable");
     plan.previousData.resize(size);
     if (!GuestBytes(vector.begin).CopyIn(plan.previousData.data(), size * sizeof(TValue)))
@@ -222,7 +237,7 @@ bool APS5_VABI NackCreate_nid_no_patch(const WebRtcRtcpNack* nack, std::uint8_t*
         throw std::invalid_argument("Nack::Create requires a packet object, a buffer and an index");
     const auto hostNack = ReadGuest(nack, "Nack::Create requires a readable packet object");
     std::size_t hostIndex = ReadGuest(index, "Nack::Create requires a readable index");
-    if (!GuestWritable_nid_no_patch(index, sizeof(*index)))
+    if (!GuestWritableWithHostWrite(index, sizeof(*index)))
         throw std::invalid_argument("Nack::Create requires a writable index");
     if (hostIndex > maxLength)
         throw std::invalid_argument("Nack::Create index is past the end of the buffer");
@@ -256,7 +271,7 @@ bool APS5_VABI NackCreate_nid_no_patch(const WebRtcRtcpNack* nack, std::uint8_t*
             WriteBigEndian(encoded.data() + offset + 2, item.bitmask, 2);
             offset += NackItemLength;
         }
-        if (!GuestWritable_nid_no_patch(packet + hostIndex, encoded.size()) ||
+        if (!GuestWritableWithHostWrite(packet + hostIndex, encoded.size()) ||
             !GuestBytes(packet + hostIndex).CopyOut(encoded.data(), encoded.size()))
             throw std::invalid_argument("Nack::Create requires a writable destination buffer");
         hostIndex += encoded.size();
@@ -283,7 +298,7 @@ void* const Vtable[] = {
 extern "C" {
 
 bool APS5_VABI _ZN6webrtc4rtcp4Nack5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRtcRtcpNack* nack, const WebRtcRtcpCommonHeader* packet) {
-    if (!nack || !GuestWritable_nid_no_patch(nack, sizeof(*nack)))
+    if (!nack || !GuestWritableWithHostWrite(nack, sizeof(*nack)))
         throw std::invalid_argument("Nack::Parse requires a writable packet object");
     if (!packet)
         throw std::invalid_argument("Nack::Parse requires an object and common header");
@@ -329,7 +344,7 @@ bool APS5_VABI _ZN6webrtc4rtcp4Nack5ParseERKNS0_12CommonHeaderE_nid_postfix(WebR
 }
 
 void APS5_VABI _ZN6webrtc4rtcp4NackC1Ev_nid_postfix(WebRtcRtcpNack* nack) {
-    if (!nack || !GuestWritable_nid_no_patch(nack, sizeof(*nack)))
+    if (!nack || !GuestWritableWithHostWrite(nack, sizeof(*nack)))
         throw std::invalid_argument("Nack constructor requires a writable packet object");
     WebRtcRtcpNack host{};
     host.vtable = Vtable + 2;

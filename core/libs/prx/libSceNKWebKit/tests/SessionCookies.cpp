@@ -6,14 +6,26 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -308,6 +320,198 @@ void CheckRejectedInput() {
     Require(threw);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    void Protect() {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(base + pageSize, pageSize, PAGE_READONLY, &oldProtect) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(base + pageSize, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+template<typename Fn>
+void RequireThrowsInvalidArgument(Fn&& fn) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    static constexpr char roText[] = "ro-cookie";
+    std::memcpy(pages.ReadOnly() + 128, roText, sizeof(roText) - 1);
+    NKWebKit::WtfAbi::StringImpl roImpl{2, static_cast<unsigned>(sizeof(roText) - 1), pages.ReadOnly() + 128, 4};
+    std::memcpy(pages.ReadOnly(), &roImpl, sizeof(roImpl));
+    pages.Protect();
+
+    const unsigned isolatedSession = 77;
+    const auto target = MakeAddress("https", "guarded.test", "/app");
+    const auto* guardUrl = reinterpret_cast<const URL*>(pages.Guard());
+    const auto* guardVector = reinterpret_cast<const CookieVector*>(pages.Guard());
+    const auto* guardCookie = reinterpret_cast<const Cookie*>(pages.Guard());
+
+    CookieVector emptyVec;
+    errno = EAGAIN;
+
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, guardUrl);
+    });
+
+    URL badUrlImpl = target.url;
+    badUrlImpl.impl = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(pages.Guard());
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlImpl);
+    });
+
+    NKWebKit::WtfAbi::StringImpl badStringData{2, 8, pages.Guard(), 4};
+    URL badUrlData = target.url;
+    badUrlData.impl = &badStringData;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlData);
+    });
+
+    URL badUrlQueryEnd = target.url;
+    badUrlQueryEnd.queryEnd = static_cast<unsigned>(target.text.size()) + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlQueryEnd);
+    });
+
+    URL badUrlHostPastPath = target.url;
+    badUrlHostPastPath.hostEnd = badUrlHostPastPath.pathAfterLastSlash + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, &badUrlHostPastPath, &target.url);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, &target.url, &badUrlHostPastPath);
+    });
+
+    URL badUrlPortOverflow = target.url;
+    badUrlPortOverflow.bits |= (7u << 3);
+    badUrlPortOverflow.pathAfterLastSlash = badUrlPortOverflow.hostEnd + 1;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlPortOverflow);
+    });
+
+    URL badUrlCredsAtHostEnd = target.url;
+    badUrlCredsAtHostEnd.userEnd = badUrlCredsAtHostEnd.hostEnd;
+    badUrlCredsAtHostEnd.passwordEnd = badUrlCredsAtHostEnd.hostEnd;
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &badUrlCredsAtHostEnd);
+    });
+
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, guardVector, &target.url, &target.url);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, guardUrl, &target.url);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, &emptyVec, &target.url, guardUrl);
+    });
+
+    struct RawVec {
+        Cookie* buffer;
+        unsigned capacity;
+        unsigned size;
+    };
+    RawVec badBufVec{reinterpret_cast<Cookie*>(pages.Guard()), 1, 1};
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, reinterpret_cast<const CookieVector*>(&badBufVec), &target.url, &target.url);
+    });
+    RawVec overflowSizeVec{nullptr, 0, 1};
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, reinterpret_cast<const CookieVector*>(&overflowSizeVec), &target.url, &target.url);
+    });
+
+    struct RawCookieStorage {
+        alignas(Cookie) unsigned char bytes[sizeof(Cookie)];
+    };
+    std::array<RawCookieStorage, 2> rawBatch{};
+    Cookie validCookie = MakeCookie("first", "ok", "guarded.test", "/app");
+    Cookie badCookie = MakeCookie("second", "bad", "guarded.test", "/app");
+    std::memcpy(rawBatch[0].bytes, &validCookie, sizeof(Cookie));
+    std::memcpy(rawBatch[1].bytes, &badCookie, sizeof(Cookie));
+    auto* guardImpl = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(pages.Guard());
+    std::memcpy(rawBatch[1].bytes + offsetof(Cookie, name), &guardImpl, sizeof(guardImpl));
+    RawVec batchVec{reinterpret_cast<Cookie*>(rawBatch.data()), 2, 2};
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, reinterpret_cast<const CookieVector*>(&batchVec), &target.url, &target.url);
+    });
+    Require(_ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &target.url).size == 0);
+
+    RawCookieStorage badPortsCookie{};
+    std::memcpy(badPortsCookie.bytes, &validCookie, sizeof(Cookie));
+    struct RawPorts {
+        std::uint16_t* buffer;
+        unsigned capacity;
+        unsigned size;
+    } badPorts{reinterpret_cast<std::uint16_t*>(pages.Guard()), 2, 2};
+    std::memcpy(badPortsCookie.bytes + offsetof(Cookie, ports), &badPorts, sizeof(badPorts));
+    RawVec badPortsVec{reinterpret_cast<Cookie*>(&badPortsCookie), 1, 1};
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, reinterpret_cast<const CookieVector*>(&badPortsVec), &target.url, &target.url);
+    });
+
+    RawCookieStorage roNameCookie{};
+    std::memcpy(roNameCookie.bytes, &validCookie, sizeof(Cookie));
+    auto* roImplPtr = reinterpret_cast<NKWebKit::WtfAbi::StringImpl*>(pages.ReadOnly());
+    std::memcpy(roNameCookie.bytes + offsetof(Cookie, name), &roImplPtr, sizeof(roImplPtr));
+    RawVec roVec{reinterpret_cast<Cookie*>(&roNameCookie), 1, 1};
+    _ZN7WebCore21NetworkStorageSession10setCookiesERKN3WTF6VectorINS_6CookieELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEERKNS1_3URLESB_(&isolatedSession, reinterpret_cast<const CookieVector*>(&roVec), &target.url, &target.url);
+    auto stored = _ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &target.url);
+    Require(stored.size == 1 && Text(stored[0].name) == "ro-cookie");
+
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession12deleteCookieERKNS_6CookieE(&isolatedSession, guardCookie);
+    });
+    RequireThrowsInvalidArgument([&] {
+        _ZN7WebCore21NetworkStorageSession12deleteCookieERKNS_6CookieE(&isolatedSession, reinterpret_cast<const Cookie*>(rawBatch[1].bytes));
+    });
+    _ZN7WebCore21NetworkStorageSession12deleteCookieERKNS_6CookieE(&isolatedSession, reinterpret_cast<const Cookie*>(&roNameCookie));
+    Require(_ZN7WebCore21NetworkStorageSession10getCookiesERKN3WTF3URLE(&isolatedSession, &target.url).size == 0);
+
+    Require(errno == EAGAIN);
+}
+
 void* APS5_VABI HeapAllocate(std::size_t bytes) {
     return std::malloc(bytes == 0 ? 1 : bytes);
 }
@@ -353,6 +557,7 @@ void Run() {
     CheckCaseSensitiveKeys();
     CheckCommentURL();
     CheckRejectedInput();
+    CheckGuardedPointers();
 }
 
 }

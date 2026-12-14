@@ -11,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -153,6 +154,10 @@ int main() {
         std::puts("filter mode 3 tests passed");
         return 0;
     } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("does not support min/max filtering") != std::string_view::npos) {
+            std::puts("skipped, the device does not support min/max filtering for the texture format the test samples");
+            return VulkanTestSkipped;
+        }
         std::cerr << error.what() << '\n';
         return 1;
     }

@@ -2581,18 +2581,33 @@ void leaveBeforeCallees(std::vector<std::uint32_t>& code, std::uint32_t linkedWo
 
 }
 
-SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {
+namespace {
+
+SplitTableCallProgram continuationProgram(std::vector<std::uint32_t> code, const TableCallContinuationFrame& frame, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}) {
+    const std::vector<SplitStateAbi::Point> stored(points);
+    return {std::move(code), SplitStateAbi::Encode({stored, frame.continuation.registers, frame.slots, frame.call.targetRegister, selected, assumed})};
+}
+
+}
+
+TableCallContinuationFrame PrepareTableCallContinuation(const RdnaProgram& program, const TableCall& call, const TableCallContinuation& continuation) {
     using SplitStateAbi::Action;
     using SplitStateAbi::Area;
     const auto callIndex = instructionIndexOfProgramCounter(program, continuation.callProgramCounter);
     const auto headerIndex = instructionIndexOfProgramCounter(program, continuation.headerProgramCounter);
     const auto replayIndex = instructionIndexOfProgramCounter(program, continuation.replayProgramCounter);
     if (callIndex == InvalidControlFlowId || headerIndex == InvalidControlFlowId || replayIndex == InvalidControlFlowId || headerIndex < 2u || replayIndex < headerIndex || replayIndex > callIndex || callIndex + 1u >= program.instructions.size()) throw std::logic_error("table call continuation does not match its program");
+    TableCallContinuationFrame frame;
+    frame.programWords.assign(program.code.begin(), program.code.end());
+    frame.program = {frame.programWords, program.instructions};
+    frame.call = call;
+    frame.continuation = continuation;
     const auto end = instructionEndProgramCounter(program.instructions.back()) / 4u;
     const std::vector<std::uint32_t> words(program.code.begin(), program.code.begin() + end);
-    const auto returnProgramCounter = program.instructions[callIndex + 1u].programCounter;
+    frame.returnProgramCounter = program.instructions[callIndex + 1u].programCounter;
     auto relocated = words;
-    const auto startStub = static_cast<std::uint32_t>(relocated.size());
+    frame.startStub = static_cast<std::uint32_t>(relocated.size());
+    const auto startStub = frame.startStub;
     relocated.insert(relocated.end(), {CompareNotZeroWord | call.targetRegister, 0u, CompareNotZeroWord | (call.targetRegister + 1u), 0u, EndProgramWord});
     const auto startResume = static_cast<std::uint32_t>(relocated.size());
     relocated[startStub + 1u] = branchWord(BranchSccOneWord, startStub + 1u, startResume);
@@ -2604,51 +2619,59 @@ SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, co
     const auto headerStub = static_cast<std::uint32_t>(relocated.size());
     const auto before = instructionWords(program, headerIndex - 1u);
     relocated.insert(relocated.end(), before.begin(), before.end());
-    const auto go = static_cast<std::uint32_t>(relocated.size());
+    frame.go = static_cast<std::uint32_t>(relocated.size());
+    const auto go = frame.go;
     relocated.insert(relocated.end(), {NopWord, EndProgramWord});
     const auto beforeProgramCounter = program.instructions[headerIndex - 1u].programCounter;
     replaceInstruction(relocated, program, beforeProgramCounter, branchWord(BranchWord, beforeProgramCounter / 4u, headerStub));
-    const auto slots = SplitStateAbi::SlotCount(continuation.registers);
-    const auto plan = [&](std::vector<std::uint32_t> code, std::uint64_t selected, std::initializer_list<SplitStateAbi::Point> points, std::span<const std::uint32_t> assumed = {}) {
-        const std::vector<SplitStateAbi::Point> stored(points);
-        return SplitTableCallProgram{std::move(code), SplitStateAbi::Encode({stored, continuation.registers, slots, call.targetRegister, selected, assumed})};
-    };
-    SplitTableCallPrograms programs;
-    programs.continuation = true;
-    programs.stateVectors = slots;
+    frame.slots = SplitStateAbi::SlotCount(continuation.registers);
     auto entry = words;
     replaceInstruction(entry, program, continuation.callProgramCounter, EndProgramWord);
-    programs.entry = plan(std::move(entry), 0u, {
+    frame.entry = continuationProgram(std::move(entry), frame, 0u, {
         {0u, false, Action::ClearTarget, Area::Exit},
         {continuation.replayProgramCounter, false, Action::SaveState, Area::Exit},
         {continuation.callProgramCounter, false, Action::StoreTarget, Area::Exit},
     });
     auto resume = relocated;
-    resume[go] = branchWord(BranchWord, go, returnProgramCounter / 4u);
+    resume[go] = branchWord(BranchWord, go, frame.returnProgramCounter / 4u);
     replaceInstruction(resume, program, continuation.callProgramCounter, EndProgramWord);
-    programs.resume = plan(std::move(resume), 0u, {
+    frame.resume = continuationProgram(std::move(resume), frame, 0u, {
         {startStub * 4u, false, Action::LoadTarget, Area::Exit},
         {go * 4u, false, Action::LoadState, Area::Exit},
         {go * 4u, false, Action::ClearTarget, Area::Exit},
         {continuation.replayProgramCounter, false, Action::SaveState, Area::Exit},
         {continuation.callProgramCounter, false, Action::StoreTarget, Area::Exit},
     });
-    auto served = relocated;
-    served[go] = branchWord(BranchWord, go, continuation.replayProgramCounter / 4u);
-    const auto servedProgram = RdnaInstructionDecoder{}.Decode(served);
-    const std::vector<TableCall> calls{call};
-    for (const auto& callee : callees) {
-        const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
-        auto linked = LinkCalls(servedProgram, {}, {}, calls, linkedCallees);
-        for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
-        replaceInstruction(linked.code, program, returnProgramCounter, EndProgramWord);
-        leaveBeforeCallees(linked.code, go + 2u, go + 1u);
-        programs.callees.push_back(plan(std::move(linked.code), callee.target, {
-            {startStub * 4u, false, Action::LoadTarget, Area::Exit},
-            {go * 4u, false, Action::LoadState, Area::Exit},
-            {returnProgramCounter, false, Action::SaveState, Area::Exit},
-        }, continuation.assumed));
-    }
+    frame.servedWords = std::move(relocated);
+    frame.servedWords[go] = branchWord(BranchWord, go, continuation.replayProgramCounter / 4u);
+    frame.served = RdnaInstructionDecoder{}.Decode(frame.servedWords);
+    return frame;
+}
+
+SplitTableCallProgram BuildTableCallContinuationCallee(const TableCallContinuationFrame& frame, const TableCallee& callee) {
+    using SplitStateAbi::Action;
+    using SplitStateAbi::Area;
+    const std::vector<TableCall> calls{frame.call};
+    const std::vector<std::vector<TableCallee>> linkedCallees{{callee}};
+    auto linked = LinkCalls(frame.served, {}, {}, calls, linkedCallees);
+    for (const auto fallback : linked.fallbacks) linked.code[fallback / 4u] = EndProgramWord;
+    replaceInstruction(linked.code, frame.program, frame.returnProgramCounter, EndProgramWord);
+    leaveBeforeCallees(linked.code, frame.go + 2u, frame.go + 1u);
+    return continuationProgram(std::move(linked.code), frame, callee.target, {
+        {frame.startStub * 4u, false, Action::LoadTarget, Area::Exit},
+        {frame.go * 4u, false, Action::LoadState, Area::Exit},
+        {frame.returnProgramCounter, false, Action::SaveState, Area::Exit},
+    }, frame.continuation.assumed);
+}
+
+SplitTableCallPrograms BuildTableCallContinuation(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, const TableCallContinuation& continuation) {
+    auto frame = PrepareTableCallContinuation(program, call, continuation);
+    SplitTableCallPrograms programs;
+    programs.continuation = true;
+    programs.stateVectors = frame.slots;
+    for (const auto& callee : callees) programs.callees.push_back(BuildTableCallContinuationCallee(frame, callee));
+    programs.entry = std::move(frame.entry);
+    programs.resume = std::move(frame.resume);
     return programs;
 }
 

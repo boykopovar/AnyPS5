@@ -1,4 +1,5 @@
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ab_split
@@ -63,6 +65,65 @@ def log():
 
 
 class AbSplitTests(unittest.TestCase):
+    def test_cli_rejects_unmatched_settlement_at_end_of_log(self):
+        lines = log() + ["[ab] phase A 3 settled at present 222 (t 102.000 s)\n"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mismatched-final.log"
+            path.write_text("".join(lines), encoding="utf-8")
+            for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                with self.subTest(script=script, flags=flags):
+                    run = subprocess.run([sys.executable, str(Path(ab_split.__file__).with_name(script)), str(path), *flags],
+                                         capture_output=True, text=True, encoding="utf-8", timeout=5)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertEqual(run.stdout, "")
+                    self.assertIn("phase A 3 settled does not match active phase B 3", run.stderr)
+                    self.assertNotIn("Traceback", run.stderr)
+
+    def test_cli_rejects_a_report_when_the_native_profile_writer_dropped_chunks(self):
+        notice = "[profile-output] dropped 1 chunks because the diagnostic writer fell behind\n"
+        partial, separator, _ = gputime(400.0, 40.0, 8.0).partition("by program:")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile-loss.log"
+            for prefix in ("", partial + separator):
+                path.write_text("".join(log()) + prefix + notice, encoding="utf-8")
+                for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                    with self.subTest(appended=bool(prefix), script=script, flags=flags):
+                        run = subprocess.run([sys.executable, str(Path(ab_split.__file__).with_name(script)), str(path), *flags],
+                                             capture_output=True, text=True, encoding="utf-8", timeout=5)
+                        self.assertEqual(run.returncode, 2)
+                        self.assertEqual(run.stdout, "")
+                        self.assertIn("profiling output dropped chunks", run.stderr)
+
+    def test_missing_begin_before_a_future_settlement_is_rejected(self):
+        original = log()
+        missing = next(index for index, line in enumerate(original) if line.startswith("[ab] phase B 1 begins"))
+        settlement = next(index for index, line in enumerate(original) if line.startswith("[ab] phase B 1 settled"))
+        for end in (settlement + 1, len(original)):
+            lines = original[:missing] + original[missing + 1:end]
+            with self.subTest(end=end):
+                with self.assertRaisesRegex(ValueError, "phase B 1 settled does not match active phase A 0"):
+                    ab_split.split(lines)
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "missing-begin.log"
+                    path.write_text("".join(lines), encoding="utf-8")
+                    for script, flags in (("ab_split.py", []), ("ab_split.py", ["--json"]), ("ab_split_csv.py", [])):
+                        with self.subTest(script=script, flags=flags):
+                            run = subprocess.run([sys.executable, str(Path(ab_split.__file__).with_name(script)), str(path), *flags],
+                                                 capture_output=True, text=True, encoding="utf-8", timeout=5)
+                            self.assertEqual(run.returncode, 2)
+                            self.assertEqual(run.stdout, "")
+                            self.assertIn("phase B 1 settled does not match active phase A 0", run.stderr)
+                            self.assertNotIn("Traceback", run.stderr)
+
+    def test_a_late_settlement_from_an_earlier_phase_is_ignored(self):
+        original = log()
+        current = next(index for index, line in enumerate(original) if line.startswith("[ab] phase A 2 settled"))
+        for marker in ("[ab] phase B 1 settled at present 142 (t 42.000 s)\n",
+                       "[ab] phase B 2 settled at present 182 (t 72.000 s)\n"):
+            with self.subTest(marker=marker):
+                lines = original[:current + 1] + [marker] + original[current + 1:]
+                self.assertEqual(ab_split.split(lines), ab_split.split(original))
+
     def test_noise_uses_only_consecutive_phase_indices(self):
         for indices, expected in (((0, 1, 2), 30.0), ((0, 3, 4), 20.0),
                                   ((0, 1, 4), 40.0), ((0, 3, 6), None),
@@ -100,6 +161,20 @@ class AbSplitTests(unittest.TestCase):
                     else:
                         self.assertRegex(run.stdout, r"GPU busy ms/frame +105\.00 +130\.00 +\+25\.00 +\+23\.8% +-")
                         self.assertNotIn("(n 1)", run.stdout)
+
+    def test_missing_phase_boundary_omits_unverified_present_rate(self):
+        lines = log()
+        missing_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase B 1 begins"))
+        next_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase A 2 begins"))
+        complete = ab_split.split(lines)["phases"]
+        incomplete = ab_split.split(lines[:missing_begin] + lines[next_begin:])["phases"]
+
+        self.assertEqual(complete[0]["end_present"], 140)
+        self.assertIsNone(incomplete[0]["end_present"])
+        self.assertNotIn("presents/10s", incomplete[0]["metrics"])
+        self.assertNotIn("frame ms", incomplete[0]["metrics"])
+        self.assertEqual(incomplete[0]["metrics"]["GPU busy ms/frame"], complete[0]["metrics"]["GPU busy ms/frame"])
+        self.assertEqual(incomplete[1], complete[2])
 
     def test_concatenated_runs_cannot_mix_phase_statistics(self):
         lines = log() + log()
@@ -162,17 +237,16 @@ class AbSplitTests(unittest.TestCase):
             "[ab] phase B 0 settled at present 102 (t 12.000 s)\n",
         ]
 
-        _, phases = ab_split.read_log(lines)
-
-        self.assertEqual(len(phases), 1)
-        self.assertEqual(phases[0]["kind"], "A")
-        self.assertIsNone(phases[0]["settled"])
+        with self.assertRaisesRegex(ValueError, "phase B 0 settled does not match active phase A 0"):
+            ab_split.read_log(lines)
 
         lines.append(
             "[ab] phase A 0 settled at present 103 (t 13.000 s)\n"
         )
 
         _, phases = ab_split.read_log(lines)
+        self.assertEqual(len(phases), 1)
+        self.assertEqual(phases[0]["kind"], "A")
         self.assertEqual(phases[0]["settled"], (103, 13.0))
 
     def test_notices_after_a_settled_line_do_not_start_a_report_window(self):
@@ -218,6 +292,13 @@ class AbSplitTests(unittest.TestCase):
         row = ab_split.parse_report("gputime", gputime(400.0, 40.0, 8.0))
         self.assertEqual(row["classes"], {"staging-in": 8.0, "present-blit": 4.0})
         self.assertEqual(row["programs"], {"0x1000": 40.0, "0x2000": 5.0})
+
+    def test_sampled_line_counts_only_its_sampled_presents(self):
+        text = gputime(400.0, 40.0, 8.0, presents=3).replace(
+            "outside every range;", "outside every range; sampled 1 present in 16, unsampled batch 1800 ms in 37 presents;")
+        row = ab_split.parse_report("gputime", text)
+        self.assertEqual((row["total"], row["presents"]), (400.0, 3))
+        self.assertEqual(row["classes"], {"staging-in": 8.0, "present-blit": 4.0})
 
     def test_draw_variants_are_not_summed_into_program_keys(self):
         row = ab_split.parse_report("gputime", gputime(400.0, 40.0, 8.0).replace("0x2000 x4 5ms", "0x2000 x4 5ms draw 0x3000 x3 30ms"))
@@ -521,6 +602,14 @@ class TextReportTests(unittest.TestCase):
         self.assertTrue(text.startswith("[ab] configuration line missing"))
         self.assertIn("unfinished", text)
 class ReadLogRefusalTests(unittest.TestCase):
+    def test_encoding_check_and_log_read_use_the_same_open_stream(self):
+        first = io.BufferedReader(io.BytesIO(b"\xef\xbb\xbf[ab] original\n"))
+        with patch.object(Path, "open", side_effect=[first, io.StringIO("[ab] replacement\n")]) as opened:
+            with ab_split.open_log("run.log") as stream:
+                self.assertEqual(stream.read(), "[ab] original\n")
+        opened.assert_called_once_with("rb")
+        self.assertTrue(first.closed)
+
     def test_read_log_refuses_two_runs_in_one_log(self):
         with self.assertRaisesRegex(ValueError, 'multiple A/B runs in one log'):
             ab_split.read_log(['[ab] in-run A/B: first', '[ab] in-run A/B: second'])
@@ -584,6 +673,28 @@ class AbRotationTests(unittest.TestCase):
         self.assertAlmostEqual(busy["noise"]["mean"], 10.0)
         self.assertEqual(busy["noise"]["n"], 4)
         self.assertNotIn("arm", busy)
+
+    def test_cli_names_the_only_non_default_arm(self):
+        rotated = plan_log(["A", "X"], True, 2, {"X": 10.0})
+        partial = plan_log(["A", "B", "X"], False, 1, {"B": 10.0})
+        partial = partial[:next(index for index, line in enumerate(partial)
+                                if line.startswith("[ab] phase X "))]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.log"
+            for lines, arm in ((rotated, "X"), (partial, "B")):
+                with self.subTest(arm=arm):
+                    path.write_text("".join(lines), encoding="utf-8")
+                    command = [sys.executable, ab_split.__file__, str(path)]
+                    completed = subprocess.run([*command, "--json"], capture_output=True, text=True, check=True)
+                    rows = json.loads(completed.stdout)["metrics"]
+                    busy, = (row for row in rows if row["metric"].startswith("GPU busy ms/frame"))
+                    self.assertEqual(busy["metric"], f"GPU busy ms/frame [{arm}]")
+                    self.assertEqual(busy["arm"], arm)
+                    rendered = subprocess.run(command, capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", rendered.stdout)
+                    csv_tool = Path(ab_split.__file__).with_name("ab_split_csv.py")
+                    csv_result = subprocess.run([sys.executable, csv_tool, path], capture_output=True, text=True, check=True)
+                    self.assertIn(f"GPU busy ms/frame [{arm}]", csv_result.stdout)
 
     def test_two_arms_with_rotation_pair_b_only_with_the_a_of_its_cycle(self):
         phases = [{"kind": kind, "index": index} for index, kind in enumerate("ABBAABBA")]

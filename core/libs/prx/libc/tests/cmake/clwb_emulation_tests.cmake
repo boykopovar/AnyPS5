@@ -1,0 +1,7 @@
+if(BUILD_TESTING)
+    add_test_executable(clwb_emulation_tests ${LIBS_INCLUDE_DIR}/tests/ClwbEmulation.cpp)
+    target_include_directories(clwb_emulation_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(clwb_emulation_tests)
+    add_test(NAME clwb_emulation COMMAND clwb_emulation_tests)
+    set_tests_properties(clwb_emulation PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "clwb emulation: all cases passed")
+endif()

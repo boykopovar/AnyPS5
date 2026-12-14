@@ -11,7 +11,7 @@ std::atomic<std::uint64_t> labelFallbacks[5] = {};
 
 std::atomic<std::uint64_t> queuedLabels{0}, labelGroups{0}, immediateLabels{0};
 
-std::atomic<std::uint64_t> packetLockRecords{0}, packetLockSubmits{0}, packetLockDeferred{0}, packetSubmitDeferred{0}, captureTryRecords{0}, captureRetries{0}, captureChangeRetries{0}, suspendPoints{0};
+std::atomic<std::uint64_t> packetLockRecords{0}, packetLockSubmits{0}, packetLockDeferred{0}, packetSubmitDeferred{0}, captureTryRecords{0}, captureRetries{0}, captureChangeRetries{0}, captureChecks{0}, captureChecksSkipped{0}, suspendPoints{0};
 
 std::atomic<std::uint64_t> recordTriesSkipped{0};
 
@@ -23,7 +23,7 @@ std::atomic<std::uint64_t> triesFailed[TrySites] = {};
 
 std::atomic<std::uint64_t> storesOnGpu{0}, storesBehindCompletions{0}, storesOnCpu{0}, storesSyncedUnimported{0}, storesDrained{0}, dmaFills{0}, copiesToHostMemory{0}, copiesBehindPendingSources{0}, pipelinedCopiesBehindPendingSources{0}, sampleDumpsQueued{0};
 
-std::map<std::uint32_t, std::uint64_t> drainCounts;
+std::map<std::uint32_t, std::uint64_t>& drainCounts = *new std::map<std::uint32_t, std::uint64_t>;
 
 std::uint64_t drainTotal = 0;
 

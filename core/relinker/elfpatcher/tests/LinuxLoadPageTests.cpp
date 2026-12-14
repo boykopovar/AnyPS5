@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -183,6 +184,21 @@ void ZeroFileBytesStayInPlace() {
     const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
     RequireImage(output, source, headers, "zero bytes below the next segment");
     Require(OutputOffset(output, 0x2c20) == 0x2c20, "a segment whose page already reads right was moved");
+}
+
+void EmptyLoadInsideSharedPagePreservesAlignment() {
+    auto source = Fixture(0x3000);
+    std::fill(source.begin() + 0x1000, source.begin() + 0x1800, std::uint8_t{0x5A});
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1000, 0x2000, 0x800, 0x800, 6),
+        Load(0x1800, 0x2800, 0, 0x800, 6, 0x8000),
+    };
+    const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+    RequireImage(output, source, headers, "mid-page zero-file-size segment with a large alignment");
+    Require(OutputOffset(output, 0x2800) != 0x1800, "mid-page zero-file-size segment was not moved");
+    Require(OutputAlignment(output, 0x2800) == kPage, "moved zero-file-size segment retained its large alignment");
+    Require(MaximumAlignment(output) == 0x8000, "zero-file-size segment lost the original base alignment");
 }
 
 void DataBelowASegmentWithoutFileBytes() {
@@ -392,6 +408,39 @@ void CongruentLargeAlignmentOnASharedPage() {
     Require(MaximumAlignment(fixed) == 0x4000, "the largest PT_LOAD alignment at a fixed base fell to " + std::to_string(MaximumAlignment(fixed)));
 }
 
+void RepairsIncongruentLargeAlignmentAtPageStart() {
+    auto source = Fixture(0x2000);
+    std::fill(source.begin() + 0x1000, source.begin() + 0x1100, std::uint8_t{0xAA});
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1000, 0x5000, 0x100, 0x100, 6, 0x8000),
+    };
+    const auto output = Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", true, false, {});
+    RequireImage(output, source, headers, "page-aligned segment with an incongruent large alignment");
+    Require(OutputOffset(output, 0x5000) != 0x1000, "segment with an incongruent large alignment was not moved");
+    Require(OutputAlignment(output, 0x5000) == kPage, "repaired segment still declares an incongruent large alignment");
+    Require(MaximumAlignment(output) == 0x8000, "the original base alignment was not preserved");
+    const auto fixed = Patcher(0x400000).Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    Require(MaximumAlignment(fixed) == 0x8000, "the original base alignment was not preserved at a fixed base");
+
+    const std::vector<Domain::ProgramHeader> bssHeaders{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1000, 0x5000, 0, 0x100, 6, 0x8000),
+    };
+    const auto bssOutput = Patcher().Patch(source, bssHeaders, {}, 0, "$ORIGIN/libs", true, false, {});
+    RequireImage(bssOutput, source, bssHeaders, "zero-file-size segment with an incongruent large alignment");
+    Require(OutputAlignment(bssOutput, 0x5000) == kPage, "zero-file-size segment still declares an incongruent large alignment");
+    Require(MaximumAlignment(bssOutput) == 0x8000, "zero-file-size segment lost the original base alignment");
+
+    const std::vector<Domain::ProgramHeader> unalignedBssHeaders{
+        Load(0x400, 0x400, 0x10, 0x10, 5),
+        Load(0x1100, 0x5000, 0, 0x100, 6, 0x8000),
+    };
+    const auto unalignedBssOutput = Patcher().Patch(source, unalignedBssHeaders, {}, 0, "$ORIGIN/libs", true, false, {});
+    Require(OutputAlignment(unalignedBssOutput, 0x5000) == 1, "zero-file-size segment with a page-incongruent offset retained an invalid alignment");
+    Require(MaximumAlignment(unalignedBssOutput) == 0x8000, "page-incongruent zero-file-size segment lost the original base alignment");
+}
+
 void LargeAlignmentAtAFixedBaseIsRefused() {
     for (const auto alignment : {std::uint64_t{0x80000000}, std::uint64_t{0x8000000000000000}}) {
         auto source = Fixture(0x2000);
@@ -410,6 +459,46 @@ void LargeAlignmentAtAFixedBaseIsRefused() {
     }
 }
 
+void RelocationIntoAReadOnlyOwnerIsRefused() {
+    for (const std::uint64_t offset : {0x1ffcu, 0x2ffcu}) {
+        auto source = Fixture(0x3000);
+        Write<std::uint64_t>(source, 24, 0x400);
+        const std::vector<Domain::ProgramHeader> headers{
+            Load(0, 0, 0x1000, 0x1000, 5),
+            Load(0x1000, 0x1000, 0x2000, 0x2000, 6),
+            Load(0x2000, 0x2000, 0x1000, 0x2000, 4),
+        };
+        Domain::SysVDynamicSection dynamic;
+        dynamic.RelaData.resize(24);
+        Write<std::uint64_t>(dynamic.RelaData, 0, offset);
+        Write<std::uint64_t>(dynamic.RelaData, 8, 8);
+        bool refused = false;
+        try {
+            (void)Patcher().Patch(source, headers, dynamic, 0, "$ORIGIN/libs", false, false, {});
+        } catch (const Domain::RelinkerException& error) {
+            refused = std::string_view(error.what()).find("a writable PT_LOAD segment") != std::string_view::npos
+                && std::string_view(error.what()).find("RELA r_offset") != std::string_view::npos;
+        }
+        Require(refused, "a relocation whose bytes cross into the read-only owner of an overlapping load was accepted");
+    }
+}
+
+void LoadRangeOverflowIsRefused() {
+    auto source = Fixture(0x3000);
+    Write<std::uint64_t>(source, 24, 0x2000);
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0, 0, 0x2000, 0x2000, 7),
+        Load(0x2000, 0x2000, 0x1000, 0xfffffffffffff000ull, 7),
+    };
+    bool refused = false;
+    try {
+        (void)Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    } catch (const Domain::RelinkerException& error) {
+        refused = std::string_view(error.what()).find("memory range beyond the address space") != std::string_view::npos;
+    }
+    Require(refused, "a PT_LOAD whose memory range wraps the address space was accepted");
+}
+
 }
 
 int main() {
@@ -421,6 +510,7 @@ int main() {
         ZeroFillBelowASegmentWithoutFileBytes();
         IncongruentSegmentWithoutFileBytes();
         ZeroPageBelowASegmentWithoutFileBytesStaysInPlace();
+        EmptyLoadInsideSharedPagePreservesAlignment();
         TrampolineDisplacementAcrossInt64Max();
         TrampolineDisplacementBeyondInt64Range();
         IncongruentSegmentAtPageStart();
@@ -429,7 +519,10 @@ int main() {
         LargeAlignmentMovesToThePage();
         LargeAlignmentOnASharedPage();
         CongruentLargeAlignmentOnASharedPage();
+        RepairsIncongruentLargeAlignmentAtPageStart();
         LargeAlignmentAtAFixedBaseIsRefused();
+        RelocationIntoAReadOnlyOwnerIsRefused();
+        LoadRangeOverflowIsRefused();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

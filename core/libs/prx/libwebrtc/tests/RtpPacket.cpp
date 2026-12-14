@@ -2,6 +2,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,16 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -279,6 +290,91 @@ void TestThrows() {
     Destroy(small);
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    const Bytes valid = Header(0x80);
+    errno = EAGAIN;
+
+    auto* guardPacket = reinterpret_cast<WebRtcRtpPacket*>(pages.Guard());
+    auto* roPacket = reinterpret_cast<WebRtcRtpPacket*>(pages.ReadOnly());
+    auto* straddlingPacket = reinterpret_cast<WebRtcRtpPacket*>(pages.Guard() - sizeof(void*));
+    for (WebRtcRtpPacket* invalid : {guardPacket, roPacket, straddlingPacket}) {
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(invalid, valid.data(), valid.size()); }));
+        Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(invalid, nullptr, 0); }));
+    }
+
+    WebRtcRtpPacket packet = Constructed();
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard(), 12); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard(), 4); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, valid.data(), ~std::size_t{0}); }));
+    std::memcpy(pages.Guard() - 12, valid.data(), 12);
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&packet, pages.Guard() - 12, 16); }));
+
+    WebRtcRtpPacket badBacking = Constructed();
+    auto* savedBacking = badBacking.buffer.buffer;
+    badBacking.buffer.buffer = reinterpret_cast<WebRtcRefCountedBuffer*>(pages.Guard());
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&badBacking, valid.data(), valid.size()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&badBacking, nullptr, 0); }));
+    badBacking.buffer.buffer = savedBacking;
+    Destroy(badBacking);
+
+    WebRtcRefCountedBuffer roDataBacking{12, 64, pages.ReadOnly(), 1};
+    WebRtcRtpPacket roDataPacket{};
+    roDataPacket.buffer = {&roDataBacking, 0, 12};
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&roDataPacket, valid.data(), valid.size()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&roDataPacket, nullptr, 0); }));
+
+    WebRtcRtpPacket badEntries = Constructed();
+    badEntries.extensionEntries.begin = reinterpret_cast<WebRtcRtpExtensionInfo*>(pages.Guard());
+    badEntries.extensionEntries.end = badEntries.extensionEntries.begin;
+    badEntries.extensionEntries.capacityEnd = badEntries.extensionEntries.begin + 4;
+    const Bytes withExt = Joined(Header(0x90), {0xbe, 0xde, 0, 1, 0x10, 0xaa, 0, 0});
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc9RtpPacket5ParseEPKhm_nid_postfix(&badEntries, withExt.data(), withExt.size()); }));
+    badEntries.extensionEntries = {};
+    Destroy(badEntries);
+
+    Destroy(packet);
+    Require(errno == EAGAIN);
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -292,6 +388,7 @@ int main(int argc, char** argv) {
             TestHeader();
             TestFailuresClear();
             TestThrows();
+            TestGuardedPointers();
         }
         if (test.empty() || test == "extensions") {
             TestOneByteExtensions();

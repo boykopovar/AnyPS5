@@ -141,7 +141,16 @@ int EnterFrame(GuestStreamRec* stream, std::uint64_t count, const char* function
         if (count > record.size) return InvalidStreamOperation;
         record.base = QAlloc(memory, static_cast<std::int64_t>(count), error, function);
         if (error) return error;
-        const std::uint64_t readBytes = record.read(stream, record.pos, record.base, count);
+        std::uint64_t readBytes;
+        try {
+            readBytes = record.read(stream, record.pos, record.base, count);
+        } catch (...) {
+            Free(memory, record.base, function);
+            record.base = nullptr;
+            record.cursor = nullptr;
+            record.limit = nullptr;
+            throw;
+        }
         if (readBytes < count) {
             Free(memory, record.base, function);
             record.base = nullptr;
@@ -192,7 +201,7 @@ std::uint64_t Read(GuestStreamRec* stream, int* error, const char* function) {
     auto& record = Stream(stream, function);
     if (!error) Unsupported(function, "null error");
     *error = 0;
-    if (record.pos + (Bytes - 1) >= record.size) {
+    if (record.pos > record.size || record.size - record.pos < Bytes) {
         *error = InvalidStreamOperation;
         return 0;
     }
@@ -496,6 +505,9 @@ int APS5_VABI FT_Stream_ReadFields_nid_postfix(GuestStreamRec* stream, const Gue
             return finish();
         }
         if (!cursor) refuse("null frame cursor");
+        if (Address(cursor) > Address(record.limit) || bytes > Address(record.limit) - Address(cursor)) {
+            refuse("numeric field exceeds frame");
+        }
         std::uint8_t raw[4]{};
         copyIn(raw, cursor, bytes);
         std::uint64_t value = little ? LittleEndian(raw, bytes) : BigEndian(raw, bytes);
@@ -519,7 +531,12 @@ void APS5_VABI FT_Stream_Free_nid_postfix(GuestStreamRec* stream, std::int32_t e
     if (!stream) return;
     auto* memory = Load(stream, __func__).memory;
     if (!external && (!memory || !Load(memory, __func__).free)) Unsupported(__func__, "null memory release");
-    FT_Stream_Close_nid_postfix(stream);
+    try {
+        FT_Stream_Close_nid_postfix(stream);
+    } catch (...) {
+        if (!external) Free(memory, stream, __func__);
+        throw;
+    }
     if (!external) Free(memory, stream, __func__);
 }
 

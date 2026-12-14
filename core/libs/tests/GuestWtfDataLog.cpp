@@ -4,6 +4,10 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
@@ -429,6 +433,56 @@ void CheckSetDataFileAfterDefault(const std::filesystem::path& directory) {
     CheckInstalledStream(directory, installed, "installed.txt");
 }
 
+std::uintptr_t g_openResultAddr = 0;
+std::size_t g_openResultHits = 0;
+
+void OpenHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_openResultAddr && bytes == sizeof(FilePrintStreamPtr)) ++g_openResultHits;
+    errno = EIO;
+}
+
+void CheckOpenHostWriteGuard() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(mapping != nullptr, "allocate open host write page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "allocate open host write page");
+#endif
+    auto* mappedResult = static_cast<FilePrintStreamPtr*>(mapping);
+    mappedResult->pointer = nullptr;
+    g_openResultAddr = reinterpret_cast<std::uintptr_t>(mappedResult);
+    g_openResultHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&OpenHostWriteHook);
+    FilePrintStreamPtr* returned = _ZN3WTF15FilePrintStream4openEPKcS2_(mappedResult, "/wtf-data-log/hostwrite-open.txt", "wb");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(returned == mappedResult && mappedResult->pointer != nullptr, "open writes result under HostWrite hook");
+    Require(g_openResultHits == 2, "FilePrintStream::open enters HostWrite before GuestWritable");
+    _ZN3WTF15FilePrintStreamD0Ev(mappedResult->pointer);
+    mappedResult->pointer = nullptr;
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            FilePrintStreamPtr* watched = _ZN3WTF15FilePrintStream4openEPKcS2_(mappedResult, "/wtf-data-log/hostwrite-watched.txt", "wb");
+            Require(watched == mappedResult && mappedResult->pointer != nullptr, "tracked arena page passes HostWrite check");
+            _ZN3WTF15FilePrintStreamD0Ev(mappedResult->pointer);
+            mappedResult->pointer = nullptr;
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+    }
+    munmap(mapping, pageSize);
+#else
+    VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+}
+
 std::filesystem::path CreateTemporaryDirectory(const std::filesystem::path& root, const std::string& prefix) {
     auto directory = root / prefix;
     for (unsigned suffix = 1; !std::filesystem::create_directory(directory); ++suffix) {
@@ -461,6 +515,7 @@ void RunDefault(const std::filesystem::path& directory) {
     CheckBorrowedFileStaysOpen(directory, "borrow-d0.txt", DestroyD0Export, true);
     CheckBorrowedFileStaysOpen(directory, "borrow-slot1.txt", DestroySlot1, true);
     CheckOpenFailure();
+    CheckOpenHostWriteGuard();
     CheckUnusableGuestPointers(directory);
     CheckSetDataFileAfterDefault(directory);
 }

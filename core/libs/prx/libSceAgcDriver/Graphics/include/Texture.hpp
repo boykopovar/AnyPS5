@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURE_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -9,6 +10,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/UnitFlags.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -45,6 +48,30 @@ private:
 class StorageTexture;
 struct HostImportCopy;
 
+class StorageImageFormatCache {
+public:
+    bool ColorAttachment(const Context& context, VkFormat format);
+    std::optional<VkImageFormatProperties> Properties(const Context& context, const VkImageCreateInfo& image);
+
+private:
+    struct Key {
+        std::uintptr_t physical;
+        std::uintptr_t query;
+        VkFormat format;
+        VkImageType type;
+        VkImageTiling tiling;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        std::vector<VkFormat> viewFormats;
+
+        auto operator<=>(const Key&) const = default;
+    };
+
+    AgcDriver::Mutex mutex;
+    std::map<std::tuple<std::uintptr_t, std::uintptr_t, VkFormat>, bool> colorAttachments;
+    std::map<Key, std::optional<VkImageFormatProperties>> formats;
+};
+
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
 
@@ -69,6 +96,7 @@ struct SparseLevelBinds {
 
 std::optional<SparseLevelBinds> PlanSparseLevels(VkExtent3D extent, std::uint32_t mipLevels, std::uint32_t arrayLayers, VkDeviceSize alignment, std::span<const VkSparseImageMemoryRequirements> requirements, std::uint32_t firstLevel);
 bool ClearKeepsDenormals(const Context& context, VkFormat format);
+bool IntegerFormat(VkFormat format);
 bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<const std::uint32_t, 4> pattern, VkClearColorValue& clear);
 
 // A sampled texture's own VkImage with its memory, shared with the recorder while a recorded upload
@@ -143,6 +171,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
     // the source image's own (snapshots, views over other metadata); one per cache entry, so every
@@ -170,7 +199,7 @@ private:
     bool refreshSrgbExpand();
     void createFirstLayerView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
     void prepareBaseLevelView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
-    void prepareSrgbView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
+    void prepareSrgbView(VkImageViewCreateInfo viewInfo);
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
@@ -218,84 +247,6 @@ private:
 
 VkFormat AttachmentProxyFormat(const Context& context, VkFormat format);
 VkFormat SrgbTwinFormat(const Context& context, VkFormat format);
-
-class UnitFlags {
-public:
-    class Reference {
-    public:
-        Reference(std::uint64_t& word, std::uint64_t bit) : word(word), bit(bit) {}
-        operator bool() const { return (word & bit) != 0u; }
-        Reference& operator=(bool flag) {
-            word = flag ? word | bit : word & ~bit;
-            return *this;
-        }
-
-    private:
-        std::uint64_t& word;
-        std::uint64_t bit;
-    };
-
-    void assign(std::size_t size, bool flag) {
-        words.assign((size + WordBits - 1u) / WordBits, flag ? ~std::uint64_t{0} : 0u);
-        if (flag && size % WordBits != 0u) words.back() &= (std::uint64_t{1} << (size % WordBits)) - 1u;
-        count = size;
-    }
-    void clear() {
-        words.clear();
-        count = 0;
-    }
-    std::size_t size() const { return count; }
-    bool empty() const { return count == 0; }
-    bool operator[](std::size_t index) const { return ((words[index / WordBits] >> (index % WordBits)) & 1u) != 0u; }
-    Reference operator[](std::size_t index) { return {words[index / WordBits], std::uint64_t{1} << (index % WordBits)}; }
-    bool Any() const {
-        for (const auto word : words) {
-            if (word != 0u) return true;
-        }
-        return false;
-    }
-    std::size_t Count() const {
-        std::size_t total = 0;
-        for (const auto word : words) total += static_cast<std::size_t>(std::popcount(word));
-        return total;
-    }
-    bool AnyIn(std::size_t first, std::size_t length) const {
-        return eachWord(first, length, [&](std::size_t word, std::uint64_t mask) { return (words[word] & mask) != 0u; });
-    }
-    bool AllIn(std::size_t first, std::size_t length) const {
-        return !eachWord(first, length, [&](std::size_t word, std::uint64_t mask) { return (words[word] & mask) != mask; });
-    }
-    void SetRange(std::size_t first, std::size_t length, bool flag) {
-        eachWord(first, length, [&](std::size_t word, std::uint64_t mask) {
-            words[word] = flag ? words[word] | mask : words[word] & ~mask;
-            return false;
-        });
-    }
-    std::vector<bool> Bools() const {
-        std::vector<bool> flags(count, false);
-        for (std::size_t index = 0; index < count; ++index) flags[index] = (*this)[index];
-        return flags;
-    }
-
-private:
-    static constexpr std::size_t WordBits = 64;
-
-    template <typename Visit>
-    static bool eachWord(std::size_t first, std::size_t length, Visit&& visit) {
-        if (length == 0) return false;
-        const auto last = first + length - 1u;
-        for (auto word = first / WordBits; word <= last / WordBits; ++word) {
-            const auto low = word == first / WordBits ? first % WordBits : 0u;
-            const auto high = word == last / WordBits ? last % WordBits : WordBits - 1u;
-            const auto mask = (~std::uint64_t{0} >> (WordBits - 1u - high)) & (~std::uint64_t{0} << low);
-            if (visit(word, mask)) return true;
-        }
-        return false;
-    }
-
-    std::vector<std::uint64_t> words;
-    std::size_t count = 0;
-};
 
 // A guest texture a shader writes through a storage image. It is uploaded like a sampled texture;
 // after the GPU work completes its results are stored to guest memory (retiled, changed bytes only),
@@ -351,6 +302,7 @@ public:
     void Flush(const char* reason = "cache eviction");
     void Detach();
     bool Dirty() const;
+    bool CanReclaimCompleted(const Recorder& recorder) const;
     // Stores every pending image overlapping the range, except `except`; returns whether any was.
     // Stores into host-imported memory are recorded (not waited for): a CPU reader syncs afterwards.
     // Then the unit shadows over the range are published into their imports as `scope` says (see
@@ -502,7 +454,13 @@ public:
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
+    static void SetStoreFailureForTest(bool fail);
     static bool OrderedFlushArmedForTest();
+    struct DrawnStoreCounts {
+        std::uint64_t stores;
+        std::uint64_t regions;
+    };
+    static DrawnStoreCounts TakeDrawnStoreCounts();
     // A consumer found the image current and used it (Refresh, the fast revalidation).
     void NoteProved() const;
     std::uint64_t ProvedPresent() const { return provedPresent.load(std::memory_order_relaxed); }
@@ -592,6 +550,8 @@ public:
     // The cached, live image whose surface is exactly [address, address + bytes), if any (the newest
     // of several: see ClassifyFill).
     static std::shared_ptr<StorageTexture> FindLive(std::uint64_t address, std::uint64_t bytes);
+    static std::uint64_t LiveBudgetBytes();
+    static std::pair<std::size_t, std::uint64_t> LiveUncached(VkDevice device);
     // Whether the two surfaces differ in nothing but their address (and DCC metadata).
     bool SameSurfaceShape(const StorageTexture& other) const;
     bool ImageCoversGuestBytes() const;
@@ -654,7 +614,14 @@ public:
     std::uint64_t GuestBytes() const;
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
+    std::size_t HeldBaselineBytes() const {
+        std::size_t bytes = 0;
+        for (const auto& digests : baselineDigests) bytes += digests.capacity() * sizeof(std::uint64_t);
+        return bytes;
+    }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
 
 private:
@@ -692,6 +659,8 @@ private:
     void rebaseBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven);
     void applyRebase(std::uint64_t ticket, std::uint32_t unit);
     void readBaseline(std::uint32_t unit);
+    bool baselineHeld() const { return !baselineDigests.empty(); }
+    bool matchesBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     void awaitRebase(std::uint32_t unit);
     bool originalHolds(std::uint64_t address, std::size_t bytes) const;
     bool guestBytesStillHeld() const;
@@ -711,7 +680,7 @@ private:
     void releaseReadTraps(bool sharingPages);
     void storeTrappedOverlaps(const char* reason);
     void storeLayers(const std::vector<bool>& layers);
-    bool unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const;
+    bool unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const;
     bool cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const;
     void saveBeforeUnwatch(std::uint64_t address, std::size_t bytes);
     void forgetKeptAtUnwatch(std::uint32_t unit);
@@ -870,7 +839,14 @@ private:
     // image on the device (borrowUnits) instead of having them stored and re-read, and the alias
     // stays responsible for storing them until this image's own results supersede them
     // (markLayersPending). APS5_NO_ALIAS_BORROW=1 stores and re-reads as before.
-    std::shared_ptr<StorageTexture> pendingAlias() const;
+    // With `layerShift`, an array image tracked per layer also accepts a pending image that is
+    // whole array layers of it (the same format, extent, mips, tile mode and samples, its base
+    // this base plus *layerShift layers): its unit j is this image's unit *layerShift + j.
+    std::shared_ptr<StorageTexture> pendingAlias(std::uint32_t* layerShift = nullptr) const;
+    // Per unit of this image, whether anything stamped the alias's unit there since the alias's
+    // generation of it (GuestMemory::BlockWritten, also for units the alias does not cover);
+    // false when the alias's memory is not tracked.
+    bool aliasStamps(const StorageTexture& alias, std::uint32_t shift, std::span<std::uint8_t> stamped) const;
     std::optional<DccKeys> clearHandOver();
     void supersedeHandedOver(std::uint32_t first, std::uint32_t count);
     // The pending images FlushPending(address, bytes) would store (not the one a Refresh validates,
@@ -890,7 +866,7 @@ private:
     // Whether the results the last hook skip left pending over its access (AccessKeptByCpu) are
     // still the pending ones and a write-back for the range would store them.
     bool skippedResultsInside(std::uint64_t address, std::size_t bytes) const;
-    std::uint64_t borrowUnits(StorageTexture& source, const std::vector<bool>& units);
+    std::uint64_t borrowUnits(StorageTexture& source, const std::vector<bool>& units, std::uint32_t shift);
     void forgetBorrowed(std::uint32_t first, std::uint32_t count);
     bool clearByKeysFill(DccKeys keys, std::uint8_t key);
     bool overlaps(std::uint64_t address, std::size_t bytes) const;
@@ -940,7 +916,7 @@ private:
     };
     mutable std::array<ComparedRange, 4> comparedRanges{};
     mutable std::uint32_t nextComparedRange = 0;
-    std::vector<std::byte> generationBaseline;
+    std::vector<std::vector<std::uint64_t>> baselineDigests;
     struct UnwatchHash {
         std::array<std::uint64_t, 2> hash{};
         std::uint64_t generation = 0;
@@ -980,7 +956,7 @@ private:
     std::vector<std::byte> pendingSnapshot;
     std::vector<bool> pendingSnapshotHeld;
     std::vector<std::uint64_t> completionKept;
-    UnitFlags layerPending;
+    PendingUnitFlags layerPending;
     std::vector<bool> layerBehind;
     bool blockUnits = false;
     // Write-back hysteresis (block units, see writeBack): partial stores in the current window of
@@ -991,6 +967,8 @@ private:
     // Units holding the alias's results (see pendingAlias), at the alias's version then.
     std::weak_ptr<StorageTexture> borrowedFrom;
     std::uint64_t borrowedVersion = 0;
+    // The alias's unit of this image's unit u is u - borrowedShift (0 for an alias of the surface).
+    std::uint32_t borrowedShift = 0;
     UnitFlags borrowedUnits;
     std::vector<std::pair<std::weak_ptr<StorageTexture>, std::uint64_t>> handedOver;
     std::vector<bool> handedUnits;

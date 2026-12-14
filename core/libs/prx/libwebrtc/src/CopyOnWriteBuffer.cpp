@@ -71,6 +71,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/libc.hpp"
 
@@ -103,7 +104,8 @@ void RequireWritableBuffer(WebRtcCopyOnWriteBuffer* buffer, const char* message)
     if (!buffer)
         throw std::invalid_argument(message);
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(buffer, sizeof(*buffer)))
+    const GuestArena::HostWrite hostWrite(buffer, sizeof(*buffer));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(*buffer)))
         throw std::invalid_argument(message);
 }
 
@@ -125,7 +127,8 @@ void RequireWritableBacking(WebRtcRefCountedBuffer* backing, const char* message
     if (!backing)
         throw std::invalid_argument(message);
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(backing, sizeof(*backing)))
+    const GuestArena::HostWrite hostWrite(backing, sizeof(*backing));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(backing, sizeof(*backing)))
         throw std::invalid_argument(message);
 }
 
@@ -261,12 +264,15 @@ void APS5_VABI _ZN3rtc17CopyOnWriteBuffer24UnshareAndEnsureCapacityEm_nid_postfi
             DestroyBackingImmediate(backing, dstData);
             throw std::invalid_argument(message);
         }
+        bool dstWritable = false;
         {
             ErrnoGuard guard;
-            if (!GuestWritable_nid_no_patch(dstData, host.size)) {
-                DestroyBackingImmediate(backing, dstData);
-                throw std::invalid_argument(message);
-            }
+            const GuestArena::HostWrite hostWrite(dstData, host.size);
+            dstWritable = hostWrite.Open() && GuestWritable_nid_no_patch(dstData, host.size);
+        }
+        if (!dstWritable) {
+            DestroyBackingImmediate(backing, dstData);
+            throw std::invalid_argument(message);
         }
         std::size_t copied = 0;
         while (copied < host.size) {

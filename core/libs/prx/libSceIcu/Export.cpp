@@ -139,10 +139,6 @@ int APS5_VABI ubrk_setUText() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_cbFromUWriteBytes() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ucnv_close() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -204,14 +200,6 @@ int APS5_VABI ures_open() {
 }
 
 int APS5_VABI utext_openConstUnicodeString() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI utext_openUChars() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI utext_setup() {
     NotImplemented_nid_no_patch(__func__);
 }
 

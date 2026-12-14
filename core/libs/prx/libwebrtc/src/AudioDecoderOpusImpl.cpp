@@ -54,11 +54,13 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -136,6 +138,19 @@ template<typename T>
 void WriteGuest(T* address, const T& value, const char* message) {
     if (!GuestPtr<T>(address).CopyOut(value))
         throw std::invalid_argument(message);
+}
+
+bool GuestWritableWithHostWrite(void* address, std::size_t size) {
+    if (!address)
+        return false;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(address, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 void* ReadVtableSlot(const void* const* vtable, std::size_t slot, const char* message) {
@@ -355,7 +370,7 @@ bool APS5_VABI OpusFrameIsDtxPacket_nid_no_patch(const WebRtcOpusFrame* frame) {
 }
 
 WebRtcDecodeResultOptional* APS5_VABI OpusFrameDecode_nid_no_patch(WebRtcDecodeResultOptional* result, const WebRtcOpusFrame* frame, std::int16_t* decoded, std::size_t decodedSamples) {
-    if (!result || !GuestWritable_nid_no_patch(result, sizeof(*result)))
+    if (!result || !GuestWritableWithHostWrite(result, sizeof(*result)))
         throw std::invalid_argument("OpusFrame::Decode requires a writable result");
     const auto hostFrame = ReadGuest(frame, "OpusFrame::Decode requires a frame");
     const auto* vtable = ReadGuest(reinterpret_cast<void* const* const*>(hostFrame.decoder), "OpusFrame::Decode requires a decoder");
@@ -428,9 +443,9 @@ int APS5_VABI AudioDecoderOpusPacketDurationRedundant_nid_no_patch(const WebRtcA
 }
 
 WebRtcParseResultVector* APS5_VABI AudioDecoderOpusParsePayload_nid_no_patch(WebRtcParseResultVector* result, WebRtcAudioDecoderOpusImpl* decoder, WebRtcBuffer* payload, std::uint32_t timestamp) {
-    if (!result || !GuestWritable_nid_no_patch(result, sizeof(*result)))
+    if (!result || !GuestWritableWithHostWrite(result, sizeof(*result)))
         throw std::invalid_argument("AudioDecoderOpusImpl::ParsePayload requires a writable result");
-    if (!payload || !GuestWritable_nid_no_patch(payload, sizeof(*payload)))
+    if (!payload || !GuestWritableWithHostWrite(payload, sizeof(*payload)))
         throw std::invalid_argument("AudioDecoderOpusImpl::ParsePayload requires a writable payload");
     const auto hostDecoder = ReadGuest(decoder, "AudioDecoderOpusImpl::ParsePayload requires a decoder");
     if (!hostDecoder.decState)
@@ -490,7 +505,7 @@ int DecodeInternalImpl(WebRtcAudioDecoderOpusImpl* decoder, const std::uint8_t* 
         throw std::invalid_argument("AudioDecoderOpusImpl has no decoder state");
     if (sampleRateHz != host.sampleRateHz)
         throw std::invalid_argument("AudioDecoderOpusImpl sample rate mismatch");
-    if (!decoded || !speechType || !GuestWritable_nid_no_patch(speechType, sizeof(*speechType)))
+    if (!decoded || !speechType || !GuestWritableWithHostWrite(speechType, sizeof(*speechType)))
         throw std::invalid_argument("AudioDecoderOpusImpl::Decode requires writable output pointers");
     const auto bytes = CopyEncodedBytes(encoded, encodedLen);
     if (redundant && (bytes.empty() || !PacketHasFecBytes(bytes.data(), bytes.size()))) {
@@ -506,7 +521,7 @@ int DecodeInternalImpl(WebRtcAudioDecoderOpusImpl* decoder, const std::uint8_t* 
         return -1;
     }
     const std::size_t maxTotalSamples = static_cast<std::size_t>(expectedDuration) * host.channels;
-    if (!GuestWritable_nid_no_patch(decoded, maxTotalSamples * sizeof(std::int16_t)))
+    if (!GuestWritableWithHostWrite(decoded, maxTotalSamples * sizeof(std::int16_t)))
         throw std::invalid_argument("AudioDecoderOpusImpl::Decode requires a writable decoded buffer");
     std::vector<std::int16_t> hostDecoded(maxTotalSamples);
     std::int16_t tempType = 1;
@@ -558,7 +573,7 @@ void APS5_VABI AudioDecoderOpusGeneratePlc_nid_no_patch(WebRtcAudioDecoderOpusIm
     if (!host.generatePlc)
         return;
     auto* guestBuffer = reinterpret_cast<WebRtcAudioInt16Buffer*>(concealmentAudio);
-    if (!guestBuffer || !GuestWritable_nid_no_patch(guestBuffer, sizeof(*guestBuffer)))
+    if (!guestBuffer || !GuestWritableWithHostWrite(guestBuffer, sizeof(*guestBuffer)))
         throw std::invalid_argument("AudioDecoderOpusImpl::GeneratePlc requires a writable concealment buffer");
     auto hostBuffer = ReadGuest(guestBuffer, "AudioDecoderOpusImpl::GeneratePlc requires a concealment buffer");
     if (hostBuffer.size > hostBuffer.capacity || (hostBuffer.capacity != 0 && !hostBuffer.data))
@@ -631,7 +646,7 @@ void* const Vtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc20AudioDecoderOpusImplC1ERKNS_15FieldTrialsViewEmi_nid_postfix(WebRtcAudioDecoderOpusImpl* decoder, const WebRtcFieldTrialsView* fieldTrials, std::size_t numChannels, int sampleRateHz) {
-    if (!decoder || !GuestWritable_nid_no_patch(decoder, sizeof(*decoder)))
+    if (!decoder || !GuestWritableWithHostWrite(decoder, sizeof(*decoder)))
         throw std::invalid_argument("AudioDecoderOpusImpl constructor requires a writable decoder");
     if (!fieldTrials)
         throw std::invalid_argument("AudioDecoderOpusImpl constructor requires FieldTrialsView");
