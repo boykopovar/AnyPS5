@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -411,6 +412,7 @@ public:
         munmap(memory, span);
 #endif
         GuestArena::GuestArenaRelease_nid_postfix(memory, span);
+        GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(memory), span);
     }
 
     PartialSurface(const PartialSurface&) = delete;
@@ -2241,6 +2243,68 @@ void clampedSliceViewTests(Context context) {
     source->Flush();
 }
 
+void clampedSliceGuardTests(Context context) {
+    if ((context.limits.framebufferColorSampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0) {
+        std::puts("4x color targets unavailable: the clamped slice guard is not tested");
+        return;
+    }
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t layers = 256;
+    constexpr std::size_t targetOffset = std::size_t{1} << 20u;
+    constexpr std::size_t targetBytes = 65536u;
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    PartialSurface surface(context, sliceBytes * layers, false);
+    surface.Commit(0, sliceBytes, 0);
+    auto* block = reinterpret_cast<void*>(surface.Address() + targetOffset);
+    struct Unregister {
+        const Context& context;
+        void* block;
+        ~Unregister() {
+            ClearMultisampleTargets(context.device);
+            ClearCachedTextures(context.device);
+            GuestAllocations::Mutation().Remove(block);
+        }
+    };
+    GuestAllocations::Mutation().Add(block, targetBytes, true, true, true);
+    const Unregister unregister{context, block};
+    auto words = Descriptor(surface.Address(), side);
+    words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    words[4] = layers - 1u;
+    const auto resource = DecodeTextureResource(words);
+    Require(UnmappedArrayViewSlice(resource).depthOrLastArray == 0u, "the guard fixture's array view was not read as its first slice");
+    auto slice = resource;
+    slice.depthOrLastArray = 0;
+    auto source = CachedStorageSurface(context, slice);
+    Require(source != nullptr, "no storage image over the first slice");
+    source->MarkDirty();
+    ColorTarget target{};
+    target.address = surface.Address() + targetOffset;
+    target.surfaceAddress = target.address;
+    target.extent = {64, 64};
+    target.surfaceExtent = target.extent;
+    target.format = VK_FORMAT_R8G8B8A8_UNORM;
+    target.bytes = targetBytes;
+    target.samples = 4;
+    {
+        Recorder recorder(context);
+        recorder.Activate();
+        Require(MultisampleTargetView(context, target) != VK_NULL_HANDLE, "the multisampled target inside the first slice has no view");
+        recorder.Sync();
+    }
+    std::string message;
+    try {
+        CachedTableTexture(context, words, resource, DescribeSurface(resource).guestBytes, false);
+    } catch (const std::exception& error) {
+        message = error.what();
+    }
+    Require(message.find("a texture read") != std::string::npos && message.find("multisampled color target") != std::string::npos, "a table read of an array view read as its first slice did not refuse a multisampled target inside that slice: " + message);
+    source->Flush();
+}
+
 int main(int argc, char** argv) {
     try {
         const bool memory = argc > 1 && std::string(argv[1]) == "memory";
@@ -2358,6 +2422,7 @@ int main(int argc, char** argv) {
         if (mode == "clamped-slice-view") {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             clampedSliceViewTests(context);
+            clampedSliceGuardTests(context);
             std::puts("sampled clamped slice view tests passed");
             return 0;
         }

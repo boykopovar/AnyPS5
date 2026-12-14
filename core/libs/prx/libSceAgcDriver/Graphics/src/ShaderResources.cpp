@@ -1115,7 +1115,8 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
     const auto windowed = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
     const auto resource = UnmappedArrayViewSlice(windowed);
-    if (resource.baseAddress != requested.baseAddress || resource.depthOrLastArray != windowed.depthOrLastArray) guestBytes = 0;
+    if (windowed.baseAddress != requested.baseAddress) guestBytes = 0;
+    else if (guestBytes != 0 && (resource.baseAddress != windowed.baseAddress || resource.depthOrLastArray != windowed.depthOrLastArray)) guestBytes = SurfaceGuestBytes(resource);
     if (resource.dimension == TextureDimension::k2DMsaa) {
         Require(!depthCompare, "native multisampled depth comparison sampling is not implemented");
         if (auto depth = DepthSurfaceTexture(context, words, resource, components, multisampleViewType)) {
