@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -19,6 +20,17 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static bool CaptureChanged(std::uint64_t address, std::span<const std::uint32_t> words) {
+        const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{address, std::as_bytes(words)}}};
+        return Driver::capturedMemoryChanged(regions, {}, nullptr, true);
+    }
+};
+
+}
 
 namespace {
 
@@ -205,6 +217,27 @@ int main() {
         }
 
         {
+            alignas(256) static std::array<std::uint32_t, 8> partial{};
+            const auto address = reinterpret_cast<std::uint64_t>(partial.data());
+            const std::array<std::uint32_t, 4> written{0x61u, 0x62u, 0x63u, 0x64u};
+            std::copy(written.begin(), written.end(), first.begin());
+            partial = {0u, 0u, 0u, 0u, 0x71u, 0x72u, 0x73u, 0x74u};
+            const std::array<std::uint32_t, 8> captured{0x61u, 0x62u, 0x63u, 0x64u, 0x71u, 0x72u, 0x73u, 0x74u};
+            Gate gate;
+            Hold(gate, held, sizeof(pending));
+            words.clear();
+            Append(words, DmaData(false, source, 0, address, sizeof(written)));
+            Submit(words);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (DrawPipeline::Queue0().Outstanding() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(!AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a capture of queued bytes and the memory beside them was taken for changed");
+            partial[5] = 0x99u;
+            check(AgcDriver::DriverDetail::DriverTestAccess::CaptureChanged(address, captured), "a CPU write beside the queued bytes of a capture was not noticed");
+            gate.release->store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+        }
+
+        {
             static std::array<std::uint32_t, 16384> largeSource{};
             static std::array<std::uint32_t, 16384> largeCopy{};
             for (std::size_t word = 0; word < largeSource.size(); ++word) largeSource[word] = static_cast<std::uint32_t>(word) * 0x01000193u;
@@ -239,15 +272,19 @@ int main() {
             const auto returns = [](std::future<void>& wait, std::chrono::milliseconds limit) { return wait.wait_for(limit) == std::future_status::ready; };
             constexpr std::chrono::milliseconds Soon{200};
             constexpr std::chrono::milliseconds Limit{10000};
+            std::future<void> none;
+            std::future<void> one;
+            std::future<void> two;
+            std::future<void> three;
             Gate earlyGate;
             Gate lateGate;
             Hold(earlyGate, held, 16);
             Hold(lateGate, other, 16);
-            auto none = drained(untouched);
+            none = drained(untouched);
             check(returns(none, Limit), "a drain of bytes no queued item writes waited");
-            auto one = drained(early);
-            auto two = drained(late);
-            auto three = drained(both);
+            one = drained(early);
+            two = drained(late);
+            three = drained(both);
             check(!returns(one, Soon) && !returns(two, Soon) && !returns(three, Soon), "a drain returned before the item that writes its bytes was committed");
             earlyGate.release->store(true, std::memory_order_release);
             check(returns(one, Limit), "a drain waited for an item behind the last one that writes its bytes");

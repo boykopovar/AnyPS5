@@ -870,13 +870,16 @@ DrawPipeline::QueuedWrite DrawPipeline::StoredBytes(std::uint64_t address, std::
     return answer;
 }
 
-bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes) {
+bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten) {
     const auto end = address + bytes.size();
     if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return false;
     std::lock_guard lock(mutex);
     const auto overlaps = [&](const Range& range) { return address < range.second && range.first < end; };
-    if (std::none_of(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return overlaps(entry.first); })) return true;
     std::vector<Range> open{{address, end}};
+    if (std::none_of(queuedWrites.begin(), queuedWrites.end(), [&](const auto& entry) { return overlaps(entry.first); })) {
+        if (unwritten != nullptr) *unwritten = std::move(open);
+        return true;
+    }
     for (auto item = items.rbegin(); item != items.rend() && !open.empty(); ++item) {
         if (std::none_of(item->writes.begin(), item->writes.end(), [&](const Range& range) { return std::any_of(open.begin(), open.end(), [&](const Range& part) { return part.first < range.second && range.first < part.second; }); })) continue;
         if (!item->store) return false;
@@ -895,6 +898,7 @@ bool DrawPipeline::LeavesBytes(std::uint64_t address, std::span<const std::byte>
         }
         open = std::move(rest);
     }
+    if (unwritten != nullptr) *unwritten = std::move(open);
     return true;
 }
 

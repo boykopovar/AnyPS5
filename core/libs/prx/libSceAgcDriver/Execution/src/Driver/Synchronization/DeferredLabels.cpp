@@ -256,7 +256,12 @@ bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegio
     ++captureChecks;
     if (DrawPipeline::HoldsKnownStores() && compared.empty()) {
         auto& pipeline = DrawPipeline::Queue0();
-        const auto answered = [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && pipeline.Overlaps(region.guestAddress, region.bytes.size()) && pipeline.LeavesBytes(region.guestAddress, region.bytes); };
+        const auto answered = [&](const ShaderRecompiler::MemoryRegion& region) {
+            if (region.bytes.empty() || !pipeline.Overlaps(region.guestAddress, region.bytes.size())) return false;
+            std::vector<DrawPipeline::Range> unwritten;
+            if (!pipeline.LeavesBytes(region.guestAddress, region.bytes, &unwritten)) return false;
+            return std::none_of(unwritten.begin(), unwritten.end(), [&](const DrawPipeline::Range& part) { return GuestMemory::CompareMapped(part.first, region.bytes.subspan(part.first - region.guestAddress, part.second - part.first)) == GuestMemory::Compare::Differs; });
+        };
         if (std::any_of(regions.begin(), regions.end(), answered)) {
             return std::any_of(regions.begin(), regions.end(), [&](const ShaderRecompiler::MemoryRegion& region) { return !region.bytes.empty() && !answered(region) && GuestMemory::CompareMapped(region.guestAddress, region.bytes) == GuestMemory::Compare::Differs; });
         }

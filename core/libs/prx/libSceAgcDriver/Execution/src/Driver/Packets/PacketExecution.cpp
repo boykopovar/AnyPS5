@@ -142,7 +142,8 @@ bool TakeDrawnSinceSeal() {
 bool waitsBesideDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode) {
     if (header == RenderingWaitPacketHeader || (opcode != 0x3c && opcode != 0x93) || packet.size() < 5) return false;
     const auto bytes = Pm4::WaitAwaitedBytes(packet);
-    const std::uint64_t awaited = (packet[2] & (bytes == 8 ? ~7u : ~3u)) | (static_cast<std::uint64_t>(packet[3]) << 32u);
+    if ((packet[2] & (bytes - 1u)) != 0u) return false;
+    const std::uint64_t awaited = packet[2] | (static_cast<std::uint64_t>(packet[3]) << 32u);
     return !DrawPipeline::Queue0().Overlaps(awaited, bytes);
 }
 

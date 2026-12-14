@@ -91,7 +91,7 @@ public:
     static std::uint64_t HeldReadQueries();
     void ReleaseRunningReads();
     QueuedWrite StoredBytes(std::uint64_t address, std::size_t bytes, std::span<std::byte> out);
-    bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes);
+    bool LeavesBytes(std::uint64_t address, std::span<const std::byte> bytes, std::vector<Range>* unwritten = nullptr);
     static bool HoldsKnownStores() { return knownStores.load(std::memory_order_acquire) != 0; }
 
     static bool MetadataPassesPipelined();
