@@ -807,12 +807,15 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     const auto* bytes = static_cast<const unsigned char*>(address);
     sockaddr_storage native{};
     socklen_t nativeLength;
+    bool numericHost = (flags & 2) != 0;
     if (bytes[1] == 2) {
         if (length != 16) return 4;
         auto& v4 = reinterpret_cast<sockaddr_in&>(native);
         v4.sin_family = AF_INET;
         std::memcpy(&v4.sin_port, bytes + 2, 2);
         std::memcpy(&v4.sin_addr, bytes + 4, 4);
+        const auto first = ntohl(v4.sin_addr.s_addr) >> 24;
+        numericHost = numericHost || first == 0 || first >= 224;
         nativeLength = sizeof(v4);
     } else if (bytes[1] == 28) {
         if (length != 28) return 4;
@@ -822,6 +825,9 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         std::memcpy(&v6.sin6_flowinfo, bytes + 4, 4);
         std::memcpy(&v6.sin6_addr, bytes + 8, 16);
         std::memcpy(&v6.sin6_scope_id, bytes + 24, 4);
+        const auto& ip = v6.sin6_addr;
+        numericHost = numericHost || IN6_IS_ADDR_LINKLOCAL(&ip) || IN6_IS_ADDR_MULTICAST(&ip) ||
+            (ip.s6_addr[0] == 0 && !IN6_IS_ADDR_LOOPBACK(&ip) && !IN6_IS_ADDR_V4MAPPED(&ip));
         nativeLength = sizeof(v6);
     } else if (bytes[1] == 1) {
         if (length > 106 || length <= 2) return 4;
@@ -848,7 +854,7 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
             wantHost ? resolvedHost : nullptr, wantHost ? sizeof(resolvedHost) : 0,
             wantService ? resolvedService : nullptr, wantService ? sizeof(resolvedService) : 0, nativeFlags | hostFlags);
     };
-    const bool lookup = wantHost && !(flags & 2);
+    const bool lookup = wantHost && !numericHost;
     bool numeric = !lookup;
     int error = resolve(lookup ? NI_NAMEREQD : NI_NUMERICHOST);
     if (error && lookup) {
@@ -876,7 +882,7 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     }
     if (!numeric) return 6;
     if (bytes[1] == 2) {
-        if (flags & 2) return 6;
+        if (numericHost) return 6;
         errno = 28;
         return 11;
     }
