@@ -1,0 +1,9 @@
+# libc
+
+## change [asin and acos]
+
+- [asin and acos](../../../core/libs/prx/libc/src/Math.cpp) (libc) have only sampled exception checks. Tiny `asin` inputs raise flags in MXCSR alone, as in PPSA26344 and PPSA28050 with traps masked. They are FreeBSD msun's [`e_asin.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_asin.c) and [`e_acos.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_acos.c), with `acos`'s `pio2_lo` read at run time. As the titles' `libc.prx` does, they set `EDOM` for every argument outside [-1, 1], NaNs and infinities included, which is msun's `(x - x) / (x - x)` return. FreeBSD's own msun sets no `errno` there. They give the same bits and `errno` as the copies bundled with PPSA07923 and PPSA05916 on 16 million random and 64,303 structured arguments on a Windows host. The FMA-contracted build bundled with PPSA13934 differs on 5,576 `asin` and 1,823 `acos` of them.
+
+## change [atan and atan2]
+
+- [atan and atan2](../../../core/libs/prx/libc/src/Math.cpp) (libc) have only sampled exception checks. Tiny `atan` inputs raise flags in MXCSR alone, as in PPSA26344 and PPSA28050 with traps masked. They are FreeBSD msun's [`s_atan.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_atan.c) and [`e_atan2.c`](https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/e_atan2.c), with `tiny`, `pi_lo` and `atan(inf)`'s low part read at run time. Neither sets `errno`, as the titles' `libc.prx` does not. They give the same bits as the `atan` and `atan2` bundled with PPSA07923 and PPSA05916 on 320 million random arguments and 2,704 pairs of special values on a Windows host. The FMA-contracted build bundled with PPSA13934 differs on 35,741 `atan` and 20,409 `atan2` of those random arguments.
