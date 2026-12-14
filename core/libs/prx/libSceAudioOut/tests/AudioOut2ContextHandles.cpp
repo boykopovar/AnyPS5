@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -36,6 +37,28 @@ void FreePage(void* page) {
 #endif
 }
 
+
+void* AllocateGuardedPages() {
+#ifdef _WIN32
+    void* pages = VirtualAlloc(nullptr, testPageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    DWORD previous = 0;
+    if (pages != nullptr && VirtualProtect(static_cast<char*>(pages) + testPageSize, testPageSize, PAGE_NOACCESS, &previous) == 0) return nullptr;
+    return pages;
+#else
+    void* pages = mmap(nullptr, testPageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (pages == MAP_FAILED) return nullptr;
+    if (mprotect(static_cast<char*>(pages) + testPageSize, testPageSize, PROT_NONE) != 0) return nullptr;
+    return pages;
+#endif
+}
+
+void FreeGuardedPages(void* pages) {
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, testPageSize * 2);
+#endif
+}
 
 static void Require(bool value, const char* message) {
     if (value) return;
@@ -153,6 +176,36 @@ void ContextMemoryQuery() {
         size = 0;
         Require(sceAudioOut2ContextQueryMemory(&params, &size) == 0 && size == consoleSizes[i], "the queue depth or the grain count changed the context memory");
     }
+}
+
+void ContextMemoryRejectsUnreadableParams(int only) {
+    const auto selected = [only](int number) { return only == 0 || only == number; };
+    constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
+    constexpr std::size_t sentinel = 0x5A5A5A5A;
+    void* const unreadable = AllocatePage(false);
+    Require(unreadable != nullptr, "an unreadable page was not mapped");
+    std::size_t size = sentinel;
+    if (selected(1)) {
+        errno = 61;
+        Require(sceAudioOut2ContextQueryMemory(static_cast<const AudioOut2ContextParam*>(unreadable), &size) == errorInvalidArgument, "unreadable query parameters were not refused");
+        Require(size == sentinel && errno == 61, "a refused query changed the size or errno");
+    }
+    if (selected(2)) Require(sceAudioOut2ContextQueryMemory(static_cast<const AudioOut2ContextParam*>(unreadable), nullptr) == static_cast<int>(0x80268001), "a null size pointer lost its console code for unreadable parameters");
+    FreePage(unreadable);
+
+    char* const pages = static_cast<char*>(AllocateGuardedPages());
+    Require(pages != nullptr, "the guarded pages were not mapped");
+    if (selected(3)) {
+        size = sentinel;
+        Require(sceAudioOut2ContextQueryMemory(reinterpret_cast<const AudioOut2ContextParam*>(pages + testPageSize - 2), &size) == errorInvalidArgument, "a port count that runs into an unreadable page was accepted");
+        Require(size == sentinel, "a refused query wrote the size");
+    }
+    if (selected(4)) {
+        const std::uint32_t ports = 8;
+        std::memcpy(pages + testPageSize - sizeof(ports), &ports, sizeof(ports));
+        Require(sceAudioOut2ContextQueryMemory(reinterpret_cast<const AudioOut2ContextParam*>(pages + testPageSize - sizeof(ports)), &size) == 0 && size == 84492, "the port count alone was not enough to answer the query");
+    }
+    FreeGuardedPages(pages);
 }
 
 void FirmwareExSignatures() {
@@ -342,14 +395,25 @@ void PortCreateGuestPointers() {
     Require(sceAudioOut2ContextDestroy(context) == 0, "the context created for the refusals was not destroyed");
 }
 
-int main() {
+int main(int argc, char** argv) {
     const auto path = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_context_handles-" + std::to_string(std::random_device{}()) + ".raw");
     std::filesystem::remove(path);
     SetEnvironment("SDL_AUDIODRIVER", "disk");
     SetEnvironment("SDL_DISKAUDIOFILE", path.string());
+    if (argc > 1) {
+        char* end = nullptr;
+        const long selector = std::strtol(argv[1], &end, 10);
+        if (end == argv[1] || *end != 0 || selector < 0 || selector > 4) {
+            std::fprintf(stderr, "audio out2 context handles: the case selector must be 0 to 4\n");
+            return 2;
+        }
+        ContextMemoryRejectsUnreadableParams(static_cast<int>(selector));
+        return 0;
+    }
     FirmwareExSignatures();
     ContextMemoryNullSize();
     ContextMemoryQuery();
+    ContextMemoryRejectsUnreadableParams(0);
     PortCreateGuestPointers();
     OversizedGrainIsRefused();
     BadGuestPointersAreRefused();

@@ -59,12 +59,15 @@ struct ModulePaths {
 
 ModulePaths ResolveModulePaths(const char* path) {
     ModulePaths paths{ResolvePath_nid_no_patch(path)};
-    paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
+    paths.resolved = ResolvePreferredModulePath_nid_no_patch(path);
+    if (paths.resolved == paths.source) paths.resolved = RelinkedModulePath_nid_no_patch(paths.source);
     std::error_code error;
     if (std::filesystem::is_regular_file(paths.resolved, error) || std::string_view(path).find_first_of("/\\") != std::string_view::npos) return paths;
     try {
-        ModulePaths app{ResolvePath_nid_no_patch(("/app0/" + std::string(path)).c_str())};
-        app.resolved = RelinkedModulePath_nid_no_patch(app.source);
+        const auto appGuest = "/app0/" + std::string(path);
+        ModulePaths app{ResolvePath_nid_no_patch(appGuest.c_str())};
+        app.resolved = ResolvePreferredModulePath_nid_no_patch(appGuest.c_str());
+        if (app.resolved == app.source) app.resolved = RelinkedModulePath_nid_no_patch(app.source);
         return std::filesystem::is_regular_file(app.resolved, error) ? app : paths;
     } catch (const std::filesystem::filesystem_error&) {
         return paths;
@@ -485,6 +488,14 @@ void* APS5_VABI dlopen_nid_postfix(const char* path, int flags) {
     try {
         auto module = std::make_shared<Module>();
         module->global = (flags & 0x100) != 0 || !path;
+        std::string guestPath;
+        if (path != nullptr) {
+            if (CopyGuestPath_nid_no_patch(path, guestPath) != 0) {
+                Error("dlopen: invalid module path");
+                return nullptr;
+            }
+            path = guestPath.c_str();
+        }
 #ifdef _WIN32
         if (!path) {
             module->native = GetModuleHandleW(nullptr);

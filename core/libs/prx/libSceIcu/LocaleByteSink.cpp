@@ -1,6 +1,7 @@
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/DataName.hpp"
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/GuestByteSink.hpp"
 #include "prx/libc/include/General.hpp"
 #include "charstr.h"
 #include "ulocimp.h"
@@ -26,20 +27,6 @@ public:
     bool appended = false;
 };
 
-void AppendGuest(Icu::LocaleByteSink* sink, const icu::CharString& text, const char* caller) {
-    constexpr auto appendOffset = 2 * sizeof(std::uintptr_t);
-    std::uintptr_t vtable = 0;
-    if (!GuestCopyIn_nid_no_patch(&vtable, sink, sizeof(vtable)) || !vtable || vtable > UINTPTR_MAX - appendOffset) {
-        GuestFault_nid_no_patch(caller);
-    }
-    GuestAppend append = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&append, reinterpret_cast<const void*>(vtable + appendOffset), sizeof(append)) ||
-        !append) {
-        GuestFault_nid_no_patch(caller);
-    }
-    append(sink, text.data(), text.length());
-}
-
 void WriteLocale(const char* locale, Icu::LocaleByteSink* sink, std::int32_t* error, LocaleOperation operation,
                  const char* caller) {
     std::int32_t incoming = 0;
@@ -62,13 +49,41 @@ void WriteLocale(const char* locale, Icu::LocaleByteSink* sink, std::int32_t* er
         if (U_FAILURE(output.error)) {
             status = output.error;
         } else if (output.appended) {
-            AppendGuest(sink, output.text, caller);
+            Icu::AppendGuestSink(sink, std::string_view(output.text.data(), output.text.length()), caller);
         }
     }
     const auto outgoing = static_cast<std::int32_t>(status);
     if (outgoing != incoming && !GuestCopyOut_nid_no_patch(error, &outgoing, sizeof(outgoing))) {
         GuestFault_nid_no_patch(caller);
     }
+}
+
+void AddLikelySubtags(std::string_view locale, icu::ByteSink& sink, UErrorCode& status) {
+    const std::string text(locale);
+    ulocimp_addLikelySubtags(text.c_str(), sink, status);
+}
+
+void MinimizeSubtags(std::string_view locale, icu::ByteSink& sink, UErrorCode& status) {
+    const std::string text(locale);
+    ulocimp_minimizeSubtags(text.c_str(), sink, false, status);
+}
+
+}
+
+namespace Icu {
+
+void AppendGuestSink(Icu::LocaleByteSink* sink, std::string_view text, const char* caller) {
+    constexpr auto appendOffset = 2 * sizeof(std::uintptr_t);
+    std::uintptr_t vtable = 0;
+    if (!GuestCopyIn_nid_no_patch(&vtable, sink, sizeof(vtable)) || !vtable || vtable > UINTPTR_MAX - appendOffset) {
+        GuestFault_nid_no_patch(caller);
+    }
+    GuestAppend append = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&append, reinterpret_cast<const void*>(vtable + appendOffset), sizeof(append)) ||
+        !append) {
+        GuestFault_nid_no_patch(caller);
+    }
+    append(sink, text.data(), static_cast<std::int32_t>(text.size()));
 }
 
 }
@@ -85,6 +100,14 @@ void APS5_VABI ulocimp_getBaseName_nid_postfix(const char* locale, Icu::LocaleBy
 
 void APS5_VABI ulocimp_canonicalize_nid_postfix(const char* locale, Icu::LocaleByteSink* sink, std::int32_t* error) {
     WriteLocale(locale, sink, error, ulocimp_canonicalize, __func__);
+}
+
+void APS5_VABI ulocimp_addLikelySubtags_nid_postfix(const char* locale, Icu::LocaleByteSink* sink, std::int32_t* error) {
+    WriteLocale(locale, sink, error, AddLikelySubtags, __func__);
+}
+
+void APS5_VABI ulocimp_minimizeSubtags_nid_postfix(const char* locale, Icu::LocaleByteSink* sink, std::int32_t* error) {
+    WriteLocale(locale, sink, error, MinimizeSubtags, __func__);
 }
 
 }

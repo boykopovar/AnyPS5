@@ -68,9 +68,10 @@ bool Throws(TCall call) {
     return false;
 }
 
-enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
+enum class Mode { Normal, Large, NoLength, Head, NotFound, Redirect, Auth, Reset, Truncate, Gzip, GzipSplit, GzipTruncated, GzipChecksum, GzipConcat, GzipLarge, GzipEmpty, GzipEmptyMembers, GzipLargeMembers, GzipHeaders, GzipHeaderChecksum, GzipSecondHeaderChecksum, GzipSecondChecksum, GzipSecondSize, GzipTrailingJunk, StallHandshake, StallHeaders, StallBody, NoAlpn, UnsupportedAlpn, Informational, Trailers, StallUpload, StallResponse, Cookie, CookieFlood, RedirectOnce, GzipRedirectEmpty, GzipRedirectBody, CloseHandshake, AlertHandshake, Expired, GoAway, GoAwayLast, ResetCode, ResetBody, CloseHeaders, CloseBody, Http10, Http11, Http11Chunked, Http11Close, Http11Early, Http11Info, Http11Redirect, Http11StallHeaders, Http11StallBody, Http11BadLength, Http11Ambiguous, Http11Truncated, Http11TruncatedSplit, Http11BadChunk, Http11Gzip, Http11GzipChunked, Http11GzipClose, Http11GzipSplit, Http11GzipLarge, Http11GzipEmpty, Http11GzipMembers, Http11GzipHeaders, Http11GzipHeaderChecksum, Http11GzipSecondChecksum, Http11GzipTruncated, Http11GzipChecksum, Http11GzipStall, Http1GzipPlain, Http11HeadersClose, Http11ResponseClose, Http11ResponseReset, Http11StallRequest, Http11ChunkCut, Http11ChunkNoEnd, Http1Plain, EarlyFinal, EarlyReset, EarlyEmpty, EarlyLarge, EarlyResetIncomplete };
 const char* Protocols[] = {"h2", nullptr};
 const char* Http1Protocols[] = {"http/1.1", nullptr};
+const char* UnsupportedProtocols[] = {"spdy/3", nullptr};
 
 std::string GzipPayload() {
     std::string payload(70000, '\0');
@@ -156,7 +157,7 @@ public:
         Require(mbedtls_ssl_conf_own_cert(&config, &certificate, &key) == 0, "server identity");
         mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_NONE);
         mbedtls_ssl_conf_read_timeout(&config, 2000);
-        if (mode != Mode::NoAlpn) Require(mbedtls_ssl_conf_alpn_protocols(&config, IsHttp1() ? Http1Protocols : Protocols) == 0, "server ALPN");
+        if (mode != Mode::NoAlpn) Require(mbedtls_ssl_conf_alpn_protocols(&config, mode == Mode::UnsupportedAlpn ? UnsupportedProtocols : IsHttp1() ? Http1Protocols : Protocols) == 0, "server ALPN");
         Require(mbedtls_net_bind(&listener, bindHost, "0", MBEDTLS_NET_PROTO_TCP) == 0, "server bind");
         sockaddr_storage address{};
 #ifdef _WIN32
@@ -426,7 +427,7 @@ private:
             if (mbedtls_ssl_handshake(&ssl) == 0) {
                 const char* selected = mbedtls_ssl_get_alpn_protocol(&ssl);
                 negotiated = selected && std::string(selected) == (IsHttp1() ? "http/1.1" : "h2");
-                if (IsHttp1()) {
+                if (IsHttp1() || mode == Mode::NoAlpn) {
                     ExchangeHttp1(client, &ssl);
                     mbedtls_ssl_close_notify(&ssl);
                 } else {
@@ -1234,6 +1235,41 @@ void Http1ChunkWhitespace(int ssl) {
     }
     std::printf("HTTP1 chunk extension whitespace accepted: %u/9\n", accepted);
     Require(accepted == 9, "HTTP1 valid chunk extension whitespace rejected");
+}
+
+void StreamedUpload(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    std::string upload(8192 + 8192 + 412, 'u');
+    for (std::size_t index = 0; index < upload.size(); ++index) upload[index] = static_cast<char>('a' + index % 23);
+    for (const auto& [mode, version] : cases) {
+        for (const bool emptyFirst : {true, false}) {
+            std::fprintf(stderr, "streamed upload version %d empty first %d\n", version, emptyFirst ? 1 : 0);
+            Server server(mode);
+            Client client(ssl, 1, 0, version);
+            client.Create(server.Url(), "POST", upload.size());
+            if (emptyFirst) Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "streamed upload empty first call");
+            std::array<char, 8192> piece{};
+            for (std::size_t done = 0; done < upload.size(); done += piece.size()) {
+                const std::size_t step = std::min(upload.size() - done, piece.size());
+                std::memcpy(piece.data(), upload.data() + done, step);
+                Require(sceHttp2SendRequest(client.request, piece.data(), step) == 0, "streamed upload piece");
+                piece.fill('?');
+            }
+            Response(client, 200);
+            server.Join();
+            Require(server.Upload() == upload, "streamed upload joined body");
+            Require(server.Headers().find("content-length")->second == std::to_string(upload.size()), "streamed upload declared length");
+        }
+    }
+    Client client(ssl);
+    client.Create("https://127.0.0.1:1/", "POST", 10);
+    Require(sceHttp2SendRequest(client.request, "abcd", 4) == 0, "piece before an abort");
+    Require(sceHttp2AbortRequest(client.request) == 0, "abort between pieces");
+    Require(sceHttp2SendRequest(client.request, "efgh", 4) == static_cast<int>(0x817b1080), "piece after an abort");
+    Client excess(ssl);
+    excess.Create("https://127.0.0.1:1/", "POST", 6);
+    Require(sceHttp2SendRequest(excess.request, "abcd", 4) == 0, "piece before an excess");
+    Require(Throws([&] { sceHttp2SendRequest(excess.request, "efgh", 4); }), "bytes past the declared length");
 }
 
 void Http1Transport(int ssl) {
@@ -3022,6 +3058,281 @@ void AuthenticationStatuses(int ssl) {
     }
 }
 
+void Version3Fallback(int ssl) {
+    for (const auto mode : {Mode::Http11, Mode::Http11Chunked, Mode::Http11Close, Mode::Http11Gzip, Mode::NoAlpn}) {
+        Server server(mode);
+        Client client(ssl, 1, 0, 3);
+        const std::string upload = "fallback upload";
+        Require(sceHttp2AddRequestHeader(client.tmpl, "X-Inherited", "kept", 0) == 0, "v3 fallback inherited header");
+        Require(sceHttp2AddRequestHeader(client.tmpl, "Host", "template.example", 0) == 0, "v3 fallback inherited host");
+        if (mode == Mode::Http11Gzip) {
+            Require(sceHttp2SetInflateGZIPEnabled(client.tmpl, 1) == 0, "v3 fallback gzip option");
+            Require(sceHttp2SetStripGZIPHeadersEnabled(client.tmpl, 1) == 0, "v3 fallback strip gzip headers");
+        }
+        client.Create(server.Url(), "POST", upload.size());
+        Require(sceHttp2AddRequestHeader(client.request, "host", "request.example", 0) == 0, "v3 fallback request host");
+        SslObservation observed;
+        observed.context = ssl;
+        observed.request = client.request;
+        Require(sceHttp2SetSslCallback(client.request, SslCallback, &observed) == 0, "v3 fallback SSL callback");
+        Require(sceHttp2SendRequest(client.request, upload.data(), upload.size()) == 0, "v3 fallback send");
+        int kind = -1;
+        std::uint64_t length = 123;
+        Require(sceHttp2GetResponseContentLength(client.request, &kind, &length) == 0, "v3 fallback length getter");
+        const int expectedKind = mode == Mode::Http11Chunked ? 2 : (mode == Mode::Http11Close || mode == Mode::Http11Gzip) ? 1 : 0;
+        Require(kind == expectedKind && length == (expectedKind == 0 ? 13u : 0u), "v3 fallback framing");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "v3 fallback headers");
+        Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1, "v3 fallback HTTP1 header size includes NUL");
+        Require(std::string_view(raw, size).starts_with("HTTP/1.1 200"), "v3 fallback HTTP1 status line");
+        if (mode == Mode::Http11Gzip) Require(std::string_view(raw, size).find("Content-Encoding:") == std::string_view::npos, "v3 fallback strips gzip header");
+        Response(client, 200);
+        server.Join();
+        char* rawAfter = nullptr;
+        std::size_t sizeAfter = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &rawAfter, &sizeAfter) == 0 && rawAfter && sizeAfter == size &&
+            rawAfter[sizeAfter - 1] == '\0' && std::string_view(rawAfter, sizeAfter).starts_with("HTTP/1.1 200"),
+            "v3 fallback headers remain HTTP1 after close");
+        if (mode == Mode::Http11Chunked) {
+            char* trailers = nullptr;
+            std::size_t trailerSize = 0;
+            Require(sceHttp2GetAllTrailingHeaders(client.request, &trailers, &trailerSize) == 0 && trailers &&
+                std::string_view(trailers, trailerSize) == "X-Trailer: done\r\n\r\n", "v3 fallback chunked trailers");
+        }
+        Require(server.Negotiated() == (mode != Mode::NoAlpn), "v3 fallback ALPN expectation");
+        Require(server.Upload() == upload, "v3 fallback upload");
+        Require(server.Headers().find(":method")->second == "POST" && server.Headers().find(":version")->second == "HTTP/1.1", "v3 fallback request line");
+        Require(server.Headers().find("x-inherited")->second == "kept", "v3 fallback inherited header sent");
+        Require(server.Headers().count("host") == 1 && server.Headers().find("host")->second == "request.example", "v3 fallback host header");
+        Require(observed.calls == 1, "v3 fallback SSL callback count");
+    }
+    {
+        Server server(Mode::Http11);
+        Client client(ssl, 1, 0, 3);
+        const std::string body = "chunked fallback upload";
+        client.Create(server.Url(), "POST", body.size());
+        Require(sceHttp2SetRequestNoContentLength(client.request) == 0, "v3 fallback no content length");
+        Require(sceHttp2SendRequest(client.request, body.data(), body.size()) == 0, "v3 fallback chunked upload send");
+        Response(client, 200);
+        server.Join();
+        Require(server.Negotiated() && server.Upload() == body, "v3 fallback chunked upload body");
+        Require(server.Headers().count("content-length") == 0 && server.Headers().count("transfer-encoding") == 1, "v3 fallback chunked upload headers");
+    }
+    {
+        Server server(Mode::Http11);
+        Client client(ssl, 1, 0, 3);
+        client.Create(server.Url());
+        KernelEqueue eq = 0;
+        Require(sceKernelCreateEqueue(&eq, "http2-v3-fallback-async") == 0, "v3 fallback async equeue");
+        Require(sceKernelAddUserEventEdge(eq, client.request) == 0, "v3 fallback async event");
+        int tag = 0;
+        Http2AsyncOption option{};
+        option.equeue = eq;
+        option.user_event_id = client.request;
+        option.user_data = &tag;
+        Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &option, nullptr) == 0, "v3 fallback async send");
+        KernelEvent event{};
+        int count = 0;
+        const KernelUseconds timeout = 10000000;
+        Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "v3 fallback async send event");
+        Http2AsyncResult result{};
+        Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "v3 fallback async send completion");
+        Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "v3 fallback async send result");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && std::string_view(raw, size).starts_with("HTTP/1.1 200"),
+            "v3 fallback async headers");
+        std::array<char, 64> buffer{};
+        std::string body;
+        for (;;) {
+            Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &option, nullptr) == 0, "v3 fallback async read");
+            count = 0;
+            Require(sceKernelWaitEqueue(eq, &event, 1, &count, &timeout) == 0 && count == 1, "v3 fallback async read event");
+            Http2AsyncResult readResult{};
+            Require(sceHttp2WaitAsync(client.request, &readResult, nullptr, nullptr) == 0, "v3 fallback async read completion");
+            Require(readResult.req_id == client.request && readResult.event_type == 1 && readResult.result >= 0, "v3 fallback async read result");
+            if (readResult.result == 0) break;
+            body.append(buffer.data(), static_cast<std::size_t>(readResult.result));
+        }
+        Require(body == "response body", "v3 fallback async body");
+        server.Join();
+        Require(server.Negotiated(), "v3 fallback async http/1.1 ALPN");
+        Require(sceKernelDeleteUserEvent(eq, client.request) == 0, "v3 fallback delete async event");
+        Require(sceKernelDeleteEqueue(eq) == 0, "v3 fallback delete async equeue");
+    }
+    {
+        Server server(Mode::UnsupportedAlpn);
+        Client client(ssl, 1, 0, 3);
+        client.Create(server.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8095f010), "v3 incompatible ALPN alert");
+        AfterFailedSend(client, static_cast<int>(0x8095f010));
+        server.Join();
+    }
+    {
+        Server server(Mode::Normal);
+        Client client(ssl, 1, 0, 2);
+        client.Create(server.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x8095f010), "v2 h2-only server alert");
+        AfterFailedSend(client, static_cast<int>(0x8095f010));
+        server.Join();
+    }
+}
+
+void Version3CrossProtocolRedirects(int ssl) {
+    {
+        Server target(Mode::Http11);
+        Server redirect(Mode::Redirect, target.Url(), 302);
+        Client client(ssl, 1, 0, 3);
+        SslObservation observed;
+        observed.context = ssl;
+        Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &observed) == 0, "h2-to-http11 SSL callback");
+        Require(sceHttp2AddRequestHeader(client.tmpl, "authorization", "origin-only", 0) == 0, "h2-to-http11 origin header");
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "h2-to-http11 redirect send");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "h2-to-http11 final headers");
+        Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1 && std::string_view(raw, size).starts_with("HTTP/1.1 200"),
+            "h2-to-http11 final HTTP1 header format");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Negotiated() && target.Negotiated(), "h2-to-http11 per-hop ALPN");
+        Require(observed.calls == 2, "h2-to-http11 two TLS hops");
+        Require(target.Headers().count("authorization") == 0, "h2-to-http11 strips origin header");
+    }
+    {
+        Server target(Mode::Http1Plain);
+        Server redirect(Mode::Redirect, target.Url(), 302);
+        Client client(ssl, 1, 0, 3);
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0, "h2-to-http cookie box");
+        const std::string secureTarget = "https" + target.Url().substr(4);
+        Require(sceHttp2AddCookie(box, secureTarget.c_str(), "ordinary=yes; Path=/", 20) == 0, "h2-to-http ordinary cookie");
+        Require(sceHttp2AddCookie(box, secureTarget.c_str(), "secret=no; Path=/; Secure", 25) == 0, "h2-to-http secure cookie");
+        SslObservation observed;
+        observed.context = ssl;
+        Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &observed) == 0, "h2-to-http SSL callback");
+        Require(sceHttp2AddRequestHeader(client.tmpl, "authorization", "origin-only", 0) == 0, "h2-to-http origin header");
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "h2-to-http redirect send");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "h2-to-http final headers");
+        Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1 && std::string_view(raw, size).starts_with("HTTP/1.1 200"),
+            "h2-to-http final HTTP1 header format");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Negotiated(), "h2-to-http first hop h2");
+        Require(observed.calls == 1, "h2-to-http single TLS hop");
+        Require(target.Headers().count("authorization") == 0, "h2-to-http strips authorization");
+        Require(target.Headers().count("cookie") == 1 && target.Headers().find("cookie")->second == "ordinary=yes",
+            "h2-to-http excludes secure cookie over cleartext");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "h2-to-http delete cookie box");
+    }
+    {
+        Server target(Mode::Normal);
+        Server redirect(Mode::Http11Redirect, target.Url(), 302, {}, false, true);
+        Client client(ssl, 1, 0, 3);
+        SslObservation observed;
+        observed.context = ssl;
+        Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &observed) == 0, "http-to-h2 SSL callback");
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "http-to-h2 redirect send");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "http-to-h2 final headers");
+        Require(std::string_view(raw, size).starts_with("HTTP/2.0 200 HTTP2 NO PHRASE\r\n") && raw[size - 1] == '\n',
+            "http-to-h2 final HTTP2 header format");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(target.Negotiated(), "http-to-h2 upgrades to h2");
+        Require(observed.calls == 1, "http-to-h2 single TLS hop");
+    }
+    {
+        Server target(Mode::Http11);
+        Server redirect(Mode::Http11Redirect, target.Url(), 302, {}, false, true);
+        Client client(ssl, 1, 0, 3);
+        SslObservation observed;
+        observed.context = ssl;
+        Require(sceHttp2SetSslCallback(client.tmpl, SslCallback, &observed) == 0, "http-to-http11 SSL callback");
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "http-to-http11 redirect send");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "http-to-http11 final headers");
+        Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1 && std::string_view(raw, size).starts_with("HTTP/1.1 200"),
+            "http-to-http11 final HTTP1 header format");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(target.Negotiated(), "http-to-http11 negotiates http/1.1");
+        Require(observed.calls == 1, "http-to-http11 single TLS hop");
+    }
+    {
+        Server target(Mode::Normal);
+        Server redirect(Mode::Http11Redirect, target.Url(), 302);
+        Client client(ssl, 1, 0, 3);
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "http11-to-h2 redirect send");
+        char* raw = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "http11-to-h2 final headers");
+        Require(std::string_view(raw, size).starts_with("HTTP/2.0 200 HTTP2 NO PHRASE\r\n") && raw[size - 1] == '\n',
+            "http11-to-h2 final HTTP2 header format");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Negotiated() && target.Negotiated(), "http11-to-h2 per-hop ALPN");
+    }
+    {
+        Server target(Mode::Http11);
+        Server redirect(Mode::Redirect, target.Url(), 307);
+        Client client(ssl, 1, 0, 3);
+        const std::string body = "preserved across protocol change";
+        client.Create(redirect.Url(), "POST", body.size());
+        Require(sceHttp2SetRequestNoContentLength(client.request) == 0, "h2-to-http11 307 no content length");
+        Require(sceHttp2SendRequest(client.request, body.data(), body.size()) == 0, "h2-to-http11 307 send");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Negotiated() && target.Negotiated(), "h2-to-http11 307 ALPN");
+        Require(target.Headers().find(":method")->second == "POST" && target.Upload() == body, "h2-to-http11 307 body preserved");
+        Require(target.Headers().count("transfer-encoding") == 1 && target.Headers().count("content-length") == 0, "h2-to-http11 307 chunked upload");
+    }
+    {
+        Server target(Mode::Normal);
+        Server redirect(Mode::Http11Redirect, target.Url(), 307, {}, false, true);
+        Client client(ssl, 1, 0, 3);
+        const std::string body = "preserved from http1 to h2";
+        client.Create(redirect.Url(), "POST", body.size());
+        Require(sceHttp2SetRequestNoContentLength(client.request) == 0, "http-to-h2 307 no content length");
+        Require(sceHttp2SendRequest(client.request, body.data(), body.size()) == 0, "http-to-h2 307 send");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(target.Negotiated(), "http-to-h2 307 upgrades to h2");
+        Require(redirect.Upload() == body && redirect.Headers().count("transfer-encoding") == 1, "http-to-h2 307 hop1 chunked upload");
+        Require(target.Headers().find(":method")->second == "POST" && target.Upload() == body, "http-to-h2 307 body preserved");
+        Require(target.Headers().count("content-length") == 0, "http-to-h2 307 omits content length");
+    }
+    {
+        Server target(Mode::Http1Plain);
+        Server redirect(Mode::GzipRedirectBody, target.Url(), 302);
+        Client client(ssl, 1, 0, 3);
+        Require(sceHttp2SetInflateGZIPEnabled(client.tmpl, 1) == 0, "h2-gzip-to-http option");
+        client.Create(redirect.Url());
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "h2-gzip-to-http redirect send");
+        Response(client, 200);
+        redirect.Join();
+        target.Join();
+        Require(redirect.Negotiated(), "h2-gzip-to-http first hop h2");
+    }
+}
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     std::signal(SIGPIPE, SIG_IGN);
@@ -3068,8 +3379,10 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-default") {
         GzipByDefault(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1") {
+        StreamedUpload(ssl);
         Http1GzipPolicy(ssl);
         Http1Transport(ssl);
+        Version3Fallback(ssl);
         Http1ChunkWhitespace(ssl);
         Http1Policies(ssl);
         Http1ContentLengthLists(ssl);
@@ -3096,6 +3409,7 @@ int main(int argc, char** argv) {
         RedirectFollow(ssl, 308, nullptr, false, true);
         RedirectRequestMethods(ssl);
         RelativeRedirects(ssl);
+        Version3CrossProtocolRedirects(ssl);
         RedirectFailures(ssl);
     } else {
         Require(argc == 1, "test arguments");
@@ -3106,7 +3420,8 @@ int main(int argc, char** argv) {
         GzipLarge(ssl);
         GzipFailure(ssl, Mode::GzipTruncated, "truncated gzip throws");
         GzipFailure(ssl, Mode::GzipChecksum, "gzip checksum mismatch throws");
-        for (const auto mode : {Mode::NoAlpn, Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
+        for (const auto mode : {Mode::Truncate, Mode::Auth}) Failure(ssl, mode);
+        Handshake(ssl, Mode::UnsupportedAlpn, static_cast<int>(0x8095f010));
         PeerFailure(ssl, Mode::Reset, static_cast<int>(0x817b1231));
         PeerFailure(ssl, Mode::CloseHeaders, static_cast<int>(0x817b1064));
         PeerFailure(ssl, Mode::GoAwayLast, static_cast<int>(0x817b120a));

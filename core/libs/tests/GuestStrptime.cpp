@@ -265,6 +265,47 @@ static void TestInvalidAndNullInputs() {
     Require(strptime_nid_postfix("123", "%q", &tm) == nullptr);
 }
 
+static void TestYearDayDate() {
+    struct Case {
+        const char* input;
+        const char* format;
+        int year;
+        int mon;
+        int mday;
+        int yday;
+        int wday;
+    };
+    constexpr Case cases[] = {
+        {"2024 060", "%Y %j", 124, 1, 29, 59, 4},
+        {"24 060", "%y %j", 124, 1, 29, 59, 4},
+        {"2023 365", "%Y %j", 123, 11, 31, 364, 0},
+        {"2024 366", "%Y %j", 124, 11, 31, 365, 2},
+        {"2023 366", "%Y %j", 124, 0, 1, 0, 1},
+        {"2024 001 5", "%Y %j %w", 124, 0, 1, 0, 5},
+        {"2024 03 061", "%Y %m %j", 124, 2, 1, 60, 5},
+        {"2024 100 07", "%Y %j %d", 124, 3, 7, 99, 2},
+    };
+    for (const Case& c : cases) {
+        GuestTm tm{};
+        const char* rem = strptime_nid_postfix(c.input, c.format, &tm);
+        Require(rem != nullptr && *rem == '\0');
+        Require(tm.tm_year == c.year);
+        Require(tm.tm_mon == c.mon);
+        Require(tm.tm_mday == c.mday);
+        Require(tm.tm_yday == c.yday);
+        Require(tm.tm_wday == c.wday);
+    }
+
+    GuestTm tmNoYear{};
+    tmNoYear.tm_mon = 7;
+    tmNoYear.tm_mday = 9;
+    tmNoYear.tm_wday = 3;
+    const char* rem = strptime_nid_postfix("060", "%j", &tmNoYear);
+    Require(rem != nullptr && *rem == '\0');
+    Require(tmNoYear.tm_yday == 59);
+    Require(tmNoYear.tm_mon == 7 && tmNoYear.tm_mday == 9 && tmNoYear.tm_wday == 3);
+}
+
 static void TestCompactDate() {
     GuestTm tm{};
     const char input[] = "20261124";
@@ -564,12 +605,18 @@ static void TestEpochSeconds() {
     GuestTm tmNegEpochIsoWeek{};
     rem = strptime_nid_postfix("-62198755200 01", "%s %V", &tmNegEpochIsoWeek);
     Require(rem != nullptr && *rem == '\0');
-    Require(tmNegEpochIsoWeek.tm_year == negEpochBase.tm_year);
-    Require(tmNegEpochIsoWeek.tm_mon == 0);
     Require(tmNegEpochIsoWeek.tm_wday == 1);
     if (negEpochBase.tm_year == -1901) {
+        Require(tmNegEpochIsoWeek.tm_year == -1901);
+        Require(tmNegEpochIsoWeek.tm_mon == 0);
         Require(tmNegEpochIsoWeek.tm_mday == 4);
         Require(tmNegEpochIsoWeek.tm_yday == 3);
+    } else {
+        Require(negEpochBase.tm_year == -1902);
+        Require(tmNegEpochIsoWeek.tm_year == -1903);
+        Require(tmNegEpochIsoWeek.tm_mon == 11);
+        Require(tmNegEpochIsoWeek.tm_mday == 29);
+        Require(tmNegEpochIsoWeek.tm_yday == 362);
     }
 
     GuestTm tmBad{};
@@ -587,6 +634,7 @@ int main() {
     TestWhitespaceAndRemainder();
     TestModifiersAndEscapes();
     TestCompactDate();
+    TestYearDayDate();
     TestSpacePaddedHours();
     TestWeekNumbers();
     TestIsoWeekDate();

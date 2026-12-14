@@ -16,7 +16,7 @@ static_assert(offsetof(LibreSslSession, cipher) == 168);
 namespace {
 
 const LibreSslSsl& Connection(const LibreSslSsl* ssl, const char* function) {
-    if (!ssl) throw std::invalid_argument(std::string(function) + ": null connection");
+    if (!ssl) GuestFault_nid_no_patch(function);
     return *ssl;
 }
 
@@ -27,7 +27,7 @@ LibreSslSession* Session(const LibreSslSsl* ssl, const char* function) {
 const LibreSslCertKey* CurrentKey(const LibreSslSsl* ssl, const char* function) {
     const LibreSslCert* cert = static_cast<const LibreSslCert*>(Connection(ssl, function).cert);
     if (!cert) return nullptr;
-    if (!cert->key) throw std::invalid_argument(std::string(function) + ": null current key");
+    if (!cert->key) GuestFault_nid_no_patch(function);
     return cert->key;
 }
 
