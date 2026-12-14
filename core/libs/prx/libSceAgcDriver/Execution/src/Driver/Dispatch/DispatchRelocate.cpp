@@ -34,7 +34,7 @@ bool BoundBuffer(const ShaderRecompiler::RecompileResult& compiled, const Descri
         if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
         const auto& held = binding.guestDescriptor;
         for (std::size_t at = 0; at + DescriptorWords <= held.size(); at += DescriptorWords) {
-            if (held[at] == words[0] && held[at + 1] == words[1] && held[at + 2] == words[2]) return true;
+            if (held[at] == words[0] && held[at + 1] == words[1] && held[at + 2] == words[2] && held[at + 3] == words[3]) return true;
         }
     }
     return false;
@@ -45,7 +45,7 @@ void ReplaceDescriptor(ShaderRecompiler::RecompileResult& compiled, const Descri
         auto& held = binding.guestDescriptor;
         if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
             for (std::size_t at = 0; at + DescriptorWords <= held.size(); at += DescriptorWords) {
-                if (held[at] != from[0] || held[at + 1] != from[1] || held[at + 2] != from[2]) continue;
+                if (held[at] != from[0] || held[at + 1] != from[1] || held[at + 2] != from[2] || held[at + 3] != from[3]) continue;
                 held[at] = to[0];
                 held[at + 1] = to[1];
                 inBuffers = true;
@@ -180,7 +180,7 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
                 ++at;
                 continue;
             }
-            if (nested || at + DescriptorWords > count || was[at + 2] != now[at + 2] || was[at + 3] != now[at + 3] || ((was[at + 1] ^ now[at + 1]) & ~DescriptorBaseHighMask) != 0) {
+            if (nested || at + DescriptorWords > count || ((was[at] ^ now[at]) & 3u) != 0 || was[at + 2] != now[at + 2] || was[at + 3] != now[at + 3] || ((was[at + 1] ^ now[at + 1]) & ~DescriptorBaseHighMask) != 0) {
                 ++counters.contentChanged;
                 return false;
             }
@@ -215,13 +215,12 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
         if (moved[run]) continue;
         const auto& [begin, end] = donor.runs[run];
         const auto shift = std::find_if(shifts.begin(), shifts.end(), [&](const Shift& candidate) { return begin >= candidate.begin && end <= candidate.end; });
-        if (shift == shifts.end()) {
-            if (std::any_of(shifts.begin(), shifts.end(), [&](const Shift& candidate) { return begin < candidate.end && end > candidate.begin; })) {
-                ++counters.descriptorChanged;
-                return nullptr;
-            }
-            continue;
+        const auto overlapped = std::any_of(shifts.begin(), shifts.end(), [&](const Shift& candidate) { return begin < candidate.end && end > candidate.begin && (shift == shifts.end() || candidate.delta != shift->delta); });
+        if (overlapped) {
+            ++counters.descriptorChanged;
+            return nullptr;
         }
+        if (shift == shifts.end()) continue;
         if (!compare(run, shift->delta, true)) return nullptr;
     }
     for (std::size_t run = 0; run < copy->runs.size() && !descriptors.empty(); ++run) {
@@ -353,7 +352,7 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
             for (std::uint32_t start = index >= 1 ? index - 1 : 0; start <= index && !fits; ++start) {
                 if (start + DescriptorWords > userData.size()) continue;
                 const DispatchDescriptorMove move{{was[start], was[start + 1], was[start + 2], was[start + 3]}, {userData[start], userData[start + 1], userData[start + 2], userData[start + 3]}};
-                if (move.from[2] != move.to[2] || move.from[3] != move.to[3] || ((move.from[1] ^ move.to[1]) & ~DescriptorBaseHighMask) != 0) continue;
+                if (((move.from[0] ^ move.to[0]) & 3u) != 0 || move.from[2] != move.to[2] || move.from[3] != move.to[3] || ((move.from[1] ^ move.to[1]) & ~DescriptorBaseHighMask) != 0) continue;
                 if (start + 1 == index && move.from[0] != move.to[0] && std::none_of(userDescriptors.begin(), userDescriptors.end(), [&](const DispatchDescriptorMove& held) { return held.from == move.from; })) continue;
                 if (!BoundBuffer(*front.compiled, move.from)) continue;
                 fits = true;

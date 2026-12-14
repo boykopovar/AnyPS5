@@ -32,6 +32,8 @@ constexpr std::uint32_t ComputeQueue = 0x20;
 constexpr std::size_t BlockBytes = 65536;
 constexpr std::uint32_t Unwritten = 0xcafebabeu;
 constexpr std::uint32_t Constant = 0x00010000u;
+constexpr std::uint32_t Word3 = 0x31016facu;
+constexpr std::uint32_t OtherWord3 = 0x310169acu;
 
 constexpr std::uint32_t Vop2(std::uint32_t opcode, std::uint32_t destination, std::uint32_t source0, std::uint32_t source1) {
     return (opcode << 25u) | (destination << 17u) | (source1 << 9u) | source0;
@@ -120,9 +122,9 @@ std::uint32_t* InputB() { return Data + 0x400; }
 std::uint32_t* Output() { return Data + 0x800; }
 std::uint32_t* InputC() { return Data + 0xc00; }
 
-std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes) {
+std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t bytes, std::uint32_t word3 = Word3) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
-    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, word3};
 }
 
 std::uint32_t* WriteTable(std::size_t slot, const std::uint32_t* input, std::uint32_t inputBytes) {
@@ -181,10 +183,10 @@ void DirectRound(const std::uint32_t* first, const std::uint32_t* second, const 
     }
 }
 
-void PairRound(std::size_t slot, const std::uint32_t* first, const std::uint32_t* second, const std::string& what) {
+void PairRound(std::size_t slot, const std::uint32_t* first, const std::uint32_t* second, const std::string& what, std::uint32_t secondWord3 = Word3) {
     auto* table = Tables + slot * 64u;
     std::size_t at = 0;
-    for (const auto& descriptor : {BufferDescriptor(first, BufferBytes), BufferDescriptor(second, BufferBytes), BufferDescriptor(Output(), BufferBytes)}) {
+    for (const auto& descriptor : {BufferDescriptor(first, BufferBytes), BufferDescriptor(second, BufferBytes, secondWord3), BufferDescriptor(Output(), BufferBytes)}) {
         std::memcpy(table + at, descriptor.data(), sizeof(descriptor));
         at += descriptor.size();
     }
@@ -323,6 +325,10 @@ int main() {
         const auto apart = AgcDriver::DriverDetail::DispatchRelocationsMade();
         PairRound(8, InputB(), InputC(), "the table moved with each input moved onto the next one's old buffer");
         check(AgcDriver::DriverDetail::DispatchRelocationsMade() == apart, "table inputs whose moves chain onto each other were relocated");
+        PairRound(11, InputA(), InputA(), "table inputs on one buffer through descriptors that differ in word 3", OtherWord3);
+        const auto siblings = AgcDriver::DriverDetail::DispatchRelocationsMade();
+        PairRound(12, InputB(), InputA(), "the table moved with the first of two word-3 siblings moved", OtherWord3);
+        check(AgcDriver::DriverDetail::DispatchRelocationsMade() == siblings, "a descriptor that differs from a moved one only in word 3 was relocated with it");
         MixedRound(9, InputA(), InputA(), "a user-data input and a table input on one buffer");
         const auto mixedShared = AgcDriver::DriverDetail::DispatchRelocationsMade();
         MixedRound(10, InputA(), InputB(), "the table moved with its input moved and the user-data input kept");
