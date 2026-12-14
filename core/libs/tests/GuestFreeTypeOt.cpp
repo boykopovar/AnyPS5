@@ -438,6 +438,7 @@ void ClassicKern() {
     FreeType::GuestLibrary* library = nullptr;
     FT_Library native = nullptr;
     Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize classic kern libraries");
+    const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
     const auto check = [&](const std::vector<unsigned char>& bytes, int expectedError, const std::vector<unsigned char>* expected) {
         FreeType::GuestFaceRec* face = nullptr;
         FT_Face oracle = nullptr;
@@ -448,7 +449,8 @@ void ClassicKern() {
             const unsigned char* nativeTable = reinterpret_cast<const unsigned char*>(1);
             const int result = forwarded.validateClassicKern(face, flags, &actual);
             Require(result == FT_ClassicKern_Validate(oracle, flags, &nativeTable), "classic kern validation disagrees with the host");
-            Require(expectedError < 0 ? result != 0 : result == expectedError, "classic kern validation returned an unexpected error");
+            const int expectedResult = hasGx ? expectedError : FT_Err_Unimplemented_Feature;
+            Require(expectedResult < 0 ? result != 0 : result == expectedResult, "classic kern validation returned an unexpected error");
             if (result == 0) {
                 Require((actual == nullptr) == (nativeTable == nullptr), "classic kern table presence disagrees with the host");
                 if (actual) {
