@@ -348,8 +348,7 @@ template<typename Text> void CheckMpunctMembers(
     Require(g_liveAllocations == 0, "rejected _Mpunct calls allocate nothing");
 }
 
-void CheckInternationalGetcat() {
-    const auto getcat = _ZNSt10moneypunctIwLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix;
+void CheckWideGetcat(bool international, std::size_t (APS5_VABI *getcat)(GuestLocale::Facet**, const GuestLocale::Implementation* const*)) {
     Require(getcat(nullptr, nullptr) == 3, "_Getcat without a facet slot returns the monetary category");
     GuestLocale::Facet existing{};
     GuestLocale::Facet* slot = &existing;
@@ -364,12 +363,12 @@ void CheckInternationalGetcat() {
         slot = nullptr;
         Require(getcat(&slot, &locale) == 3 && slot != nullptr, "_Getcat builds the facet for an empty slot");
         auto* facet = reinterpret_cast<MpunctFacet<std::uint16_t>*>(slot);
-        Require(facet->base.vtable != nullptr && facet->base.references == 0 && facet->international, "_Getcat builds an international facet with no references");
-        Require(Same(facet->currency, "EUR ") && facet->fractionDigits == 3, "_Getcat reads the international conventions");
+        Require(facet->base.vtable != nullptr && facet->base.references == 0 && facet->international == international, "_Getcat builds a facet of its own specialization with no references");
+        Require(Same(facet->currency, international ? "EUR " : "EUR") && facet->fractionDigits == (international ? 3 : 2), "_Getcat reads the local or international conventions");
         Require(Same(facet->positivePattern, "$+xv") && Same(facet->negativePattern, "$+xv"), "_Getcat builds the facet with _Isdef set");
         GuestLocale::String symbol{};
         Vtable(facet).currencySymbol(&symbol, facet);
-        Require(ReadWide(symbol) == u"EUR ", "the facet from _Getcat answers do_curr_symbol");
+        Require(ReadWide(symbol) == (international ? u"EUR " : u"EUR"), "the facet from _Getcat answers do_curr_symbol");
         facet->base.vtable->deleteObject(&facet->base);
         Require(g_liveAllocations == 0, "the facet from _Getcat is released by its deleting destructor");
     }
@@ -394,7 +393,8 @@ void CheckRemainingMembers(const GuestLocale::LocinfoStorage* locinfo) {
         _ZNSt10moneypunctIwLb1EEC1ERKSt8_Locinfomb_nid_postfix, _ZNSt10moneypunctIwLb1EEC2ERKSt8_Locinfomb_nid_postfix,
         _ZNSt10moneypunctIwLb1EEC1Em_nid_postfix, _ZNSt10moneypunctIwLb1EEC2Em_nid_postfix,
         _ZNSt10moneypunctIwLb1EED0Ev_nid_postfix, _ZNSt10moneypunctIwLb1EED1Ev_nid_postfix, _ZNSt10moneypunctIwLb1EED2Ev_nid_postfix}, locinfo);
-    CheckInternationalGetcat();
+    CheckWideGetcat(false, _ZNSt10moneypunctIwLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
+    CheckWideGetcat(true, _ZNSt10moneypunctIwLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix);
     CheckMpunctMembers<char>(_ZNSt7_MpunctIcEC2EPKcmbb_nid_postfix, _ZNSt7_MpunctIcE5_InitERKSt8_Locinfob_nid_postfix,
         _ZNSt7_MpunctIcED1Ev_nid_postfix, _ZNSt7_MpunctIcED0Ev_nid_postfix, locinfo);
     CheckMpunctMembers<std::uint16_t>(_ZNSt7_MpunctIwEC2EPKcmbb_nid_postfix, _ZNSt7_MpunctIwE5_InitERKSt8_Locinfob_nid_postfix,
