@@ -542,7 +542,9 @@ class MainTests(unittest.TestCase):
         for message in ("stream error: stream ID 1; CANCEL; received from peer", "unexpected EOF",
                         "connectex: A connection attempt failed because the connected party "
                         "did not properly respond after a period of time",
-                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout'):
+                        'Post "https://api.github.com/graphql": dial tcp 192.0.2.1:443: i/o timeout',
+                        'wsarecv: An existing connection was forcibly closed by the remote host.',
+                        'wsarecv: An established connection was aborted by the software in your host machine.'):
             with self.subTest(message=message):
                 failed = subprocess.CompletedProcess([], 1, stdout="", stderr=message)
                 success = subprocess.CompletedProcess([], 0, stdout="success\n", stderr="")

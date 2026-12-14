@@ -63,14 +63,25 @@ struct Copy {
     bool live;
 };
 
+struct Fill {
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    VkDeviceSize bytes;
+    std::uint32_t value;
+};
+
 struct MockDevice {
     std::uintptr_t next = 0x1000;
     std::set<VkBuffer> buffers;
     std::set<VkFence> fences;
+    std::set<VkFence> pendingSparse;
     std::set<VkBuffer> sparse;
     std::map<VkBuffer, VkDeviceSize> sizes;
     std::map<VkBuffer, VkBufferUsageFlags> usages;
     std::map<VkDeviceMemory, VkDeviceSize> memories;
+    std::map<VkDeviceMemory, void*> mappings;
+    std::map<VkBuffer, VkDeviceMemory> bufferMemory;
+    std::map<VkCommandBuffer, Fill> fills;
     std::vector<Bind> binds;
     std::vector<Copy> copies;
     VkResult bindResult = VK_SUCCESS;
@@ -78,6 +89,12 @@ struct MockDevice {
     std::uint64_t allocationAttempts = 0;
     std::uint64_t nextAddress = 0x500000000ull;
     VkDeviceSize sparseAlignment = Alignment;
+    bool coherent = true;
+    bool sparseCoherent = true;
+    unsigned sparseFills = 0;
+    bool failProbe = false;
+    bool failSparseWait = false;
+    unsigned idleWaits = 0;
 };
 
 MockDevice mock;
@@ -89,11 +106,12 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateFence(VkDevice, const VkFenceCreateInfo
 }
 
 VKAPI_ATTR void VKAPI_CALL mockDestroyFence(VkDevice, VkFence fence, const VkAllocationCallbacks*) {
+    Expect(!mock.pendingSparse.contains(fence), "a pending sparse bind fence was destroyed");
     mock.fences.erase(fence);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer* commands) {
-    *commands = reinterpret_cast<VkCommandBuffer>(mock.next++);
+VKAPI_ATTR VkResult VKAPI_CALL mockAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo* info, VkCommandBuffer* commands) {
+    for (std::uint32_t i = 0; i < info->commandBufferCount; ++i) commands[i] = reinterpret_cast<VkCommandBuffer>(mock.next++);
     return VK_SUCCESS;
 }
 
@@ -101,17 +119,46 @@ VKAPI_ATTR VkResult VKAPI_CALL mockResetFences(VkDevice, std::uint32_t, const Vk
 VKAPI_ATTR VkResult VKAPI_CALL mockResetCommandBuffer(VkCommandBuffer, VkCommandBufferResetFlags) { return VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL mockBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) { return VK_SUCCESS; }
 VKAPI_ATTR VkResult VKAPI_CALL mockEndCommandBuffer(VkCommandBuffer) { return VK_SUCCESS; }
-VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence) { return VK_SUCCESS; }
+VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t count, const VkSubmitInfo* infos, VkFence) {
+    for (std::uint32_t i = 0; i < count; ++i) {
+        for (std::uint32_t c = 0; c < infos[i].commandBufferCount; ++c) {
+            const auto fill = mock.fills.find(infos[i].pCommandBuffers[c]);
+            if (fill == mock.fills.end()) continue;
+            const auto& value = fill->second;
+            const bool sparse = mock.sparse.contains(value.buffer);
+            if (sparse) ++mock.sparseFills;
+            if (!mock.coherent || (sparse && !mock.sparseCoherent)) continue;
+            const auto memory = mock.bufferMemory.find(value.buffer);
+            if (memory == mock.bufferMemory.end() || !mock.mappings.contains(memory->second)) continue;
+            auto* target = reinterpret_cast<std::uint32_t*>(static_cast<std::byte*>(mock.mappings.at(memory->second)) + value.offset);
+            std::fill_n(target, value.bytes / sizeof(value.value), value.value);
+        }
+    }
+    return VK_SUCCESS;
+}
 VKAPI_ATTR void VKAPI_CALL mockCmdCopyBuffer(VkCommandBuffer, VkBuffer source, VkBuffer destination, std::uint32_t, const VkBufferCopy*) {
     mock.copies.push_back({source, destination, mock.buffers.contains(source) && mock.buffers.contains(destination)});
 }
 VKAPI_ATTR void VKAPI_CALL mockCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t, const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*) {}
-VKAPI_ATTR void VKAPI_CALL mockCmdFillBuffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, std::uint32_t) {}
-VKAPI_ATTR VkResult VKAPI_CALL mockQueueWaitIdle(VkQueue) { return VK_SUCCESS; }
-VKAPI_ATTR void VKAPI_CALL mockFreeCommandBuffers(VkDevice, VkCommandPool, std::uint32_t, const VkCommandBuffer*) {}
+VKAPI_ATTR void VKAPI_CALL mockCmdFillBuffer(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, std::uint32_t value) {
+    mock.fills.insert_or_assign(commands, Fill{buffer, offset, bytes, value});
+}
+VKAPI_ATTR VkResult VKAPI_CALL mockQueueWaitIdle(VkQueue) {
+    ++mock.idleWaits;
+    mock.pendingSparse.clear();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL mockFreeCommandBuffers(VkDevice, VkCommandPool, std::uint32_t count, const VkCommandBuffer* commands) {
+    for (std::uint32_t i = 0; i < count; ++i) mock.fills.erase(commands[i]);
+}
 VKAPI_ATTR VkResult VKAPI_CALL mockGetFenceStatus(VkDevice, VkFence) { return VK_SUCCESS; }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t, const VkFence*, VkBool32, std::uint64_t) {
+VKAPI_ATTR VkResult VKAPI_CALL mockWaitForFences(VkDevice, std::uint32_t count, const VkFence* fences, VkBool32, std::uint64_t timeout) {
+    if (mock.failSparseWait && std::any_of(fences, fences + count, [](VkFence fence) { return mock.pendingSparse.contains(fence); })) {
+        Expect(timeout == 10'000'000'000ull, "sparse probe fence wait has no bounded timeout");
+        return VK_TIMEOUT;
+    }
+    for (std::uint32_t i = 0; i < count; ++i) mock.pendingSparse.erase(fences[i]);
     return VK_SUCCESS;
 }
 
@@ -125,6 +172,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockGetMemoryFdProperties(VkDevice, VkExternalMem
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL mockCreateBuffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*, VkBuffer* buffer) {
+    if (mock.failProbe) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     *buffer = reinterpret_cast<VkBuffer>(mock.next++);
     mock.buffers.insert(*buffer);
     if ((info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) != 0) mock.sparse.insert(*buffer);
@@ -135,6 +183,7 @@ VKAPI_ATTR VkResult VKAPI_CALL mockCreateBuffer(VkDevice, const VkBufferCreateIn
 
 VKAPI_ATTR void VKAPI_CALL mockDestroyBuffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
     mock.buffers.erase(buffer);
+    mock.bufferMemory.erase(buffer);
 }
 
 VKAPI_ATTR void VKAPI_CALL mockGetBufferMemoryRequirements(VkDevice, VkBuffer buffer, VkMemoryRequirements* requirements) {
@@ -149,22 +198,37 @@ VKAPI_ATTR VkResult VKAPI_CALL mockAllocateMemory(VkDevice, const VkMemoryAlloca
     if (mock.allocationResult != VK_SUCCESS) return mock.allocationResult;
     *memory = reinterpret_cast<VkDeviceMemory>(mock.next++);
     mock.memories[*memory] = info->allocationSize;
+    for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
+        if (next->sType != VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) continue;
+        const auto* imported = reinterpret_cast<const VkImportMemoryFdInfoKHR*>(next);
+        void* mapped = mmap(nullptr, info->allocationSize, PROT_READ | PROT_WRITE, MAP_SHARED, imported->fd, 0);
+        close(imported->fd);
+        Expect(mapped != MAP_FAILED, "cannot map the mock imported memory");
+        if (mapped != MAP_FAILED) mock.mappings[*memory] = mapped;
+    }
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR void VKAPI_CALL mockFreeMemory(VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
+    if (const auto found = mock.mappings.find(memory); found != mock.mappings.end()) {
+        munmap(found->second, mock.memories.at(memory));
+        mock.mappings.erase(found);
+    }
     mock.memories.erase(memory);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockBindBufferMemory(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) {
+VKAPI_ATTR VkResult VKAPI_CALL mockBindBufferMemory(VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize) {
+    mock.bufferMemory[buffer] = memory;
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL mockQueueBindSparse(VkQueue, std::uint32_t count, const VkBindSparseInfo* infos, VkFence) {
+VKAPI_ATTR VkResult VKAPI_CALL mockQueueBindSparse(VkQueue, std::uint32_t count, const VkBindSparseInfo* infos, VkFence fence) {
     if (mock.bindResult != VK_SUCCESS) return mock.bindResult;
+    mock.pendingSparse.insert(fence);
     for (std::uint32_t i = 0; i < count; ++i) {
         for (std::uint32_t b = 0; b < infos[i].bufferBindCount; ++b) {
             const auto& buffer = infos[i].pBufferBinds[b];
+            if (buffer.bindCount == 1) mock.bufferMemory[buffer.buffer] = buffer.pBinds[0].memory;
             for (std::uint32_t m = 0; m < buffer.bindCount; ++m) mock.binds.push_back({buffer.pBinds[m].resourceOffset, buffer.pBinds[m].size, buffer.pBinds[m].memory, buffer.pBinds[m].memoryOffset});
         }
     }
@@ -315,6 +379,42 @@ struct SharedRange {
 
 std::uint64_t RangeBytes() {
     return (UdmabufLimitBytes() / ChunkBytes + 1) * ChunkBytes + (std::uint64_t{1} << 20u);
+}
+
+void SparseImportsRequireMeasuredCoherence() {
+    SharedRange range(RangeBytes(), 0, true);
+    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    for (int failure = 0; failure < 5; ++failure) {
+        auto context = mockContext();
+        context.device = reinterpret_cast<VkDevice>(mock.next++);
+        mock.coherent = failure != 1;
+        mock.sparseCoherent = failure != 4;
+        const auto sparseFills = mock.sparseFills;
+        mock.failProbe = failure == 2;
+        mock.failSparseWait = failure == 3;
+        const auto idleWaits = mock.idleWaits;
+        PrepareImportWatch(context);
+        if (failure == 4) Expect(mock.sparseFills > sparseFills, "stale sparse imports were refused without measuring sparse GPU writes");
+        mock.failProbe = false;
+        mock.failSparseWait = false;
+        const auto* imported = HostImportFor(context, range.Address(), RangeBytes());
+        Expect((imported != nullptr) == (failure == 0), "sparse import was not gated by a successful coherent probe");
+        if (failure == 3) Expect(mock.idleWaits > idleWaits, "timed-out probe freed a pending sparse bind without waiting for its queue");
+        ClearHostImports(context.device, true);
+        if (failure == 0) {
+            mock.sparseCoherent = false;
+            const auto beforeReuse = mock.sparseFills;
+            PrepareImportWatch(context);
+            Expect(mock.sparseFills > beforeReuse, "a reused device handle skipped its sparse coherence probe");
+            Expect(!SparseDmaBufImportSelected(context) && HostImportFor(context, range.Address(), RangeBytes()) == nullptr, "a reused device handle inherited the previous device's sparse approval");
+            ClearHostImports(context.device, true);
+        }
+        context.device = reinterpret_cast<VkDevice>(mock.next++);
+        SetImportWatch(context, ImportWatch::Unwatch);
+        Expect(HostImportFor(context, range.Address(), RangeBytes()) == nullptr, "an unmeasured replacement device inherited sparse coherence");
+        ClearHostImports(context.device, true);
+        Expect(mock.buffers.empty() && mock.memories.empty() && mock.fences.empty() && mock.mappings.empty(), "sparse coherence decision leaked probe resources");
+    }
 }
 
 void SettlingSurvivesDeviceReplacement(bool reverse) {
@@ -689,6 +789,7 @@ int RetireSnapshotTests() {
 }
 
 int main(int argc, char** argv) {
+    const bool coherence = argc == 3 && std::string_view(argv[1]) == "--probe-coherence";
     const bool retireSnapshot = argc == 2 && std::string_view(argv[1]) == "--retire-snapshot";
     const int udmabuf = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     if (udmabuf < 0) {
@@ -700,12 +801,16 @@ int main(int argc, char** argv) {
         std::printf("skipped, udmabuf size_limit_mb is above %llu: a range above it is too large to map\n", static_cast<unsigned long long>(LargestTestedLimit >> 20u));
         return 77;
     }
-    setenv("APS5_WRITE_WATCH_IMPORTS", retireSnapshot ? "watch" : "unwatch", 1);
+    setenv("APS5_WRITE_WATCH_IMPORTS", coherence ? argv[2] : retireSnapshot ? "watch" : "unwatch", 1);
     SetHostImportBudget(~std::uint64_t{0});
     GuestArena::GuestArenaSetSharedBacking_nid_postfix(Resolve);
     GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(ResolveRuns);
     try {
         if (retireSnapshot) return RetireSnapshotTests();
+        if (coherence) {
+            SparseImportsRequireMeasuredCoherence();
+            return failures == 0 ? 0 : 1;
+        }
         SettlingSurvivesDeviceReplacement(false);
         SettlingSurvivesDeviceReplacement(true);
         ImportsASmallRangeForVertexAndIndexInput();
