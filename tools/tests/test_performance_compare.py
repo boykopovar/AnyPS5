@@ -190,6 +190,37 @@ class PerformanceCompareTests(unittest.TestCase):
         self.assertEqual(report["candidate"]["commit"], "def456")
         self.assertEqual((self.before.read_bytes(), self.after.read_bytes()), original)
 
+    def test_physical_line_selects_periodic_summaries_with_duplicate_trace_fields(self):
+        for record in (self.baseline, self.candidate):
+            record.update(trace="", env={"APS5_TRACE_SUMMARY_EVERY": "10"})
+            record["window"]["spec"] = "summary_every 10"
+        self.write(self.before, self.candidate, self.baseline)
+        self.write(self.after, self.candidate, self.baseline)
+
+        ambiguous = self.run_cli("--baseline-trace=")
+        self.assertEqual(ambiguous.returncode, 2)
+        self.assertIn("matching trace '', found 2", ambiguous.stderr)
+
+        result = self.run_cli("--baseline-line", "4", "--candidate-line", "2", "--require-matching-context", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["baseline"], self.baseline)
+        self.assertEqual(report["candidate"], self.candidate)
+
+    def test_invalid_line_selections_fail_without_output(self):
+        self.write(self.before, self.baseline, self.candidate)
+        self.write(self.after, self.candidate)
+        for options, message in (
+                (["--baseline-line", "0"], "line number must be a positive integer"),
+                (["--baseline-line", "2", "--candidate-line", "3"], ":3: expected a summary on this line"),
+                (["--baseline-line", "3"], ":3: expected a summary on this line"),
+                (["--baseline-line", "2", "--baseline-trace="], "--baseline-trace")):
+            with self.subTest(options=options):
+                result = self.run_cli(*options)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+
     def test_empty_ambiguous_missing_and_duplicate_selections_fail(self):
         self.write(self.after, self.candidate)
         for records, selector, count in (([], [], 0), ([self.baseline, self.candidate], [], 2),

@@ -418,17 +418,21 @@ bool CopyHostEntry(const GuestResolver::HostEntry& source, GuestResolver::HostEn
     const auto address = reinterpret_cast<std::uintptr_t>(buffer);
     if (bytes + padding > std::numeric_limits<std::uintptr_t>::max() - address) APS5_INVALID_ARG_EX;
     char* const base = reinterpret_cast<char*>(address + padding);
-    std::vector<unsigned char> output(bytes);
+    std::array<unsigned char, 512> stackOutput;
+    std::vector<unsigned char> heapOutput;
+    unsigned char* const outBuf = bytes <= stackOutput.size()
+        ? stackOutput.data()
+        : (heapOutput.resize(bytes), heapOutput.data());
     std::size_t pointer = 0;
     std::size_t text = pointers;
     const auto copy = [&](const void* data, std::size_t size) {
         char* start = base + text;
-        std::memcpy(output.data() + text, data, size);
+        std::memcpy(outBuf + text, data, size);
         text += size;
         return start;
     };
     const auto appendPointer = [&](char* value) {
-        std::memcpy(output.data() + pointer, &value, sizeof(value));
+        std::memcpy(outBuf + pointer, &value, sizeof(value));
         pointer += sizeof(value);
     };
     GuestResolver::HostEntry converted{};
@@ -446,7 +450,7 @@ bool CopyHostEntry(const GuestResolver::HostEntry& source, GuestResolver::HostEn
     const GuestArena::HostWrite entryAccess(entry, sizeof(converted));
     if (!bufferAccess.Open() || !entryAccess.Open() ||
         !GuestWritable_nid_no_patch(base, bytes) || !GuestWritable_nid_no_patch(entry, sizeof(converted))) APS5_INVALID_ARG_EX;
-    if (!GuestCopyOut_nid_no_patch(base, output.data(), bytes) ||
+    if (!GuestCopyOut_nid_no_patch(base, outBuf, bytes) ||
         !GuestCopyOut_nid_no_patch(entry, &converted, sizeof(converted))) APS5_INVALID_ARG_EX;
     return true;
 }
@@ -601,10 +605,17 @@ GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* gue
     const char* const name = nameText.c_str();
     const char* const protocol = guestProtocol ? protocolText.c_str() : nullptr;
     for (const auto& service : Services) {
-        bool named = std::strcmp(name, service.name) == 0;
-        for (const char* alias : service.aliases)
-            named = named || (alias && std::strcmp(name, alias) == 0);
-        if (!named || (protocol && std::strcmp(protocol, service.protocol) != 0)) continue;
+        if (protocol && std::strcmp(protocol, service.protocol) != 0) continue;
+        bool named = service.name[0] == name[0] && std::strcmp(name, service.name) == 0;
+        if (!named) {
+            for (const char* alias : service.aliases) {
+                if (alias && alias[0] == name[0] && std::strcmp(name, alias) == 0) {
+                    named = true;
+                    break;
+                }
+            }
+        }
+        if (!named) continue;
         static thread_local ServiceLookup lookup;
         std::size_t count = 0;
         for (const char* alias : service.aliases) {
@@ -796,12 +807,15 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     const auto* bytes = static_cast<const unsigned char*>(address);
     sockaddr_storage native{};
     socklen_t nativeLength;
+    bool numericHost = (flags & 2) != 0;
     if (bytes[1] == 2) {
         if (length != 16) return 4;
         auto& v4 = reinterpret_cast<sockaddr_in&>(native);
         v4.sin_family = AF_INET;
         std::memcpy(&v4.sin_port, bytes + 2, 2);
         std::memcpy(&v4.sin_addr, bytes + 4, 4);
+        const auto first = ntohl(v4.sin_addr.s_addr) >> 24;
+        numericHost = numericHost || first == 0 || first >= 224;
         nativeLength = sizeof(v4);
     } else if (bytes[1] == 28) {
         if (length != 28) return 4;
@@ -811,6 +825,9 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         std::memcpy(&v6.sin6_flowinfo, bytes + 4, 4);
         std::memcpy(&v6.sin6_addr, bytes + 8, 16);
         std::memcpy(&v6.sin6_scope_id, bytes + 24, 4);
+        const auto& ip = v6.sin6_addr;
+        numericHost = numericHost || IN6_IS_ADDR_LINKLOCAL(&ip) || IN6_IS_ADDR_MULTICAST(&ip) ||
+            (ip.s6_addr[0] == 0 && !IN6_IS_ADDR_LOOPBACK(&ip) && !IN6_IS_ADDR_V4MAPPED(&ip));
         nativeLength = sizeof(v6);
     } else if (bytes[1] == 1) {
         if (length > 106 || length <= 2) return 4;
@@ -837,7 +854,7 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
             wantHost ? resolvedHost : nullptr, wantHost ? sizeof(resolvedHost) : 0,
             wantService ? resolvedService : nullptr, wantService ? sizeof(resolvedService) : 0, nativeFlags | hostFlags);
     };
-    const bool lookup = wantHost && !(flags & 2);
+    const bool lookup = wantHost && !numericHost;
     bool numeric = !lookup;
     int error = resolve(lookup ? NI_NAMEREQD : NI_NUMERICHOST);
     if (error && lookup) {
@@ -845,6 +862,12 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
         error = resolve(NI_NUMERICHOST);
     }
     if (error) return GuestError(error);
+    if (wantHost && numeric && bytes[1] == 28 && !std::strchr(resolvedHost, '%')) {
+        std::uint32_t scope = 0;
+        std::memcpy(&scope, bytes + 24, sizeof(scope));
+        const auto used = std::strlen(resolvedHost);
+        if (scope != 0) std::snprintf(resolvedHost + used, sizeof(resolvedHost) - used, "%%%u", scope);
+    }
     if (wantService) {
         const auto size = std::strlen(resolvedService) + 1;
         if (size > serviceLength) return 6;
@@ -859,7 +882,7 @@ int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length,
     }
     if (!numeric) return 6;
     if (bytes[1] == 2) {
-        if (flags & 2) return 6;
+        if (numericHost) return 6;
         errno = 28;
         return 11;
     }

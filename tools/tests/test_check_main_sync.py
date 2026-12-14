@@ -427,6 +427,14 @@ class CheckMainSyncGitTests(CheckMainSyncFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("merge: clean", result.stdout)
 
+    def test_fetch_refuses_a_local_base_without_fetching(self):
+        result = run_tool(self.repo.path, "--fetch")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("error: --fetch needs a remote-tracking base such as upstream/main", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.repo.path / ".git" / "FETCH_HEAD").exists())
+
     def test_fetch_refreshes_base_excluded_from_remote_fetch_mapping(self):
         with tempfile.TemporaryDirectory() as other:
             subprocess.run(["git", "clone", "-q", self.directory.name, other], check=True, capture_output=True)

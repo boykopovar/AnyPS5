@@ -360,8 +360,9 @@ int main() {
         };
         Draw(*device, alternating, exported, replace(), 6u, 2u, false, largeDepth, {}, followingVertices, VertexCode, {}, {}, true);
         Check(all, "a vertex buffer right after the stencil plane of a 512x256 depth target is replayed as a plain read");
-        const auto limits = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).limits;
-        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        const auto limits = context.limits;
+        if ((limits.framebufferDepthSampleCounts & limits.framebufferStencilSampleCounts & context.truncatedCoverageSampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0u) {
             const auto ps4Depth = [&](AgcDriver::Graphics::State& state) {
                 largeDepth(state);
                 state.samples = 4u;
@@ -374,7 +375,7 @@ int main() {
             Require(AgcDriver::Graphics::DepthPlaneBytes([&] { AgcDriver::Graphics::State state{}; ps4Depth(state); return *state.depth; }(), 1u) == LargeStencilPlaneBytes, "the four-sample PS4 stencil plane does not end where the following page begins");
             Draw(*device, alternating, exported, replace(), 6u, 2u, false, ps4Depth, {}, followingVertices, VertexCode, {}, {}, true);
         } else {
-            std::puts("four-sample PS4 stencil plane check skipped: the device has no four-sample depth and stencil");
+            std::puts("four-sample PS4 stencil plane check skipped: the device has no four-sample depth and stencil with truncated coverage reduction");
         }
         Draw(*device, PlainPixelCode, plain, equal(255u));
         Check(even, "an empty typed image element preserves the even stencil reference");

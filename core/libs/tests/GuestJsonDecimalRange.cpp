@@ -11,6 +11,7 @@
 #include <vector>
 #include <utility>
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <limits>
 
@@ -81,6 +82,20 @@ int main() {
         Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, test.first, std::strlen(test.first)) == 0 && _ZN3sce4Json5Value9serializeERNS0_6StringE(&value, &output) == 0 && std::strcmp(_ZNK3sce4Json6String5c_strEv(&output), test.second) == 0, "Nested decimal overflow must preserve the reference collection and real-conversion behavior");
         _ZN3sce4Json6StringD1Ev(&output); _ZN3sce4Json5ValueD1Ev(&value);
         Require(trace.live.size() == baseline, "Nested overflow must release all token, collection and auxiliary storage");
+    }
+    {
+        Value value{}; _ZN3sce4Json5ValueC1Ev(&value);
+        errno = EINVAL;
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, "42", 2) == 0 && errno == 0 && value.type == 3 && value.payload == 42, "In-range integer parsing must clear errno to zero");
+        _ZN3sce4Json5ValueD1Ev(&value);
+        Require(trace.live.size() == baseline, "Integer parsing must release value storage");
+    }
+    for (const char* overflowInt : {"18446744073709551616", "-9223372036854775809"}) {
+        Value value{}; _ZN3sce4Json5ValueC1Ev(&value);
+        errno = 0;
+        Require(_ZN3sce4Json6Parser5parseERNS0_5ValueEPKcm(&value, overflowInt, std::strlen(overflowInt)) == 0 && errno == ERANGE && value.type == 4, "Integer conversion overflow must preserve ERANGE errno");
+        _ZN3sce4Json5ValueD1Ev(&value);
+        Require(trace.live.size() == baseline, "Overflow integer parsing must release value storage");
     }
     Require(_ZN3sce4Json11Initializer9terminateEv(&initializer) == 0 && trace.live.empty(), "Terminate decimal range allocation context");
     for (int mode : {0, 1}) {

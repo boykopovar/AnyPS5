@@ -28,6 +28,11 @@ int RsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigne
 
 int RsaPaddingAddNone_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length);
 int RsaPaddingCheckNone_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length, int modulusLength);
+int RsaPaddingAddX931_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
+    const char* function);
+int RsaPaddingCheckX931_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
+    int modulusLength);
+int RsaX931HashId_nid_no_patch(int digestType);
 int RsaPaddingAddPkcs1Type1_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length);
 int RsaPaddingCheckPkcs1Type1_nid_no_patch(unsigned char* to, int size, const unsigned char* from, int length,
     int modulusLength);

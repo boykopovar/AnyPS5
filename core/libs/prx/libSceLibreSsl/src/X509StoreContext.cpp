@@ -19,7 +19,7 @@ static_assert(offsetof(LibreSslX509, references) == 28);
 namespace {
 
 LibreSslX509StoreContext* Context(LibreSslX509StoreContext* context, const char* function) {
-    if (!context) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!context) GuestFault_nid_no_patch(function);
     return context;
 }
 
