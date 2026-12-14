@@ -13,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -405,14 +406,28 @@ static void CheckArchivedLinkStat() {
     Require(std::filesystem::create_directory(root / "app0"));
     WriteMinimalAppArchive(root / "app0.zar");
     std::filesystem::current_path(root);
+    std::fprintf(stderr, "[diag] temp=%s cwd=%s archiveBytes=%llu\n", root.string().c_str(),
+        std::filesystem::current_path().string().c_str(),
+        static_cast<unsigned long long>(std::filesystem::file_size(root / "app0.zar")));
+    std::fflush(stderr);
 
     const int app0Fd = sceKernelOpen("/app0", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    std::fprintf(stderr, "[diag] root=%s open=%d errno=%d\n", root.string().c_str(), app0Fd, errno);
+    std::fflush(stderr);
     Require(app0Fd >= 0);
 
     FileStat linkStat{};
     FileStat fullStat{};
-    Require(StatInDirectory_nid_no_patch(app0Fd, "Data/Empty.txt", &linkStat, false) == 0);
-    Require(sceKernelStat("/app0/Data/Empty.txt", &fullStat) == 0);
+    const int linkResult = StatInDirectory_nid_no_patch(app0Fd, "Data/Empty.txt", &linkStat, false);
+    const int fullResult = sceKernelStat("/app0/Data/Empty.txt", &fullStat);
+    std::fprintf(stderr, "[diag] link=%d full=%d linkMode=%o fullMode=%o linkIno=%llu fullIno=%llu linkDev=%llu fullDev=%llu linkSize=%lld fullSize=%lld\n",
+        linkResult, fullResult, static_cast<unsigned>(linkStat.st_mode), static_cast<unsigned>(fullStat.st_mode),
+        static_cast<unsigned long long>(linkStat.st_ino), static_cast<unsigned long long>(fullStat.st_ino),
+        static_cast<unsigned long long>(linkStat.st_dev), static_cast<unsigned long long>(fullStat.st_dev),
+        static_cast<long long>(linkStat.st_size), static_cast<long long>(fullStat.st_size));
+    std::fflush(stderr);
+    Require(linkResult == 0);
+    Require(fullResult == 0);
     Require(linkStat.st_mode == 0100444);
     Require(linkStat.st_mode == fullStat.st_mode);
     Require(linkStat.st_ino == fullStat.st_ino);
