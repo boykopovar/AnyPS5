@@ -596,7 +596,6 @@ int APS5_VABI sceIcuLegacyUnknown_Gyq97Ojep04_nid_no_patch();
 int APS5_VABI _ZN6icu_6823StringCharacterIteratoraSERKS0__nid_postfix();
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer219getRawDecompositionEiRNS_13UnicodeStringE_nid_postfix();
 int APS5_VABI _ZN6icu_6812ByteSinkUtil23appendNonEmptyUnchangedEPKhiRNS_8ByteSinkEjPNS_5EditsE_nid_postfix();
-int APS5_VABI ulocimp_getKnownCanonicalizedLocaleForTest_nid_postfix();
 int APS5_VABI _ZN6icu_6810UCharsTrie10branchNextEPKDsii_nid_postfix();
 int APS5_VABI _ZNK6icu_6810UnicodeSet5cloneEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6822BytesDictionaryMatcher7getTypeEv_nid_postfix();
