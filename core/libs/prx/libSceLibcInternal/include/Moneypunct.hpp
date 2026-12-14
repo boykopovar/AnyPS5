@@ -7,6 +7,7 @@
 
 extern "C" {
 
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale);
 void APS5_VABI _ZNSt10moneypunctIcLb0EEC1EPKcm_nid_postfix(GuestLocale::MpunctFacet<char>* self, const char* name, std::size_t refs);
 void APS5_VABI _ZNSt10moneypunctIcLb0EEC1ERKSt8_Locinfomb_nid_postfix(GuestLocale::MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault);
 void APS5_VABI _ZNSt10moneypunctIcLb0EEC1Em_nid_postfix(GuestLocale::MpunctFacet<char>* self, std::size_t refs);
@@ -17,6 +18,7 @@ void APS5_VABI _ZNSt10moneypunctIcLb0EED0Ev_nid_postfix(GuestLocale::MpunctFacet
 void APS5_VABI _ZNSt10moneypunctIcLb0EED1Ev_nid_postfix(GuestLocale::MpunctFacet<char>* self);
 void APS5_VABI _ZNSt10moneypunctIcLb0EED2Ev_nid_postfix(GuestLocale::MpunctFacet<char>* self);
 
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale);
 void APS5_VABI _ZNSt10moneypunctIcLb1EEC1EPKcm_nid_postfix(GuestLocale::MpunctFacet<char>* self, const char* name, std::size_t refs);
 void APS5_VABI _ZNSt10moneypunctIcLb1EEC1ERKSt8_Locinfomb_nid_postfix(GuestLocale::MpunctFacet<char>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault);
 void APS5_VABI _ZNSt10moneypunctIcLb1EEC1Em_nid_postfix(GuestLocale::MpunctFacet<char>* self, std::size_t refs);

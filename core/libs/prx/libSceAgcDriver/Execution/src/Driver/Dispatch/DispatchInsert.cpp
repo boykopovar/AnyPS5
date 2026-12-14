@@ -45,6 +45,60 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
     return srtRegions;
 }
 
+void Driver::storeDispatchVariant(std::uint64_t key, std::shared_ptr<DispatchVariant> fresh, const std::shared_ptr<DispatchEntry>& missedEntry, std::shared_ptr<DispatchVariant>& attachVariant) {
+    if (!fresh->chunks.empty()) static_cast<void>(dispatchCacheChunks.Intern(*fresh));
+    attachVariant = fresh;
+    const auto found = dispatchCache.find(key);
+    if (found == dispatchCache.end()) {
+        auto created = std::make_shared<DispatchEntry>();
+        created->touched = dispatchCacheHits;
+        accountVariant(*fresh, true);
+        created->variants.push_back(std::move(fresh));
+        dispatchOrder.push_front(key);
+        created->order = dispatchOrder.begin();
+        dispatchCache.emplace(key, std::move(created));
+    } else if (found->second != missedEntry && !found->second->variants.empty() && found->second->variants.front()->runs == fresh->runs && SameVariantWords(*found->second->variants.front(), *fresh)) {
+        attachVariant = found->second->variants.front();
+    } else {
+        const auto& old = found->second;
+        auto replacement = std::make_shared<DispatchEntry>();
+        replacement->variants.reserve(dispatchVariants());
+        accountVariant(*fresh, true);
+        replacement->variants.push_back(std::move(fresh));
+        for (const auto& kept : old->variants) {
+            if (replacement->variants.size() < dispatchVariants()) {
+                replacement->variants.push_back(kept);
+            } else {
+                accountVariant(*kept, false);
+                ++entryCounters.variantsEvicted;
+            }
+        }
+        ++entryCounters.variantsInserted;
+        replacement->touched = dispatchCacheHits;
+        replacement->order = old->order;
+        dispatchOrder.splice(dispatchOrder.begin(), dispatchOrder, replacement->order);
+        found->second = std::move(replacement);
+    }
+
+    static const bool lru = std::getenv("APS5_NO_DISPATCH_LRU") == nullptr;
+    const auto over = [&] { return dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes()); };
+    if (over()) {
+        if (lru) {
+            while (over()) {
+                eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
+                ++dispatchCacheEvictions;
+            }
+        } else {
+            dispatchCacheEvictions += dispatchCache.size();
+            dispatchCache.clear();
+            dispatchOrder.clear();
+            dispatchCacheVariants = 0;
+            dispatchCacheVariantBytes = 0;
+            dispatchCacheChunks.Clear();
+        }
+    }
+}
+
 void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
     if (!noDispatchCache) {
         auto fresh = std::make_shared<DispatchVariant>();
@@ -114,6 +168,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::DispatchCache);
             stable = captureStable(srtRegions);
         }
+        if (stable) ShareDispatchWords(*fresh);
         std::lock_guard cacheLock(dispatchCacheMutex);
         if (profile && missedEntry != nullptr && missedDiffering) classifyDiffering(address, key, *missedEntry->variants.front(), *fresh, capture.get(), entryCounters);
         if (stable) {
@@ -126,57 +181,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
             entryCounters.dataLeavesUnmapped += dataCounts.unmapped;
             entryCounters.dataLeavesMismatched += dataCounts.mismatched;
             entryCounters.dataLeavesAliased += dataCounts.aliased;
-            attachVariant = fresh;
-            const auto found = dispatchCache.find(key);
-            if (found == dispatchCache.end()) {
-                auto created = std::make_shared<DispatchEntry>();
-                created->touched = dispatchCacheHits;
-                accountVariant(*fresh, true);
-                created->variants.push_back(std::move(fresh));
-                dispatchOrder.push_front(key);
-                created->order = dispatchOrder.begin();
-                dispatchCache.emplace(key, std::move(created));
-            } else if (found->second != missedEntry && !found->second->variants.empty() && found->second->variants.front()->runs == fresh->runs && SameCapturedWords(found->second->variants.front()->words, found->second->variants.front()->shared, fresh->words, fresh->shared)) {
-
-                attachVariant = found->second->variants.front();
-            } else {
-
-                const auto& old = found->second;
-                auto replacement = std::make_shared<DispatchEntry>();
-                replacement->variants.reserve(dispatchVariants());
-                accountVariant(*fresh, true);
-                replacement->variants.push_back(std::move(fresh));
-                for (const auto& kept : old->variants) {
-                    if (replacement->variants.size() < dispatchVariants()) {
-                        replacement->variants.push_back(kept);
-                    } else {
-                        accountVariant(*kept, false);
-                        ++entryCounters.variantsEvicted;
-                    }
-                }
-                ++entryCounters.variantsInserted;
-                replacement->touched = dispatchCacheHits;
-                replacement->order = old->order;
-                dispatchOrder.splice(dispatchOrder.begin(), dispatchOrder, replacement->order);
-                found->second = std::move(replacement);
-            }
-
-            static const bool lru = std::getenv("APS5_NO_DISPATCH_LRU") == nullptr;
-            const auto over = [&] { return dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes()); };
-            if (over()) {
-                if (lru) {
-                    while (over()) {
-                        eraseDispatchEntry(dispatchCache.find(dispatchOrder.back()));
-                        ++dispatchCacheEvictions;
-                    }
-                } else {
-                    dispatchCacheEvictions += dispatchCache.size();
-                    dispatchCache.clear();
-                    dispatchOrder.clear();
-                    dispatchCacheVariants = 0;
-                    dispatchCacheVariantBytes = 0;
-                }
-            }
+            storeDispatchVariant(key, std::move(fresh), missedEntry, attachVariant);
         } else {
             ++entryCounters.unstable;
         }

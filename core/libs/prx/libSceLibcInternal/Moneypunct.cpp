@@ -171,9 +171,28 @@ template<typename Text> void ConstructNamed(MpunctFacet<Text>* self, const char*
     ConstructFromLocinfo(self, &locinfo.storage, refs, international, isDefault);
 }
 
+template<typename Text, bool International> std::size_t GetcatMpunct(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale, const char* nullLocaleMessage) {
+    if (facet != nullptr && *facet == nullptr) {
+        if (locale == nullptr) throw std::invalid_argument(nullLocaleMessage);
+        auto* object = static_cast<MpunctFacet<Text>*>(_Znwm_nid_postfix(sizeof(MpunctFacet<Text>)));
+        try {
+            ConstructNamed(object, *locale != nullptr ? (*locale)->name : "", 0, International, true);
+        } catch (...) {
+            _ZdlPv_nid_postfix(object);
+            throw;
+        }
+        *facet = &object->base;
+    }
+    return MonetaryCategory;
+}
+
 }
 
 extern "C" {
+
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<char, false>(facet, locale, "moneypunct<char, false>::_Getcat: null locale");
+}
 
 void APS5_VABI _ZNSt10moneypunctIcLb0EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
     ConstructNamed(self, name, refs, false, false);
@@ -209,6 +228,10 @@ void APS5_VABI _ZNSt10moneypunctIcLb0EED1Ev_nid_postfix(MpunctFacet<char>* self)
 
 void APS5_VABI _ZNSt10moneypunctIcLb0EED2Ev_nid_postfix(MpunctFacet<char>* self) {
     DestroyMpunct<char>(reinterpret_cast<GuestLocale::Facet*>(self));
+}
+
+std::size_t APS5_VABI _ZNSt10moneypunctIcLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
+    return GetcatMpunct<char, true>(facet, locale, "moneypunct<char, true>::_Getcat: null locale");
 }
 
 void APS5_VABI _ZNSt10moneypunctIcLb1EEC1EPKcm_nid_postfix(MpunctFacet<char>* self, const char* name, std::size_t refs) {
@@ -299,18 +322,7 @@ void APS5_VABI _ZNSt10moneypunctIwLb0EED2Ev_nid_postfix(MpunctFacet<std::uint16_
 }
 
 std::size_t APS5_VABI _ZNSt10moneypunctIwLb1EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale) {
-    if (facet != nullptr && *facet == nullptr) {
-        if (locale == nullptr) throw std::invalid_argument("moneypunct<wchar_t, true>::_Getcat: null locale");
-        auto* object = static_cast<MpunctFacet<std::uint16_t>*>(_Znwm_nid_postfix(sizeof(MpunctFacet<std::uint16_t>)));
-        try {
-            ConstructNamed(object, *locale != nullptr ? (*locale)->name : "", 0, true, true);
-        } catch (...) {
-            _ZdlPv_nid_postfix(object);
-            throw;
-        }
-        *facet = &object->base;
-    }
-    return MonetaryCategory;
+    return GetcatMpunct<std::uint16_t, true>(facet, locale, "moneypunct<wchar_t, true>::_Getcat: null locale");
 }
 
 void APS5_VABI _ZNSt10moneypunctIwLb1EEC1EPKcm_nid_postfix(MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs) {
