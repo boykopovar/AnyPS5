@@ -29,11 +29,12 @@ std::uint64_t Magnitude(std::int64_t value) {
     return value < 0 ? 0 - static_cast<std::uint64_t>(value) : static_cast<std::uint64_t>(value);
 }
 
+std::int64_t Narrow(__int128 value, const char* function);
+
 std::int64_t MulFix(std::int64_t a, std::int64_t b, const char* function) {
-    const std::uint64_t x = Magnitude(a);
-    const std::uint64_t y = Magnitude(b);
-    if (x > Int32Max || y > Int32Max) NotImplemented_nid_no_patch(function);
-    const auto result = static_cast<std::int64_t>((x * y + 0x8000) >> 16);
+    const std::int64_t x = Narrow(a < 0 ? -static_cast<__int128>(a) : a, function);
+    const std::int64_t y = Narrow(b < 0 ? -static_cast<__int128>(b) : b, function);
+    const std::int64_t result = Narrow(static_cast<__int128>(x) * y + 0x8000, function) >> 16;
     return (a < 0) != (b < 0) ? -result : result;
 }
 
@@ -152,8 +153,7 @@ void APS5_VABI sceFreeTypeOtOutlineTransform_nid_no_patch(const GuestOutline* ou
         throw std::invalid_argument("FT_Outline_Transform: unreadable outline");
     }
     const auto count = static_cast<std::int16_t>(header.n_points);
-    if (count <= 0) return;
-    if (!header.points) NotImplemented_nid_no_patch(__func__);
+    if (count <= 0 || (count == 1 && !header.points)) return;
     GuestMatrix factors{};
     if (!GuestCopyIn_nid_no_patch(&factors, matrix, sizeof(factors))) {
         throw std::invalid_argument("FT_Outline_Transform: unreadable matrix");

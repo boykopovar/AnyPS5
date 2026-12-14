@@ -391,6 +391,7 @@ struct Request::State {
     std::atomic<bool> deleted{false};
     int streamFailure = 0;
     bool started = false;
+    std::vector<std::uint8_t> partialBody;
     bool callbackActive = false;
     bool inParser = false;
     bool closeSession = false;
@@ -1213,7 +1214,9 @@ int Request::Send(const void* data, std::size_t size) {
     Require(!state->started, "sceHttp2SendRequest: request reuse is not implemented");
     Require(data || size == 0, "sceHttp2SendRequest: null body");
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
-    Require(disconnected || state->settings.noContentLength || size == state->settings.contentLength, "sceHttp2SendRequest: body length mismatch");
+    const bool declared = !disconnected && !state->settings.noContentLength && !state->cancelled.load();
+    const std::size_t collected = state->partialBody.size();
+    Require(!declared || (collected <= state->settings.contentLength && size <= state->settings.contentLength - collected), "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
     std::vector<std::uint8_t> nativeBody;
     if (size) {
@@ -1229,6 +1232,19 @@ int Request::Send(const void* data, std::size_t size) {
             return InvalidValue;
         }
     }
+    if (declared) {
+        const bool complete = collected + size == state->settings.contentLength;
+        if (!complete || collected) {
+            try {
+                state->partialBody.insert(state->partialBody.end(), nativeBody.begin(), nativeBody.end());
+            } catch (const std::bad_alloc&) {
+                return InvalidValue;
+            }
+            if (!complete) return 0;
+            nativeBody = std::move(state->partialBody);
+        }
+    }
+    state->partialBody.clear();
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1236,8 +1252,8 @@ int Request::Send(const void* data, std::size_t size) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
         }
-        const void* payload = size ? nativeBody.data() : data;
-        std::size_t payloadSize = size;
+        const void* payload = nativeBody.empty() ? data : nativeBody.data();
+        std::size_t payloadSize = nativeBody.size();
         for (unsigned redirects = 0;; ++redirects) {
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
