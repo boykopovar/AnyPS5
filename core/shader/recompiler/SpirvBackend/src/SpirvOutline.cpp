@@ -217,10 +217,12 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     const auto imports = ExtInstImportsOf(state.module.ExtInstImportWords());
     std::unordered_set<std::uint32_t> defined;
     defined.reserve(instructions.size());
+    std::vector<std::size_t> idWords;
+    idWords.reserve(words.size());
     std::size_t resultDefinitions = 0;
     for (const auto& instruction : instructions) {
         const auto body = At(words, instruction);
-        if (!Outlinable(Opcode(body)) || !VisitIds(body, imports, [](std::size_t) {})) return keepInline();
+        if (!Outlinable(Opcode(body)) || !VisitIds(body, imports, [&](std::size_t index) { idWords.push_back(instruction.offset + index); })) return keepInline();
         if (const auto index = ResultIndex(body)) {
             if (!defined.insert(body[*index]).second) return keepInline();
             if (body[*index] == result) ++resultDefinitions;
@@ -229,16 +231,12 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     if (result != 0u && resultDefinitions != 1u) return keepInline();
     if (Opcode(At(words, instructions.back())) != spv::OpPhi && Opcode(At(words, instructions.back())) != spv::OpLabel) return keepInline();
     const auto& moduleScope = state.module.ModuleScopeResults();
-    const auto global = [&](std::uint32_t id) { return moduleScope.contains(id); };
+    std::erase_if(idWords, [&](std::size_t index) { return words[index] == 0u || moduleScope.contains(words[index]); });
     std::vector<std::uint32_t> order;
     std::unordered_set<std::uint32_t> candidates;
-    for (const auto& instruction : instructions) {
-        const auto body = At(words, instruction);
-        VisitIds(body, imports, [&](std::size_t index) {
-            const auto id = body[index];
-            if (id == 0u || defined.contains(id) || id == label || global(id)) return;
-            if (candidates.insert(id).second) order.push_back(id);
-        });
+    for (const auto index : idWords) {
+        const auto id = words[index];
+        if (!defined.contains(id) && id != label && candidates.insert(id).second) order.push_back(id);
     }
     std::vector<std::uint32_t> parameterTypes;
     for (const auto id : order) {
@@ -263,15 +261,9 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
         key.push_back(state.module.Decorated(id, spv::DecorationNonUniform) ? 1u : 0u);
     }
     number(label);
-    for (const auto& instruction : instructions) {
-        const auto body = At(words, instruction);
-        const auto start = key.size();
-        key.insert(key.end(), body.begin(), body.end());
-        VisitIds(body, imports, [&](std::size_t index) {
-            auto& word = key[start + index];
-            if (word != 0u && !global(word)) word = number(word);
-        });
-    }
+    const auto keyStart = key.size();
+    key.insert(key.end(), words.begin(), words.end());
+    for (const auto index : idWords) key[keyStart + index] = number(words[index]);
     for (const auto& instruction : instructions) {
         const auto body = At(words, instruction);
         const auto index = ResultIndex(body);
@@ -323,14 +315,11 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
         const auto returned = result != 0u ? state.module.AllocateId() : 0u;
         if (result != 0u) rename.emplace(result, returned);
         append({spv::OpLabel, entry});
-        for (const auto& instruction : instructions) {
-            const auto body = At(words, instruction);
-            const auto start = helper.size();
-            helper.insert(helper.end(), body.begin(), body.end());
-            VisitIds(body, imports, [&](std::size_t index) {
-                const auto found = rename.find(helper[start + index]);
-                if (found != rename.end()) helper[start + index] = found->second;
-            });
+        const auto helperStart = helper.size();
+        helper.insert(helper.end(), words.begin(), words.end());
+        for (const auto index : idWords) {
+            const auto found = rename.find(words[index]);
+            if (found != rename.end()) helper[helperStart + index] = found->second;
         }
         if (result != 0u) append({spv::OpReturnValue, returned});
         else append({spv::OpReturn});
