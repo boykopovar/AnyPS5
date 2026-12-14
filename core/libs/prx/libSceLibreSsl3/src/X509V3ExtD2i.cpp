@@ -510,6 +510,7 @@ enum class Decoder {
     IssuingDistPoint,
     AsIdentifiers,
     Null,
+    ServiceLocator,
 };
 
 struct Method {
@@ -547,7 +548,7 @@ constexpr Method Methods[] = {
     {367, Decoder::CrlId},
     {368, Decoder::ExtendedKeyUsage},
     {370, Decoder::GeneralizedTime},
-    {371, Decoder::Unsupported},
+    {371, Decoder::ServiceLocator},
     {398, Decoder::AuthorityInfoAccess},
     {401, Decoder::PolicyConstraints},
     {430, Decoder::Object},
@@ -2750,6 +2751,67 @@ void* NewCrlId(std::span<const unsigned char> value) {
     return id.release();
 }
 
+struct ServiceLocatorValue {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+static_assert(sizeof(ServiceLocatorValue) == 16 && offsetof(ServiceLocatorValue, locator) == 8);
+
+void FreeServiceLocator(ServiceLocatorValue* locator) {
+    LibreSsl3FreeX509Name_nid_no_patch(locator->issuer);
+    FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+void* NewServiceLocator(std::span<const unsigned char> value) {
+    std::span<const unsigned char> body;
+    if (!SequenceBody(value, false, "OCSP_SERVICELOC indefinite length", body)) return nullptr;
+    auto* allocated = static_cast<ServiceLocatorValue*>(calloc_nid_postfix(1, sizeof(ServiceLocatorValue)));
+    if (!allocated) {
+        PutHeaderError(MallocFailure);
+        return nullptr;
+    }
+    std::unique_ptr<ServiceLocatorValue, void (*)(ServiceLocatorValue*)> locator(allocated, FreeServiceLocator);
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) {
+        PutError(FieldMissing);
+        return nullptr;
+    }
+    locator->issuer = LibreSsl3DecodeX509Name_nid_no_patch(body);
+    if (!locator->issuer) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    if (EndsDefiniteContent(body)) return nullptr;
+    if (body.empty()) return locator.release();
+    const std::span<const unsigned char> start = body;
+    Header header;
+    switch (CheckTag(body, SequenceTag, 0, true, header)) {
+    case TagCheck::Absent:
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    case TagCheck::Failed:
+        PutError(NestedAsn1Error);
+        return nullptr;
+    case TagCheck::Present:
+        break;
+    }
+    if (header.indefinite) NotImplemented_nid_no_patch("OCSP_SERVICELOC locator indefinite length");
+    const std::size_t elementSize = start.size() - body.size() + header.length;
+    locator->locator = static_cast<LibreSslStack*>(NewAuthorityInfoAccess(start.first(elementSize)));
+    if (!locator->locator) {
+        PutError(NestedAsn1Error);
+        return nullptr;
+    }
+    body = start.subspan(elementSize);
+    if (!body.empty()) {
+        PutError(SequenceLengthMismatch);
+        return nullptr;
+    }
+    return locator.release();
+}
+
 struct PolicyConstraintsValue {
     Asn1String* requireExplicitPolicy;
     Asn1String* inhibitPolicyMapping;
@@ -3714,6 +3776,8 @@ void* Decode(const LibreSsl3X509Extension& extension, Decoder decoder) {
         return NewAsIdentifiers(value);
     case Decoder::Null:
         return NewNull(value);
+    case Decoder::ServiceLocator:
+        return NewServiceLocator(value);
     case Decoder::Unsupported:
         break;
     case Decoder::BasicConstraints:

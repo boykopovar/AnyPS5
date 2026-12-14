@@ -3,6 +3,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "../src/X509V3ExtD2iTypes.hpp"
 
 #include <algorithm>
@@ -3178,9 +3179,61 @@ void TestAsIdentifiers() {
         Require(!queue.empty());
 }
 
-void TestUnsupported() {
-    Fixture serviceLocator(371, {0x30, 0x00});
-    RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&serviceLocator.extension); });
+struct ServiceLocatorValue {
+    LibreSslX509Name* issuer;
+    LibreSslStack* locator;
+};
+
+void FreeServiceLocator(ServiceLocatorValue* locator) {
+    LibreSsl3FreeX509Name_nid_no_patch(locator->issuer);
+    if (locator->locator) FreeAuthorityInfoAccess(locator->locator);
+    free_nid_postfix(locator);
+}
+
+void RequireCaIssuer(const ServiceLocatorValue* locator) {
+    Require(locator->issuer != nullptr && sk_num_nid_postfix(locator->issuer->entries) == 1);
+    const auto* entry = static_cast<const LibreSslX509NameEntry*>(sk_value_nid_postfix(locator->issuer->entries, 0));
+    Require(entry != nullptr && entry->value != nullptr);
+    RequireString(entry->value, 12, {'C', 'A'});
+}
+
+void TestServiceLocator() {
+    const Bytes issuer = FromHex("300d310b300906035504030c024341");
+    auto* issuerOnly = static_cast<ServiceLocatorValue*>(DecodeValue(371, Element(0x30, issuer)));
+    Require(issuerOnly != nullptr);
+    RequireQueue({});
+    RequireCaIssuer(issuerOnly);
+    Require(issuerOnly->locator == nullptr);
+    FreeServiceLocator(issuerOnly);
+    Require(allocations.empty());
+
+    const Bytes ocspMethod{0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01};
+    const Bytes aia = FromHex("3010300e06082b0601050507300186026162");
+    auto* full = static_cast<ServiceLocatorValue*>(DecodeValue(371, Element(0x30, Joined({issuer, aia}))));
+    Require(full != nullptr);
+    RequireQueue({});
+    RequireCaIssuer(full);
+    Require(sk_num_nid_postfix(full->locator) == 1);
+    RequireString(AccessDescriptionAt(full->locator, 0, ocspMethod, 178, 6)->location->value, 22, {'a', 'b'});
+    FreeServiceLocator(full);
+    Require(allocations.empty());
+
+    auto* emptyLocator = static_cast<ServiceLocatorValue*>(DecodeValue(371, Element(0x30, Joined({issuer, FromHex("3000")}))));
+    Require(emptyLocator != nullptr);
+    RequireQueue({});
+    Require(sk_num_nid_postfix(emptyLocator->locator) == 0);
+    FreeServiceLocator(emptyLocator);
+    Require(allocations.empty());
+
+    for (const Bytes& bytes : {FromHex("3000"), FromHex("0400"), Element(0x30, Joined({issuer, FromHex("0400")})),
+             Element(0x30, Joined({issuer, aia, FromHex("0500")})), Element(0x30, Joined({issuer, FromHex("3002")}))}) {
+        TopLevelQueue(371, bytes);
+        Require(allocations.empty());
+    }
+
+    Fixture indefinite(371, Element(0x30, Joined({issuer, FromHex("30800000")})));
+    RequireNotImplemented([&] { X509V3_EXT_d2i_nid_postfix(&indefinite.extension); });
+    DrainErrors();
 }
 
 void TestUnknownExtensions() {
@@ -3386,7 +3439,7 @@ int main() {
     TestCrlDistPoints();
     TestCertificatePolicies();
     TestAsIdentifiers();
-    TestUnsupported();
+    TestServiceLocator();
     TestUnknownExtensions();
     TestMethodTable();
     TestFaultingArguments();
