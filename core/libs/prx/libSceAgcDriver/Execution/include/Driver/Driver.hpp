@@ -596,6 +596,7 @@ private:
     std::uint64_t accepted = 0;
     std::uint64_t completed = 0;
     std::uint64_t queue0ExecutingSerial = 0;
+    std::set<std::uint64_t> queue0Deferred;
     std::uint64_t submissionRoomExpired = 0;
     std::uint64_t anyRoomExpired = 0;
     std::set<std::uint64_t> completedOutOfOrder;

@@ -615,32 +615,24 @@ void Driver::waitForSubmissionRoom(std::unique_lock<std::mutex>& lock) {
         const char* text = std::getenv("APS5_SUBMIT_AHEAD");
         return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{12};
     }();
-    if (ahead == 0 || onWorkerThread()) return;
+    static const std::uint64_t aheadAll = [] {
+        const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
+        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
+    }();
+    if ((ahead == 0 && aheadAll == 0) || onWorkerThread()) return;
     const auto oldestGraphics = [&] {
         std::uint64_t oldest = queue0ExecutingSerial;
+        if (!queue0Deferred.empty()) oldest = oldest == 0 ? *queue0Deferred.begin() : std::min(oldest, *queue0Deferred.begin());
         if (const auto found = workers.find(0); found != workers.end() && !found->second.pending.empty()) {
             const auto front = found->second.pending.front().serial;
             oldest = oldest == 0 ? front : std::min(oldest, front);
         }
         return oldest;
     };
-    static const std::uint64_t aheadAll = [] {
-        const char* text = std::getenv("APS5_SUBMIT_AHEAD_ALL");
-        return text != nullptr ? std::strtoull(text, nullptr, 0) : std::uint64_t{36};
-    }();
-    const auto oldestAny = [&] {
-        std::uint64_t oldest = 0;
-        for (const auto& [queue, worker] : workers) {
-            const std::uint64_t serials[] = {worker.executingSerial, worker.pending.empty() ? std::uint64_t{0} : worker.pending.front().serial};
-            for (const auto serial : serials) {
-                if (serial != 0 && (oldest == 0 || serial < oldest)) oldest = serial;
-            }
-        }
-        return oldest;
-    };
+    const auto oldestAny = [&] { return accepted > completed ? completed + 1 : std::uint64_t{0}; };
     const auto graphicsFull = [&] {
         const auto oldest = oldestGraphics();
-        return oldest != 0 && oldest != submissionRoomExpired && accepted - oldest >= ahead;
+        return ahead != 0 && oldest != 0 && oldest != submissionRoomExpired && accepted - oldest >= ahead;
     };
     const auto anyFull = [&] {
         if (aheadAll == 0 || oldestGraphics() == 0) return false;
@@ -1105,8 +1097,11 @@ void Driver::Submit(const Packet* packet, std::uint32_t queue, bool cpuFlip) {
     const auto progressDeadline = progress ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2) : std::chrono::steady_clock::time_point{};
     {
         std::unique_lock lock(mutex);
-        waitForSubmissionRoom(lock);
-        if (captureHold.load(std::memory_order_relaxed)) changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
+        for (;;) {
+            waitForSubmissionRoom(lock);
+            if (!captureHold.load(std::memory_order_relaxed)) break;
+            changed.wait(lock, [&] { return !captureHold.load(std::memory_order_relaxed); });
+        }
         rethrowFailure();
         checkStopping();
         require(accepted != std::numeric_limits<std::uint64_t>::max(), "submission serial overflow");
