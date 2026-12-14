@@ -69,11 +69,11 @@ def measure(sha):
     ]
     tree = git("ls-tree", "-r", "--name-only", sha, "--", *candidate_paths).decode("utf-8").splitlines()
     tree = set(tree)
-    required_paths = candidate_paths[:2]
+    required_paths = candidate_paths[:1]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
         return None
     paths = required_paths + [
-        path for path in candidate_paths[2:]
+        path for path in candidate_paths[1:]
         if any(name == path or name.startswith(path + "/") for name in tree)
     ]
     with tempfile.TemporaryDirectory() as directory:
@@ -84,7 +84,8 @@ def measure(sha):
         else:
             archive.extractall(root)
         saved = progress.PRX, progress.OPCODES
-        progress.PRX, progress.OPCODES = root / paths[0], root / paths[1]
+        progress.PRX, progress.OPCODES = root / paths[0], root / candidate_paths[1]
+        legacy = None
         try:
             libraries = progress.collect_libraries()
             try:
@@ -92,7 +93,11 @@ def measure(sha):
             except (OSError, AttributeError, progress.shader_scan.ScanError):
                 shader_source = None
             if not shader_source:
-                legacy = progress.collect_shaders()
+                try:
+                    legacy = progress.collect_shaders()
+                except FileNotFoundError as error:
+                    if error.filename != str(progress.OPCODES):
+                        return None
         except (OSError, AttributeError):
             return None
         finally:
@@ -104,12 +109,17 @@ def measure(sha):
             "total": instructions["total"],
             "percent": progress.shader_source_percent(shader_source),
         }
-    else:
+        metric = "decoded"
+    elif legacy is not None:
         shaders = {key: legacy[key] for key in ("done", "total", "percent")}
+        metric = "legacy"
+    else:
+        shaders = None
+        metric = None
     result = {
         "libraries": {key: libraries[key] for key in ("done", "total", "percent")},
         "shaders": shaders,
-        "shader_metric": "decoded" if shader_source else "legacy",
+        "shader_metric": metric,
     }
     profile = shader_source.get("profiles", {}).get("gfx1013") if shader_source else None
     if profile:
@@ -166,11 +176,16 @@ def load_cache(path, signature):
         required = {"libraries", "shaders", "shader_metric"}
         if not isinstance(counts, dict) or not required <= counts.keys() <= required | {"gfx1013"}:
             raise ValueError(f"{path}: invalid cached counts for {sha}")
-        if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
-            raise ValueError(f"{path}: invalid cached shader metric for {sha}")
-        metrics = [counts["libraries"], counts["shaders"]]
-        if "gfx1013" in counts:
-            metrics.append(counts["gfx1013"])
+        if counts["shader_metric"] is None:
+            if counts["shaders"] is not None or "gfx1013" in counts:
+                raise ValueError(f"{path}: invalid cached counts for {sha}")
+            metrics = [counts["libraries"]]
+        else:
+            if not isinstance(counts["shader_metric"], str) or counts["shader_metric"] not in SHADER_METRICS:
+                raise ValueError(f"{path}: invalid cached shader metric for {sha}")
+            metrics = [counts["libraries"], counts["shaders"]]
+            if "gfx1013" in counts:
+                metrics.append(counts["gfx1013"])
         for metric in metrics:
             if not isinstance(metric, dict) or metric.keys() != {"done", "total", "percent"}:
                 raise ValueError(f"{path}: invalid cached metric for {sha}")
@@ -489,9 +504,11 @@ def main(argv=None):
                                                       for key in fields] + ["shader_metric"] +
                                 [f"gfx1013_{key}" for key in fields])
                 for point in points:
-                    gfx1013 = point.get("gfx1013", {})
+                    shaders = point.get("shaders") or {}
+                    gfx1013 = point.get("gfx1013") or {}
                     writer.writerow([point["date"], point["commit"]] +
-                                    [point[name][key] for name in ("libraries", "shaders") for key in fields] +
+                                    [point["libraries"][key] for key in fields] +
+                                    [shaders.get(key) for key in fields] +
                                     [shader_metric(point)] + [gfx1013.get(key) for key in fields])
     except OSError as error:
         parser.error(f"{error.filename or args.output}: {error.strerror or error}")

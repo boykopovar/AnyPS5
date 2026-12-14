@@ -1011,6 +1011,38 @@ class ShaderCountsTests(unittest.TestCase):
         self.assertIsNone(progress_history.shader_counts(point, "other"))
         self.assertEqual(progress_history.shader_counts(point, "gfx1013"), 7)
 
+    def test_measure_and_render_without_shader_tree(self):
+        import csv
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            library = root / "core/libs/prx/libSceExample"
+            library.mkdir(parents=True, exist_ok=True)
+            (library / "Export.cpp").write_text("int APS5_VABI A() { return 0; }\n", encoding="utf-8")
+            env = {**os.environ, "GIT_AUTHOR_DATE": "2026-12-01T12:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T12:00:00Z"}
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "prx only"],
+                           check=True, env=env)
+            output = root / "reports"
+            cache = root / "cache.json"
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        patch.object(progress_history, "measure", side_effect=AssertionError("cache missed")):
+                    progress_history.main([str(output), "--csv", "--cache", str(cache)])
+            points = json.loads((output / "history.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(points), 1)
+            self.assertEqual(points[0]["libraries"], {"done": 1, "total": 1, "percent": 100.0})
+            self.assertIsNone(points[0]["shaders"])
+            self.assertIsNone(points[0]["shader_metric"])
+            self.assertIn("System library functions", (output / "history.svg").read_text(encoding="utf-8"))
+            self.assertNotIn("RDNA2 reference shader forms", (output / "history.svg").read_text(encoding="utf-8"))
+            with (output / "history.csv").open(newline="", encoding="utf-8") as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual(rows[0]["shaders_done"], "")
+            self.assertEqual(rows[0]["shader_metric"], "")
+
 
     def test_main_reconfigures_streams(self):
         class Stream:
