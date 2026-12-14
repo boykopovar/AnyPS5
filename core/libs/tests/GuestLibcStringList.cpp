@@ -64,6 +64,30 @@ int main() {
     faults([&] { sl_find_nid_postfix(borrowed, reinterpret_cast<const char*>(0x10)); },
            "sl_find_nid_postfix", "sl_find faults on an unreadable name");
     {
+        StringList probe{};
+        char wanted[] = "borrowed";
+        probe.sl_str = reinterpret_cast<char**>(0x10);
+        probe.sl_max = 20;
+        probe.sl_cur = 1;
+        faults([&] { sl_find_nid_postfix(&probe, wanted); },
+               "sl_find_nid_postfix", "sl_find faults on an unreadable element array");
+        faults([&] { sl_free_nid_postfix(&probe, 1); },
+               "sl_free_nid_postfix", "sl_free faults on an unreadable element array");
+        probe.sl_cur = 0;
+        faults([&] { sl_add_nid_postfix(&probe, wanted); },
+               "sl_add_nid_postfix", "sl_add faults on an unreadable element array");
+    }
+    {
+        char* elements[1] = {reinterpret_cast<char*>(0x10)};
+        StringList probe{};
+        char wanted[] = "borrowed";
+        probe.sl_str = elements;
+        probe.sl_max = 1;
+        probe.sl_cur = 1;
+        faults([&] { sl_find_nid_postfix(&probe, wanted); },
+               "sl_find_nid_postfix", "sl_find faults on an unreadable stored string");
+    }
+    {
         GuardedBuffer headerPage;
         GuardedBuffer arrayPage;
         auto* header = headerPage.At<StringList>(1);

@@ -59,6 +59,16 @@ void StoreList(StringList* list, const StringList& current, const char* caller) 
     if (!GuestCopyOut_nid_no_patch(list, &current, sizeof(current))) GuestFault_nid_no_patch(caller);
 }
 
+char* LoadElement(const StringList& list, std::size_t index, const char* caller) {
+    char* element = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&element, list.sl_str + index, sizeof(element))) GuestFault_nid_no_patch(caller);
+    return element;
+}
+
+void StoreElement(const StringList& list, std::size_t index, char* element, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(list.sl_str + index, &element, sizeof(element))) GuestFault_nid_no_patch(caller);
+}
+
 bool LoadName(const char* name, std::string& wanted, const char* caller) {
     for (std::size_t capacity = StringListNameChunk;; capacity *= 2) {
         const int error = CopyGuestString_nid_no_patch(name, capacity, wanted);
@@ -88,6 +98,7 @@ extern "C" int APS5_VABI sl_add_nid_postfix(StringList* list, char* name) {
     StringList current = LoadList(list, __func__);
     if (!GuestWritable_nid_no_patch(list, sizeof(StringList))) GuestFault_nid_no_patch(__func__);
     if (current.sl_cur == current.sl_max - 1) {
+        if (!GuestWritable_nid_no_patch(current.sl_str, current.sl_max * sizeof(char*))) GuestFault_nid_no_patch(__func__);
         current.sl_max += StringListChunk;
         current.sl_str = static_cast<char**>(reallocf_nid_postfix(current.sl_str, current.sl_max * sizeof(char*)));
         if (current.sl_str == nullptr) {
@@ -95,7 +106,7 @@ extern "C" int APS5_VABI sl_add_nid_postfix(StringList* list, char* name) {
             return -1;
         }
     }
-    current.sl_str[current.sl_cur++] = name;
+    StoreElement(current, current.sl_cur++, name, __func__);
     StoreList(list, current, __func__);
     return 0;
 }
@@ -105,7 +116,7 @@ extern "C" void APS5_VABI sl_free_nid_postfix(StringList* list, int all) {
     const StringList current = LoadList(list, __func__);
     if (current.sl_str != nullptr) {
         if (all) {
-            for (std::size_t i = 0; i < current.sl_cur; ++i) free_nid_postfix(current.sl_str[i]);
+            for (std::size_t i = 0; i < current.sl_cur; ++i) free_nid_postfix(LoadElement(current, i, __func__));
         }
         free_nid_postfix(current.sl_str);
     }
@@ -119,7 +130,10 @@ extern "C" char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* nam
     std::string wanted;
     if (!LoadName(name, wanted, __func__)) return nullptr;
     for (std::size_t i = 0; i < current.sl_cur; ++i) {
-        if (std::strcmp(current.sl_str[i], wanted.c_str()) == 0) return current.sl_str[i];
+        char* element = LoadElement(current, i, __func__);
+        std::string stored;
+        if (!LoadName(element, stored, __func__)) continue;
+        if (stored == wanted) return element;
     }
     return nullptr;
 }
