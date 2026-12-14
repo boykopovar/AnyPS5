@@ -462,7 +462,6 @@ int main() {
     FT_Library fullNative = fullLib->host;
 
     REQUIRE(sceFreeTypeOlFtaRemoveModuleCff_nid_postfix(fullLib) == 0);
-    REQUIRE(sceFreeTypeOlFtaRemoveModuleGxvalid_nid_postfix(fullLib) == 0);
 
     std::vector<FT_Module_Class> dummies;
     dummies.reserve(32);

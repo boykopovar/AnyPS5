@@ -48,6 +48,9 @@ using FreeType::GuestVector;
 
 extern "C" {
 
+#if ANYPS5_FREETYPE_BUNDLED
+extern const FT_Module_Class gxv_module_class;
+#endif
 int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
 
@@ -438,6 +441,9 @@ void ClassicKern() {
     FreeType::GuestLibrary* library = nullptr;
     FT_Library native = nullptr;
     Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize classic kern libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "gxvalid") == nullptr) Require(FT_Add_Module(native, &gxv_module_class) == 0, "add the gxvalid module to the oracle library");
+#endif
     const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
     const auto check = [&](const std::vector<unsigned char>& bytes, int expectedError, const std::vector<unsigned char>* expected) {
         FreeType::GuestFaceRec* face = nullptr;
