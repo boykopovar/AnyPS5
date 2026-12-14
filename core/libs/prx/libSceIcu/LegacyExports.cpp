@@ -3443,10 +3443,6 @@ int APS5_VABI _ZN6icu_6810UCharsTrie25findUniqueValueFromBranchEPKDsiaRi_nid_pos
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN6icu_6813UnicodeString8foldCaseEj_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN6icu_689UVector32D1Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5821,10 +5817,6 @@ int APS5_VABI _ZNK6icu_6810CharString7extractEPciR10UErrorCode_nid_postfix() {
 }
 
 int APS5_VABI _ZThn8_NK6icu_6810UnicodeSet17matchesIndexValueEh_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZNK6icu_6813UnicodeString13doCaseCompareEiiPKDsiij_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

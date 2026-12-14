@@ -47,6 +47,7 @@
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
 #include "CaseMapping.hpp"
+#include "UnicodeStringCase.hpp"
 #include "Bidi.hpp"
 #include "CharsetDetection.hpp"
 #include "Normalization.hpp"

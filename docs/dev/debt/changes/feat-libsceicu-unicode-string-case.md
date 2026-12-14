@@ -1,0 +1,5 @@
+# libSceIcu
+
+## add Functional
+
+- [UnicodeString::doCaseCompare and foldCase](../../../core/libs/prx/libSceIcu/UnicodeStringCase.cpp) are unverified on a console. They follow ICU 68.2 `unistr_case.cpp` and the buffer steps of `unistr.cpp` on the guest's 64-byte `UnicodeString`; reference counts are updated without atomics. Folding and comparison call ICU 78.1 `ustrcase_internalFold` and `u_strcmpFold`, whose code is unchanged since 68.2, over its compiled-in Unicode 17 case data, so characters given a case folding after Unicode 13 differ: U+2C2F and U+A7CB fold to U+2C5F and U+0264 here and stay unchanged in 68.2. `foldCase` records the changes of a long string in a host `icu::Edits`, so where 68.2 grows its `Edits` array through `uprv_malloc` (more than 100 units of edit records), no guest block is allocated. A short string longer than 27 units, a source length below -1, which 68.2 reads past, and an unreadable string or source throw `std::invalid_argument`. Closes when: compared with the console.
