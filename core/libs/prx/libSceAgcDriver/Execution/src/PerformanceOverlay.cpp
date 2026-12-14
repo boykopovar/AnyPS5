@@ -60,6 +60,8 @@ std::atomic<std::uint32_t> currentPage{0};
 std::atomic<std::uint64_t> gpuTotal{0};
 std::atomic<std::uint64_t> driverTotal{0};
 std::atomic<std::uint64_t> pipelineTotal{0};
+std::atomic<std::uint64_t> drawPacketTotal{0};
+std::atomic<std::uint64_t> dispatchPacketTotal{0};
 std::atomic<OverlayDriverCounters (*)()> driverCounters{nullptr};
 
 struct PacketCounterRegistry {
@@ -177,6 +179,18 @@ void PerformanceCounters::AddDriverNanoseconds(std::uint64_t nanoseconds) {
 
 void PerformanceCounters::CountPipeline() {
     pipelineTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceCounters::AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds) {
+    (draw ? drawPacketTotal : dispatchPacketTotal).fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DrawPacketNanoseconds() {
+    return drawPacketTotal.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DispatchPacketNanoseconds() {
+    return dispatchPacketTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PerformanceCounters::GpuNanoseconds() {

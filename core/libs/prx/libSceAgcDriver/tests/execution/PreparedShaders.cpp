@@ -1787,6 +1787,22 @@ void AbiDeferredRectanglePairs() {
     ExpectFailure([] { AgcDriverShutdown_nid_postfix(); }, "an emulated per-vertex parameter is not exported by the vertex shader");
 }
 
+void UndrawnGraphicsPlans() {
+    static AbiHeader front;
+    DescribeFront(front);
+    AgcDriverRegisterShader_nid_postfix(&front.shader);
+    const std::array<const Shader*, 1> stages{&front.shader};
+    const std::array<ShaderRegister, 1> primitive{{{0x242, 4}}};
+    const auto before = ShaderRecompiler::ResourcePlanTotals();
+    AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, {}, primitive);
+    const auto after = ShaderRecompiler::ResourcePlanTotals();
+    const auto entries = AgcDriver::DriverDetail::Driver::Get().PreparedEntries(&front.shader);
+    std::cout << "prepared vertex entries: " << entries << ", undrawn plans: " << before.heldPlans << " to " << after.heldPlans
+              << ", " << before.heldBytes << " to " << after.heldBytes << " bytes\n";
+    Require(entries != 0, "resolving the graphics ABI did not prepare the vertex stage");
+    Require(after.heldPlans == before.heldPlans && after.heldBytes == before.heldBytes, "resolving the undrawn graphics stages retained their disk-backed resource plans");
+}
+
 void CommittedAbis() {
     static AbiHeader front;
     static AbiHeader pixel;
@@ -2155,6 +2171,12 @@ int main(int argc, char** argv) {
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
         const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
+        if (abiMode == "--undrawn-graphics-plans") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            UndrawnGraphicsPlans();
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         Require(argc == 1 || abiDeferred || (argc == 2 && (std::string_view(argv[1]) == "--indirect" || std::string_view(argv[1]) == "--fail-before-registration" || std::string_view(argv[1]) == "--deferred" || std::string_view(argv[1]) == "--deferred-undecodable" || std::string_view(argv[1]) == "--registered-workgroup" || std::string_view(argv[1]) == "--dispatch-ahead-prewarm" || std::string_view(argv[1]) == "--lazy")), "invalid test arguments");
         if (abiDeferred) {
             if (!OpenVulkanTestDevice()) return VulkanTestSkipped;

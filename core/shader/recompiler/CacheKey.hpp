@@ -386,6 +386,7 @@ private:
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
         append(key, value.windowSelects);
+        append(key, value.splitWaveGroups);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
         append(key, value.waveLdsMemoryBarriers);
@@ -407,8 +408,10 @@ private:
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
-        append(key, value.meshAsCompute);
         append(key, value.bindlessImages);
+        append(key, value.twoLaneSpanReadInline);
+        append(key, value.allowBdaLookupUnroll);
+        append(key, value.meshAsCompute);
     }
 };
 

@@ -70,6 +70,45 @@ void Release(LibcxxLocaleImp* imp) {
         if (facet != nullptr) ReleaseShared(facet);
 }
 
+void APS5_VABI DeleteCharCodecvt(LibcxxFacet* facet) {
+    _ZNSt3__17codecvtIcc11__mbstate_tED2Ev_nid_postfix(facet);
+    _ZdlPv_nid_postfix(facet);
+}
+
+bool APS5_VABI CharCodecvtAlwaysNoconv(const void*) { return true; }
+
+struct CharCodecvtVtable {
+    std::intptr_t offsetToTop;
+    const LibcException::MultipleTypeRecord<2>* type;
+    GuestLocale::LibcxxFacetVtable facet;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE6do_outERS1_PKcS5_RS5_PcS7_RS7__nid_postfix) out;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE5do_inERS1_PKcS5_RS5_PcS7_RS7__nid_postfix) in;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE10do_unshiftERS1_PcS4_RS4__nid_postfix) unshift;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE11do_encodingEv_nid_postfix) encoding;
+    decltype(&CharCodecvtAlwaysNoconv) alwaysNoconv;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_postfix) length;
+    decltype(&_ZNKSt3__17codecvtIcc11__mbstate_tE13do_max_lengthEv_nid_postfix) maxLength;
+};
+static_assert(offsetof(CharCodecvtVtable, facet) == 0x10);
+static_assert(offsetof(CharCodecvtVtable, alwaysNoconv) == 0x48);
+static_assert(sizeof(CharCodecvtVtable) == 0x60);
+
+LibcxxFacet* ClassicCharCodecvt() {
+    static const CharCodecvtVtable vtable{
+        0, &_ZTINSt3__17codecvtIcc11__mbstate_tEE_nid_postfix,
+        {_ZNSt3__17codecvtIcc11__mbstate_tED2Ev_nid_postfix, DeleteCharCodecvt,
+         _ZNSt3__16locale5facet16__on_zero_sharedEv_nid_postfix},
+        _ZNKSt3__17codecvtIcc11__mbstate_tE6do_outERS1_PKcS5_RS5_PcS7_RS7__nid_postfix,
+        _ZNKSt3__17codecvtIcc11__mbstate_tE5do_inERS1_PKcS5_RS5_PcS7_RS7__nid_postfix,
+        _ZNKSt3__17codecvtIcc11__mbstate_tE10do_unshiftERS1_PcS4_RS4__nid_postfix,
+        _ZNKSt3__17codecvtIcc11__mbstate_tE11do_encodingEv_nid_postfix, CharCodecvtAlwaysNoconv,
+        _ZNKSt3__17codecvtIcc11__mbstate_tE9do_lengthERS1_PKcS5_m_nid_postfix,
+        _ZNKSt3__17codecvtIcc11__mbstate_tE13do_max_lengthEv_nid_postfix,
+    };
+    static LibcxxFacet codecvt{&vtable.facet, 0};
+    return &codecvt;
+}
+
 LibcxxLocaleImp* MakeClassic() {
     auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
     for (LibcxxLocaleId* id : classicFacetIds) {
@@ -79,6 +118,9 @@ LibcxxLocaleImp* MakeClassic() {
             ? GuestLocale::LibcxxClassicCtype_nid_no_patch()
             : &unprovidedFacet;
     }
+    const auto codecvtIndex = static_cast<std::size_t>(
+        _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+    imp->facets[codecvtIndex] = ClassicCharCodecvt();
     return imp.release();
 }
 
