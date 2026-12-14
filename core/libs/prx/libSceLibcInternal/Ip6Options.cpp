@@ -104,6 +104,24 @@ void GuestCopyBytes(void* destination, const void* source, std::uint32_t length,
     }
 }
 
+std::uint8_t GuestByte(const std::uint8_t* address, const char* name) {
+    std::uint8_t value = 0;
+    if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch(name);
+    return value;
+}
+
+int GuestOptionLength(const std::uint8_t* option, const std::uint8_t* limit, const char* name) {
+    int optlen;
+    if (GuestByte(option, name) == Ip6OptPad1) {
+        optlen = 1;
+    } else {
+        if (option + 2 > limit) return 0;
+        optlen = GuestByte(option + 1, name) + 2;
+    }
+    if (option + optlen <= limit) return optlen;
+    return 0;
+}
+
 void GuestStore(void* destination, const void* source, std::size_t length, const char* name) {
     if (!GuestCopyOut_nid_no_patch(destination, source, length)) GuestFault_nid_no_patch(name);
 }
@@ -340,24 +358,31 @@ extern "C" int APS5_VABI inet6_opt_next_nid_postfix(void* extbuf, std::uint32_t 
         optp = static_cast<std::uint8_t*>(extbuf) + offset;
     }
     while (optp < lim) {
-        switch (*optp) {
+        const std::uint8_t first = GuestByte(optp, __func__);
+        switch (first) {
         case Ip6OptPad1:
             optp++;
             break;
         case Ip6OptPadN:
-            if ((optlen = OptionLength(optp, lim)) == 0) goto optend;
+            if ((optlen = GuestOptionLength(optp, lim, __func__)) == 0) goto optend;
             optp += optlen;
             break;
-        default:
-            if ((optlen = OptionLength(optp, lim)) == 0) goto optend;
-            *typep = *optp;
-            *lenp = static_cast<std::uint32_t>(optlen - 2);
-            *databufp = optp + 2;
+        default: {
+            if ((optlen = GuestOptionLength(optp, lim, __func__)) == 0) goto optend;
+            const auto length = static_cast<std::uint32_t>(optlen - 2);
+            void* const data = optp + 2;
+            GuestStore(typep, &first, sizeof(first), __func__);
+            GuestStore(lenp, &length, sizeof(length), __func__);
+            GuestStore(databufp, &data, sizeof(data), __func__);
             return static_cast<int>(optp + optlen - static_cast<std::uint8_t*>(extbuf));
+        }
         }
     }
 optend:
-    *databufp = nullptr;
+    {
+        void* const none = nullptr;
+        GuestStore(databufp, &none, sizeof(none), __func__);
+    }
     return -1;
 }
 
@@ -373,16 +398,21 @@ extern "C" int APS5_VABI inet6_opt_find_nid_postfix(void* extbuf, std::uint32_t 
         optp = static_cast<std::uint8_t*>(extbuf) + offset;
     }
     while (optp < lim) {
-        if ((optlen = OptionLength(optp, lim)) == 0) goto optend;
-        if (*optp == type) {
-            *lenp = static_cast<std::uint32_t>(optlen - 2);
-            *databufp = optp + 2;
+        if ((optlen = GuestOptionLength(optp, lim, __func__)) == 0) goto optend;
+        if (GuestByte(optp, __func__) == type) {
+            const auto length = static_cast<std::uint32_t>(optlen - 2);
+            void* const data = optp + 2;
+            GuestStore(lenp, &length, sizeof(length), __func__);
+            GuestStore(databufp, &data, sizeof(data), __func__);
             return static_cast<int>(optp + optlen - static_cast<std::uint8_t*>(extbuf));
         }
         optp += optlen;
     }
 optend:
-    *databufp = nullptr;
+    {
+        void* const none = nullptr;
+        GuestStore(databufp, &none, sizeof(none), __func__);
+    }
     return -1;
 }
 
