@@ -5135,10 +5135,6 @@ int APS5_VABI _ZN6icu_6813UnicodeFilter7setDataEPKNS_23TransliterationRuleDataE_
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_e7ZvEjJf4To_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5191,10 +5187,6 @@ int APS5_VABI sceIcuLegacyUnknown_eafBBm3dS7M_nid_no_patch() {
 APS5_EXPORT("eafBBm3dS7M", sceIcuLegacyUnknown_eafBBm3dS7M_nid_no_patch);
 
 int APS5_VABI _ZNK6icu_686Locale18getDisplayLanguageERNS_13UnicodeStringE_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN6icu_689ErrorCode5resetEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 

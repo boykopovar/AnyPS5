@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -202,6 +203,17 @@ constexpr std::array<ErrorRange, 8> ErrorRanges{{
     {0x10500, PluginNames}
 }};
 
+constexpr std::uintptr_t ErrorCodeOffset = 8;
+
+std::int32_t ReadErrorCode(const void* self, const char* caller) {
+    const auto base = reinterpret_cast<std::uintptr_t>(self);
+    if (!self || base > UINTPTR_MAX - ErrorCodeOffset) GuestFault_nid_no_patch(caller);
+    const auto* field = reinterpret_cast<const void*>(base + ErrorCodeOffset);
+    std::int32_t code;
+    if (!GuestCopyIn_nid_no_patch(&code, field, sizeof(code))) GuestFault_nid_no_patch(caller);
+    return code;
+}
+
 }
 
 extern "C" {
@@ -212,6 +224,18 @@ const char* APS5_VABI u_errorName_nid_postfix(std::int32_t code) {
         if (index >= 0 && index < static_cast<std::int64_t>(range.names.size())) return range.names[static_cast<std::size_t>(index)];
     }
     return "[BOGUS UErrorCode]";
+}
+
+const char* APS5_VABI _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix(const void* self) {
+    return u_errorName_nid_postfix(ReadErrorCode(self, __func__));
+}
+
+std::int32_t APS5_VABI _ZN6icu_689ErrorCode5resetEv_nid_postfix(void* self) {
+    const auto previous = ReadErrorCode(self, __func__);
+    auto* field = reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(self) + ErrorCodeOffset);
+    const std::int32_t zero = 0;
+    if (!GuestCopyOut_nid_no_patch(field, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
+    return previous;
 }
 
 }

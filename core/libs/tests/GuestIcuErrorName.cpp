@@ -1,15 +1,24 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "tests/GuardedBuffer.hpp"
+#include "unicode/errorcode.h"
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
 
 constexpr const char* Bogus = "[BOGUS UErrorCode]";
+constexpr auto ErrorName = _ZNK6icu_689ErrorCode9errorNameEv_nid_postfix;
+constexpr auto Reset = _ZN6icu_689ErrorCode5resetEv_nid_postfix;
+static_assert(std::is_same_v<decltype(&_ZNK6icu_689ErrorCode9errorNameEv_nid_postfix), const char* (APS5_VABI*)(const void*)>);
+static_assert(std::is_same_v<decltype(&_ZN6icu_689ErrorCode5resetEv_nid_postfix), std::int32_t (APS5_VABI*)(void*)>);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -57,10 +66,59 @@ void Coverage() {
     Require(named == 156 && names.size() == 156, "156 distinct named codes");
 }
 
+void ErrorCodeAccessors() {
+    for (const auto value : {U_ZERO_ERROR, U_USING_FALLBACK_WARNING, U_BUFFER_OVERFLOW_ERROR, U_REGEX_INTERNAL_ERROR}) {
+        icu::ErrorCode reference;
+        icu::ErrorCode object;
+        reference.set(value);
+        object.set(value);
+        Require(std::strcmp(ErrorName(&object), reference.errorName()) == 0, "name matches ICU");
+        Require(object.get() == value, "reading the name preserves the code");
+        Require(Reset(&object) == reference.reset(), "reset returns the previous code");
+        Require(object.get() == U_ZERO_ERROR && Reset(&object) == 0, "reset clears the code and is repeatable");
+    }
+
+    for (const auto value : {INT32_MIN, -1, 0, 15, INT32_MAX}) {
+        std::array<std::int32_t, 4> raw{11, 22, value, 33};
+        Require(ErrorName(raw.data()) == u_errorName_nid_postfix(value), "guest name table and string lifetime");
+        Require(Reset(raw.data()) == value, "reset preserves the full signed code");
+        Require(raw == std::array<std::int32_t, 4>{11, 22, 0, 33}, "reset only writes the code field");
+    }
+}
+
+template<class Call>
+void RequireGuestFault(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        Require(std::string(error.what()).find("input the console module faults on") != std::string::npos, "guest fault");
+        return;
+    }
+    Require(false, "expected a guest fault");
+}
+
+void ErrorCodeMemory() {
+    GuardedBuffer page;
+    auto* object = page.At<std::int32_t>(3);
+    object[2] = 15;
+    Require(Reset(object) == 15 && object[2] == 0, "reset at the page boundary");
+    object[2] = 1;
+    page.ReadOnly();
+    Require(ErrorName(object) == u_errorName_nid_postfix(1), "read-only code at the page boundary");
+    RequireGuestFault([&] { Reset(object); });
+    Require(object[2] == 1, "failed reset preserves the code");
+    RequireGuestFault([&] { ErrorName(object + 1); });
+    RequireGuestFault([&] { Reset(object + 1); });
+    RequireGuestFault([] { ErrorName(nullptr); });
+    RequireGuestFault([] { Reset(nullptr); });
+}
+
 }
 
 int main() {
     Boundaries();
     Coverage();
+    ErrorCodeAccessors();
+    ErrorCodeMemory();
     return 0;
 }
