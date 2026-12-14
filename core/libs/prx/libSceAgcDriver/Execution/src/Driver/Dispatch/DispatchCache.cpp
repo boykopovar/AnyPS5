@@ -68,7 +68,7 @@ Driver::DispatchCacheFootprint Driver::DispatchCacheSize() {
 
 std::uint64_t Driver::variantBytes(const DispatchVariant& variant) {
     const auto held = [](const auto& values) { return static_cast<std::uint64_t>(values.capacity() * sizeof(values[0])); };
-    auto bytes = sizeof(DispatchVariant) + held(variant.runs) + held(variant.words) + held(variant.shared) + held(variant.dataPositions) + held(variant.dataSlots) + held(variant.runBases) + held(variant.shaderDataPatches) + held(variant.captured) + held(variant.spans) + (variant.registeredViews != nullptr ? held(*variant.registeredViews) : 0u) + (variant.vertexInfo != nullptr ? sizeof(ShaderRecompiler::ShaderVertexStageInfo) : 0) + (variant.memory != nullptr ? variant.memory->Bytes() : 0);
+    auto bytes = sizeof(DispatchVariant) + held(variant.runs) + held(variant.words) + held(variant.shared) + held(variant.dataPositions) + held(variant.dataSlots) + held(variant.runBases) + held(variant.shaderDataPatches) + held(variant.captured) + held(variant.spans) + held(variant.chunks) + (variant.registeredViews != nullptr ? held(*variant.registeredViews) : 0u) + (variant.vertexInfo != nullptr ? sizeof(ShaderRecompiler::ShaderVertexStageInfo) : 0) + (variant.memory != nullptr ? variant.memory->Bytes() : 0);
     if (variant.linking != nullptr) {
         const auto& link = *variant.linking;
         bytes += sizeof(link) + held(link.callees) + held(link.code) + held(link.tableUserData) + held(link.dependencies);
@@ -79,13 +79,28 @@ std::uint64_t Driver::variantBytes(const DispatchVariant& variant) {
     return bytes;
 }
 
+bool Driver::DispatchCacheSharedPages() {
+    static const bool shared = std::getenv("APS5_NO_DISPATCH_CACHE_SHARED_PAGES") == nullptr;
+    return shared;
+}
+
+void Driver::ShareDispatchWords(DispatchVariant& variant) {
+    if (variant.linking == nullptr && !stampValidate() && DispatchCacheSharedPages()) ShareCapturedWords(variant);
+}
+
+CapturedChunkFootprint Driver::DispatchCacheChunks() {
+    std::lock_guard lock(dispatchCacheMutex);
+    return dispatchCacheChunks.Footprint();
+}
+
 void Driver::accountVariant(const DispatchVariant& variant, bool added) {
+    const auto bytes = variantBytes(variant) + dispatchCacheChunks.Account(variant, added);
     if (added) {
         ++dispatchCacheVariants;
-        dispatchCacheVariantBytes += variantBytes(variant);
+        dispatchCacheVariantBytes += bytes;
     } else {
         --dispatchCacheVariants;
-        dispatchCacheVariantBytes -= variantBytes(variant);
+        dispatchCacheVariantBytes -= bytes;
     }
 }
 
