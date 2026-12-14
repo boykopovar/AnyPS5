@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -681,6 +682,69 @@ void TestGuestAllocationFailure() {
     }
 
     {
+        const std::u16string buffered = std::u16string(1, u'a') + std::u16string(30, u'\u0301');
+        u_setMemoryFunctions_nid_postfix(nullptr, PassAllocate, PassReallocate, PassFree, &setupErr);
+        ExpectInt(setupErr, Success, "restore allocator for safeMiddle test");
+        GuestUnicodeString dst;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dst.Ptr(), &err);
+        ExpectInt(err, Success, "C1 for safeMiddle OOM");
+        ExpectInt(_ZN6icu_6816ReorderingBuffer6resizeEiR10UErrorCode_nid_postfix(buf.Ptr(), 64, &err), 1,
+                  "pre-grow buffer for safeMiddle OOM");
+        ExpectInt(_ZN6icu_6816ReorderingBuffer6appendEPKDsiahhR10UErrorCode_nid_postfix(
+                      buf.Ptr(), buffered.data(), static_cast<std::int32_t>(buffered.size()), 0, 0, 230, &err),
+                  1, "fill buffer before safeMiddle OOM");
+
+        u_setMemoryFunctions_nid_postfix(nullptr, FailAllocate, PassReallocate, PassFree, &setupErr);
+        ExpectInt(setupErr, Success, "install failing allocator for safeMiddle");
+        const std::u16string dot = u"\u0323";
+
+        {
+            GuestUnicodeString middle;
+            std::int32_t appendErr = Success;
+            _ZNK6icu_6815Normalizer2Impl18decomposeAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+                nfc, dot.data(), dot.data() + dot.size(), 1, middle.Ptr(), buf.Ptr(), &appendErr);
+            ExpectInt(appendErr, MemoryAllocationError, "decomposeAndAppend reports safeMiddle OOM");
+            Expect(middle.IsBogusState(), "decomposeAndAppend marks safeMiddle bogus");
+            ExpectInt(_ZNK6icu_6816ReorderingBuffer6equalsEPKDsS2__nid_postfix(
+                          buf.Ptr(), buffered.data(), buffered.data() + buffered.size()),
+                      1, "decomposeAndAppend preserves original buffer on safeMiddle OOM");
+        }
+        {
+            GuestUnicodeString middle;
+            std::int32_t appendErr = Success;
+            _ZNK6icu_6815Normalizer2Impl16composeAndAppendEPKDsS2_aaRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+                nfc, dot.data(), dot.data() + dot.size(), 1, 1, middle.Ptr(), buf.Ptr(), &appendErr);
+            ExpectInt(appendErr, MemoryAllocationError, "composeAndAppend reports safeMiddle OOM");
+            Expect(middle.IsBogusState(), "composeAndAppend marks safeMiddle bogus");
+            ExpectInt(_ZNK6icu_6816ReorderingBuffer6equalsEPKDsS2__nid_postfix(
+                          buf.Ptr(), buffered.data(), buffered.data() + buffered.size()),
+                      1, "composeAndAppend preserves original buffer on safeMiddle OOM");
+        }
+        {
+            GuestUnicodeString middle;
+            std::int32_t appendErr = Success;
+            _ZNK6icu_6815Normalizer2Impl16makeFCDAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+                nfc, dot.data(), dot.data() + dot.size(), 1, middle.Ptr(), buf.Ptr(), &appendErr);
+            ExpectInt(appendErr, MemoryAllocationError, "makeFCDAndAppend reports safeMiddle OOM");
+            Expect(middle.IsBogusState(), "makeFCDAndAppend marks safeMiddle bogus");
+            ExpectInt(_ZNK6icu_6816ReorderingBuffer6equalsEPKDsS2__nid_postfix(
+                          buf.Ptr(), buffered.data(), buffered.data() + buffered.size()),
+                      1, "makeFCDAndAppend preserves original buffer on safeMiddle OOM");
+        }
+
+        u_setMemoryFunctions_nid_postfix(nullptr, PassAllocate, PassReallocate, PassFree, &setupErr);
+        ExpectInt(setupErr, Success, "restore allocator after safeMiddle OOM");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+        dst.ExpectEq(buffered, "safeMiddle OOM keeps original string intact");
+    }
+
+    u_setMemoryFunctions_nid_postfix(nullptr, FailAllocate, PassReallocate, PassFree, &setupErr);
+    ExpectInt(setupErr, Success, "reinstall failing allocator");
+
+    {
         GuestUnicodeString dst;
         GuestReorderingHolder buf;
         std::int32_t err = Success;
@@ -715,41 +779,156 @@ void TestGuestAllocationFailure() {
     ExpectInt(setupErr, Success, "restore allocator");
 }
 
+struct SharedTrackContext {
+    void* target = nullptr;
+    std::atomic<int> freeCount{0};
+};
+
+void* APS5_VABI TrackedAllocate(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI TrackedReallocate(const void*, void* ptr, std::size_t size) {
+    return std::realloc(ptr, size);
+}
+
+void APS5_VABI TrackedFree(const void* context, void* ptr) {
+    auto* ctx = static_cast<SharedTrackContext*>(const_cast<void*>(context));
+    if (ctx && ptr == ctx->target) {
+        ctx->freeCount.fetch_add(1, std::memory_order_acq_rel);
+    }
+    std::free(ptr);
+}
+
 void TestSharedRefCountConcurrentRelease() {
+    SharedTrackContext track{};
+    std::int32_t setupErr = Success;
+    u_setMemoryFunctions_nid_postfix(&track, TrackedAllocate, TrackedReallocate, TrackedFree, &setupErr);
+    ExpectInt(setupErr, Success, "install tracking allocator");
+
     const std::u16string initial(32, u'e');
     const std::size_t bytes = sizeof(std::int32_t) + (initial.size() + 1) * sizeof(char16_t);
     auto* mem = static_cast<std::int32_t*>(uprv_malloc_nid_postfix(bytes));
     Expect(mem != nullptr, "alloc shared array");
+    track.target = mem;
     __atomic_store_n(mem, std::int32_t{2}, __ATOMIC_RELEASE);
     auto* arr = reinterpret_cast<char16_t*>(mem + 1);
     std::memcpy(arr, initial.data(), initial.size() * sizeof(char16_t));
 
-    GuestUnicodeString copyA;
-    GuestUnicodeString copyB;
-    const std::int32_t len = static_cast<std::int32_t>(initial.size());
-    const auto flags = static_cast<std::int16_t>(RefCounted | (len << LengthShift));
-    for (GuestUnicodeString* copy : {&copyA, &copyB}) {
-        std::memcpy(copy->raw + 8, &flags, sizeof(flags));
-        std::memcpy(copy->raw + 16, &len, sizeof(len));
-        std::memcpy(copy->raw + 24, &arr, sizeof(arr));
+    {
+        GuestUnicodeString copyA;
+        GuestUnicodeString copyB;
+        const std::int32_t len = static_cast<std::int32_t>(initial.size());
+        const auto flags = static_cast<std::int16_t>(RefCounted | (len << LengthShift));
+        for (GuestUnicodeString* copy : {&copyA, &copyB}) {
+            std::memcpy(copy->raw + 8, &flags, sizeof(flags));
+            std::memcpy(copy->raw + 16, &len, sizeof(len));
+            std::memcpy(copy->raw + 24, &arr, sizeof(arr));
+        }
+
+        GuestUnicodeString src(u"x");
+        std::atomic<int> ready{0};
+        auto worker = [&](GuestUnicodeString* target) {
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) {
+            }
+            std::int32_t err = Success;
+            _ZN6icu_6810Normalizer7composeERKNS_13UnicodeStringEaiRS1_R10UErrorCode_nid_postfix(
+                src.Ptr(), 0, 0, target->Ptr(), &err);
+            ExpectInt(err, Success, "concurrent shared write err");
+            target->ExpectEq(u"x", "concurrent shared write result");
+        };
+        std::thread t1(worker, &copyA);
+        std::thread t2(worker, &copyB);
+        t1.join();
+        t2.join();
     }
 
-    GuestUnicodeString src(u"x");
-    std::atomic<int> ready{0};
-    auto worker = [&](GuestUnicodeString* target) {
-        ready.fetch_add(1, std::memory_order_acq_rel);
-        while (ready.load(std::memory_order_acquire) < 2) {
-        }
+    ExpectInt(track.freeCount.load(std::memory_order_acquire), 1, "shared array freed exactly once");
+    u_setMemoryFunctions_nid_postfix(nullptr, PassAllocate, PassReallocate, PassFree, &setupErr);
+    ExpectInt(setupErr, Success, "restore allocator after shared refcount test");
+}
+
+void TestEdgeCasesFromReview() {
+    const auto* nfc = NfcImpl();
+    {
+        GuestUnicodeString dest(u"abc");
+        GuestReorderingHolder buf;
+        buf.raw.impl = nfc;
+        buf.raw.str = dest.Ptr();
         std::int32_t err = Success;
-        _ZN6icu_6810Normalizer7composeERKNS_13UnicodeStringEaiRS1_R10UErrorCode_nid_postfix(
-            src.Ptr(), 0, 0, target->Ptr(), &err);
-        ExpectInt(err, Success, "concurrent shared write err");
-        target->ExpectEq(u"x", "concurrent shared write result");
-    };
-    std::thread t1(worker, &copyA);
-    std::thread t2(worker, &copyB);
-    t1.join();
-    t2.join();
+        ExpectInt(_ZN6icu_6816ReorderingBuffer4initEiR10UErrorCode_nid_postfix(
+                      buf.Ptr(), std::numeric_limits<std::int32_t>::max(), &err),
+                  0, "init rejects unsatisfiable INT32_MAX capacity");
+        ExpectInt(err, MemoryAllocationError, "init INT32_MAX sets allocation error");
+        Expect(!dest.IsBogusState(), "init INT32_MAX leaves dest non-bogus");
+        dest.ExpectEq(u"abc", "init INT32_MAX leaves dest intact");
+    }
+
+    {
+        GuestUnicodeString dest;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dest.Ptr(), &err);
+        ExpectInt(err, Success, "C1 for resize INT32_MAX");
+        const std::u16string initial = u"hi";
+        ExpectInt(_ZN6icu_6816ReorderingBuffer12appendZeroCCEPKDsS2_R10UErrorCode_nid_postfix(
+                      buf.Ptr(), initial.data(), initial.data() + initial.size(), &err),
+                  1, "append before resize INT32_MAX");
+        ExpectInt(_ZN6icu_6816ReorderingBuffer6resizeEiR10UErrorCode_nid_postfix(
+                      buf.Ptr(), std::numeric_limits<std::int32_t>::max(), &err),
+                  0, "resize rejects unsatisfiable INT32_MAX");
+        ExpectInt(err, MemoryAllocationError, "resize INT32_MAX sets allocation error");
+        ExpectInt(_ZNK6icu_6816ReorderingBuffer6equalsEPKDsS2__nid_postfix(
+                      buf.Ptr(), initial.data(), initial.data() + initial.size()),
+                  1, "resize INT32_MAX keeps buffer intact");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+        dest.ExpectEq(initial, "resize INT32_MAX keeps string intact");
+    }
+
+    {
+        GuestUnicodeString dest;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dest.Ptr(), &err);
+        ExpectInt(err, Success, "C1 for cursor growth test");
+        const std::u16string marks = u"a\u0301";
+        ExpectInt(_ZN6icu_6816ReorderingBuffer6appendEPKDsiahhR10UErrorCode_nid_postfix(
+                      buf.Ptr(), marks.data(), 2, 1, 0, 230, &err),
+                  1, "append marks before cursor setup");
+        buf.raw.codePointStart = buf.raw.limit;
+        ExpectInt(_ZN6icu_6816ReorderingBuffer10previousCCEv_nid_postfix(buf.Ptr()), 230, "establish stale cursor");
+        const std::u16string forty(40, u'z');
+        ExpectInt(_ZN6icu_6816ReorderingBuffer12appendZeroCCEPKDsS2_R10UErrorCode_nid_postfix(
+                      buf.Ptr(), forty.data(), forty.data() + forty.size(), &err),
+                  1, "append triggers growth with stale cursor");
+        ExpectInt(err, Success, "growth with stale cursor succeeds");
+        Expect(buf.raw.codePointStart == nullptr && buf.raw.codePointLimit == nullptr,
+               "stale cursors discarded after growth");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+    }
+
+    {
+        GuestUnicodeString dest;
+        GuestReorderingHolder buf;
+        std::int32_t err = Success;
+        _ZN6icu_6816ReorderingBufferC1ERKNS_15Normalizer2ImplERNS_13UnicodeStringER10UErrorCode_nid_postfix(
+            buf.Ptr(), nfc, dest.Ptr(), &err);
+        ExpectInt(err, Success, "C1 for NUL-terminated makeFCDAndAppend");
+        const std::u16string buffered = u"a\u0301";
+        ExpectInt(_ZN6icu_6816ReorderingBuffer6appendEPKDsiahhR10UErrorCode_nid_postfix(
+                      buf.Ptr(), buffered.data(), 2, 0, 0, 230, &err),
+                  1, "buffer a+acute before makeFCDAndAppend");
+        GuestUnicodeString middle;
+        const char16_t* nulTermDot = u"\u0323";
+        _ZNK6icu_6815Normalizer2Impl16makeFCDAndAppendEPKDsS2_aRNS_13UnicodeStringERNS_16ReorderingBufferER10UErrorCode_nid_postfix(
+            nfc, nulTermDot, nullptr, 1, middle.Ptr(), buf.Ptr(), &err);
+        ExpectInt(err, Success, "NUL-terminated makeFCDAndAppend err");
+        _ZN6icu_6816ReorderingBufferD1Ev(buf.Ptr());
+        dest.ExpectEq(u"a\u0323\u0301", "NUL-terminated makeFCDAndAppend reorders boundary mark");
+    }
 }
 
 }
@@ -762,6 +941,7 @@ int main() {
     TestHeapGrowthNormalization();
     TestSharedRefCountConcurrentRelease();
     TestGuestAllocationFailure();
+    TestEdgeCasesFromReview();
     std::printf("ok\n");
     return 0;
 }
