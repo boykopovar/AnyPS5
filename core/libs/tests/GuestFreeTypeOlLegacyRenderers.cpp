@@ -151,6 +151,10 @@ struct GuardMemory {
     long broken = 0;
     long failSize = 0;
     bool failOnce = false;
+    void (*reenter)(void*) = nullptr;
+    void* reenterContext = nullptr;
+    bool reentered = false;
+    bool reenterAfterAdd = false;
 
     static void Check(GuardMemory& state, void* pointer, const char* what) {
         if (!pointer) return;
@@ -181,6 +185,10 @@ struct GuardMemory {
 
     static void* Alloc(FT_Memory memory, long size) {
         auto* state = static_cast<GuardMemory*>(memory->user);
+        if (state->reenter && !state->reentered && size == 16384 && state->reenterAfterAdd) {
+            state->reentered = true;
+            state->reenter(state->reenterContext);
+        }
         if (state->failSize && size == state->failSize) {
             if (state->failOnce) state->failSize = 0;
             return nullptr;
@@ -698,6 +706,39 @@ static void TestOutlineApiBeforeRender() {
     }
 }
 
+struct ReentrantRender {
+    FT_Renderer renderer = nullptr;
+    FT_Error error = -1;
+    FT_Bitmap bitmap{};
+};
+
+static void RenderFromAllocator(void* context) {
+    auto* state = static_cast<ReentrantRender*>(context);
+    FT_GlyphSlot_InternalRec internal{};
+    OutlineData triangle = Triangle();
+    FT_GlyphSlotRec slot = MakeSlot(state->renderer->root.library, triangle, internal);
+    state->error = state->renderer->clazz->render_glyph(state->renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr);
+    state->bitmap = slot.bitmap;
+}
+
+static void TestRasterPoolReentrancy() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    ReentrantRender nested;
+    nested.renderer = Renderer(libraries.guest.host, "raster5");
+    libraries.memory.reenter = RenderFromAllocator;
+    libraries.memory.reenterContext = &nested;
+    libraries.memory.reenterAfterAdd = true;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    libraries.memory.reenter = nullptr;
+    REQUIRE(libraries.memory.reentered);
+    REQUIRE(nested.error == 0);
+    REQUIRE(nested.bitmap.buffer != nullptr);
+    REQUIRE(libraries.memory.broken == 0);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &nested.bitmap) == 0);
+    REQUIRE(libraries.memory.broken == 0);
+}
+
 static void TestFailurePaths() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -939,6 +980,7 @@ int main() {
     TestRaster5SpanEdges();
     TestRasterPoolFailure();
     TestOutlineApiBeforeRender();
+    TestRasterPoolReentrancy();
     TestSmoothDecompose();
     TestRealGlyphs();
     TestRendererSelection();
