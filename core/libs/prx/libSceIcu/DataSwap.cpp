@@ -9,6 +9,7 @@
 #include "ucol_swp.h"
 #include "udataswp.h"
 #include "uprops.h"
+#include "uresdata.h"
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -219,6 +220,11 @@ std::int32_t APS5_VABI utrie2_swap_nid_postfix(const UDataSwapper* swapper, cons
 std::int32_t APS5_VABI utrie_swapAnyVersion_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
     void* outData, std::int32_t* status) {
     return Run<utrie_swapAnyVersion>(swapper, inData, length, outData, status);
+}
+
+std::int32_t APS5_VABI ures_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<ures_swap>(swapper, inData, length, outData, status);
 }
 
 std::int32_t APS5_VABI ucptrie_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,

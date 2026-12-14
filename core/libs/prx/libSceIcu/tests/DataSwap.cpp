@@ -5,8 +5,11 @@
 #include "utrie.h"
 #include "utrie2_impl.h"
 #include "ucptrie_impl.h"
+#include "uresdata.h"
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -293,6 +296,54 @@ void ExpectError(const char* name, SwapFunction swap, const UDataSwapper* ds, co
     Require(Messages == message, std::string(name) + " message " + Messages);
 }
 
+
+std::string HostMessages;
+
+void U_CALLCONV HostPrint(void*, const char* format, va_list arguments) {
+    char text[512];
+    std::vsnprintf(text, sizeof(text), format, arguments);
+    HostMessages += text;
+}
+
+void ExpectBundle(const std::string& label, const std::vector<std::uint8_t>& data, bool inBig, std::uint8_t outCharset) {
+    const UDataSwapper* ds = Open(inBig, !inBig, outCharset);
+    const auto length = static_cast<std::int32_t>(data.size());
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    std::vector<std::uint8_t> expected(data.size(), 0xa5);
+    const std::int32_t size = ures_swap(Reference, data.data(), length, expected.data(), &hostStatus);
+    Require(U_SUCCESS(hostStatus) && size > 0 && size <= length, label + " host");
+    std::int32_t status = U_ZERO_ERROR;
+    Require(ures_swap_nid_postfix(ds, data.data(), -1, nullptr, &status) == size && status == U_ZERO_ERROR, label + " preflight");
+    std::vector<std::uint8_t> out(data.size(), 0xa5);
+    Require(ures_swap_nid_postfix(ds, data.data(), length, out.data(), &status) == size && status == U_ZERO_ERROR, label + " length");
+    Require(out == expected && out != data, label + " bytes differ from host ures_swap");
+    Require(Calls > 0 && !Mismatch && Messages.empty(), label + " guest swapper calls");
+    std::vector<std::uint8_t> inPlace(data);
+    Require(ures_swap_nid_postfix(ds, inPlace.data(), length, inPlace.data(), &status) == size && status == U_ZERO_ERROR &&
+        std::memcmp(inPlace.data(), expected.data(), size) == 0, label + " in place");
+    if (outCharset != U_ASCII_FAMILY) return;
+    ds = Open(!inBig, inBig, U_ASCII_FAMILY);
+    std::vector<std::uint8_t> back(data.size(), 0xa5);
+    Require(ures_swap_nid_postfix(ds, out.data(), size, back.data(), &status) == size && status == U_ZERO_ERROR, label + " reverse swap");
+    Require(std::memcmp(back.data(), data.data(), size) == 0, label + " round trip");
+}
+
+void ExpectBundleError(const std::string& label, const std::vector<std::uint8_t>& data, std::int32_t length) {
+    const UDataSwapper* ds = Open(true, false, U_ASCII_FAMILY);
+    Reference->printError = HostPrint;
+    HostMessages.clear();
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    std::vector<std::uint8_t> expected(data.size(), 0xa5);
+    const std::int32_t hostLength = ures_swap(Reference, data.data(), length, length < 0 ? nullptr : expected.data(), &hostStatus);
+    Require(U_FAILURE(hostStatus) && !HostMessages.empty(), label + " host");
+    std::vector<std::uint8_t> out(data.size(), 0xa5);
+    std::int32_t status = U_ZERO_ERROR;
+    Require(ures_swap_nid_postfix(ds, data.data(), length, length < 0 ? nullptr : out.data(), &status) == hostLength, label + " length");
+    Require(status == hostStatus, label + " status " + std::to_string(status));
+    Require(Messages == HostMessages, label + " message " + Messages);
+    Require(!Mismatch, label + " guest swapper calls");
+}
+
 }
 
 int main() {
@@ -479,6 +530,40 @@ int main() {
     Require(ucnv_swap_nid_postfix(ds, jis.data(), jisFull, untouchedCnv.data(), &status) == 0, "ucnv_swap ran after a failure");
     Require(status == U_BUFFER_OVERFLOW_ERROR && untouchedCnv[0] == 0xa5, "ucnv_swap changed state after a failure");
     Require(!Mismatch, "a guest callback received the host swapper or context during ucnv_swap");
+
+    const auto pool = Load(data + "pool.res");
+    const auto english = Load(data + "en.res");
+    const auto supplemental = Load(data + "supplementalData.res");
+    const auto german = Load(j + "/collate/src/main/resources/com/ibm/icu/impl/data/icudata/coll/de.res");
+    ExpectBundle("ures_swap pool bundle", pool, true, U_ASCII_FAMILY);
+    ExpectBundle("ures_swap pool keys", english, true, U_ASCII_FAMILY);
+    ExpectBundle("ures_swap format version 2", supplemental, true, U_ASCII_FAMILY);
+    ExpectBundle("ures_swap format version 2 ebcdic", supplemental, true, U_EBCDIC_FAMILY);
+    ExpectBundle("ures_swap collation binary", german, true, U_ASCII_FAMILY);
+    const auto englishFull = static_cast<std::int32_t>(english.size());
+    ExpectBundleError("ures_swap truncated header", english, 28);
+    ExpectBundleError("ures_swap too few bytes", english, 52);
+    ExpectBundleError("ures_swap resource top", english, englishFull - 16);
+    ExpectBundleError("ures_swap brk", sentences, static_cast<std::int32_t>(sentences.size()));
+    ExpectBundleError("ures_swap brk preflight", sentences, -1);
+    auto bundleVersion10 = english;
+    bundleVersion10[16] = 1;
+    bundleVersion10[17] = 0;
+    ExpectBundleError("ures_swap format version 1.0", bundleVersion10, englishFull);
+    auto bundleVersion4 = english;
+    bundleVersion4[16] = 4;
+    ExpectBundleError("ures_swap format version 4", bundleVersion4, englishFull);
+    auto fewIndexes = english;
+    fewIndexes[32 + 7] = 4;
+    ExpectBundleError("ures_swap too few indexes", fewIndexes, englishFull);
+    ExpectBundleError("ures_swap too few indexes preflight", fewIndexes, -1);
+    ds = Open(true, false, U_ASCII_FAMILY);
+    ExpectError("ures_swap null swapper", ures_swap_nid_postfix, nullptr, english, englishFull, U_ILLEGAL_ARGUMENT_ERROR, "");
+    std::vector<std::uint8_t> untouchedBundle(english.size(), 0xa5);
+    status = U_BUFFER_OVERFLOW_ERROR;
+    Require(ures_swap_nid_postfix(ds, english.data(), englishFull, untouchedBundle.data(), &status) == 0, "ures_swap ran after a failure");
+    Require(status == U_BUFFER_OVERFLOW_ERROR && untouchedBundle[0] == 0xa5, "ures_swap changed state after a failure");
+    Require(!Mismatch, "a guest callback received the host swapper or context during ures_swap");
     udata_closeSwapper(Reference);
     return 0;
 }
