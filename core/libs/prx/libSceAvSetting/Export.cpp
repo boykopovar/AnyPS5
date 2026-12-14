@@ -583,9 +583,9 @@ int APS5_VABI sceAvSettingIsSuspendedProcessOutputModeAvailable2(void) {
     return 0;
 }
 
-int APS5_VABI sceAvSettingIsVrSupportedByHdmiMonitorInfo2() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingIsVrSupportedByHdmiMonitorInfo2(const void* argument1) {
+    if (!argument1) GuestFault_nid_no_patch(__func__);
+    return ErrorNotInitialized;
 }
 
 int APS5_VABI sceAvSettingNotifyAudioOutMode(std::uint32_t, std::uint32_t argument2) {
@@ -593,14 +593,14 @@ int APS5_VABI sceAvSettingNotifyAudioOutMode(std::uint32_t, std::uint32_t argume
     return ErrorNotInitialized;
 }
 
-int APS5_VABI sceAvSettingNotifyResponseForSocialScreen() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingNotifyResponseForSocialScreen(const void* argument1) {
+    if (!argument1) return static_cast<int>(0x802A00FFu);
+    return Error0002;
 }
 
-int APS5_VABI sceAvSettingNotifyUmdEvent() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceAvSettingNotifyUmdEvent(const void* argument1) {
+    if (!argument1) GuestFault_nid_no_patch(__func__);
+    return static_cast<int>(0x8a4a3635u);
 }
 
 int APS5_VABI sceAvSettingNotifyVideoOutMode(std::uint32_t, std::uint32_t, std::uint32_t argument3) {
