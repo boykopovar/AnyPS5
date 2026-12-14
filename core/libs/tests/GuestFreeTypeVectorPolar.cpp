@@ -59,7 +59,9 @@ static void TestAtan2() {
                     {-0x10000, -0x10000, -135 << 16},
                     {0, 0, 0},
                     {0x7fffffff, 0x7fffffff, 45 << 16},
-                    {-0x7fffffff - 1, 0, 180 << 16}};
+                    {-0x7fffffff - 1, 0, 180 << 16},
+                    {0x80000000, 0, 0},
+                    {0, 0x7fffffffffffffff, 90 << 16}};
     for (const auto& value : measured) Require(FT_Atan2_nid_postfix(value.x, value.y) == value.angle);
 }
 
