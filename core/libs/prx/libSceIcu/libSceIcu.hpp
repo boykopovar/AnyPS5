@@ -32,6 +32,7 @@
 #include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
 #include "prx/libSceIcu/UTextAccess.hpp"
+#include "prx/libSceIcu/TextProviders.hpp"
 #include "prx/libSceIcu/ConverterCcsid.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"

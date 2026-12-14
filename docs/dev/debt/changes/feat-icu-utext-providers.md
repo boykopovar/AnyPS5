@@ -2,10 +2,6 @@
 
 ## remove `yc1XEzBopCw`
 
-## remove `o9+yMOok2Zs`
-
-## remove `sEKpfqARKPI`
-
 ## add Functional
 
-- [UText providers](../../../core/libs/prx/libSceIcu/TextProviders.cpp) have no console ABI or behavior verification. `utext_setup`, `utext_openUChars`, `utext_openConstUnicodeString` and their `const UChar*` and `UnicodeString` providers follow ICU 68.2 [utext.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utext.cpp) over the 144-byte `UText` of [Text.cpp](../../../core/libs/prx/libSceIcu/Text.cpp) and the 64-byte `UnicodeString` of [UnicodeString.cpp](../../../core/libs/prx/libSceIcu/UnicodeString.cpp). A heap `UText` comes from `uprv_malloc` with its extra space at byte 144, the `ExtendedUText` offset under a 16-byte `max_align_t`. `utext_close` still throws, so these texts are not closed through it. A null text, string or provider table that ICU dereferences throws `std::invalid_argument`, and a null `UErrorCode` throws `NotImplemented_nid_no_patch`. Closes when: compared with the console.
+- [UnicodeString UText provider](../../../core/libs/prx/libSceIcu/TextProviders.cpp) has no console ABI or behavior verification. `utext_openConstUnicodeString` and its provider follow ICU 68.2 [utext.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utext.cpp#L2088-L2330) over the 64-byte LP64 `UnicodeString` layout. A deep clone throws `NotImplemented_nid_no_patch`, and so do the provider's `replace`, `copy` and owned-text `close`, which only a deep clone reaches: they need the `UnicodeString` copy constructor, destructor and mutators, which still throw. A null string with a successful status calls `GuestFault_nid_no_patch`; a null `UErrorCode` throws. Closes when: `UnicodeString` is implemented and the provider is compared with the console.
