@@ -166,6 +166,7 @@ void XmlTerminate(XmlHandle* self) {
         }
         XmlDeallocate(impl->allocator, localSelf.impl, impl->userData);
     } catch (...) {
+        g_xmlAllocatorWrapper = nullptr;
         ClearHandle(self);
         throw;
     }

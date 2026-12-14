@@ -790,6 +790,91 @@ void TestSaxSplitUtf8Bom() {
     }
 }
 
+struct CrossFreeAllocator {
+    XmlMemAllocator base;
+    void* userData;
+    std::vector<void*> blocks;
+    std::vector<void*> foreign;
+    std::string log;
+    std::size_t allocations = 0;
+    std::size_t deallocations = 0;
+    std::size_t failAllocateAt = 0;
+    void* throwOnPointer = nullptr;
+};
+
+void* APS5_VABI CrossFreeAllocate(XmlMemAllocator* self, std::size_t size, void* userData) {
+    auto* allocator = reinterpret_cast<CrossFreeAllocator*>(self);
+    Require(userData == allocator->userData, "cross-free allocate receives the allocator's user data");
+    ++allocator->allocations;
+    allocator->log += "a" + std::to_string(size) + " ";
+    if (allocator->allocations == allocator->failAllocateAt) return nullptr;
+    void* block = std::malloc(size);
+    std::memset(block, 0xcd, size);
+    allocator->blocks.push_back(block);
+    return block;
+}
+
+void APS5_VABI CrossFreeDeallocate(XmlMemAllocator* self, void* pointer, void* userData) {
+    auto* allocator = reinterpret_cast<CrossFreeAllocator*>(self);
+    Require(userData == allocator->userData, "cross-free deallocate receives the allocator's user data");
+    ++allocator->deallocations;
+    std::size_t index = 0;
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    if (index == allocator->blocks.size()) {
+        allocator->log += "x ";
+        allocator->foreign.push_back(pointer);
+        return;
+    }
+    allocator->log += "f" + std::to_string(index) + " ";
+    if (pointer == allocator->throwOnPointer) throw std::runtime_error("cross-free deallocator fault");
+    std::free(pointer);
+    allocator->blocks[index] = nullptr;
+}
+
+const XmlMemAllocatorVtable g_crossFreeVtable{TestDestroy, TestDestroy, CrossFreeAllocate, CrossFreeDeallocate};
+
+void TestThrowingWrapperDeallocationLeavesNoStaleWrapper() {
+    CrossFreeAllocator retiring{};
+    retiring.base.vtable = &g_crossFreeVtable;
+    retiring.userData = reinterpret_cast<void*>(0x1234);
+    const XmlInitParameter retiringParameter{&retiring.base, retiring.userData, {0x10000, 0x7777}};
+    XmlHandle retired{nullptr};
+    Require(Initialize(&retired, &retiringParameter) == 0 && retired.impl != nullptr, "the wrapper-fault initializer starts");
+    Require(retiring.blocks.size() >= 2 && retiring.log.starts_with("a32 a16 "), "the wrapper-fault initializer allocates the implementation and the wrapper");
+    void* const retiredWrapper = retiring.blocks[1];
+    retiring.throwOnPointer = retiredWrapper;
+
+    bool threwWrapperDeallocation = false;
+    try {
+        Terminate(&retired, &retiringParameter);
+    } catch (const std::runtime_error&) {
+        threwWrapperDeallocation = true;
+    }
+    Require(threwWrapperDeallocation, "a wrapper deallocator fault propagates out of terminate");
+    Require(retired.impl == nullptr, "the wrapper deallocator fault retires the initializer handle");
+    Require(retiring.blocks[1] == retiredWrapper, "the throwing deallocation leaves the wrapper block unfreed");
+
+    CrossFreeAllocator failing{};
+    failing.base.vtable = &g_crossFreeVtable;
+    failing.userData = reinterpret_cast<void*>(0x5678);
+    failing.failAllocateAt = 2;
+    const XmlInitParameter failingParameter{&failing.base, failing.userData, {0x10000, 0x7777}};
+    XmlHandle failed{nullptr};
+    Require(Initialize(&failed, &failingParameter) == static_cast<int>(0x80850001), "an initialize whose wrapper allocation fails reports no memory");
+    Require(failed.impl == nullptr, "the failed wrapper allocation retires the new handle");
+    if (!failing.foreign.empty() || failing.log != "a32 a16 f0 ") {
+        std::fprintf(stderr, "cross-free: foreign %zu log '%s'\n", failing.foreign.size(), failing.log.c_str());
+        Require(false, "the failed wrapper allocation never frees the retired initializer's wrapper through the new allocator");
+    }
+    Require(retiring.blocks[1] == retiredWrapper, "the unfreed wrapper stays owned by the retired initializer's allocator");
+    for (void* block : retiring.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+    for (void* block : failing.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
 }
 
 int main() {
@@ -803,6 +888,7 @@ int main() {
     TestInitializerAllocatorFault();
     TestInitializer();
     TestSaxSplitUtf8Bom();
+    TestThrowingWrapperDeallocationLeavesNoStaleWrapper();
     std::puts("guest_xml_initializer: all checks passed");
     return 0;
 }
