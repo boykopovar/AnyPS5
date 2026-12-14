@@ -996,6 +996,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_webrtc_audio_device_buffer_constructor_tests)
     add_test(NAME guest_webrtc_audio_device_buffer_constructor COMMAND guest_webrtc_audio_device_buffer_constructor_tests)
     set_tests_properties(guest_webrtc_audio_device_buffer_constructor PROPERTIES TIMEOUT 20)
+    add_asan_test_options(guest_webrtc_audio_device_buffer_constructor allocator_may_return_null=1)
     if(WIN32)
         set_tests_properties(guest_webrtc_audio_device_buffer_constructor PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libwebrtc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
