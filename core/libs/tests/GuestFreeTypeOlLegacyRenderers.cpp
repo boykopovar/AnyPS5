@@ -485,11 +485,15 @@ static void TestRaster5Limits() {
     } cases[] = {
         {16384, 2, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
         {2, 16384, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
-        {65535, 2, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
         {32768, 1, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow, 0, 0, 0},
         {1, 32768, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow, 0, 0, 0},
+        {65536, 2, FT_RENDER_MODE_NORMAL, FT_Err_Invalid_Argument, 0, 0, 0},
+        {2, 65536, FT_RENDER_MODE_NORMAL, FT_Err_Invalid_Argument, 0, 0, 0},
+        {65536, 2, FT_RENDER_MODE_LCD, FT_Err_Invalid_Argument, 0, 0, 0},
         {16383, 2, FT_RENDER_MODE_NORMAL, 0, 16383, 2, 16384},
         {16384, 1, FT_RENDER_MODE_LCD, 0, 16384, 1, 2048},
+        {32767, 1, FT_RENDER_MODE_LCD, 0, 32767, 1, 4096},
+        {32769, 1, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow, 0, 0, 0},
     };
     for (const auto& entry : cases) {
         OutlineData outline{};
@@ -511,6 +515,40 @@ static void TestRaster5Limits() {
             REQUIRE(slot.bitmap.buffer != nullptr);
             REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
         }
+    }
+}
+
+static void TestRaster5SpanEdges() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    constexpr int extreme = 0x7FFFFFFF;
+    const struct {
+        long long xMin;
+        long long xMax;
+        FT_Error expected;
+    } cases[] = {
+        {-64, extreme - 64, FT_Err_Invalid_Argument},
+        {-1, extreme - 1, FT_Err_Raster_Overflow},
+        {-65, extreme - 64, FT_Err_Invalid_Argument},
+        {-0x7FFFFFFF, 0x7FFFFFFF, FT_Err_Raster_Overflow},
+        {0, 0x7FFFFFFF, FT_Err_Raster_Overflow},
+    };
+    for (const auto& entry : cases) {
+        OutlineData outline{};
+        outline.points[0] = {static_cast<FT_Pos>(entry.xMin), 0};
+        outline.points[1] = {static_cast<FT_Pos>(entry.xMax), 0};
+        outline.points[2] = {static_cast<FT_Pos>(entry.xMin), 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+        const FT_Error span = renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr);
+        if (span != entry.expected)
+            std::fprintf(stderr, "span %lld..%lld got=%d want=%d\n", entry.xMin, entry.xMax, span, entry.expected);
+        REQUIRE(span == entry.expected);
     }
 }
 
@@ -584,16 +622,16 @@ static void TestSmoothDecompose() {
 static void TestRasterPoolFailure() {
     GuardedLibraries libraries;
     libraries.memory.failSize = 16384;
-    libraries.memory.failOnce = true;
     sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
     REQUIRE(FT_Get_Module(libraries.guest.host, "raster5") != nullptr);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
     OutlineData triangle = Triangle();
     FT_GlyphSlot_InternalRec internal{};
     FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, triangle, internal);
-    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
     REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr) == FT_Err_Out_Of_Memory);
     REQUIRE(FT_Get_Module(libraries.guest.host, "raster5") != nullptr);
     REQUIRE(libraries.memory.broken == 0);
+    libraries.memory.failSize = 0;
     FT_GlyphSlot_InternalRec retryInternal{};
     OutlineData retryOutline = Triangle();
     FT_GlyphSlotRec retry = MakeSlot(libraries.guest.host, retryOutline, retryInternal);
@@ -601,6 +639,63 @@ static void TestRasterPoolFailure() {
     REQUIRE(retry.bitmap.buffer != nullptr);
     REQUIRE(FT_Bitmap_Done(libraries.guest.host, &retry.bitmap) == 0);
     REQUIRE(libraries.memory.broken == 0);
+}
+
+static void TestOutlineApiBeforeRender() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    const struct {
+        const char* name;
+        FT_Render_Mode mode;
+        unsigned pixelMode;
+    } cases[] = {
+        {"raster5", FT_RENDER_MODE_NORMAL, FT_PIXEL_MODE_GRAY},
+        {"smooth-lcd", FT_RENDER_MODE_LCD, FT_PIXEL_MODE_GRAY},
+        {"smooth-lcdv", FT_RENDER_MODE_LCD_V, FT_PIXEL_MODE_GRAY},
+    };
+    for (const auto& entry : cases) {
+        void* module = FT_Get_Module_nid_postfix(&libraries.guest, entry.name);
+        REQUIRE(module != nullptr);
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+        REQUIRE(reinterpret_cast<FT_Renderer>(libraries.guest.host->cur_renderer) ==
+                Renderer(libraries.guest.host, entry.name));
+        const FreeType::GuestVector corners[4] = {{64, 64}, {12 * 64, 64}, {12 * 64, 12 * 64}, {64, 12 * 64}};
+        unsigned char pixels[16 * 16] = {};
+        FreeType::GuestBitmap bitmap{};
+        bitmap.rows = 16;
+        bitmap.width = 16;
+        bitmap.pitch = 16;
+        bitmap.buffer = pixels;
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = entry.pixelMode;
+        FreeType::GuestOutline outline{};
+        outline.n_contours = 1;
+        outline.n_points = 4;
+        std::vector<FreeType::GuestVector> points(std::begin(corners), std::end(corners));
+        std::vector<unsigned char> tags{1, 1, 1, 1};
+        std::vector<std::uint16_t> fonts{3};
+        outline.points = points.data();
+        outline.tags = tags.data();
+        outline.contours = fonts.data();
+        outline.flags = 0;
+        const int outlineError = FT_Outline_Get_Bitmap_nid_postfix(&libraries.guest, &outline, &bitmap);
+        unsigned sum = 0;
+        for (unsigned char pixel : pixels) sum += pixel;
+        REQUIRE(outlineError == 0);
+        REQUIRE(sum == 30855);
+        REQUIRE(libraries.memory.broken == 0);
+        FreeType::GuestRasterParams params{};
+        params.target = &bitmap;
+        params.flags = FT_RASTER_FLAG_AA;
+        std::memset(pixels, 0, sizeof(pixels));
+        REQUIRE(FT_Outline_Render_nid_postfix(&libraries.guest, &outline, &params) == 0);
+        sum = 0;
+        for (unsigned char pixel : pixels) sum += pixel;
+        REQUIRE(sum == 30855);
+        REQUIRE(libraries.memory.broken == 0);
+    }
 }
 
 static void TestFailurePaths() {
@@ -841,7 +936,9 @@ int main() {
     TestRendering();
     TestRaster5Guard();
     TestRaster5Limits();
+    TestRaster5SpanEdges();
     TestRasterPoolFailure();
+    TestOutlineApiBeforeRender();
     TestSmoothDecompose();
     TestRealGlyphs();
     TestRendererSelection();

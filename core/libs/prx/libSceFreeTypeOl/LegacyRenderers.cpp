@@ -33,20 +33,38 @@ std::mutex gLegacyRasterPoolMutex;
 std::unordered_map<FT_Renderer, unsigned char*> gLegacyRasterPools;
 
 unsigned char* LegacyRasterPoolFor(FT_Renderer render) {
-    std::lock_guard lock(gLegacyRasterPoolMutex);
-    unsigned char*& pool = gLegacyRasterPools[render];
-    if (!pool)
-        pool = static_cast<unsigned char*>(render->root.memory->alloc(render->root.memory, LegacyRasterPoolSize));
+    {
+        std::lock_guard lock(gLegacyRasterPoolMutex);
+        const auto found = gLegacyRasterPools.find(render);
+        if (found != gLegacyRasterPools.end()) return found->second;
+    }
+    FT_Memory memory = render->root.memory;
+    unsigned char* pool = static_cast<unsigned char*>(memory->alloc(memory, LegacyRasterPoolSize));
+    if (!pool) return nullptr;
+    unsigned char* existing = nullptr;
+    {
+        std::lock_guard lock(gLegacyRasterPoolMutex);
+        const auto inserted = gLegacyRasterPools.emplace(render, pool);
+        if (!inserted.second) existing = inserted.first->second;
+    }
+    if (existing) {
+        memory->free(memory, pool);
+        return existing;
+    }
     return pool;
 }
 
 void LegacyRasterPoolDone(FT_Module module) {
-    std::lock_guard lock(gLegacyRasterPoolMutex);
-    const auto found = gLegacyRasterPools.find(reinterpret_cast<FT_Renderer>(module));
-    if (found != gLegacyRasterPools.end()) {
-        if (found->second) module->memory->free(module->memory, found->second);
-        gLegacyRasterPools.erase(found);
+    unsigned char* pool = nullptr;
+    {
+        std::lock_guard lock(gLegacyRasterPoolMutex);
+        const auto found = gLegacyRasterPools.find(reinterpret_cast<FT_Renderer>(module));
+        if (found != gLegacyRasterPools.end()) {
+            pool = found->second;
+            gLegacyRasterPools.erase(found);
+        }
     }
+    if (pool) module->memory->free(module->memory, pool);
 }
 
 FT_Error LegacyRasterPoolApply(FT_Renderer render) {
@@ -59,11 +77,50 @@ FT_Error LegacyRasterPoolApply(FT_Renderer render) {
   static FT_Error
   LegacySmoothInit( FT_Renderer  render )
   {
-    FT_UNUSED( render );
+    (void)LegacyRasterPoolApply( render );
 
     return FT_Err_Ok;
   }
 
+
+constexpr FT_Int64 LegacyPosLimit()
+{
+  return ( (FT_Int64)1 << ( sizeof ( FT_Pos ) * 8 - 1 ) );
+}
+
+bool LegacyFitsPos( FT_Int64 value )
+{
+  const FT_Int64 limit = LegacyPosLimit();
+
+  return value >= -limit && value < limit;
+}
+
+bool LegacyRoundSpan( FT_Pos    low,
+                      FT_Pos    high,
+                      FT_Int64& roundedLow,
+                      FT_Int64& roundedHigh )
+{
+  roundedLow  = ( (FT_Int64)low  + 32 ) & ~(FT_Int64)63;
+  roundedHigh = ( (FT_Int64)high + 32 ) & ~(FT_Int64)63;
+
+  return LegacyFitsPos( roundedLow ) && LegacyFitsPos( roundedHigh );
+}
+
+bool LegacyFloorCeilSpan( FT_Pos    low,
+                          FT_Pos    high,
+                          FT_Int64& roundedLow,
+                          FT_Int64& roundedHigh )
+{
+  roundedLow  = ( (FT_Int64)low ) & ~(FT_Int64)63;
+  roundedHigh = ( (FT_Int64)high + 63 ) & ~(FT_Int64)63;
+
+  return LegacyFitsPos( roundedLow ) && LegacyFitsPos( roundedHigh );
+}
+
+constexpr FT_Int64 Span( FT_Int64 high, FT_Int64 low )
+{
+  return ( high - low ) >> 6;
+}
 
   static FT_Error
   LegacySmoothSetMode( FT_Renderer  render,
@@ -166,32 +223,40 @@ FT_Error LegacyRasterPoolApply(FT_Renderer render) {
 
     FT_Outline_Get_CBox( outline, &cbox );
 
-    cbox.xMin = FT_PIX_FLOOR( cbox.xMin );
-    cbox.yMin = FT_PIX_FLOOR( cbox.yMin );
-    cbox.xMax = FT_PIX_CEIL( cbox.xMax );
-    cbox.yMax = FT_PIX_CEIL( cbox.yMax );
-
-    if ( cbox.xMin < 0 && cbox.xMax > FT_INT_MAX + cbox.xMin )
     {
-      FT_ERROR(( "LegacySmoothRenderGeneric: glyph too large:"
-                 " xMin = %d, xMax = %d\n",
-                 cbox.xMin >> 6, cbox.xMax >> 6 ));
-      error = FT_Err_Raster_Overflow;
-      goto Exit;
-    }
-    else
-      width = ( cbox.xMax - cbox.xMin ) >> 6;
+      FT_Int64 rounded_xMin, rounded_yMin, rounded_xMax, rounded_yMax;
 
-    if ( cbox.yMin < 0 && cbox.yMax > FT_INT_MAX + cbox.yMin )
-    {
-      FT_ERROR(( "LegacySmoothRenderGeneric: glyph too large:"
-                 " yMin = %d, yMax = %d\n",
-                 cbox.yMin >> 6, cbox.yMax >> 6 ));
-      error = FT_Err_Raster_Overflow;
-      goto Exit;
+      if ( !LegacyFloorCeilSpan( cbox.xMin, cbox.xMax, rounded_xMin, rounded_xMax ) ||
+           !LegacyFloorCeilSpan( cbox.yMin, cbox.yMax, rounded_yMin, rounded_yMax ) )
+      {
+        FT_ERROR(( "LegacySmoothRenderGeneric: glyph too large:"
+                   " xMin = %lld, xMax = %lld, yMin = %lld, yMax = %lld\n",
+                   (long long)( cbox.xMin >> 6 ), (long long)( cbox.xMax >> 6 ),
+                   (long long)( cbox.yMin >> 6 ), (long long)( cbox.yMax >> 6 ) ));
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      cbox.xMin = (FT_Pos)rounded_xMin;
+      cbox.yMin = (FT_Pos)rounded_yMin;
+      cbox.xMax = (FT_Pos)rounded_xMax;
+      cbox.yMax = (FT_Pos)rounded_yMax;
     }
-    else
-      height = ( cbox.yMax - cbox.yMin ) >> 6;
+
+    {
+      const FT_Int64 width_pixels  = Span( cbox.xMax, cbox.xMin );
+      const FT_Int64 height_pixels = Span( cbox.yMax, cbox.yMin );
+
+      if ( width_pixels < 0 || height_pixels < 0 ||
+           width_pixels > FT_INT_MAX || height_pixels > FT_INT_MAX )
+      {
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      width  = (FT_Pos)width_pixels;
+      height = (FT_Pos)height_pixels;
+    }
 
     error = LegacyRasterPoolApply( render );
     if ( error )
@@ -463,7 +528,7 @@ FT_Error LegacyRasterPoolApply(FT_Renderer render) {
 static FT_Error
   LegacyRaster1Init( FT_Renderer  render )
   {
-    FT_UNUSED( render );
+    (void)LegacyRasterPoolApply( render );
 
     return FT_Err_Ok;
   }
@@ -553,38 +618,42 @@ static FT_Error
 
     FT_Outline_Get_CBox( outline, &cbox );
 
-    if ( cbox.xMin < 0 && cbox.xMax > FT_INT_MAX + cbox.xMin )
     {
-      error = FT_Err_Raster_Overflow;
-      goto Exit;
-    }
+      FT_Int64 rounded_xMin, rounded_yMin, rounded_xMax, rounded_yMax;
 
-    if ( cbox.yMin < 0 && cbox.yMax > FT_INT_MAX + cbox.yMin )
-    {
-      error = FT_Err_Raster_Overflow;
-      goto Exit;
-    }
-
-    cbox.xMin = FT_PIX_ROUND( cbox.xMin );
-    cbox.yMin = FT_PIX_ROUND( cbox.yMin );
-    cbox.xMax = FT_PIX_ROUND( cbox.xMax );
-    cbox.yMax = FT_PIX_ROUND( cbox.yMax );
-
-    {
-      const FT_Pos width_span  = ( cbox.xMax - cbox.xMin ) >> 6;
-      const FT_Pos height_span = ( cbox.yMax - cbox.yMin ) >> 6;
-      const FT_Pos limit       = ( mode & FT_RENDER_MODE_MONO ) ? 32768 : 16384;
-
-      if ( width_span < 0 || height_span < 0 ||
-           width_span > 0xFFFF || height_span > 0xFFFF ||
-           width_span >= limit || height_span >= limit )
+      if ( !LegacyRoundSpan( cbox.xMin, cbox.xMax, rounded_xMin, rounded_xMax ) ||
+           !LegacyRoundSpan( cbox.yMin, cbox.yMax, rounded_yMin, rounded_yMax ) )
       {
         error = FT_Err_Raster_Overflow;
         goto Exit;
       }
 
-      width  = (FT_UInt)width_span;
-      height = (FT_UInt)height_span;
+      cbox.xMin = (FT_Pos)rounded_xMin;
+      cbox.yMin = (FT_Pos)rounded_yMin;
+      cbox.xMax = (FT_Pos)rounded_xMax;
+      cbox.yMax = (FT_Pos)rounded_yMax;
+    }
+
+    {
+      const FT_Int64 width_pixels  = Span( cbox.xMax, cbox.xMin );
+      const FT_Int64 height_pixels = Span( cbox.yMax, cbox.yMin );
+      const FT_Int64 limit         = ( mode & FT_RENDER_MODE_MONO ) ? 32768 : 16384;
+
+      if ( width_pixels > 0xFFFF || height_pixels > 0xFFFF )
+      {
+        error = FT_Err_Invalid_Argument;
+        goto Exit;
+      }
+
+      if ( width_pixels < 0 || height_pixels < 0 ||
+           width_pixels >= limit || height_pixels >= limit )
+      {
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      width  = (FT_UInt)width_pixels;
+      height = (FT_UInt)height_pixels;
     }
 
     error = LegacyRasterPoolApply( render );
