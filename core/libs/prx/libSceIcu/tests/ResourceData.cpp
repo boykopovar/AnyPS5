@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <string_view>
 #include <type_traits>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -59,8 +60,8 @@ template <typename TAction>
 void RequireThrows(TAction action, const char* message) {
     try {
         action();
-    } catch (const std::exception&) {
-        return;
+    } catch (const std::exception& error) {
+        if (std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos) return;
     }
     Fail(message);
 }
