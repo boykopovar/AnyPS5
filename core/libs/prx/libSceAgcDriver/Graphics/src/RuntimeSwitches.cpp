@@ -161,6 +161,9 @@ std::vector<RuntimeSwitch> ParseSwitchList(std::string_view list, std::string_vi
         if (name.empty()) throw std::invalid_argument("APS5_AB: an empty switch name in '" + std::string(ab) + "'");
         const auto found = RuntimeSwitches::Find(name);
         if (!found.has_value()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " cannot change while the title runs; switches the A/B can change: " + FlippableList());
+#ifndef _WIN32
+        if (*found == RuntimeSwitch::ResidentStaging) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is read on Windows only");
+#endif
         if (std::find(switches.begin(), switches.end(), *found) != switches.end()) throw std::invalid_argument("APS5_AB: " + std::string(name) + " is listed twice");
         switches.push_back(*found);
         if (plus == std::string_view::npos) break;
