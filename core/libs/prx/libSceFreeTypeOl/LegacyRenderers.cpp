@@ -27,36 +27,29 @@ namespace {
 
 constexpr long LegacyRasterPoolSize = 16384;
 
-struct LegacyRasterPool {
-    unsigned char data[LegacyRasterPoolSize];
-};
-
 std::mutex gLegacyRasterPoolMutex;
-std::unordered_map<FT_Renderer, LegacyRasterPool*> gLegacyRasterPools;
+std::unordered_map<FT_Renderer, unsigned char*> gLegacyRasterPools;
 
 unsigned char* LegacyRasterPoolFor(FT_Renderer render) {
     std::lock_guard lock(gLegacyRasterPoolMutex);
-    LegacyRasterPool*& pool = gLegacyRasterPools[render];
-    if (!pool) pool = new LegacyRasterPool;
-    return pool->data;
+    unsigned char*& pool = gLegacyRasterPools[render];
+    if (!pool)
+        pool = static_cast<unsigned char*>(render->root.memory->alloc(render->root.memory, LegacyRasterPoolSize));
+    return pool;
 }
 
 void LegacyRasterPoolDone(FT_Module module) {
     std::lock_guard lock(gLegacyRasterPoolMutex);
     const auto found = gLegacyRasterPools.find(reinterpret_cast<FT_Renderer>(module));
     if (found != gLegacyRasterPools.end()) {
-        delete found->second;
+        if (found->second) module->memory->free(module->memory, found->second);
         gLegacyRasterPools.erase(found);
     }
 }
 
-FT_Error LegacyRasterPoolInit(FT_Renderer render) {
-    unsigned char* pool = nullptr;
-    try {
-        pool = LegacyRasterPoolFor(render);
-    } catch (...) {
-        return FT_Err_Out_Of_Memory;
-    }
+FT_Error LegacyRasterPoolApply(FT_Renderer render) {
+    unsigned char* pool = LegacyRasterPoolFor(render);
+    if (!pool) return FT_Err_Out_Of_Memory;
     render->clazz->raster_class->raster_reset(render->raster, pool, LegacyRasterPoolSize);
     return FT_Err_Ok;
 }
@@ -64,7 +57,9 @@ FT_Error LegacyRasterPoolInit(FT_Renderer render) {
   static FT_Error
   LegacySmoothInit( FT_Renderer  render )
   {
-    return LegacyRasterPoolInit( render );
+    FT_UNUSED( render );
+
+    return FT_Err_Ok;
   }
 
 
@@ -195,6 +190,10 @@ FT_Error LegacyRasterPoolInit(FT_Renderer render) {
     }
     else
       height = ( cbox.yMax - cbox.yMin ) >> 6;
+
+    error = LegacyRasterPoolApply( render );
+    if ( error )
+      goto Exit;
 
     bitmap = &slot->bitmap;
     memory = render->root.memory;
@@ -462,7 +461,9 @@ FT_Error LegacyRasterPoolInit(FT_Renderer render) {
 static FT_Error
   LegacyRaster1Init( FT_Renderer  render )
   {
-    return LegacyRasterPoolInit( render );
+    FT_UNUSED( render );
+
+    return FT_Err_Ok;
   }
 
 
@@ -583,6 +584,10 @@ static FT_Error
       width  = (FT_UInt)width_span;
       height = (FT_UInt)height_span;
     }
+
+    error = LegacyRasterPoolApply( render );
+    if ( error )
+      goto Exit;
 
     bitmap = &slot->bitmap;
     memory = render->root.memory;

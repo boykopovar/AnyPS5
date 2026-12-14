@@ -454,6 +454,28 @@ static void TestSmoothDecompose() {
                       0x7b2a4c371a573801ull);
 }
 
+static void TestRasterPoolFailure() {
+    GuardedLibraries libraries;
+    libraries.memory.failSize = 16384;
+    libraries.memory.failOnce = true;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    REQUIRE(FT_Get_Module(libraries.guest.host, "raster5") != nullptr);
+    OutlineData triangle = Triangle();
+    FT_GlyphSlot_InternalRec internal{};
+    FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, triangle, internal);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr) == FT_Err_Out_Of_Memory);
+    REQUIRE(FT_Get_Module(libraries.guest.host, "raster5") != nullptr);
+    REQUIRE(libraries.memory.broken == 0);
+    FT_GlyphSlot_InternalRec retryInternal{};
+    OutlineData retryOutline = Triangle();
+    FT_GlyphSlotRec retry = MakeSlot(libraries.guest.host, retryOutline, retryInternal);
+    REQUIRE(renderer->clazz->render_glyph(renderer, &retry, FT_RENDER_MODE_NORMAL, nullptr) == 0);
+    REQUIRE(retry.bitmap.buffer != nullptr);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &retry.bitmap) == 0);
+    REQUIRE(libraries.memory.broken == 0);
+}
+
 static void TestFailurePaths() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -692,6 +714,7 @@ int main() {
     TestRendering();
     TestRaster5Guard();
     TestRaster5Limits();
+    TestRasterPoolFailure();
     TestSmoothDecompose();
     TestFailurePaths();
     TestTransformAndCBox();
