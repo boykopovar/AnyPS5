@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HANDOFFSPIN_HPP
 
 #include "prx/libc/include/CpuTopology.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include <algorithm>
 #include <bitset>
 #include <chrono>
@@ -30,7 +31,7 @@ inline std::chrono::nanoseconds HandoffSpinWindowFor(const char* configured, uns
 }
 
 inline std::chrono::nanoseconds HandoffSpinWindow() {
-    static const std::chrono::nanoseconds window = HandoffSpinWindowFor(std::getenv("APS5_HANDOFF_SPIN_US"), UsableProcessors());
+    static const std::chrono::nanoseconds window = HandoffSpinWindowFor(ProfileOr("APS5_HANDOFF_SPIN_US", std::getenv("APS5_HANDOFF_SPIN_US")), UsableProcessors());
     return window;
 }
 

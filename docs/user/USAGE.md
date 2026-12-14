@@ -643,6 +643,44 @@ The report holds no user names, host names, serial numbers or MAC addresses. Any
 
 When the chosen GPU lacks an extension or a feature the app requires (`VK_KHR_8bit_storage`, `VK_KHR_buffer_device_address`, `VK_KHR_shader_float_controls`, `storageBuffer8BitAccess`, `bufferDeviceAddress`, `shaderInt64`, `shaderSignedZeroInfNanPreserveFloat32`, `vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`, `samplerAnisotropy`, `textureCompressionBC`, and `VK_KHR_swapchain` for a window), the start fails with one message that names the GPU, its driver and Vulkan version, lists every missing item, and points to the other Vulkan devices that `ANYPS5_GPU` can select. With `ANYPS5_HOST_REPORT=1` the report is printed first, so a failed start still has it.
 
+### Profiles
+
+Profiles choose settings per machine and per title, so a configuration that suits one GPU or game does not have to be typed as environment variables for every run. They are off unless `ANYPS5_PROFILES` names a directory; with it unset nothing below happens.
+
+Each `.profile` file in that directory has up to three sections:
+
+```ini
+[match]
+gpu_vendor = nvidia
+rebar = no
+cpu_threads <= 8
+
+[strategies]
+draw_inputs = in_place
+handoff_spin = off
+
+[settings]
+APS5_HANDOFF_SPIN_US = 50
+```
+
+`[match]` lists the conditions under which the file applies; every condition must hold. A condition compares one capability with `=` or `!=` (a comma-separated list means any of them, case ignored) or, for numbers, with `>=`, `<=`, `>` or `<`. The capabilities are `title` (the title ID), `os` (`windows`, `linux` or `macos`), `cpu_threads`, `memory_mib`, `gpu_vendor` (`nvidia`, `amd`, `intel`, `apple` or `other`), `gpu_device_id` (as `0x1e81`), `gpu_type`, `driver` (the `VK_KHR_driver_properties` driver name), `device_local_mib`, `host_visible_device_local_mib`, `rebar` (`yes` when more than 256 MiB of device-local memory can be mapped by the CPU), `host_import` and `placed_maps` (`supported` or `unsupported`); the last five are the `[gpu]` and `[memory]` facts of the host report. A capability that could not be read is `unknown` and meets no condition.
+
+`[strategies]` picks one option per strategy group. A group is a named choice between ways of doing the same work, each option a fixed set of existing `APS5_` variables, and some options need capabilities to be correct:
+
+| Group | Options | Variables | Needs |
+|-------|---------|-----------|-------|
+| `address_staging` | `in_place` | `APS5_NO_BDA_STAGING=1`, `APS5_NO_ATOMIC_STAGING=1` | `host_import = supported` |
+| `draw_inputs` | `in_place`, `copied` | `APS5_DRAW_INPUTS_IN_PLACE=1`, `APS5_NO_DRAW_INPUTS_IN_PLACE=1` | `in_place`: `host_import = supported` |
+| `handoff_spin` | `on`, `off` | `APS5_HANDOFF_SPIN_US=150`, `APS5_HANDOFF_SPIN_US=0` | |
+| `image_slabs` | `on` | `APS5_IMAGE_SLABS=1` | `gpu_vendor != nvidia` (#22216) |
+| `resident_ranges` | `off` | `APS5_NO_RESIDENT_RANGES=1` | |
+
+Every group also has `default`, which sets nothing. An option whose needs do not hold is rejected and the group keeps the choice of the layers below. `[settings]` sets one of these variables directly, or turns on a runtime switch (the `APS5_` names listed as runtime switches in [ENVIRONMENT.md](../dev/ENVIRONMENT.md), any value turns it on); any other name stops the start with an error naming the profile. Profiles do not change the process environment: the readers of these variables take the environment's value when it is set and the profile's otherwise, so the recompiler's switches and the shader disk cache key are never touched.
+
+A file's layer follows from its `[match]`: no condition is the defaults layer, only hardware conditions the hardware layer, only `title` the title layer, and `title` with hardware conditions the title and hardware layer. `ANYPS5_PROFILE_USER` names one more file, the user layer, which applies above all of them when its own `[match]` holds. For each group and each variable the highest layer wins, a direct setting beats a strategy of the same file, and files of one layer are taken in name order, the later winning. A variable set in the environment always wins, so environment variables stay the top layer and an A/B run is not altered by a profile.
+
+Profiles are resolved once, when the Vulkan device is chosen and before these variables are first read, and the result is printed to stderr as the profile report: the capabilities, each file with its layer and whether it applied (or the first condition that failed), each group's option with the file that chose it and any rejected option with its reason, and each variable with its value and where it came from. A file that cannot be read or parsed stops the start with an error that names the file and line. No profiles ship with AnyPS5.
+
 ### HDR output
 
 HDR output is available on Windows only. Titles see it when the monitor showing the window runs in HDR mode (Settings > Display > Use HDR), the window's Vulkan surface offers an HDR10 (`VK_COLOR_SPACE_HDR10_ST2084_EXT`) swapchain in a 10-bit format, the instance has `VK_EXT_swapchain_colorspace` and the device `VK_EXT_hdr_metadata`. The monitor's luminance comes from DXGI; a monitor that reports no peak luminance is taken as 1000 nits peak and full-frame, 0 nits black. On Linux and other hosts the output is always SDR, because the surface's formats do not show whether the display is in HDR. A title's BT.2100 PQ display buffers then reach the display unchanged; without HDR output they are converted to SDR.
