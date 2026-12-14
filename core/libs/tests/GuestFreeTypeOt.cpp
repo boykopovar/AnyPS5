@@ -13,6 +13,7 @@
 #include FT_STROKER_H
 #include FT_TRIGONOMETRY_H
 #include FT_GLYPH_H
+#include <freetype/ftgxval.h>
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -139,6 +140,8 @@ struct ForwardedExports {
     decltype(&FT_Open_Face_nid_postfix) open;
     decltype(&FT_GlyphSlot_Oblique_nid_postfix) oblique;
     decltype(&FT_GlyphSlot_Embolden_nid_postfix) embolden;
+    decltype(&FT_ClassicKern_Validate_nid_postfix) validateClassicKern;
+    decltype(&FT_ClassicKern_Free_nid_postfix) freeClassicKern;
 };
 
 ForwardedExports forwarded;
@@ -425,6 +428,45 @@ void Glyphs() {
 
     Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "release faces");
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release glyph libraries");
+}
+
+void ClassicKern() {
+    const auto kern = FontFixture::Words({0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, -25});
+    const std::vector<unsigned char> kernBytes = FontFixture::BuildFont(3, {{"kern", kern}});
+    const std::vector<unsigned char> invalidBytes = FontFixture::BuildFont(3, {{"kern", {0}}});
+    const std::vector<unsigned char> missingBytes = FontFixture::BuildFont(3, {});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize classic kern libraries");
+    const auto check = [&](const std::vector<unsigned char>& bytes, int expectedError, const std::vector<unsigned char>* expected) {
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open classic kern guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open classic kern oracle face");
+        for (const std::uint32_t flags : {0u, static_cast<std::uint32_t>(FT_VALIDATE_MS), static_cast<std::uint32_t>(FT_VALIDATE_CKERN)}) {
+            const unsigned char* actual = reinterpret_cast<const unsigned char*>(1);
+            const unsigned char* nativeTable = reinterpret_cast<const unsigned char*>(1);
+            const int result = forwarded.validateClassicKern(face, flags, &actual);
+            Require(result == FT_ClassicKern_Validate(oracle, flags, &nativeTable), "classic kern validation disagrees with the host");
+            Require(expectedError < 0 ? result != 0 : result == expectedError, "classic kern validation returned an unexpected error");
+            if (result == 0) {
+                Require((actual == nullptr) == (nativeTable == nullptr), "classic kern table presence disagrees with the host");
+                if (actual) {
+                    Require(expected && std::memcmp(actual, expected->data(), expected->size()) == 0, "classic kern table differs from the fixture table");
+                    Require(std::memcmp(actual, nativeTable, expected->size()) == 0, "classic kern table differs from the host table");
+                }
+            } else {
+                Require(actual == nullptr, "a failed classic kern validation did not publish a null table");
+            }
+            forwarded.freeClassicKern(face, actual);
+            FT_ClassicKern_Free(oracle, nativeTable);
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close classic kern faces");
+    };
+    check(missingBytes, 0, nullptr);
+    check(kernBytes, 0, &kern);
+    check(invalidBytes, -1, nullptr);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release classic kern libraries");
 }
 
 void Synthesis() {
@@ -966,24 +1008,15 @@ int main(int argc, char** argv) {
     Resolve(ot.setRenderer, library, patched, "Yu9oXRVmTTo", "sceFreeTypeOtSetRenderer_nid_no_patch");
     Require(ot.setRenderer(nullptr, nullptr, 0, nullptr) == FT_Set_Renderer(nullptr, nullptr, 0, nullptr),
             "reject a missing library");
-    decltype(&FT_ClassicKern_Validate_nid_no_patch) validateClassicKern = nullptr;
-    Resolve(validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_Validate_nid_no_patch");
-    bool classicKernThrew = false;
-    try {
-        static_cast<void>(validateClassicKern(nullptr, 0, nullptr));
-    } catch (const std::exception&) {
-        classicKernThrew = true;
-    }
-    Require(classicKernThrew, "a classic kern validation did not throw");
-    decltype(&FT_ClassicKern_Free_nid_no_patch) freeClassicKern = nullptr;
-    Resolve(freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_Free_nid_no_patch");
-    classicKernThrew = false;
-    try {
-        freeClassicKern(nullptr, nullptr);
-    } catch (const std::exception&) {
-        classicKernThrew = true;
-    }
-    Require(classicKernThrew, "a classic kern free did not throw");
+#ifdef _WIN32
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_FreeForward_nid_no_patch");
+#else
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_Validate_nid_postfix");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_Free_nid_postfix");
+#endif
+    Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
+    forwarded.freeClassicKern(nullptr, nullptr);
 #ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else
@@ -1019,6 +1052,7 @@ int main(int argc, char** argv) {
         Libraries();
         Reallocations();
         Glyphs();
+        ClassicKern();
         Synthesis();
     }
     AttachMetrics(library, dependency, patched);
