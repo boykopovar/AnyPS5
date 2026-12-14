@@ -3531,7 +3531,6 @@ void Driver::RegisterShader(const Shader* shader) {
     BindTitleThread();
     PerformanceContext timingContext(FrameTiming::Preparation());
     PerformanceTimer timing("Shader.Register");
-    ShaderPreparationTransaction transaction;
     CheckFailure();
     GuestMemory::CheckRange(shader, sizeof(Shader), 1);
     Shader fields;
@@ -3566,18 +3565,20 @@ void Driver::RegisterShader(const Shader* shader) {
         }
     }
     if (duplicate != nullptr) {
-        transaction.Hold();
+        ShaderPreparationTransaction reuse;
+        reuse.Hold();
         std::lock_guard lock(mutex);
         rethrowFailure();
         if (shaders != nullptr) {
             const auto found = shaders->find(snapshot.codeAddress);
-            if (found != shaders->end() && std::ranges::find(found->second, duplicate) != found->second.end()) {
+            if (found != shaders->end() && std::ranges::find(found->second, duplicate) != found->second.end() && !RegisteredPreparationFailed(*duplicate)) {
                 PublishRegisteredShader(shaders, duplicate);
-                transaction.Commit();
+                reuse.Commit();
                 return;
             }
         }
     }
+    ShaderPreparationTransaction transaction;
 
     std::shared_ptr<VulkanDevice> localDevice = device.Load();
     if (localDevice == nullptr) {
