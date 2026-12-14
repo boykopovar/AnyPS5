@@ -138,7 +138,7 @@ std::size_t NanTests(std::span<const std::uint32_t> words) {
         Require(count != 0u && count <= words.size() - offset, "f32 unused NaN payloads: malformed SPIR-V");
         const auto opcode = words[offset] & spv::OpCodeMask;
         if (opcode == spv::OpConstant && count == 4u && words[offset + 3u] == 0x7f800000u) infinities.insert(words[offset + 2u]);
-        if (opcode == spv::OpIsNan || (opcode == spv::OpUGreaterThan && infinities.contains(words[offset + 4u]))) ++tests;
+        if (opcode == spv::OpIsNan || (opcode == spv::OpFUnordNotEqual && words[offset + 3u] == words[offset + 4u]) || (opcode == spv::OpUGreaterThan && infinities.contains(words[offset + 4u]))) ++tests;
         offset += count;
     }
     return tests;
