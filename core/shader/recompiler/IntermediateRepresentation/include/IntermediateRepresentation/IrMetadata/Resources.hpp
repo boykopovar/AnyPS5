@@ -115,6 +115,7 @@ struct ImageResource {
     bool dimensionQueryOnly = true;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
+    bool cubeTexelOffsetsOnly = false;
     bool convertedSamples = false;
     bool remappedDepth1D = false;
     bool gathered = false;

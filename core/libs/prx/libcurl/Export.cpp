@@ -1,4 +1,5 @@
 #include "prx/libcurl/src/CurlHost.hpp"
+#include "prx/libcurl/src/CurlFormat.hpp"
 #include "prx/libcurl/src/CurlSockets.hpp"
 #include "prx/libcurl/include/InventoryExports.hpp"
 #include "prx/libcurl/include/Api.hpp"
@@ -1183,6 +1184,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
     std::uint64_t epoch = 0;
     try {
         copy = std::make_shared<EasyContext>(*source);
+        ForgetEasyMime(easy);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
@@ -1383,19 +1385,25 @@ int APS5_VABI curl_mfprintf_nid_postfix(std::FILE* whereto, const char* format, 
 }
 
 int APS5_VABI curl_mvsprintf_nid_postfix(char* buffer, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatUnbounded(buffer, format, args);
 }
 
 int APS5_VABI curl_msprintf_nid_postfix(char* buffer, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatUnbounded(buffer, format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 int APS5_VABI curl_mvsnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatBounded(buffer, maxlength, format, args);
 }
 
 int APS5_VABI curl_msnprintf_nid_postfix(char* buffer, size_t maxlength, const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    const int result = CurlFormat::FormatBounded(buffer, maxlength, format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 int APS5_VABI curl_mvprintf_nid_postfix(const char* format, VaList* args) {
@@ -1407,11 +1415,14 @@ int APS5_VABI curl_mprintf_nid_postfix(const char* format, ...) {
 }
 
 char* APS5_VABI curl_mvaprintf_nid_postfix(const char* format, VaList* args) {
-    NotImplemented_nid_no_patch(__func__);
+    return CurlFormat::FormatAllocated(format, args);
 }
 
 char* APS5_VABI curl_maprintf_nid_postfix(const char* format, ...) {
-    NotImplemented_nid_no_patch(__func__);
+    CURL_ARGS_START(format);
+    char* const result = CurlFormat::FormatAllocated(format, args);
+    CURL_ARGS_END();
+    return result;
 }
 
 std::int32_t APS5_VABI curl_share_cleanup_nid_postfix(CURLSH* share_handle) {
@@ -1581,6 +1592,7 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {
@@ -1645,6 +1657,7 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     }
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     std::uint64_t epoch = 0;
     try {
