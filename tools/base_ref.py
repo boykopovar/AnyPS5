@@ -1,6 +1,13 @@
 import subprocess
 
-CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
+CANDIDATES = (
+    "refs/remotes/upstream/main",
+    "refs/remotes/origin/main",
+    "refs/heads/main",
+    "refs/remotes/upstream/AnyKyty",
+    "refs/remotes/origin/AnyKyty",
+    "refs/heads/AnyKyty",
+)
 
 
 def resolve(repo, name=None):

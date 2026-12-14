@@ -75,6 +75,24 @@ class BaseRefTests(unittest.TestCase):
         base = base_ref.resolve(self.repo)
         self.assertEqual(self.git("rev-parse", base), current)
 
+    def test_anykyty_refs_are_used_when_main_refs_do_not_exist(self):
+        first = self.commit("first")
+        second = self.commit("second")
+        third = self.commit("third")
+        self.point("refs/heads/AnyKyty", first)
+        self.assertEqual(base_ref.resolve(self.repo), "refs/heads/AnyKyty")
+        self.point("refs/remotes/origin/AnyKyty", second)
+        self.assertEqual(base_ref.resolve(self.repo), "refs/remotes/origin/AnyKyty")
+        self.point("refs/remotes/upstream/AnyKyty", third)
+        self.assertEqual(base_ref.resolve(self.repo), "refs/remotes/upstream/AnyKyty")
+
+    def test_main_refs_prefer_anykyty_fallbacks(self):
+        kyty = self.commit("kyty")
+        main = self.commit("main")
+        self.point("refs/remotes/upstream/AnyKyty", kyty)
+        self.point("refs/heads/main", main)
+        self.assertEqual(base_ref.resolve(self.repo), "refs/heads/main")
+
     def test_an_explicit_base_is_returned_unchecked(self):
         self.commit("first")
         self.assertEqual(base_ref.resolve(self.repo, "release/1.0"), "release/1.0")
