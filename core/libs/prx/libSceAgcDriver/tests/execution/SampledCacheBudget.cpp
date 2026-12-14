@@ -60,6 +60,7 @@ constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t FormatBc5UNorm = 177;
 constexpr std::uint32_t TileR64KBX = 0x1b;
 constexpr std::uint32_t Type2D = 9;
+constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t SurfaceBytes = std::size_t{Side} * Side * 4u;
 constexpr std::size_t Surfaces = 12;
 constexpr std::size_t BlockBytes = SurfaceBytes * Surfaces;
@@ -394,15 +395,15 @@ private:
 
 class PartialSurface {
 public:
-    explicit PartialSurface(const Context& context, std::size_t bytes = SurfaceBytes) : context(context), span(bytes) {
+    explicit PartialSurface(const Context& context, std::size_t bytes = SurfaceBytes, bool registered = true) : context(context), span(bytes), registered(registered) {
         memory = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536));
         Require(memory != nullptr, "cannot reserve the partial surface");
-        GuestAllocations::Mutation().Add(memory, bytes, true, true, true);
+        if (registered) GuestAllocations::Mutation().Add(memory, bytes, true, true, true);
     }
 
     ~PartialSurface() {
         ClearCachedTextures(context.device);
-        GuestAllocations::Mutation().Remove(memory);
+        if (registered) GuestAllocations::Mutation().Remove(memory);
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(memory, span);
 #else
@@ -431,6 +432,7 @@ public:
 private:
     const Context& context;
     std::size_t span = 0;
+    bool registered = true;
     std::uint8_t* memory = nullptr;
 };
 
@@ -2213,6 +2215,32 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
     ClearCachedTextures(context.device);
 }
 
+void clampedSliceViewTests(Context context) {
+    PlaceholderImages placeholders(context);
+    context.placeholderImages = &placeholders;
+    TextureCache textures(context);
+    context.textureCache = &textures;
+    constexpr std::uint32_t side = 1024;
+    constexpr std::uint32_t layers = 256;
+    const auto sliceBytes = static_cast<std::size_t>(DescribeSurface(Resource(0x10000, side)).guestBytes);
+    PartialSurface surface(context, sliceBytes * layers, false);
+    surface.Commit(0, sliceBytes, 0x5a);
+    auto words = Descriptor(surface.Address(), side);
+    words[3] = (words[3] & 0x0fffffffu) | (Type2DArray << 28u);
+    words[4] = layers - 1u;
+    auto slice = DecodeTextureResource(words);
+    Require(DescribeSurface(slice).guestBytes >= (1ull << 30u), "the array fixture is smaller than the views that are read as their first slice");
+    slice.depthOrLastArray = 0;
+    auto source = CachedStorageSurface(context, slice);
+    source->MarkDirty();
+    const auto clamped = CachedSampledTexture(context, words);
+    Require(clamped->SharedStorageSource() == source, "an unregistered array view with one readable slice was not served by the pending image of that slice");
+    surface.Commit(sliceBytes, sliceBytes, 0x5a);
+    const auto grown = CachedSampledTexture(context, words);
+    Require(grown != clamped && !grown->ViewsStorageImage(), "an array view kept its one-slice view after a second slice became readable");
+    source->Flush();
+}
+
 int main(int argc, char** argv) {
     try {
         const bool memory = argc > 1 && std::string(argv[1]) == "memory";
@@ -2325,6 +2353,12 @@ int main(int argc, char** argv) {
             context.textureCache = &textures;
             if (!surfaceImportTests(context)) return VulkanTestSkipped;
             std::puts("sampled surface import tests passed");
+            return 0;
+        }
+        if (mode == "clamped-slice-view") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            clampedSliceViewTests(context);
+            std::puts("sampled clamped slice view tests passed");
             return 0;
         }
         if (mode == "stale-frame") {
