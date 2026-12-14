@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
@@ -11,14 +13,18 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -149,11 +155,38 @@ void AppendWrite(std::vector<std::uint32_t>& packet, std::uint64_t address, std:
     packet.insert(packet.end(), {0xc0000000u | (4u << 16u) | (WriteData << 8u), 5u << 8u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), static_cast<std::uint32_t>(value), static_cast<std::uint32_t>(value >> 32u)});
 }
 
-void Submit(std::vector<std::uint32_t>& packet) {
+void SubmitPacket(std::vector<std::uint32_t>& packet) {
     Packet submission{packet.data(), static_cast<std::uint32_t>(packet.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&submission) == 0, "split table call driver: the dispatch submission failed");
+}
+
+void Submit(std::vector<std::uint32_t>& packet) {
+    SubmitPacket(packet);
     AgcDriverWaitIdle_nid_postfix();
     packet.clear();
+}
+
+void SubmitBehindHeldCommitter(std::vector<std::uint32_t>& packet, std::uint64_t* table, std::uint64_t target) {
+    using AgcDriver::DriverDetail::DrawPipeline;
+    const auto released = std::make_shared<std::atomic<bool>>(false);
+    struct Release {
+        std::shared_ptr<std::atomic<bool>> flag;
+        ~Release() { flag->store(true, std::memory_order_release); }
+    } release{released};
+    const auto drainsBefore = DrawPipeline::DrainRequestsByOpcode(DispatchDirect);
+    const auto tableAddress = Address(table);
+    DrawPipeline::Queue0().Enqueue([released, table, target] {
+        while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        for (std::uint32_t entry = 2; entry < Lanes; entry += 3u) table[entry * 2u] = target;
+    }, {{tableAddress, tableAddress + Lanes * 16u}});
+    SubmitPacket(packet);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (DrawPipeline::DrainRequestsByOpcode(DispatchDirect) == drainsBefore && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    const bool drained = DrawPipeline::DrainRequestsByOpcode(DispatchDirect) != drainsBefore;
+    released->store(true, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    packet.clear();
+    Require(drained, "split table call driver: the split dispatch recorded without draining the draw pipeline queued ahead of it");
 }
 
 std::vector<std::vector<std::uint64_t>> TableStages(Mode mode, const std::array<std::uint64_t, 3>& targets, const std::array<std::uint64_t, 3>& shifted, std::uint8_t* block) {
@@ -236,9 +269,11 @@ int main(int argc, char** argv) {
     try {
         Mode mode = Mode::Loop;
         bool cpuRounds = false;
+        bool queued = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view argument(argv[index]);
             if (argument == "--cpu-rounds") cpuRounds = true;
+            else if (argument == "--queued") queued = true;
             else if (argument == "--wide-table") mode = Mode::Wide;
             else if (argument == "--straight-over") mode = Mode::StraightOver;
             else if (argument == "--straight-at") mode = Mode::StraightAt;
@@ -248,16 +283,28 @@ int main(int argc, char** argv) {
             else if (argument == "--targets-at") mode = Mode::TargetsAt;
             else if (argument == "--targets-over") mode = Mode::TargetsOver;
             else if (argument == "--written-before") mode = Mode::WrittenBefore;
-            else throw std::runtime_error("usage: [--cpu-rounds] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
+            else throw std::runtime_error("usage: [--cpu-rounds] [--queued] [--wide-table | --straight-over | --straight-at | --misaligned-callee | --long-callees | --table-sequence | --targets-at | --targets-over | --written-before]");
         }
         const bool loops = mode != Mode::StraightOver && mode != Mode::StraightAt;
         setenv("APS5_SPLIT_TABLE_CALLS", "1", 1);
         if (cpuRounds) setenv("APS5_SPLIT_CPU_ROUNDS", "1", 1);
+        if (queued) {
+            Require(mode == Mode::Loop, "split table call driver: --queued runs only the loop table");
+            setenv("APS5_PIPELINED_DRAWS", "1", 1);
+            for (const char* name : {"APS5_NO_PIPELINE_DISPATCH", "APS5_DRAW_DRAIN", "APS5_DRAIN_ALL", "APS5_LOCKED_DRAW_PREPARE"}) unsetenv(name);
+        }
         if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+        if (queued) {
+            Require(AgcDriver::DriverDetail::DrawPipeline::Depth() != 0, "split table call driver: the draw pipeline is off");
+            Require(!AgcDriver::Graphics::RuntimeSwitches::Set(AgcDriver::Graphics::RuntimeSwitch::NoPipelineDispatch), "split table call driver: pipelined dispatch is off");
+        }
         auto* block = NewBlock();
         const auto caller = LoopCaller(loops);
         std::memcpy(block + CallerOffset, caller.data(), caller.size() * sizeof(std::uint32_t));
         std::array<std::uint64_t, 3> targets{};
+        const std::array<std::uint32_t, 2> staleCode{0x4a020290u, 0xbe80200eu};
+        std::memcpy(block + CalleeOffset + Callees().size() * 0x100u, staleCode.data(), sizeof(staleCode));
+        const auto stale = Address(block + CalleeOffset + Callees().size() * 0x100u);
         for (std::size_t index = 0; index < Callees().size(); ++index) {
             const auto offset = CalleeOffset + index * 0x100u;
             std::memcpy(block + offset, Callees()[index].code.data(), Callees()[index].code.size() * sizeof(std::uint32_t));
@@ -292,7 +339,7 @@ int main(int argc, char** argv) {
             const auto& entries = stages[stage];
             Require(entries.size() * 16u <= BlockBytes, "split table call driver: the call table does not fit its block");
             std::vector<std::uint64_t> words(entries.size() * 2u, 0u);
-            for (std::size_t entry = 0; entry < entries.size(); ++entry) words[entry * 2u] = entries[entry];
+            for (std::size_t entry = 0; entry < entries.size(); ++entry) words[entry * 2u] = queued && entry % 3u == 2u ? stale : entries[entry];
             const auto tableDescriptor = BufferDescriptor(Address(table), static_cast<std::uint32_t>(entries.size() * 16u));
             const std::vector<std::uint32_t> cleared(Lanes * Groups, 0xdeadbeefu);
             if (stage == 0u) {
@@ -318,7 +365,8 @@ int main(int argc, char** argv) {
                 AppendWrite(packet, Address(table + (entries.size() - 1u) * 2u), targets[0]);
             }
             AppendDispatch(packet, Address(block + CallerOffset), userData);
-            Submit(packet);
+            if (queued) SubmitBehindHeldCommitter(packet, table, targets[2]);
+            else Submit(packet);
             AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(output, Lanes * Groups)));
             if (mode == Mode::WrittenBefore) {
                 AgcDriver::GuestMemory::Read(Address(writerOutput), std::as_writable_bytes(std::span(writerOutput, Lanes * Groups)));

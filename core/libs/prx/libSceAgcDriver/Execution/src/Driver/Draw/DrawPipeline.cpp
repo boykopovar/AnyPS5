@@ -72,6 +72,11 @@ struct ClearOnExit {
     ~ClearOnExit() { items.clear(); }
 };
 
+std::vector<std::vector<DrawPipeline::Range>>& spareWriteLists() {
+    struct Storage {};
+    return HostThreadLocal<std::vector<std::vector<DrawPipeline::Range>>, Storage>();
+}
+
 }
 
 namespace {
@@ -532,6 +537,8 @@ void DrawPipeline::enqueue(Item item) {
     struct ReclaimStorage {};
     auto& reclaim = HostThreadLocal<std::vector<Item>, ReclaimStorage>();
     const ClearOnExit<Item> clearReclaim{reclaim};
+    auto& spares = spareWriteLists();
+    spares.reserve(Depth());
     const auto lockStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::unique_lock lock(mutex);
     if (!retired.empty() && watchers == 0) {
@@ -556,12 +563,8 @@ void DrawPipeline::enqueue(Item item) {
         fullWaitNs += elapsedNs(start);
         rethrowFailure();
     }
-    depthSum += items.size();
-    ++enqueued;
-    heldReadRanges.Add(item.reads.size());
-    countWrites(item.writes, true);
-    items.push_back(std::move(item));
-    outstanding.fetch_add(1, std::memory_order_release);
+    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
+    if (profile || stats) reportIfDue(std::chrono::steady_clock::now());
     if (!thread.joinable()) {
         thread = Libc::StartHostThread([this] {
             GuestMemory::MarkProofThread();
@@ -569,13 +572,39 @@ void DrawPipeline::enqueue(Item item) {
         });
         runningCommitters.fetch_add(1, std::memory_order_acq_rel);
     }
-    if (committerWaiting) {
+    const auto counted = queuedWrites.size() + item.writes.size();
+    if (counted > queuedWrites.capacity()) queuedWrites.reserve(std::max(counted, queuedWrites.capacity() * 2));
+    depthSum += items.size();
+    items.push_back(std::move(item));
+    ++enqueued;
+    heldReadRanges.Add(items.back().reads.size());
+    countWrites(items.back().writes, true);
+    outstanding.fetch_add(1, std::memory_order_release);
+    const bool wakeCommitter = committerWaiting;
+    if (wakeCommitter) {
         ++wakes;
-        wake.notify_one();
+        committerWakes.fetch_add(1, std::memory_order_relaxed);
     }
-    static const bool stats = std::getenv("APS5_PIPELINE_STATS") != nullptr;
-    if (!profile && !stats) return;
-    reportIfDue(std::chrono::steady_clock::now());
+    lock.unlock();
+    if (wakeCommitter) wake.notify_one();
+    keepSpareWrites(reclaim, spares);
+}
+
+void DrawPipeline::keepSpareWrites(std::vector<Item>& reclaimed, std::vector<std::vector<Range>>& spares) noexcept {
+    for (auto& item : reclaimed) {
+        if (spares.size() >= Depth()) return;
+        if (item.writes.capacity() == 0) continue;
+        item.writes.clear();
+        spares.push_back(std::move(item.writes));
+    }
+}
+
+std::vector<DrawPipeline::Range> DrawPipeline::SpareWrites() {
+    auto& spares = spareWriteLists();
+    if (spares.empty()) return {};
+    auto writes = std::move(spares.back());
+    spares.pop_back();
+    return writes;
 }
 
 void DrawPipeline::reportIfDue(std::chrono::steady_clock::time_point now) {
@@ -680,6 +709,7 @@ void DrawPipeline::run() {
             if (!shutdown) Driver::Get().ReportFailure(fatal);
         }
         bool emptied = false;
+        bool wakeWaiters = false;
         {
             std::lock_guard lock(mutex);
             countWrites(items.front().writes, false);
@@ -694,11 +724,15 @@ void DrawPipeline::run() {
             if (failed) ++commitErrors;
             if (fatal != nullptr && failure == nullptr) failure = fatal;
             emptied = outstanding.fetch_sub(1, std::memory_order_acq_rel) == 1;
-            if ((producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty())) {
+            wakeWaiters = (producersWaiting != 0 && items.size() <= ResumeDepth()) || (drainersWaiting != 0 && items.empty());
+            if (wakeWaiters) {
                 producersWaiting = 0;
                 drainersWaiting = 0;
-                idle.notify_all();
             }
+        }
+        if (wakeWaiters) {
+            producerWakes.fetch_add(1, std::memory_order_relaxed);
+            idle.notify_all();
         }
         if (emptied && this == &Queue0()) Driver::Get().WakeDormantQueue0();
     }
@@ -748,6 +782,11 @@ void DrawPipeline::Drain(DrainReason reason, std::uint32_t opcode, const char* s
     rethrowFailure();
     lock.unlock();
     if (trace != nullptr) trace->Add(DrainScopes[index], site, start, std::chrono::steady_clock::now());
+}
+
+DrawPipeline::HandoffCounts DrawPipeline::Handoffs() {
+    auto& pipeline = Queue0();
+    return {pipeline.committerWakes.load(std::memory_order_relaxed), pipeline.producerWaits.load(std::memory_order_relaxed), pipeline.producerWakes.load(std::memory_order_relaxed)};
 }
 
 std::uint64_t DrawPipeline::DrainRequestsByOpcode(std::uint32_t opcode) {
@@ -936,6 +975,15 @@ bool DrawPipeline::Overlaps(std::uint64_t address, std::size_t bytes) {
         if (address < range.second && range.first < end) return true;
     }
     return false;
+}
+
+bool DrawPipeline::OverlapsExcept(CommitKind kind, std::uint64_t address, std::size_t bytes) {
+    const auto end = address + bytes;
+    if (DrawFinisher::Overlap() && DrawFinisher::Get().PendingOverlaps(address, end)) return true;
+    std::lock_guard lock(mutex);
+    return std::any_of(items.begin(), items.end(), [&](const Item& item) {
+        return item.kind != kind && std::any_of(item.writes.begin(), item.writes.end(), [&](const Range& range) { return address < range.second && range.first < end; });
+    });
 }
 
 }

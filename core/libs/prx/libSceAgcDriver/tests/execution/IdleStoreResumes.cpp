@@ -129,7 +129,7 @@ int main() {
             while (!done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             return done();
         };
-        const auto dormant = [] { return AgcDriver::DriverDetail::queue0Dormant.load(std::memory_order_relaxed); };
+        const auto dormant = [] { return AgcDriver::DriverDetail::queue0Dormant.load(std::memory_order_relaxed) && AgcDriver::DriverDetail::DrawPipeline::Queue0().Outstanding() == 0; };
         const auto pending = [] { return AgcDriver::Graphics::StorageTexture::AnyPending(); };
 
         std::vector<std::vector<std::uint32_t>> stores;
