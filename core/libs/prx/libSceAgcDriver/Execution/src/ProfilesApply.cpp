@@ -67,7 +67,7 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     for (const auto& setting : resolution.settings) {
         if (setting.environment) continue;
         if (strategyVariable(setting.name)) published->emplace(setting.name, setting.value);
-        if (const auto runtime = Graphics::RuntimeSwitches::Find(setting.name)) Graphics::RuntimeSwitches::Assign(*runtime, true);
+        if (const auto runtime = Graphics::RuntimeSwitches::Find(setting.name)) Graphics::RuntimeSwitches::AssignFromProfile(*runtime);
     }
     PublishedProfileSettings().store(published.release(), std::memory_order_release);
     const auto text = FormatProfileReport(resolution);
