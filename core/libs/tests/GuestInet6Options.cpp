@@ -97,15 +97,57 @@ static void CheckValueCopies(int only) {
     }
 }
 
+static void CheckOptionWrites(int only) {
+    const auto selected = [only](int number) { return only == 0 || only == number; };
+    const std::size_t page = PageBytes();
+    std::uint8_t* const frozen = AllocatePages(page * 2);
+    ProtectPages(frozen + page, page, true);
+    std::uint8_t* const guarded = AllocatePages(page * 2);
+    ProtectPages(guarded, page, false);
+    std::uint8_t good[32] = {};
+    void* data = nullptr;
+
+    if (selected(12)) Require(Faults([&] { inet6_opt_init_nid_postfix(frozen + page, 8); }));
+    if (selected(13)) Require(inet6_opt_init_nid_postfix(nullptr, 0) == 2 && inet6_opt_init_nid_postfix(nullptr, 5) == 2);
+    if (selected(14)) Require(Faults([&] { inet6_opt_append_nid_postfix(frozen + page, 16, 0, 5, 4, 4, &data); }));
+    if (selected(15)) Require(Faults([&] { inet6_opt_append_nid_postfix(good, 32, 0, 5, 4, 4, nullptr); }));
+    if (selected(16)) Require(Faults([&] { inet6_opt_append_nid_postfix(good, 32, 0, 5, 4, 4, reinterpret_cast<void**>(frozen + page)); }));
+    if (selected(17)) Require(Faults([&] { inet6_opt_append_nid_postfix(frozen + page - 1, 16, 0, 5, 4, 4, &data); }));
+    if (selected(18)) Require(inet6_opt_append_nid_postfix(nullptr, 0, 0, 5, 4, 4, nullptr) == 8);
+    if (selected(19)) Require(Faults([&] { inet6_opt_finish_nid_postfix(frozen + page, 8, 3); }));
+    if (selected(20)) Require(Faults([&] { inet6_opt_finish_nid_postfix(frozen + page - 4, 8, 3); }));
+    if (selected(21)) Require(Faults([&] { inet6_opt_finish_nid_postfix(guarded + page, 8, -3); }));
+    if (selected(22)) Require(inet6_opt_finish_nid_postfix(nullptr, 0, 3) == 8 && inet6_opt_finish_nid_postfix(nullptr, 0, 0) == 0);
+    if (selected(24)) {
+        std::uint8_t storage[64];
+        std::memset(storage, 0xEE, sizeof(storage));
+        void* appended = nullptr;
+        Require(inet6_opt_append_nid_postfix(storage + 32, 32, -11, 5, 8, 8, &appended) == 8);
+        Require(storage[20] == 0xEE && storage[21] == 1 && storage[22] == 7 && storage[23] == 0 && storage[29] == 0);
+        Require(storage[30] == 5 && storage[31] == 8 && appended == &storage[32] && storage[32] == 0xEE);
+    }
+    if (selected(23)) {
+        std::uint8_t ext[16];
+        std::memset(ext, 0xEE, sizeof(ext));
+        int offset = inet6_opt_init_nid_postfix(ext, sizeof(ext));
+        Require(offset == 2 && ext[1] == 1);
+        offset = inet6_opt_append_nid_postfix(ext, sizeof(ext), offset, 5, 4, 4, &data);
+        Require(offset == 8 && data == &ext[4] && ext[2] == 5 && ext[3] == 4);
+        offset = inet6_opt_finish_nid_postfix(ext, sizeof(ext), offset + 4);
+        Require(offset == 16 && ext[12] == 1 && ext[13] == 2 && ext[14] == 0 && ext[15] == 0);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         char* end = nullptr;
         const long selector = std::strtol(argv[1], &end, 10);
-        if (end == argv[1] || *end != 0 || selector < 0 || selector > 11) {
-            std::fprintf(stderr, "inet6 options: the case selector must be 0 to 11\n");
+        if (end == argv[1] || *end != 0 || selector < 0 || selector > 24) {
+            std::fprintf(stderr, "inet6 options: the case selector must be 0 to 24\n");
             return 2;
         }
         CheckValueCopies(static_cast<int>(selector));
+        CheckOptionWrites(static_cast<int>(selector));
         return 0;
     }
     Require(inet6_option_space_nid_postfix(0) == 24);
@@ -210,5 +252,6 @@ int main(int argc, char** argv) {
     Require(inet6_opt_get_val_nid_postfix(data, 0, out, 2) == 2);
     Require(out[0] == 0xaa && out[1] == 0xbb);
     CheckValueCopies(0);
+    CheckOptionWrites(0);
     return 0;
 }

@@ -164,7 +164,6 @@ int APS5_VABI _ZNKSt9money_putIcSt19ostreambuf_iteratorIcSt11char_traitsIcEEE8_P
     return 0;
 }
 
-
 int APS5_VABI _ZNKSt9money_putIwSt19ostreambuf_iteratorIwSt11char_traitsIwEEE6do_putES3_bRSt8ios_basewRKSbIwS2_SaIwEE_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -203,18 +202,6 @@ APS5_EXPORT("9HILqEoh24E", sceLibcInternalPending4_109_nid_no_patch);
     FilesystemErrorTwoPaths_nid_no_patch(message, path1, path2, code);
 }
 APS5_EXPORT("Wut42WAe7Rw", sceLibcInternalPending4_123_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_130_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("mU88GYCirhI", sceLibcInternalPending4_130_nid_no_patch);
-
-int APS5_VABI sceLibcInternalPending4_140_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("BuxsERsopss", sceLibcInternalPending4_140_nid_no_patch);
 
 }
 
@@ -485,7 +472,6 @@ unsigned int APS5_VABI GuestAlarm_nid_no_patch(unsigned int seconds);
 unsigned int APS5_VABI alarm_nid_postfix(unsigned int seconds) {
     return GuestAlarm_nid_no_patch(seconds);
 }
-
 
 int APS5_VABI _Atqexit_nid_postfix(void (APS5_VABI *func)()) {
     if (func == nullptr)
