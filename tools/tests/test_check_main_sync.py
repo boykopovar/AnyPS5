@@ -599,6 +599,41 @@ class ResolveBaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, ", ".join(map(re.escape, check_main_sync.BASES))):
                 check_main_sync.resolve_base(Path("."), None)
 
+    def test_anykyty_fallback_resolves_without_main(self):
+        git, _ = self.fake_git({"refs/remotes/origin/AnyKyty"})
+        with unittest.mock.patch.object(check_main_sync, "git", git):
+            self.assertEqual(check_main_sync.resolve_base(Path("."), None), "refs/remotes/origin/AnyKyty")
+
+    def test_remote_head_symref_is_preferred(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            Repo(repo)
+            subprocess.run(["git", "-C", str(repo), "branch", "-m", "AnyKyty"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/AnyKyty", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/AnyKyty"], check=True)
+            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/origin/AnyKyty")
+
+    def test_fetch_without_base_works_on_anykyty_only_remote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "upstream"
+            remote.mkdir()
+            upstream_repo = Repo(remote)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "AnyKyty"], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
+            (remote / "new.txt").write_text("update\n", encoding="utf-8")
+            upstream_repo.commit("upstream update")
+            subprocess.run(["git", "-C", str(clone), "remote", "rename", "origin", "upstream"], check=True)
+            result = subprocess.run(
+                [sys.executable, str(TOOL), "--repo", str(clone), "--fetch", "--strict"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/AnyKyty", result.stdout)
+
 
 class GitVersionTests(unittest.TestCase):
     @staticmethod

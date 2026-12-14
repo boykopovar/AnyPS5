@@ -10,6 +10,7 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
+EXTRA_BASES = ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty")
 PATHSPEC_CHUNK = 200
 PATHSPEC_CHARS = 24000
 
@@ -49,11 +50,27 @@ def names(repo, *args):
     return [name for name in git(repo, *args).stdout.split("\0") if name]
 
 
+def remote_default_base(repo):
+    for head in ("refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD"):
+        sym = git(repo, "symbolic-ref", "--quiet", head, check=False)
+        if sym.returncode == 0:
+            target = getattr(sym, "stdout", "").strip()
+            if target:
+                return target
+    return None
+
+
 def resolve_base(repo, name):
-    for candidate in (name,) if name else BASES:
+    if name:
+        candidates = (name,)
+    else:
+        head_target = remote_default_base(repo)
+        all_defaults = (*BASES, *EXTRA_BASES)
+        candidates = (head_target, *(c for c in all_defaults if c != head_target)) if head_target else all_defaults
+    for candidate in candidates:
         if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
-    raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
+    raise RuntimeError(f"no base ref found ({name or ', '.join((*BASES, *EXTRA_BASES))}); fetch the upstream remote first")
 
 
 def git_version(repo):
@@ -134,7 +151,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="report whether a branch is in step with the upstream main before you push or test")
-    parser.add_argument("--base", help="the main ref to compare against (default: upstream/main, then origin/main, then main)")
+    parser.add_argument("--base", help="the base ref to compare against (default: remote HEAD, or main / AnyKyty)")
     parser.add_argument("--head", default="HEAD", help="the branch or commit to check (default: HEAD)")
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     parser.add_argument("--fetch", action="store_true", help="fetch the base's remote first")
@@ -155,13 +172,28 @@ def main(argv=None):
                 fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
-                for candidate in BASES:
+                target = remote_default_base(args.repo)
+                fetched = False
+                last_error = None
+                if target and target.startswith("refs/remotes/"):
+                    remote, _, _ = target.removeprefix("refs/remotes/").partition("/")
+                    if remote in remotes:
+                        fetch(target)
+                        fetched = True
+                for candidate in () if fetched else (*BASES, *EXTRA_BASES):
                     if not candidate.startswith("refs/remotes/"):
                         continue
                     remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
                     if branch and remote in remotes:
-                        fetch(candidate)
-                        break
+                        result = git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--",
+                                     remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}", check=False)
+                        if result.returncode == 0:
+                            fetched = True
+                            break
+                        if last_error is None:
+                            last_error = f"git fetch --quiet failed: {result.stderr.strip()}"
+                if not fetched and last_error is not None:
+                    raise RuntimeError(last_error)
         base = resolve_base(args.repo, args.base)
         data = report(args.repo, base, args.head)
     except (RuntimeError, OSError) as error:
