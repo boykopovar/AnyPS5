@@ -492,7 +492,7 @@ int main(int argc, char** argv) {
     const std::string_view writer = concurrentSave ? argv[2] : "";
     if (concurrentSave) Check(writer == "first" || writer == "second", "expected first or second cache writer");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "unloadable-data" || mode == "read-shared-delete" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-sweep-retry" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifndef _WIN32
-    if (mode == "read-retry" || mode.starts_with("mapped")) return 77;
+    if (mode == "read-retry" || mode == "read-shared-delete" || mode.starts_with("mapped")) return 77;
 #endif
     const auto root = concurrentSave ? std::filesystem::current_path() / "cache" :
         std::filesystem::temp_directory_path() / ("aps5-cache-allocation-" + std::to_string(std::random_device{}()));
@@ -626,17 +626,43 @@ int main(int argc, char** argv) {
         return 0;
     }
     auto cache = std::make_unique<PipelineCache>(context, properties);
+    using SaveOutcome = AgcDriver::Graphics::PipelineCacheSaveOutcome;
     cache->SaveNow();
     const auto file = SavedCacheFile(root);
     Check(!file.empty(), "initial save created no cache file");
+#ifdef _WIN32
+    if (mode == "read-shared-delete") {
+        constexpr auto marker = std::byte{0x5a};
+        Mark(cache->Handle(), 48, marker);
+        Check(cache->Publish() == SaveOutcome::Saved, "could not write the marked cache");
+        const auto writer = CreateFileW(file.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(writer != INVALID_HANDLE_VALUE, "could not acquire a replacement handle");
+        struct Close { HANDLE handle; ~Close() { CloseHandle(handle); } } close{writer};
+        PipelineCache reader(context, properties, true, true);
+        std::lock_guard lock(mutex);
+        Check(caches.at(reader.Handle()).at(48) == marker, "the cache reader excluded a handle with delete access");
+        return 0;
+    }
+#endif
     if (mode == "first-save") {
         Grow(cache->Handle());
         const auto before = creations.load();
         cache->SaveNow();
         Check(Read(file).size() == 24 + 128, "the save after the first one did not write the grown cache");
         Check(creations == before, "a cache read back and merged the file its own first save wrote");
+        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         cache.reset();
         Check(caches.empty(), "the first-save test leaked Vulkan objects");
+        const auto kept = Read(file);
+        {
+            PipelineCache shrunk(context, properties);
+            Grow(shrunk.Handle(), 64);
+            Check(shrunk.Publish() == SaveOutcome::Failed, "publishing a cache smaller than the file it loaded was not reported failed");
+            Check(Read(file) == kept, "publishing a smaller cache replaced the file it loaded");
+        }
+        Check(Read(file) == kept, "a published cache saved again at teardown");
+        Check(caches.empty(), "the minimum-size publication test leaked Vulkan objects");
         std::puts("first-save: the save after a cache's first one in a new folder wrote the file without reading it back");
         return 0;
     }
@@ -663,6 +689,29 @@ int main(int argc, char** argv) {
             Check(saved[24 + 48] == static_cast<char>(0xa1), "a save after an external merge lost the cache's own entry");
             Check(creations == before + 1, "a cache that lacks another writer's entries saved over the file without merging it");
         }
+        Mark(cache->Handle(), 56, std::byte{0xc1});
+        before = creations.load();
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
+        const auto combined = Read(file);
+        Check(combined.size() == 24 + 160 &&
+              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1) && combined[24 + 56] == static_cast<char>(0xc1),
+              "equal-sized cache publication dropped one writer's entry");
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
+#ifdef _WIN32
+        {
+            _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+            PipelineCache writer(context, properties);
+            const auto payloadBytes = std::size_t{64} << 20u;
+            Grow(writer.Handle(), payloadBytes);
+            writer.SaveNow();
+            Check(std::filesystem::file_size(file) == 24 + payloadBytes, "the large external cache was not written");
+        }
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "17592186044415");
+        before = creations.load();
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Failed, "publication exceeded the external cache read reserve");
+        Check(creations == before, "publication built a merge cache before checking the external file's memory reserve");
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+#endif
         cache.reset();
         Check(caches.empty(), "the external-merge test leaked Vulkan objects");
         std::puts("external-merge: a cache kept merging the file after another writer changed it, also after settling without a write");

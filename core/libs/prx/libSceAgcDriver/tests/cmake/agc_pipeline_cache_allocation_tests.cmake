@@ -49,7 +49,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off agc_pipeline_cache_unloadable_data PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
-        set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
+        add_test(NAME agc_pipeline_cache_read_shared_delete COMMAND agc_pipeline_cache_allocation_tests read-shared-delete)
+        set_tests_properties(agc_pipeline_cache_read_retry agc_pipeline_cache_read_shared_delete PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}" ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         foreach(mode mapped mapped-low-memory mapped-sweep-retry mapped-default mapped-no-slot mapped-no-protection mapped-no-helper mapped-working-set mapped-stress mapped-starved)
             string(REPLACE "-" "_" name ${mode})
