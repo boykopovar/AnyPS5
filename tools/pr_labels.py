@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,6 +51,25 @@ def gh(*args, attempts=3, delay=0.5):
 
 def repository():
     return os.environ.get("GITHUB_REPOSITORY") or gh("repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner").strip()
+
+
+def default_base_branch():
+    for var in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME"):
+        value = os.environ.get(var, "").strip()
+        if value:
+            return value.removeprefix("refs/heads/")
+    for remote in ("upstream", "origin"):
+        result = subprocess.run(
+            ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        prefix = f"refs/remotes/{remote}/"
+        if result.returncode == 0 and result.stdout.strip().startswith(prefix):
+            return result.stdout.strip().removeprefix(prefix)
+    for ref in ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty"):
+        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^0"], capture_output=True).returncode == 0:
+            return "AnyKyty"
+    return "main"
 
 
 def strip_comments(body):
@@ -196,6 +216,7 @@ def main(argv=None):
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--pr", type=int, help="label one pull request")
     which.add_argument("--all", action="store_true", help="label every open pull request")
+    parser.add_argument("--base", help="base branch for --all (default: env or remote HEAD / AnyKyty / main)")
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
     parser.add_argument("--json", action="store_true", help="emit a dry-run plan as JSON")
     args = parser.parse_args(argv)
@@ -208,7 +229,8 @@ def main(argv=None):
         if args.pr is not None:
             prs = [pull(json.loads(gh("api", f"repos/{repo}/pulls/{args.pr}")))]
         else:
-            prs = [pull(data) for data in decode_pages(gh("api", "--paginate", f"repos/{repo}/pulls?state=open&base=main&per_page=100"))]
+            base = urllib.parse.quote((args.base or default_base_branch()).strip(), safe="")
+            prs = [pull(data) for data in decode_pages(gh("api", "--paginate", f"repos/{repo}/pulls?state=open&base={base}&per_page=100"))]
     except subprocess.CalledProcessError as error:
         parser.error((error.stderr or str(error)).strip())
     except (ValueError, RecursionError) as error:
