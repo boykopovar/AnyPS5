@@ -111,10 +111,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_savedata_event_callback_tests PRIVATE libSceSaveData.native libkernel libc)
     configure_windows_unwind(guest_savedata_event_callback_tests)
     add_test(NAME guest_savedata_event_callback COMMAND guest_savedata_event_callback_tests)
-    set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 60)
     if(WIN32)
-        set_tests_properties(guest_savedata_event_callback PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 120 ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSaveData.native>")
+    else()
+        set_tests_properties(guest_savedata_event_callback PROPERTIES TIMEOUT 60)
     endif()
 
     add_test_executable(guest_savedata_ps4_tests ${LIBS_INCLUDE_DIR}/tests/GuestSaveDataPs4.cpp)

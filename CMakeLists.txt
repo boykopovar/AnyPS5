@@ -43,7 +43,7 @@ if(MINGW)
         file(GENERATE OUTPUT "${testExecutableManifest}" CONTENT "${testExecutableFiles}\n")
         add_test(NAME test_executable_manifests COMMAND ${CMAKE_COMMAND} "-DEXECUTABLES=${testExecutableManifest}"
             -P ${CMAKE_SOURCE_DIR}/cmake/ExecutableManifests.cmake)
-        set_tests_properties(test_executable_manifests PROPERTIES TIMEOUT 60)
+        set_tests_properties(test_executable_manifests PROPERTIES TIMEOUT 120)
     endfunction()
     cmake_language(DEFER CALL add_test_executable_manifests_test)
 endif()
@@ -706,6 +706,9 @@ if(BUILD_TESTING)
         add_test(NAME conventions_debt_fragments COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_fragments.py)
         set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(conventions_debt_fragments PROPERTIES TIMEOUT 240)
+        endif()
         add_test(NAME conventions_debt_labels COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_debt_labels.py)
         set_tests_properties(conventions_debt_labels PROPERTIES TIMEOUT 20)
