@@ -140,7 +140,7 @@ void XmlTerminate(XmlHandle* self) {
     const auto* impl = static_cast<const XmlInitParameter*>(localSelf.impl);
     XmlEngineRelease();
     if (g_xmlActiveInitializers > 0) --g_xmlActiveInitializers;
-    if (g_xmlAllocatorWrapper != nullptr) {
+    if (g_xmlAllocatorWrapper != nullptr && g_xmlAllocatorWrapper->reserved == localSelf.impl) {
         XmlDeallocate(impl->allocator, g_xmlAllocatorWrapper, impl->userData);
         g_xmlAllocatorWrapper = nullptr;
     }
@@ -234,7 +234,7 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
         XmlTerminate(self);
         return XmlErrorNoMemory;
     }
-    *wrapper = {nullptr, localParam.allocator};
+    *wrapper = {impl, localParam.allocator};
     g_xmlAllocatorWrapper = wrapper;
     g_xmlEngineAllocator = localParam.allocator;
     g_xmlEngineUserData = localParam.userData;

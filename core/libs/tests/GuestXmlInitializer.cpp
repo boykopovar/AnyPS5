@@ -148,16 +148,12 @@ void TestInitializer() {
     }
 }
 
-struct SharedBlocks {
-    std::vector<void*> blocks;
-    std::string log;
-};
-
 struct NamedAllocator {
     XmlMemAllocator base;
     char name;
     void* userData;
-    SharedBlocks* shared;
+    std::vector<void*> blocks;
+    std::string log;
     std::size_t failAt = 0;
     std::size_t allocations = 0;
 };
@@ -166,11 +162,11 @@ void* APS5_VABI NamedAllocate(XmlMemAllocator* self, std::size_t size, void* use
     auto* allocator = reinterpret_cast<NamedAllocator*>(self);
     Require(userData == allocator->userData, "allocate receives this allocator's user data");
     ++allocator->allocations;
-    allocator->shared->log += std::string(1, allocator->name) + "a" + std::to_string(size) + " ";
+    allocator->log += std::string(1, allocator->name) + "a" + std::to_string(size) + " ";
     if (allocator->allocations == allocator->failAt) return nullptr;
     void* block = std::malloc(size);
     std::memset(block, 0xcd, size);
-    allocator->shared->blocks.push_back(block);
+    allocator->blocks.push_back(block);
     return block;
 }
 
@@ -178,19 +174,18 @@ void APS5_VABI NamedDeallocate(XmlMemAllocator* self, void* pointer, void* userD
     auto* allocator = reinterpret_cast<NamedAllocator*>(self);
     Require(userData == allocator->userData, "deallocate receives this allocator's user data");
     std::size_t index = 0;
-    while (index < allocator->shared->blocks.size() && allocator->shared->blocks[index] != pointer) ++index;
-    Require(index < allocator->shared->blocks.size(), "deallocate receives a live block");
-    allocator->shared->log += std::string(1, allocator->name) + "f" + std::to_string(index) + " ";
+    while (index < allocator->blocks.size() && allocator->blocks[index] != pointer) ++index;
+    Require(index < allocator->blocks.size(), "deallocate receives a block it allocated");
+    allocator->log += std::string(1, allocator->name) + "f" + std::to_string(index) + " ";
     std::free(pointer);
-    allocator->shared->blocks[index] = nullptr;
+    allocator->blocks[index] = nullptr;
 }
 
 const XmlMemAllocatorVtable g_namedVtable{TestDestroy, TestDestroy, NamedAllocate, NamedDeallocate};
 
 void TestTwoAllocators() {
-    SharedBlocks shared;
-    NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234), &shared};
-    NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678), &shared};
+    NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234)};
+    NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678)};
     const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
     const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
     XmlHandle a{nullptr};
@@ -208,24 +203,82 @@ void TestTwoAllocators() {
     const Pair steps[] = {
         {"A third allocation fails", &a, &firstParameter, true, 3, static_cast<int>(0x80851000), true, "Aa32 Aa16 Aa200 "},
         {"B initializes without an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 "},
-        {"A frees B's wrapper with its own allocator", &a, &firstParameter, false, 0, 0, false, "Af3 Af0 "},
-        {"B frees only its own block", &b, &secondParameter, false, 0, 0, false, "Bf2 "},
+        {"A frees only its own block", &a, &firstParameter, false, 0, 0, false, "Af0 "},
+        {"B frees its own wrapper and block", &b, &secondParameter, false, 0, 0, false, "Bf1 Bf0 "},
         {"B initializes with an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 Ba200 "},
-        {"B terminates", &b, &secondParameter, false, 0, 0, false, "Bf6 Bf5 Bf4 "},
+        {"B terminates", &b, &secondParameter, false, 0, 0, false, "Bf4 Bf3 Bf2 "},
     };
     for (const Pair& step : steps) {
-        shared.log.clear();
+        first.log.clear();
+        second.log.clear();
         auto* allocator = step.parameter == &firstParameter ? &first : &second;
+        auto* other = step.parameter == &firstParameter ? &second : &first;
         allocator->failAt = step.failAt == 0 ? 0 : allocator->allocations + step.failAt;
         const int result = step.initialize ? Initialize(step.self, step.parameter) : Terminate(step.self, step.parameter);
         const bool selfSet = step.self->impl != nullptr;
-        if (result != step.result || selfSet != step.selfSet || shared.log != step.log) {
-            std::fprintf(stderr, "%s: result %#x set %d log '%s'\n", step.label, static_cast<unsigned>(result), selfSet ? 1 : 0, shared.log.c_str());
+        if (result != step.result || selfSet != step.selfSet || allocator->log != step.log || !other->log.empty()) {
+            std::fprintf(stderr, "%s: result %#x set %d log '%s' other '%s'\n", step.label, static_cast<unsigned>(result), selfSet ? 1 : 0, allocator->log.c_str(), other->log.c_str());
             Require(false, step.label);
         }
     }
-    for (void* block : shared.blocks) {
+    for (void* block : first.blocks) {
         if (block != nullptr) std::free(block);
+    }
+    for (void* block : second.blocks) {
+        if (block != nullptr) std::free(block);
+    }
+}
+
+void TestWrapperOwnership() {
+    {
+        NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234)};
+        NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678)};
+        const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
+        const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
+        XmlHandle a{nullptr};
+        XmlHandle b{nullptr};
+        first.failAt = 3;
+        Require(Initialize(&a, &firstParameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "the failed handle stays set");
+        Require(first.log == "Aa32 Aa16 Aa200 ", "the failed handle allocated its wrapper");
+        second.log.clear();
+        Require(Initialize(&b, &secondParameter) == 0 && b.impl != nullptr, "the second initializer succeeds");
+        Require(second.log == "Ba32 Ba16 ", "the second initializer installs its own wrapper");
+        first.log.clear();
+        second.log.clear();
+        Require(Terminate(&a, &firstParameter) == 0 && a.impl == nullptr, "the failed handle terminates");
+        Require(first.log == "Af0 ", "the failed handle frees only its own block");
+        Require(second.log.empty(), "the other initializer's allocator is untouched");
+        Require(second.blocks.size() == 2 && second.blocks[1] != nullptr, "the other initializer keeps its wrapper");
+        second.log.clear();
+        Require(Terminate(&b, &secondParameter) == 0 && b.impl == nullptr, "the second initializer terminates");
+        Require(second.log == "Bf1 Bf0 ", "the second initializer frees its own wrapper and block");
+        for (void* block : first.blocks) {
+            if (block != nullptr) std::free(block);
+        }
+        for (void* block : second.blocks) {
+            if (block != nullptr) std::free(block);
+        }
+    }
+    {
+        NamedAllocator first{{&g_namedVtable}, 'A', reinterpret_cast<void*>(0x1234)};
+        NamedAllocator second{{&g_namedVtable}, 'B', reinterpret_cast<void*>(0x5678)};
+        const XmlInitParameter firstParameter{&first.base, first.userData, {0x10000, 0x7777}};
+        const XmlInitParameter secondParameter{&second.base, second.userData, {0x10000, 0x7777}};
+        XmlHandle a{nullptr};
+        XmlHandle b{nullptr};
+        first.failAt = 3;
+        Require(Initialize(&a, &firstParameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "the failed handle stays set");
+        Require(first.log == "Aa32 Aa16 Aa200 ", "the failed handle allocated its wrapper");
+        first.log.clear();
+        second.failAt = 2;
+        Require(Initialize(&b, &secondParameter) == static_cast<int>(0x80850001) && b.impl == nullptr, "the second initializer fails at its wrapper");
+        Require(second.log == "Ba32 Ba16 Bf0 ", "the second initializer frees only its own block");
+        Require(first.log.empty(), "the failed handle's allocator is untouched");
+        Require(first.blocks.size() == 2 && first.blocks[1] != nullptr, "the failed handle keeps the wrapper it allocated");
+        Require(second.blocks.size() == 1 && second.blocks[0] == nullptr, "the second initializer left no live block");
+        for (void* block : first.blocks) {
+            if (block != nullptr) std::free(block);
+        }
     }
 }
 
@@ -464,6 +517,7 @@ void TestSaxSplitUtf8Bom() {
 }
 
 int main() {
+    TestWrapperOwnership();
     TestMemAllocatorBase();
     TestInitializerNullValidation();
     TestSimpleDataConstructors();
