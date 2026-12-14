@@ -182,7 +182,7 @@ class LinksProductLibraryTests(unittest.TestCase):
 class HostOnlyTestTargetsTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
+        self.root = Path(self.directory.name).resolve()
 
     def tearDown(self):
         self.directory.cleanup()
@@ -206,9 +206,12 @@ class HostOnlyTestTargetsTests(unittest.TestCase):
     def test_only_a_core_libs_test_executable_qualifies(self):
         targets = [self.target("good"),
                    self.target("library", kind="STATIC_LIBRARY"),
-                   self.target("outside", source_dir="tools/x", sources=("tools/x/t.cpp",)),
+                   self.target("outside", source_dir="tools/x"),
                    self.target("no_test_source", sources=("core/libs/prx/libX/src/a.cpp",))]
         self.assertEqual(self.select(targets), ["good"])
+
+    def test_the_fixture_root_is_already_resolved(self):
+        self.assertEqual(self.root, self.root.resolve())
 
     def test_a_generated_source_is_not_a_test_source(self):
         target = self.target("generated", sources=())
