@@ -2248,7 +2248,7 @@ double APS5_VABI expm1_nid_postfix(double x) {
     return result;
 }
 static float Expm1f(float x) {
-    const float one = 1.0f, tiny = 1.0e-30f, o_threshold = static_cast<float>(8.8721679688e+01);
+    const float one = 1.0f, tiny = 1.0e-30f;
     const float ln2_hi = static_cast<float>(6.9313812256e-01), ln2_lo = static_cast<float>(9.0580006145e-06), invln2 = static_cast<float>(1.4426950216e+00);
     const float Q1 = static_cast<float>(-3.3333212137e-2), Q2 = static_cast<float>(1.5807170421e-3);
     static volatile float huge = 1.0e+30f;
@@ -2261,7 +2261,10 @@ static float Expm1f(float x) {
         if (hx >= 0x42b17218) {
             if (hx > 0x7f800000) return x + x;
             if (hx == 0x7f800000) return xsb == 0 ? x : -1.0f;
-            if (x > o_threshold) return huge * huge;
+            if (xsb == 0) {
+                _Feraise_nid_postfix(0x08);
+                return std::numeric_limits<float>::infinity();
+            }
         }
         if (xsb != 0) {
             if (x + tiny < 0.0f) return tiny - one;
@@ -2319,11 +2322,7 @@ static float Expm1f(float x) {
 }
 
 float APS5_VABI expm1f_nid_postfix(float x) {
-    const float result = Expm1f(x);
-    if (std::isinf(result) && std::isfinite(x)) {
-        errno = ERANGE;
-    }
-    return result;
+    return Expm1f(x);
 }
 /* Adapted from FreeBSD release/11.4.0 lib/msun/src/s_erf.c: https://github.com/freebsd/freebsd-src/blob/release/11.4.0/lib/msun/src/s_erf.c */
 /*
@@ -3985,7 +3984,7 @@ float APS5_VABI sinhf_nid_postfix(float x) {
         const float w = SinhfExp(0.5f * absolute);
         return half * w * w;
     }
-    errno = ERANGE;
+    _Feraise_nid_postfix(0x08);
     return x * 1.0e37f;
 }
 
