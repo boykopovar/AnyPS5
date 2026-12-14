@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -96,12 +97,16 @@ TMethod Virtual(Streambuf* buffer, TMethod StreambufVtable::*slot) {
     return method;
 }
 
-BasicIos* IosOf(void* stream) {
-    if (stream == nullptr) Inaccessible("libc++ ostream: null object");
-    const auto* vtable = Read(static_cast<const std::byte* const*>(stream));
+void* AdjustVirtualBase(void* object) {
+    if (object == nullptr) Inaccessible("libc++ ostream: null object");
+    const auto* vtable = Read(static_cast<const std::byte* const*>(object));
     if (vtable == nullptr) Inaccessible("libc++ ostream: null vtable");
     const auto offset = Read(reinterpret_cast<const std::ptrdiff_t*>(vtable + VirtualBaseOffsetSlot));
-    return reinterpret_cast<BasicIos*>(static_cast<std::byte*>(stream) + offset);
+    return static_cast<std::byte*>(object) + offset;
+}
+
+BasicIos* IosOf(void* stream) {
+    return static_cast<BasicIos*>(AdjustVirtualBase(stream));
 }
 
 Streambuf* BufferOf(BasicIos* ios) {
@@ -124,6 +129,7 @@ Streambuf* BufferOf(BasicIos* ios) {
 }
 
 void Clear(LibcxxIosBase* ios, std::uint32_t state) {
+    if (ios == nullptr) Inaccessible("libc++ ostream: null ios_base");
     const bool buffered = Read(&ios->buffer) != nullptr;
     Write(&ios->state, buffered ? state : state | BadBit);
     if (((state | (buffered ? 0u : BadBit)) & Read(&ios->exceptions)) != 0) ThrowFailure("ios_base::clear");
@@ -259,5 +265,34 @@ void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(v
 }
 
 void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(void*, const void* const*) {}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(AdjustVirtualBase(self));
+}
+
+void APS5_VABI _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix(AdjustVirtualBase(self));
+}
+
+constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    0x08,
+    {0, &_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+    -0x08,
+    {-0x08, &_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+};
+
+constinit const std::array<const void*, 2> _ZTTNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    &_ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix.primary.destructors,
+    &_ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix.secondary.destructors,
+};
 
 }
