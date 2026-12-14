@@ -2,6 +2,7 @@
 #include "prx/libSceKeyboard/include/Api.hpp"
 #include "prx/libSceKeyboard/include/KeyboardState.hpp"
 #include "prx/libSceKeyboard/include/keyboard_structs.h"
+#include "prx/libSceUserService/UserService.hpp"
 
 #include <array>
 #include <cerrno>
@@ -379,6 +380,7 @@ int main() {
     GuardedPair pair;
     TestPreInitReadState(pair);
 
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "sceUserServiceInitialize");
     Require(sceKeyboardInit() == KEYBOARD_OK, "sceKeyboardInit");
     Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE, "sceKeyboardOpen primary");
     Require(sceKeyboardOpen(InitialUserId, 0, 1, nullptr) == KEYBOARD_SECOND_PORT_HANDLE, "sceKeyboardOpen secondary");
