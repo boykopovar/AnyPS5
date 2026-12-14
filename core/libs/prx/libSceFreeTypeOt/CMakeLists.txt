@@ -74,6 +74,7 @@ if(BUILD_TESTING)
     endif()
 
     add_test_executable(guest_freetype_ot_tests NO_RUNTIME_DLL_STAGING ${LIBS_INCLUDE_DIR}/tests/GuestFreeTypeOt.cpp)
+    target_compile_definitions(guest_freetype_ot_tests PRIVATE ANYPS5_FREETYPE_BUNDLED=$<NOT:$<BOOL:${ANYPS5_USE_SYSTEM_DEPS}>>)
     target_include_directories(guest_freetype_ot_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_freetype_ot_tests PRIVATE freetype ${CMAKE_DL_LIBS})
     if(WIN32)

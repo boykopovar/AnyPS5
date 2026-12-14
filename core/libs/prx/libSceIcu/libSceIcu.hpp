@@ -60,6 +60,7 @@
 #include "Normalizer2Factories.hpp"
 #include "Normalizer2ImplSpans.hpp"
 #include "BreakIteratorObject.hpp"
+#include "NormalizerObject.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
 #include "KnownCanonicalized.hpp"
