@@ -5,7 +5,9 @@
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include "SceTypes.hpp"
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -155,16 +157,6 @@ int APS5_VABI _ZNK6webrtc14RTCStatsReport6ToJsonB8__sce_v2Ev_nid_postfix(void) {
 }
 
 int APS5_VABI _ZN6webrtc24CreateSessionDescriptionENS_7SdpTypeERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZN3rtc25string_to_number_internal11ParseSignedENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEi_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _ZN3rtc25string_to_number_internal18ParseFloatingPointIfEENSt8__sce_v28optionalIT_EENS2_17basic_string_viewIcNS2_11char_traitsIcEEEE_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
