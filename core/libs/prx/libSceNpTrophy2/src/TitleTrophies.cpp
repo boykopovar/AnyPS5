@@ -163,16 +163,17 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
         if (definition.enumScalar || definition.enumSet || definition.statusSet) {
             if (property == event.properties.end()) continue;
-            const auto scalarText = property->raw.empty() ? property->text : property->raw;
-            const auto values = property->items.empty() ? std::vector<std::string>{scalarText} : property->items;
+            const auto& scalarText = property->raw.empty() ? property->text : property->raw;
+            const auto values = property->scalar ? std::vector<std::string>{scalarText} : property->items;
+            if (values.empty() && (definition.enumScalar || definition.aggregation != StatAggregation::Latest)) continue;
             std::uint64_t mask = 0;
             std::uint64_t first = 0;
             bool firstSet = false;
             bool failed = false;
             for (const auto& value : values) {
                 std::optional<std::uint64_t> id;
-                const auto named = definition.enumValues.find(value);
-                if (named != definition.enumValues.end()) id = named->second;
+                const auto named = definition.enumValues->find(value);
+                if (named != definition.enumValues->end()) id = named->second;
                 else {
                     std::uint64_t number = 0;
                     const auto [stop, error] = std::from_chars(value.data(), value.data() + value.size(), number);

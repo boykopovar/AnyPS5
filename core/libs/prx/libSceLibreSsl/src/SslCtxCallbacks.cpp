@@ -1,8 +1,6 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include <cerrno>
 #include <cstddef>
-#include <stdexcept>
-#include <string>
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 
@@ -32,14 +30,14 @@ static_assert(offsetof(LibreSslCtxInternal, nextProtoSelectCbArg) == offsetof(Li
 static_assert(offsetof(LibreSslCtxInternal, alpnSelectCbArg) == offsetof(LibreSslCtxInternal, alpnSelectCb) + sizeof(void*));
 
 LibreSslCtxInternal* ReadInternal(const LibreSslCtx* ctx, const char* function) {
-    if (!ctx) throw std::invalid_argument(std::string(function) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(function);
     LibreSslCtxInternal* internal = nullptr;
     const auto* source = reinterpret_cast<const std::byte*>(ctx) + offsetof(LibreSslCtx, internal);
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&internal, source, sizeof(internal));
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(function) + ": unreadable context");
-    if (!internal) throw std::invalid_argument(std::string(function) + ": null internal state");
+    if (!copied) GuestFault_nid_no_patch(function);
+    if (!internal) GuestFault_nid_no_patch(function);
     return internal;
 }
 
@@ -55,7 +53,7 @@ void WriteInternal(LibreSslCtx* ctx, std::size_t offset, const TValue& value, co
         copied = writable && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
     }
     errno = savedErrno;
-    if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable internal state");
+    if (!copied) GuestFault_nid_no_patch(function);
 }
 
 }

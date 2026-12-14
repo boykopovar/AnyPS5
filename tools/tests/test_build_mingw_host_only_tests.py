@@ -128,6 +128,15 @@ class CmakeReplyTests(unittest.TestCase):
         model = {"paths": {"source": str(self.root)}, "configurations": configurations}
         (self.reply / "model.json").write_text(json.dumps(model), encoding="utf-8")
 
+    def test_reads_codemodel_from_a_client_query(self):
+        codemodel = {"kind": "codemodel", "version": {"major": 2, "minor": 9}, "jsonFile": "model.json"}
+        self.index.write_text(json.dumps({
+            "objects": [{"kind": "cache", "version": {"major": 2}, "jsonFile": "cache.json"}, codemodel],
+            "reply": {"client-vscode": {"query.json": {"responses": [codemodel]}}},
+        }), encoding="utf-8")
+        self.write_model([{"targets": []}])
+        self.assertEqual(build_mingw_host_only_tests.read_reply(self.root), (self.root.resolve(), {}))
+
     def test_duplicate_index_fields_are_rejected(self):
         self.index.write_text('{"reply":{},"reply":{}}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, r"index-001\.json: duplicate JSON field"):
