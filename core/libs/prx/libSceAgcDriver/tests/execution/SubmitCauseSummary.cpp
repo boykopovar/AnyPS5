@@ -49,6 +49,18 @@ namespace AgcDriver::DriverDetail {
 struct DriverTestAccess {
     static void UseDevice(std::shared_ptr<VulkanDevice> device) { Driver::Get().device = std::move(device); }
     static void Stop() { Driver::Get().stop(); }
+    static std::shared_ptr<VulkanDevice> GetDevice() { return Driver::Get().device.Load(); }
+    static std::shared_ptr<SubmissionProgress> PendingProgress() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        const auto& pending = driver.workers.at(0).pending;
+        return pending.empty() ? nullptr : pending.back().progress;
+    }
+    static bool HasUnfinishedWrite(const volatile std::uint32_t* label) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return driver.workers.at(0).unfinishedWrites.contains(reinterpret_cast<std::uintptr_t>(label));
+    }
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
     static void SubmitOpenWork() { Driver::Get().submitOpenWork({}, SubmitCause::Other); }
@@ -537,13 +549,17 @@ void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
     words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(target), High(target), value});
 }
 
-int RunRewind() {
-    return WithGuestDriver("rewind", true, [](const GuestBlock& block) {
+int RunRewind(bool forced) {
+    return WithGuestDriver("rewind", true, [forced](const GuestBlock& block) {
         std::vector<std::uint32_t> rewound;
         StoreDispatch(rewound, Slot(block, 1));
         rewound.insert(rewound.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
         WriteData(rewound, Slot(block, 2), 7);
         StoreDispatch(rewound, Slot(block, 3));
+        rewound.insert(rewound.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
+        StoreDispatch(rewound, Slot(block, 4));
+        const auto device = DriverTestAccess::GetDevice();
+        const auto epoch = device->SubmittedEpoch();
         const auto before = PerformanceTrace::SubmitWaits();
         SubmitGraphics(rewound, Slot(block, 1));
         const auto counts = Since(before);
@@ -551,8 +567,10 @@ int RunRewind() {
         Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the REWIND did not store");
         Require(*Slot(block, 2) == 7, "submit causes: the rewound submission's tail did not run");
         Require(*Slot(block, 3) == 1, "submit causes: the dispatch in the rewound submission's tail did not store");
-        Require(Count(counts, SubmitCause::OpenWork) == 1 && Count(counts, SubmitCause::EndOfSubmission) == 1 && Total(counts) == 2, "submit causes: a rewound queue-0 submission did not count one open_work submit before its tail and one end_of_submission submit after it:" + Describe(counts));
-        std::cout << "submit causes: a rewound queue-0 submission counted one open_work submit before its tail and one end_of_submission submit after it\n";
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, 4)), 4);
+        Require(*Slot(block, 4) == 1, "submit causes: the second REWIND tail did not store");
+        Require(device->SubmittedEpoch() == epoch + (forced ? 3 : 1), "submit causes: unexpected batch count across two ready REWIND tails");
+        if (Counted && !forced) RequireOne(counts, SubmitCause::EndOfSubmission, "a submission with two ready REWIND tails");
     });
 }
 
@@ -570,11 +588,72 @@ class Output final : public AgcDriver::IVideoOutput {
 public:
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo&) override { return std::make_shared<Request>(ready); }
     void Fail(std::exception_ptr) noexcept override {}
+    void WaitForFlipRoom() override {
+        if (progress) {
+            prefix = progress->WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(5)).second;
+            progress.reset();
+        }
+    }
+    std::shared_ptr<AgcDriver::DriverDetail::SubmissionProgress> progress;
+    std::atomic<std::uint64_t> prefix = 0;
     std::atomic<int> ready = 0;
 };
 
 void Flip(std::vector<std::uint32_t>& words) {
     words.insert(words.end(), {AgcDriver::FlipPacketHeader, OutputHandle, 0xfffffffeu, 1, 0, 0});
+}
+
+int RunRewindProgress(const std::string& mode) {
+    const bool parked = mode == "rewind_parked";
+    const bool flip = mode == "rewind_flip";
+    return WithGuestDriver("rewind progress", true, [&](const GuestBlock& block) {
+        const auto device = DriverTestAccess::GetDevice();
+        const auto epoch = device->SubmittedEpoch();
+        std::array<std::uint32_t, 4> gate{0xc0005900u, 0, 0xc0001000u, 0};
+        std::vector<std::uint32_t> words;
+        StoreDispatch(words, Slot(block, 1));
+        auto* label = Slot(block, 2);
+        words.insert(words.end(), {0xc0064900u, 0x514u, 2u << 29u, Low(label), High(label), 7, 0, 0});
+        words.insert(words.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
+        StoreDispatch(words, Slot(block, 3));
+        auto* tailLabel = Slot(block, 5);
+        words.insert(words.end(), {0xc0064900u, 0x514u, 2u << 29u, Low(tailLabel), High(tailLabel), 9, 0, 0});
+        words.insert(words.end(), {0xc0005900u, parked ? 0u : AgcDriver::Pm4::RewindValid});
+        const auto control = words.size() - 1;
+        StoreDispatch(words, Slot(block, 4));
+        const auto output = std::make_shared<Output>();
+        if (flip) {
+            AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+            Flip(words);
+        }
+        Packet barrier{gate.data(), static_cast<std::uint32_t>(gate.size()), 0, {}};
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        AgcDriver::Submit(&barrier, 0);
+        AgcDriver::Submit(&packet, 0);
+        const auto progress = DriverTestAccess::PendingProgress();
+        if (flip) output->progress = progress;
+        const auto release = [](std::uint32_t& word) {
+            std::atomic_ref<std::uint32_t>(word).store(AgcDriver::Pm4::RewindValid, std::memory_order_release);
+            AgcDriver::GuestMemory::MarkWritten(reinterpret_cast<std::uintptr_t>(&word), 4);
+        };
+        release(gate[1]);
+        const auto result = progress ? progress->WaitUntil(std::chrono::steady_clock::now() + std::chrono::seconds(10))
+                                     : AgcDriver::DriverDetail::SubmissionProgress::Ready{};
+        const bool tracked = parked && DriverTestAccess::HasUnfinishedWrite(label) && DriverTestAccess::HasUnfinishedWrite(tailLabel);
+        if (parked) release(words[control]);
+        AgcDriverWaitIdle_nid_postfix();
+        Require(result.first == device && result.second == epoch + 1, "submit causes: lost progress across a ready REWIND");
+        if (flip) Require(output->ready.load() == 1 && output->prefix.load() == epoch + 1, "submit causes: waited for flip room with an open prefix");
+        if (parked) Require(tracked, "submit causes: lost a pending label while parked on a REWIND");
+        Require(!DriverTestAccess::HasUnfinishedWrite(label) && !DriverTestAccess::HasUnfinishedWrite(tailLabel), "submit causes: a REWIND label stayed unfinished after completion");
+        Require(device->SubmittedEpoch() == epoch + (parked || flip ? 2 : 1), "submit causes: unexpected REWIND prefix or tail submit");
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(tailLabel), 4);
+        Require(*tailLabel == 9, "submit causes: missing label in the first REWIND tail");
+        for (const auto i : {1u, 2u, 3u, 4u}) {
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, i)), 4);
+            Require(*Slot(block, i) == (i == 2 ? 7u : 1u), "submit causes: missing store across a REWIND");
+        }
+    });
 }
 
 int RunFlip(const std::string& mode) {
@@ -622,11 +701,12 @@ int RunFlip(const std::string& mode) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "direct";
     try {
-        if (!Counted && mode != "window" && mode != "interval") throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
+        if (!Counted && mode != "window" && mode != "interval" && !mode.starts_with("rewind")) throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
         if (mode == "direct") return RunDirect();
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();
-        if (mode == "rewind") return RunRewind();
+        if (mode == "rewind" || mode == "rewind_forced") return RunRewind(mode == "rewind_forced");
+        if (mode == "rewind_progress" || mode == "rewind_parked" || mode == "rewind_flip") return RunRewindProgress(mode);
         if (mode == "flip" || mode == "flip_rewind" || mode == "flip_end_skipped") return RunFlip(mode);
         if (mode == "window") return RunSummaryLine(false);
         if (mode == "closing") return RunClosingWindow();
@@ -636,7 +716,7 @@ int main(int argc, char** argv) {
         std::cerr << error.what() << '\n';
         try {
             PerformanceTrace::StopOutput();
-            if (mode == "guest" || mode == "graphics" || mode == "rewind" || mode.starts_with("flip")) AgcDriverShutdown_nid_postfix();
+            if (mode == "guest" || mode == "graphics" || mode.starts_with("rewind") || mode.starts_with("flip")) AgcDriverShutdown_nid_postfix();
             else DriverTestAccess::Stop();
         } catch (const std::exception& stopError) {
             std::cerr << stopError.what() << '\n';
