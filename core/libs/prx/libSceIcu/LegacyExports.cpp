@@ -4250,10 +4250,6 @@ int APS5_VABI _ZN6icu_685EditsaSERKS0__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ubrk_openBinaryRules_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI sceIcuLegacyUnknown_X_plus__plus_EgTQvxIo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -4970,10 +4966,6 @@ int APS5_VABI _ZN6icu_687UVector12sortedInsertEiPFa8UElementS1_ER10UErrorCode_ni
 }
 
 int APS5_VABI _ZN6icu_6814UnicodeFunctorD0Ev_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI ubrk_getBinaryRules_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
