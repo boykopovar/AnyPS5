@@ -167,6 +167,7 @@
  */
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/MimeExports.hpp"
 #include "prx/libSceNKWebKit/include/PublicSuffixExports.hpp"
 #include "prx/libSceNKWebKit/include/SecurityOriginExports.hpp"
@@ -179,6 +180,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <limits>
 #include <new>
@@ -239,6 +242,24 @@ StringView ViewOf(const String& string) {
 
 StringView Literal(const char* text) {
     return {text, static_cast<unsigned>(std::strlen(text)), true};
+}
+
+void ShareGuestStringImpl(NKWebKit::WtfAbi::StringImpl* impl) {
+    if (!impl) return;
+    NKWebKit::WtfAbi::StringImpl header{};
+    if (!GuestCopyIn_nid_no_patch(&header, impl, sizeof(header))) throw std::invalid_argument("unreadable WTF::StringImpl");
+    const auto* cursor = static_cast<const std::byte*>(header.data);
+    std::size_t remaining = static_cast<std::size_t>(header.length) * ((header.hashAndFlags & 4U) != 0U ? 1U : 2U);
+    std::array<std::byte, 256> probe{};
+    while (remaining > 0) {
+        const std::size_t step = std::min(remaining, probe.size());
+        if (!GuestCopyIn_nid_no_patch(probe.data(), cursor, step)) throw std::invalid_argument("unreadable WTF::StringImpl characters");
+        cursor += step;
+        remaining -= step;
+    }
+    const GuestArena::HostWrite guard(&impl->refCount, sizeof(impl->refCount));
+    if (!guard.Open() || !GuestWritable_nid_no_patch(&impl->refCount, sizeof(impl->refCount))) throw std::invalid_argument("unwritable WTF::StringImpl");
+    impl->refCount += 2;
 }
 
 bool IsEmpty(const String& string) {
@@ -609,7 +630,7 @@ bool APS5_VABI _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixER
     const auto& origin = Checked(self);
     NKWebKit::WtfAbi::StringImpl* impl = nullptr;
     if (!domainSuffix || !GuestCopyIn_nid_no_patch(&impl, domainSuffix, sizeof(impl))) throw std::invalid_argument("null WTF::String");
-    if (impl) impl->refCount += 2;
+    ShareGuestStringImpl(impl);
     const String suffix(impl);
     if (IsEmpty(suffix)) return false;
     if (!MatchesOriginAccessEntry(origin, suffix, treatIPAddressAsDomain)) return false;
