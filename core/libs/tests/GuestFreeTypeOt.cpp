@@ -452,7 +452,7 @@ void ClassicKern() {
         Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open classic kern oracle face");
         for (const std::uint32_t flags : {0u, static_cast<std::uint32_t>(FT_VALIDATE_MS), static_cast<std::uint32_t>(FT_VALIDATE_CKERN)}) {
             const unsigned char* actual = reinterpret_cast<const unsigned char*>(1);
-            const unsigned char* nativeTable = reinterpret_cast<const unsigned char*>(1);
+            const unsigned char* nativeTable = nullptr;
             const int result = forwarded.validateClassicKern(face, flags, &actual);
             Require(result == FT_ClassicKern_Validate(oracle, flags, &nativeTable), "classic kern validation disagrees with the host");
             const int expectedResult = hasGx ? expectedError : FT_Err_Unimplemented_Feature;
