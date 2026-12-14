@@ -32,13 +32,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 #include <string>
 
 namespace {
 
 constexpr std::size_t StringListChunk = 20;
 constexpr std::size_t StringListNameChunk = 4096;
-constexpr std::size_t StringListNameLimit = std::size_t{1} << 16;
+constexpr std::size_t StringListNameLimit = 65536;
 constexpr int NameTooLong = 63;
 constexpr int NoMemory = 12;
 
@@ -62,8 +63,11 @@ bool LoadName(const char* name, std::string& wanted, const char* caller) {
     for (std::size_t capacity = StringListNameChunk;; capacity *= 2) {
         const int error = CopyGuestString_nid_no_patch(name, capacity, wanted);
         if (error == 0) return true;
-        if (error == NameTooLong && capacity <= StringListNameLimit) continue;
-        if (error == NameTooLong || error == NoMemory) return false;
+        if (error == NameTooLong) {
+            if (capacity >= StringListNameLimit) return false;
+            continue;
+        }
+        if (error == NoMemory) throw std::bad_alloc();
         GuestFault_nid_no_patch(caller);
     }
 }
@@ -82,6 +86,7 @@ extern "C" StringList* APS5_VABI sl_init_nid_postfix() {
 
 extern "C" int APS5_VABI sl_add_nid_postfix(StringList* list, char* name) {
     StringList current = LoadList(list, __func__);
+    if (!GuestWritable_nid_no_patch(list, sizeof(StringList))) GuestFault_nid_no_patch(__func__);
     if (current.sl_cur == current.sl_max - 1) {
         current.sl_max += StringListChunk;
         current.sl_str = static_cast<char**>(reallocf_nid_postfix(current.sl_str, current.sl_max * sizeof(char*)));

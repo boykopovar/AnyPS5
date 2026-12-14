@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "GuardedBuffer.hpp"
+
 #define Require(condition) do { if (!(condition)) { std::fprintf(stderr, "stringlist: line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
 
 int main() {
@@ -60,6 +62,22 @@ int main() {
            "sl_find_nid_postfix", "sl_find faults on an unreadable list");
     faults([&] { sl_find_nid_postfix(borrowed, reinterpret_cast<const char*>(0x10)); },
            "sl_find_nid_postfix", "sl_find faults on an unreadable name");
+    {
+        GuardedBuffer headerPage;
+        GuardedBuffer arrayPage;
+        auto* header = headerPage.At<StringList>(1);
+        auto* entries = arrayPage.At<char*>(21);
+        char rolled[] = "rolled";
+        for (std::size_t index = 0; index < 21; ++index) entries[index] = nullptr;
+        entries[20] = rolled;
+        header->sl_str = entries;
+        header->sl_max = 21;
+        header->sl_cur = 20;
+        headerPage.ReadOnly();
+        faults([&] { sl_add_nid_postfix(header, rolled); },
+               "sl_add_nid_postfix", "sl_add faults on an unwritable list before it grows the array");
+        Require(header->sl_str == entries && header->sl_max == 21 && header->sl_cur == 20);
+    }
     sl_free_nid_postfix(borrowed, 0);
     return 0;
 }
