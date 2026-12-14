@@ -565,8 +565,9 @@ int APS5_VABI sceAudioOut2ContextQueryMemory(const AudioOut2ContextParam* params
     if (!params) return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     if (!memory_size) return static_cast<int>(0x80268001);
     const int savedErrno = errno;
+    static_assert(offsetof(AudioOut2ContextParam, max_ports) == 0);
     std::uint32_t maxPorts = 0;
-    if (!GuestCopyIn_nid_no_patch(&maxPorts, &params->max_ports, sizeof(maxPorts))) {
+    if (!GuestCopyIn_nid_no_patch(&maxPorts, params, sizeof(maxPorts))) {
         errno = savedErrno;
         return SCE_AUDIO_OUT2_ERROR_INVALID_ARGUMENT;
     }

@@ -373,7 +373,10 @@ void SubmitLocked(std::uint32_t count, std::uint32_t* const* dcbs, const std::ui
     static FrameStart frameStart;
     static const bool waitIdle = std::getenv("APS5_GNM_SUBMIT_WAIT_IDLE") != nullptr;
     static const bool orderCompute = std::getenv("APS5_GNM_ORDER_COMPUTE_GRAPHICS") != nullptr;
-    if (waitIdle && g_workQueued.load(std::memory_order_acquire)) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
+    if (waitIdle && g_workQueued.load(std::memory_order_acquire)) {
+        if (orderCompute) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
+        else AgcDriverWaitGnmSubmissionPaced_nid_postfix(5000);
+    }
     if (orderCompute && g_computeQueued.exchange(false, std::memory_order_acq_rel)) AgcDriverWaitSubmissionPaced_nid_postfix(5000);
     std::vector<std::vector<std::uint32_t>> merged;
     for (std::uint32_t i = 0; i < count; ++i) {

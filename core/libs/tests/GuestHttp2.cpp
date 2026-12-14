@@ -237,7 +237,11 @@ static int TestOfflineDeclaredLength() {
     const std::array<char, 4> body{'b', 'o', 'd', 'y'};
     const int online = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/online", 64);
     Require(context > 0 && tmpl > 0 && online > 0);
-    Require(Throws([&] { sceHttp2SendRequest(online, body.data(), 0); }));
+    Require(sceHttp2SendRequest(online, body.data(), 0) == 0);
+    const int excess = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://example.invalid/excess", 2);
+    Require(excess > 0);
+    Require(Throws([&] { sceHttp2SendRequest(excess, body.data(), body.size()); }));
+    Require(sceHttp2DeleteRequest(excess) == 0);
     Require(sceHttp2DeleteRequest(online) == 0);
 #ifdef _WIN32
     _putenv("APS5_NET_DISCONNECTED=1");
