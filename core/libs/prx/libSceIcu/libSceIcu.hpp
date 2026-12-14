@@ -58,6 +58,7 @@
 #include "Normalizer2ImplSpans.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
+#include "KnownCanonicalized.hpp"
 
 #include "prx/libSceIcu/Api.hpp"
 #include "prx/libSceIcu/include/Api.hpp"
