@@ -1,10 +1,12 @@
 #include "prx/libSceLibcInternal/include/GuestWords.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -527,10 +529,21 @@ T* CheckedMovx(T* p, int n, const T* q, const char* function) {
     return p;
 }
 
+bool WritableErrorFlags(int* error) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(error, sizeof(*error));
+        writable = guard.Open() && GuestWritable_nid_no_patch(error, sizeof(*error));
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 template <typename T>
 T CheckedDtento(T* value, std::int64_t power, int* error, const char* function) {
     int flags = 0;
-    if (error != nullptr && (!GuestCopyIn_nid_no_patch(&flags, error, sizeof(flags)) || !GuestWritable_nid_no_patch(error, sizeof(flags)))) {
+    if (error != nullptr && (!GuestCopyIn_nid_no_patch(&flags, error, sizeof(flags)) || !WritableErrorFlags(error))) {
         throw std::invalid_argument(std::string(function) + ": inaccessible error flags");
     }
     const T first = ReadWord(value, 0, function);
@@ -544,9 +557,12 @@ T CheckedDtento(T* value, std::int64_t power, int* error, const char* function) 
     const T result = Dtento(host, power, error != nullptr ? &failed : nullptr);
     if (scales) words.Store();
     if (failed != 0) {
-        if (!GuestCopyIn_nid_no_patch(&flags, error, sizeof(flags))) throw std::invalid_argument(std::string(function) + ": inaccessible error flags");
+        const int savedErrno = errno;
+        const bool copiedIn = GuestCopyIn_nid_no_patch(&flags, error, sizeof(flags));
         flags |= failed;
-        if (!GuestCopyOut_nid_no_patch(error, &flags, sizeof(flags))) throw std::invalid_argument(std::string(function) + ": inaccessible error flags");
+        const bool copiedOut = copiedIn && GuestCopyOut_nid_no_patch(error, &flags, sizeof(flags));
+        errno = savedErrno;
+        if (!copiedOut) throw std::invalid_argument(std::string(function) + ": inaccessible error flags");
     }
     return result;
 }

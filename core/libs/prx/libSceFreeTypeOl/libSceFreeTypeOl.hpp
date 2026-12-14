@@ -3,11 +3,20 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 
 extern "C" {
+int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters);
 void APS5_VABI sceFreeTypeOlDoneGlyphSlot_nid_postfix(FreeType::GuestGlyphSlotRec* slot);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatBdf_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatPcf_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatPfr_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatWinFonts_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatCid_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType1_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType42_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(void* library);
@@ -17,6 +26,10 @@ void APS5_VABI sceFreeTypeOlFtaAddModuleGxvalid_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleOtvalid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleGxvalid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleOtvalid_nid_postfix(void* library);
+
+int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const FreeType::GuestCMapClass* clazz, void* initData,
+                                               const FreeType::GuestCharMapRec* charmap, FreeType::GuestCMap** output);
+void APS5_VABI sceFreeTypeOlCMapDone_nid_no_patch(FreeType::GuestCMap* cmap);
 
 int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(FreeType::GuestMemoryRec* memory, std::int64_t size, void** output);
 void APS5_VABI sceFreeTypeOlFree_nid_postfix(FreeType::GuestMemoryRec* memory, void** block);

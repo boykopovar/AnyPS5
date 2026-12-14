@@ -5,6 +5,7 @@
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
+#include <limits>
 #include <string>
 #include <system_error>
 
@@ -62,7 +63,7 @@ bool IsArchivedFile(int fd) {
 }
 
 void RefuseArchivedFile(int fd, const char* operation) {
-    if (IsArchivedFile(fd)) NotImplemented_nid_no_patch((std::string(operation) + " on a file read from app0.zar, fd=" + std::to_string(fd)).c_str());
+    if (IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) NotImplemented_nid_no_patch((std::string(operation) + " on a file read from app0.zar, fd=" + std::to_string(fd)).c_str());
 }
 
 std::optional<std::int64_t> ReadArchivedFile(int fd, void* buf, std::size_t nbytes, const std::int64_t* offset) {
@@ -84,6 +85,15 @@ std::optional<std::int64_t> ReadArchivedIovecs(int fd, const void* iov, int iovc
 }
 
 std::optional<std::int64_t> SeekArchivedFile(int fd, std::int64_t offset, int whence) {
+    AppArchiveNode node{};
+    std::uint64_t current = 0;
+    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, &current)) return std::nullopt;
+    if (offset > 0 && (whence == 1 || whence == 2)) {
+        const std::uint64_t base = whence == 1 ? current : node.Size;
+        if (base > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - static_cast<std::uint64_t>(offset)) {
+            return -EOVERFLOW;
+        }
+    }
     std::int64_t position = 0;
     if (!AppArchiveDescriptorSeek_nid_no_patch(fd, offset, whence, &position)) return std::nullopt;
     return position < 0 ? -EINVAL : position;
@@ -106,7 +116,7 @@ bool FillArchivedStat(const std::filesystem::path& native, FileStat* sb) {
 
 bool FillArchivedStatFromDescriptor(int fd, FileStat* sb) {
     AppArchiveNode node{};
-    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, nullptr)) return false;
+    if (!AppArchiveDescriptor_nid_no_patch(fd, &node, nullptr) && !AppArchiveMaterializedDescriptor_nid_no_patch(fd, &node)) return false;
     FillNode(node, sb);
     return true;
 }

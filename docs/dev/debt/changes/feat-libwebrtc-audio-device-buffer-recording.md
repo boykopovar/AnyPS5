@@ -1,0 +1,5 @@
+# libwebrtc
+
+## add Public source implementations
+
+- [SetRecordedBuffer, SetRecordedBufferWithTimestamp, SetVQEData, DeliverRecordedData, RequestPlayoutData, GetPlayoutData](../../../core/libs/prx/libwebrtc/src/AudioDeviceBufferConstructor.cpp) (libwebrtc) - the console ABI and `AudioTransport` offsets are unverified. Bodies follow `modules/audio_device/audio_device_buffer.cc` at M134 (8d78f5de6c27); slots follow `api/audio/audio_device_defines.h`, same at M127/M134: the 11-argument `RecordedDataIsAvailable` and `NeedMorePlayData` are 1 and 2, the 10-argument overload is 0 and the destructor last. The statistics timer, logging and silent-only histogram are not modelled; a failed field write leaves the rest stale. Release-build `RTC_DCHECK` skips apply: a count above 49 resets, an empty playout buffer returns 0, a null transport returns 0 before dividing. Zero channels with a transport, and a non-positive aligner frame count, call `GuestFault_nid_no_patch` as the console divides by zero there. Closes when: compared with the console.

@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -50,6 +52,8 @@ unsigned frees = 0;
 bool fail = false;
 bool recurse = false;
 bool nullPosixResult = false;
+bool clobberReleaseErrno = false;
+bool throwRelease = false;
 
 void require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -119,6 +123,8 @@ void APS5_VABI release(void* pointer) {
     require(pointer == storage.data());
     std::memcpy(lastFreedBytes.data(), storage.data(), storage.size());
     ++frees;
+    if (throwRelease) throw std::runtime_error("application heap test failed");
+    if (clobberReleaseErrno) *__error_nid_postfix() = 77;
 }
 
 void* APS5_VABI reallocate(void* pointer, std::size_t bytes) {
@@ -337,7 +343,8 @@ int main(int argc, char** argv) {
         std::memset(replacement.data() + 0x20, 0, sizeof(partial));
         ApplicationHeapInitialize_nid_no_patch(process.data());
         require(initializes == 1);
-        auto* pointer = static_cast<unsigned char*>(ApplicationHeapCalloc_nid_no_patch(7, 9));
+        auto* pointer = static_cast<unsigned char*>(__std_calloc_crt_nid_postfix(7, 9));
+        require(pointer != nullptr);
         for (unsigned i = 0; i < 63; ++i) require(pointer[i] == 0);
         std::memset(pointer, 0x5a, 63);
         pointer = static_cast<unsigned char*>(ApplicationHeapReallocate_nid_no_patch(pointer, 150));
@@ -416,6 +423,18 @@ int main(int argc, char** argv) {
         *__error_nid_postfix() = 0;
         require(recallocarray_nid_postfix(nullptr, 0, SIZE_MAX, 2) == nullptr && *__error_nid_postfix() == 12);
         ApplicationHeapFree_nid_no_patch(pointer);
+        {
+            GuardedBuffer guarded;
+            auto* bytes = guarded.At(64);
+            std::memset(bytes, 0x5a, 64);
+            *__error_nid_postfix() = 0;
+            require(recallocarray_nid_postfix(bytes, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
+            for (unsigned i = 0; i < 64; ++i) require(bytes[i] == 0x5a);
+        }
+        *__error_nid_postfix() = 0;
+        require(recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 6, 10) == nullptr && *__error_nid_postfix() == 14);
+        *__error_nid_postfix() = 0;
+        require(recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 3, 10) == nullptr && *__error_nid_postfix() == 14);
         pointer = static_cast<unsigned char*>(recallocarray_nid_postfix(nullptr, 0, 20, 1000));
         require(pointer != nullptr && ApplicationHeapUsableSize_nid_no_patch(pointer) == 20000);
         std::memset(pointer, 0x33, 20000);
@@ -424,6 +443,31 @@ int main(int argc, char** argv) {
         for (unsigned i = 0; i < 14000; ++i) require(shrunken[i] == 0x33);
         for (unsigned i = 14000; i < 20000; ++i) require(shrunken[i] == 0);
         ApplicationHeapFree_nid_no_patch(shrunken);
+        for (const auto bytes : std::array<std::size_t, 4>{0, 1, 63, 65537}) {
+            auto* allocation = static_cast<unsigned char*>(malloc_nid_postfix(bytes));
+            require(allocation != nullptr);
+            {
+                const auto readable = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+                const auto all = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                require(malloc_usable_size_nid_postfix(allocation) == bytes);
+                require(malloc_usable_size_nid_postfix(nullptr) == 0);
+                reject([allocation] { malloc_usable_size_nid_postfix(allocation + 1); });
+                require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation);
+                require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().Snapshot() == readable.Snapshot());
+                require(GuestAllocations::GuestAllocationsAcquireAll_nid_postfix().Snapshot() == all.Snapshot());
+            }
+            free_nid_postfix(allocation);
+            {
+                const auto readable = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+                const auto all = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
+                const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+                reject([allocation] { malloc_usable_size_nid_postfix(allocation); });
+                require(GuestAllocations::GuestAllocationsGeneration_nid_postfix() == generation);
+                require(GuestAllocations::GuestAllocationsAcquire_nid_postfix().Snapshot() == readable.Snapshot());
+                require(GuestAllocations::GuestAllocationsAcquireAll_nid_postfix().Snapshot() == all.Snapshot());
+            }
+        }
         for (std::size_t alignment : {16, 64, 4096}) {
             auto* aligned = ApplicationHeapAlign_nid_no_patch(alignment, 37);
             require(reinterpret_cast<std::uintptr_t>(aligned) % alignment == 0);
@@ -438,6 +482,10 @@ int main(int argc, char** argv) {
         require(ApplicationHeapPosixAlign_nid_no_patch(&refused, 256, SIZE_MAX) == 12 && refused == nullptr);
         require(posix_memalign_nid_postfix(&refused, 4096, SIZE_MAX - 4096) == 12 && refused == nullptr);
         ApplicationHeapFree_nid_no_patch(nullptr);
+        require(__std_calloc_crt_nid_postfix(SIZE_MAX, 2) == nullptr);
+        require(__std_calloc_crt_nid_postfix(std::size_t{1} << 33, std::size_t{1} << 33) == nullptr);
+        free_nid_postfix(__std_calloc_crt_nid_postfix(0, 9));
+        free_nid_postfix(__std_calloc_crt_nid_postfix(7, 0));
         reject([] { ApplicationHeapCalloc_nid_no_patch(SIZE_MAX, 2); });
         reject([] { ApplicationHeapAlign_nid_no_patch(3, 16); });
         ApplicationHeapInitialize_nid_no_patch(process.data());
@@ -578,6 +626,30 @@ int main(int argc, char** argv) {
     require(recallocarray_nid_postfix(storage.data(), 4, 8, 10) == nullptr && *__error_nid_postfix() == 12);
     for (unsigned i = 0; i < 32; ++i) require(reinterpret_cast<unsigned char*>(storage.data())[i] == 0x7b);
     fail = false;
+    {
+        GuardedBuffer guarded;
+        auto* unreadable = guarded.At(64);
+        std::memset(unreadable, 0x5a, 64);
+        const auto freesBeforeUnreadable = frees;
+        *__error_nid_postfix() = 0;
+        clobberReleaseErrno = true;
+        require(recallocarray_nid_postfix(unreadable, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
+        clobberReleaseErrno = false;
+        require(frees == freesBeforeUnreadable + 1);
+        for (unsigned i = 0; i < 64; ++i) require(unreadable[i] == 0x5a);
+    }
+    {
+        GuardedBuffer guarded;
+        auto* unreadable = guarded.At(64);
+        std::memset(unreadable, 0x5a, 64);
+        const auto freesBeforeThrow = frees;
+        *__error_nid_postfix() = 0;
+        throwRelease = true;
+        require(recallocarray_nid_postfix(unreadable, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
+        throwRelease = false;
+        require(frees == freesBeforeThrow + 1);
+        for (unsigned i = 0; i < 64; ++i) require(unreadable[i] == 0x5a);
+    }
     const auto beforeScripting = frees;
     const auto sizeBeforeScripting = lastSize;
     scriptingFreeMem_nid_postfix(nullptr);
@@ -601,6 +673,10 @@ int main(int argc, char** argv) {
 
     fail = false;
     require(frees == beforeScripting && lastSize == sizeBeforeScripting);
+    require(__std_calloc_crt_nid_postfix(3, 5) == storage.data() && lastSize == 15);
+    fail = true;
+    require(__std_calloc_crt_nid_postfix(3, 5) == nullptr);
+    fail = false;
 
     std::memset(storage.data(), 0x7a, storage.size());
     const auto freesBeforePartial = frees;

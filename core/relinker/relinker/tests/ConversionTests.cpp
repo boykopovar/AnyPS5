@@ -6,6 +6,7 @@
 #include <io/BufferUtils.hpp>
 #include <io/NativePath.hpp>
 #include <codegen/IAmd64OnlyConverter.hpp>
+#include <codegen/CodegenException.hpp>
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <algorithm>
 #include <array>
@@ -340,6 +341,58 @@ void branchAcrossSignedBoundary() {
     require(std::binary_search(instructions.begin(), instructions.end(), 0x7ffffffffffffff0ull), "Lost the branch target below the signed boundary");
 }
 
+void fsAccessAfterShortAmdOnlySite() {
+    TestProgress progress;
+    const Relinker::Conversion converter(progress);
+    const std::array<std::uint8_t, 14> code{0xc5, 0xf8, 0x53, 0xe2, 0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00, 0xc3};
+    for (const auto target : {Relinker::TargetSystem::Windows, Relinker::TargetSystem::Linux}) {
+        Relinker::ConversionOptions options;
+        options.Target = target;
+        options.ToIntel = true;
+        auto source = input();
+        std::copy(code.begin(), code.end(), source.Executable.begin() + 0x1000);
+        Io::WriteU64(source.Executable, 64 + 32, code.size());
+        Io::WriteU64(source.Executable, 64 + 40, code.size());
+        const std::size_t tls = 64 + 3 * 56;
+        Io::WriteU32(source.Executable, tls, 7);
+        Io::WriteU32(source.Executable, tls + 4, 4);
+        for (const std::size_t field : {8u, 16u, 24u}) Io::WriteU64(source.Executable, tls + field, 0x2800);
+        Io::WriteU64(source.Executable, tls + 32, 0);
+        Io::WriteU64(source.Executable, tls + 40, 0x10);
+        Io::WriteU64(source.Executable, tls + 48, 0x10);
+        const auto output = converter.Convert(std::move(source), options);
+        require(output.Executable.front() == (target == Relinker::TargetSystem::Windows ? 'M' : 0x7f), "An FS access after a short AMD-only instruction did not convert");
+    }
+}
+
+void fsAccessAfterLongZeroPadding() {
+    constexpr std::uint64_t base = 0x1000;
+    const std::array<std::uint8_t, 9> fsRead{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const auto collect = [&](std::size_t padding) {
+        std::vector<std::uint8_t> image(64 + 0x80, 0xcc);
+        const std::size_t entry = 64 + 0x10;
+        image[entry] = 0xc3;
+        std::fill_n(image.begin() + static_cast<std::ptrdiff_t>(entry + 1), padding, std::uint8_t{0});
+        const auto function = entry + 1 + padding;
+        std::copy(fsRead.begin(), fsRead.end(), image.begin() + static_cast<std::ptrdiff_t>(function));
+        image[function + fsRead.size()] = 0xc3;
+        Io::WriteU64(image, 24, base + 0x10);
+        Domain::ProgramHeader header{};
+        header.Type = 1;
+        header.Flags = 1;
+        header.Offset = 64;
+        header.MappedAddress = base;
+        header.FileSize = image.size() - 64;
+        header.MemorySize = header.FileSize;
+        const auto instructions = Relinker::CodeInstructionCollector().Collect(image, {header});
+        return std::binary_search(instructions.begin(), instructions.end(), base + (function - 64));
+    };
+    require(collect(15), "Lost an FS access after zero padding up to the next 16-byte boundary");
+    require(collect(31), "Lost an FS access after zero padding that crosses a 16-byte boundary");
+    require(collect(47), "Lost an FS access after zero padding that crosses two 16-byte boundaries");
+    require(!collect(79), "Took a zero run longer than function padding for padding");
+}
+
 class FailingProgress final : public Domain::IProgress {
 public:
     std::string InputPath;
@@ -626,6 +679,85 @@ void sysvHashBoundsInCodeInstructionCollector() {
     }
 }
 
+void windowsToIntelKeepsSegmentAccesses() {
+    TestProgress progress;
+    const Relinker::Conversion converter(progress);
+    Relinker::ConversionOptions options;
+    options.Target = Relinker::TargetSystem::Windows;
+    options.ToIntel = true;
+    const auto withCode = [](const std::vector<std::uint8_t>& code) {
+        auto bytes = fixture();
+        Io::WriteU64(bytes, 64 + 32, code.size());
+        Io::WriteU64(bytes, 64 + 40, code.size());
+        const std::size_t tls = 64 + 3 * 56;
+        Io::WriteU32(bytes, tls, 7);
+        Io::WriteU32(bytes, tls + 4, 4);
+        Io::WriteU64(bytes, tls + 8, 0x2000);
+        Io::WriteU64(bytes, tls + 16, 0x2000);
+        Io::WriteU64(bytes, tls + 24, 0x2000);
+        Io::WriteU64(bytes, tls + 32, 8);
+        Io::WriteU64(bytes, tls + 40, 8);
+        Io::WriteU64(bytes, tls + 48, 8);
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        return bytes;
+    };
+    const std::vector<std::uint8_t> clzero{0x0F, 0x01, 0xFC};
+    const std::vector<std::uint8_t> fsRead{0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> gsRead{0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> add{0x48, 0x83, 0xC0, 0x01};
+    const auto expectRefusal = [&](auto&& action, const char* message) {
+        try {
+            action();
+        } catch (const Codegen::CodegenException& error) {
+            require(
+                std::string_view(error.what()).find("No room for a jump to the stub of CLZERO") != std::string_view::npos &&
+                error.FailureOffset == 0x1000,
+                message
+            );
+            return;
+        }
+        require(false, message);
+    };
+    for (const auto& segmentRead : {fsRead, gsRead}) {
+        {
+            auto code = clzero;
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Executable = withCode(code);
+            expectRefusal(
+                [&] { static_cast<void>(converter.Convert(std::move(source), options)); },
+                "Windows --to-intel executable lowering did not refuse moving a segment-prefixed access into a stub"
+            );
+        }
+        {
+            auto code = clzero;
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Modules.push_back({"virtual/title/sce_module/plugin.prx", withCode(code)});
+            expectRefusal(
+                [&] { static_cast<void>(converter.Convert(std::move(source), options)); },
+                "Windows --to-intel module lowering did not refuse moving a segment-prefixed access into a stub"
+            );
+        }
+        {
+            auto code = add;
+            code.insert(code.end(), add.begin(), add.end());
+            code.insert(code.end(), clzero.begin(), clzero.end());
+            code.insert(code.end(), segmentRead.begin(), segmentRead.end());
+            code.push_back(0xC3);
+            auto source = input();
+            source.Executable = withCode(code);
+            source.Modules.push_back({"virtual/title/sce_module/plugin.prx", withCode(code)});
+            const auto output = converter.Convert(std::move(source), options);
+            require(output.Modules.size() == 1, "Windows --to-intel module with segment-prefixed access was not converted");
+            require(std::search(output.Executable.begin(), output.Executable.end(), segmentRead.begin(), segmentRead.end()) == output.Executable.end(), "Windows --to-intel executable left an unrewritten segment-prefixed access");
+            require(std::search(output.Modules.front().Bytes.begin(), output.Modules.front().Bytes.end(), segmentRead.begin(), segmentRead.end()) == output.Modules.front().Bytes.end(), "Windows --to-intel module left an unrewritten segment-prefixed access");
+        }
+    }
+}
+
 int main() {
     try {
         convert();
@@ -634,12 +766,15 @@ int main() {
         fixedBase();
         scanning();
         branchAcrossSignedBoundary();
+        fsAccessAfterLongZeroPadding();
+        fsAccessAfterShortAmdOnlySite();
         diagnosticContext();
         cancellation();
         baseRelocations();
         runtimeDirectories();
         relocationValidation();
         sysvHashBoundsInCodeInstructionCollector();
+        windowsToIntelKeepsSegmentAccesses();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

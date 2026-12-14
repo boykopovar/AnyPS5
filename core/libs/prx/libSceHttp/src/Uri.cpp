@@ -1,5 +1,6 @@
 #include "prx/libSceHttp/include/Http.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <cerrno>
@@ -102,9 +103,7 @@ bool CopyGuestCString(const char* source, std::string& destination) {
         char chunk[64];
         const std::size_t count = std::min<std::size_t>(sizeof(chunk), 0x1000 - address % 0x1000);
         if (address > UINTPTR_MAX - count) return false;
-        const int savedErrno = errno;
         const bool copied = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(address), count);
-        errno = savedErrno;
         if (!copied) return false;
         if (const void* end = std::memchr(chunk, 0, count)) {
             destination.append(chunk, static_cast<const char*>(end) - chunk);
@@ -120,21 +119,12 @@ bool ZeroGuest(void* destination, std::size_t bytes) {
     auto* cursor = static_cast<char*>(destination);
     while (bytes != 0) {
         const std::size_t count = std::min(bytes, sizeof(zeros));
-        const int savedErrno = errno;
         const bool written = GuestCopyOut_nid_no_patch(cursor, zeros, count);
-        errno = savedErrno;
         if (!written) return false;
         cursor += count;
         bytes -= count;
     }
     return true;
-}
-
-bool WriteGuestBytes(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return written;
 }
 
 int parseUri(std::string_view uri, UriParts& parts) {
@@ -208,12 +198,43 @@ size_t poolSize(const UriParts& parts) {
     return size;
 }
 
+bool ProbeText(const std::string& value, char* out) {
+    if (out == nullptr) return true;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(out, value.data(), value.size() + 1);
+    errno = savedErrno;
+    return copied;
+}
+
+bool ProbeTextRaw(const std::string& value, char* out, size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(out, value.data(), bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool ProbeSize(size_t bytes, size_t* require) {
+    if (require == nullptr) return true;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(require, &bytes, sizeof(bytes));
+    errno = savedErrno;
+    return copied;
+}
+
 int copyOut(const std::string& value, char* out, size_t* require, size_t prepare) {
-    if (require) *require = value.size() + 1;
-    if (!out) return 0;
-    if (prepare < value.size() + 1) return ERROR_OUT_OF_MEMORY;
-    std::memcpy(out, value.c_str(), value.size() + 1);
-    return 0;
+    if (out != nullptr && prepare < value.size() + 1) {
+        size_t written = 0;
+        while (written < value.size()) {
+            const size_t unit = value[written] == '%' ? 3 : 1;
+            if (written + unit > prepare) break;
+            written += unit;
+        }
+        if (!ProbeTextRaw(value, out, written)) return ERROR_INVALID_VALUE;
+        return ERROR_OUT_OF_MEMORY;
+    }
+    if (!ProbeSize(value.size() + 1, require)) return ERROR_INVALID_VALUE;
+    if (out == nullptr) return 0;
+    return ProbeText(value, out) ? 0 : ERROR_INVALID_VALUE;
 }
 
 }
@@ -288,10 +309,10 @@ int APS5_VABI sceHttpUriBuild(char* out, size_t* requiredSize, size_t capacity, 
     if (option & URI_BUILD_WITH_QUERY) uri.append(field(element->query, URI_MAX_LENGTH));
     if (option & URI_BUILD_WITH_FRAGMENT) uri.append(field(element->fragment, URI_MAX_LENGTH));
     const size_t size = uri.size() + 1 + ((option & URI_BUILD_WITH_SCHEME) && element->scheme && scheme.empty());
-    if (requiredSize) *requiredSize = size;
+    if (!ProbeSize(size, requiredSize)) return ERROR_INVALID_VALUE;
     if (!out) return 0;
     if (capacity < size) return ERROR_OUT_OF_MEMORY;
-    std::memcpy(out, uri.c_str(), uri.size() + 1);
+    if (!ProbeText(uri, out)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -303,7 +324,7 @@ int APS5_VABI sceHttpUriEscape(char* out, size_t* require, size_t prepare, const
     std::string escaped;
     for (const char* c = in; ; ++c) {
         char character = 0;
-        if (!HttpGuest::CopyIn(&character, c, sizeof(character))) return ERROR_INVALID_VALUE;
+        if (!GuestCopyIn_nid_no_patch(&character, c, sizeof(character))) return ERROR_INVALID_VALUE;
         if (character == '\0') break;
         const auto value = static_cast<unsigned char>(character);
         if ((value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z') || (value >= '0' && value <= '9')
@@ -336,9 +357,7 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
     }
 
     if (!source.empty()) {
-        std::uint32_t sdkVersion = 0;
-        const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-        std::memcpy(&sdkVersion, parameters + 0x10, sizeof(sdkVersion));
+        const std::uint32_t sdkVersion = ApplicationCompiledSdkVersion();
         if (sdkVersion < 0x1000000) {
             for (size_t index = 0; index < source.size(); ++index) {
                 const char value = source[index];
@@ -364,13 +383,13 @@ int APS5_VABI sceHttpUriUnescape(char* out, size_t* requiredSize, size_t capacit
     }
     if (out) {
         if (unescaped.size() >= capacity) {
-            if (capacity != 0 && !WriteGuestBytes(out, unescaped.data(), capacity)) return ERROR_INVALID_VALUE;
+            if (capacity != 0 && !GuestCopyOut_nid_no_patch(out, unescaped.data(), capacity)) return ERROR_INVALID_VALUE;
             return ERROR_OUT_OF_MEMORY;
         }
-        if (!WriteGuestBytes(out, unescaped.c_str(), unescaped.size() + 1)) return ERROR_INVALID_VALUE;
+        if (!GuestCopyOut_nid_no_patch(out, unescaped.c_str(), unescaped.size() + 1)) return ERROR_INVALID_VALUE;
     }
     const size_t size = unescaped.size() + 1;
-    if (requiredSize && !WriteGuestBytes(requiredSize, &size, sizeof(size))) return ERROR_INVALID_VALUE;
+    if (requiredSize && !GuestCopyOut_nid_no_patch(requiredSize, &size, sizeof(size))) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -387,14 +406,16 @@ int APS5_VABI sceHttpUriMerge(char* merged_url, const char* url, const char* rel
     const size_t urlLength = strnlen(url, URI_MAX_LENGTH);
     const size_t relativeLength = strnlen(relative_uri, URI_MAX_LENGTH);
     const size_t size = poolSize(base) + 2 + (urlLength + relativeLength) * 2;
-    if (require) *require = size;
+    if (!ProbeSize(size, require)) return ERROR_INVALID_VALUE;
     if (!merged_url) return 0;
     if (prepare < size) return ERROR_OUT_OF_MEMORY;
 
     if (!relativeOpaque) {
-        std::strncpy(merged_url, relative_uri, size);
-        merged_url[size - 1] = '\0';
-        if (require) *require = relativeLength + 1;
+        std::string padded(relative_uri, std::min(relativeLength, size));
+        padded.resize(size, '\0');
+        padded[size - 1] = '\0';
+        if (!ProbeTextRaw(padded, merged_url, size)) return ERROR_INVALID_VALUE;
+        if (!ProbeSize(relativeLength + 1, require)) return ERROR_INVALID_VALUE;
         return 0;
     }
 
@@ -432,7 +453,21 @@ int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void*
     const size_t spaces[] = {parts.scheme.size(), parts.username.size(), parts.password.size(), parts.hostname.size(), parts.pathSpace, parts.query.size(),
         parts.fragment.size()};
     const size_t size = poolSize(parts);
-    if (write && prepare < size) return ERROR_OUT_OF_MEMORY;
+    if (write && prepare < size) {
+        char* cursor = static_cast<char*>(pool);
+        size_t left = prepare;
+        for (size_t i = 0; i < 7 && spaces[i] + 1 <= left; ++i) {
+            std::string segment(fields[i].data(), fields[i].size());
+            segment.push_back('\0');
+            const int savedErrno = errno;
+            const bool written = GuestCopyOut_nid_no_patch(cursor, segment.data(), segment.size());
+            errno = savedErrno;
+            if (!written) return ERROR_INVALID_VALUE;
+            cursor += spaces[i] + 1;
+            left -= spaces[i] + 1;
+        }
+        return ERROR_OUT_OF_MEMORY;
+    }
     if (require) {
         const int savedErrno = errno;
         const bool written = GuestCopyOut_nid_no_patch(require, &size, sizeof(size));
@@ -464,9 +499,7 @@ int APS5_VABI sceHttpUriParse(SceHttpUriElement* out, const char* src_url, void*
     element.query = strings[5];
     element.fragment = strings[6];
     element.port = parts.port;
-    const int savedErrno = errno;
     const bool written = GuestCopyOut_nid_no_patch(out, &element, sizeof(element));
-    errno = savedErrno;
     if (!written) return ERROR_INVALID_VALUE;
     return 0;
 }
@@ -481,9 +514,7 @@ int APS5_VABI sceHttpUriCopy(SceHttpUriElement* out, const SceHttpUriElement* sr
         if (!ZeroGuest(out, sizeof(SceHttpUriElement))) return ERROR_INVALID_VALUE;
     }
     SceHttpUriElement source{};
-    const int savedErrno = errno;
     const bool copiedSource = GuestCopyIn_nid_no_patch(&source, src, sizeof(source));
-    errno = savedErrno;
     if (!copiedSource) return ERROR_INVALID_URL;
     const char* const fields[] = {source.scheme, source.hostname, source.path, source.username, source.password};
     std::string values[5];
@@ -498,7 +529,7 @@ int APS5_VABI sceHttpUriCopy(SceHttpUriElement* out, const SceHttpUriElement* sr
         used += lengths[i] + 1;
     }
     if (!write) {
-        if (!WriteGuestBytes(require, &used, sizeof(used))) return ERROR_INVALID_VALUE;
+        if (!GuestCopyOut_nid_no_patch(require, &used, sizeof(used))) return ERROR_INVALID_VALUE;
         return 0;
     }
     if (used > prepare) return ERROR_OUT_OF_MEMORY;
@@ -509,7 +540,7 @@ int APS5_VABI sceHttpUriCopy(SceHttpUriElement* out, const SceHttpUriElement* sr
         strings[i] = next;
         std::string segment = values[i];
         segment.push_back('\0');
-        if (!WriteGuestBytes(next, segment.data(), segment.size())) return ERROR_INVALID_VALUE;
+        if (!GuestCopyOut_nid_no_patch(next, segment.data(), segment.size())) return ERROR_INVALID_VALUE;
         next += lengths[i] + 1;
     }
     SceHttpUriElement element;
@@ -520,8 +551,8 @@ int APS5_VABI sceHttpUriCopy(SceHttpUriElement* out, const SceHttpUriElement* sr
     element.username = strings[3];
     element.password = strings[4];
     element.port = port;
-    if (!WriteGuestBytes(out, &element, sizeof(element))) return ERROR_INVALID_VALUE;
-    if (require && !WriteGuestBytes(require, &used, sizeof(used))) return ERROR_INVALID_VALUE;
+    if (!GuestCopyOut_nid_no_patch(out, &element, sizeof(element))) return ERROR_INVALID_VALUE;
+    if (require && !GuestCopyOut_nid_no_patch(require, &used, sizeof(used))) return ERROR_INVALID_VALUE;
     return 0;
 }
 

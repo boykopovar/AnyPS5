@@ -26,7 +26,18 @@ static void CompareCheck(std::uint16_t pointCount, std::vector<std::uint16_t>& c
     GuestOutline guest{static_cast<std::uint16_t>(contours.size()), pointCount, nullptr, nullptr, contours.data(), 0x71};
     FT_Outline native{guest.n_contours, pointCount, nullptr, nullptr, contours.data(), guest.flags};
     const auto before = contours;
-    Require(FT_Outline_Check_nid_postfix(&guest) == FT_Outline_Check(&native));
+    int expected = FT_Outline_Check(&native);
+    if (pointCount && !contours.empty()) {
+        std::int32_t previous = -1;
+        for (const std::uint16_t end : contours) {
+            if (end >= pointCount || static_cast<std::int32_t>(end) <= previous) {
+                expected = FT_Err_Invalid_Argument;
+                break;
+            }
+            previous = end;
+        }
+    }
+    Require(FT_Outline_Check_nid_postfix(&guest) == expected);
     Require(contours == before && guest.flags == 0x71 && guest.points == nullptr && guest.tags == nullptr);
 }
 

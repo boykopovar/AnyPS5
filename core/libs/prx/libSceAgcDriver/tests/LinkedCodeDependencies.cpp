@@ -20,6 +20,15 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace AgcDriver::DriverDetail {
 
@@ -83,7 +92,7 @@ struct DriverTestAccess {
     static bool Final(std::span<const ShaderRecompiler::MemoryRegion> captured, bool pipelined, const PreparedShaderState::UserDataLink* linking) {
         std::vector<Graphics::GuestMemorySnapshot> snapshots;
         if (!pipelined) for (const auto& region : captured) snapshots.push_back({region.guestAddress, region.bytes});
-        const bool current = !Driver::capturedMemoryChanged(captured, snapshots, linking);
+        const bool current = !Driver::capturedMemoryChanged(captured, snapshots, linking, true);
         if (current && !pipelined && std::any_of(snapshots.begin(), snapshots.end(), [](const auto& snapshot) { return !snapshot.compared; })) throw std::runtime_error("a final proof did not mark its snapshot current");
         return current;
     }
@@ -239,7 +248,11 @@ void Run(const std::string& mode, std::string_view watch) {
             if (mode == "data-hit-verify-stale-data") Data = 19u;
             else First[0] = 0x4a020281u;
             AgcDriver::GuestMemory::BumpCollectEpoch();
+#ifdef _WIN32
+            std::signal(SIGABRT, [](int) { TerminateProcess(GetCurrentProcess(), 0); });
+#else
             std::signal(SIGABRT, [](int) { std::_Exit(0); });
+#endif
             DriverTestAccess::Verify(*shader, request, *original, liveWords, *patched);
             throw std::runtime_error("the data-hit verifier accepted a stale hit");
         }
