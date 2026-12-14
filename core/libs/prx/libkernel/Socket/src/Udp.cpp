@@ -839,10 +839,13 @@ extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
 
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native) {
     const int number = ReserveNumber(static_cast<NativeSocket>(native));
-    return number < 0 ? -*__error_nid_postfix() : number;
+    if (number < 0) return -*__error_nid_postfix();
+    File::RememberDescriptor(number, 0);
+    return number;
 }
 
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number) {
+    File::ForgetDescriptor(number);
     ReleaseNumber(number);
 }
 
@@ -2539,6 +2542,9 @@ int APS5_VABI listen_nid_postfix(int descriptor, int backlog) {
     const auto socket = Lookup(descriptor);
     if (!socket) return -1;
     if (socket->type != 1) return Fail(45);
+#ifdef __APPLE__
+    if (backlog > 0) backlog = 3 * std::min(backlog, 128) / 2 + 1;
+#endif
     if (::listen(socket->value, backlog) == 0) return 0;
     int error = NativeError();
 #ifdef _WIN32
@@ -3256,12 +3262,26 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
     std::shared_ptr<Socket> passing;
+    bool streamControl = false;
     if (control) {
         passing = Lookup(descriptor);
         if (!passing) return -1;
-        if (passing->family != GuestUnix) throw std::runtime_error("sendmsg: control data on an IP socket is not implemented");
+        if (passing->family != GuestUnix && passing->type != 1) throw std::runtime_error("sendmsg: control data on an IP datagram socket is not implemented");
+        if (passing->family != GuestUnix) {
+            if (header.controlLength < 12 || header.controlLength > 2048) return Fail(22);
+            std::vector<unsigned char> scratch(header.controlLength);
+            if (!ReadGuest(scratch.data(), header.control, scratch.size())) return Fail(14);
+            bool sendShut = false;
+            {
+                std::lock_guard lock(passing->modeMutex);
+                sendShut = passing->sendShut;
+            }
+            if (sendShut || SendBeforeConnect(*passing))
+                throw std::runtime_error("sendmsg: control data on an unconnected or shut down TCP socket is not implemented");
+            streamControl = true;
+        }
 #ifdef _WIN32
-        if (!Ledgered(*passing))
+        if (!streamControl && !Ledgered(*passing))
             throw std::runtime_error("sendmsg: control data on a Windows AF_UNIX socket other than a SOCK_STREAM or SOCK_SEQPACKET socketpair end is not supported");
 #endif
     }
@@ -3276,6 +3296,7 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
         if (!ReadGuest(buffer.data() + offset, vector.base, vector.length)) return Fail(14);
         offset += vector.length;
     }
+    if (streamControl) return Fail(22);
     if (passing) {
         sender = passing;
         return SendPassing(*passing, header, buffer, flags);

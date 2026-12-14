@@ -79,7 +79,8 @@ void Driver::tagUserValueWords(DispatchVariant& variant, const DrawProgram& prog
             if (word == value && (slot >= forwarded.size() || forwarded[slot] != index)) return true;
         }
         if (std::any_of(compiled.specialization.begin(), compiled.specialization.end(), [&](const auto& constant) { return constant.value == value; })) return true;
-        return std::find(variant.words.begin(), variant.words.end(), value) != variant.words.end();
+        if (variant.chunks.empty()) return std::find(variant.words.begin(), variant.words.end(), value) != variant.words.end();
+        return std::any_of(variant.chunks.begin(), variant.chunks.end(), [&](const std::shared_ptr<const CapturedChunk>& chunk) { return std::find(chunk->words.begin(), chunk->words.end(), value) != chunk->words.end(); });
     };
     const auto readThrough = [&](const std::uint32_t* descriptor) {
         const auto base = static_cast<std::uint64_t>(descriptor[0]) | static_cast<std::uint64_t>(descriptor[1] & 0xffffu) << 32u;
@@ -206,9 +207,15 @@ std::size_t dropEveryOther(TMap& map) {
 
 }
 
-void Driver::learnPendingRelocation() {
-    const auto pending = drawRelocationPending;
-    drawRelocationPending = {};
+void Driver::learnPendingRelocation(std::uint64_t key) {
+    const auto pending = drawRelocationsPending.find(key);
+    if (pending == drawRelocationsPending.end()) return;
+    const auto learned = pending->second;
+    drawRelocationsPending.erase(pending);
+    learnPendingRelocation(learned);
+}
+
+void Driver::learnPendingRelocation(const DrawRelocationPending& pending) {
     if (pending.key == 0) return;
     const auto inserted = drawCache.find(pending.key);
     std::shared_ptr<const DrawEntry> learned;
@@ -402,7 +409,7 @@ std::shared_ptr<DispatchVariant> Driver::cloneVariant(const DispatchVariant& var
     copy->runBases = variant.runBases;
     copy->relocatableWords = variant.relocatableWords;
     copy->decodePointerWords = variant.decodePointerWords;
-    copy->words = variant.words;
+    copy->words = CapturedWords(variant);
     copy->forgetSerial = variant.forgetSerial;
     copy->compiled = variant.compiled;
     copy->shader = variant.shader;
