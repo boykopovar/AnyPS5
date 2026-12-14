@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
@@ -26,8 +27,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -1517,6 +1520,194 @@ std::uint64_t ReadBudget(const Context& context) {
     return SampledTextureCacheBudget(context);
 }
 
+constexpr std::uint64_t MiB = 1ull << 20u;
+constexpr std::uint64_t GiB = 1ull << 30u;
+constexpr std::uint64_t IdleBufferBytes = 8 * MiB;
+constexpr std::uint64_t BusyBufferBytes = 16 * MiB;
+constexpr std::uint64_t SpareBufferBytes = 96 * MiB;
+
+struct SampledBudgetProbe {
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint32_t heap = 0;
+    std::uint64_t usage = 2 * GiB;
+    VkDeviceMemory idle = VK_NULL_HANDLE;
+    unsigned queriesAfterReclaim = 0;
+    bool zeroAfterReclaim = false;
+} sampledBudgetProbe;
+
+void VKAPI_PTR ReportSampledBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto& probe = sampledBudgetProbe;
+    auto* reported = static_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(properties->pNext);
+    reported->heapBudget[probe.heap] = 8 * GiB;
+    reported->heapUsage[probe.heap] = probe.usage;
+    if (probe.idle == VK_NULL_HANDLE) return;
+    const auto recorded = MemoryAccounting::Read(probe.device);
+    if (std::any_of(recorded.allocations.begin(), recorded.allocations.end(), [&](const auto& allocation) { return allocation.memory == probe.idle; })) return;
+    ++probe.queriesAfterReclaim;
+    if (probe.zeroAfterReclaim) {
+        reported->heapBudget[probe.heap] = 0;
+        return;
+    }
+    reported->heapBudget[probe.heap] += 64 * MiB;
+    reported->heapUsage[probe.heap] -= IdleBufferBytes;
+}
+
+class StandardErrorCapture {
+public:
+    StandardErrorCapture() {
+        std::fflush(stderr);
+        file = std::tmpfile();
+        Require(file != nullptr, "could not open a file for the standard error capture");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        Require(saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0, "could not redirect the standard error");
+#else
+        saved = dup(fileno(stderr));
+        Require(saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0, "could not redirect the standard error");
+#endif
+    }
+
+    ~StandardErrorCapture() {
+        const auto text = Finish();
+        std::fputs(text.c_str(), stderr);
+    }
+
+    std::string Finish() {
+        std::string text;
+        if (file == nullptr) return text;
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        file = nullptr;
+        return text;
+    }
+
+    StandardErrorCapture(const StandardErrorCapture&) = delete;
+    StandardErrorCapture& operator=(const StandardErrorCapture&) = delete;
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+std::optional<std::uint64_t> ReportedField(const std::string& text, std::string_view line, std::string_view field) {
+    const auto start = text.find(line);
+    if (start == std::string::npos) return std::nullopt;
+    const auto end = text.find('\n', start);
+    const auto at = text.find(std::string(" ") + std::string(field) + "=", start);
+    if (at == std::string::npos || (end != std::string::npos && at > end)) return std::nullopt;
+    return std::strtoull(text.c_str() + at + field.size() + 2, nullptr, 10);
+}
+
+bool TestSampledBudgetPressure(Context context, bool zeroReread) {
+    const auto heap = LargestDeviceLocalHeap(context.memory);
+    Require(heap.has_value(), "the pressure fixture needs a device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, 16 * GiB);
+    const auto* memoryTypes = context.memory.memoryTypes;
+    const auto count = std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    if (std::none_of(memoryTypes, memoryTypes + count, [&](const auto& type) { return type.heapIndex == *heap && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0; })) {
+        std::puts("skipped, sampled pressure reclaim requires a dedicated device heap");
+        return false;
+    }
+    const auto findBuffer = [&](std::uint64_t bytes, bool retained = false) {
+        const auto snapshot = MemoryAccounting::Read(context.device);
+        const auto found = std::find_if(snapshot.allocations.begin(), snapshot.allocations.end(), [&](const auto& allocation) {
+            return allocation.heap == *heap && allocation.bytes == bytes && allocation.retained == (retained ? bytes : 0u);
+        });
+        return found == snapshot.allocations.end() ? VK_NULL_HANDLE : found->memory;
+    };
+    static_cast<void>(GetBufferPool(context));
+    {
+        Buffer spare(context, SpareBufferBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        Require(findBuffer(SpareBufferBytes) != VK_NULL_HANDLE, "the spare fixture buffer was not allocated on the sampled heap");
+    }
+    {
+        Buffer idle(context, IdleBufferBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        sampledBudgetProbe.idle = findBuffer(IdleBufferBytes);
+        Require(sampledBudgetProbe.idle != VK_NULL_HANDLE, "the idle fixture buffer was not allocated on the sampled heap");
+    }
+    auto busy = std::make_shared<Buffer>(context, BusyBufferBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const auto busyMemory = findBuffer(BusyBufferBytes);
+    Require(busyMemory != VK_NULL_HANDLE, "the busy fixture buffer was not allocated on the sampled heap");
+    Recorder recorder(context);
+    recorder.Activate();
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(recorder.Commands(), busy->Handle(), 0, VK_WHOLE_SIZE, 0);
+    recorder.Keep(std::move(busy));
+    sampledBudgetProbe.device = context.device;
+    sampledBudgetProbe.heap = *heap;
+    context.memoryProperties2 = ReportSampledBudget;
+    constexpr auto healthy = 5 * GiB + 256 * MiB;
+    Require(SampledTextureCacheBudget(context) == healthy, "the healthy heap changed the sampled budget");
+    Require(ReadBudget(context) == healthy, "the healthy heap changed the sampled budget after polling");
+    Require(findBuffer(IdleBufferBytes, true) == sampledBudgetProbe.idle, "the healthy heap reclaimed an idle buffer");
+    sampledBudgetProbe.usage = healthy + 4 * MiB;
+    Require(ReadBudget(context) > 2 * GiB, "one marginal report drove admission to the floor");
+    Require(findBuffer(IdleBufferBytes, true) == sampledBudgetProbe.idle, "one marginal report reclaimed a buffer");
+    sampledBudgetProbe.zeroAfterReclaim = zeroReread;
+    std::string report;
+    std::uint64_t budget = 0;
+    {
+        StandardErrorCapture capture;
+        budget = ReadBudget(context);
+        report = capture.Finish();
+    }
+    std::fputs(report.c_str(), stderr);
+    Require(findBuffer(IdleBufferBytes, true) == VK_NULL_HANDLE, "sampled pressure reached the floor with an idle device buffer");
+    if (zeroReread) {
+        const auto hostBudget = ReportedField(report, "sampled-pressure=reclaim", "host_admission_budget_bytes");
+        Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == TextureCacheBudget(context.BudgetMemory()), "a zero heap report after reclaiming did not fall back to the static budget");
+        Require(hostBudget == budget, "a zero heap report after reclaiming left host admission on the earlier heap report");
+    } else {
+        Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == 2 * GiB + 64 * MiB, "sampled admission did not use the fresh heap report after reclaiming");
+        Require(HostBackedAdmissionBudgetForTest(context) < budget, "host-backed admission did not take the host admission limit of its own budget source");
+        auto moved = context;
+        const auto other = moved.memory.memoryHeapCount < VK_MAX_MEMORY_HEAPS ? moved.memory.memoryHeapCount : (*heap + 1u) % VK_MAX_MEMORY_HEAPS;
+        moved.memory.memoryHeapCount = std::max(moved.memory.memoryHeapCount, other + 1u);
+        moved.memory.memoryHeaps[other] = {2 * moved.memory.memoryHeaps[*heap].size, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        Require(LargestDeviceLocalHeap(moved.BudgetMemory()) == other, "the fixture did not move the largest device-local heap");
+        Require(HostBackedAdmissionBudgetForTest(moved) == budget, "host-backed admission kept the host admission limit after the largest device-local heap changed");
+    }
+    Require(findBuffer(BusyBufferBytes) == busyMemory, "sampled pressure reclaimed a buffer with pending GPU use");
+    Require(findBuffer(SpareBufferBytes, true) != VK_NULL_HANDLE, "sampled pressure reclaimed the oversized oldest buffer");
+    recorder.Sync();
+    return true;
+}
+
+void TestSampledBudgetHeap(Context context) {
+    const auto selected = LargestDeviceLocalHeap(context.memory);
+    Require(selected.has_value(), "the heap fixture needs a device-local heap");
+    context.memoryProperties2 = nullptr;
+    Block block(context);
+    auto offHeap = context;
+    const auto other = (*selected + 1u) % VK_MAX_MEMORY_HEAPS;
+    offHeap.memory.memoryHeapCount = std::max(offHeap.memory.memoryHeapCount, other + 1u);
+    for (auto& type : offHeap.memory.memoryTypes) type.heapIndex = other;
+    offHeap.memory.memoryHeaps[other] = {GiB, 0};
+    auto held = Sampled(offHeap, block.Surface(0));
+    Require(held != nullptr && held->AllocationBytes() != 0, "the fixture did not create an owned sampled texture");
+    sampledBudgetProbe.heap = *selected;
+    context.memoryProperties2 = ReportSampledBudget;
+    constexpr auto healthy = 5 * GiB + 256 * MiB;
+    Require(ReadBudget(context) == healthy, "an off-heap sampled image inflated the selected heap's credit");
+
+    auto padded = Resource(block.Surface(1));
+    padded.tileMode = TextureTileMode::kLinear;
+    padded.linearPitch = Side * 8u;
+    const auto storage = CachedStorageSurface(context, padded);
+    Require(storage != nullptr && storage->Cached() && storage->GuestBytes() > storage->AllocationBytes(), "the fixture did not cache a padded storage image");
+    const auto padding = storage->GuestBytes() - storage->AllocationBytes();
+    Require(ReadBudget(context) == healthy - padding, "guest padding inflated the storage image credit on the sampled heap");
+}
+
 constexpr std::uint64_t PressedUsage = ReportedBudget - 9ull * (1ull << 30u);
 
 void VKAPI_PTR ReportPressure(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
@@ -2215,8 +2406,9 @@ void lookupMemoProofTests(const Context& context, const std::string& mode) {
 
 int main(int argc, char** argv) {
     try {
-        const bool memory = argc > 1 && std::string(argv[1]) == "memory";
         const std::string mode = argc > 1 ? argv[1] : "";
+        const bool memory = mode == "memory";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -2233,10 +2425,10 @@ int main(int argc, char** argv) {
         const bool recover = mode == "recover-sampled" || mode == "recover-storage" || mode == "recover-srgb" || mode == "recover-repack";
         const bool largeSurfaces = recover || mode == "surface-import";
 #ifdef _WIN32
-        if (!memory && mode != "budget-report-age") _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
+        if (!dynamicBudget) _putenv_s("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1");
         if (std::getenv("APS5_TEMPLATE_AUDIT_MS") == nullptr) _putenv_s("APS5_TEMPLATE_AUDIT_MS", "250");
 #else
-        if (!memory && mode != "budget-report-age") setenv("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1", 1);
+        if (!dynamicBudget) setenv("APS5_TEXTURE_CACHE_MIB", largeSurfaces ? "16" : "1", 1);
         setenv("APS5_TEMPLATE_AUDIT_MS", "250", 0);
 #endif
         std::unique_ptr<Device> device;
@@ -2254,6 +2446,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto context = device->GetContext();
+        if (mode == "budget-pressure" || mode == "budget-pressure-zero") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            return TestSampledBudgetPressure(context, mode == "budget-pressure-zero") ? 0 : VulkanTestSkipped;
+        }
         if (mode == "budget-report-age") {
             try {
                 std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -2281,6 +2477,12 @@ int main(int argc, char** argv) {
         }
         TextureDetiler detiler(context);
         context.detiler = &detiler;
+        if (mode == "budget-heap") {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            TestSampledBudgetHeap(context);
+            ClearCachedTextures(context.device);
+            return 0;
+        }
         if (resources) {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             if (!resourceCacheTests(context, mode)) return VulkanTestSkipped;
@@ -2376,7 +2578,7 @@ int main(int argc, char** argv) {
         std::puts("sampled texture cache budget tests passed");
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
     }
 }
