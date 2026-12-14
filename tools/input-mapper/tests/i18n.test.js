@@ -58,6 +58,28 @@ test('translated controller diagnostics preserve button names and None', () => {
     assert.equal(diagnostic('ar-EG', 'SDLButton:a: expected a PlayStation button or None.'), 'SDLButton:a: القيمة لازم تكون زرار PlayStation أو None.');
 });
 
+test('Simplified Chinese labels and status messages identify the binding, filename and line', () => {
+    const binding = translate('zh-Hans', 'bindingLabel', {action: 'Cross', number: 2});
+    assert.equal(translate('zh-Hans', 'captureLabel', {binding}), 'Cross 的第 2 个绑定：录入按键');
+    assert.equal(translate('zh-Hans', 'captured', {value: 'Return', action: 'Cross'}), '已为 Cross 录入 Return。');
+    assert.equal(translate('zh-Hans', 'imported', {name: 'anyps5-input.PPSA01234.ini'}), '已导入 anyps5-input.PPSA01234.ini。');
+    const {errors} = parseIni('MouseStickTarget = Right\nMouseSensitivity = 0\n');
+    const {line, message} = errors[0];
+    assert.equal(translate('zh-Hans', 'line', {line, message: diagnostic('zh-Hans', message)}),
+        '第 2 行：MouseSensitivity 必须大于 0 且不超过 10。');
+});
+
+test('Simplified Chinese diagnostics preserve INI tokens and input names', () => {
+    assert.equal(diagnostic('zh-Hans', 'SDLButton:a: expected a PlayStation button or None.'), 'SDLButton:a 的值必须是 PlayStation 按键名或 None。');
+    assert.equal(diagnostic('zh-Hans', 'KEY:Keypad : controls Triangle and L1 (built-in).'), 'KEY:Keypad : 同时控制 Triangle 和 L1（默认）。');
+    assert.equal(diagnostic('zh-Hans', "Unknown SDL controller button 'left and right'."), '无法识别 SDL 手柄按键“left and right”。');
+    assert.equal(diagnostic('zh-Hans', "Unknown SDL controller button 'INI content must be text.'."),
+        '无法识别 SDL 手柄按键“INI content must be text.”。');
+    assert.equal(diagnostic('zh-Hans', captureKey({key: 'Dead', code: 'BracketRight'}).error),
+        '无法准确识别输入法组字时的按键或死键。请从列表中选择 SDL 按键。');
+    assert.equal(diagnostic('zh-Hans', 'Unexpected diagnostic'), 'Unexpected diagnostic');
+});
+
 test('capture diagnostics are fully translated', () => {
     const message = captureKey({key: 'Dead', code: 'BracketRight'}).error;
     assert.equal(diagnostic('sv', message), 'Döda tangenter och kombinationstangenter är tvetydiga. Välj en SDL-tangent i listan.');
@@ -70,6 +92,19 @@ test('Egyptian diagnostics translate setting refusals with their names and range
     assert.equal(diagnostic('ar-EG', 'MouseSensitivity must be a number greater than 0 and at most 10.'), 'MouseSensitivity لازم يكون رقم أكبر من 0 وبحد أقصى 10.');
     assert.equal(diagnostic('ar-EG', 'MouseCurve must be a number from 0.2 to 5.'), 'MouseCurve لازم يكون رقم من 0.2 لـ 5.');
     assert.equal(diagnostic('ar-EG', 'MadeUp: unknown input setting.'), 'الإعداد MadeUp مش معروف.');
+});
+
+test('TURBO and TurboRateHz diagnostics are translated in each locale that translates the native messages', () => {
+    assert.equal(diagnostic('pt-BR', 'Cross: Turbo can only be used on a pad button.'), 'Cross: Turbo só pode ser usado em um botão do controle.');
+    assert.equal(diagnostic('pt-BR', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz deve ser um número inteiro de 1 a 30.');
+    assert.equal(diagnostic('es', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross: Turbo no puede usar la rueda del ratón.');
+    assert.equal(diagnostic('es', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz debe ser un número entero de 1 a 30.');
+    assert.equal(diagnostic('fr', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross : Turbo ne peut pas utiliser la molette de la souris.');
+    assert.equal(diagnostic('fr', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz doit être un nombre entier de 1 à 30.');
+    assert.equal(diagnostic('sv', 'Cross: Turbo can only be used on a pad button.'), 'Cross: Turbo kan bara användas på en pad-knapp.');
+    assert.equal(diagnostic('sv', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz måste vara ett heltal från 1 till 30.');
+    assert.equal(diagnostic('ar-EG', 'Cross: Turbo cannot use the mouse wheel.'), 'Cross: Turbo مينفعش يستخدم عجلة الماوس.');
+    assert.equal(diagnostic('ar-EG', 'TurboRateHz must be a whole number from 1 to 30.'), 'TurboRateHz لازم يكون رقم صحيح من 1 لـ 30.');
 });
 
 test('Portuguese diagnostics keep action and type tokens', () => {

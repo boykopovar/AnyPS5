@@ -55,17 +55,18 @@
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl3/include/Api.hpp"
+#include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
-#include <cerrno>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -97,7 +98,7 @@ void ClearAndFree(void* data, std::size_t size) {
 void FreeString(Asn1String* value) {
     if (!value) return;
     if (value->data && !(value->flags & NoFreeFlag)) {
-        if (value->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (value->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(value->data, static_cast<std::size_t>(value->length));
     }
     value->data = nullptr;
@@ -106,27 +107,26 @@ void FreeString(Asn1String* value) {
     free_nid_postfix(value);
 }
 
-bool ReadDerLength(const unsigned char*& cursor, const unsigned char* end, std::size_t& length) {
-    if (cursor == end) return false;
-    const unsigned char first = *cursor++;
-    if (first < 0x80) {
-        length = first;
-        return true;
+struct HostNumber {
+    HostNumber() {
+        mbedtls_mpi_init(&value);
     }
-    const int count = first & 0x7f;
-    if (count == 0 || count > 2 || end - cursor < count) return false;
-    length = 0;
-    for (int index = 0; index < count; ++index) length = (length << 8) | *cursor++;
-    return true;
-}
 
-Bignum* ReadDerInteger(const unsigned char*& cursor, const unsigned char* end) {
-    std::size_t length = 0;
-    if (cursor == end || *cursor++ != 0x02 || !ReadDerLength(cursor, end, length)) return nullptr;
-    if (length == 0 || static_cast<std::size_t>(end - cursor) < length) return nullptr;
-    Bignum* value = BN_bin2bn_nid_postfix(cursor, static_cast<int>(length), nullptr);
-    cursor += length;
-    return value;
+    ~HostNumber() {
+        mbedtls_mpi_free(&value);
+    }
+
+    HostNumber(const HostNumber&) = delete;
+    HostNumber& operator=(const HostNumber&) = delete;
+
+    mbedtls_mpi value;
+};
+
+Bignum* ToBignum(const mbedtls_mpi& number) {
+    std::vector<unsigned char> bytes(mbedtls_mpi_size(&number));
+    if (mbedtls_mpi_write_binary(&number, bytes.data(), bytes.size()) != 0)
+        throw std::runtime_error("ECDSA_do_sign: mbedtls_mpi_write_binary failed");
+    return BN_bin2bn_nid_postfix(bytes.data(), static_cast<int>(bytes.size()), nullptr);
 }
 
 void FreeObject(LibreSslAsn1Object* object) {
@@ -138,7 +138,7 @@ void FreeObject(LibreSslAsn1Object* object) {
         object->longName = nullptr;
     }
     if (object->flags & 0x08) {
-        if (object->data && object->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (object->data && object->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(const_cast<unsigned char*>(object->data), static_cast<std::size_t>(object->length));
         object->data = nullptr;
         object->length = 0;
@@ -162,18 +162,23 @@ void APS5_VABI ECDSA_SIG_get0_nid_postfix(const LibreSsl3EcdsaSig* sig, const vo
     const bool written = read && writable && (!r || GuestCopyOut_nid_no_patch(r, &local.r, sizeof(*r))) && (!s || GuestCopyOut_nid_no_patch(s, &local.s, sizeof(*s)));
     errno = savedErrno;
     if (!written)
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value) {
     if (!value) return;
-    void* element = value->value.pointer;
+    Asn1Type local{};
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&local, value, sizeof(local))) GuestFault_nid_no_patch(__func__);
+    }
+    void* element = local.value.pointer;
     if (element) {
-        if (value->type == ObjectType) {
+        if (local.type == ObjectType) {
             FreeObject(static_cast<LibreSslAsn1Object*>(element));
-        } else if (value->type == AnyType) {
+        } else if (local.type == AnyType) {
             ASN1_TYPE_free_nid_postfix(static_cast<Asn1Type*>(element));
-        } else if (value->type != BooleanType && value->type != NullType) {
+        } else if (local.type != BooleanType && local.type != NullType) {
             FreeString(static_cast<Asn1String*>(element));
         }
     }
@@ -198,8 +203,8 @@ LibreSsl3EcdsaSig* APS5_VABI ECDSA_SIG_new_nid_postfix(void) {
 }
 
 int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r, Bignum* s) {
-    if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     if (!r || !s) return 0;
+    if (!signature) throw std::invalid_argument(std::string(__func__) + ": null signature");
     LibreSsl3EcdsaSig host{};
     const LibreSsl3EcdsaSig updated{r, s};
     {
@@ -223,29 +228,22 @@ int APS5_VABI ECDSA_SIG_set0_nid_postfix(LibreSsl3EcdsaSig* signature, Bignum* r
 
 LibreSsl3EcdsaSig* APS5_VABI ECDSA_do_sign_nid_postfix(const unsigned char* digest, int digestLength, EcKey* key) {
     if (!key) throw std::invalid_argument(std::string(__func__) + ": null key");
-    const int size = ECDSA_size_nid_postfix(key);
-    if (size <= 0) return nullptr;
-    std::vector<unsigned char> encoded(static_cast<std::size_t>(size));
-    unsigned int length = 0;
-    if (ECDSA_sign_nid_postfix(0, digest, digestLength, encoded.data(), &length, key) != 1) return nullptr;
-    if (length > encoded.size()) NotImplemented_nid_no_patch(__func__);
-    const unsigned char* cursor = encoded.data();
-    const unsigned char* end = cursor + length;
-    std::size_t sequenceLength = 0;
-    if (cursor == end || *cursor++ != 0x30 || !ReadDerLength(cursor, end, sequenceLength) || sequenceLength != static_cast<std::size_t>(end - cursor))
-        NotImplemented_nid_no_patch(__func__);
-    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> r(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
-    if (!r) return nullptr;
-    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> s(ReadDerInteger(cursor, end), &BN_free_nid_postfix);
-    if (!s || cursor != end) return nullptr;
+    if (ECDSA_size_nid_postfix(key) <= 0) return nullptr;
+    HostNumber r;
+    HostNumber s;
+    if (!EcdsaSignNumbers_nid_no_patch(digest, digestLength, key, &r.value, &s.value, "ECDSA_sign")) return nullptr;
+    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> guestR(ToBignum(r.value), &BN_free_nid_postfix);
+    if (!guestR) return nullptr;
+    std::unique_ptr<Bignum, decltype(&BN_free_nid_postfix)> guestS(ToBignum(s.value), &BN_free_nid_postfix);
+    if (!guestS) return nullptr;
     LibreSsl3EcdsaSig* signature = ECDSA_SIG_new_nid_postfix();
     if (!signature) return nullptr;
-    if (ECDSA_SIG_set0_nid_postfix(signature, r.get(), s.get()) != 1) {
+    if (ECDSA_SIG_set0_nid_postfix(signature, guestR.get(), guestS.get()) != 1) {
         ECDSA_SIG_free_nid_postfix(signature);
         return nullptr;
     }
-    r.release();
-    s.release();
+    guestR.release();
+    guestS.release();
     return signature;
 }
 

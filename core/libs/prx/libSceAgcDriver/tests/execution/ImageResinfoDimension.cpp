@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -134,6 +135,7 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        Check(*device, Query2D, Descriptor(Type2D, 1u), "2D", {Size, Size, 0u, 1u}, {Size, Size, 0u, 1u});
         Check(*device, QueryCube, Descriptor(TypeCube, 6u), "cube", {Size, Size, 6u, 1u}, {Size, Size, 0u, 1u});
         Check(*device, Query3D, Descriptor(Type3D, 4u), "3D", {Size, Size, 4u, 1u}, {Size, Size, 4u, 1u});
         Check(*device, Query2DArray, Descriptor(Type2DArray, 3u), "2D array", {Size, Size, 3u, 1u}, {Size, Size, 0u, 1u});
@@ -145,6 +147,7 @@ int main() {
             const auto msaa = Descriptor(Type2DMsaa, 1u, log2Fragments);
             CheckMsaa(*device, Query2DMsaa, msaa, fragments);
             CheckMsaa(*device, Query2D, msaa, fragments + " under DIM 2D");
+            AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
         }
         std::puts("image resinfo dimension tests passed");
         return 0;

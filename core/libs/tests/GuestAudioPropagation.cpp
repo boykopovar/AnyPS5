@@ -354,7 +354,7 @@ int main() {
     Require(sourceInfo.direction[0] == 0.0f && sourceInfo.direction[1] == 0.0f && sourceInfo.direction[2] == 1.0f, "default source direction");
     Require(sourceInfo.attribute2Mode == 3 && sourceInfo.attribute2Values[0] == 100.0f && sourceInfo.attribute2Values[1] == 1.0f && sourceInfo.attribute2Values[2] == 1.0f, "default source second attribute");
     Require(sourceInfo.attribute3Values[0] == 1.0f && sourceInfo.attribute3Values[1] == 30.0f && sourceInfo.attribute3Values[2] == 0.7f && sourceInfo.attribute3Values[3] == 270.0f, "default source third attribute");
-    Require(sourceInfo.pathCapacity == AudioPropagation::MaxPaths, "default source path capacity");
+    Require(sourceInfo.pathCapacity == systemInfo.pathCapacityPerSource, "default source path capacity");
     Require(sceAudioPropagationSourceQueryInfo(source, nullptr) == AudioPropagation::ErrorNullPointer, "null source info output");
     Require(sceAudioPropagationSourceQueryInfo(source + 16, &sourceInfo) == AudioPropagation::ErrorInvalidHandle, "unknown source info");
     errno = 71;
@@ -458,7 +458,7 @@ int main() {
     RequireThrows<std::runtime_error>([&] { sceAudioPropagationResetAttributes(resets, 1); }, "attribute 10 returned while its contract is unresolved");
 
     std::uint32_t count = 7;
-    Require(sceAudioPropagationSourceGetAudioPathCount(source, &count) == 0 && count == AudioPropagation::MaxPaths, "source path pool size");
+    Require(sceAudioPropagationSourceGetAudioPathCount(source, &count) == 0 && count == systemInfo.pathCapacityPerSource, "source path pool size");
     errno = 71;
     Require(sceAudioPropagationSourceGetAudioPathCount(source, reinterpret_cast<std::uint32_t*>(0x10)) == AudioPropagation::ErrorNullPointer, "unwritable count output");
     Require(errno == 71, "errno preserved on unwritable count output");
@@ -470,8 +470,8 @@ int main() {
     AudioPropagationHandle repeated = 0;
     Require(sceAudioPropagationSourceGetAudioPath(source, 0, &repeated) == 0 && repeated == path, "path handle is unstable");
     AudioPropagationHandle lastPath = 0;
-    Require(sceAudioPropagationSourceGetAudioPath(source, AudioPropagation::MaxPaths - 1, &lastPath) == 0 && lastPath != path, "last path slot");
-    Require(sceAudioPropagationSourceGetAudioPath(source, AudioPropagation::MaxPaths, &repeated) == AudioPropagation::ErrorInvalidArgument, "out of range path slot");
+    Require(sceAudioPropagationSourceGetAudioPath(source, count - 1, &lastPath) == 0 && lastPath != path, "last path slot");
+    Require(sceAudioPropagationSourceGetAudioPath(source, count, &repeated) == AudioPropagation::ErrorInvalidArgument, "out of range path slot");
     Require(repeated == path, "rejected path lookup changed the output");
     Require(sceAudioPropagationSourceGetAudioPath(source, 0, nullptr) == AudioPropagation::ErrorNullPointer, "null path output");
     {
@@ -542,13 +542,26 @@ int main() {
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceSetAudioPath(path, reinterpret_cast<const AudioPropagation::AudioPath*>(0x10), 1.0f); }, "unreadable path data");
     Require(sceAudioPropagationPathGetNumPoints(path, &count) == 0 && count == 2, "rejected update changed path state");
 
-    std::uint8_t rays[AudioPropagation::RaySize * 2]{};
-    count = 7;
-    Require(sceAudioPropagationSystemGetRays(system, rays, &count) == 0 && count == 0, "system requested rays");
-    count = 7;
-    Require(sceAudioPropagationSourceGetRays(source, rays, &count) == 0 && count == 0, "source requested rays");
+    AudioPropagation::Ray rays[AudioPropagation::SystemRayCount]{};
+    for (auto& ray : rays) ray.desc = {AudioPropagation::RayId, AudioPropagation::RaySize};
+    count = AudioPropagation::SystemRayCount;
+    Require(sceAudioPropagationSystemGetRays(system, rays, &count) == 0 && count == AudioPropagation::SystemRayCount, "system requested rays");
+    count = AudioPropagation::SystemRayCount - 1;
+    Require(sceAudioPropagationSystemGetRays(system, rays, &count) == AudioPropagation::ErrorInvalidArgument, "system ray capacity");
+    rays[5].desc.size = 0;
+    count = AudioPropagation::SystemRayCount;
+    Require(sceAudioPropagationSystemGetRays(system, rays, &count) == AudioPropagation::ErrorInvalidDescriptor, "system ray descriptor");
+    rays[5].desc.size = AudioPropagation::RaySize;
+    count = AudioPropagation::SourceRayCount;
+    Require(sceAudioPropagationSourceGetRays(source, rays, &count) == 0 && count == AudioPropagation::SourceRayCount, "source requested rays");
     Require(sceAudioPropagationSourceGetRays(source, rays, reinterpret_cast<std::uint32_t*>(0x10)) == AudioPropagation::ErrorNullPointer, "unwritable source ray count");
     RequireThrows<std::invalid_argument>([&] { sceAudioPropagationSourceGetRays(source, rays, nullptr); }, "rays without count");
+    count = AudioPropagation::SourceRayCount - 1;
+    Require(sceAudioPropagationSourceGetRays(source, rays, &count) == AudioPropagation::ErrorInvalidArgument, "source ray capacity");
+    rays[0].desc.id = 0;
+    count = AudioPropagation::SourceRayCount;
+    Require(sceAudioPropagationSourceGetRays(source, rays, &count) == AudioPropagation::ErrorInvalidDescriptor, "source ray descriptor");
+    rays[0].desc.id = AudioPropagation::RayId;
     Require(sceAudioPropagationSystemSetRays(system, rays, 0) == 0, "empty ray results failed");
     RequireThrows<std::runtime_error>([&] { sceAudioPropagationSystemSetRays(system, rays, 1); }, "unrequested ray results");
     Require(sceAudioPropagationSourceCalculateAudioPaths(source, rays, 0, 1, nullptr, 0) == AudioPropagation::ErrorNullPointer, "path calculation null output");
@@ -1284,6 +1297,27 @@ int main() {
         }
         Require(within(ramp.out[0], 0.0236880f, 2e-6f) && within(ramp.out[512], 0.0177660f, 2e-6f), "one-frame linear ramp after a path gain change");
         Require(sceAudioPropagationSystemDestroy(ramp.system) == 0, "render system destroy");
+    }
+
+    {
+        auto secondOrder = options;
+        secondOrder.reflectionOrder = 2;
+        auto secondOrderMemory = Memory();
+        Require(sceAudioPropagationSystemQueryMemory(&secondOrder, &secondOrderMemory) == 0, "second-order memory query");
+        std::vector<std::uint64_t> storage((secondOrderMemory.size_cpu_mem + 7) / 8);
+        secondOrderMemory.p_cpu_mem = storage.data();
+        AudioPropagationHandle secondOrderSystem = 0;
+        AudioPropagationHandle secondOrderSource = 0;
+        Require(sceAudioPropagationSystemCreate(&secondOrder, &secondOrderMemory, &secondOrderSystem) == 0, "second-order system create");
+        Require(sceAudioPropagationSourceCreate(secondOrderSystem, &secondOrderSource) == 0, "second-order source create");
+        AudioPropagation::SourceInfo secondOrderInfo{};
+        std::uint32_t secondOrderCount = 0;
+        AudioPropagationHandle secondOrderPath = 0;
+        Require(sceAudioPropagationSourceQueryInfo(secondOrderSource, &secondOrderInfo) == 0 && secondOrderInfo.pathCapacity == 36, "second-order source info capacity");
+        Require(sceAudioPropagationSourceGetAudioPathCount(secondOrderSource, &secondOrderCount) == 0 && secondOrderCount == 36, "second-order path count");
+        Require(sceAudioPropagationSourceGetAudioPath(secondOrderSource, 35, &secondOrderPath) == 0 && secondOrderPath != 0, "last second-order path slot");
+        Require(sceAudioPropagationSourceGetAudioPath(secondOrderSource, 36, &secondOrderPath) == AudioPropagation::ErrorInvalidArgument, "out of range second-order path slot");
+        Require(sceAudioPropagationSystemDestroy(secondOrderSystem) == 0, "second-order system destroy");
     }
 
     std::puts("AudioPropagation tests passed");

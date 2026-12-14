@@ -1,10 +1,12 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_OUTLINE_H
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +30,10 @@ static void Check(bool value, int line) {
     }
 }
 #define Require(value) Check((value), __LINE__)
+
+static void ClobberErrno(std::uintptr_t, std::size_t) {
+    errno = 99;
+}
 
 class GuardedTail {
 public:
@@ -130,6 +136,24 @@ int main() {
     Require(FT_Outline_Get_Bitmap_nid_postfix(nullptr, &outline, &bitmap) == FT_Outline_Get_Bitmap(nullptr, &nativeOutline, &nativeBitmap));
     pixels.fill(0);
     const auto unmapped = std::uintptr_t{0x10};
+    errno = 71;
+    Require(FT_Outline_Get_Bitmap_nid_postfix(reinterpret_cast<GuestLibrary*>(unmapped), &outline, &bitmap) ==
+            FT_Outline_Get_Bitmap(nullptr, &nativeOutline, &nativeBitmap));
+    Require(errno == 71);
+    GuardedTail shortLibrary(sizeof(FT_Library) - 1);
+    std::memset(shortLibrary.As<unsigned char>(), 0, sizeof(FT_Library) - 1);
+    errno = 71;
+    Require(FT_Outline_Get_Bitmap_nid_postfix(shortLibrary.As<GuestLibrary>(), &outline, &bitmap) ==
+            FT_Outline_Get_Bitmap(nullptr, &nativeOutline, &nativeBitmap));
+    Require(errno == 71);
+    errno = 71;
+    Require(FT_Outline_Get_Bitmap_nid_postfix(reinterpret_cast<GuestLibrary*>(unmapped), &outline, nullptr) ==
+            FT_Outline_Get_Bitmap(nullptr, &nativeOutline, nullptr));
+    Require(errno == 71);
+    errno = 71;
+    Require(FT_Outline_Get_Bitmap_nid_postfix(reinterpret_cast<GuestLibrary*>(unmapped), &outline, reinterpret_cast<const GuestBitmap*>(unmapped)) ==
+            FT_Outline_Get_Bitmap(nullptr, &nativeOutline, nullptr));
+    Require(errno == 71);
     Require(FT_Outline_Get_Bitmap_nid_postfix(&library, &outline, reinterpret_cast<const GuestBitmap*>(unmapped)) ==
             FT_Outline_Get_Bitmap(native, &nativeOutline, nullptr));
     Require(FT_Outline_Get_Bitmap_nid_postfix(&library, reinterpret_cast<GuestOutline*>(unmapped), &bitmap) ==
@@ -163,11 +187,17 @@ int main() {
     Require(pixels == nativePixels && pixels[66] != 0);
     static const std::array<unsigned char, 144> readOnly{};
     const GuestBitmap readOnlyBitmap{12, 12, 12, const_cast<unsigned char*>(readOnly.data()), 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberErrno);
+    errno = 71;
     Require(FT_Outline_Get_Bitmap_nid_postfix(&library, &outline, &readOnlyBitmap) == FT_Err_Invalid_Argument);
+    Require(errno == 71);
     GuardedTail shortPixels(143);
     std::memset(shortPixels.As<unsigned char>(), 0, 143);
     const GuestBitmap shortBitmap{12, 12, 12, shortPixels.As<unsigned char>(), 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
+    errno = 71;
     Require(FT_Outline_Get_Bitmap_nid_postfix(&library, &outline, &shortBitmap) == FT_Err_Invalid_Argument);
+    Require(errno == 71);
     for (std::size_t index = 0; index < 143; ++index) Require(shortPixels.As<unsigned char>()[index] == 0);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(FT_Done_FreeType(library.host) == 0 && FT_Done_FreeType(native) == 0);
 }
