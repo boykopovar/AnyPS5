@@ -31,6 +31,7 @@
 #include "prx/libSceIcu/include/DataSwap.hpp"
 #include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
+#include "prx/libSceIcu/UTextAccess.hpp"
 #include "prx/libSceIcu/ConverterCcsid.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"
@@ -56,8 +57,10 @@
 #include "FilteredNormalizerChecks.hpp"
 #include "Normalizer2Factories.hpp"
 #include "Normalizer2ImplSpans.hpp"
+#include "BreakIteratorObject.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
+#include "KnownCanonicalized.hpp"
 
 #include "prx/libSceIcu/Api.hpp"
 #include "prx/libSceIcu/include/Api.hpp"
