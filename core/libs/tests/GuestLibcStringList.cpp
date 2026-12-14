@@ -104,5 +104,14 @@ int main() {
         Require(header->sl_str == entries && header->sl_max == 21 && header->sl_cur == 20);
     }
     sl_free_nid_postfix(borrowed, 0);
+
+    StringList* longList = sl_init_nid_postfix();
+    Require(longList != nullptr);
+    const std::string longText(65537, 'x');
+    char* storedLong = strdup_nid_postfix(longText.c_str());
+    Require(storedLong != nullptr);
+    Require(sl_add_nid_postfix(longList, storedLong) == 0);
+    Require(sl_find_nid_postfix(longList, longText.c_str()) == storedLong);
+    sl_free_nid_postfix(longList, 1);
     return 0;
 }

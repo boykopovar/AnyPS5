@@ -39,7 +39,6 @@ namespace {
 
 constexpr std::size_t StringListChunk = 20;
 constexpr std::size_t StringListNameChunk = 4096;
-constexpr std::size_t StringListNameLimit = 65536;
 constexpr int NameTooLong = 63;
 constexpr int NoMemory = 12;
 
@@ -69,15 +68,13 @@ void StoreElement(const StringList& list, std::size_t index, char* element, cons
     if (!GuestCopyOut_nid_no_patch(list.sl_str + index, &element, sizeof(element))) GuestFault_nid_no_patch(caller);
 }
 
-bool LoadName(const char* name, std::string& wanted, const char* caller) {
+std::string LoadName(const char* name, const char* caller) {
+    std::string wanted;
     for (std::size_t capacity = StringListNameChunk;; capacity *= 2) {
         const int error = CopyGuestString_nid_no_patch(name, capacity, wanted);
-        if (error == 0) return true;
-        if (error == NameTooLong) {
-            if (capacity >= StringListNameLimit) return false;
-            continue;
-        }
-        if (error == NoMemory) throw std::bad_alloc();
+        if (error == 0) return wanted;
+        if (error == NameTooLong && capacity <= wanted.max_size() / 2) continue;
+        if (error == NameTooLong || error == NoMemory) throw std::bad_alloc();
         GuestFault_nid_no_patch(caller);
     }
 }
@@ -127,13 +124,10 @@ extern "C" char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* nam
     if (list == nullptr) return nullptr;
     const StringList current = LoadList(list, __func__);
     if (current.sl_cur == 0) return nullptr;
-    std::string wanted;
-    if (!LoadName(name, wanted, __func__)) return nullptr;
+    const std::string wanted = LoadName(name, __func__);
     for (std::size_t i = 0; i < current.sl_cur; ++i) {
         char* element = LoadElement(current, i, __func__);
-        std::string stored;
-        if (!LoadName(element, stored, __func__)) continue;
-        if (stored == wanted) return element;
+        if (LoadName(element, __func__) == wanted) return element;
     }
     return nullptr;
 }
