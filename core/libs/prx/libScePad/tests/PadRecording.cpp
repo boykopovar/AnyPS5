@@ -82,6 +82,15 @@ int main() {
         Pad::RecordingPlayer empty(path);
         Check(empty.Active() && empty.At(1000) == idle && empty.At(9000000) == idle, "an empty recording did not replay the idle state");
 
+        Pad::RecordingClock clock;
+        const auto first = clock.Next(7000000, idle);
+        Check(first && first->ms == 0 && first->state == idle, "the first read did not start the clock at 0 ms");
+        Check(!clock.Next(7100000, idle), "an unchanged state was given again");
+        const auto pressed = clock.Next(7350000, cross);
+        Check(pressed && pressed->ms == 350 && pressed->state == cross, "a change was not timed from the first read");
+        const auto early = clock.Next(7200000, walk);
+        Check(early && early->ms == 350, "a change read with an earlier clock went back in time");
+
         Pad::RecordingPlayer backwardPlayer(std::vector<Pad::RecordedSample>{{0, idle}, {250, cross}, {400, walk}});
         Check(backwardPlayer.At(20000000) == idle, "the backward-timestamp replay did not start at 0 ms");
         Check(backwardPlayer.At(19000000) == idle, "a timestamp before replay start did not clamp to 0 ms");

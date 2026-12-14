@@ -124,7 +124,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             return;
         }
         if (useSlab) {
-            const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable);
+            const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable, requirements.memoryTypeBits);
             memory = slot.memory;
             offset = slot.offset;
             slab = true;
@@ -138,7 +138,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             ready = true;
             return;
         }
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
+        memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer", std::nullopt, nullptr, false, requirements.memoryTypeBits);
         PerformanceTrace::Allocated(AllocationPool::BufferPool, allocationBytes);
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, 0), "vkBindBufferMemory");
         initializeAddress(usage);
@@ -237,7 +237,7 @@ DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsa
         allocation.memoryTypeIndex = context.DeviceMemoryType(requirements.memoryTypeBits, allocation.allocationSize, "device buffer");
         const auto deviceType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         std::uint32_t allocatedType = allocation.memoryTypeIndex;
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory device buffer", context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType);
+        memory = cache->AllocateMemory(allocation, "vkAllocateMemory device buffer", context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType, false, requirements.memoryTypeBits);
         memoryType = allocatedType;
         PerformanceTrace::Allocated(AllocationPool::BufferPool, allocationBytes);
         hostPlaced = allocatedType != deviceType;
@@ -280,6 +280,17 @@ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer sourc
     PerformanceTrace::Amount("Graphics.Copy.bytes", bytes);
     const VkBufferCopy region{sourceOffset, destinationOffset, bytes};
     context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, source, destination, 1, &region);
+}
+
+void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer source, VkBuffer destination, std::span<const VkBufferCopy> regions) {
+    if (regions.empty()) return;
+    if (PerformanceTrace::Recording()) {
+        VkDeviceSize bytes = 0;
+        for (const auto& region : regions) bytes += region.size;
+        PerformanceTrace::Amount("Graphics.Copy", 1);
+        PerformanceTrace::Amount("Graphics.Copy.bytes", bytes);
+    }
+    context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, source, destination, static_cast<std::uint32_t>(regions.size()), regions.data());
 }
 
 void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {

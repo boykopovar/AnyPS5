@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace log_file {
@@ -76,7 +77,7 @@ private:
     bool lock(int milliseconds);
     void unlock();
     void pump(Stream& stream);
-    void toFile(const char* data, std::size_t length);
+    void toFile(const char* data, std::size_t length, std::string_view tail = {});
     void flushCarry(Stream& stream);
     bool moveAside();
     bool rotate();
