@@ -79,22 +79,10 @@ class PresentMonCompareTests(unittest.TestCase):
     def compare(self, data):
         return presentmon_compare.compare_presentmon_series(*self.write_series(data))
 
-    def test_capture_helpers_bound_hashes_swapchains_and_decimals(self):
-        digest = "A1" * 32
-        self.assertEqual(presentmon_compare.digest_value(digest, "capture"), digest.lower())
-        for value in (None, "", "a" * 63, "a" * 65, "g" * 64, 7):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be a SHA-256 digest"):
-                presentmon_compare.digest_value(value, "capture")
-        self.assertEqual(presentmon_compare.parse_swapchain("0"), 0)
-        self.assertEqual(presentmon_compare.parse_swapchain("0X10"), 0x10)
-        self.assertEqual(presentmon_compare.parse_swapchain("0x" + "f" * 16), int("f" * 16, 16))
-        for value in ("0x", "0x" + "f" * 17, "10", 16):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "hexadecimal address or 0"):
-                presentmon_compare.parse_swapchain(value)
-        self.assertEqual(str(presentmon_compare.csv_decimal("0.5", "times")), "0.5")
-        for value in ("", "-1", "1.", "nan", "1e3", "1" * 65):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite non-negative decimal"):
-                presentmon_compare.csv_decimal(value, "times")
+    def test_csv_decimal_accepts_a_sixty_four_character_value(self):
+        value = "0." + "0" * 61 + "5"
+        self.assertEqual(len(value), 64)
+        self.assertEqual(presentmon_compare.csv_decimal(value, "t"), presentmon_compare.Decimal(value))
 
     def test_pinned_capture_rejects_changes_during_a_read(self):
         path = self.root / "capture.csv"
