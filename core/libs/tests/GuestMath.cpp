@@ -4811,6 +4811,53 @@ static void CheckDoubleRounding(double value, std::int64_t expected, bool invali
     }
 }
 
+static void CheckMathErrorRegisters() {
+    const RestoreFloatingPointState saved;
+    const unsigned savedCsr = _mm_getcsr();
+    const int savedSign = signgam_nid_postfix;
+    const int rounding[] = {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO};
+    for (unsigned mode = 0; mode != 4; ++mode) {
+        Require(std::fesetenv(FE_DFL_ENV) == 0 && std::fesetround(rounding[mode]) == 0);
+        for (unsigned denorm : {0u, 0x40u, 0x8000u, 0x8040u}) {
+            for (unsigned sticky : {0u, 1u, 4u, 32u}) {
+                const unsigned control = 0x1f80u | (mode << 13) | denorm | sticky;
+                const auto check = [&](auto call, auto x, auto expected, unsigned sse, unsigned x87, int error) {
+                    GuestCpu::SetX87Status(static_cast<std::uint16_t>((GuestCpu::X87Status() & ~0x3fu) | sticky));
+                    _mm_setcsr(control);
+                    errno = 37;
+                    const auto bits = std::bit_cast<decltype(expected)>(call(x));
+                    const int observed = errno;
+                    Require(bits == expected && observed == error);
+                    Require(_mm_getcsr() == (control | sse));
+                    Require((GuestCpu::X87Status() & 0x3fu) == (sticky | x87));
+                };
+                check(sqrt_nid_postfix, -1.0, 0xfff8000000000000ull, 1, 1, EDOM);
+                check(sqrtf_nid_postfix, -1.0f, 0xffc00000u, 1, 1, EDOM);
+                check(sqrt_nid_postfix, -0.0, 0x8000000000000000ull, 0, 0, 37);
+                if (denorm & 0x40u)
+                    check(sqrtf_nid_postfix, -0x1p-149f, 0x80000000u, 0, 0, 37);
+                else
+                    check(sqrtf_nid_postfix, -0x1p-149f, 0xffc00000u, 3, 1, EDOM);
+                check(sqrtf_nid_postfix, std::bit_cast<float>(0xff800001u), 0xffc00001u, 1, 0, 37);
+                check(sqrtf_nid_postfix, std::bit_cast<float>(0xffc00001u), 0xffc00001u, 0, 0, 37);
+                check(atanhf_nid_postfix, 1.0f, 0x7f800000u, 4, 4, ERANGE);
+                check(atanhf_nid_postfix, -1.0f, 0xff800000u, 4, 4, ERANGE);
+                check(atanhf_nid_postfix, -2.0f, 0xffc00000u, 1, 1, EDOM);
+                check(atanhf_nid_postfix, std::bit_cast<float>(0x7fc00123u), 0x7fc00123u, 1, 1, EDOM);
+                check(lgamma_nid_postfix, -3.0, 0x7ff0000000000000ull, 4, 4, ERANGE);
+                check(lgammaf_nid_postfix, -0.0f, 0x7f800000u, 4, 4, ERANGE);
+                check(exp2_nid_postfix, 1024.0, 0x7ff0000000000000ull, 0x28, 0x28, ERANGE);
+                check(exp2f_nid_postfix, 128.0f, 0x7f800000u, 0x28, 0x28, ERANGE);
+                const bool minimum = rounding[mode] == FE_UPWARD && !(denorm & 0x8000u);
+                check(exp2_nid_postfix, -1075.0, minimum ? 1ull : 0ull, 0x30, 0x30, ERANGE);
+                check(exp2f_nid_postfix, -150.0f, minimum ? 1u : 0u, 0x30, 0x30, ERANGE);
+            }
+        }
+    }
+    signgam_nid_postfix = savedSign;
+    _mm_setcsr(savedCsr);
+}
+
 static void CheckIlogbReadsTheBits() {
     const auto saved = _mm_getcsr();
     for (const bool denormalsAreZero : {false, true}) {
@@ -6010,6 +6057,7 @@ int main() {
     CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
     CheckExactOperations();
+    CheckMathErrorRegisters();
     CheckIlogbReadsTheBits();
     CheckNearbyint();
     CheckNearbyintEnvironment();
