@@ -43,6 +43,7 @@
 #include "UTrie2.hpp"
 #include "UCharsTrieBuilderObject.hpp"
 #include "StringEnumerationObject.hpp"
+#include "UVectorObject.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
 #include "ScriptCode.hpp"
