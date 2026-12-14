@@ -1,4 +1,5 @@
 import argparse
+import heapq
 import json
 import re
 import sys
@@ -33,7 +34,21 @@ def _image(value, location, needs_address):
     return result
 
 
-def load_graph(path):
+def _matches(consumer, provider, library, selection):
+    from_module, to_module, import_library, unresolved_only = selection
+    return ((from_module is None or consumer == from_module)
+            and (to_module is None or provider == to_module)
+            and (import_library is None or library == import_library)
+            and (not unresolved_only or consumer is None or provider is None))
+
+
+def _rank(edge):
+    return (-edge["calls"], edge["consumer"]["module"] or "", edge["consumer"]["offset"] or "",
+            edge["import"]["library"], edge["import"]["name"], edge["provider"]["module"] or "",
+            edge["provider"]["offset"] or "", edge["consumer"]["address"])
+
+
+def load_graph(path, *, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
     try:
         value = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
@@ -49,6 +64,8 @@ def load_graph(path):
     if not isinstance(edges, list):
         raise ValueError(f"{path}.edges: expected an array")
     aggregate = {}
+    selection = (consumer, provider, library, unresolved_only)
+    filtered = any(value is not None for value in selection[:3]) or unresolved_only
     for index, edge in enumerate(edges):
         location = f"{path}.edges[{index}]"
         if not isinstance(edge, dict):
@@ -64,16 +81,16 @@ def load_graph(path):
         if not isinstance(library, str) or not isinstance(name, str) or not name:
             raise ValueError(f"{location}.import: expected string library and non-empty name fields")
         provider = _image(edge.get("provider"), f"{location}.provider", True)
+        if filtered and not _matches(consumer["module"], provider["module"], library, selection):
+            continue
         key = (consumer["module"], consumer["offset"], consumer["address"], library, name,
                provider["module"], provider["offset"], provider["address"])
         if key not in aggregate:
             aggregate[key] = {"calls": 0, "consumer": consumer, "import": {"library": library, "name": name},
                               "provider": provider}
         aggregate[key]["calls"] += calls
-    ordered = sorted(aggregate.values(), key=lambda edge: (
-        -edge["calls"], edge["consumer"]["module"] or "", edge["consumer"]["offset"] or "",
-        edge["import"]["library"], edge["import"]["name"], edge["provider"]["module"] or "",
-        edge["provider"]["offset"] or "", edge["consumer"]["address"]))
+    edges = aggregate.values()
+    ordered = sorted(edges, key=_rank) if limit is None else heapq.nsmallest(limit, edges, key=_rank)
     return {"version": 1, "total_calls": total_calls, "dropped_callsite_events": dropped, "edges": ordered}
 
 
@@ -88,16 +105,16 @@ def _cell(value):
 
 
 def _select_edges(graph, limit, consumer, provider, library, unresolved_only):
+    selection = (consumer, provider, library, unresolved_only)
     edges = [edge for edge in graph["edges"]
-             if (consumer is None or edge["consumer"]["module"] == consumer)
-             and (provider is None or edge["provider"]["module"] == provider)
-             and (library is None or edge["import"]["library"] == library)
-             and (not unresolved_only or edge["consumer"]["module"] is None or edge["provider"]["module"] is None)]
+             if _matches(edge["consumer"]["module"], edge["provider"]["module"], edge["import"]["library"], selection)]
     return edges if limit is None else edges[:limit]
 
 
 def report(graph, limit=None, consumer=None, provider=None, library=None, unresolved_only=False):
-    edges = _select_edges(graph, limit, consumer, provider, library, unresolved_only)
+    edges = graph["edges"]
+    if limit is not None or consumer is not None or provider is not None or library is not None or unresolved_only:
+        edges = _select_edges(graph, limit, consumer, provider, library, unresolved_only)
     calls = sum(edge["calls"] for edge in edges)
     lines = ["# Runtime import provider graph", "",
              f"{calls} calls across {len(edges)} shown edges; {graph['dropped_callsite_events']} callsite events were not recorded.", "",
@@ -123,13 +140,12 @@ def main(argv=None):
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative")
     try:
-        graph = load_graph(args.graph)
-        selection = (args.limit, args.consumer, args.provider, args.library, args.unresolved)
+        graph = load_graph(args.graph, limit=args.limit, consumer=args.consumer, provider=args.provider,
+                           library=args.library, unresolved_only=args.unresolved)
         if args.json:
-            graph["edges"] = _select_edges(graph, *selection)
             sys.stdout.write(json.dumps(graph, ensure_ascii=False, indent=2) + "\n")
         else:
-            sys.stdout.write(report(graph, *selection))
+            sys.stdout.write(report(graph))
     except (OSError, ValueError) as error:
         print(f"runtime_call_graph: {error}", file=sys.stderr)
         return 2
