@@ -174,9 +174,9 @@ public:
     VkCommandBuffer Commands(PassBreak closedBy, VkAccessFlags* coveredAccess = nullptr, VkPipelineStageFlags* coveredStages = nullptr);
     void MarkCovered(VkAccessFlags access, VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, bool hostReadOwed = false);
     void MarkShaderReadsCovered() { MarkCovered(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT); }
-    void NoteGraphicsWrites() { graphicsWritesPending = true; }
-    void ClearGraphicsWrites() { graphicsWritesPending = false; }
-    bool HasUncoveredGraphicsWrites() const { return graphicsWritesPending; }
+    void NoteGraphicsWrites();
+    void ClearGraphicsWrites();
+    bool HasUncoveredGraphicsWrites() const;
     static bool DispatchOverlapEnabled();
     static void SetDispatchOrder(std::uint32_t queueKey, bool unordered);
     static std::uint32_t TakeDispatchOrder(bool& unordered);
@@ -1003,6 +1003,12 @@ private:
         } renderPass;
         PassHazards passHazards;
         // A pass ended in this batch: Submit records the host-read barrier its draws left out.
+        enum class GraphicsWrites {
+            Unchanged,
+            Pending,
+            Cleared
+        };
+        GraphicsWrites graphicsWrites = GraphicsWrites::Unchanged;
         bool hostReadOwed = false;
         // Queued DCC key stores (see QueueKeyStore).
         struct KeyStore {

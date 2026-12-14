@@ -21634,9 +21634,40 @@ void unknownImageReadRunAccessTests(const Device& device, Recorder& recorder) {
     Require(!recorder.HasUncoveredGraphicsWrites(), "ClearGraphicsWrites did not clear graphics writes pending");
     recorder.RecordUncounted([](CommandState&) {});
     Require(recorder.HasUncoveredGraphicsWrites(), "RecordUncounted did not mark graphics writes pending");
-    recorder.ClearGraphicsWrites();
-
     recorder.Submit();
+    Require(recorder.HasUncoveredGraphicsWrites(), "submitted graphics writes did not persist across Submit");
+
+    static_cast<void>(recorder.Commands());
+    recorder.ClearGraphicsWrites();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "ClearGraphicsWrites did not clear pending graphics writes in the open batch");
+    Recorder::FailNextSubmitsForTest(1);
+    bool submitFailed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        submitFailed = true;
+    }
+    Require(submitFailed, "injected Submit failure did not throw");
+    Require(recorder.HasUncoveredGraphicsWrites(), "discarded batch lost earlier submitted graphics-write obligation");
+
+    static_cast<void>(recorder.Commands());
+    recorder.ClearGraphicsWrites();
+    recorder.Submit();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "submitted ClearGraphicsWrites did not commit");
+
+    static_cast<void>(recorder.Commands());
+    recorder.NoteGraphicsWrites();
+    Require(recorder.HasUncoveredGraphicsWrites(), "NoteGraphicsWrites did not mark open batch pending");
+    Recorder::FailNextSubmitsForTest(1);
+    submitFailed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        submitFailed = true;
+    }
+    Require(submitFailed, "second injected Submit failure did not throw");
+    Require(!recorder.HasUncoveredGraphicsWrites(), "discarded NoteGraphicsWrites leaked into committed graphics-write state");
+
     recorder.Sync();
     std::cout << "unknown image read run accesses checked\n";
 }
@@ -21724,6 +21755,11 @@ void forcedStoreHostVisibilityTests(const Device& device) {
     spyRecorder.FlushStores();
     static_cast<void>(spyRecorder.Commands());
     Require(hasHostLeadingBeforeUpdate(), "forced label store after MarkCovered(hostReadOwed=true) missed host-visibility leading barrier");
+    spy.events.clear();
+    spyRecorder.RecordStore(labelBuffer.Handle(), 4, labelBytes, 0x4004u);
+    spyRecorder.FlushStores();
+    static_cast<void>(spyRecorder.Commands());
+    Require(!hasAnyHostBeforeUpdate(), "second forced label store in the same batch re-emitted redundant host leading barrier");
     spyRecorder.Submit();
     spyRecorder.Sync();
 

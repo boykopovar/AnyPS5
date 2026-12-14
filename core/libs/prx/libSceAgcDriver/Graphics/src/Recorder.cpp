@@ -2305,10 +2305,27 @@ void Recorder::MarkCovered(VkAccessFlags access, VkPipelineStageFlags stages, bo
     if (hostReadOwed) open->hostReadOwed = true;
 }
 
+void Recorder::NoteGraphicsWrites() {
+    if (open != nullptr) open->graphicsWrites = Batch::GraphicsWrites::Pending;
+    else graphicsWritesPending = true;
+}
+
+void Recorder::ClearGraphicsWrites() {
+    if (open != nullptr) open->graphicsWrites = Batch::GraphicsWrites::Cleared;
+    else graphicsWritesPending = false;
+}
+
+bool Recorder::HasUncoveredGraphicsWrites() const {
+    if (open != nullptr) {
+        if (open->graphicsWrites == Batch::GraphicsWrites::Pending) return true;
+        if (open->graphicsWrites == Batch::GraphicsWrites::Cleared) return false;
+    }
+    return graphicsWritesPending;
+}
+
 Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, bool fenced, const PassAccess& access, bool secondaryContents) {
     ensureOpen();
     flushDeferredDispatch();
-    graphicsWritesPending = true;
     auto& pass = open->renderPass;
     const bool contentsDiffer = pass.open && pass.secondaryContents != secondaryContents;
     if (!pass.open || forced || contentsDiffer || (countingSamples && segmentMode() && !segmentSlotReady(*open))) {
@@ -2317,11 +2334,13 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         open->passHazards.Clear();
         setWriteOnlyHazards(false);
         open->passHazards.BeginPass();
+        NoteGraphicsWrites();
         return {commands, false, true, reason};
     }
     const auto hazard = open->passHazards.Check(access, pass.key == key);
     if (hazard == PassHazard::None && pass.key == key) {
         PerformanceTrace::Amount("Graphics.RenderPass.Continued", 1);
+        NoteGraphicsWrites();
         return {open->commands, true, false, PassBreak::Continued};
     }
     const auto reason = PassBreakFor(hazard);
@@ -2334,6 +2353,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         setWriteOnlyHazards(false);
     }
     open->passHazards.BeginPass();
+    NoteGraphicsWrites();
     return {commands, false, !elide, reason};
 }
 
@@ -2387,7 +2407,7 @@ void Recorder::endOpenRenderPass(PassBreak by, bool barrier) {
     if (barrier) {
         recordBarrier(open->commands, PassEndBarrier.srcStage, PassEndBarrier.dstStage, PassEndBarrier.srcAccess, PassEndBarrier.dstAccess);
         CountBarriers(CommandClass::Draw);
-        graphicsWritesPending = false;
+        ClearGraphicsWrites();
     }
     if (pass.afterPass) pass.afterPass(open->graphicsState);
     EndGpuTiming(pass.timing);
@@ -2597,6 +2617,7 @@ void Recorder::RecordStore(VkBuffer buffer, VkDeviceSize offset, std::span<const
         run.storedBytes = 0;
         if (open->hostReadOwed) {
             recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+            open->hostReadOwed = false;
         } else {
             recordBarrier(open->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         }
@@ -2674,6 +2695,7 @@ bool Recorder::closeStoreRun(bool atSubmit) {
         std::uint32_t barriers = 2;
         if (atSubmit || open->hostReadOwed) {
             recordBarrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+            open->hostReadOwed = false;
         } else {
             recordBarrier(commands, LabelLeadingBarrier.srcStage, LabelLeadingBarrier.dstStage, LabelLeadingBarrier.srcAccess, LabelLeadingBarrier.dstAccess);
         }
@@ -3525,7 +3547,7 @@ void Recorder::EndPassSamples() {
 
 void Recorder::RecordUncounted(const std::function<void(CommandState&)>& record) {
     Commands();
-    graphicsWritesPending = true;
+    NoteGraphicsWrites();
     if (open->segmentActive) endSegment(*open);
     const bool counted = open->sampleActive;
     if (counted) {
@@ -5538,6 +5560,8 @@ void Recorder::Submit() {
     Check(result, "vkQueueSubmit recorder");
     if (batch->guestWork) LibcRunReportMilestone_nid_no_patch(2);
     batch->submitted = true;
+    if (batch->graphicsWrites == Batch::GraphicsWrites::Pending) graphicsWritesPending = true;
+    else if (batch->graphicsWrites == Batch::GraphicsWrites::Cleared) graphicsWritesPending = false;
     batch->serial = ++submissions;
     AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
