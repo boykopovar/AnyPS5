@@ -30,7 +30,7 @@ void* APS5_VABI Realign(void*, std::size_t) { throw std::runtime_error("unexpect
 int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 
 void RegisterHeap() {
-    std::array<void*, 7> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
         reinterpret_cast<void*>(Callocate), reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align),
         reinterpret_cast<void*>(Realign), reinterpret_cast<void*>(PosixAlign)};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -108,6 +108,23 @@ void Run() {
     Require(Encode(roundTrip) == Certificate, "the re-encoded certificate matches the input");
     FreeCertificate_nid_no_patch(roundTrip);
     Require(allocations == baseline, "the re-encoded certificate is released");
+
+    LibreSsl3Certificate* shared = Decode(Certificate);
+    Require(shared != nullptr, "the certificate decodes for the replacement");
+    Require(X509_up_ref_nid_postfix(reinterpret_cast<LibreSsl3X509*>(shared)) == 1, "a second reference");
+    LibreSsl::Bio* again = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(again != nullptr, "bio");
+    LibreSsl3Certificate* slot = shared;
+    Require(d2i_X509_bio_nid_postfix(again, &slot) != nullptr && slot != shared, "the output is replaced");
+    BIO_free_nid_postfix(again);
+    Require(Encode(shared) == Certificate, "the referenced certificate survives the replacement");
+    again = BIO_new_mem_buf_nid_postfix(Certificate.data(), static_cast<int>(Certificate.size()));
+    Require(again != nullptr, "bio");
+    Require(d2i_X509_bio_nid_postfix(again, &slot) != nullptr, "the sole reference is replaced");
+    BIO_free_nid_postfix(again);
+    FreeCertificate_nid_no_patch(slot);
+    FreeCertificate_nid_no_patch(shared);
+    Require(allocations == baseline, "replaced certificates are released");
 
     std::vector<unsigned char> truncated(Certificate.begin(), Certificate.end() - 1);
     Require(Decode(truncated) == nullptr, "a truncated certificate fails");

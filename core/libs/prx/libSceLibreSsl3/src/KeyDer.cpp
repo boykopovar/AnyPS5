@@ -351,6 +351,7 @@
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -358,6 +359,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1752,7 +1754,10 @@ LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, Lib
     LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
     if (!certificate) return nullptr;
     if (output) {
-        if (*output) FreeCertificate_nid_no_patch(*output);
+        if (auto* const previous = *output) {
+            std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
+            if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
+        }
         *output = certificate;
     }
     return certificate;
