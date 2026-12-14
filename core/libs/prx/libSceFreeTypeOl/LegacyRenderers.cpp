@@ -550,26 +550,38 @@ static FT_Error
 
     FT_Outline_Get_CBox( outline, &cbox );
 
+    if ( cbox.xMin < 0 && cbox.xMax > FT_INT_MAX + cbox.xMin )
+    {
+      error = FT_Err_Raster_Overflow;
+      goto Exit;
+    }
 
-#if 1
+    if ( cbox.yMin < 0 && cbox.yMax > FT_INT_MAX + cbox.yMin )
+    {
+      error = FT_Err_Raster_Overflow;
+      goto Exit;
+    }
+
     cbox.xMin = FT_PIX_ROUND( cbox.xMin );
     cbox.yMin = FT_PIX_ROUND( cbox.yMin );
     cbox.xMax = FT_PIX_ROUND( cbox.xMax );
     cbox.yMax = FT_PIX_ROUND( cbox.yMax );
-#else
-    cbox.xMin = FT_PIX_FLOOR( cbox.xMin );
-    cbox.yMin = FT_PIX_FLOOR( cbox.yMin );
-    cbox.xMax = FT_PIX_CEIL( cbox.xMax );
-    cbox.yMax = FT_PIX_CEIL( cbox.yMax );
-#endif
 
-    width  = (FT_UInt)( ( cbox.xMax - cbox.xMin ) >> 6 );
-    height = (FT_UInt)( ( cbox.yMax - cbox.yMin ) >> 6 );
-
-    if ( width > FT_USHORT_MAX || height > FT_USHORT_MAX )
     {
-      error = FT_Err_Invalid_Argument;
-      goto Exit;
+      const FT_Pos width_span  = ( cbox.xMax - cbox.xMin ) >> 6;
+      const FT_Pos height_span = ( cbox.yMax - cbox.yMin ) >> 6;
+      const FT_Pos limit       = ( mode & FT_RENDER_MODE_MONO ) ? 32768 : 16384;
+
+      if ( width_span < 0 || height_span < 0 ||
+           width_span > 0xFFFF || height_span > 0xFFFF ||
+           width_span >= limit || height_span >= limit )
+      {
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      width  = (FT_UInt)width_span;
+      height = (FT_UInt)height_span;
     }
 
     bitmap = &slot->bitmap;

@@ -343,6 +343,50 @@ static void TestRaster5Guard() {
     }
 }
 
+static void TestRaster5Limits() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    const struct {
+        int width;
+        int height;
+        FT_Render_Mode mode;
+        FT_Error expected;
+        unsigned expectedWidth;
+        unsigned expectedRows;
+        unsigned expectedPitch;
+    } cases[] = {
+        {16384, 2, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
+        {2, 16384, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
+        {65535, 2, FT_RENDER_MODE_NORMAL, FT_Err_Raster_Overflow, 0, 0, 0},
+        {32768, 1, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow, 0, 0, 0},
+        {1, 32768, FT_RENDER_MODE_LCD, FT_Err_Raster_Overflow, 0, 0, 0},
+        {16383, 2, FT_RENDER_MODE_NORMAL, 0, 16383, 2, 16384},
+        {16384, 1, FT_RENDER_MODE_LCD, 0, 16384, 1, 2048},
+    };
+    for (const auto& entry : cases) {
+        OutlineData outline{};
+        outline.points[0] = {0, 0};
+        outline.points[1] = {entry.width * 64, 0};
+        outline.points[2] = {0, entry.height * 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+        const FT_Error error = renderer->clazz->render_glyph(renderer, &slot, entry.mode, nullptr);
+        REQUIRE(error == entry.expected);
+        if (entry.expected == 0) {
+            REQUIRE(slot.bitmap.width == entry.expectedWidth);
+            REQUIRE(slot.bitmap.rows == entry.expectedRows);
+            REQUIRE(slot.bitmap.pitch == entry.expectedPitch);
+            REQUIRE(slot.bitmap.buffer != nullptr);
+            REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+        }
+    }
+}
+
 static void TestFailurePaths() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -580,6 +624,7 @@ int main() {
     TestGuestSelection();
     TestRendering();
     TestRaster5Guard();
+    TestRaster5Limits();
     TestFailurePaths();
     TestTransformAndCBox();
     TestLifecycle();
