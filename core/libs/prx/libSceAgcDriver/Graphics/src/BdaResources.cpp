@@ -634,14 +634,17 @@ void BdaResources::checkFault(const BdaResources& record, const GuestBufferMemor
             throw std::runtime_error(message.str());
         }
     }
-    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss || report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused) {
-        Require(report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessRefused || report.address == 0u, "invalid bindless image fault payload");
+    using FaultReason = ShaderRecompiler::BdaAbi::FaultReason;
+    if (report.reason == FaultReason::BindlessMiss || report.reason == FaultReason::BindlessRefused ||
+        report.reason == FaultReason::BindlessCustomBorder || report.reason == FaultReason::BindlessExactSamplerMiss) {
         std::ostringstream message;
         message << "bindless images: shader ";
         if (shaderAddress != 0u) message << "0x" << std::hex << shaderAddress << std::dec;
         else message << "address unavailable";
         message << " stage " << report.stage << " pc 0x" << std::hex << report.instruction << std::dec;
         if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::BindlessMiss) message << " missed in the device image table while its miss ring was full (" << report.bytes << " records), so the descriptor was not recorded";
+        else if (report.reason == FaultReason::BindlessCustomBorder) message << " refused a custom-border sampler because the bindless heap has no draw-local border color";
+        else if (report.reason == FaultReason::BindlessExactSamplerMiss) message << " refused an unseen GPU-derived sampler key in exact mode because it cannot be registered before execution";
         else message << " selected the refused device image table entry " << report.bytes;
         if (report.address != 0u) message << " (descriptor at 0x" << std::hex << report.address << std::dec << ")";
         throw std::runtime_error(message.str());
