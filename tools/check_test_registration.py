@@ -3,8 +3,10 @@ import argparse
 import ast
 import itertools
 import json
+import os
 import re
 import subprocess
+import symtable
 import sys
 from pathlib import Path
 
@@ -409,10 +411,15 @@ def registered(build):
     return names
 
 
+def source_path(root, name):
+    return root / os.fsdecode(name.encode("utf-8", errors="surrogateescape"))
+
+
 def listed(root):
     output = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), "ls-files", "-z", "--cached", "--others",
-                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
-    return sorted(set(filter(None, output.split("\0"))))
+                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="surrogateescape")
+    root_path = Path(root)
+    return sorted(name for name in set(output.split("\0")) if name and source_path(root_path, name).is_file())
 
 
 def folded_run_lines(lines, content_indent):
@@ -586,7 +593,7 @@ def run_scripts(root, files, invocations=None):
     root_path = Path(root)
     for name in files:
         if name.endswith("CMakeLists.txt") or name.endswith(".cmake"):
-            content = (root_path / name).read_text(encoding="utf-8", errors="replace")
+            content = source_path(root_path, name).read_text(encoding="utf-8", errors="replace")
             tests = []
             scopes = []
             for index, (command, arguments) in enumerate(commands(content)):
@@ -638,7 +645,7 @@ def run_scripts(root, files, invocations=None):
                             invocations.append([VARIABLE.sub(lambda match: variables.get(match.group(1), match.group()), argument)
                                                 .rpartition("}")[2].lstrip("/") for argument in arguments])
         elif name.startswith(".github/workflows/") and name.endswith((".yml", ".yaml")):
-            for line in workflow_run_lines((root_path / name).read_text(encoding="utf-8", errors="replace")):
+            for line in workflow_run_lines(source_path(root_path, name).read_text(encoding="utf-8", errors="replace")):
                 if line.lstrip().startswith("#"):
                     continue
                 line = _HASH_COMMENT.split(line, 1)[0]
@@ -651,8 +658,9 @@ def run_scripts(root, files, invocations=None):
 
 
 def unittest_classes(path):
-    classes = {node.name: node for node in ast.parse(path.read_text(encoding="utf-8", errors="replace")).body
-               if isinstance(node, ast.ClassDef)}
+    source = path.read_text(encoding="utf-8", errors="replace")
+    module = ast.parse(source)
+    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
 
     def lineage(name, seen):
         found = {name}
@@ -664,12 +672,78 @@ def unittest_classes(path):
                 found.add(base)
         return found
 
-    def tested(name):
-        return name in classes and any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
-                                       for item in classes[name].body)
+    def known_base(base):
+        if isinstance(base, ast.Name):
+            return base.id in classes or base.id == "object"
+        return (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
+                and base.value.id == "unittest" and base.attr in {"TestCase", "IsolatedAsyncioTestCase"})
 
-    return [name for name in classes if any(base.endswith("TestCase") for base in lineage(name, {name}))
-            and any(tested(base) for base in lineage(name, {name}))]
+    def known_class_decorator(decorator):
+        return (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
+                and isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "unittest"
+                and decorator.func.attr in {"skip", "skipIf", "skipUnless"})
+
+    def known_class_keyword(keyword):
+        value = keyword.value
+        if keyword.arg != "metaclass" or not isinstance(value, ast.Name) or value.id != "type":
+            return False
+        if any(isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+               for node in ast.walk(module)):
+            return False
+        symbol = symtable.symtable(source, str(path), "exec").lookup("type")
+        return not (symbol.is_assigned() or symbol.is_imported() or symbol.is_declared_global())
+
+    def unresolved_class_setup(node):
+        return (any(not known_class_decorator(decorator) for decorator in node.decorator_list)
+                or any(not known_class_keyword(keyword) for keyword in node.keywords))
+
+    def unittest_bindings(body):
+        pending = list(body)
+        while pending:
+            item = pending.pop()
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = item.name
+            elif isinstance(item, ast.Name) and isinstance(item.ctx, ast.Store):
+                name = item.id
+            elif isinstance(item, ast.alias):
+                name = item.asname or item.name
+            else:
+                if isinstance(item, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                    if all(isinstance(target, ast.Name) for target in targets):
+                        value = item.value
+                        if isinstance(value, ast.UnaryOp):
+                            if isinstance(value.op, ast.Not):
+                                pending.append(value.operand)
+                                continue
+                            if isinstance(value.op, (ast.UAdd, ast.USub)):
+                                value = value.operand
+                        if value is None or isinstance(value, (ast.Constant, ast.List, ast.Tuple, ast.Dict, ast.Set,
+                                                               ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                            continue
+                if not isinstance(item, (ast.Import, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    pending.extend(ast.iter_child_nodes(item))
+                continue
+            if name.startswith("test") or name == "__init_subclass__":
+                yield name
+
+    suites = {}
+    for name in classes:
+        bases = lineage(name, {name})
+        if not any(base.endswith("TestCase") for base in bases):
+            continue
+        ancestors = [classes[base] for base in bases & classes.keys()]
+        bindings = {ancestor.name: set(unittest_bindings(ancestor.body)) for ancestor in ancestors}
+        if any(unresolved_class_setup(ancestor)
+               or (ancestor.name != name and "__init_subclass__" in bindings[ancestor.name])
+               for ancestor in ancestors):
+            suites[name] = None
+            continue
+        methods = {method for names in bindings.values() for method in names if method != "__init_subclass__"}
+        if methods:
+            unresolved = any(not known_base(parent) for ancestor in ancestors for parent in ancestor.bases)
+            suites[name] = None if unresolved else methods
+    return suites
 
 
 def _unselected_classes_from(root, files, invocations):
@@ -696,13 +770,14 @@ def _unselected_classes_from(root, files, invocations):
             continue
         if any(not any(argument.partition(".")[0].isidentifier() for argument in names) for names in runs):
             continue
-        classes = unittest_classes(root_path / name)
+        classes = unittest_classes(source_path(root_path, name))
         selected = set()
         for names in runs:
             if not any(argument.partition(".")[0] in classes for argument in names):
                 selected.update(classes)
             selected.update(names)
-        if missing := [cls for cls in classes if cls not in selected]:
+        if missing := [cls for cls, methods in classes.items() if cls not in selected
+                       and not (methods and all(f"{cls}.{method}" in selected for method in methods))]:
             unselected[name] = missing
     return unselected
 

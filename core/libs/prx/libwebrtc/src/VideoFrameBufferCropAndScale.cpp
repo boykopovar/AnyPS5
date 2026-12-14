@@ -179,7 +179,7 @@ bool IsExecutableAddress(const void* address) {
         "VideoFrameBuffer::CropAndScale::IsExecutableAddress");
     return mapping && mapping->executable;
 #else
-    NotImplemented_nid_no_patch("VideoFrameBuffer::CropAndScale::IsExecutableAddress");
+    return false;
 #endif
 }
 

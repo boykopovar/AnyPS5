@@ -22,6 +22,10 @@ inline std::uint64_t RegistrationPreparationCommitBudgetBytes(const char* text, 
     return static_cast<std::uint64_t>(value * GiB);
 }
 
+constexpr std::uint64_t RegistrationPreparationHeldBytes(std::uint64_t processPrivateBytes, std::uint64_t mappedCacheBytes) noexcept {
+    return mappedCacheBytes > std::numeric_limits<std::uint64_t>::max() - processPrivateBytes ? std::numeric_limits<std::uint64_t>::max() : processPrivateBytes + mappedCacheBytes;
+}
+
 constexpr bool RegistrationPreparationAllowed(std::uint64_t processPrivateBytes, std::uint64_t commitBudgetBytes) noexcept {
     return processPrivateBytes < commitBudgetBytes;
 }

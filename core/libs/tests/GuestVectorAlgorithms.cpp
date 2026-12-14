@@ -506,11 +506,11 @@ static void CheckMaxValue() {
 }
 
 template <typename Function>
-static void RequireInvalidRange(Function function, const void* first, const void* last) {
+static void RequireGuestFault(Function function, const void* first, const void* last) {
     try {
         function(first, last);
-    } catch (const std::invalid_argument&) {
-        return;
+    } catch (const std::runtime_error& error) {
+        if (std::strstr(error.what(), "called with an input the console module faults on") != nullptr) return;
     }
     std::abort();
 }
@@ -519,11 +519,11 @@ template <typename Element, typename Function>
 static void CheckFaultingRanges(Function function) {
     const Element values[] = {5, 3, 7, 2};
     const auto* bytes = reinterpret_cast<const unsigned char*>(values);
-    RequireInvalidRange(function, values + 2, values + 2);
-    RequireInvalidRange(function, nullptr, nullptr);
-    RequireInvalidRange(function, values + 3, values + 2);
-    RequireInvalidRange(function, values, bytes + 2 * sizeof(Element) + sizeof(Element) / 2);
-    RequireInvalidRange(function, values + 1, bytes + sizeof(Element) + sizeof(Element) - 1);
+    RequireGuestFault(function, values + 2, values + 2);
+    RequireGuestFault(function, nullptr, nullptr);
+    RequireGuestFault(function, values + 3, values + 2);
+    RequireGuestFault(function, values, bytes + 2 * sizeof(Element) + sizeof(Element) / 2);
+    RequireGuestFault(function, values + 1, bytes + sizeof(Element) + sizeof(Element) - 1);
     Require(function(values + 1, values + 2) == 3);
 }
 

@@ -31,10 +31,6 @@ extern "C" {
 
 
 
-int APS5_VABI cairo_in_fill() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 
 
 

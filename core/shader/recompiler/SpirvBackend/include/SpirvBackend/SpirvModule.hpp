@@ -7,12 +7,15 @@
 #include <cstdint>
 #include <initializer_list>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ShaderRecompiler {
@@ -60,6 +63,25 @@ public:
     void BeginHelperFunction();
     void EndHelperFunction();
     [[nodiscard]] bool InHelperFunction() const { return inHelperFunction; }
+    void BeginCapture();
+    [[nodiscard]] std::vector<std::uint32_t> EndCapture();
+    [[nodiscard]] bool Capturing() const { return capturing; }
+    [[nodiscard]] std::span<const std::uint32_t> ExtInstImportWords() const { return extInstImports; }
+    void AppendCaptured(std::span<const std::uint32_t> words);
+    void AbandonCapture() noexcept;
+    void AppendHelperFunction(std::span<const std::uint32_t> words);
+    [[nodiscard]] const std::unordered_set<std::uint32_t>& ModuleScopeResults() const;
+    [[nodiscard]] std::optional<std::uint32_t> FunctionResultType(std::uint32_t id) const;
+    [[nodiscard]] bool FunctionLabel(std::uint32_t id) const;
+    [[nodiscard]] bool Decorated(std::uint32_t target, std::uint32_t decoration) const;
+    [[nodiscard]] std::vector<std::uint32_t> DecorationKey(std::uint32_t target) const;
+    [[nodiscard]] bool ValueType(std::uint32_t type) const;
+    void RemoveDecorationsAndNames(const std::unordered_set<std::uint32_t>& targets);
+    void AllowInliningSingleCalls(std::span<const std::uint32_t> functions);
+    [[nodiscard]] std::size_t FunctionSize() const;
+    void ReplaceFunctionRange(std::size_t offset, std::size_t words, std::vector<std::uint32_t> replacement, std::unordered_set<std::uint32_t> removed);
+    void ApplyFunctionReplacements();
+    [[nodiscard]] std::size_t PendingDeferredPhis() const { return pendingDeferredPhis.size() + unpatchedPhiIncomings; }
     void InlineFunctions();
     [[nodiscard]] SpirvDeferredPhi AddDeferredPhi(std::uint32_t type, std::uint32_t result, std::size_t incomingCount);
     void PatchDeferredPhi(SpirvDeferredPhi phi, std::size_t incoming, std::uint32_t value, std::uint32_t parent);
@@ -272,6 +294,32 @@ private:
     };
     BlockBallots ballots;
     BlockBallots helperBallots;
+    std::vector<std::uint32_t> capturedInstructions;
+    BlockBallots capturedBallots;
+    void scanBallots();
+    struct ResultIndex {
+        std::array<std::size_t, 6> scanned{};
+        std::unordered_set<std::uint32_t> moduleScope;
+        std::unordered_map<std::uint32_t, std::uint32_t> functionTypes;
+        std::unordered_set<std::uint32_t> functionLabels;
+        std::size_t annotationsScanned = 0;
+        std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> decorations;
+        std::unordered_map<std::uint32_t, std::vector<std::vector<std::uint32_t>>> decorationWords;
+        std::unordered_map<std::uint32_t, bool> valueTypes;
+    };
+    mutable ResultIndex resultIndex;
+    std::unordered_set<std::uint32_t> droppedTargets;
+    struct FunctionReplacement {
+        std::size_t offset = 0;
+        std::size_t words = 0;
+        std::vector<std::uint32_t> replacement;
+        std::unordered_set<std::uint32_t> removed;
+    };
+    std::vector<FunctionReplacement> functionReplacements;
+    void indexResults() const;
+    void indexAnnotations() const;
+    bool computeValueType(std::uint32_t type) const;
+    bool capturing = false;
     bool inHelperFunction = false;
     bool inlineFunctions = false;
 };

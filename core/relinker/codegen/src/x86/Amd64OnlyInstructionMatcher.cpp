@@ -30,6 +30,7 @@
 #include <codegen/x86/FmaLowering.hpp>
 #include <codegen/x86/PermuteLowering.hpp>
 #include <codegen/x86/WidenBroadcastLowering.hpp>
+#include <codegen/x86/F16cLowering.hpp>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <array>
@@ -189,6 +190,88 @@ std::vector<std::uint8_t> _rdtscpReplacement(const DecodedInstruction& instr) {
     return bytes;
 }
 
+bool _isCpuid(const DecodedInstruction& instr) {
+    const auto opcode = instr.OpcodeOffset();
+    if (opcode + 1 >= instr.Length || instr.Data[opcode] != 0x0F || instr.Data[opcode + 1] != 0xA2)
+        return false;
+    for (std::size_t index = 0; index < opcode; ++index) {
+        const auto prefix = instr.Data[index];
+        if (prefix != X64OpcodeConstants::PrefixOperandSize && (prefix < X64OpcodeConstants::RexMin || prefix > X64OpcodeConstants::RexMax))
+            return false;
+    }
+    return true;
+}
+
+void _emitCpuidFeatures(StubBodyBuilder& body) {
+    constexpr std::uint32_t kLeaf1Ecx = 0x7C401000u;
+    constexpr std::uint32_t kLeaf7Ebx = 0x128u;
+    constexpr std::uint32_t kExtendedEcx = 0x20u;
+    std::vector<std::uint8_t> bytes;
+    const auto byte = [&](const std::uint8_t value) { bytes.push_back(value); };
+    const auto dword = [&](const std::uint32_t value) {
+        for (std::uint32_t index = 0; index < 4; ++index) byte(static_cast<std::uint8_t>(value >> (8u * index)));
+    };
+    const auto jump = [&](const std::uint8_t opcode) {
+        byte(opcode);
+        const auto location = bytes.size();
+        byte(0);
+        return location;
+    };
+    const auto patch = [&](const std::size_t location, const std::size_t target) {
+        bytes[location] = static_cast<std::uint8_t>(static_cast<std::int64_t>(target) - static_cast<std::int64_t>(location) - 1);
+    };
+    body.Raw(std::span<const std::uint8_t>(Amd64OnlySubstitutionTable::kLeaRspBelowRedZone.Bytes, Amd64OnlySubstitutionTable::kLeaRspBelowRedZone.Size));
+    byte(0x9C);
+    byte(0x56);
+    byte(0x57);
+    byte(0x89);
+    byte(0xC6);
+    byte(0x89);
+    byte(0xCF);
+    byte(0x0F);
+    byte(0xA2);
+    byte(0x83);
+    byte(0xFE);
+    byte(0x01);
+    const auto leaf1Miss = jump(0x75);
+    byte(0x81);
+    byte(0xC9);
+    dword(kLeaf1Ecx);
+    const auto leaf1Done = jump(0xEB);
+    const auto leaf7 = bytes.size();
+    patch(leaf1Miss, leaf7);
+    byte(0x83);
+    byte(0xFE);
+    byte(0x07);
+    const auto leaf7Miss = jump(0x75);
+    byte(0x85);
+    byte(0xFF);
+    const auto subleafMiss = jump(0x75);
+    byte(0x81);
+    byte(0xCB);
+    dword(kLeaf7Ebx);
+    const auto leaf7Done = jump(0xEB);
+    const auto extended = bytes.size();
+    patch(leaf7Miss, extended);
+    byte(0x81);
+    byte(0xFE);
+    dword(0x80000001u);
+    const auto extendedMiss = jump(0x75);
+    byte(0x83);
+    byte(0xC9);
+    byte(static_cast<std::uint8_t>(kExtendedEcx));
+    const auto done = bytes.size();
+    patch(leaf1Done, done);
+    patch(subleafMiss, done);
+    patch(leaf7Done, done);
+    patch(extendedMiss, done);
+    byte(0x5F);
+    byte(0x5E);
+    byte(0x9D);
+    body.Raw(bytes);
+    body.Raw(std::span<const std::uint8_t>(Amd64OnlySubstitutionTable::kLeaRspRestore.Bytes, Amd64OnlySubstitutionTable::kLeaRspRestore.Size));
+}
+
 bool _validWait(const DecodedInstruction& instr) {
     const auto opcode = instr.Data + instr.OpcodeOffset();
     return instr.Length <= kMaxInstructionLength && std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) == opcode;
@@ -196,7 +279,7 @@ bool _validWait(const DecodedInstruction& instr) {
 
 class Amd64OnlyInstructionMatcher : public IAmd64OnlyInstructionMatcher {
 public:
-    explicit Amd64OnlyInstructionMatcher(const Amd64OnlyTarget target) : _target(target) {}
+    explicit Amd64OnlyInstructionMatcher(const Amd64OnlyTarget target, const bool reportRosettaHostFeatures) : _target(target), _reportRosettaHostFeatures(reportRosettaHostFeatures) {}
 
     [[nodiscard]] std::optional<Amd64OnlyMatch> Match(
         const std::uint8_t* data,
@@ -218,6 +301,7 @@ public:
 
 private:
     Amd64OnlyTarget _target;
+    bool _reportRosettaHostFeatures;
 
     [[nodiscard]] bool _lowersBmi() const { return _target == Amd64OnlyTarget::Rosetta || _target == Amd64OnlyTarget::Avx; }
     Sse4aLowering _lowering;
@@ -322,6 +406,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosettaVex(cons
 }
 
 const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, const DecodedInstruction& instr) const {
+    if (_reportRosettaHostFeatures && _isCpuid(instr)) {
+        _emitCpuidFeatures(body);
+        return kCpuidFeatures.Name;
+    }
     if (const auto twin = _target == Amd64OnlyTarget::Avx ? DecodeAvx2Twin(instr.Data, instr.Length) : std::nullopt) {
         EmitAvx2Twin(body, *twin);
         return twin->Name;
@@ -341,6 +429,10 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
     if (const auto widen = _target == Amd64OnlyTarget::Avx ? DecodeWidenBroadcast(instr.Data, instr.Length) : std::nullopt) {
         EmitWidenBroadcast(body, *widen);
         return widen->Name;
+    }
+    if (const auto f16c = _target == Amd64OnlyTarget::Avx ? DecodeF16c(instr.Data, instr.Length) : std::nullopt) {
+        EmitF16c(body, *f16c);
+        return f16c->Name;
     }
     if (instr.IsExtrq() || instr.IsInsertq()) {
         const auto operands = DecodeSse4a(instr.Data, instr.Length);
@@ -430,7 +522,7 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
 
 const char* Amd64OnlyInstructionMatcher::_emitInPlace(StubBodyBuilder& body, const DecodedInstruction& instr) const {
     if (const auto inPlace = Match(instr.Data, instr.Length); inPlace && inPlace->Lowering == Amd64OnlyLowering::InPlace) {
-        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kClwb, &kClflush, &kClflushopt}) {
+        for (const auto* entry : {&kMovntss, &kMovntsd, &kMonitorx, &kMwaitx, &kRdseed, &kXsaveopt, &kClwb, &kClflush, &kClflushopt}) {
             if (inPlace->InstructionName != entry->Name)
                 continue;
             const X64InstructionDecoder decoder;
@@ -614,6 +706,10 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
             }
             return std::nullopt;
         }
+        case 0xA2:
+            if (_lowersBmi() && _reportRosettaHostFeatures && _isCpuid(instr))
+                return _trampoline(kCpuidFeatures.Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { _emitCpuidFeatures(body); }), true);
+            return std::nullopt;
         case 0xC2:
             if (_target == Amd64OnlyTarget::Rosetta) {
                 if (const auto compare = DecodeScalarCompare(data, length))
@@ -645,6 +741,8 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
                 return _trampoline(permute->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitPermute(body, *permute); }), false, true);
             if (const auto widen = DecodeWidenBroadcast(data, length))
                 return _trampoline(widen->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitWidenBroadcast(body, *widen); }), false, true);
+            if (const auto f16c = DecodeF16c(data, length))
+                return _trampoline(f16c->Name, length, _outOfLine(length, trailing, [&](StubBodyBuilder& body) { EmitF16c(body, *f16c); }), false, true);
         }
     }
 
@@ -656,8 +754,8 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
 
 }
 
-std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(const Amd64OnlyTarget target) {
-    return std::make_unique<Amd64OnlyInstructionMatcher>(target);
+std::unique_ptr<IAmd64OnlyInstructionMatcher> MakeAmd64OnlyInstructionMatcher(const Amd64OnlyTarget target, const bool reportRosettaHostFeatures) {
+    return std::make_unique<Amd64OnlyInstructionMatcher>(target, reportRosettaHostFeatures);
 }
 
 }
