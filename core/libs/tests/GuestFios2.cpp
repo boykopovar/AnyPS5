@@ -1221,6 +1221,10 @@ static void CheckSuspension(const std::string& file) {
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second) && !sceFiosIsIdle());
     sceFiosOpRescheduleWithPriority(first, nullptr, 127);
     sceFiosOpRescheduleWithPriority(second, nullptr, -127);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
+    REQUIRE(sceFiosOpGetAttr(second)->priority == -127);
+    sceFiosOpReschedule(first, nullptr);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
     sceFiosOpReschedule(INT32_MAX, nullptr);
     REQUIRE(!sceFiosOpIsDone(first) && !sceFiosOpIsDone(second));
     REQUIRE(sceFiosOpGetError(first) == 1 && g_completed == 0);
@@ -1234,6 +1238,8 @@ static void CheckSuspension(const std::string& file) {
     resumer.join();
     REQUIRE(sceFiosOpWait(second) == SCE_FIOS_OK);
     REQUIRE(sceFiosOpIsDone(second) && sceFiosIsIdle() && g_completed == 2);
+    sceFiosOpRescheduleWithPriority(first, nullptr, 5);
+    REQUIRE(sceFiosOpGetAttr(first)->priority == 127);
     REQUIRE(sceFiosOpGetActualCount(first) == 10 && sceFiosOpGetActualCount(second) == 10);
     sceFiosOpDelete(first);
     sceFiosOpDelete(second);
@@ -1952,6 +1958,18 @@ static void CheckOverlayPathOperations(const std::string& directory) {
     REQUIRE(std::filesystem::is_directory(source + "/sub"));
     REQUIRE(sceFiosDirectoryDeleteSync(nullptr, (virtualRoot + "/sub").c_str()) == SCE_FIOS_OK);
     REQUIRE(!std::filesystem::exists(source + "/sub"));
+
+    for (const std::string syntax : {"/", "/.", "//"}) {
+        const std::string direct = source + "/real.bin" + syntax;
+        const std::string overlaid = virtualFile + syntax;
+        REQUIRE(!sceFiosFileExistsSync(nullptr, direct.c_str()));
+        REQUIRE(!sceFiosFileExistsSync(nullptr, overlaid.c_str()));
+        const int directDelete = sceFiosFileDeleteSync(nullptr, direct.c_str());
+        REQUIRE(directDelete != SCE_FIOS_OK && std::filesystem::exists(source + "/real.bin"));
+        REQUIRE(sceFiosFileDeleteSync(nullptr, overlaid.c_str()) == directDelete);
+        REQUIRE(std::filesystem::exists(source + "/real.bin"));
+        REQUIRE(sceFiosDirectoryExistsSync(nullptr, (virtualRoot + syntax).c_str()));
+    }
 
     REQUIRE(sceFiosOverlayRemove(id) == SCE_FIOS_OK);
     REQUIRE(!sceFiosFileExistsSync(nullptr, virtualFile.c_str()));

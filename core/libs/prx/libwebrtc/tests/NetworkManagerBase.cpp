@@ -1,7 +1,9 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,8 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <source_location>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -42,6 +46,12 @@ struct Event {
 };
 
 std::vector<Event> events;
+std::size_t allocationCount = 0;
+std::size_t failFrom = 0;
+std::function<void(std::size_t)> afterAllocation;
+std::uintptr_t throwingHostWrite = 0;
+void* redirectNext = nullptr;
+void* redirected = nullptr;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -74,12 +84,19 @@ void RequireThrows(TAction action, std::source_location location = std::source_l
 }
 
 void* APS5_VABI Allocate(std::size_t size) {
-    void* pointer = std::malloc(size);
+    if (failFrom != 0 && ++allocationCount >= failFrom) return nullptr;
+    void* pointer = redirectNext ? redirectNext : std::malloc(size);
+    if (redirectNext) redirected = std::exchange(redirectNext, nullptr);
     events.push_back({EventKind::Allocate, pointer, reinterpret_cast<const void*>(size)});
+    if (afterAllocation) afterAllocation(size);
     return pointer;
 }
 void APS5_VABI Free(void* pointer) {
     events.push_back({EventKind::Free, pointer, nullptr});
+    if (pointer && pointer == redirected) {
+        redirected = nullptr;
+        return;
+    }
     std::free(pointer);
 }
 void* APS5_VABI Calloc(std::size_t count, std::size_t size) { return std::calloc(count, size); }
@@ -107,6 +124,13 @@ void RecordHostWrite(std::uintptr_t address, std::size_t bytes) {
     events.push_back({EventKind::HostWrite, reinterpret_cast<const void*>(address), reinterpret_cast<const void*>(bytes)});
 }
 
+struct HostWriteFailure {};
+
+void ThrowingHostWrite(std::uintptr_t address, std::size_t bytes) {
+    RecordHostWrite(address, bytes);
+    if (address == throwingHostWrite) throw HostWriteFailure{};
+}
+
 Event HostWrite(const void* address, std::size_t bytes) {
     return {EventKind::HostWrite, address, reinterpret_cast<const void*>(bytes)};
 }
@@ -128,8 +152,8 @@ using EnumerationPermission = std::int32_t (APS5_VABI*)(const WebRtcNetworkManag
 using GetDefaultLocalAddress = bool (APS5_VABI*)(const WebRtcNetworkManagerBase*, std::int32_t, WebRtcIpAddress*);
 using GetMdnsResponder = void* (APS5_VABI*)(const void*);
 using SetVpnList = void (APS5_VABI*)(void*, const void*);
-using GetNetworks = void (APS5_VABI*)(void*, const void*);
-using GetAnyAddressNetworks = void (APS5_VABI*)(void*, void*);
+using GetNetworks = WebRtcNetworkPointerVector* (APS5_VABI*)(WebRtcNetworkPointerVector*, const WebRtcNetworkManagerBase*);
+using GetAnyAddressNetworks = WebRtcNetworkPointerVector* (APS5_VABI*)(WebRtcNetworkPointerVector*, WebRtcNetworkManagerBase*);
 
 WebRtcSigslotHasSlots Slots() {
     WebRtcSigslotHasSlots slots{};
@@ -239,6 +263,8 @@ void TestVtables() {
     Require(primary[4] == reinterpret_cast<void*>(&__cxa_pure_virtual_nid_postfix));
     Require(primary[5] == reinterpret_cast<void*>(&__cxa_pure_virtual_nid_postfix));
 #endif
+    Require(primary[6] == Linked(_ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix));
+    Require(primary[8] == Linked(_ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix));
     Require(primary[7] == Linked(_ZNK3rtc18NetworkManagerBase22enumeration_permissionEv_nid_postfix));
     Require(primary[10] == Linked(_ZNK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
     Require(secondary[2] == Linked(_ZThn8_NK3rtc14NetworkManager16GetMdnsResponderEv_nid_postfix));
@@ -255,11 +281,8 @@ void TestVtables() {
     Slot<SetVpnList>(primary, 11)(manager, &before);
     Require(std::memcmp(before.data(), storage.bytes, before.size()) == 0);
 
-    std::array<unsigned char, 24> result{};
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 0)(manager); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(primary, 1)(manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<GetNetworks>(primary, 6)(result.data(), manager); });
-    RequireThrows<std::runtime_error>([&] { Slot<GetAnyAddressNetworks>(primary, 8)(result.data(), manager); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 0)(&manager->mdnsResponderProviderVTable); });
     RequireThrows<std::runtime_error>([&] { Slot<ManagerFunction>(secondary, 1)(&manager->mdnsResponderProviderVTable); });
 }
@@ -392,6 +415,14 @@ public:
 #endif
     }
     void* Address() const { return address; }
+    void Inaccessible() const {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(address, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        Require(mprotect(address, pageSize, PROT_NONE) == 0);
+#endif
+    }
     void ReadOnly(bool readOnly) const {
 #ifdef _WIN32
         DWORD previous = 0;
@@ -422,6 +453,393 @@ void TestSignalSlotDuplicateOnReadOnlySignal() {
     FreeNodes(signal);
 }
 
+bool EmptyVector(const WebRtcNetworkPointerVector& vector) {
+    return !vector.begin && !vector.end && !vector.capacity;
+}
+
+void TestGetNetworks() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    const auto getNetworks = Slot<GetNetworks>(manager->defaultLocalAddressProviderVTable, 6);
+    std::array<unsigned char, sizeof(storage.bytes)> before{};
+    std::memcpy(before.data(), storage.bytes, before.size());
+    WebRtcNetworkPointerVector result{};
+    std::memset(&result, Fill, sizeof(result));
+    events.clear();
+    Require(_ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager) == &result);
+    Require(events.empty() && EmptyVector(result));
+    std::memset(&result, Fill, sizeof(result));
+    Require(getNetworks(&result, manager) == &result);
+    Require(events.empty() && EmptyVector(result));
+    Require(std::memcmp(before.data(), storage.bytes, before.size()) == 0);
+
+    static WebRtcNetwork networks[3];
+    std::array<WebRtcNetwork*, 4> listed{&networks[2], &networks[0], &networks[1], nullptr};
+    manager->networksBegin = listed.data();
+    manager->networksEnd = listed.data() + 3;
+    manager->networksCapacity = listed.data() + 4;
+    std::memcpy(before.data(), storage.bytes, before.size());
+    events.clear();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(RecordHostWrite);
+    _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(events.size() == 3 && events[0].kind == EventKind::Allocate && events[0].second == reinterpret_cast<const void*>(3 * sizeof(void*)));
+    Require(events[1] == HostWrite(events[0].first, 3 * sizeof(void*)) && events[2] == HostWrite(&result, sizeof(result)));
+    events.resize(1);
+    Require(result.begin == events[0].first && result.end == result.begin + 3 && result.capacity == result.end);
+    Require(result.begin[0] == &networks[2] && result.begin[1] == &networks[0] && result.begin[2] == &networks[1]);
+    WebRtcNetworkPointerVector second{};
+    getNetworks(&second, manager);
+    Require(events.size() == 2 && events[1].kind == EventKind::Allocate && second.begin == events[1].first && second.begin != result.begin);
+    Require(second.end == second.begin + 3 && second.capacity == second.end);
+    Require(std::memcmp(second.begin, listed.data(), 3 * sizeof(void*)) == 0);
+    Require(std::memcmp(before.data(), storage.bytes, before.size()) == 0);
+    _ZdlPv_nid_postfix(const_cast<WebRtcNetwork**>(result.begin));
+    _ZdlPv_nid_postfix(const_cast<WebRtcNetwork**>(second.begin));
+
+    manager->networksEnd = listed.data();
+    events.clear();
+    std::memset(&result, Fill, sizeof(result));
+    _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager);
+    Require(events.empty() && EmptyVector(result));
+
+    std::vector<WebRtcNetwork*> many(512, &networks[1]);
+    many.back() = &networks[2];
+    manager->networksBegin = many.data();
+    manager->networksEnd = many.data() + many.size();
+    manager->networksCapacity = manager->networksEnd;
+    events.clear();
+    _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager);
+    Require(events.size() == 1 && events[0].kind == EventKind::Allocate && events[0].second == reinterpret_cast<const void*>(4096 + 0x27));
+    const void* raw = events[0].first;
+    Require(reinterpret_cast<std::uintptr_t>(result.begin) % 32 == 0 && reinterpret_cast<const void* const*>(result.begin)[-1] == raw);
+    Require(result.end == result.begin + 512 && result.capacity == result.end);
+    Require(result.begin[0] == &networks[1] && result.begin[510] == &networks[1] && result.begin[511] == &networks[2]);
+    GuestStringStorage::Deallocate(const_cast<WebRtcNetwork**>(result.begin), 4096);
+    Require(events.size() == 2 && events[1] == Event{EventKind::Free, raw, nullptr});
+}
+
+void TestGetNetworksInvalid() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    std::array<WebRtcNetwork*, 2> listed{};
+    WebRtcNetworkPointerVector result{};
+    const auto getNetworks = &_ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix;
+    const auto unchanged = [&] {
+        WebRtcNetworkPointerVector filled{};
+        std::memset(&filled, Fill, sizeof(filled));
+        return std::memcmp(&result, &filled, sizeof(result)) == 0;
+    };
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { getNetworks(nullptr, manager); });
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, nullptr); });
+
+    std::memset(&result, Fill, sizeof(result));
+    manager->networksBegin = listed.data() + 1;
+    manager->networksEnd = listed.data();
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, manager); });
+    manager->networksBegin = listed.data();
+    manager->networksEnd = reinterpret_cast<WebRtcNetwork**>(reinterpret_cast<std::uintptr_t>(listed.data()) + 4);
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, manager); });
+    manager->networksBegin = nullptr;
+    manager->networksEnd = listed.data() + 2;
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, manager); });
+    manager->networksBegin = reinterpret_cast<WebRtcNetwork**>(reinterpret_cast<std::uintptr_t>(listed.data()) + 1);
+    manager->networksEnd = reinterpret_cast<WebRtcNetwork**>(reinterpret_cast<std::uintptr_t>(listed.data()) + 1 + sizeof(void*));
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, manager); });
+    Require(events.empty() && unchanged());
+
+    ProtectedPage resultPage;
+    resultPage.ReadOnly(true);
+    manager->networksBegin = listed.data();
+    manager->networksEnd = listed.data() + listed.size();
+    RequireThrows<std::invalid_argument>([&] { getNetworks(static_cast<WebRtcNetworkPointerVector*>(resultPage.Address()), manager); });
+    Require(events.empty());
+
+    ProtectedPage networksPage;
+    networksPage.Inaccessible();
+    manager->networksBegin = static_cast<WebRtcNetwork**>(networksPage.Address());
+    manager->networksEnd = manager->networksBegin + 2;
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, manager); });
+    Require(events.size() == 2 && events[0].kind == EventKind::Allocate && events[0].second == reinterpret_cast<const void*>(2 * sizeof(void*)));
+    Require(events[1] == Event{EventKind::Free, events[0].first, nullptr} && unchanged());
+
+    ProtectedPage managerPage;
+    auto* unreadable = static_cast<WebRtcNetworkManagerBase*>(managerPage.Address());
+    _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(unreadable);
+    managerPage.Inaccessible();
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { getNetworks(&result, unreadable); });
+    Require(events.empty() && unchanged());
+}
+
+void TestGetNetworksFailedWrites() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    static WebRtcNetwork networks[2];
+    std::array<WebRtcNetwork*, 2> listed{&networks[1], &networks[0]};
+    manager->networksBegin = listed.data();
+    manager->networksEnd = listed.data() + listed.size();
+    WebRtcNetworkPointerVector result{};
+    const auto unchanged = [&] {
+        WebRtcNetworkPointerVector filled{};
+        std::memset(&filled, Fill, sizeof(filled));
+        return std::memcmp(&result, &filled, sizeof(result)) == 0;
+    };
+    const auto freedOnce = [] {
+        return events.size() >= 2 && events.front().kind == EventKind::Allocate &&
+               std::count(events.begin(), events.end(), Event{EventKind::Free, events.front().first, nullptr}) == 1;
+    };
+    for (const bool atResult : {false, true}) {
+        std::memset(&result, Fill, sizeof(result));
+        events.clear();
+        throwingHostWrite = reinterpret_cast<std::uintptr_t>(&result);
+        if (!atResult) afterAllocation = [](std::size_t) { throwingHostWrite = reinterpret_cast<std::uintptr_t>(events.back().first); };
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ThrowingHostWrite);
+        RequireThrows<HostWriteFailure>([&] { _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        afterAllocation = nullptr;
+        throwingHostWrite = 0;
+        Require(freedOnce() && unchanged());
+    }
+
+#ifdef __APPLE__
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return;
+    ProtectedPage destination;
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    std::memset(destination.Address(), Fill, page);
+    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(destination.Address(), page);
+    GuestWriteWatch::GuestWriteWatchProtectionChanged_nid_postfix(destination.Address(), page, PROT_READ);
+    std::memset(&result, Fill, sizeof(result));
+    events.clear();
+    redirectNext = destination.Address();
+    RequireThrows<std::invalid_argument>([&] { _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&result, manager); });
+    Require(!redirectNext && !redirected && events.size() == 2 && events[0].first == destination.Address());
+    Require(events[1] == Event{EventKind::Free, destination.Address(), nullptr} && unchanged());
+    const auto* bytes = static_cast<const unsigned char*>(destination.Address());
+    Require(std::all_of(bytes, bytes + page, [](unsigned char byte) { return byte == Fill; }));
+    GuestWriteWatch::GuestWriteWatchProtectionChanged_nid_postfix(destination.Address(), page, PROT_READ | PROT_WRITE);
+    Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(destination.Address(), page));
+#endif
+}
+
+void TestGetAnyAddressNetworksThrowingCache() {
+    for (const bool ipv6 : {false, true}) {
+        static ManagerStorage storage;
+        auto* manager = Construct(storage);
+        WebRtcNetworkPointerVector result{};
+        std::memset(&result, Fill, sizeof(result));
+        events.clear();
+        throwingHostWrite = reinterpret_cast<std::uintptr_t>(ipv6 ? &manager->ipv6AnyAddressNetwork : &manager->ipv4AnyAddressNetwork);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ThrowingHostWrite);
+        RequireThrows<HostWriteFailure>([&] { _ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix(&result, manager); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        throwingHostWrite = 0;
+        std::vector<const void*> live;
+        for (const auto& event : events) {
+            if (event.kind == EventKind::Allocate) live.push_back(event.first);
+            if (event.kind != EventKind::Free) continue;
+            const auto found = std::find(live.begin(), live.end(), event.first);
+            Require(found != live.end());
+            live.erase(found);
+        }
+        WebRtcNetworkPointerVector filled{};
+        std::memset(&filled, Fill, sizeof(filled));
+        Require(std::memcmp(&result, &filled, sizeof(result)) == 0 && !manager->ipv6AnyAddressNetwork);
+        if (!ipv6) {
+            Require(live.empty() && !manager->ipv4AnyAddressNetwork);
+            continue;
+        }
+        auto* ipv4 = manager->ipv4AnyAddressNetwork;
+        Require(ipv4 && live.size() == 2 && std::count(live.begin(), live.end(), ipv4) == 1 && std::count(live.begin(), live.end(), ipv4->ipsBegin) == 1);
+        _ZN3rtc7NetworkD1Ev_nid_postfix(ipv4);
+        _ZdlPv_nid_postfix(ipv4);
+    }
+}
+
+bool InlineText(const WebRtcGuestString& string, const char* text) {
+    const std::size_t size = std::strlen(text);
+    return string.reserved == 0 && string.capacity == 15 && string.size == size && std::memcmp(string.buffer, text, size) == 0 && string.buffer[size] == '\0';
+}
+
+bool AnyAddress(const void* vtable, std::int32_t family, std::int32_t actual, const WebRtcIn6Addr& bytes) {
+    const WebRtcIn6Addr zero{};
+    return vtable == nullptr && actual == family && std::memcmp(&bytes, &zero, sizeof(zero)) == 0;
+}
+
+void RequireAnyAddressNetwork(const WebRtcNetwork* network, const WebRtcNetworkManagerBase* manager, std::int32_t family, const char* key) {
+    Require(EmptySignal(network->signalTypeChanged) && EmptySignal(network->signalNetworkPreferenceChanged));
+    Require(network->defaultLocalAddressProvider == manager && network->mdnsResponderProvider == &manager->mdnsResponderProviderVTable);
+    Require(InlineText(network->name, "any") && InlineText(network->description, "any") && InlineText(network->key, key));
+    Require(AnyAddress(network->prefix.vtable, family, network->prefix.family, network->prefix.address.ip6) && network->prefixLength == 0);
+    Require(network->ipsEnd == network->ipsBegin + 1 && network->ipsCapacity == network->ipsEnd);
+    const WebRtcInterfaceAddress& address = network->ipsBegin[0];
+    Require(AnyAddress(address.vtable, family, address.family, address.address.ip6) && address.ipv6Flags == 0);
+    Require(network->scopeId == 0 && !network->ignored && network->type == 32 && network->underlyingTypeForVpn == 0);
+    Require(network->preference == 0 && network->active && network->id == 0 && network->networkPreference == 0);
+}
+
+Event Allocation(std::size_t bytes) {
+    return {EventKind::Allocate, nullptr, reinterpret_cast<const void*>(bytes)};
+}
+
+void TestGetAnyAddressNetworks() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    WebRtcNetworkPointerVector result{};
+    std::memset(&result, Fill, sizeof(result));
+    events.clear();
+    Require(_ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix(&result, manager) == &result);
+    std::vector<Event> sizes = events;
+    for (auto& event : sizes)
+        if (event.kind == EventKind::Allocate) event.first = nullptr;
+    Require(sizes.size() == 7);
+    Require(sizes[0] == Allocation(sizeof(WebRtcNetwork)) && sizes[1] == Allocation(32) && sizes[2] == Allocation(8));
+    Require(sizes[3] == Allocation(sizeof(WebRtcNetwork)) && sizes[4] == Allocation(32) && sizes[5] == Allocation(16));
+    Require(events[6] == Event{EventKind::Free, events[2].first, nullptr});
+    auto* ipv4 = manager->ipv4AnyAddressNetwork;
+    auto* ipv6 = manager->ipv6AnyAddressNetwork;
+    Require(ipv4 == events[0].first && ipv6 == events[3].first);
+    Require(ipv4->ipsBegin == events[1].first && ipv6->ipsBegin == events[4].first);
+    Require(result.begin == events[5].first && result.end == result.begin + 2 && result.capacity == result.end);
+    Require(result.begin[0] == ipv4 && result.begin[1] == ipv6);
+    RequireAnyAddressNetwork(ipv4, manager, WebRtcAfInet, "any%0.0.0.0/0");
+    RequireAnyAddressNetwork(ipv6, manager, WebRtcAfInet6, "any%::/0");
+    WebRtcNetworkPointerVector listed{};
+    events.clear();
+    _ZNK3rtc18NetworkManagerBase11GetNetworksB8__sce_v2Ev_nid_postfix(&listed, manager);
+    Require(events.empty() && EmptyVector(listed));
+
+    WebRtcNetworkPointerVector again{};
+    events.clear();
+    Require(Slot<GetAnyAddressNetworks>(manager->defaultLocalAddressProviderVTable, 8)(&again, manager) == &again);
+    Require(events.size() == 3 && events[0].second == reinterpret_cast<const void*>(8) && events[1].second == reinterpret_cast<const void*>(16));
+    Require(events[2] == Event{EventKind::Free, events[0].first, nullptr});
+    Require(again.begin == events[1].first && again.begin[0] == ipv4 && again.begin[1] == ipv6 && again.capacity == again.begin + 2);
+    Require(manager->ipv4AnyAddressNetwork == ipv4 && manager->ipv6AnyAddressNetwork == ipv6);
+
+    events.clear();
+    for (auto* network : {ipv4, ipv6}) {
+        auto* ips = network->ipsBegin;
+        _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+        Require(events.back() == Event{EventKind::Free, ips, nullptr});
+        _ZdlPv_nid_postfix(network);
+    }
+    _ZdlPv_nid_postfix(const_cast<WebRtcNetwork**>(result.begin));
+    _ZdlPv_nid_postfix(const_cast<WebRtcNetwork**>(again.begin));
+}
+
+void TestGetAnyAddressNetworksInvalid() {
+    static ManagerStorage storage;
+    auto* manager = Construct(storage);
+    WebRtcNetworkPointerVector result{};
+    const auto getAnyAddressNetworks = &_ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix;
+    events.clear();
+    RequireThrows<std::invalid_argument>([&] { getAnyAddressNetworks(nullptr, manager); });
+    RequireThrows<std::invalid_argument>([&] { getAnyAddressNetworks(&result, nullptr); });
+    ProtectedPage resultPage;
+    resultPage.ReadOnly(true);
+    RequireThrows<std::invalid_argument>([&] { getAnyAddressNetworks(static_cast<WebRtcNetworkPointerVector*>(resultPage.Address()), manager); });
+    ProtectedPage managerPage;
+    auto* readOnly = static_cast<WebRtcNetworkManagerBase*>(managerPage.Address());
+    _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(readOnly);
+    managerPage.ReadOnly(true);
+    RequireThrows<std::invalid_argument>([&] { getAnyAddressNetworks(&result, readOnly); });
+    managerPage.Inaccessible();
+    RequireThrows<std::invalid_argument>([&] { getAnyAddressNetworks(&result, readOnly); });
+    Require(events.empty() && !manager->ipv4AnyAddressNetwork && !manager->ipv6AnyAddressNetwork);
+}
+
+void TestGetAnyAddressNetworksAllocationFailure() {
+    for (std::size_t fail = 1; fail <= 6; ++fail) {
+        static ManagerStorage storage;
+        auto* manager = Construct(storage);
+        WebRtcNetworkPointerVector result{};
+        std::memset(&result, Fill, sizeof(result));
+        events.clear();
+        allocationCount = 0;
+        failFrom = fail;
+        RequireThrows<std::bad_alloc>([&] { _ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix(&result, manager); });
+        failFrom = 0;
+        std::vector<const void*> live;
+        for (const auto& event : events) {
+            if (event.kind == EventKind::Allocate) live.push_back(event.first);
+            if (event.kind != EventKind::Free) continue;
+            const auto found = std::find(live.begin(), live.end(), event.first);
+            Require(found != live.end());
+            live.erase(found);
+        }
+        auto* ipv4 = manager->ipv4AnyAddressNetwork;
+        auto* ipv6 = manager->ipv6AnyAddressNetwork;
+        Require((ipv4 != nullptr) == (fail >= 2) && (ipv6 != nullptr) == (fail >= 5));
+        std::vector<const void*> kept;
+        for (auto* network : {ipv4, ipv6}) {
+            if (!network) continue;
+            kept.push_back(network);
+            if (network->ipsBegin) kept.push_back(network->ipsBegin);
+        }
+        Require(ipv4 == nullptr || (ipv4->ipsBegin != nullptr) == (fail >= 3));
+        Require(ipv6 == nullptr || (ipv6->ipsBegin != nullptr) == (fail >= 6));
+        std::sort(live.begin(), live.end());
+        std::sort(kept.begin(), kept.end());
+        WebRtcNetworkPointerVector filled{};
+        std::memset(&filled, Fill, sizeof(filled));
+        Require(live == kept && std::memcmp(&result, &filled, sizeof(result)) == 0);
+        for (auto* network : {ipv4, ipv6}) {
+            if (!network) continue;
+            _ZN3rtc7NetworkD1Ev_nid_postfix(network);
+            _ZdlPv_nid_postfix(network);
+        }
+    }
+}
+
+void TestGetAnyAddressNetworksUnpublished() {
+    for (const std::size_t network : {1u, 2u}) {
+        ProtectedPage page;
+        auto* manager = static_cast<WebRtcNetworkManagerBase*>(page.Address());
+        _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(manager);
+        WebRtcNetworkPointerVector result{};
+        std::memset(&result, Fill, sizeof(result));
+        std::size_t networksAllocated = 0;
+        afterAllocation = [&](std::size_t size) {
+            if (size == sizeof(WebRtcNetwork) && ++networksAllocated == network) page.ReadOnly(true);
+        };
+        events.clear();
+        RequireThrows<std::invalid_argument>([&] { _ZN3rtc18NetworkManagerBase21GetAnyAddressNetworksB8__sce_v2Ev_nid_postfix(&result, manager); });
+        afterAllocation = nullptr;
+        page.ReadOnly(false);
+        std::vector<const void*> live;
+        const void* lost = nullptr;
+        std::size_t seen = 0;
+        for (const auto& event : events) {
+            if (event.kind == EventKind::Allocate) {
+                live.push_back(event.first);
+                if (event.second == reinterpret_cast<const void*>(sizeof(WebRtcNetwork)) && ++seen == network) lost = event.first;
+            }
+            if (event.kind != EventKind::Free) continue;
+            const auto found = std::find(live.begin(), live.end(), event.first);
+            Require(found != live.end());
+            live.erase(found);
+        }
+        Require(lost != nullptr && std::find(live.begin(), live.end(), lost) == live.end());
+        WebRtcNetworkPointerVector filled{};
+        std::memset(&filled, Fill, sizeof(filled));
+        Require(std::memcmp(&result, &filled, sizeof(result)) == 0 && !manager->ipv6AnyAddressNetwork);
+        auto* ipv4 = manager->ipv4AnyAddressNetwork;
+        if (network == 1) {
+            Require(!ipv4 && live.empty());
+            continue;
+        }
+        Require(ipv4 != nullptr && ipv4->ipsBegin != nullptr);
+        std::vector<const void*> kept{ipv4, ipv4->ipsBegin};
+        std::sort(live.begin(), live.end());
+        std::sort(kept.begin(), kept.end());
+        Require(live == kept);
+        _ZN3rtc7NetworkD1Ev_nid_postfix(ipv4);
+        _ZdlPv_nid_postfix(ipv4);
+    }
+}
+
 void TestInvalidObjects() {
     RequireThrows<std::invalid_argument>([] { _ZN3rtc18NetworkManagerBaseC2Ev_nid_postfix(nullptr); });
 }
@@ -442,6 +860,14 @@ int main() {
         TestSignalSlotDuplicate();
         TestSignalChecksOpenHostWrites();
         TestSignalSlotDuplicateOnReadOnlySignal();
+        TestGetNetworks();
+        TestGetNetworksInvalid();
+        TestGetNetworksFailedWrites();
+        TestGetAnyAddressNetworks();
+        TestGetAnyAddressNetworksInvalid();
+        TestGetAnyAddressNetworksAllocationFailure();
+        TestGetAnyAddressNetworksThrowingCache();
+        TestGetAnyAddressNetworksUnpublished();
         TestInvalidObjects();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "libwebrtc NetworkManagerBase exception: %s\n", error.what());

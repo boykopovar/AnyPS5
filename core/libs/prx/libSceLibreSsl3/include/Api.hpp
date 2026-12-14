@@ -239,6 +239,7 @@ extern "C" {
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer);
 void APS5_VABI ASN1_OBJECT_free_nid_postfix(Asn1Object_nid_no_patch* object);
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string);
+int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string);
 int APS5_VABI BIO_up_ref_nid_postfix(LibreSsl::Bio* bio);
 int APS5_VABI AES_wrap_key_nid_postfix(AesKey* key, const unsigned char* iv, unsigned char* out, const unsigned char* in, std::uint32_t inlen);
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value);
@@ -535,7 +536,7 @@ LibreSsl::BioMethod* APS5_VABI BIO_meth_new_nid_postfix(int type, const char* na
 LibreSsl3EvpPkey* APS5_VABI d2i_PUBKEY_nid_postfix(
     LibreSsl3EvpPkey** output, const unsigned char** input, std::int64_t length);
 int APS5_VABI OBJ_find_sigid_algs_nid_postfix(int signatureNid, int* digestNid, int* keyNid);
-int APS5_VABI ECDSA_do_verify_nid_postfix();
+int APS5_VABI ECDSA_do_verify_nid_postfix(const unsigned char* digest, int digestLength, const LibreSsl3EcdsaSig* signature, EcKey* key);
 const char* APS5_VABI ERR_reason_error_string_nid_postfix(std::uint64_t error);
 int APS5_VABI X509_add1_ext_i2d_nid_postfix();
 int APS5_VABI EC_GROUP_cmp_nid_postfix(const EcGroup* a, const EcGroup* b, void* ctx);

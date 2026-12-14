@@ -35,6 +35,7 @@
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"
 #include "LocaleMap.hpp"
+#include "LocaleInstance.hpp"
 #include "Unescape.hpp"
 #include "Properties.hpp"
 #include "CodePointTrie.hpp"
@@ -57,6 +58,7 @@
 #include "Normalizer2ImplSpans.hpp"
 #include "CodePoints.hpp"
 #include "Identified.hpp"
+#include "KnownCanonicalized.hpp"
 
 #include "prx/libSceIcu/Api.hpp"
 #include "prx/libSceIcu/include/Api.hpp"

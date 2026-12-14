@@ -65,7 +65,6 @@ function sum(values) {
 }
 
 function updateLocaleLabels() {
-  $("locale").textContent = locale.toUpperCase();
   if (!canChooseFolder) $("choose-folder").title = translate(locale, "folderUnsupported");
 }
 
@@ -703,9 +702,19 @@ $("theme").onclick = () => {
   const dark = document.documentElement.dataset.theme ? document.documentElement.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   document.documentElement.dataset.theme = dark ? "light" : "dark";
 };
-$("locale").onclick = () => {
-  const index = locales.findIndex(item => item.code === locale);
-  locale = locales[(index + 1) % locales.length].code;
+const localeSelect = $("locale");
+for (const { code, name, direction } of locales) {
+  const option = document.createElement("option");
+  option.value = code;
+  option.textContent = name;
+  option.lang = code;
+  option.dir = direction;
+  localeSelect.append(option);
+}
+localeSelect.value = locale;
+localeSelect.hidden = false;
+localeSelect.onchange = () => {
+  locale = localeSelect.value;
   $("result-announcement").textContent = "";
   setLocale(locale);
   updateLocaleLabels();
