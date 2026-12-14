@@ -72,6 +72,15 @@ LibreSsl3Certificate* Decode(const std::vector<unsigned char>& der) {
     return certificate;
 }
 
+std::vector<unsigned char> Encode(const LibreSsl3Certificate* certificate) {
+    unsigned char* encoded = nullptr;
+    const int length = i2d_X509_nid_postfix(certificate, &encoded);
+    if (length <= 0 || encoded == nullptr) return {};
+    std::vector<unsigned char> bytes(encoded, encoded + length);
+    free_nid_postfix(encoded);
+    return bytes;
+}
+
 void Run() {
     const long baseline = allocations;
     LibreSsl3Certificate* certificate = Decode(Certificate);
@@ -93,6 +102,12 @@ void Run() {
     FreeCertificate_nid_no_patch(first);
     FreeCertificate_nid_no_patch(replaced);
     Require(allocations == baseline, "both certificates are released");
+
+    LibreSsl3Certificate* roundTrip = Decode(Certificate);
+    Require(roundTrip != nullptr, "the certificate decodes for the re-encoding");
+    Require(Encode(roundTrip) == Certificate, "the re-encoded certificate matches the input");
+    FreeCertificate_nid_no_patch(roundTrip);
+    Require(allocations == baseline, "the re-encoded certificate is released");
 
     std::vector<unsigned char> truncated(Certificate.begin(), Certificate.end() - 1);
     Require(Decode(truncated) == nullptr, "a truncated certificate fails");
