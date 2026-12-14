@@ -2,11 +2,14 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINECACHE_HPP
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -17,13 +20,64 @@
 
 namespace AgcDriver::Graphics {
 
+class PayloadHash {
+public:
+    explicit PayloadHash(std::uint64_t bytes) : hash(bytes * Multiplier) {}
+
+    void Update(std::span<const std::byte> bytes) {
+        while (!bytes.empty()) {
+            const auto take = std::min(bytes.size(), carry.size() - carryBytes);
+            std::memcpy(carry.data() + carryBytes, bytes.data(), take);
+            carryBytes += take;
+            bytes = bytes.subspan(take);
+            if (carryBytes == carry.size()) {
+                std::uint64_t chunk = 0;
+                std::memcpy(&chunk, carry.data(), sizeof(chunk));
+                Mix(chunk);
+                carryBytes = 0;
+            }
+        }
+    }
+
+    [[nodiscard]] std::uint64_t Finish() {
+        if (carryBytes != 0) {
+            std::uint64_t chunk = 0;
+            std::memcpy(&chunk, carry.data(), carryBytes);
+            Mix(chunk ^ 0x8000000000000000ull);
+            carryBytes = 0;
+        }
+        hash ^= hash >> 33u;
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 33u;
+        hash *= 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 33u;
+        return hash;
+    }
+
+private:
+    static constexpr std::uint64_t Multiplier = 0x9e3779b97f4a7c15ull;
+
+    void Mix(std::uint64_t chunk) {
+        chunk *= 0xff51afd7ed558ccdull;
+        chunk ^= chunk >> 32u;
+        hash = (hash ^ chunk) * Multiplier;
+        hash = (hash << 27u) | (hash >> 37u);
+    }
+
+    std::uint64_t hash;
+    std::array<std::byte, 8> carry{};
+    std::size_t carryBytes = 0;
+};
+
+enum class PipelineCacheSaveOutcome { Saved, Unchanged, Failed, Busy };
+
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -31,6 +85,8 @@ public:
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
+    [[nodiscard]] PipelineCacheSaveOutcome Publish();
+    void Seal();
     void SaveUnlessBusy();
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
@@ -49,7 +105,7 @@ private:
         std::uint64_t dataHash;
         bool operator==(const FileHeader&) const = default;
     };
-    enum class FileState { Missing, Unreadable, Invalid, Valid };
+    enum class FileState { Missing, Unreadable, Invalid, MemoryLimited, Valid };
     struct File {
         FileState state = FileState::Missing;
         const char* invalidReason = nullptr;
@@ -58,10 +114,10 @@ private:
         std::span<const std::byte> Payload() const;
     };
 
-    File readFile() const;
+    File readFile(bool verifyUnchanged = false) const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    PipelineCacheSaveOutcome save(bool final, bool waitForPipelines, bool verifyUnchanged = false);
     static std::chrono::seconds SaveInterval();
     void run();
 
@@ -71,6 +127,7 @@ private:
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
     bool holdsFile = false;
+    bool readOnly = false;
     bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
@@ -80,6 +137,7 @@ private:
     std::condition_variable wake;
     bool stopping = false;
     std::atomic<bool> skippedSave{false};
+    std::atomic<bool> sealed{false};
     std::thread saver;
 };
 

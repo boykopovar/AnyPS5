@@ -5,6 +5,7 @@
 #include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -45,12 +47,16 @@ struct VulkanHeader {
 };
 static_assert(sizeof(VulkanHeader) == 32);
 
+const char* headerProblem(const VulkanHeader& vulkan, const VkPhysicalDeviceProperties& properties) {
+    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
+    return nullptr;
+}
+
 const char* payloadProblem(std::span<const std::byte> data, const VkPhysicalDeviceProperties& properties) {
     VulkanHeader vulkan{};
     if (data.size() < sizeof(vulkan)) return "no Vulkan header";
     std::memcpy(&vulkan, data.data(), sizeof(vulkan));
-    if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) return "made for another device or driver";
-    return nullptr;
+    return headerProblem(vulkan, properties);
 }
 
 bool profiling() {
@@ -98,6 +104,58 @@ std::uint64_t saveReserveBytes(const HostMemory& memory) {
 }
 
 #ifdef _WIN32
+class CacheReadHandle {
+public:
+    explicit CacheReadHandle(const std::filesystem::path& path) {
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (error) return;
+        handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            missing = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+        }
+    }
+
+    ~CacheReadHandle() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+
+    CacheReadHandle(const CacheReadHandle&) = delete;
+    CacheReadHandle& operator=(const CacheReadHandle&) = delete;
+
+    bool Missing() const { return missing; }
+
+    std::int64_t Size() const {
+        LARGE_INTEGER size{};
+        return handle != INVALID_HANDLE_VALUE && GetFileSizeEx(handle, &size) ? size.QuadPart : -1;
+    }
+
+    bool Seek(std::int64_t offset) const {
+        LARGE_INTEGER position{};
+        position.QuadPart = offset;
+        return SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) != 0;
+    }
+
+    bool Read(void* output, std::size_t bytes) const {
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        auto* destination = static_cast<std::byte*>(output);
+        while (bytes != 0) {
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, MAXDWORD));
+            DWORD count = 0;
+            if (!ReadFile(handle, destination, chunk, &count, nullptr) || count == 0) return false;
+            bytes -= count;
+            destination += count;
+        }
+        return true;
+    }
+
+private:
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    bool missing = false;
+};
+
 std::optional<std::size_t> mappedSaveFromBytes() {
     const char* text = std::getenv("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB");
     if (text != nullptr && std::strcmp(text, "off") == 0) return std::nullopt;
@@ -121,7 +179,7 @@ std::mutex& pathMutex(const std::filesystem::path& path) {
 
 }
 
-PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile) : context(context), properties(properties) {
+PipelineCache::PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile, bool readOnly) : context(context), properties(properties), readOnly(readOnly) {
     static_assert(sizeof(FileHeader) == 24);
     const bool skipLoad = switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_LOAD"));
     saving = !skipLoad && !switchedOn(std::getenv("APS5_PIPELINE_CACHE_NO_SAVE"));
@@ -162,7 +220,7 @@ PipelineCache::PipelineCache(const Context& context, const VkPhysicalDevicePrope
     }
     Check(result, "vkCreatePipelineCache");
     try {
-        if (!path.empty() && saving) saver = Libc::StartHostThread([this] { run(); });
+        if (!path.empty() && saving && !readOnly) saver = Libc::StartHostThread([this] { run(); });
     } catch (...) {
         context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
         throw;
@@ -186,66 +244,118 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
     return std::span(contents).subspan(sizeof(FileHeader));
 }
 
-PipelineCache::File PipelineCache::readFile() const {
+PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
     File file;
-    if (path.empty()) {
-        file.state = FileState::Missing;
-        return file;
-    }
-    if (!ShaderRecompiler::ReadWholeFile(path, file.contents)) {
-        std::error_code error;
+    if (path.empty()) return file;
 #ifdef _WIN32
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-        const bool exists = !error && std::filesystem::exists(native, error);
+    const CacheReadHandle input(path);
+    if (input.Missing()) return file;
+    const auto length = input.Size();
+    const auto seek = [&](std::size_t offset) { return input.Seek(offset); };
+    const auto read = [&](void* output, std::size_t bytes) { return input.Read(output, bytes); };
 #else
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    if (!input) {
+        std::error_code error;
         const bool exists = std::filesystem::exists(path, error);
-#endif
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
     }
+    const auto length = input.tellg();
+    const auto seek = [&](std::size_t offset) { return static_cast<bool>(input.seekg(offset)); };
+    const auto read = [&](void* output, std::size_t bytes) {
+        return bytes <= static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()) &&
+               static_cast<bool>(input.read(static_cast<char*>(output), static_cast<std::streamsize>(bytes)));
+    };
+#endif
+    if (length < 0 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::size_t>::max()) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
+    const auto bytes = static_cast<std::size_t>(length);
     file.state = FileState::Invalid;
-    if (file.contents.size() < sizeof(FileHeader)) {
+    if (bytes < sizeof(FileHeader)) {
         file.invalidReason = "truncated";
         return file;
     }
-    std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
+    if (!seek(0) || !read(&file.header, sizeof(file.header))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
     if (file.header.magic != FileMagic || file.header.format != FileFormat) {
         file.invalidReason = "another format";
         return file;
     }
-    if (file.header.dataBytes != file.contents.size() - sizeof(FileHeader)) {
+    if (file.header.dataBytes != bytes - sizeof(FileHeader)) {
         file.invalidReason = "truncated";
         return file;
     }
-    const auto data = file.Payload();
-    if (ShaderRecompiler::HashBytes(data) != file.header.dataHash) {
-        file.invalidReason = "checksum mismatch";
+    VulkanHeader vulkan{};
+    if (file.header.dataBytes < sizeof(vulkan)) {
+        file.invalidReason = "no Vulkan header";
         return file;
     }
-    if (const auto problem = payloadProblem(data, properties); problem != nullptr) {
+    if (!read(&vulkan, sizeof(vulkan))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
+    if (const auto problem = headerProblem(vulkan, properties); problem != nullptr) {
         file.invalidReason = problem;
+        return file;
+    }
+    if (!seek(sizeof(FileHeader))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
+    std::uint64_t checksum = 0;
+    if (verifyUnchanged && holdsFile && settledFile == file.header) {
+        PayloadHash hash(file.header.dataBytes);
+        std::array<std::byte, 64u * 1024u> chunk{};
+        for (auto remaining = file.header.dataBytes; remaining != 0;) {
+            const auto part = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+            if (!read(chunk.data(), part)) {
+                file.state = FileState::Unreadable;
+                return file;
+            }
+            hash.Update(std::span(chunk).first(part));
+            remaining -= part;
+        }
+        checksum = hash.Finish();
+    } else {
+        if (verifyUnchanged && file.header.dataBytes >= CheckedSaveBytes) {
+            const auto memory = hostMemory();
+            if (!AffordsSave(memory.available, bytes, saveReserveBytes(memory), 0)) {
+                file.state = FileState::MemoryLimited;
+                return file;
+            }
+        }
+        file.contents.resize(bytes);
+        std::memcpy(file.contents.data(), &file.header, sizeof(FileHeader));
+        if (!read(file.contents.data() + sizeof(FileHeader), bytes - sizeof(FileHeader))) {
+            file.state = FileState::Unreadable;
+            return file;
+        }
+        checksum = ShaderRecompiler::HashBytes(file.Payload());
+    }
+    if (checksum != file.header.dataHash) {
+        file.invalidReason = "checksum mismatch";
         return file;
     }
     file.state = FileState::Valid;
     return file;
+} catch (const std::bad_alloc&) {
+    return File{FileState::Unreadable};
+} catch (const std::length_error&) {
+    return File{FileState::Unreadable};
 }
 
 std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
     if (path.empty()) return std::nullopt;
-#ifdef _WIN32
-    std::error_code error;
-    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-    if (error) return std::nullopt;
-    const auto file = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
-    struct Close { HANDLE file; ~Close() { CloseHandle(file); } } close{file};
     FileHeader header{};
-    DWORD readBytes = 0;
-    if (!ReadFile(file, &header, sizeof(header), &readBytes, nullptr) || readBytes != sizeof(header)) return std::nullopt;
+#ifdef _WIN32
+    if (!CacheReadHandle(path).Read(&header, sizeof(header))) return std::nullopt;
 #else
     std::ifstream file(path, std::ios::binary);
-    FileHeader header{};
     if (!file.read(reinterpret_cast<char*>(&header), sizeof(header))) return std::nullopt;
 #endif
     if (header.magic != FileMagic || header.format != FileFormat) return std::nullopt;
@@ -273,8 +383,10 @@ void PipelineCache::load(std::vector<std::byte>& initialData) {
     std::fprintf(stderr, "[pipeline-cache] loaded %.1f KiB from %s\n", static_cast<double>(initialData.size()) / 1024.0, path.string().c_str());
 }
 
-void PipelineCache::save(bool final, bool waitForPipelines) try {
-    if (path.empty() || !saving) return;
+PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, bool verifyUnchanged) try {
+    using enum PipelineCacheSaveOutcome;
+    if (path.empty() || readOnly || !saving) return Failed;
+    if (!verifyUnchanged && sealed.load(std::memory_order_acquire)) return Failed;
     const bool retried = skippedSave.exchange(false, std::memory_order_acq_rel);
     const auto skipped = [&] {
         if (waitForPipelines) return;
@@ -285,6 +397,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         wake.notify_all();
     };
     std::lock_guard pathLock(pathMutex(path));
+    if (!verifyUnchanged && sealed.load(std::memory_order_acquire)) return Failed;
     const auto getData = context.Function<PFN_vkGetPipelineCacheData>("vkGetPipelineCacheData");
     const auto snapshot = [&] { return waitForPipelines ? synchronization.LockForSnapshot() : synchronization.TryLockForSnapshot(); };
     std::size_t liveBytes = 0;
@@ -292,9 +405,9 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         auto synchronizationLock = snapshot();
         if (!synchronizationLock.owns_lock()) {
             skipped();
-            return;
+            return Busy;
         }
-        if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return;
+        if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return Failed;
     }
 
     auto lockPath = path;
@@ -306,7 +419,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (!lockError) std::filesystem::create_directories(lockPath.parent_path(), lockError);
     if (lockError) {
         std::fputs("[pipeline-cache] cannot prepare the cache lock directory; deferring save\n", stderr);
-        return;
+        return Failed;
     }
     std::optional<CacheFileLock> fileLock(std::in_place, lockPath, false);
     if (waitForPipelines && fileLock->Busy()) {
@@ -319,24 +432,32 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
     }
     if (!fileLock->Held()) {
-        if (!fileLock->Busy()) std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
-        else if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
+        if (!fileLock->Busy()) {
+            std::fputs("[pipeline-cache] cannot lock the cache file; deferring save\n", stderr);
+            return Failed;
+        }
+        if (waitForPipelines) std::fputs("[pipeline-cache] cache file is busy; skipping this save\n", stderr);
         else skipped();
-        return;
+        return Busy;
     }
-    const auto onDisk = readHeader();
-    if (liveBytes == settledBytes && onDisk == settledFile) return;
-    const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
-    if (!fileUnchanged) holdsFile = false;
+    const auto onDisk = verifyUnchanged ? std::nullopt : readHeader();
+    if (!verifyUnchanged && liveBytes == settledBytes && onDisk == settledFile) return Unchanged;
+    const bool sameHeader = !verifyUnchanged && holdsFile && settledFile.has_value() && onDisk == settledFile;
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
     };
-    auto disk = fileUnchanged ? File{} : readFile();
+    auto disk = sameHeader ? File{} : readFile(verifyUnchanged);
+    if (disk.state == FileState::MemoryLimited) {
+        std::fprintf(stderr, "[pipeline-cache] insufficient host memory above the save reserve to merge %s\n", path.string().c_str());
+        return Failed;
+    }
+    const bool fileUnchanged = sameHeader || (holdsFile && disk.state == FileState::Valid && settledFile == disk.header);
+    if (!fileUnchanged) holdsFile = false;
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
-        return;
+        return Failed;
     }
     if (disk.state == FileState::Invalid) std::fprintf(stderr, "[pipeline-cache] replacing %s: %s\n", path.string().c_str(), disk.invalidReason);
     std::size_t floor = fileUnchanged ? std::max<std::size_t>(loadedBytes, settledFile->dataBytes) : 0;
@@ -352,7 +473,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
         ~DestroyMerged() { Reset(); }
     } destroyMerged{context, merged};
-    if (disk.state == FileState::Valid) {
+    if (disk.state == FileState::Valid && !fileUnchanged) {
         const auto data = disk.Payload();
         VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         info.initialDataSize = data.size();
@@ -361,6 +482,10 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (result == VK_SUCCESS) {
             floor = std::max(loadedBytes, data.size());
             mergedWithFile = true;
+        } else if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+            merged = VK_NULL_HANDLE;
+            std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver ran out of memory reading it (Vulkan result %d); merging it on the next save\n", path.string().c_str(), static_cast<int>(result));
+            return Failed;
         } else {
             merged = VK_NULL_HANDLE;
             std::fprintf(stderr, "[pipeline-cache] replacing %s: the driver refused it (Vulkan result %d)\n", path.string().c_str(), static_cast<int>(result));
@@ -371,12 +496,12 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         auto synchronizationLock = snapshot();
         if (!synchronizationLock.owns_lock()) {
             skipped();
-            return;
+            return Busy;
         }
         const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, merged, 1, &cache);
         if (result != VK_SUCCESS) {
             std::fprintf(stderr, "[pipeline-cache] cannot merge into %s (Vulkan result %d); not saving over it\n", path.string().c_str(), static_cast<int>(result));
-            return;
+            return Failed;
         }
     }
     const auto source = merged != VK_NULL_HANDLE ? merged : cache;
@@ -390,12 +515,12 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         auto synchronizationLock = source == cache ? snapshot() : PipelineCacheSynchronization::SnapshotLock{};
         if (source == cache && !synchronizationLock.owns_lock()) {
             skipped();
-            return;
+            return Busy;
         }
-        if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return;
-        if (merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
+        if (getData(context.device, source, &size, nullptr) != VK_SUCCESS || size == 0) return Failed;
+        if (!verifyUnchanged && merged != VK_NULL_HANDLE && size == disk.header.dataBytes) {
             settle(disk.header);
-            return;
+            return Unchanged;
         }
         const auto affordable = [&](std::uint64_t held) {
             if (final || size < CheckedSaveBytes) return true;
@@ -417,7 +542,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
 #ifdef _WIN32
         if (const auto from = mappedSaveFromBytes(); from.has_value() && size >= *from) {
             const auto window = saveWindowBytes();
-            if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return;
+            if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return Failed;
             std::error_code error;
             const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
             if (!error) {
@@ -430,26 +555,32 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         }
 #endif
         if (contents == nullptr) {
-            if (!affordable(size)) return;
+            if (!affordable(size)) return Failed;
             file.resize(sizeof(FileHeader) + size);
             contents = file.data();
         }
         putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
-        if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
+        if (result != VK_SUCCESS && (verifyUnchanged || result != VK_INCOMPLETE)) return Failed;
     }
     destroyMerged.Reset();
     if (const auto problem = payloadProblem(std::span<const std::byte>(contents + sizeof(FileHeader), size), properties); problem != nullptr) {
         std::fprintf(stderr, "[pipeline-cache] not saving to %s: the driver returned %zu bytes that a later run would ignore (%s)\n", path.string().c_str(), size, problem);
+        if (verifyUnchanged) return Failed;
         settle(onDisk);
-        return;
+        return Unchanged;
     }
     if (size < floor) {
         std::fprintf(stderr, "[pipeline-cache] keeping %s: the merged cache has %.1f KiB, less than the %.1f KiB on disk or loaded at start\n", path.string().c_str(), static_cast<double>(size) / 1024.0, static_cast<double>(floor) / 1024.0);
+        if (verifyUnchanged) return Failed;
         settle(fileUnchanged ? *settledFile : disk.header);
-        return;
+        return Unchanged;
     }
     const FileHeader header{FileMagic, FileFormat, size, ShaderRecompiler::HashBytes(std::span<const std::byte>(contents + sizeof(FileHeader), size))};
+    if (verifyUnchanged && disk.state == FileState::Valid && header == disk.header) {
+        settle(disk.header);
+        return Unchanged;
+    }
     std::memcpy(contents, &header, sizeof(header));
     bool throughMapping = false;
 #ifdef _WIN32
@@ -458,7 +589,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         if (const auto failures = mapped->ReleaseFailures(); failures != 0) std::fprintf(stderr, "[pipeline-cache] %llu parts of the mapped file could not be written out or dropped from the working set while the driver filled it\n", static_cast<unsigned long long>(failures));
         if (!mapped->Commit(sizeof(FileHeader) + size)) {
             std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
-            return;
+            return Failed;
         }
         mapped.reset();
         mappedSaves.fetch_add(1, std::memory_order_relaxed);
@@ -469,15 +600,17 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
         file.resize(sizeof(FileHeader) + size);
         if (!ShaderRecompiler::WriteFileAtomically(path, file)) {
             std::fprintf(stderr, "[pipeline-cache] cannot write %s\n", path.string().c_str());
-            return;
+            return Failed;
         }
     }
     settle(header);
     if (source == cache) holdsFile = true;
     if (retried) std::fprintf(stderr, "[pipeline-cache] saved after a skipped save: %.1f KiB to %s in %.1f ms\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     else if (final || profiling()) std::fprintf(stderr, "[pipeline-cache] saved %.1f KiB to %s in %.1f ms%s%s%s\n", static_cast<double>(size) / 1024.0, path.string().c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(), mergedWithFile ? " (merged with the file)" : "", throughMapping ? " (written through a mapped file)" : "", final ? " (teardown)" : "");
+    return Saved;
 } catch (const std::bad_alloc&) {
     std::fputs("[pipeline-cache] save skipped: host memory exhausted\n", stderr);
+    return PipelineCacheSaveOutcome::Failed;
 }
 
 std::uint64_t PipelineCache::MappedSaves() {
@@ -513,6 +646,15 @@ bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std
 
 void PipelineCache::SaveNow() {
     save(false, true);
+}
+
+PipelineCacheSaveOutcome PipelineCache::Publish() {
+    Seal();
+    return save(false, true, true);
+}
+
+void PipelineCache::Seal() {
+    sealed.store(true, std::memory_order_release);
 }
 
 void PipelineCache::SaveUnlessBusy() {
