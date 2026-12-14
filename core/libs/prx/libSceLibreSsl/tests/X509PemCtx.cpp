@@ -777,7 +777,7 @@ void PubkeyErrors() {
 
     {
         auto* certificate = ReadCertificate(Record("CERTIFICATE",
-            SignedCertificate(KeyInformation(EcPublicKey, Tlv(0x06, Bytes{0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x02}), EcPoint), "Leaf")));
+            SignedCertificate(KeyInformation(EcPublicKey, Tlv(0x06, Bytes{0x2B, 0x81, 0x04, 0x00, 0x01}), EcPoint), "Leaf")));
         Require(certificate, "a certificate on an elliptic curve mbedtls does not provide decodes");
         RequireThrows([&] { X509_get_pubkey_nid_postfix(certificate); }, "an elliptic curve mbedtls does not provide is not implemented");
         Require(!certificate->certificateInfo->key->key, "an unbuildable elliptic curve key is not cached");
@@ -1862,7 +1862,7 @@ void Allocator() {
     SweepKey(Record("CERTIFICATE", SignedCertificate(KeyInformation(DsaKey, Tlv(0x05, {}),
         Tlv(0x30, Cat({Tlv(0x02, {0x00, 0x01}), Tlv(0x02, {0x01, 0x03})}))), "Leaf")), false, true, "a refused DSA key leaves nothing behind");
     SweepKey(Record("CERTIFICATE", SignedCertificate(KeyInformation(EcPublicKey,
-        Tlv(0x06, Bytes{0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x02}), EcPoint), "Leaf")), false, true,
+        Tlv(0x06, Bytes{0x2B, 0x81, 0x04, 0x00, 0x01}), EcPoint), "Leaf")), false, true,
         "an elliptic curve the library cannot build releases the curve key it created");
     SweepKey(Record("CERTIFICATE", SignedCertificate(
         KeyInformation(EcPublicKey, Tlv(0x06, CurvePrime256), Cat({Bytes{0x03}, Bytes(EcPoint.begin() + 1, EcPoint.begin() + 33)})), "Leaf")),

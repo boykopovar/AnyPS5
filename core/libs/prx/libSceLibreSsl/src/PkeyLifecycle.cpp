@@ -185,6 +185,7 @@ int APS5_VABI EVP_PKEY_copy_parameters_nid_postfix(void* to, const void* from) {
         return 0;
     }
     if (!source.ameth || source.ameth == &RsaMethod) return 0;
+    if (source.ameth == &EcMethod) NotImplemented_nid_no_patch("EVP_PKEY_copy_parameters of an EC key");
     const Asn1Method method = ReadAsn1Method(source.ameth, __func__);
     if (method.parameterMissing && method.parameterMissing(from)) {
         LibreSslPutError_nid_no_patch(LibraryEvp, FunctionUnknown, ReasonMissingParameters);
