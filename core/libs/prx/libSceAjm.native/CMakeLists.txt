@@ -64,6 +64,7 @@ if(BUILD_TESTING)
     add_test(NAME atrac9_config_data COMMAND atrac9_config_data_tests)
 
     add_test_executable(atrac9_fine_precision_tests tests/Atrac9FinePrecision.c)
+    configure_host_test_executable(atrac9_fine_precision_tests)
     target_include_directories(atrac9_fine_precision_tests PRIVATE ${LIBATRAC9_DIR})
     target_link_libraries(atrac9_fine_precision_tests PRIVATE atrac9)
     if(NOT WIN32)
