@@ -1,5 +1,5 @@
-// Derived from icu4c/source/common/utypes.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
-// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/utypes.cpp
+// Derived from icu4c/source/common/utypes.cpp@049e0d6a420629ac7db77256987d083a563287b5 (ICU 78.1):
+// https://github.com/unicode-org/icu/blob/049e0d6a420629ac7db77256987d083a563287b5/icu4c/source/common/utypes.cpp
 //
 // The upstream file's notice, verbatim:
 //   © 2016 and later: Unicode, Inc. and others.
