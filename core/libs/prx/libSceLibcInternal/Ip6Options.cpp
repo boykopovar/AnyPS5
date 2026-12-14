@@ -32,7 +32,9 @@
 
 /* Adapted from FreeBSD release/11.4.0 lib/libc/net/ip6opt.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/net/ip6opt.c */
 #include "prx/libSceLibcInternal/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -90,6 +92,16 @@ int OptionLength(const std::uint8_t* option, const std::uint8_t* limit) {
     }
     if (option + optlen <= limit) return optlen;
     return 0;
+}
+
+void GuestCopyBytes(void* destination, const void* source, std::uint32_t length, const char* name) {
+    std::uint8_t block[4096];
+    for (std::uint32_t done = 0; done < length;) {
+        const std::size_t count = std::min<std::size_t>(sizeof(block), length - done);
+        if (!GuestCopyIn_nid_no_patch(block, static_cast<const std::uint8_t*>(source) + done, count)) GuestFault_nid_no_patch(name);
+        if (!GuestCopyOut_nid_no_patch(static_cast<std::uint8_t*>(destination) + done, block, count)) GuestFault_nid_no_patch(name);
+        done += static_cast<std::uint32_t>(count);
+    }
 }
 
 void InsertPadOption(std::uint8_t* p, int length) {
@@ -292,7 +304,7 @@ extern "C" int APS5_VABI inet6_opt_finish_nid_postfix(void* extbuf, std::uint32_
 }
 
 extern "C" int APS5_VABI inet6_opt_set_val_nid_postfix(void* databuf, int offset, void* val, std::uint32_t vallen) {
-    std::memcpy(static_cast<std::uint8_t*>(databuf) + offset, val, vallen);
+    GuestCopyBytes(static_cast<std::uint8_t*>(databuf) + offset, val, vallen, __func__);
     return offset + static_cast<int>(vallen);
 }
 
@@ -355,6 +367,6 @@ optend:
 }
 
 extern "C" int APS5_VABI inet6_opt_get_val_nid_postfix(void* databuf, int offset, void* val, std::uint32_t vallen) {
-    std::memcpy(val, static_cast<std::uint8_t*>(databuf) + offset, vallen);
+    GuestCopyBytes(val, static_cast<std::uint8_t*>(databuf) + offset, vallen, __func__);
     return offset + static_cast<int>(vallen);
 }

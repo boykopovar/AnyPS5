@@ -169,7 +169,8 @@ Args ParseArgs(int argc, char* argv[]) {
             args.excludedSceModules.insert(argv[++i]);
         } else if (arg == "--executable-module") {
             const std::string_view name = i + 1 < argc ? argv[i + 1] : "";
-            if (name.empty() || name.starts_with("--") || name.find_first_of("/\\:$\r\n") != std::string_view::npos)
+            if (name.empty() || name.starts_with("--") || name == "unused-filter" || name.starts_with("unused-filter=") ||
+                name.find_first_of("/\\:$\r\n") != std::string_view::npos)
                 throw std::runtime_error("--executable-module requires a module name");
             args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
@@ -312,7 +313,7 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error(Usage());
 
 
-    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(std::filesystem::absolute(Io::NativePath(args.inputPath)).parent_path());
+    if (!sceModulePathSpecified && !args.skipSceModule && !args.inputPath.empty() && !args.verifyOutput) args.sceModulePath = Io::Utf8Path(Io::AbsolutePath(Io::NativePath(args.inputPath)).parent_path());
 
     return args;
 }

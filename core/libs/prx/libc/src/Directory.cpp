@@ -311,34 +311,35 @@ std::uint8_t DirectoryType(const std::filesystem::path& path) {
 GuestDirectoryEntry* ReadEntry(Directory& directory, int skip) {
     const int savedError = errno;
     if (directory.descriptorDirectory) {
-        if (directory.pendingCursor >= directory.pending.size()) {
-            directory.pending.clear();
-            directory.pendingCursor = 0;
-            std::array<char, sizeof(GuestDirectoryEntry)> bytes{};
-            const int read = directory.readDescriptor(directory.descriptor, bytes.data(), static_cast<int>(bytes.size()));
-            if (read < 0) {
-                errno = static_cast<int>(static_cast<std::uint32_t>(read) & 0xffffu);
-                return nullptr;
+        for (;;) {
+            if (directory.pendingCursor >= directory.pending.size()) {
+                directory.pending.clear();
+                directory.pendingCursor = 0;
+                std::array<char, sizeof(GuestDirectoryEntry)> bytes{};
+                const int read = directory.readDescriptor(directory.descriptor, bytes.data(), static_cast<int>(bytes.size()));
+                if (read < 0) {
+                    errno = static_cast<int>(static_cast<std::uint32_t>(read) & 0xffffu);
+                    return nullptr;
+                }
+                if (read == 0) { errno = savedError; return nullptr; }
+                for (int offset = 0; offset < read;) {
+                    if (read - offset < 12) { errno = 5; return nullptr; }
+                    GuestDirectoryEntry entry{};
+                    std::uint16_t recordLength = 0;
+                    std::memcpy(&recordLength, bytes.data() + offset + 4, sizeof(recordLength));
+                    if (recordLength < 12 || offset + recordLength > read || recordLength > sizeof(entry)) { errno = 5; return nullptr; }
+                    std::memcpy(&entry, bytes.data() + offset, recordLength);
+                    directory.pending.push_back(entry);
+                    offset += recordLength;
+                }
             }
-            if (read == 0) { errno = savedError; return nullptr; }
-            for (int offset = 0; offset < read;) {
-                GuestDirectoryEntry entry{};
-                std::uint16_t recordLength = 0;
-                std::memcpy(&recordLength, bytes.data() + offset + 4, sizeof(recordLength));
-                if (recordLength < 12 || offset + recordLength > read || recordLength > sizeof(entry)) { errno = 5; return nullptr; }
-                std::memcpy(&entry, bytes.data() + offset, recordLength);
-                directory.pending.push_back(entry);
-                offset += recordLength;
+            while (directory.pendingCursor < directory.pending.size()) {
+                directory.entry = directory.pending[directory.pendingCursor++];
+                if (directory.entry.fileNumber == 0 && skip) continue;
+                errno = savedError;
+                return &directory.entry;
             }
         }
-        while (directory.pendingCursor < directory.pending.size()) {
-            directory.entry = directory.pending[directory.pendingCursor++];
-            if (directory.entry.fileNumber == 0 && skip) continue;
-            errno = savedError;
-            return &directory.entry;
-        }
-        errno = savedError;
-        return nullptr;
     }
     if (directory.indexed) {
         while (directory.cursor < directory.entries.size()) {
@@ -570,9 +571,12 @@ void FreeDirectoryEntries(std::vector<GuestDirectoryEntry*>& entries) {
 }
 
 int APS5_VABI scandir_nid_postfix(const char* path, GuestDirectoryEntry*** namelist, int (APS5_VABI *select)(const GuestDirectoryEntry*), int (APS5_VABI *compar)(const GuestDirectoryEntry* const*, const GuestDirectoryEntry* const*)) {
-    if (path == nullptr || namelist == nullptr) throw std::invalid_argument("scandir: null path or result");
     void* handle = opendir_nid_postfix(path);
     if (handle == nullptr) return -1;
+    if (namelist == nullptr) {
+        closedir_nid_postfix(handle);
+        GuestFault_nid_no_patch(__func__);
+    }
     std::vector<GuestDirectoryEntry*> entries;
     for (;;) {
         errno = 0;
@@ -666,7 +670,7 @@ std::int64_t APS5_VABI telldir_nid_postfix(void* handle) {
     if (directory->closed) { errno = 9; return -1; }
     if (directory->descriptorDirectory) {
         const auto position = directory->seekDescriptor(directory->descriptor, 0, 1);
-        if (position < 0) return position;
+        if (position < 0) return -1;
         const auto unread = directory->pending.size() - directory->pendingCursor;
         return position >= static_cast<std::int64_t>(unread) ? position - static_cast<std::int64_t>(unread) : 0;
     }

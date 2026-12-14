@@ -35,6 +35,7 @@ using AgcDriver::Graphics::CompiledShader;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::DepthTarget;
 using AgcDriver::Graphics::HostDepthFormat;
+using AgcDriver::Graphics::RasterDepthClamp;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::State;
 using AgcDriver::Graphics::WaitForOptimizedPipelines;
@@ -211,6 +212,7 @@ struct StepSpec {
     bool depthBoundsTest = false;
     float minDepthBounds = 0.0f;
     float maxDepthBounds = 1.0f;
+    RasterDepthClamp depthClamp = RasterDepthClamp::Disabled;
     bool depthBias = false;
     float depthBiasConstant = 0.0f;
     float depthBiasSlope = 0.0f;
@@ -322,6 +324,12 @@ std::vector<CaseSpec> BuildCases(std::vector<FragExportSpec>& fragSpecs, const C
         const float above = BucketOffset(bucket, 0.65f);
         addTwoDrawCase("adjacent_" + std::to_string(bucket) + "_" + std::to_string(bucket + 1u) + "_NOT_EQUAL", above, below, VK_COMPARE_OP_NOT_EQUAL, Covered, 0.5f);
     }
+
+    addTwoDrawCase("viewport_max_half_quantized_EQUAL", BucketCenter(32768u), 1.0f, VK_COMPARE_OP_EQUAL, Covered);
+    auto& testAtViewportMax = cases.back().steps.back();
+    testAtViewportMax.maxDepth = 0.5f;
+    testAtViewportMax.depthBias = true;
+    testAtViewportMax.depthClamp = RasterDepthClamp::WithClip;
 
     addTwoDrawCase("rounding_tie_half_stored_as_bucket_32768_EQUAL", 0.5f, BucketCenter(32768u), VK_COMPARE_OP_EQUAL, Covered, 1.0f);
     addTwoDrawCase("rounding_tie_half_not_stored_as_bucket_32767_EQUAL", 0.5f, BucketCenter(32767u), VK_COMPARE_OP_EQUAL, 0u, 1.0f);
@@ -904,6 +912,7 @@ std::uint32_t ExecuteStep(AgcDriver::VulkanDevice& device, const Context& contex
     state.depthBoundsTest = step.depthBoundsTest;
     state.minDepthBounds = step.minDepthBounds;
     state.maxDepthBounds = step.maxDepthBounds;
+    state.depthClamp = step.depthClamp;
     state.depthBias = step.depthBias;
     state.depthBiasConstant = step.depthBiasConstant;
     state.depthBiasSlope = step.depthBiasSlope;
