@@ -1297,7 +1297,6 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
 
   }
 
-#ifdef _STANDALONE_
 
 
 
@@ -1334,7 +1333,7 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
 
 
   static int
-  FT_Outline_Decompose( const FT_Outline*        outline,
+  legacy_ft_outline_decompose( const FT_Outline*        outline,
                         const FT_Outline_Funcs*  func_interface,
                         void*                    user )
   {
@@ -1369,7 +1368,7 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
     {
       int  last;
 
-      FT_TRACE5(( "FT_Outline_Decompose: Outline %d\n", n ));
+      FT_TRACE5(( "legacy_ft_outline_decompose: Outline %d\n", n ));
 
       last  = outline->contours[n];
       if ( last < 0 )
@@ -1559,18 +1558,17 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
       first = last + 1;
     }
 
-    FT_TRACE5(( "FT_Outline_Decompose: Done\n", n ));
+    FT_TRACE5(( "legacy_ft_outline_decompose: Done\n", n ));
     return 0;
 
   Exit:
-    FT_TRACE5(( "FT_Outline_Decompose: Error %d\n", error ));
+    FT_TRACE5(( "legacy_ft_outline_decompose: Error %d\n", error ));
     return error;
 
   Invalid_Outline:
     return FT_Err_Invalid_Outline;
   }
 
-#endif
 
   typedef struct  gray_TBand_
   {
@@ -1600,7 +1598,7 @@ extern const FT_Raster_Funcs legacy_ft_grays_raster;
 
     if ( ft_setjmp( ras.jump_buffer ) == 0 )
     {
-      error = FT_Outline_Decompose( &ras.outline, &func_interface, &ras );
+      error = legacy_ft_outline_decompose( &ras.outline, &func_interface, &ras );
       gray_record_cell( RAS_VAR );
     }
     else

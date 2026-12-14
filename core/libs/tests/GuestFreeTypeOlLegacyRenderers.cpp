@@ -387,6 +387,73 @@ static void TestRaster5Limits() {
     }
 }
 
+static OutlineData CubicRun(int count) {
+    OutlineData data{};
+    data.points[0] = {0, 0};
+    data.tags[0] = FT_CURVE_TAG_ON;
+    for (int index = 0; index < count; ++index) {
+        data.points[index + 1] = {200 + index * 300, index % 2 ? 900 : 400};
+        data.tags[index + 1] = FT_CURVE_TAG_CUBIC;
+    }
+    data.points[count + 1] = {200 + count * 300, 0};
+    data.tags[count + 1] = FT_CURVE_TAG_ON;
+    data.pointCount = static_cast<short>(count + 2);
+    data.contours[0] = static_cast<unsigned short>(count + 1);
+    data.contourCount = 1;
+    return data;
+}
+
+static void RenderOutlineHash(GuestLibrary& guest, const char* module, FT_Render_Mode mode, OutlineData data,
+                              unsigned flags, FT_Error expected, unsigned expectedWidth, unsigned expectedRows,
+                              unsigned expectedPitch, unsigned expectedPixelMode, std::uint64_t expectedHash) {
+    FT_GlyphSlot_InternalRec internal{};
+    FT_GlyphSlotRec slot = MakeSlot(guest.host, data, internal);
+    slot.outline.flags = flags;
+    FT_Renderer renderer = Renderer(guest.host, module);
+    const FT_Error error = renderer->clazz->render_glyph(renderer, &slot, mode, nullptr);
+    REQUIRE(error == expected);
+    if (expected != 0) return;
+    REQUIRE(slot.format == FT_GLYPH_FORMAT_BITMAP);
+    REQUIRE(slot.bitmap.width == expectedWidth);
+    REQUIRE(slot.bitmap.rows == expectedRows);
+    REQUIRE(slot.bitmap.pitch == expectedPitch);
+    REQUIRE(slot.bitmap.pixel_mode == expectedPixelMode);
+    REQUIRE(slot.bitmap.buffer != nullptr);
+    REQUIRE(BitmapHash(slot.bitmap) == expectedHash);
+    REQUIRE(FT_Bitmap_Done(guest.host, &slot.bitmap) == 0);
+}
+
+static void TestSmoothDecompose() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, CubicRun(2), 0, 0, 39, 15, 40, 5,
+                      0x53775135d893cb9eull);
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, CubicRun(3), 0, 0, 54, 15, 56, 5,
+                      0x74ca7a6ca74609deull);
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, CubicRun(4), 0, 1, 0, 0, 0, 0, 0);
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, CubicRun(5), 0, 0, 81, 15, 84, 5,
+                      0x309cbcc98fea1e9bull);
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, CubicRun(6), 0, 0, 96, 15, 96, 5,
+                      0xa4506925ef501b45ull);
+    OutlineData cubicConic{};
+    cubicConic.points[0] = {0, 0};
+    cubicConic.points[1] = {600, 900};
+    cubicConic.points[2] = {1200, 900};
+    cubicConic.points[3] = {1800, 0};
+    cubicConic.tags[0] = FT_CURVE_TAG_ON;
+    cubicConic.tags[1] = FT_CURVE_TAG_CUBIC;
+    cubicConic.tags[2] = FT_CURVE_TAG_CUBIC;
+    cubicConic.tags[3] = FT_CURVE_TAG_CONIC;
+    cubicConic.pointCount = 4;
+    cubicConic.contours[0] = 3;
+    cubicConic.contourCount = 1;
+    RenderOutlineHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, cubicConic, 0, 0, 87, 15, 88, 5,
+                      0x10cc5029f3e4fbc3ull);
+    RenderOutlineHash(libraries.guest, "smooth-lcdv", FT_RENDER_MODE_LCD_V, cubicConic, 0, 0, 29, 45, 29, 6,
+                      0x7b2a4c371a573801ull);
+}
+
 static void TestFailurePaths() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
@@ -625,6 +692,7 @@ int main() {
     TestRendering();
     TestRaster5Guard();
     TestRaster5Limits();
+    TestSmoothDecompose();
     TestFailurePaths();
     TestTransformAndCBox();
     TestLifecycle();
