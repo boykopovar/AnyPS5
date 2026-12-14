@@ -572,6 +572,13 @@ void TestNops() {
     Require(unbound.offset == 0 && unbound.numCommands == 0);
 }
 
+static std::uintptr_t g_objectAddress = 0;
+static std::size_t g_objectHostWrites = 0;
+
+static void CountObjectHostWrites(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_objectAddress && bytes == sizeof(Apr::CommandBufferObject)) ++g_objectHostWrites;
+}
+
 void TestNopObjectFaults() {
     const auto faults = [](const auto& call) {
         try {
@@ -628,7 +635,14 @@ void TestNopObjectFaults() {
     munmap(mapped, pageSize * 2);
 #endif
 
+    g_objectAddress = reinterpret_cast<std::uintptr_t>(&recorder.buffer);
+    g_objectHostWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountObjectHostWrites);
     Require(sceAmprCommandBufferNop(&recorder.buffer, 2) == 0 && recorder.Offset() == 8u && recorder.Commands() == 1u);
+    Require(sceAmprCommandBufferNopWithData(&recorder.buffer, 2, words.data()) == 0 && recorder.Offset() == 20u && recorder.Commands() == 2u);
+    Require(sceAmprCommandBufferConstructNop(&recorder.buffer, 3, payload.data(), static_cast<std::uint32_t>(payload.size()), nullptr) == 0 && recorder.Commands() == 3u);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_objectHostWrites == 0);
 }
 
 void TestNopPadding() {
