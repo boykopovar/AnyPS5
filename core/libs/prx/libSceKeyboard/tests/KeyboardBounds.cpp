@@ -382,7 +382,6 @@ int main() {
 
     Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "sceUserServiceInitialize");
     Require(sceKeyboardInit() == KEYBOARD_OK, "sceKeyboardInit");
-    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init");
     Require(sceKeyboardOpen(InitialUserId, 0, 0, nullptr) == KEYBOARD_HANDLE, "sceKeyboardOpen primary");
     Require(sceKeyboardOpen(InitialUserId, 0, 1, nullptr) == KEYBOARD_SECOND_PORT_HANDLE, "sceKeyboardOpen secondary");
     KeyboardData initial{};
