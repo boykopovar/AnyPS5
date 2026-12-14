@@ -2,6 +2,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
+#include "prx/libkernel/Pthread/include/Rwlock.hpp"
 #include "prx/libkernel/Semaphore/include/Semaphore.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
@@ -123,6 +124,8 @@ struct Shared {
     KernelEventFlag flag = nullptr;
     PthreadMutex mutex = nullptr;
     PthreadCond cond = nullptr;
+    PthreadRwlock rwlock = nullptr;
+    unsigned writeEvery = 0;
     std::uint32_t word = 0;
     long turn = 0;
     long counter = 0;
@@ -187,6 +190,12 @@ PthreadCond CreateCond() {
     return cond;
 }
 
+PthreadRwlock CreateRwlock() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, nullptr) == 0, "rwlock init");
+    return rwlock;
+}
+
 void Release(Shared& shared) {
     if (shared.first) Require(sceKernelDeleteSema(shared.first) == 0, "delete semaphore");
     if (shared.second) Require(sceKernelDeleteSema(shared.second) == 0, "delete semaphore");
@@ -194,6 +203,7 @@ void Release(Shared& shared) {
     if (shared.flag) Require(sceKernelDeleteEventFlag(shared.flag) == 0, "delete event flag");
     if (shared.cond) Require(scePthreadCondDestroy(&shared.cond) == 0, "cond destroy");
     if (shared.mutex) Require(scePthreadMutexDestroy(&shared.mutex) == 0, "mutex destroy");
+    if (shared.rwlock) Require(scePthreadRwlockDestroy(&shared.rwlock) == 0, "rwlock destroy");
 }
 
 void UncontendedMutex() {
@@ -248,6 +258,30 @@ void UncontendedAddressWake() {
     const Meter meter;
     for (long op = 0; op < ops; ++op) Require(sceKernelSyncOnAddressWake(&word, 1) >= 0, "wake");
     meter.Report("uncontended.addr_wake", ops);
+}
+
+void UncontendedRwlockRd() {
+    const long ops = Count(2000000);
+    PthreadRwlock rwlock = CreateRwlock();
+    const Meter meter;
+    for (long op = 0; op < ops; ++op) {
+        Require(scePthreadRwlockRdlock(&rwlock) == 0, "rdlock");
+        Require(scePthreadRwlockUnlock(&rwlock) == 0, "unlock");
+    }
+    meter.Report("uncontended.rwlock_rd", ops);
+    Require(scePthreadRwlockDestroy(&rwlock) == 0, "rwlock destroy");
+}
+
+void UncontendedRwlockWr() {
+    const long ops = Count(2000000);
+    PthreadRwlock rwlock = CreateRwlock();
+    const Meter meter;
+    for (long op = 0; op < ops; ++op) {
+        Require(scePthreadRwlockWrlock(&rwlock) == 0, "wrlock");
+        Require(scePthreadRwlockUnlock(&rwlock) == 0, "unlock");
+    }
+    meter.Report("uncontended.rwlock_wr", ops);
+    Require(scePthreadRwlockDestroy(&rwlock) == 0, "rwlock destroy");
 }
 
 void SemaDriver(Worker& worker) {
@@ -396,6 +430,76 @@ void ContendedMutex(const char* name, int threads, long benchOps) {
     for (int index = 0; index < threads; ++index) workers.push_back(Worker{MutexContender, &shared, index});
     RunWorkers(name, shared.rounds * threads, workers);
     Require(shared.counter == shared.rounds * threads, "a contended increment was lost");
+    Release(shared);
+}
+
+void RwlockReaderWorker(Worker& worker) {
+    auto& shared = *worker.shared;
+    for (long round = 0; round < shared.rounds; ++round) {
+        Require(scePthreadRwlockRdlock(&shared.rwlock) == 0, "rwlock rdlock");
+        Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
+    }
+}
+
+void RwlockMixedWorker(Worker& worker) {
+    auto& shared = *worker.shared;
+    long observed = 0;
+    for (long round = 0; round < shared.rounds; ++round) {
+        if (shared.writeEvery != 0 && ((static_cast<unsigned long>(round) + static_cast<unsigned long>(worker.index) * 131UL) % shared.writeEvery) == 0) {
+            Require(scePthreadRwlockWrlock(&shared.rwlock) == 0, "rwlock wrlock");
+            ++shared.counter;
+            Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
+        } else {
+            Require(scePthreadRwlockRdlock(&shared.rwlock) == 0, "rwlock rdlock");
+            observed += shared.counter;
+            Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
+        }
+    }
+    static std::atomic<long> sink{0};
+    sink.fetch_add(observed, std::memory_order_relaxed);
+}
+
+void RwlockWriterWorker(Worker& worker) {
+    auto& shared = *worker.shared;
+    for (long round = 0; round < shared.rounds; ++round) {
+        Require(scePthreadRwlockWrlock(&shared.rwlock) == 0, "rwlock wrlock");
+        ++shared.counter;
+        Require(scePthreadRwlockUnlock(&shared.rwlock) == 0, "rwlock unlock");
+    }
+}
+
+void ContendedRwlockReaders(const char* name, int threads, long benchOps) {
+    if (!Selected(name)) return;
+    Shared shared;
+    shared.rounds = std::max(1L, Count(benchOps) / threads);
+    shared.rwlock = CreateRwlock();
+    std::vector<Worker> workers;
+    for (int index = 0; index < threads; ++index) workers.push_back(Worker{RwlockReaderWorker, &shared, index});
+    RunWorkers(name, shared.rounds * threads, workers);
+    Release(shared);
+}
+
+void ContendedRwlockMixed(const char* name, int threads, long benchOps, unsigned writeEvery) {
+    if (!Selected(name)) return;
+    Shared shared;
+    shared.rounds = std::max(1L, Count(benchOps) / threads);
+    shared.writeEvery = writeEvery;
+    shared.rwlock = CreateRwlock();
+    std::vector<Worker> workers;
+    for (int index = 0; index < threads; ++index) workers.push_back(Worker{RwlockMixedWorker, &shared, index});
+    RunWorkers(name, shared.rounds * threads, workers);
+    Release(shared);
+}
+
+void ContendedRwlockWriters(const char* name, int threads, long benchOps) {
+    if (!Selected(name)) return;
+    Shared shared;
+    shared.rounds = std::max(1L, Count(benchOps) / threads);
+    shared.rwlock = CreateRwlock();
+    std::vector<Worker> workers;
+    for (int index = 0; index < threads; ++index) workers.push_back(Worker{RwlockWriterWorker, &shared, index});
+    RunWorkers(name, shared.rounds * threads, workers);
+    Require(shared.counter == shared.rounds * threads, "a contended rwlock increment was lost");
     Release(shared);
 }
 
@@ -577,6 +681,8 @@ int main(int argc, char** argv) {
     if (Selected("uncontended.evf")) UncontendedEventFlag();
     if (Selected("uncontended.cond_signal")) UncontendedCondSignal();
     if (Selected("uncontended.addr_wake")) UncontendedAddressWake();
+    if (Selected("uncontended.rwlock_rd")) UncontendedRwlockRd();
+    if (Selected("uncontended.rwlock_wr")) UncontendedRwlockWr();
     PingPong("pingpong.sema", Primitive::Sema, 1, 40000);
     PingPong("pingpong.evf", Primitive::Flag, 1, 40000);
     PingPong("pingpong.addr", Primitive::Address, 1, 40000);
@@ -585,6 +691,14 @@ int main(int argc, char** argv) {
     PingPong("pairs4.cond", Primitive::Cond, 4, 20000);
     ContendedMutex("contended.mutex4", 4, 400000);
     ContendedMutex("contended.mutex8", 8, 400000);
+    ContendedRwlockReaders("contended.rwlock_rd4", 4, 1000000);
+    ContendedRwlockReaders("contended.rwlock_rd8", 8, 1600000);
+    ContendedRwlockReaders("contended.rwlock_rd12", 12, 1800000);
+    ContendedRwlockMixed("contended.rwlock_999", 8, 1600000, 1000);
+    ContendedRwlockMixed("contended.rwlock_99", 8, 1600000, 100);
+    ContendedRwlockMixed("contended.rwlock_90", 8, 800000, 10);
+    ContendedRwlockWriters("contended.rwlock_wr4", 4, 400000);
+    ContendedRwlockWriters("contended.rwlock_wr8", 8, 800000);
     FanOut("crowd8.sema_wake_one", SemaHandoffProducer, SemaCrowdWaiter, 20000);
     FanOut("crowd8.sema_wake_all", SemaBurstProducer, SemaCrowdWaiter, 10000);
     FanOut("crowd8.evf_wake_all", FlagBurstProducer, FlagCrowdWaiter, 10000);

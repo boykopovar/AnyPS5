@@ -8,7 +8,7 @@ static void Require(bool result) {
     if (!result) std::abort();
 }
 
-static void CheckHandoff(bool write) {
+static void CheckHandoff(bool write, bool warmBias) {
     constexpr int rounds = 2000;
     std::atomic<int> phase{0};
     std::atomic<PthreadRwlock> published{nullptr};
@@ -34,6 +34,12 @@ static void CheckHandoff(bool write) {
     for (int round = 0; round < rounds; ++round) {
         PthreadRwlock slot = nullptr;
         Require(scePthreadRwlockInit(&slot, nullptr, "retire") == 0);
+        if (warmBias) {
+            for (int warm = 0; warm < 40; ++warm) {
+                Require(scePthreadRwlockRdlock(&slot) == 0);
+                Require(scePthreadRwlockUnlock(&slot) == 0);
+            }
+        }
         Require((write ? scePthreadRwlockWrlock(&slot) : scePthreadRwlockRdlock(&slot)) == 0);
         published.store(slot, std::memory_order_release);
         phase.store(1);
@@ -48,6 +54,7 @@ static void CheckHandoff(bool write) {
 }
 
 int main() {
-    CheckHandoff(false);
-    CheckHandoff(true);
+    CheckHandoff(false, false);
+    CheckHandoff(false, true);
+    CheckHandoff(true, false);
 }

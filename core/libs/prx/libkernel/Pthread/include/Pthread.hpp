@@ -68,14 +68,21 @@ struct PthreadRwlockattrPrivate {
 
 inline PthreadRwlockattr const DESTROYED_RWLOCKATTR = reinterpret_cast<PthreadRwlockattr>(std::uintptr_t{1});
 
-struct PthreadRwlockPrivate {
-    std::mutex _state;
-    TimedWait::Condition _changed;
-    std::atomic<std::thread::id> _writer;
-    std::atomic<int> _readers{0};
-    int _waitingWriters = 0;
-    std::string _name;
+struct alignas(64) PthreadRwlockPrivate {
+    std::atomic<std::uint64_t> _state{0};
+    std::atomic<std::uint64_t> _writer{0};
+    std::atomic<std::uint32_t> _biasCooldown{4};
+#ifdef __linux__
+    std::atomic<std::uint32_t> _writerWake{0};
+    std::atomic<std::uint32_t> _readerWake{0};
+#else
+    std::mutex _waitMutex;
+    TimedWait::Condition _writerChanged;
+    TimedWait::Condition _readerChanged;
+#endif
+    std::atomic_flag _nameLock{};
     bool _named = false;
+    std::string _name;
 };
 
 struct PthreadCondattrPrivate {

@@ -1,34 +1,125 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Rwlock.hpp"
 #include "../include/Pthread.hpp"
-#include "../include/Rwlock.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
-#include <chrono>
+#include <climits>
 #include <cstdint>
+#include <limits>
+#include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
-static constexpr int SCE_OK = 0;
-static constexpr int SCE_KERNEL_ERROR_EPERM = 0x80020001;
-static constexpr int SCE_KERNEL_ERROR_ENOMEM = 0x8002000C;
-static constexpr int SCE_KERNEL_ERROR_EDEADLK = 0x8002000B;
-static constexpr int SCE_KERNEL_ERROR_EFAULT = 0x8002000E;
-static constexpr int SCE_KERNEL_ERROR_EBUSY = 0x80020010;
-static constexpr int SCE_KERNEL_ERROR_ETIMEDOUT = 0x8002003C;
-static constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
-static constexpr int FIRST_STORED_RWLOCK_TYPE = 1;
-static constexpr int LAST_STORED_RWLOCK_TYPE = 2;
-static constexpr int POSIX_EFAULT = 14;
-static constexpr int POSIX_EINVAL = 22;
-static constexpr int POSIX_EAGAIN = 35;
-static constexpr std::size_t MAX_OBJECT_NAME_BYTES = 32;
+namespace {
 
-static PthreadRwlockPrivate* const DestroyedRwlock = reinterpret_cast<PthreadRwlockPrivate*>(std::uintptr_t{1});
+constexpr int SCE_OK = 0;
+constexpr int SCE_KERNEL_ERROR_EPERM = 0x80020001;
+constexpr int SCE_KERNEL_ERROR_ENOMEM = 0x8002000C;
+constexpr int SCE_KERNEL_ERROR_EDEADLK = 0x8002000B;
+constexpr int SCE_KERNEL_ERROR_EFAULT = 0x8002000E;
+constexpr int SCE_KERNEL_ERROR_EBUSY = 0x80020010;
+constexpr int SCE_KERNEL_ERROR_ETIMEDOUT = 0x8002003C;
+constexpr int SCE_KERNEL_ERROR_EINVAL = 0x80020016;
+constexpr int FIRST_STORED_RWLOCK_TYPE = 1;
+constexpr int LAST_STORED_RWLOCK_TYPE = 2;
+constexpr int POSIX_EFAULT = 14;
+constexpr int POSIX_EINVAL = 22;
+constexpr int POSIX_EAGAIN = 35;
+constexpr std::size_t MAX_OBJECT_NAME_BYTES = 32;
 
-static PthreadRwlockPrivate* RequireRwlock(PthreadRwlock* rwlock, const char* funcName) {
+constexpr std::uint64_t WRITER_BIT = 1ULL << 0;
+constexpr std::uint64_t RBIAS_BIT = 1ULL << 1;
+constexpr std::uint64_t REVOKING_BIT = 1ULL << 2;
+constexpr unsigned READER_SHIFT = 3;
+constexpr std::uint64_t READER_ONE = 1ULL << READER_SHIFT;
+constexpr std::uint64_t READER_MASK = ((1ULL << 18) - 1ULL) << READER_SHIFT;
+constexpr unsigned WWAIT_SHIFT = 21;
+constexpr std::uint64_t WWAIT_ONE = 1ULL << WWAIT_SHIFT;
+constexpr std::uint64_t WWAIT_MASK = ((1ULL << 16) - 1ULL) << WWAIT_SHIFT;
+constexpr unsigned RWAIT_SHIFT = 37;
+constexpr std::uint64_t RWAIT_ONE = 1ULL << RWAIT_SHIFT;
+constexpr std::uint64_t RWAIT_MASK = ((1ULL << 16) - 1ULL) << RWAIT_SHIFT;
+constexpr unsigned WAKER_SHIFT = 53;
+constexpr std::uint64_t WAKER_ONE = 1ULL << WAKER_SHIFT;
+constexpr std::uint64_t WAKER_MASK = ((1ULL << 11) - 1ULL) << WAKER_SHIFT;
+constexpr std::uint64_t ACTIVE_MASK = WRITER_BIT | READER_MASK | WWAIT_MASK | RWAIT_MASK;
+constexpr std::uint64_t LIVE_MASK = ACTIVE_MASK | WAKER_MASK;
+
+constexpr std::size_t VRT_SLOTS = 64;
+constexpr std::size_t VRT_MASK = VRT_SLOTS - 1;
+constexpr std::size_t VRT_STRIDE = 19;
+constexpr unsigned SPIN_ROUNDS = 5;
+constexpr unsigned SPIN_MAX_PAUSES = 8;
+constexpr unsigned REVOKE_PAUSE_LIMIT = 64;
+constexpr unsigned REVOKE_YIELD_LIMIT = 96;
+constexpr std::uint64_t REVOKE_SLEEP_NANOS = 50000ULL;
+constexpr std::uint32_t BIAS_COOLDOWN_AFTER_WRITE = 32;
+
+PthreadRwlockPrivate* const DestroyedRwlock = reinterpret_cast<PthreadRwlockPrivate*>(std::uintptr_t{1});
+
+struct alignas(64) VrtSlot {
+    std::atomic<const PthreadRwlockPrivate*> owner{nullptr};
+};
+
+std::array<VrtSlot, VRT_SLOTS> g_vrt{};
+std::atomic<std::uint64_t> g_usedVrtMask{0};
+std::atomic<std::uint64_t> g_nextThreadId{1};
+
+struct ThreadRwlockState {
+    std::uint64_t tid = 0;
+    std::atomic<const PthreadRwlockPrivate*>* vrtSlot = nullptr;
+    const PthreadRwlockPrivate* biasedLock = nullptr;
+    std::uint32_t biasedDepth = 0;
+    std::uint32_t unbiasedReads = 0;
+    std::uint32_t readLocksHeld = 0;
+};
+
+[[gnu::noinline]] void InitLocalState(ThreadRwlockState& state) noexcept {
+    const std::uint64_t id = g_nextThreadId.fetch_add(1, std::memory_order_relaxed);
+    const std::size_t slotIndex = static_cast<std::size_t>((id * VRT_STRIDE) & VRT_MASK);
+    state.tid = id;
+    state.vrtSlot = &g_vrt[slotIndex].owner;
+    g_usedVrtMask.fetch_or(1ULL << slotIndex, std::memory_order_seq_cst);
+}
+
+inline ThreadRwlockState& LocalState() noexcept {
+    static thread_local ThreadRwlockState state{};
+    if (state.tid == 0) [[unlikely]] {
+        InitLocalState(state);
+    }
+    return state;
+}
+
+inline bool HoldsAnyReadLock(const ThreadRwlockState& tls) noexcept {
+    return (tls.readLocksHeld | tls.biasedDepth) != 0;
+}
+
+inline void SpinPause() noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#endif
+}
+
+inline bool MultiCoreHost() noexcept {
+    static const bool multiCore = std::thread::hardware_concurrency() > 1;
+    return multiCore;
+}
+
+[[gnu::noinline]] PthreadRwlockPrivate* RequireRwlockSlow(PthreadRwlock* rwlock, const char* funcName) {
     if (!rwlock) throw std::runtime_error(std::string(funcName) + ": null rwlock");
     std::atomic_ref<PthreadRwlock> slot(*rwlock);
     PthreadRwlock current = slot.load(std::memory_order_acquire);
@@ -42,30 +133,578 @@ static PthreadRwlockPrivate* RequireRwlock(PthreadRwlock* rwlock, const char* fu
     return current == DestroyedRwlock ? nullptr : current;
 }
 
-static bool OwnsWrite(const PthreadRwlockPrivate* lock) {
-    return lock->_writer.load(std::memory_order_acquire) == std::this_thread::get_id();
+inline PthreadRwlockPrivate* RequireRwlock(PthreadRwlock* rwlock, const char* funcName) {
+    if (rwlock != nullptr) [[likely]] {
+        const PthreadRwlock current = std::atomic_ref<PthreadRwlock>(*rwlock).load(std::memory_order_acquire);
+        if (reinterpret_cast<std::uintptr_t>(current) > std::uintptr_t{1}) [[likely]] {
+            return current;
+        }
+    }
+    return RequireRwlockSlow(rwlock, funcName);
 }
 
-static thread_local int readLocksHeld = 0;
-
-static bool ReaderMayEnter(const PthreadRwlockPrivate* lock) {
-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && (lock->_waitingWriters == 0 || readLocksHeld != 0);
+inline bool OwnsWrite(const PthreadRwlockPrivate* lock, std::uint64_t tid) noexcept {
+    return lock->_writer.load(std::memory_order_acquire) == tid;
 }
 
-static bool WriterMayEnter(const PthreadRwlockPrivate* lock) {
-    return lock->_writer.load(std::memory_order_acquire) == std::thread::id{} && lock->_readers.load(std::memory_order_acquire) == 0;
+inline void BumpBiasCooldown(PthreadRwlockPrivate* lock) noexcept {
+    if (lock->_biasCooldown.load(std::memory_order_relaxed) < BIAS_COOLDOWN_AFTER_WRITE) {
+        lock->_biasCooldown.store(BIAS_COOLDOWN_AFTER_WRITE, std::memory_order_relaxed);
+    }
 }
 
-static int EnterRead(PthreadRwlockPrivate* lock) {
-    lock->_readers.fetch_add(1, std::memory_order_release);
-    ++readLocksHeld;
+#ifdef __linux__
+static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) &&
+              alignof(std::atomic<std::uint32_t>) == alignof(std::uint32_t));
+
+bool FutexWait(std::atomic<std::uint32_t>& word, std::uint32_t expected, const std::uint64_t* deadlineNanos) noexcept {
+    const int savedErrno = errno;
+    for (;;) {
+        long rc = 0;
+        if (deadlineNanos == nullptr ||
+            *deadlineNanos >= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            rc = syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+        } else {
+            struct timespec ts{};
+            ts.tv_sec = static_cast<time_t>(*deadlineNanos / 1000000000ULL);
+            ts.tv_nsec = static_cast<long>(*deadlineNanos % 1000000000ULL);
+            rc = syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_BITSET_PRIVATE, expected, &ts, nullptr, FUTEX_BITSET_MATCH_ANY);
+        }
+        if (rc == 0) {
+            errno = savedErrno;
+            return true;
+        }
+        const int err = errno;
+        if (err == EAGAIN) {
+            errno = savedErrno;
+            return true;
+        }
+        if (err == ETIMEDOUT) {
+            errno = savedErrno;
+            return false;
+        }
+        if (err == EINTR) {
+            if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) {
+                errno = savedErrno;
+                return false;
+            }
+            continue;
+        }
+        errno = savedErrno;
+        return true;
+    }
+}
+
+void FutexWakeOneIfSleeping(std::atomic<std::uint32_t>& word) noexcept {
+    if (word.load(std::memory_order_seq_cst) == 0) return;
+    if (word.exchange(0, std::memory_order_seq_cst) != 0) {
+        const int savedErrno = errno;
+        syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+        errno = savedErrno;
+    }
+}
+
+void FutexWakeOneAlways(std::atomic<std::uint32_t>& word) noexcept {
+    word.store(0, std::memory_order_seq_cst);
+    const int savedErrno = errno;
+    syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+    errno = savedErrno;
+}
+
+void FutexWakeAllIfSleeping(std::atomic<std::uint32_t>& word) noexcept {
+    if (word.load(std::memory_order_seq_cst) == 0) return;
+    if (word.exchange(0, std::memory_order_seq_cst) != 0) {
+        const int savedErrno = errno;
+        syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+        errno = savedErrno;
+    }
+}
+
+inline void WakeWriter(PthreadRwlockPrivate* lock) noexcept {
+    FutexWakeOneIfSleeping(lock->_writerWake);
+}
+
+inline void ForceWakeWriter(PthreadRwlockPrivate* lock) noexcept {
+    FutexWakeOneAlways(lock->_writerWake);
+}
+
+inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
+    FutexWakeAllIfSleeping(lock->_readerWake);
+}
+#else
+inline void WakeWriter(PthreadRwlockPrivate* lock) noexcept {
+    {
+        std::lock_guard guard(lock->_waitMutex);
+    }
+    lock->_writerChanged.NotifyOne();
+}
+
+inline void ForceWakeWriter(PthreadRwlockPrivate* lock) noexcept {
+    WakeWriter(lock);
+}
+
+inline void WakeReaders(PthreadRwlockPrivate* lock) noexcept {
+    {
+        std::lock_guard guard(lock->_waitMutex);
+    }
+    lock->_readerChanged.NotifyAll();
+}
+#endif
+
+[[gnu::noinline]] bool DrainBiasedReaders(const PthreadRwlockPrivate* lock, const std::uint64_t* deadlineNanos, bool tryOnly) noexcept {
+    std::uint64_t mask = g_usedVrtMask.load(std::memory_order_seq_cst);
+    while (mask != 0) {
+        const std::size_t i = static_cast<std::size_t>(std::countr_zero(mask));
+        mask &= mask - 1;
+        if (g_vrt[i].owner.load(std::memory_order_seq_cst) != lock) [[likely]] continue;
+        if (tryOnly) return false;
+        unsigned spins = 0;
+        while (g_vrt[i].owner.load(std::memory_order_seq_cst) == lock) {
+            if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) {
+                return false;
+            }
+            if (spins < REVOKE_PAUSE_LIMIT) {
+                SpinPause();
+                ++spins;
+            } else if (spins < REVOKE_YIELD_LIMIT) {
+                std::this_thread::yield();
+                ++spins;
+            } else {
+                std::uint64_t sleepNs = REVOKE_SLEEP_NANOS;
+                if (deadlineNanos != nullptr) {
+                    const std::uint64_t now = TimedWait::NowNanos();
+                    if (now >= *deadlineNanos) return false;
+                    const std::uint64_t rem = *deadlineNanos - now;
+                    if (rem < sleepNs) sleepNs = rem;
+                }
+                TimedWait::SleepNanos(sleepNs);
+            }
+        }
+    }
+    return true;
+}
+
+[[gnu::noinline]] void ReleaseWriteSlot(PthreadRwlockPrivate* lock) noexcept {
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    for (;;) {
+        const bool wakeWriter = (s & WWAIT_MASK) != 0;
+        const bool wakeReaders = !wakeWriter && (s & RWAIT_MASK) != 0;
+        const bool needWake = wakeWriter || wakeReaders;
+        if (needWake && (s & WAKER_MASK) == WAKER_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_acquire);
+            continue;
+        }
+        const std::uint64_t next = (s & ~WRITER_BIT) + (needWake ? WAKER_ONE : 0ULL);
+        if (lock->_state.compare_exchange_weak(s, next,
+                                               needWake ? std::memory_order_seq_cst : std::memory_order_release,
+                                               std::memory_order_acquire)) {
+            if (wakeWriter) {
+                WakeWriter(lock);
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            } else if (wakeReaders) {
+                WakeReaders(lock);
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            }
+            return;
+        }
+    }
+}
+
+[[gnu::noinline]] void UnregisterWaitingWriter(PthreadRwlockPrivate* lock) noexcept {
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    for (;;) {
+        const std::uint64_t withoutMe = s - WWAIT_ONE;
+        const bool hasWaitingWriter = (withoutMe & WWAIT_MASK) != 0;
+        const bool wakeWriter = (withoutMe & (WRITER_BIT | READER_MASK)) == 0 && hasWaitingWriter;
+        const bool wakeReaders = (withoutMe & WRITER_BIT) == 0 && !hasWaitingWriter && (withoutMe & RWAIT_MASK) != 0;
+        const bool needWake = wakeWriter || wakeReaders;
+#ifdef __linux__
+        const bool rearmWriter = !wakeWriter && hasWaitingWriter;
+#else
+        const bool rearmWriter = false;
+#endif
+        const bool pin = needWake || rearmWriter;
+        if (pin && (withoutMe & WAKER_MASK) == WAKER_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_acquire);
+            continue;
+        }
+        const std::uint64_t next = withoutMe + (pin ? WAKER_ONE : 0ULL);
+        if (lock->_state.compare_exchange_weak(s, next,
+                                               pin ? std::memory_order_seq_cst : std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            if (wakeWriter) {
+                ForceWakeWriter(lock);
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            } else if (wakeReaders) {
+                WakeReaders(lock);
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            } else if (rearmWriter) {
+#ifdef __linux__
+                lock->_writerWake.store(1, std::memory_order_seq_cst);
+                if ((lock->_state.load(std::memory_order_seq_cst) & (WRITER_BIT | READER_MASK)) == 0) {
+                    ForceWakeWriter(lock);
+                }
+#endif
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            }
+            return;
+        }
+    }
+}
+
+inline void MaybeEnableBias(PthreadRwlockPrivate* lock, std::uint64_t stateAfterAcquire, ThreadRwlockState& tls) noexcept {
+    if ((stateAfterAcquire & (RBIAS_BIT | REVOKING_BIT | WWAIT_MASK)) != 0) [[likely]] return;
+    if ((stateAfterAcquire & READER_MASK) > READER_ONE || (++tls.unbiasedReads & 7u) == 0) {
+        const std::uint32_t cooldown = lock->_biasCooldown.load(std::memory_order_relaxed);
+        if (cooldown == 0) {
+            std::uint64_t expected = stateAfterAcquire;
+            while ((expected & (WRITER_BIT | RBIAS_BIT | REVOKING_BIT | WWAIT_MASK)) == 0 &&
+                   (expected & READER_MASK) != 0) {
+                if (lock->_state.compare_exchange_weak(expected, expected | RBIAS_BIT,
+                                                       std::memory_order_release, std::memory_order_relaxed)) {
+                    break;
+                }
+            }
+        } else {
+            lock->_biasCooldown.store(cooldown - 1, std::memory_order_relaxed);
+        }
+    }
+}
+
+inline bool TryAcquireBiased(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
+    if (tls.biasedLock == lock) [[unlikely]] {
+        ++tls.biasedDepth;
+        return true;
+    }
+    if (tls.biasedLock != nullptr) [[unlikely]] {
+        return false;
+    }
+    auto* const slot = tls.vrtSlot;
+    const PthreadRwlockPrivate* expected = nullptr;
+    if (!slot->compare_exchange_strong(expected, lock, std::memory_order_seq_cst, std::memory_order_relaxed)) [[unlikely]] {
+        return false;
+    }
+    if ((lock->_state.load(std::memory_order_seq_cst) & RBIAS_BIT) != 0) [[likely]] {
+        tls.biasedLock = lock;
+        tls.biasedDepth = 1;
+        return true;
+    }
+    slot->store(nullptr, std::memory_order_release);
+    return false;
+}
+
+inline bool TryAcquireReadUnbiased(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
+    std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+    while ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls))) {
+        if ((s & READER_MASK) == READER_MASK) return false;
+        if (lock->_state.compare_exchange_weak(s, s + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed)) {
+            ++tls.readLocksHeld;
+            MaybeEnableBias(lock, s + READER_ONE, tls);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool TryFinishWriteAcquire(PthreadRwlockPrivate* lock, std::uint64_t newState, std::uint64_t tid,
+                                  const std::uint64_t* deadlineNanos, bool tryOnly) noexcept {
+    if ((newState & REVOKING_BIT) != 0) {
+        if (!DrainBiasedReaders(lock, deadlineNanos, tryOnly)) {
+            ReleaseWriteSlot(lock);
+            return false;
+        }
+        lock->_state.fetch_and(~REVOKING_BIT, std::memory_order_release);
+    }
+    lock->_writer.store(tid, std::memory_order_release);
+    BumpBiasCooldown(lock);
+    return true;
+}
+
+inline bool TryAcquireWriteNow(PthreadRwlockPrivate* lock, std::uint64_t tid,
+                               const std::uint64_t* deadlineNanos, bool tryOnly, bool& revokedAbort) noexcept {
+    revokedAbort = false;
+    std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+    while ((s & (WRITER_BIT | READER_MASK)) == 0) {
+        std::uint64_t next = s | WRITER_BIT;
+        const bool clearingBias = (s & RBIAS_BIT) != 0;
+        if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+        if (lock->_state.compare_exchange_weak(s, next,
+                                               clearingBias ? std::memory_order_seq_cst : std::memory_order_acquire,
+                                               std::memory_order_relaxed)) {
+            if (TryFinishWriteAcquire(lock, next, tid, deadlineNanos, tryOnly)) {
+                return true;
+            }
+            revokedAbort = true;
+            return false;
+        }
+    }
+    return false;
+}
+
+inline bool TryAcquireReadFromWait(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
+    std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
+    while ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+        const std::uint64_t next = (cur - RWAIT_ONE) + READER_ONE;
+        if (lock->_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_seq_cst)) {
+            ++tls.readLocksHeld;
+            MaybeEnableBias(lock, next, tls);
+            return true;
+        }
+    }
+    return false;
+}
+
+inline int TryAcquireWriteFromWait(PthreadRwlockPrivate* lock, std::uint64_t tid,
+                                   const std::uint64_t* deadlineNanos, bool& matched) noexcept {
+    matched = false;
+    std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
+    while ((cur & (WRITER_BIT | READER_MASK)) == 0) {
+        std::uint64_t next = (cur - WWAIT_ONE) | WRITER_BIT;
+        const bool clearingBias = (cur & RBIAS_BIT) != 0;
+        if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+        if (lock->_state.compare_exchange_weak(cur, next,
+                                               clearingBias ? std::memory_order_seq_cst : std::memory_order_acq_rel,
+                                               std::memory_order_seq_cst)) {
+            matched = true;
+#ifdef __linux__
+            if ((next & WWAIT_MASK) != 0) {
+                lock->_writerWake.store(1, std::memory_order_release);
+            }
+#endif
+            return TryFinishWriteAcquire(lock, next, tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+    }
     return SCE_OK;
 }
 
-static int EnterWrite(PthreadRwlockPrivate* lock) {
-    lock->_writer.store(std::this_thread::get_id(), std::memory_order_release);
-    return SCE_OK;
+[[gnu::noinline]] int RdlockSlow(PthreadRwlockPrivate* lock, ThreadRwlockState& tls, const std::uint64_t* deadlineNanos) noexcept {
+    if (OwnsWrite(lock, tls.tid)) {
+        if (deadlineNanos == nullptr) return SCE_KERNEL_ERROR_EDEADLK;
+        TimedWait::SleepUntil(*deadlineNanos);
+        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+    if (TryAcquireReadUnbiased(lock, tls)) return SCE_OK;
+    if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) return SCE_KERNEL_ERROR_ETIMEDOUT;
+
+    if (MultiCoreHost()) {
+        unsigned pauses = 1;
+        for (unsigned round = 0; round < SPIN_ROUNDS; ++round) {
+            for (unsigned p = 0; p < pauses; ++p) SpinPause();
+            const std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+            if ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls))) {
+                if (TryAcquireReadUnbiased(lock, tls)) return SCE_OK;
+            }
+            if (pauses < SPIN_MAX_PAUSES) pauses <<= 1;
+        }
+    }
+
+    std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+    for (;;) {
+        if ((s & WRITER_BIT) == 0 && ((s & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (s & READER_MASK) != READER_MASK) {
+            if (lock->_state.compare_exchange_weak(s, s + READER_ONE, std::memory_order_acquire, std::memory_order_relaxed)) {
+                ++tls.readLocksHeld;
+                MaybeEnableBias(lock, s + READER_ONE, tls);
+                return SCE_OK;
+            }
+            continue;
+        }
+        if ((s & RWAIT_MASK) == RWAIT_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_relaxed);
+            continue;
+        }
+        if (lock->_state.compare_exchange_weak(s, s + RWAIT_ONE, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+
+#ifdef __linux__
+    for (;;) {
+        if (TryAcquireReadFromWait(lock, tls)) return SCE_OK;
+        if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) {
+            lock->_state.fetch_sub(RWAIT_ONE, std::memory_order_acq_rel);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+        lock->_readerWake.store(1, std::memory_order_seq_cst);
+        const std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
+        if ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+            continue;
+        }
+        if (!FutexWait(lock->_readerWake, 1, deadlineNanos)) {
+            if (TryAcquireReadFromWait(lock, tls)) return SCE_OK;
+            lock->_state.fetch_sub(RWAIT_ONE, std::memory_order_acq_rel);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+    }
+#else
+    std::unique_lock guard(lock->_waitMutex);
+    for (;;) {
+        std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
+        while ((cur & WRITER_BIT) == 0 && ((cur & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls)) && (cur & READER_MASK) != READER_MASK) {
+            const std::uint64_t next = (cur - RWAIT_ONE) + READER_ONE;
+            if (lock->_state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_seq_cst)) {
+                guard.unlock();
+                ++tls.readLocksHeld;
+                MaybeEnableBias(lock, next, tls);
+                return SCE_OK;
+            }
+        }
+        auto ready = [&] {
+            const std::uint64_t v = lock->_state.load(std::memory_order_acquire);
+            return (v & WRITER_BIT) == 0 && ((v & WWAIT_MASK) == 0 || HoldsAnyReadLock(tls));
+        };
+        if (deadlineNanos == nullptr) {
+            lock->_readerChanged.Wait(guard, ready);
+        } else if (!lock->_readerChanged.WaitUntil(guard, *deadlineNanos, ready)) {
+            guard.unlock();
+            lock->_state.fetch_sub(RWAIT_ONE, std::memory_order_acq_rel);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+    }
+#endif
 }
+
+[[gnu::noinline]] int WrlockSlow(PthreadRwlockPrivate* lock, ThreadRwlockState& tls, const std::uint64_t* deadlineNanos) noexcept {
+    if (OwnsWrite(lock, tls.tid)) {
+        if (deadlineNanos == nullptr) return SCE_KERNEL_ERROR_EDEADLK;
+        TimedWait::SleepUntil(*deadlineNanos);
+        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    }
+
+    bool revokedAbort = false;
+    if (TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false, revokedAbort)) return SCE_OK;
+    if (revokedAbort) return SCE_KERNEL_ERROR_ETIMEDOUT;
+    if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) return SCE_KERNEL_ERROR_ETIMEDOUT;
+
+    if (MultiCoreHost()) {
+        unsigned pauses = 1;
+        for (unsigned round = 0; round < SPIN_ROUNDS; ++round) {
+            for (unsigned p = 0; p < pauses; ++p) SpinPause();
+            const std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+            if ((s & (WRITER_BIT | READER_MASK)) == 0) {
+                if (TryAcquireWriteNow(lock, tls.tid, deadlineNanos, false, revokedAbort)) return SCE_OK;
+                if (revokedAbort) return SCE_KERNEL_ERROR_ETIMEDOUT;
+            }
+            if (pauses < SPIN_MAX_PAUSES) pauses <<= 1;
+        }
+    }
+
+    std::uint64_t s = lock->_state.load(std::memory_order_relaxed);
+    for (;;) {
+        if ((s & (WRITER_BIT | READER_MASK)) == 0) {
+            std::uint64_t next = s | WRITER_BIT;
+            const bool clearingBias = (s & RBIAS_BIT) != 0;
+            if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+            if (lock->_state.compare_exchange_weak(s, next,
+                                                   clearingBias ? std::memory_order_seq_cst : std::memory_order_acquire,
+                                                   std::memory_order_relaxed)) {
+                return TryFinishWriteAcquire(lock, next, tls.tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+            }
+            continue;
+        }
+        if ((s & WWAIT_MASK) == WWAIT_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_relaxed);
+            continue;
+        }
+        std::uint64_t next = s + WWAIT_ONE;
+        const bool clearingBias = (s & RBIAS_BIT) != 0;
+        if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+        if (lock->_state.compare_exchange_weak(s, next, std::memory_order_seq_cst, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+
+#ifdef __linux__
+    for (;;) {
+        bool matched = false;
+        const int result = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos, matched);
+        if (matched) return result;
+        if (deadlineNanos != nullptr && TimedWait::NowNanos() >= *deadlineNanos) {
+            UnregisterWaitingWriter(lock);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+        lock->_writerWake.store(1, std::memory_order_seq_cst);
+        if ((lock->_state.load(std::memory_order_seq_cst) & (WRITER_BIT | READER_MASK)) == 0) continue;
+        if (!FutexWait(lock->_writerWake, 1, deadlineNanos)) {
+            const int retry = TryAcquireWriteFromWait(lock, tls.tid, deadlineNanos, matched);
+            if (matched) return retry;
+            UnregisterWaitingWriter(lock);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+    }
+#else
+    std::unique_lock guard(lock->_waitMutex);
+    for (;;) {
+        std::uint64_t cur = lock->_state.load(std::memory_order_seq_cst);
+        while ((cur & (WRITER_BIT | READER_MASK)) == 0) {
+            std::uint64_t next = (cur - WWAIT_ONE) | WRITER_BIT;
+            const bool clearingBias = (cur & RBIAS_BIT) != 0;
+            if (clearingBias) next = (next & ~RBIAS_BIT) | REVOKING_BIT;
+            if (lock->_state.compare_exchange_weak(cur, next,
+                                                   clearingBias ? std::memory_order_seq_cst : std::memory_order_acq_rel,
+                                                   std::memory_order_seq_cst)) {
+                guard.unlock();
+                return TryFinishWriteAcquire(lock, next, tls.tid, deadlineNanos, false) ? SCE_OK : SCE_KERNEL_ERROR_ETIMEDOUT;
+            }
+        }
+        auto ready = [&] {
+            return (lock->_state.load(std::memory_order_acquire) & (WRITER_BIT | READER_MASK)) == 0;
+        };
+        if (deadlineNanos == nullptr) {
+            lock->_writerChanged.Wait(guard, ready);
+        } else if (!lock->_writerChanged.WaitUntil(guard, *deadlineNanos, ready)) {
+            guard.unlock();
+            UnregisterWaitingWriter(lock);
+            return SCE_KERNEL_ERROR_ETIMEDOUT;
+        }
+    }
+#endif
+}
+
+[[gnu::noinline]] int UnlockReaderSlow(PthreadRwlockPrivate* lock, ThreadRwlockState& tls) noexcept {
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    for (;;) {
+        if ((s & WRITER_BIT) != 0 || (s & READER_MASK) == 0) return SCE_KERNEL_ERROR_EPERM;
+        const bool lastReader = (s & READER_MASK) == READER_ONE;
+        const bool wakeWriter = lastReader && (s & WWAIT_MASK) != 0;
+        const bool wakeReaders = lastReader && !wakeWriter && (s & RWAIT_MASK) != 0;
+        const bool needWake = wakeWriter || wakeReaders;
+        if (needWake && (s & WAKER_MASK) == WAKER_MASK) {
+            SpinPause();
+            s = lock->_state.load(std::memory_order_acquire);
+            continue;
+        }
+        const std::uint64_t next = (s - READER_ONE) + (needWake ? WAKER_ONE : 0ULL);
+        if (lock->_state.compare_exchange_weak(s, next,
+                                               needWake ? std::memory_order_seq_cst : std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            if (tls.readLocksHeld != 0) --tls.readLocksHeld;
+            if (needWake) {
+                if (wakeWriter) WakeWriter(lock);
+                else WakeReaders(lock);
+                lock->_state.fetch_sub(WAKER_ONE, std::memory_order_acq_rel);
+            }
+            return SCE_OK;
+        }
+    }
+}
+
+struct NameLockGuard {
+    std::atomic_flag& flag;
+    explicit NameLockGuard(std::atomic_flag& target) noexcept : flag(target) {
+        while (flag.test_and_set(std::memory_order_acquire)) SpinPause();
+    }
+    ~NameLockGuard() {
+        flag.clear(std::memory_order_release);
+    }
+    NameLockGuard(const NameLockGuard&) = delete;
+    NameLockGuard& operator=(const NameLockGuard&) = delete;
+};
+
+}  // namespace
 
 bool RwlockOperations::LoadAttribute(const PthreadRwlockattr* attr, PthreadRwlockattr& handle) {
     return GuestCopyIn_nid_no_patch(&handle, attr, sizeof(handle));
@@ -87,9 +726,28 @@ int APS5_VABI scePthreadRwlockDestroy(PthreadRwlock* rwlock) {
         if (lock == nullptr) return SCE_OK;
         if (lock == DestroyedRwlock) return SCE_KERNEL_ERROR_EINVAL;
     } while (!slot.compare_exchange_weak(lock, DestroyedRwlock, std::memory_order_acq_rel, std::memory_order_acquire));
-    if (lock->_writer.load(std::memory_order_acquire) == std::thread::id{} &&
-        lock->_readers.load(std::memory_order_acquire) == 0)
-        delete lock;
+
+    std::uint64_t s = lock->_state.load(std::memory_order_acquire);
+    while ((s & ACTIVE_MASK) == 0 && (s & WAKER_MASK) != 0) {
+        SpinPause();
+        s = lock->_state.load(std::memory_order_acquire);
+    }
+    if ((s & LIVE_MASK) != 0) return SCE_OK;
+    if ((s & RBIAS_BIT) != 0) {
+        while ((s & LIVE_MASK) == 0 && (s & RBIAS_BIT) != 0) {
+            const std::uint64_t next = (s & ~RBIAS_BIT) | REVOKING_BIT;
+            if (lock->_state.compare_exchange_weak(s, next, std::memory_order_seq_cst, std::memory_order_acquire)) {
+                s = next;
+                break;
+            }
+        }
+        if ((s & LIVE_MASK) != 0) return SCE_OK;
+    }
+    if ((s & REVOKING_BIT) != 0) {
+        if (!DrainBiasedReaders(lock, nullptr, true)) return SCE_OK;
+        if ((lock->_state.load(std::memory_order_acquire) & LIVE_MASK) != 0) return SCE_OK;
+    }
+    delete lock;
     return SCE_OK;
 }
 
@@ -107,85 +765,101 @@ int APS5_VABI scePthreadRwlockInit(PthreadRwlock* rwlock, const PthreadRwlockatt
 }
 
 int APS5_VABI scePthreadRwlockRdlock(PthreadRwlock* rwlock) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
-    std::unique_lock state(lock->_state);
-    lock->_changed.Wait(state, [&] { return ReaderMayEnter(lock); });
-    return EnterRead(lock);
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    if ((lock->_state.load(std::memory_order_relaxed) & RBIAS_BIT) != 0 || tls.biasedLock == lock) [[likely]] {
+        if (TryAcquireBiased(lock, tls)) [[likely]] return SCE_OK;
+    }
+    return RdlockSlow(lock, tls, nullptr);
 }
 
 int APS5_VABI scePthreadRwlockTryrdlock(PthreadRwlock* rwlock) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
-    std::lock_guard state(lock->_state);
-    return ReaderMayEnter(lock) ? EnterRead(lock) : SCE_KERNEL_ERROR_EBUSY;
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    if ((lock->_state.load(std::memory_order_relaxed) & RBIAS_BIT) != 0 || tls.biasedLock == lock) [[likely]] {
+        if (TryAcquireBiased(lock, tls)) [[likely]] return SCE_OK;
+    }
+    if (OwnsWrite(lock, tls.tid)) return SCE_KERNEL_ERROR_EBUSY;
+    return TryAcquireReadUnbiased(lock, tls) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
 }
 
 int APS5_VABI scePthreadRwlockTimedrdlock(PthreadRwlock* rwlock, KernelUseconds usec) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
-    if (OwnsWrite(lock)) {
-        TimedWait::SleepUntil(deadline);
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    if ((lock->_state.load(std::memory_order_relaxed) & RBIAS_BIT) != 0 || tls.biasedLock == lock) [[likely]] {
+        if (TryAcquireBiased(lock, tls)) [[likely]] return SCE_OK;
     }
-    std::unique_lock state(lock->_state);
-    if (!lock->_changed.WaitUntil(state, deadline, [&] { return ReaderMayEnter(lock); })) return SCE_KERNEL_ERROR_ETIMEDOUT;
-    return EnterRead(lock);
+    if (!OwnsWrite(lock, tls.tid) && TryAcquireReadUnbiased(lock, tls)) return SCE_OK;
+    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
+    return RdlockSlow(lock, tls, &deadline);
 }
 
 int APS5_VABI scePthreadRwlockWrlock(PthreadRwlock* rwlock) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EDEADLK;
-    std::unique_lock state(lock->_state);
-    ++lock->_waitingWriters;
-    lock->_changed.Wait(state, [&] { return WriterMayEnter(lock); });
-    --lock->_waitingWriters;
-    return EnterWrite(lock);
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    std::uint64_t expected = 0;
+    if (lock->_state.compare_exchange_strong(expected, WRITER_BIT, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+        lock->_writer.store(tls.tid, std::memory_order_release);
+        BumpBiasCooldown(lock);
+        return SCE_OK;
+    }
+    return WrlockSlow(lock, tls, nullptr);
 }
 
 int APS5_VABI scePthreadRwlockTrywrlock(PthreadRwlock* rwlock) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    if (OwnsWrite(lock)) return SCE_KERNEL_ERROR_EBUSY;
-    std::lock_guard state(lock->_state);
-    return WriterMayEnter(lock) ? EnterWrite(lock) : SCE_KERNEL_ERROR_EBUSY;
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    std::uint64_t expected = 0;
+    if (lock->_state.compare_exchange_strong(expected, WRITER_BIT, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+        lock->_writer.store(tls.tid, std::memory_order_release);
+        BumpBiasCooldown(lock);
+        return SCE_OK;
+    }
+    if (OwnsWrite(lock, tls.tid)) return SCE_KERNEL_ERROR_EBUSY;
+    bool revokedAbort = false;
+    return TryAcquireWriteNow(lock, tls.tid, nullptr, true, revokedAbort) ? SCE_OK : SCE_KERNEL_ERROR_EBUSY;
 }
 
 int APS5_VABI scePthreadRwlockTimedwrlock(PthreadRwlock* rwlock, KernelUseconds usec) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
-    if (OwnsWrite(lock)) {
-        TimedWait::SleepUntil(deadline);
-        return SCE_KERNEL_ERROR_ETIMEDOUT;
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    std::uint64_t expected = 0;
+    if (lock->_state.compare_exchange_strong(expected, WRITER_BIT, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+        lock->_writer.store(tls.tid, std::memory_order_release);
+        BumpBiasCooldown(lock);
+        return SCE_OK;
     }
-    std::unique_lock state(lock->_state);
-    ++lock->_waitingWriters;
-    const bool acquired = lock->_changed.WaitUntil(state, deadline, [&] { return WriterMayEnter(lock); });
-    --lock->_waitingWriters;
-    if (acquired) return EnterWrite(lock);
-    lock->_changed.NotifyAll();
-    return SCE_KERNEL_ERROR_ETIMEDOUT;
+    const std::uint64_t deadline = TimedWait::DeadlineNanos(usec);
+    return WrlockSlow(lock, tls, &deadline);
 }
 
 int APS5_VABI scePthreadRwlockUnlock(PthreadRwlock* rwlock) {
-    auto* lock = RequireRwlock(rwlock, __func__);
-    if (!lock) return SCE_KERNEL_ERROR_EINVAL;
-    std::unique_lock state(lock->_state);
-    if (OwnsWrite(lock)) {
-        lock->_writer.store(std::thread::id{}, std::memory_order_release);
-    } else {
-        if (lock->_writer.load(std::memory_order_acquire) != std::thread::id{}) return SCE_KERNEL_ERROR_EPERM;
-        if (lock->_readers.load(std::memory_order_acquire) == 0) return SCE_KERNEL_ERROR_EPERM;
-        if (readLocksHeld != 0) --readLocksHeld;
-        if (lock->_readers.fetch_sub(1, std::memory_order_acq_rel) != 1) return SCE_OK;
+    auto* const lock = RequireRwlock(rwlock, __func__);
+    if (!lock) [[unlikely]] return SCE_KERNEL_ERROR_EINVAL;
+    auto& tls = LocalState();
+    if (tls.biasedLock == lock) [[likely]] {
+        if (--tls.biasedDepth == 0) [[likely]] {
+            tls.biasedLock = nullptr;
+            tls.vrtSlot->store(nullptr, std::memory_order_release);
+        }
+        return SCE_OK;
     }
-    lock->_changed.NotifyAll();
-    return SCE_OK;
+    if (OwnsWrite(lock, tls.tid)) {
+        lock->_writer.store(0, std::memory_order_release);
+        std::uint64_t expected = WRITER_BIT;
+        if (lock->_state.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed)) [[likely]] {
+            return SCE_OK;
+        }
+        ReleaseWriteSlot(lock);
+        return SCE_OK;
+    }
+    return UnlockReaderSlow(lock, tls);
 }
 
 int APS5_VABI scePthreadRwlockattrDestroy(PthreadRwlockattr* attr) {
@@ -227,7 +901,7 @@ int APS5_VABI pthread_rwlock_setname_np_nid_postfix(PthreadRwlock* rwlock, const
     PthreadRwlock current = std::atomic_ref<PthreadRwlock>(*rwlock).load(std::memory_order_acquire);
     if (current == nullptr) throw std::runtime_error("pthread_rwlock_setname_np: statically initialized rwlock");
     if (current == DestroyedRwlock) throw std::runtime_error("pthread_rwlock_setname_np: destroyed rwlock");
-    std::lock_guard state(current->_state);
+    NameLockGuard state(current->_nameLock);
     if (current->_named) return POSIX_EAGAIN;
     if (!name) return POSIX_EINVAL;
     std::string copy;

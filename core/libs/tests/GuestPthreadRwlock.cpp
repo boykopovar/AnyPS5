@@ -589,6 +589,186 @@ static void CheckSceTryLocks() {
     Require(scePthreadRwlockDestroy(&lock) == SCE_OK);
 }
 
+static void WarmBias(PthreadRwlock* rwlock) {
+    for (int i = 0; i < 64; ++i) {
+        Require(scePthreadRwlockRdlock(rwlock) == SCE_OK);
+        Require(scePthreadRwlockUnlock(rwlock) == SCE_OK);
+    }
+}
+
+struct BiasedStressState {
+    PthreadRwlock rwlock = nullptr;
+    std::atomic<int> activeReaders{0};
+    std::atomic<int> activeWriters{0};
+    std::atomic<int> violations{0};
+    std::uint64_t writes = 0;
+};
+
+static void* APS5_VABI BiasedStressReader(void* arg) {
+    auto& state = *static_cast<BiasedStressState*>(arg);
+    for (int i = 0; i < 4000; ++i) {
+        Require(scePthreadRwlockRdlock(&state.rwlock) == SCE_OK);
+        state.activeReaders.fetch_add(1, std::memory_order_acq_rel);
+        if (state.activeWriters.load(std::memory_order_acquire) != 0) state.violations.fetch_add(1);
+        if ((i & 31) == 0) {
+            Require(scePthreadRwlockRdlock(&state.rwlock) == SCE_OK);
+            if (state.activeWriters.load(std::memory_order_acquire) != 0) state.violations.fetch_add(1);
+            Require(scePthreadRwlockUnlock(&state.rwlock) == SCE_OK);
+        }
+        state.activeReaders.fetch_sub(1, std::memory_order_acq_rel);
+        Require(scePthreadRwlockUnlock(&state.rwlock) == SCE_OK);
+    }
+    return nullptr;
+}
+
+static void* APS5_VABI BiasedStressWriter(void* arg) {
+    auto& state = *static_cast<BiasedStressState*>(arg);
+    for (int i = 0; i < 400; ++i) {
+        if ((i & 7) == 0) {
+            const int rc = scePthreadRwlockTrywrlock(&state.rwlock);
+            if (rc == SCE_KERNEL_ERROR_EBUSY) continue;
+            Require(rc == SCE_OK);
+        } else {
+            Require(scePthreadRwlockWrlock(&state.rwlock) == SCE_OK);
+        }
+        if (state.activeWriters.fetch_add(1, std::memory_order_acq_rel) != 0) state.violations.fetch_add(1);
+        if (state.activeReaders.load(std::memory_order_acquire) != 0) state.violations.fetch_add(1);
+        ++state.writes;
+        if (state.activeReaders.load(std::memory_order_acquire) != 0) state.violations.fetch_add(1);
+        state.activeWriters.fetch_sub(1, std::memory_order_acq_rel);
+        Require(scePthreadRwlockUnlock(&state.rwlock) == SCE_OK);
+    }
+    return nullptr;
+}
+
+struct TimedWaitWakeState {
+    PthreadRwlock* rwlock = nullptr;
+    std::atomic<bool> started{false};
+    std::atomic<bool> acquired{false};
+    std::atomic<int> result{-1};
+};
+
+static void* APS5_VABI TimedWriterWorker(void* arg) {
+    auto& state = *static_cast<TimedWaitWakeState*>(arg);
+    state.started.store(true, std::memory_order_release);
+    state.result.store(scePthreadRwlockTimedwrlock(state.rwlock, 15000), std::memory_order_release);
+    return nullptr;
+}
+
+static void* APS5_VABI BlockedReaderWorker(void* arg) {
+    auto& state = *static_cast<TimedWaitWakeState*>(arg);
+    state.started.store(true, std::memory_order_release);
+    Require(scePthreadRwlockRdlock(state.rwlock) == SCE_OK);
+    state.acquired.store(true, std::memory_order_release);
+    Require(scePthreadRwlockUnlock(state.rwlock) == SCE_OK);
+    return nullptr;
+}
+
+static void* APS5_VABI BlockedWriterWorker(void* arg) {
+    auto& state = *static_cast<TimedWaitWakeState*>(arg);
+    state.started.store(true, std::memory_order_release);
+    Require(scePthreadRwlockWrlock(state.rwlock) == SCE_OK);
+    state.acquired.store(true, std::memory_order_release);
+    Require(scePthreadRwlockUnlock(state.rwlock) == SCE_OK);
+    return nullptr;
+}
+
+static void CheckBiasedReadWriteExclusion() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "biased") == SCE_OK);
+    WarmBias(&rwlock);
+
+    Holder reader{&rwlock, false};
+    Start(reader);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_KERNEL_ERROR_EBUSY);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_KERNEL_ERROR_EBUSY);
+    Require(scePthreadRwlockTimedwrlock(&rwlock, 0) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_KERNEL_ERROR_EBUSY);
+    Require(scePthreadRwlockTimedwrlock(&rwlock, 10000) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_KERNEL_ERROR_EBUSY);
+    reader.release.store(true);
+    Require(scePthreadJoin(reader.thread, nullptr) == SCE_OK);
+    Require(scePthreadRwlockTrywrlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+
+    WarmBias(&rwlock);
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    WaitingWriter queued{&rwlock};
+    StartWaitingWriter(queued);
+    RefusalProbe probe{&rwlock};
+    Pthread prober = nullptr;
+    Require(scePthreadCreate(&prober, nullptr, ProbeRefusal, &probe, nullptr) == SCE_OK);
+    Require(scePthreadJoin(prober, nullptr) == SCE_OK);
+    Require(probe.result.load() == GUEST_EBUSY);
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(!queued.acquired.load());
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(scePthreadJoin(queued.thread, nullptr) == SCE_OK);
+    Require(queued.acquired.load());
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+
+    PthreadRwlock biasedFree = nullptr;
+    Require(scePthreadRwlockInit(&biasedFree, nullptr, "biased_free") == SCE_OK);
+    WarmBias(&biasedFree);
+    Require(scePthreadRwlockDestroy(&biasedFree) == SCE_OK);
+    Require(biasedFree == DestroyedRwlock);
+
+    BiasedStressState stress;
+    Require(scePthreadRwlockInit(&stress.rwlock, nullptr, "stress") == SCE_OK);
+    WarmBias(&stress.rwlock);
+    Pthread readers[6] = {};
+    Pthread writers[2] = {};
+    for (auto& t : readers) Require(scePthreadCreate(&t, nullptr, BiasedStressReader, &stress, nullptr) == SCE_OK);
+    for (auto& t : writers) Require(scePthreadCreate(&t, nullptr, BiasedStressWriter, &stress, nullptr) == SCE_OK);
+    for (auto t : readers) Require(scePthreadJoin(t, nullptr) == SCE_OK);
+    for (auto t : writers) Require(scePthreadJoin(t, nullptr) == SCE_OK);
+    Require(stress.violations.load() == 0);
+    Require(stress.writes >= 700);
+    Require(scePthreadRwlockDestroy(&stress.rwlock) == SCE_OK);
+}
+
+static void CheckTimedWriterTimeoutWakesWaiters() {
+    PthreadRwlock rwlock = nullptr;
+    Require(scePthreadRwlockInit(&rwlock, nullptr, "timed_wake") == SCE_OK);
+    Require(scePthreadRwlockRdlock(&rwlock) == SCE_OK);
+    TimedWaitWakeState timedWriter{&rwlock};
+    Pthread wt = nullptr;
+    Require(scePthreadCreate(&wt, nullptr, TimedWriterWorker, &timedWriter, nullptr) == SCE_OK);
+    while (!timedWriter.started.load(std::memory_order_acquire)) std::this_thread::yield();
+    RefusalProbe probe{&rwlock};
+    Pthread prober = nullptr;
+    Require(scePthreadCreate(&prober, nullptr, ProbeRefusal, &probe, nullptr) == SCE_OK);
+    Require(scePthreadJoin(prober, nullptr) == SCE_OK);
+    Require(probe.result.load() == GUEST_EBUSY);
+    TimedWaitWakeState blockedReader{&rwlock};
+    Pthread rt = nullptr;
+    Require(scePthreadCreate(&rt, nullptr, BlockedReaderWorker, &blockedReader, nullptr) == SCE_OK);
+    Require(scePthreadJoin(wt, nullptr) == SCE_OK);
+    Require(timedWriter.result.load(std::memory_order_acquire) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Require(scePthreadJoin(rt, nullptr) == SCE_OK);
+    Require(blockedReader.acquired.load(std::memory_order_acquire));
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+
+    Require(scePthreadRwlockWrlock(&rwlock) == SCE_OK);
+    TimedWaitWakeState timedWriter2{&rwlock};
+    TimedWaitWakeState blockedWriter{&rwlock};
+    Pthread wt2 = nullptr;
+    Pthread bw = nullptr;
+    Require(scePthreadCreate(&wt2, nullptr, TimedWriterWorker, &timedWriter2, nullptr) == SCE_OK);
+    Require(scePthreadCreate(&bw, nullptr, BlockedWriterWorker, &blockedWriter, nullptr) == SCE_OK);
+    while (!timedWriter2.started.load(std::memory_order_acquire) || !blockedWriter.started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    Require(scePthreadJoin(wt2, nullptr) == SCE_OK);
+    Require(timedWriter2.result.load(std::memory_order_acquire) == SCE_KERNEL_ERROR_ETIMEDOUT);
+    Require(!blockedWriter.acquired.load(std::memory_order_acquire));
+    Require(scePthreadRwlockUnlock(&rwlock) == SCE_OK);
+    Require(scePthreadJoin(bw, nullptr) == SCE_OK);
+    Require(blockedWriter.acquired.load(std::memory_order_acquire));
+    Require(scePthreadRwlockDestroy(&rwlock) == SCE_OK);
+}
+
 int main() {
     CheckBadPointers();
     CheckDestroyGuestSlots();
@@ -598,6 +778,8 @@ int main() {
     CheckAttrProcessSharing();
     CheckAttrType();
     CheckWaitingWriterHoldsBackNewReaders();
+    CheckBiasedReadWriteExclusion();
+    CheckTimedWriterTimeoutWakesWaiters();
     CheckConcurrentFirstWrlockExcludes();
     CheckDeadlinesBeyondTheClockRange();
     CheckRelativeTimeouts();
