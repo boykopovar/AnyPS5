@@ -686,10 +686,7 @@ std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagatio
     requireDescriptor(material, MaterialId, MaterialSize, __func__);
     std::array<float, 16> record{};
     require(GuestCopyIn_nid_no_patch(record.data(), material, sizeof(record)), __func__);
-    auto& state = registry();
-    std::lock_guard lock(state.mutex);
-    const auto handle = createObjectLocked(state, system, Kind::Material, outMaterial, __func__);
-    if (handle == 0) return ErrorNullPointer;
+    require(outMaterial != nullptr, __func__);
     MaterialState materialState{};
     std::copy(record.begin() + 8, record.begin() + 14, materialState.absorption.begin());
     materialState.uniform = std::all_of(materialState.absorption.begin(), materialState.absorption.end(), [&](float value) { return value == materialState.absorption[0]; });
@@ -699,6 +696,10 @@ std::int32_t APS5_VABI sceAudioPropagationSystemRegisterMaterial(AudioPropagatio
     if (!materialState.uniform && safeAbsorption) {
         materialState.spectrum = Dsp::buildFilterSpectrum(materialState.absorption);
     }
+    auto& state = registry();
+    std::lock_guard lock(state.mutex);
+    const auto handle = createObjectLocked(state, system, Kind::Material, outMaterial, __func__);
+    if (handle == 0) return ErrorNullPointer;
     state.materials[handle] = std::move(materialState);
     return 0;
 }

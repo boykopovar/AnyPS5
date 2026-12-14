@@ -1380,12 +1380,14 @@ int main() {
             {{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, srcA, outA.data(), sizeof(outA), 0, 9},
             {{AudioPropagation::RenderInfoId, AudioPropagation::RenderInfoSize}, srcB, outB.data(), sizeof(outB), 0, 9},
         };
+        std::array<std::array<float, 1024 * 4>, 4> initialResp{};
         float peakA = 0.0f;
         float peakB = 0.0f;
         for (int frame = 0; frame < 4; ++frame) {
             outA.fill(0.0f);
             outB.fill(0.0f);
             Require(sceAudioPropagationSourceRender(batchSystem, batchInfos, 2) == 0 && batchInfos[0].channelCount == 0 && batchInfos[1].channelCount == 0, "batch filtered render");
+            initialResp[static_cast<std::size_t>(frame)] = outB;
             for (std::size_t i = 0; i < outA.size(); ++i) {
                 Require(std::fabs(outA[i] - outB[i]) <= 1e-6f, "s16 full-scale matches f32 filtered render");
                 peakA = std::max(peakA, std::fabs(outA[i]));
@@ -1400,21 +1402,36 @@ int main() {
                 Require(sceAudioPropagationSourceSetAttributes(srcA, &attrF32, 1) == 0, "wraparound impulse pcm");
             }
             Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "ring wraparound render");
+            if (frame == 251) {
+                for (std::size_t i = 0; i < outA.size(); ++i) {
+                    Require(std::fabs(outA[i] - initialResp[0][i]) <= 1e-5f, "wraparound frame 0 waveform mismatch");
+                }
+            }
         }
-        float wrapPeak = 0.0f;
-        for (int frame = 0; frame < 4; ++frame) {
+        for (int frame = 1; frame < 4; ++frame) {
             outA.fill(0.0f);
             Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-wraparound render");
-            for (float v : outA) wrapPeak = std::max(wrapPeak, std::fabs(v));
+            for (std::size_t i = 0; i < outA.size(); ++i) {
+                Require(std::fabs(outA[i] - initialResp[static_cast<std::size_t>(frame)][i]) <= 1e-5f, "post-wraparound waveform mismatch");
+            }
         }
-        Require(std::fabs(wrapPeak - peakB) <= 1e-5f, "filtered reflection across HistorySize ring wraparound matches initial peak");
 
+        std::array<float, 1024> onesPcm{};
+        onesPcm.fill(1.0f);
+        struct { const void* data; std::uint32_t size, type, reserved[2]; } recOnes{onesPcm.data(), sizeof(onesPcm), 0, {}};
+        const AudioPropagation::Attribute attrOnes{4, 0, &recOnes, 24, 0, 0};
+        for (int frame = 0; frame < 4; ++frame) {
+            Require(sceAudioPropagationSourceSetAttributes(srcA, &attrOnes, 1) == 0, "prime sustained pcm for ramp-down");
+            outA.fill(0.0f);
+            Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "prime sustained render");
+        }
         auto invalidPath = fracPath;
         invalidPath.flags = AudioPropagation::PathInvalid;
         Require(sceAudioPropagationSourceSetAudioPath(pathA, &invalidPath, 0.0f) == 0, "deactivate filtered path");
-        Require(sceAudioPropagationSourceSetAttributes(srcA, &attrF32, 1) == 0, "ramp-down pcm");
+        Require(sceAudioPropagationSourceSetAttributes(srcA, &attrOnes, 1) == 0, "ramp-down pcm");
         outA.fill(0.0f);
         Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "ramp-down render");
+        Require(outA[0] > 0.01f && std::fabs(outA[512] - outA[0] * 0.5f) <= 1e-4f && outA[1023] > 0.0f && outA[1023] < outA[0] * 0.01f, "deactivated path ramps linearly toward zero");
         outA.fill(0.0f);
         Require(sceAudioPropagationSourceRender(batchSystem, &batchInfos[0], 1) == 0, "post-ramp-down silent render");
         Require(std::all_of(outA.begin(), outA.end(), [](float v) { return v == 0.0f; }), "deactivated path is silent after ramp-down");
