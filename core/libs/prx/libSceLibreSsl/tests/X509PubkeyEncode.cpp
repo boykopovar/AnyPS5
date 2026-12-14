@@ -29,7 +29,7 @@ void* APS5_VABI Realign(void*, std::size_t) { throw std::runtime_error("unexpect
 int APS5_VABI PosixAlign(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 
 void RegisterHeap() {
-    std::array<void*, 7> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate), reinterpret_cast<void*>(Release),
         reinterpret_cast<void*>(Callocate), reinterpret_cast<void*>(Reallocate), reinterpret_cast<void*>(Align),
         reinterpret_cast<void*>(Realign), reinterpret_cast<void*>(PosixAlign)};
     ApplicationHeapRegister_nid_no_patch(api.data());
@@ -169,26 +169,35 @@ void Run() {
     Require(std::memcmp(booleanTrueBuffer.data(), expectedBooleanTrue.data(), expectedBooleanTrue.size()) == 0,
             "a present boolean true is encoded as 0xff");
     algor.parameter = &parameter;
+    const auto encoded = [](const LibreSslX509Pubkey& value) {
+        std::array<unsigned char, 64> output{};
+        unsigned char* next = output.data();
+        const int length = i2d_X509_PUBKEY_nid_postfix(&value, &next);
+        return std::vector<unsigned char>(output.data(), output.data() + length);
+    };
+    const auto endsWith = [](const std::vector<unsigned char>& der, const std::vector<unsigned char>& tail) {
+        return der.size() >= tail.size() && std::memcmp(der.data() + der.size() - tail.size(), tail.data(), tail.size()) == 0;
+    };
     unsigned char alignedValue[] = {0x01, 0x02, 0x03};
     Asn1String aligned{3, 3, alignedValue, 0x08};
-    LibreSslX509Pubkey alignedKey{&algor, &aligned, nullptr};
-    threw = false;
-    try {
-        i2d_X509_PUBKEY_nid_postfix(&alignedKey, nullptr);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw, "the unused-bit flag without unused bits throws");
+    Require(encoded({&algor, &aligned, nullptr}) == Expected, "the unused-bit flag with no unused bits is octet aligned");
     unsigned char discardedValue[] = {0x01, 0x02, 0x03};
     Asn1String discarded{3, 3, discardedValue, 0x08 | 1};
-    LibreSslX509Pubkey discardedKey{&algor, &discarded, nullptr};
-    threw = false;
-    try {
-        i2d_X509_PUBKEY_nid_postfix(&discardedKey, nullptr);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw, "a bit string that discards nonzero bits throws");
+    Require(endsWith(encoded({&algor, &discarded, nullptr}), {0x03, 0x04, 0x01, 0x01, 0x02, 0x02}),
+            "discarded bits are masked");
+    unsigned char trailingValue[] = {0x80, 0x00};
+    Asn1String trailing{2, 3, trailingValue, 0};
+    Require(endsWith(encoded({&algor, &trailing, nullptr}), {0x03, 0x02, 0x07, 0x80}), "trailing zeros stay trimmed");
+    unsigned char negativeByte[] = {0x01};
+    Asn1String negativeValue{1, 0x102, negativeByte, 0};
+    LibreSslAsn1TypeValue negativeParameter{};
+    negativeParameter.type = 0x102;
+    negativeParameter.value.pointer = &negativeValue;
+    LibreSslX509Algor negativeAlgor{};
+    negativeAlgor.algorithm = &object;
+    negativeAlgor.parameter = &negativeParameter;
+    Require(endsWith(encoded({&negativeAlgor, &bits, nullptr}), {0x02, 0x01, 0xff, 0x03, 0x04, 0x00, 0x01, 0x02, 0x03}),
+            "a negative integer parameter is encoded in two's complement");
     unsigned char paddedValue[] = {0x01, 0x02, 0xfc};
     Asn1String padded{3, 3, paddedValue, 0x08 | 2};
     LibreSslX509Pubkey paddedKey{&algor, &padded, nullptr};

@@ -20,7 +20,7 @@ constexpr unsigned char NullType = 5;
 constexpr unsigned char ObjectType = 6;
 
 constexpr std::int64_t BitsLeftFlag = 0x08;
-constexpr std::int64_t NegativeFlag = 0x100;
+constexpr std::int32_t NegativeFlag = 0x100;
 
 template<typename T>
 T CopyIn(const T* guest, const char* function) {
@@ -84,9 +84,6 @@ std::vector<unsigned char> BitStringContent(const Asn1String& bitsGuest, const c
     int unused = 0;
     if (bits.length > 0 && (bits.flags & BitsLeftFlag) != 0) {
         unused = static_cast<int>(bits.flags & 0x07);
-        if (unused == 0) throw std::invalid_argument(std::string(function) + ": a bit string with the unused-bit flag set cannot be octet aligned");
-        if ((data.back() & static_cast<unsigned char>((1U << unused) - 1U)) != 0)
-            throw std::invalid_argument(std::string(function) + ": a bit string discards nonzero bits");
     } else {
         while (used > 0 && data[used - 1] == 0) --used;
         if (used > 0) {
@@ -99,7 +96,6 @@ std::vector<unsigned char> BitStringContent(const Asn1String& bitsGuest, const c
     content.push_back(static_cast<unsigned char>(unused));
     content.insert(content.end(), data.begin(), data.begin() + static_cast<std::ptrdiff_t>(used));
     if (used > 0) content.back() &= static_cast<unsigned char>(0xff << unused);
-    content.resize(data.size() + 1, 0);
     return content;
 }
 
@@ -109,7 +105,7 @@ void AppendInteger(std::vector<unsigned char>& out, const Asn1String* guestValue
     AppendGuestBytes(magnitude, value.data, value.length, "i2d_X509_PUBKEY");
     while (!magnitude.empty() && magnitude.front() == 0) magnitude.erase(magnitude.begin());
     std::vector<unsigned char> content;
-    const bool negative = (value.flags & NegativeFlag) != 0;
+    const bool negative = (value.type & NegativeFlag) != 0;
     if (magnitude.empty()) {
         content.push_back(0);
     } else if (!negative) {
@@ -146,6 +142,7 @@ void AppendType(std::vector<unsigned char>& out, const LibreSslAsn1TypeValue* gu
         return;
     }
     case IntegerType:
+    case IntegerType | NegativeFlag:
         if (!value.value.pointer) throw std::invalid_argument("i2d_X509_PUBKEY: null integer parameter");
         AppendInteger(out, static_cast<const Asn1String*>(value.value.pointer));
         return;
