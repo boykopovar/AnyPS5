@@ -4,8 +4,10 @@
 #include <vector>
 
 namespace {
+std::atomic<unsigned> constructed{0};
 std::atomic<unsigned> destroyed{0};
 struct Value {
+    Value() { ++constructed; }
     std::vector<unsigned> data = std::vector<unsigned>(256, 42);
     ~Value() {
         for (auto item : data) if (item != 42) std::abort();
@@ -14,6 +16,7 @@ struct Value {
 };
 struct First {};
 struct Second {};
+struct Peeked {};
 }
 
 #ifdef _WIN32
@@ -29,3 +32,10 @@ extern "C" TEST_EXPORT void TouchHostThreadLocal() {
 }
 
 extern "C" TEST_EXPORT unsigned DestroyedHostThreadLocals() { return destroyed.load(); }
+
+extern "C" TEST_EXPORT bool PeekHostThreadLocal() {
+    const auto before = constructed.load();
+    if (HostThreadLocalIfPresent<Value, Peeked>() != nullptr || constructed.load() != before) return false;
+    auto& value = HostThreadLocal<Value, Peeked>();
+    return HostThreadLocalIfPresent<Value, Peeked>() == &value;
+}
