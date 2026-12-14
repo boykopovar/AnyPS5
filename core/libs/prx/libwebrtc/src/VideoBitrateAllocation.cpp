@@ -131,12 +131,6 @@ WebRtcGuestString MakeString(const std::string& text) {
     return string;
 }
 
-bool CopyOut(WebRtcGuestString* result, const WebRtcGuestString& string) {
-    const GuestArena::HostWrite hostWrite(result, sizeof(string));
-    return hostWrite.Open() && GuestWritable_nid_no_patch(result, sizeof(string)) &&
-        GuestCopyOut_nid_no_patch(result, &string, sizeof(string));
-}
-
 }
 
 extern "C" {
@@ -148,8 +142,11 @@ WebRtcGuestString* APS5_VABI _ZNK6webrtc22VideoBitrateAllocation8ToStringB8__sce
     GuestVideoBitrateAllocation fields{};
     if (!allocation || !GuestCopyIn_nid_no_patch(&fields, allocation, sizeof(fields)))
         GuestFault_nid_no_patch(__func__);
+    const GuestArena::HostWrite hostWrite(result, sizeof(WebRtcGuestString));
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(result, sizeof(WebRtcGuestString)))
+        throw std::invalid_argument("VideoBitrateAllocation::ToString requires a writable result");
     const WebRtcGuestString string = MakeString(Describe(fields));
-    if (!CopyOut(result, string)) {
+    if (!GuestCopyOut_nid_no_patch(result, &string, sizeof(string))) {
         if (string.capacity > WebRtcGuestStringInlineCapacity)
             GuestStringStorage::Deallocate(string.pointer, string.capacity + 1);
         throw std::invalid_argument("VideoBitrateAllocation::ToString requires a writable result");
