@@ -126,7 +126,7 @@ void Driver::lookupDispatch(std::uint64_t address, const Submission& submission,
                 compiledResult = variant->compiled;
                 if (dataHit) {
 
-                    liveWords = variant->words;
+                    liveWords = CapturedWords(*variant);
                     for (const auto& [position, value] : liveData) liveWords[position] = value;
                     regions.clear();
                     appendEntryRegions(*variant, regions, &liveWords);

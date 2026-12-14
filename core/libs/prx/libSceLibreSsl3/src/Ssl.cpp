@@ -259,6 +259,24 @@ const char* APS5_VABI SSL_get_version_nid_postfix(const LibreSsl3Ssl* ssl) {
     }
 }
 
+void* APS5_VABI SSL_get_wbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_get_wbio requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::wbio, __func__);
+}
+
+void* APS5_VABI SSL_get_rbio_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_get_rbio requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::rbio, __func__);
+}
+
+int APS5_VABI SSL_version_nid_disambig1_nid_postfix(const LibreSslSsl* ssl) {
+    if (!ssl)
+        throw std::invalid_argument("SSL_version requires an SSL");
+    return ReadField(ssl, &LibreSslSsl::version, __func__);
+}
+
 int APS5_VABI SSL_CTX_set_min_proto_version_nid_postfix(LibreSsl3SslCtx* context, std::uint16_t version) {
     return SetContextVersionBound(context, version, true, __func__);
 }
@@ -272,6 +290,15 @@ std::int64_t APS5_VABI SSL_CTX_set_timeout_nid_postfix(LibreSsl3SslCtx* context,
     const auto previous = ReadField(context, &LibreSsl3SslCtx::sessionTimeout, __func__);
     WriteField(context, &LibreSsl3SslCtx::sessionTimeout, timeout, __func__);
     return previous;
+}
+
+int APS5_VABI SSL_CTX_get_verify_mode_nid_disambig1_nid_postfix(const LibreSsl3SslCtx* context) {
+    if (!context)
+        throw std::invalid_argument("SSL_CTX_get_verify_mode requires a context");
+    const auto* method = ReadField(context, &LibreSsl3SslCtx::method, __func__);
+    if (method == TLS_method_nid_postfix())
+        return ReadField(context, &LibreSsl3SslCtx::verifyMode, __func__);
+    return ReadField(reinterpret_cast<const LibreSslCtx*>(context), &LibreSslCtx::verifyMode, __func__);
 }
 
 int APS5_VABI SSL_CTX_set_quic_method_nid_postfix(LibreSsl3SslCtx* context, const void* quicMethod) {

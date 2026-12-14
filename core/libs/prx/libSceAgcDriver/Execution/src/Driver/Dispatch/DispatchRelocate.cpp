@@ -121,7 +121,8 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
     auto copy = std::make_shared<DispatchVariant>();
     copy->runs = donor.runs;
     copy->runBases = donor.runBases;
-    copy->words = donor.words;
+    const auto donorWords = CapturedWords(donor);
+    copy->words = donorWords;
     copy->forgetSerial = donor.forgetSerial;
     copy->registeredViews = donor.registeredViews;
     copy->shader = donor.shader;
@@ -155,7 +156,7 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
         const auto count = static_cast<std::size_t>((copy->runs[run].second - copy->runs[run].first) / sizeof(std::uint32_t));
         copy->runs[run].first += delta;
         copy->runs[run].second += delta;
-        const std::span<const std::uint32_t> was(donor.words.data() + offsets[run], count);
+        const std::span<const std::uint32_t> was(donorWords.data() + offsets[run], count);
         const std::span<std::uint32_t> now(copy->words.data() + offsets[run], count);
         std::array<std::uint32_t, 64> content;
         for (std::size_t done = 0; done < count; done += content.size()) {
@@ -211,7 +212,7 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
     }
     for (std::size_t run = 0; run < copy->runs.size() && !descriptors.empty(); ++run) {
         const auto count = static_cast<std::size_t>((donor.runs[run].second - donor.runs[run].first) / sizeof(std::uint32_t));
-        const std::span<const std::uint32_t> was(donor.words.data() + offsets[run], count);
+        const std::span<const std::uint32_t> was(donorWords.data() + offsets[run], count);
         const std::span<const std::uint32_t> now(copy->words.data() + offsets[run], count);
         for (std::size_t at = 0; at + DescriptorWords <= count; ++at) {
             const auto kept = std::any_of(descriptors.begin(), descriptors.end(), [&](const auto& pair) {
@@ -285,6 +286,7 @@ std::shared_ptr<DispatchVariant> Driver::relocatedVariant(const DispatchVariant&
             ++counters.recipesDropped;
         }
     }
+    ShareDispatchWords(*copy);
     return copy;
 }
 
@@ -381,7 +383,10 @@ void Driver::relocateDispatchEntry(std::uint64_t identity, std::uint64_t key, st
     ++total.relocated;
     relocationsMade.fetch_add(1, std::memory_order_relaxed);
     relocated->touched = dispatchCacheHits;
-    for (const auto& variant : relocated->variants) accountVariant(*variant, true);
+    for (const auto& variant : relocated->variants) {
+        if (!variant->chunks.empty()) static_cast<void>(dispatchCacheChunks.Intern(*variant));
+        accountVariant(*variant, true);
+    }
     dispatchOrder.push_front(key);
     relocated->order = dispatchOrder.begin();
     dispatchCache.emplace(key, std::move(relocated));

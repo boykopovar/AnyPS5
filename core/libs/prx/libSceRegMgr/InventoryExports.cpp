@@ -54,7 +54,7 @@ int APS5_VABI libSceRegMgrUnknown_csy_minus_cEETOKg_nid_no_patch(std::uint32_t k
     if (!KeyInRemovedRange(key)) return ErrorUnknownKey;
     if (value == nullptr) return ErrorNullValue;
     const std::int32_t zero = 0;
-    if (!WriteZeros(value, &zero, sizeof(zero))) NotImplemented_nid_no_patch(__func__);
+    if (!WriteZeros(value, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("csy-cEETOKg", libSceRegMgrUnknown_csy_minus_cEETOKg_nid_no_patch);
@@ -64,7 +64,7 @@ int APS5_VABI libSceRegMgrUnknown_iHi1Omn25M4_nid_no_patch(std::uint32_t key, ch
     if (value == nullptr) return ErrorNullValue;
     if (!SizeInRange(size)) return ErrorSize;
     const char zero = 0;
-    if (!WriteZeros(value, &zero, sizeof(zero))) NotImplemented_nid_no_patch(__func__);
+    if (!WriteZeros(value, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("iHi1Omn25M4", libSceRegMgrUnknown_iHi1Omn25M4_nid_no_patch);
@@ -74,7 +74,7 @@ int APS5_VABI libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch(std::uint32_t key, vo
     if (value == nullptr) return ErrorNullValue;
     if (!SizeInRange(size)) return ErrorSize;
     const std::array<unsigned char, 0x7ff> zeros{};
-    if (!WriteZeros(value, zeros.data(), static_cast<std::size_t>(size))) NotImplemented_nid_no_patch(__func__);
+    if (!WriteZeros(value, zeros.data(), static_cast<std::size_t>(size))) GuestFault_nid_no_patch(__func__);
     return 0;
 }
 APS5_EXPORT("wpJW0oIM6rg", libSceRegMgrUnknown_wpJW0oIM6rg_nid_no_patch);
