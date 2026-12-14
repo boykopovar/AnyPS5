@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -1453,6 +1454,11 @@ void TeardownCheckpointMarkers() noexcept {
     state = CheckpointMarkerDevice{};
 }
 
+void SetDeviceLostHook(std::function<void()> hook) {
+    const std::lock_guard lock(DeviceLostMutex());
+    DeviceLostHook() = std::move(hook);
+}
+
 struct Recorder::ProgressWatcher {
     std::atomic<std::uint64_t> submitted{0};
     std::atomic<std::uint64_t> reached{0};
@@ -1482,6 +1488,7 @@ struct Recorder::ProgressWatcher {
                 if (result != VK_SUCCESS) {
                     std::fprintf(stderr, "[gpu] progress watcher: vkWaitSemaphoresKHR failed (%d), watcher stops\n", static_cast<int>(result));
                     watching.store(false, std::memory_order_release);
+                    if (result == VK_ERROR_DEVICE_LOST) ReportDeviceLost();
                     return;
                 }
                 std::uint64_t value = target;
@@ -6022,6 +6029,17 @@ bool Recorder::Reap() {
         holdCounters.reapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
     return inFlight.empty();
+}
+
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {

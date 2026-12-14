@@ -100,11 +100,13 @@ public:
     static ImageModeList SharedRuntimeImageModes(const ImageResource& image);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static std::uint32_t ShortCubeFaceLimit(const DescriptorValue& descriptor);
     static void PrepareImageModes(ShaderInfo& info);
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
     static bool StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled);
     static const char* UnnormalizedSampleMismatch(const ImageResource& image);
     static std::shared_ptr<const ResolvedImageTables> ResolveImageTablesShared(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey);
+    static std::uint32_t ImageTableCount(const ShaderInfo& info);
     static bool NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor);
     static ResolvedImageTables ResolveImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint64_t memoKey = 0);
     static bool BindlessCandidate(const ImageResource& image, IrShaderStage stage);

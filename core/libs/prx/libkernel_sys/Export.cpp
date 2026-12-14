@@ -88,7 +88,6 @@ constexpr int GuestEdeadlk = 11;
 constexpr int GuestEopnotsupp = 45;
 constexpr int GuestEagain = 35;
 constexpr int GuestEnosys = 78;
-std::atomic<int> g_gameCpumode{1};
 constexpr int GuestEloop = 62;
 constexpr int GuestEnametoolong = 63;
 constexpr int GuestEnotempty = 66;
@@ -481,6 +480,10 @@ int APS5_VABI profil_nid_postfix(void* samples, std::size_t size, std::size_t of
     return 0;
 }
 
+int APS5_VABI sigqueue_nid_postfix(int pid, int guest, void* value) {
+    return GuestSigqueue_nid_no_patch(pid, guest, value);
+}
+
 std::uint16_t APS5_VABI umask_nid_postfix(std::uint16_t mask) {
     return File::ExchangeCreationMask_nid_no_patch(mask);
 }
@@ -496,14 +499,14 @@ int APS5_VABI sceKernelGetOpenPsIdForSystem(void* id) {
 
 int APS5_VABI sceKernelGetCpumodeGame(int* mode) {
     if (mode == nullptr) throw std::runtime_error("sceKernelGetCpumodeGame: a null output faults on the console");
-    const int val = g_gameCpumode.load(std::memory_order_relaxed);
+    const int val = KernelGetCpumodeGame_nid_no_patch();
     if (!GuestCopyOut_nid_no_patch(mode, &val, sizeof(val))) return SCE_KERNEL_ERROR_EFAULT;
     return 0;
 }
 
 int APS5_VABI sceKernelSetCpumodeGame(int mode) {
     if (static_cast<unsigned int>(mode) > 1) return SCE_KERNEL_ERROR_EINVAL;
-    g_gameCpumode.store(mode, std::memory_order_relaxed);
+    KernelSetCpumodeGame_nid_no_patch(mode);
     return 0;
 }
 

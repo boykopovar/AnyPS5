@@ -1,5 +1,6 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -449,6 +450,23 @@ void TestInaccessibleGuestPointersThrow() {
     Require(buffer.addRefs == 0 && buffer.releases == 0 && builder.videoFrameBuffer == nullptr);
 }
 
+void TestBuildRejectsAnInaccessibleResultBeforeTakingReferences() {
+    g_refVtable[0] = reinterpret_cast<const void*>(RefAddRef);
+    g_refVtable[1] = reinterpret_cast<const void*>(RefRelease);
+    RefBuffer buffer{g_refVtable};
+    WebRtcRtpPacketInfosData packetInfos{5, nullptr, nullptr, nullptr};
+    WebRtcVideoFrameBuilder builder = BuilderWithEveryField(buffer, &packetInfos);
+    GuardedPages readOnly(sizeof(WebRtcVideoFrame));
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden(sizeof(WebRtcVideoFrame));
+    hidden.Protect(Access::None);
+    errno = 71;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(readOnly.As<WebRtcVideoFrame>(), &builder); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc10VideoFrame7Builder5buildEv_nid_postfix(hidden.As<WebRtcVideoFrame>(), &builder); }));
+    Require(errno == 71);
+    Require(buffer.addRefs == 0 && buffer.releases == 0 && packetInfos.refCount.load() == 5);
+}
+
 int main() {
     TestTimestampMs();
     TestTimestampRtp();
@@ -468,5 +486,6 @@ int main() {
     TestRenderTimeMs();
     TestNullBuilderThrows();
     TestInaccessibleGuestPointersThrow();
+    TestBuildRejectsAnInaccessibleResultBeforeTakingReferences();
     return 0;
 }

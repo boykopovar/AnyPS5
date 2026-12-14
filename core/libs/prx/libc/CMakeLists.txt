@@ -212,6 +212,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambufTransfer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambufLifecycle.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
@@ -303,6 +304,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxMutex.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosInit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamDestructors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
@@ -433,6 +435,11 @@ if(WIN32)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(hang_watchdog_config_tests ${LIBS_INCLUDE_DIR}/tests/HangWatchdogConfig.cpp)
+    target_include_directories(hang_watchdog_config_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(hang_watchdog_config_tests)
+    add_test(NAME hang_watchdog_config COMMAND hang_watchdog_config_tests)
+    set_tests_properties(hang_watchdog_config PROPERTIES TIMEOUT 20)
     add_test_executable(run_report_tests ${LIBS_INCLUDE_DIR}/tests/RunReport.cpp)
     target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(run_report_tests PRIVATE libc)
@@ -598,6 +605,8 @@ if(BUILD_TESTING)
             set_tests_properties(guest_sce_v2_makeloc PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+    endif()
+    if(MINGW OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test_executable(guest_sce_v2_char_facet_virtuals_tests ${LIBS_INCLUDE_DIR}/tests/GuestSceV2CharFacetVirtuals.cpp)
         target_include_directories(guest_sce_v2_char_facet_virtuals_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_sce_v2_char_facet_virtuals_tests PRIVATE libc)
@@ -728,6 +737,8 @@ if(BUILD_TESTING)
             set_tests_properties(guest_sce_v2_num_get_wide PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+    endif()
+    if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test_executable(guest_filesystem_error_tests
             ${LIBS_INCLUDE_DIR}/tests/GuestFilesystemError.cpp
             ${LIBS_INCLUDE_DIR}/tests/GuestSceV2Exceptions.S)
@@ -2312,7 +2323,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_errors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test_executable(guest_call_trace_tests ${LIBS_INCLUDE_DIR}/tests/GuestCallTrace.cpp)
         target_include_directories(guest_call_trace_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_call_trace_tests PRIVATE libc)
