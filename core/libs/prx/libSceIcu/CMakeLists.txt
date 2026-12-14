@@ -145,6 +145,7 @@ target_sources(libSceIcu PRIVATE Normalizer2ImplQueries.cpp)
 target_sources(libSceIcu PRIVATE FilteredNormalizerChecks.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2Factories.cpp)
 target_sources(libSceIcu PRIVATE Normalizer2ImplSpans.cpp)
+target_sources(libSceIcu PRIVATE NormalizerObject.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_icu_utc_time_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UtcTime.cpp)
@@ -1060,6 +1061,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES TIMEOUT 10)
     if(WIN32)
         set_tests_properties(guest_icu_normalizer_string_checks PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+
+    add_test_executable(guest_icu_normalizer_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NormalizerObject.cpp)
+    target_include_directories(guest_icu_normalizer_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_normalizer_object_tests PRIVATE libSceIcu)
+    configure_windows_unwind(guest_icu_normalizer_object_tests)
+    add_test(NAME guest_icu_normalizer_object COMMAND guest_icu_normalizer_object_tests)
+    set_tests_properties(guest_icu_normalizer_object PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_icu_normalizer_object PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 
