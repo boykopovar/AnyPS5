@@ -1,4 +1,4 @@
-// Derived from curl 7.81.0 lib/mprintf.c
+/* Derived from lib/mprintf.c@801bd5138ce31aa0d906fa4e2eabfc599d74e793 */
 /***************************************************************************
  *                                  _   _ ____  _
  *  Project                     ___| | | |  _ \| |
@@ -35,21 +35,27 @@
  * took on from here is named 'Trio' and you find more details on the trio web
  * page at https://daniel.haxx.se/projects/trio/
  */
-
 #include "prx/libcurl/src/CurlFormat.hpp"
+#include "prx/libcurl/src/CurlHost.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/WindowsFormatting.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <vector>
+
+extern "C" {
+extern curl_free_callback Curl_cfree;
+extern curl_realloc_callback Curl_crealloc;
+extern curl_strdup_callback Curl_cstrdup;
+}
 
 namespace CurlFormat {
 
@@ -58,6 +64,7 @@ namespace {
 constexpr std::int64_t MaxParameters = 128;
 constexpr std::size_t WorkSize = 326;
 constexpr std::size_t AllocatedLimit = 8000000;
+constexpr std::size_t FirstAllocation = 32;
 constexpr char LowerDigits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
 constexpr char UpperDigits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 constexpr char NilText[] = "(nil)";
@@ -93,6 +100,7 @@ struct Parameter {
     std::int64_t width = 0;
     std::int64_t precision = 0;
     std::uint64_t data = 0;
+    bool unread = false;
 };
 
 class IOutput {
@@ -148,20 +156,61 @@ private:
 
 class AllocatedOutput final : public IOutput {
 public:
+    AllocatedOutput() = default;
+    AllocatedOutput(const AllocatedOutput&) = delete;
+    AllocatedOutput& operator=(const AllocatedOutput&) = delete;
+    ~AllocatedOutput() override {
+        if (buffer) Curl_cfree(buffer);
+    }
+
     bool Put(unsigned char value) override {
-        if (text.size() + 2 > AllocatedLimit) {
-            failed = true;
+        const std::size_t fit = length + 2;
+        if (fit > AllocatedLimit) {
+            Release();
             return false;
         }
-        text.push_back(static_cast<char>(value));
+        std::size_t size = capacity;
+        if (!size) {
+            size = fit < FirstAllocation ? FirstAllocation : fit;
+        } else {
+            while (size < fit) size *= 2;
+        }
+        if (size != capacity) {
+            auto* grown = static_cast<char*>(Curl_crealloc(buffer, size));
+            if (!grown) {
+                Release();
+                return false;
+            }
+            buffer = grown;
+            capacity = size;
+        }
+        buffer[length++] = static_cast<char>(value);
+        buffer[length] = '\0';
         return true;
     }
 
+    void Release() {
+        if (buffer) Curl_cfree(buffer);
+        buffer = nullptr;
+        length = 0;
+        capacity = 0;
+        failed = true;
+    }
+
     bool Failed() const { return failed; }
-    const std::string& Text() const { return text; }
+    std::size_t Length() const { return length; }
+    char* Detach() {
+        char* taken = buffer;
+        buffer = nullptr;
+        length = 0;
+        capacity = 0;
+        return taken;
+    }
 
 private:
-    std::string text;
+    char* buffer = nullptr;
+    std::size_t length = 0;
+    std::size_t capacity = 0;
     bool failed = false;
 };
 
@@ -432,6 +481,7 @@ private:
             entry.flags = flags;
             entry.width = width;
             entry.precision = precision;
+            entry.unread = false;
             if (flags & FlagWidthParam) {
                 const std::int64_t k = width - 1;
                 if (k < 0 || k >= MaxParameters) return false;
@@ -450,8 +500,8 @@ private:
         for (std::int64_t i = 0; i < maxParam; ++i) {
             Parameter& entry = parameters[static_cast<std::size_t>(i)];
             if (entry.type == ArgumentType::Unset) throw std::invalid_argument("curl format leaves an argument position unused");
-            if (entry.flags & FlagWidthParam) parameters[static_cast<std::size_t>(entry.width)].data = static_cast<std::uint64_t>(static_cast<std::int64_t>(arguments.Next<std::int32_t>()));
-            if (entry.flags & FlagPrecisionParam) parameters[static_cast<std::size_t>(entry.precision)].data = static_cast<std::uint64_t>(static_cast<std::int64_t>(arguments.Next<std::int32_t>()));
+            if (entry.flags & FlagWidthParam) readWidth(parameters[static_cast<std::size_t>(entry.width)]);
+            if (entry.flags & FlagPrecisionParam) readWidth(parameters[static_cast<std::size_t>(entry.precision)]);
             switch (entry.type) {
             case ArgumentType::String:
             case ArgumentType::IntegerPointer:
@@ -476,7 +526,14 @@ private:
                 break;
             }
         }
+        for (const Parameter& parameter : parameters)
+            if (parameter.unread) throw std::invalid_argument("curl format uses a width or precision argument it never reads");
         return true;
+    }
+
+    void readWidth(Parameter& parameter) {
+        parameter.data = static_cast<std::uint64_t>(static_cast<std::int64_t>(arguments.Next<std::int32_t>()));
+        parameter.unread = false;
     }
 
     static void markWidth(Parameter& parameter) {
@@ -484,6 +541,7 @@ private:
         parameter.flags = 0;
         parameter.width = 0;
         parameter.precision = 0;
+        parameter.unread = true;
     }
 
     bool convert(Parameter& p, std::int64_t width, std::int64_t precision) {
@@ -652,7 +710,7 @@ private:
             std::size_t maxPrecision = WorkSize - 2;
             double magnitude = value;
             if (width > 0 && precision <= width) maxPrecision -= static_cast<std::size_t>(width);
-            while (magnitude >= 10.0) {
+            while (maxPrecision && std::isfinite(magnitude) && magnitude >= 10.0) {
                 magnitude /= 10;
                 --maxPrecision;
             }
@@ -717,13 +775,12 @@ int FormatUnbounded(char* buffer, const char* format, const void* args) {
 char* FormatAllocated(const char* format, const void* args) {
     AllocatedOutput output;
     const int result = Formatter(output, args).Run(format);
-    if (result == -1 || output.Failed()) return nullptr;
-    const std::string& text = output.Text();
-    auto* copy = static_cast<char*>(malloc_nid_postfix(text.size() + 1));
-    if (!copy) return nullptr;
-    std::memcpy(copy, text.data(), text.size());
-    copy[text.size()] = '\0';
-    return copy;
+    if (result == -1 || output.Failed()) {
+        output.Release();
+        return nullptr;
+    }
+    if (output.Length()) return output.Detach();
+    return Curl_cstrdup("");
 }
 
 int FormatStream(FileStream* stream, const char* format, const void* args) {

@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include "ucnv_bld.h"
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -405,13 +407,14 @@ struct ScopedHostWriteHook {
 template<class TCall>
 void RequireRuntimeErrorKeepingErrno(TCall call, const char* message) {
     errno = 71;
-    bool threw = false;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
     }
-    Require(threw && errno == 71, message);
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, message);
 }
 
 void GetterRoundTrip() {
@@ -533,6 +536,22 @@ void SetterHostWrite() {
             [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, badContext, &error); },
             "TO setter rejects unmapped oldContext and preserves errno");
         Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for unmapped oldContext");
+
+        auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+        auto* roStatus = reinterpret_cast<std::int32_t*>(page + 64);
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, badStatus); },
+            "FROM setter faults on an unreadable status");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, badStatus); },
+            "TO setter faults on an unreadable status");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(nullptr, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, roStatus); },
+            "FROM setter faults on a read-only status for a null converter");
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(nullptr, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, nullptr, roStatus); },
+            "TO setter faults on a read-only status for a null converter");
+        Require(*roStatus == 0, "read-only status stays zero");
 
         errno = EBUSY;
         g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validFromAction);

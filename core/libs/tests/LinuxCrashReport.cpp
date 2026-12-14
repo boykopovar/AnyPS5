@@ -80,6 +80,15 @@ void Load() {
     asm volatile("ud2");
 }
 
+[[gnu::noinline]] void SignalAtClwb() {
+    long result = 0;
+    asm volatile("syscall\n\t.byte 0x66, 0x0f, 0xae, 0x30"
+                 : "=a"(result)
+                 : "0"(static_cast<long>(SYS_tgkill)), "D"(static_cast<long>(getpid())), "S"(static_cast<long>(syscall(SYS_gettid))), "d"(static_cast<long>(SIGILL))
+                 : "rcx", "r11", "memory");
+    static_cast<void>(result);
+}
+
 [[gnu::noinline]] int ExhaustStack(unsigned depth) {
     volatile unsigned char bytes[8192];
     bytes[0] = static_cast<unsigned char>(depth);
@@ -170,6 +179,17 @@ void HangScenario(const std::string& name) {
 
 void Scenario(const std::string& name) {
     if (name.rfind("hang-", 0) == 0) return HangScenario(name);
+    if (name == "oneshot-clwb") {
+        expectReset = 1;
+        InstallHandler(false, SA_RESETHAND);
+        Load();
+        SignalAtClwb();
+        SignalAtClwb();
+        Text("clwb emulation completed\n");
+        raise(SIGILL);
+        raise(SIGILL);
+        return;
+    }
     if (name == "simple" || name == "siginfo" || name == "nodefer" || name == "oneshot" || name == "recover" || name == "caller-stack") {
         expectNodefer = name == "nodefer";
         expectReset = name == "oneshot";
@@ -476,6 +496,10 @@ int main(int argc, char** argv) {
         const auto once = run("oneshot", SIGILL);
         Expect(Count(once.output, "simple handler reached") == 1, "one-shot handler ran more than once");
         Expect(Count(once.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset");
+        const auto onceAfterClwb = run("oneshot-clwb", SIGILL);
+        Expect(Has(onceAfterClwb, "clwb emulation completed"), "an emulated CLWB consumed the one-shot handler");
+        Expect(Count(onceAfterClwb.output, "simple handler reached") == 1, "one-shot handler did not run exactly once after emulated CLWBs");
+        Expect(Count(onceAfterClwb.output, "[libc] fatal SIGILL") == 1, "one-shot reporter did not reset after emulated CLWBs");
         for (const char* name : {"stack-failure", "stack-query-failure"}) {
             const auto result = run(name, 0);
             Expect(Has(result, "crash report: cannot ") && Has(result, "simple handler reached"), std::string(name) + ": failure not handled");

@@ -102,9 +102,9 @@ endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL
     Export.cpp
+    src/CurlFormat.cpp
     src/CurlSockets.cpp
     src/FormFree.cpp
-    src/CurlFormat.cpp
 )
 if(WIN32)
     target_compile_definitions(libcurl PRIVATE FD_SETSIZE=1024)

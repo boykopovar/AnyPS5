@@ -15,7 +15,7 @@ static constexpr bool Ps4Library = true;
 static constexpr bool Ps4Library = false;
 #endif
 
-enum class Update { Play, Start, Pause, Kill, Volume, Matrix, Combined, Pitch, Gain, PlayStop, StopPlay, PauseResume, KillPlay, PlayKill, PlayPause, StopResume, LongPause, Mute, SelectMatrix, Over, Odd, OddPatch, Shift, ExternalShift, UnchangedShift };
+enum class Update { Play, Start, Pause, Kill, Volume, Matrix, Combined, Pitch, Gain, GainRamp, PlayStop, StopPlay, PauseResume, KillPlay, PlayKill, PlayPause, StopResume, LongPause, Mute, SelectMatrix, Over, Odd, OddPatch, Shift, ExternalShift, UnchangedShift };
 struct BufferedState {
     std::uintptr_t voice;
     std::uintptr_t master;
@@ -159,6 +159,7 @@ static int APS5_VABI UpdatePeer(Ngs2UserFxProcessContext* context) {
                 WorkerEvent(state, second);
                 break;
             }
+            case Update::GainRamp:
             case Update::Gain:
                 Control(state.master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 0.25f, 0.5f});
                 break;
@@ -232,6 +233,8 @@ static void TestBuffer(Update update, bool custom, bool commands, unsigned order
         Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
         if (update != Update::SelectMatrix) Control(voice, SCE_NGS2_VOICE_PARAM_PORT_MATRIX, Ngs2VoicePortMatrixParam{{}, 0, 0});
     }
+    if (update == Update::GainRamp)
+        Control(master, SCE_NGS2_MASTERING_VOICE_PARAM_GAIN, Ngs2MasteringVoiceGainParam{{}, 0.5f, 1.0f});
     BufferedState state{voice, master, update, commands, custom};
     Control(sender, SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX,
             Ngs2SubmixerVoiceUserFxParam{{}, UpdatePeer, reinterpret_cast<std::uintptr_t>(&state), 0, 0});
@@ -291,6 +294,10 @@ static void TestBuffer(Update update, bool custom, bool commands, unsigned order
             const float target = update == Update::Mute ? 0.0f : update == Update::Volume ? 0.25f : update == Update::Matrix || update == Update::SelectMatrix ? 0.5f : update == Update::Combined ? 0.125f : 1.0f;
             expected *= grain == 0 ? 1.0f : grain == 1 ? 1.0f + (target - 1.0f) * static_cast<float>(i) / grainFrames : target;
             if (update == Update::Gain && grain > 0) expected *= 0.25f;
+            if (update == Update::GainRamp) {
+                const float level = grain == 1 ? 0.5f - 0.25f * static_cast<float>(i) / grainFrames : grain == 0 ? 0.5f : 0.25f;
+                expected *= level;
+            }
             if (std::fabs(samples[i] - expected) > 1.0e-7f) std::fprintf(stderr,
                 "update=%u custom=%d commands=%d order=%u frames=%u grain=%u sample=%u actual=%g expected=%g\n",
                 static_cast<unsigned>(update), custom, commands, order, grainFrames, grain, i, samples[i], expected);
@@ -990,6 +997,83 @@ static void TestBlockQueueRace() {
     ResetBuffers(firstBuffer);
 }
 
+static int APS5_VABI SubmitPcmReset(std::uintptr_t handle, Ngs2JobHandler handler, void* context, std::uint32_t count) {
+    auto& manager = *reinterpret_cast<RaceManager*>(handle);
+    if (!manager.started && manager.control) {
+        manager.started = true;
+        manager.control();
+    }
+    return RaceSubmit(handle, handler, context, count);
+}
+
+static void TestScheduledPcmReset() {
+    const auto firstBuffer = usedBuffers;
+    RaceManager manager{{{}, 2}, {}, false};
+    Ngs2JobSchedulerOption scheduler{};
+    scheduler.size = sizeof(scheduler);
+    scheduler.user_data = reinterpret_cast<std::uintptr_t>(&manager);
+    scheduler.query_handler = Query;
+    scheduler.init_handler = Initialize;
+    scheduler.destroy_handler = RaceDestroy;
+    scheduler.submit_handler = SubmitPcmReset;
+    scheduler.flush_handler = RaceComplete;
+    scheduler.join_handler = RaceComplete;
+    scheduler.num_workers = 2;
+    scheduler.max_jobs = 16;
+    PeerAction peer{[](unsigned) {}};
+    const auto setup = CreatePeerSystem(peer, &scheduler);
+    const auto queued = MonoSampler(setup.system);
+    const auto playing = MonoSampler(setup.system);
+    std::array<std::int16_t, 512> silence{};
+    for (const auto voice : {queued, playing}) {
+        Require(AddBlocks(voice, silence.data(), 0, {0, sizeof(silence), 0, 0, silence.size(), 0, 0}) == SCE_NGS2_OK);
+        Patch(voice, setup.master);
+    }
+    Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+    RenderGrain(setup.system);
+    Ngs2SamplerVoiceState state{};
+    Require(sceNgs2VoiceGetState(playing, &state.voice_state, sizeof(state)) == SCE_NGS2_OK && state.num_decoded_samples == 64);
+    std::array<std::int16_t, 200> pcm{};
+    for (unsigned i = 0; i < pcm.size(); ++i) pcm[i] = static_cast<std::int16_t>(1000 + i);
+    const Ngs2WaveformBlock blocks[] = {{0, 200, 2, 0, 200, 0, 0}, {200, 200, 0, 0, 100, 0, 0}};
+    const std::array<std::int16_t, 200> replay{};
+    const auto reset = [&](std::uintptr_t voice, const std::int16_t* data) {
+        Control(voice, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS,
+                Ngs2SamplerVoiceWaveformBlocksParam{{}, data, SCE_NGS2_WAVEFORM_BLOCKS_FLAG_RESET, 2, blocks});
+    };
+    manager.control = [&] {
+        unsigned accepted = 0;
+        reset(queued, pcm.data());
+        const auto resetPlaying = [&] { reset(playing, replay.data()); };
+        ExpectRejected<std::invalid_argument>(accepted, "a short loop with an inherited PCM cursor", resetPlaying);
+        Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+        Event(playing, SCE_NGS2_VOICE_EVENT_KILL);
+        ExpectRejected<std::invalid_argument>(accepted, "a short loop after a cancelled replay", resetPlaying);
+        Require(accepted == 0);
+        Event(playing, SCE_NGS2_VOICE_EVENT_PLAY);
+        resetPlaying();
+        Event(queued, SCE_NGS2_VOICE_EVENT_PLAY);
+    };
+    RenderGrain(setup.system);
+    Require(manager.started);
+    std::array<float, 64> samples{};
+    const Ngs2RenderBufferInfo output{samples.data(), sizeof(samples), SCE_NGS2_WAVEFORM_TYPE_PCM_F32L, 1};
+    for (unsigned grain = 0; grain < 4; ++grain) {
+        Require(sceNgs2SystemRender(setup.system, &output, 1) == SCE_NGS2_OK);
+        if (grain == 0) {
+            Require(sceNgs2VoiceGetState(playing, &state.voice_state, sizeof(state)) == SCE_NGS2_OK);
+            Require(state.num_decoded_samples == samples.size() && state.waveform_data == replay.data() + samples.size());
+        }
+        for (unsigned i = 0; i < samples.size(); ++i) {
+            const auto frame = grain * samples.size() + i;
+            const auto expected = frame < 3 ? 0 : pcm[frame < 103 ? frame - 3 : frame - 103];
+            Require(samples[i] == expected / 32768.0f);
+        }
+    }
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static void TestPortVolumeOver() {
     for (bool custom : {false, true}) for (bool commands : {false, true}) for (unsigned order = 0; order < 3; ++order) TestBuffer(Update::Over, custom, commands, order, 64);
 }
@@ -997,7 +1081,7 @@ static void TestPortVolumeOver() {
 int main(int argc, char** argv) {
     if (argc > 1) {
         const std::pair<const char*, void (*)()> scenarios[] = {{"over", TestPortVolumeOver}, {"validation", TestCaptureValidation}, {"filter", TestBufferedSamplerFilter}, {"drained", TestBufferedAppendAfterDrain},
-            {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}};
+            {"emptysetup", TestEmptySetupPort}, {"destroyed", TestPendingPatchDestroyedDest}, {"race", TestBlockQueueRace}, {"pcmreset", TestScheduledPcmReset}};
         for (const auto& [name, run] : scenarios) {
             if (std::strcmp(argv[1], name) != 0) continue;
             run();
@@ -1020,6 +1104,10 @@ int main(int argc, char** argv) {
             TestBuffer(update, true, false, order, 64);
             cases += 2;
         }
+    }
+    if (!Ps4Library) {
+        for (unsigned order = 0; order < 3; ++order) TestBuffer(Update::GainRamp, false, false, order, 64);
+        cases += 3;
     }
     TestBuffer(Update::Combined, true, true, 2, 256);
     TestPortVolumeOver();
@@ -1062,6 +1150,7 @@ int main(int argc, char** argv) {
     ++cases;
     TestPendingPatchDestroyedDest();
     TestBlockQueueRace();
+    if (!Ps4Library) { TestScheduledPcmReset(); ++cases; }
     TestBufferedEmptyMatrixLevels();
     cases += 8;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
