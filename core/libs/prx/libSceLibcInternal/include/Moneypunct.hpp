@@ -27,6 +27,7 @@ void APS5_VABI _ZNSt10moneypunctIcLb1EED0Ev_nid_postfix(GuestLocale::MpunctFacet
 void APS5_VABI _ZNSt10moneypunctIcLb1EED1Ev_nid_postfix(GuestLocale::MpunctFacet<char>* self);
 void APS5_VABI _ZNSt10moneypunctIcLb1EED2Ev_nid_postfix(GuestLocale::MpunctFacet<char>* self);
 
+std::size_t APS5_VABI _ZNSt10moneypunctIwLb0EE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const* locale);
 void APS5_VABI _ZNSt10moneypunctIwLb0EEC1EPKcm_nid_postfix(GuestLocale::MpunctFacet<std::uint16_t>* self, const char* name, std::size_t refs);
 void APS5_VABI _ZNSt10moneypunctIwLb0EEC1ERKSt8_Locinfomb_nid_postfix(GuestLocale::MpunctFacet<std::uint16_t>* self, const GuestLocale::LocinfoStorage* locinfo, std::size_t refs, bool isDefault);
 void APS5_VABI _ZNSt10moneypunctIwLb0EEC1Em_nid_postfix(GuestLocale::MpunctFacet<std::uint16_t>* self, std::size_t refs);
