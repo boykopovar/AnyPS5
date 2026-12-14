@@ -27,6 +27,14 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::Require;
@@ -291,7 +299,7 @@ void PrimeCpuPath(const Case& test) {
     Require(taken == 1 && WrittenPixels() == Width * Height, std::string(test.name) + ": the indexed draw that marks its vertex program as read by the driver did not draw through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path");
 }
 
-void PrimeSettledPath(const Case& test) {
+void PrimeSettledPath(const Case& test, bool hostImportAvailable) {
     ResetPool(true);
     std::memset(ColorMemory, 0, ColorBytes);
     const auto paths = AgcDriver::Graphics::IndirectDrawCounts();
@@ -299,12 +307,21 @@ void PrimeSettledPath(const Case& test) {
     const auto pathsAfter = AgcDriver::Graphics::IndirectDrawCounts();
     const auto settled = pathsAfter[static_cast<std::size_t>(Path::Settled)] - paths[static_cast<std::size_t>(Path::Settled)];
     const auto notImported = pathsAfter[static_cast<std::size_t>(Path::NotImported)] - paths[static_cast<std::size_t>(Path::NotImported)];
-    Require((settled == 1 || notImported == 1) && WrittenPixels() == Width * Height, std::string(test.name) + ": the settled priming draw did not read its records on the CPU");
+    if (hostImportAvailable) {
+        Require(settled == 1 && notImported == 0 && WrittenPixels() == Width * Height, std::string(test.name) + ": the settled priming draw did not take the settled CPU path (" + std::to_string(settled) + " settled, " + std::to_string(notImported) + " not imported)");
+    } else {
+        Require(notImported == 1 && WrittenPixels() == Width * Height, std::string(test.name) + ": the settled priming draw did not fall back to CPU readback without host import");
+    }
 }
 
-std::string Run(const Case& test) {
+struct CaseResult {
+    std::string failure;
+    bool gpuAssertionSkipped = false;
+};
+
+CaseResult Run(const Case& test, bool hostImportAvailable) {
     if (test.shape == Shape::IndexedCount) PrimeCpuPath(test);
-    if (test.primeSettled) PrimeSettledPath(test);
+    if (test.primeSettled) PrimeSettledPath(test, hostImportAvailable);
     const bool reader = test.producer == Producer::Reader;
     ResetPool(test.shape == Shape::IndexedCount || reader);
     std::memset(ColorMemory, 0, ColorBytes);
@@ -313,25 +330,30 @@ std::string Run(const Case& test) {
     const auto empty = AgcDriver::Graphics::EmptyIndirectDrawCount();
     Submit(test, test.shape, true);
     const auto pathsAfter = AgcDriver::Graphics::IndirectDrawCounts();
-    auto taken = pathsAfter[static_cast<std::size_t>(test.path)] - paths[static_cast<std::size_t>(test.path)];
+    const auto taken = pathsAfter[static_cast<std::size_t>(test.path)] - paths[static_cast<std::size_t>(test.path)];
     const auto notImported = pathsAfter[static_cast<std::size_t>(Path::NotImported)] - paths[static_cast<std::size_t>(Path::NotImported)];
-    if (test.path == Path::Gpu && taken == 0 && notImported == 1) {
-        std::cout << test.name << ": the device has no host import of the records, so it read them on the CPU\n";
-        taken = 1;
-    }
     const auto skipped = AgcDriver::Graphics::EmptyIndirectDrawCount() - empty;
     const auto written = WrittenPixels();
     const auto leasesAfter = AgcDriver::Graphics::LeaseCounters();
-    if (leasesAfter.deferred == leases.deferred) return "the address-based dispatch did not defer its lease, so the draw had no pending producer to wait for";
-    if (reader && leasesAfter.writing != leases.writing) return "a dispatch that only reads through addresses was counted as a lease that can write";
-    if (!reader && leasesAfter.writing == leases.writing) return "the address-based store was not counted as a lease that can write, so the draw would not wait for it";
-    if (reader && PoolWord(SinkOffset) != Indices.size()) return "the address-based read stored " + std::to_string(PoolWord(SinkOffset)) + " in its buffer, expected the record's " + std::to_string(Indices.size()) + " vertices";
+    if (leasesAfter.deferred == leases.deferred) return {"the address-based dispatch did not defer its lease, so the draw had no pending producer to wait for"};
+    if (reader && leasesAfter.writing != leases.writing) return {"a dispatch that only reads through addresses was counted as a lease that can write"};
+    if (!reader && leasesAfter.writing == leases.writing) return {"the address-based store was not counted as a lease that can write, so the draw would not wait for it"};
+    if (reader && PoolWord(SinkOffset) != Indices.size()) return {"the address-based read stored " + std::to_string(PoolWord(SinkOffset)) + " in its buffer, expected the record's " + std::to_string(Indices.size()) + " vertices"};
     const bool count = test.shape == Shape::IndexedCount;
     const auto produced = test.disjointReadOnly ? PoolWord(SinkOffset) : count ? PoolWord(CountOffset) : PoolWord(RecordOffset);
     const std::uint32_t expected = count ? 1u : static_cast<std::uint32_t>(Indices.size());
-    if (produced != expected) return "the producer's address-based store left " + std::to_string(produced) + " in the " + (count ? "count" : "record") + ", expected " + std::to_string(expected);
-    if (written != Width * Height) return "the draw wrote " + std::to_string(written) + " of " + std::to_string(Width * Height) + " pixels (" + std::to_string(skipped) + " skipped as empty, " + std::to_string(taken) + " through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path), expected the triangle its producer's " + (count ? "count" : "record") + " names";
-    if (taken != 1 || skipped != 0) return "the draw went through the " + std::string(AgcDriver::Graphics::IndirectDrawPathName(test.path)) + " path " + std::to_string(taken) + " times and was skipped as empty " + std::to_string(skipped) + " times, expected once and never";
+    if (produced != expected) return {"the producer's address-based store left " + std::to_string(produced) + " in the " + (count ? "count" : "record") + ", expected " + std::to_string(expected)};
+    if (written != Width * Height) return {"the draw wrote " + std::to_string(written) + " of " + std::to_string(Width * Height) + " pixels (" + std::to_string(skipped) + " skipped as empty, " + std::to_string(taken) + " through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path, " + std::to_string(notImported) + " not imported), expected the triangle its producer's " + (count ? "count" : "record") + " names"};
+    if (test.path == Path::Gpu && !hostImportAvailable) {
+        if (taken != 0 || notImported != 1 || skipped != 0) {
+            return {"without host import, the draw went through the " + std::string(AgcDriver::Graphics::IndirectDrawPathName(test.path)) + " path " + std::to_string(taken) + " times, not imported " + std::to_string(notImported) + " times, and was skipped as empty " + std::to_string(skipped) + " times, expected 0, 1, and 0"};
+        }
+        return {{}, true};
+    }
+    if (taken != 1 || (test.path == Path::Gpu && notImported != 0) || skipped != 0) {
+        const std::string extra = test.path == Path::Gpu && notImported != 0 ? " (" + std::to_string(notImported) + " fell back to not imported despite host import support)" : "";
+        return {"the draw went through the " + std::string(AgcDriver::Graphics::IndirectDrawPathName(test.path)) + " path " + std::to_string(taken) + " times and was skipped as empty " + std::to_string(skipped) + " times" + extra + ", expected once and never"};
+    }
     return {};
 }
 
@@ -346,9 +368,11 @@ int main(int argc, char** argv) {
     const bool disabled = argc > 1 && std::string(argv[1]) == "--gpu-indirect-disabled";
     try {
         if (disabled) Require(std::getenv("APS5_NO_GPU_INDIRECT_DRAW") != nullptr, "--gpu-indirect-disabled needs APS5_NO_GPU_INDIRECT_DRAW=1");
+        bool hostImportAvailable = false;
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            hostImportAvailable = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device).hostImportAlignment != 0;
         }
         ColorMemory = AllocateWatched(2 * Block);
         Pool = AllocateWatched(PoolBytes);
@@ -360,18 +384,26 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}};
         const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, GpuPathAfterSettled, GpuPathDisjointWritingLease, CpuRecords, CpuCount, CpuRecordsReadOnly};
         std::size_t failed = 0;
+        std::size_t gpuAssertionsSkipped = 0;
         for (const auto& test : cases) {
-            const auto failure = Run(test);
-            if (failure.empty()) {
-                std::cout << test.name << ": passed\n";
-            } else {
-                std::cerr << test.name << ": " << failure << '\n';
+            const auto result = Run(test, hostImportAvailable);
+            if (!result.failure.empty()) {
+                std::cerr << test.name << ": " << result.failure << '\n';
                 ++failed;
+            } else if (result.gpuAssertionSkipped) {
+                std::cout << test.name << ": pixel checks passed, GPU-path assertion skipped (host import unavailable)\n";
+                ++gpuAssertionsSkipped;
+            } else {
+                std::cout << test.name << ": passed\n";
             }
         }
         AgcDriverShutdown_nid_postfix();
         if (failed != 0) return 1;
-        std::cout << "indirect draw pending producer tests passed\n";
+        if (gpuAssertionsSkipped != 0) {
+            std::cout << "indirect draw pending producer pixel checks passed (" << gpuAssertionsSkipped << " GPU-path assertions skipped: host import unavailable)\n";
+        } else {
+            std::cout << "indirect draw pending producer tests passed\n";
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
