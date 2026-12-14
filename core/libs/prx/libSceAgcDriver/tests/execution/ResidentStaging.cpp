@@ -831,15 +831,28 @@ std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
         AgcDriver::Graphics::StorageTexture::StoreReadbackBeforeLabel("readback before label", device);
         const auto labelled = delta.Now();
         if (scene.CountsChecked() && (labelled.owed != 1 || labelled.landed != 0 || labelled.trapped != 0 || labelled.lost != 0)) failure = "a label on another device settled the driver's owed shadow: " + Describe(labelled);
+        using AgcDriver::Graphics::PublishScope;
+        using AgcDriver::Graphics::StorageTexture;
+        static_cast<void>(StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test scoped flush", PublishScope::Whole, nullptr, false, device));
+        const auto scoped = delta.Now();
+        if (failure.empty() && scene.CountsChecked() && (scoped.owed != 1 || scoped.landed != 0 || scoped.lost != 0)) failure = "a flush scoped to another device copied back or dropped the driver's owed shadow: " + Describe(scoped);
+        static_cast<void>(StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test unscoped flush"));
+        const auto unscoped = delta.Now();
+        if (failure.empty() && scene.CountsChecked() && (unscoped.owed != 1 || unscoped.landed != 0 || unscoped.lost != 0)) failure = "a flush while another device's recorder was active dropped the driver's owed shadow: " + Describe(unscoped);
     }
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         if (driverRecorder != nullptr) driverRecorder->Activate();
     }
+    const bool flushed = AgcDriver::Graphics::StorageTexture::FlushPending(scene.nodes.Address(), scene.nodes.bytes, nullptr, "test owner flush");
+    const auto owner = delta.Now();
     scene.Release();
     const auto counts = delta.Now();
     failure = Join({failure, NodeMismatches(scene.nodes, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
-    if (failure.empty() && scene.CountsChecked() && (idle.owed != 1 || counts.landedAccess != 1)) failure = "the driver's recorder did not copy back the shadow left owed across the second device: " + Describe(counts);
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1 || owner.landedAccess != 1 || owner.owed != 0) failure = "the driver's recorder did not copy back the shadow left owed across the second device: " + Describe(owner);
+        else if (!flushed) failure = "the flush that copied the owed shadow back reported that it did no work: " + Describe(owner);
+    }
     return failure;
 }
 

@@ -3903,7 +3903,7 @@ void VulkanDevice::PrepareForReplacement() {
     DriverDetail::AwaitLibraryPrebuilds();
     Graphics::FlushCachedTextures(state->device);
     Graphics::PublishAllShadows(state->context, Graphics::PublishReason::Teardown);
-    static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true));
+    static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true, state->device));
     WaitIdle();
     if (state->textureService) state->textureService->StopWorker();
     Graphics::DestroyShadows(state->device);

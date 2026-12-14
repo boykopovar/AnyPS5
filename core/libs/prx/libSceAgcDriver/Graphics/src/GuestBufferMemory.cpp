@@ -9901,7 +9901,7 @@ std::vector<ShadowBdaOverlay> residentBdaOverlays(const Context& context, std::u
     return overlays;
 }
 
-bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cause, bool wait = false) {
+bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cause, bool wait = false, VkDevice device = VK_NULL_HANDLE) {
     if (residentOwed.load(std::memory_order_acquire) == 0 || Recorder::InCompletion()) return false;
     auto owed = owedResidents(address, end, cause == ResidentLand::Access);
     if (owed.empty()) return false;
@@ -9911,6 +9911,7 @@ bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cau
     bool landed = false;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> landedRanges;
     for (const auto& shadow : owed) {
+        if (ownedElsewhere(*shadow, device, recorder)) continue;
         if (wait) landedRanges.emplace_back(shadow->begin, shadow->end);
         if (recorder == nullptr) {
             std::lock_guard lock(Passes().mutex);
@@ -10174,9 +10175,9 @@ bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
     });
 }
 
-bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait) {
+bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait, VkDevice device) {
     if (bytes == 0) return false;
-    return landResidentOver(address, address + bytes, cause, wait);
+    return landResidentOver(address, address + bytes, cause, wait, device);
 }
 
 namespace {
