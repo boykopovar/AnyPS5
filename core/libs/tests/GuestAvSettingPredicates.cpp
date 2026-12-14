@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -109,7 +111,18 @@ void TestModeFlags(void* videoOutMode) {
     Require(!sceAvControlIsModeSystemDefault(videoOutMode), "set system-default bit was accepted");
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 void TestModeBit8(void* videoOutMode) {
+    Require(Faults([] { libSceAvSettingUnknown_kvYuLJa0CyU_nid_no_patch(nullptr); }), "a null mode is a guest fault");
     constexpr std::array<std::uint32_t, 6> Flags{0x0, 0x100, 0xff, 0xfffffeff, 0xffffffff, 0x80000101};
     for (const std::uint32_t flags : Flags) {
         WriteField(videoOutMode, 0x30, flags);

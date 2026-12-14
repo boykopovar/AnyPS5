@@ -1,28 +1,24 @@
 #include "prx/libSceIcu/include/StringPiece.hpp"
-#include "prx/libSceIcu/libSceIcu.hpp"
 #include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
-#include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
+#include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
-
-void Require(bool condition, std::source_location location = std::source_location::current()) {
-    if (condition) return;
-    std::fprintf(stderr, "ICU StringPiece check failed at line %u\n", location.line());
-    std::abort();
-}
-
-template<typename TAction>
-void Invalid(TAction action) {
-    try { action(); } catch (const std::invalid_argument&) { return; }
-    Require(false);
-}
 
 constexpr auto Equal = &_ZN6icu_68eqERKNS_11StringPieceES2__nid_postfix;
 static_assert(std::is_same_v<decltype(+Equal), std::int8_t (APS5_VABI*)(const Icu::StringPiece*, const Icu::StringPiece*)>);
@@ -35,17 +31,132 @@ void Check(Icu::StringPiece left, Icu::StringPiece right, int expected) {
     }
 }
 
-void CheckEquality() {
+constexpr auto Find = &_ZN6icu_6811StringPiece4findES0_i_nid_postfix;
+static_assert(std::is_same_v<decltype(+Find), std::int32_t (APS5_VABI*)(Icu::StringPiece*, Icu::StringPiece, std::int32_t)>);
+
+void Require(bool condition, const char* what) {
+    if (!condition) {
+        std::fprintf(stderr, "StringPiece find failed: %s\n", what);
+        std::abort();
+    }
+}
+
+void CheckFind(Icu::StringPiece text, Icu::StringPiece needle, std::int32_t offset, std::int32_t expected, const char* what) {
+    errno = EDOM;
+    const auto before = text;
+    Require(Find(&text, needle, offset) == expected, what);
+    Require(errno == EDOM && text.data == before.data && text.length == before.length, what);
+}
+
+template <typename Action>
+void CheckFault(Action action, const char* what) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("called with an input the console module faults on") != std::string_view::npos, what);
+        return;
+    }
+    Require(false, what);
+}
+
+class GuardedPages {
+public:
+    GuardedPages() {
+#ifdef _WIN32
+        size = 4096;
+        pages = static_cast<char*>(VirtualAlloc(nullptr, size * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr, "allocate pages");
+        DWORD old = 0;
+        Require(VirtualProtect(pages + size, size, PAGE_NOACCESS, &old) != 0, "protect second page");
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE) > 0 ? sysconf(_SC_PAGESIZE) : 4096);
+        void* mapping = mmap(nullptr, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED, "allocate pages");
+        pages = static_cast<char*>(mapping);
+        Require(mprotect(pages + size, size, PROT_NONE) == 0, "protect second page");
+#endif
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, size * 2);
+#endif
+    }
+
+    char* End() const {
+        return pages + size;
+    }
+
+private:
+    char* pages = nullptr;
+    std::size_t size = 0;
+};
+
+void CheckFindExport() {
+    CheckFind({nullptr, 0}, {nullptr, 0}, 7, 0, "two empty pieces match at 0 for any offset");
+    CheckFind({nullptr, 0}, {nullptr, 1}, 0, -1, "an empty text reads nothing");
+    CheckFind({"abc", 3}, {nullptr, 0}, 1, 1, "an empty needle matches at the offset");
+    CheckFind({"abc", 3}, {nullptr, 0}, -7, -7, "an empty needle matches at a negative offset");
+    CheckFind({"abc", 3}, {nullptr, -4}, 2, 2, "a negative needle length matches at the offset");
+    CheckFind({"abc", 3}, {nullptr, 0}, 3, -1, "an offset at the end finds nothing");
+    CheckFind({"abc", 3}, {nullptr, 1}, 3, -1, "an offset at the end reads no needle byte");
+    CheckFind({"abcabd", 6}, {"abd", 3}, 0, 3, "needle after a partial match");
+    CheckFind({"aab", 3}, {"ab", 2}, 0, 1, "restart after a mismatch");
+    CheckFind({"abcabc", 6}, {"abc", 3}, 1, 3, "search starts at the offset");
+    CheckFind({"abc", 3}, {"abd", 3}, 0, -1, "missing needle");
+    CheckFind({"abcdef", 4}, {"de", 2}, 0, 3, "the needle may run past the text length as in ICU 68.2");
+    CheckFind({"abcdef", 4}, {"de", 2}, 3, 3, "the last text byte may start a match");
+    const char prefixed[] = "xyabc";
+    CheckFind({prefixed + 2, 3}, {"xy", 2}, -2, -2, "a negative offset reads before the text");
+    CheckFind({"a\0b\0c", 5}, {"\0c", 2}, 0, 3, "embedded zero bytes compare as bytes");
+
+    std::vector<char> large(10000, 'a');
+    large[9997] = 'b';
+    CheckFind({large.data(), 10000}, {"ab", 2}, 0, 9996, "a match across page sized blocks");
+    CheckFind({large.data(), 10000}, {"aab", 3}, 5000, 9995, "a later offset in a long text");
+
+    GuardedPages guarded;
+    char* end = guarded.End();
+    end[-2] = 'a';
+    end[-1] = 'b';
+    CheckFind({end - 2, 2}, {"b", 1}, 0, 1, "a match that ends at the last readable byte");
+    CheckFault([&] {
+        Icu::StringPiece text{end - 2, 2};
+        Find(&text, {"bc", 2}, 0);
+    }, "a needle running into an unreadable page faults");
+    CheckFault([&] {
+        Icu::StringPiece text{"a", 1};
+        Find(&text, {end, 1}, 0);
+    }, "an unreadable needle faults");
+    CheckFind({"b", 1}, {end, 1}, 1, -1, "an unreadable needle is not read when the loop does not run");
+    CheckFault([&] {
+        Icu::StringPiece text{nullptr, 1};
+        Find(&text, {"a", 1}, 0);
+    }, "a null text with a length faults");
+    CheckFault([&] { Find(reinterpret_cast<Icu::StringPiece*>(end), {nullptr, 0}, 0); }, "an unreadable piece faults");
+    CheckFault([] { Find(nullptr, {nullptr, 0}, 0); }, "a null piece faults");
+    CheckFault([] {
+        Icu::StringPiece text{nullptr, 0};
+        Find(&text, {"a", 1}, -1);
+    }, "an empty null text with a negative offset reads before it and faults");
+}
+
+}
+
+int main() {
+    CheckFindExport();
     const Icu::StringPiece negative{nullptr, -1};
     try {
         Equal(&negative, &negative);
-        std::abort();
+        return EXIT_FAILURE;
     } catch (const std::invalid_argument&) {
     }
     const Icu::StringPiece missing{nullptr, 1};
     try {
         Equal(&missing, &missing);
-        std::abort();
+        return EXIT_FAILURE;
     } catch (const std::invalid_argument&) {
     }
     Check({nullptr, 0}, {"ignored", 0}, 1);
@@ -64,81 +175,4 @@ void CheckEquality() {
         Check({a.data(), size}, {b.data(), size}, 0);
         b[i] ^= 1;
     }
-}
-
-}
-
-int main() {
-    using Piece = Icu::Abi::StringPiece;
-    const char bytes[]{'a', 'b', 0, 'c', 0};
-    for (auto construct : {_ZN6icu_6811StringPieceC1EPKc_nid_postfix, _ZN6icu_6811StringPieceC2EPKc_nid_postfix}) {
-        Piece text{};
-        construct(&text, bytes);
-        Require(text.pointer == bytes && text.length == 2);
-        construct(&text, nullptr);
-        Require(text.pointer == nullptr && text.length == 0);
-        Invalid([&] { construct(nullptr, bytes); });
-    }
-    Piece source{bytes, 4};
-    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix}) {
-        for (auto position : {-10, 0, 2, 4, 5, std::numeric_limits<std::int32_t>::max()}) {
-            const auto start = position < 0 ? 0 : position > 4 ? 4 : position;
-            Piece text{};
-            construct(&text, &source, position);
-            Require(text.pointer == bytes + start && text.length == 4 - start);
-        }
-    }
-    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix}) {
-        for (auto position : {-10, 0, 2, 4, 5}) {
-            for (auto length : {-1, 0, 1, 3, 100}) {
-                const auto start = position < 0 ? 0 : position > 4 ? 4 : position;
-                const auto count = length < 0 ? 0 : length > 4 - start ? 4 - start : length;
-                Piece text{};
-                construct(&text, &source, position, length);
-                Require(text.pointer == bytes + start && text.length == count);
-            }
-        }
-    }
-    const Piece blank{nullptr, 0};
-    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix}) {
-        for (auto position : {-1, 0, 1}) {
-            Piece text{bytes, 9};
-            construct(&text, &blank, position);
-            Require(text.pointer == nullptr && text.length == 0);
-        }
-    }
-    for (auto construct : {_ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix, _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix}) {
-        for (auto position : {-1, 0, 1}) {
-            for (auto length : {-1, 0, 1}) {
-                Piece text{bytes, 9};
-                construct(&text, &blank, position, length);
-                Require(text.pointer == nullptr && text.length == 0);
-            }
-        }
-    }
-    Piece text{};
-    _ZN6icu_6811StringPiece3setEPKc_nid_postfix(&text, bytes);
-    Require(text.pointer == bytes && text.length == 2);
-    _ZN6icu_6811StringPiece3setEPKc_nid_postfix(&text, nullptr);
-    Require(text.pointer == nullptr && text.length == 0);
-    const std::array<char, 4> low{'a', 0, 'b', static_cast<char>(0x80)};
-    const std::array<char, 4> high{'a', 0, 'b', static_cast<char>(0x7f)};
-    const Piece first{low.data(), 4}, second{high.data(), 4}, empty{nullptr, 0};
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&first, second) == -1);
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&second, first) == 1);
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&first, first) == 0);
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&empty, first) == -1);
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&first, empty) == 1);
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&empty, empty) == 0);
-    const Piece shortPrefix{low.data(), 3};
-    Require(_ZN6icu_6811StringPiece7compareES0__nid_postfix(&first, shortPrefix) == 1);
-    Piece null{nullptr, 1};
-    Invalid([&] { _ZN6icu_6811StringPiece7compareES0__nid_postfix(&null, first); });
-    Invalid([&] { _ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix(&text, &null, 0); });
-    Invalid([&] { _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix(&text, &null, 1); });
-    Invalid([&] { _ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix(&text, &null, 0, 0); });
-    Invalid([&] { _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix(&text, nullptr, 0, 0); });
-    Invalid([] { _ZN6icu_6811StringPiece3setEPKc_nid_postfix(nullptr, nullptr); });
-    CheckEquality();
-    std::puts("ICU StringPiece tests passed");
 }

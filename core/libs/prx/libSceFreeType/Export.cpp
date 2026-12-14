@@ -9,6 +9,7 @@
 #include FT_CID_H
 #include FT_SIZES_H
 #include FT_MODULE_H
+#include <freetype/ftgxval.h>
 
 #include <algorithm>
 #include <bit>
@@ -232,6 +233,30 @@ int APS5_VABI FT_Done_FreeType_nid_postfix(GuestLibrary* library) {
     return error;
 }
 
+extern const FT_Module_Class gxv_module_class;
+
+int APS5_VABI FT_ClassicKern_Validate_nid_postfix(GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    const GuestFace* owner = FaceOf(face);
+    if (!owner || !ckernTable) return FT_ClassicKern_Validate(owner ? owner->host : nullptr, validationFlags, nullptr);
+#ifndef ANYPS5_FREETYPE_SYSTEM_DEPS
+    if (owner->library && owner->library->host && FT_Get_Module(owner->library->host, "gxvalid") == nullptr) {
+        static_cast<void>(FT_Add_Module(owner->library->host, &gxv_module_class));
+    }
+#endif
+    FT_Bytes table = nullptr;
+    const FT_Error error = FT_ClassicKern_Validate(owner->host, validationFlags, &table);
+    if (!CopyGuestOut(ckernTable, &table, sizeof(table))) {
+        if (table) FT_ClassicKern_Free(owner->host, table);
+        return FT_Err_Invalid_Argument;
+    }
+    return error;
+}
+
+void APS5_VABI FT_ClassicKern_Free_nid_postfix(GuestFaceRec* face, const std::uint8_t* table) {
+    const GuestFace* owner = FaceOf(face);
+    FT_ClassicKern_Free(owner ? owner->host : nullptr, reinterpret_cast<FT_Bytes>(table));
+}
+
 int APS5_VABI FT_Select_Size_nid_postfix(GuestFaceRec* face, std::int32_t strikeIndex) {
     GuestFace* owner = FaceOf(face);
     const FT_Error error = FT_Select_Size(owner ? owner->host : nullptr, strikeIndex);
@@ -272,6 +297,9 @@ int APS5_VABI FT_New_Memory_Face_nid_postfix(GuestLibrary* library, const unsign
 int APS5_VABI FT_Open_Face_nid_postfix(GuestLibrary* library, const GuestOpenArgs* args, std::int64_t faceIndex, GuestFaceRec** aface) {
     if (!args) return FT_Err_Invalid_Argument;
     if (!library) return FT_Err_Invalid_Library_Handle;
+    GuestOpenArgs guestArgs{};
+    if (!CopyGuestIn(&guestArgs, args, sizeof(guestArgs))) GuestFault_nid_no_patch("FT_Open_Face");
+    args = &guestArgs;
     if ((args->flags & FT_OPEN_MEMORY) && (args->flags & FT_OPEN_PATHNAME)) return FT_Err_Invalid_Argument;
     if (args->flags & (FT_OPEN_DRIVER | FT_OPEN_PARAMS)) {
         throw std::runtime_error("FT_Open_Face: opening with a driver or parameters is not implemented");
@@ -345,7 +373,7 @@ int APS5_VABI FreeTypeAttachStream_nid_no_patch(GuestFaceRec* face, const GuestO
     if (!owner) return FT_Attach_Stream(nullptr, nullptr);
     if (!parameters) return FT_Attach_Stream(owner->host, nullptr);
     GuestOpenArgs args{};
-    if (!CopyGuestIn(&args, parameters, sizeof(args))) NotImplemented_nid_no_patch("FT_Attach_Stream");
+    if (!CopyGuestIn(&args, parameters, sizeof(args))) GuestFault_nid_no_patch("FT_Attach_Stream");
     const std::uint32_t mode = args.flags & (FT_OPEN_MEMORY | FT_OPEN_STREAM | FT_OPEN_PATHNAME);
     auto* guestStream = static_cast<GuestStreamRec*>(args.stream);
     if (mode != FT_OPEN_MEMORY && mode != FT_OPEN_PATHNAME && (mode != FT_OPEN_STREAM || !guestStream)) {

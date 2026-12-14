@@ -55,6 +55,16 @@ int APS5_VABI FT_Done_FreeTypeForward_nid_no_patch(FreeType::GuestLibrary* libra
 }
 APS5_EXPORT("dH02CpEEcYk", FT_Done_FreeTypeForward_nid_no_patch);
 
+int APS5_VABI FT_ClassicKern_ValidateForward_nid_no_patch(FreeType::GuestFaceRec* face, std::uint32_t validationFlags, const std::uint8_t** ckernTable) {
+    return FT_ClassicKern_Validate_nid_postfix(face, validationFlags, ckernTable);
+}
+APS5_EXPORT("pO0sA7m+UKY", FT_ClassicKern_ValidateForward_nid_no_patch);
+
+void APS5_VABI FT_ClassicKern_FreeForward_nid_no_patch(FreeType::GuestFaceRec* face, const std::uint8_t* table) {
+    FT_ClassicKern_Free_nid_postfix(face, table);
+}
+APS5_EXPORT("exDiYq9Q1GM", FT_ClassicKern_FreeForward_nid_no_patch);
+
 void APS5_VABI FT_Done_GlyphForward_nid_no_patch(FreeType::GuestGlyphRec* glyph) {
     return FT_Done_Glyph_nid_postfix(glyph);
 }
@@ -204,7 +214,6 @@ std::int64_t APS5_VABI FT_Get_PS_Font_ValueForward_nid_no_patch(FreeType::GuestF
     return FT_Get_PS_Font_Value_nid_postfix(face, key, index, value, valueLength);
 }
 APS5_EXPORT("Ik17GQynFpw", FT_Get_PS_Font_ValueForward_nid_no_patch);
-
 
 void* APS5_VABI FT_Get_RendererForward_nid_no_patch(FreeType::GuestLibrary* library, std::uint32_t format) {
     return FT_Get_Renderer_nid_postfix(library, format);

@@ -13,6 +13,40 @@ except ModuleNotFoundError:
     progress_prs = None
 
 
+PROGRESS_PRS_TEST_SHARDS = 3
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def progress_prs_test_shard(shard, shard_count=PROGRESS_PRS_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PROGRESS_PRS_TEST_SHARDS)
+                   for test in iter_test_cases(progress_prs_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(progress_prs_test_shard(shard)))) > 0
+                            for shard in range(PROGRESS_PRS_TEST_SHARDS)))
+
+
 class OpenPrProgressTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(progress_prs, "open-PR progress estimator must be available")
@@ -276,6 +310,18 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_dependency_order(self):
+        requirements = {9: set(), 7: {8}, 8: {7}, 6: {7, 8}, 5: set(), 4: {3, 5}, 3: {5},
+                        2: {1}, 1: {99}, 10: {10}, 11: {6, 10}}
+        pulls = {n: {"depends": set(required), "sha": str(n)} for n, required in requirements.items()}
+        with patch.object(progress_prs, "is_ancestor", return_value=False), \
+                patch.object(progress_prs, "closed_dependency_status", return_value=None):
+            order, excluded = progress_prs.dependency_order(pulls, Path("fixture"), "base", "fixture/repo")
+        self.assertEqual(order, [2, 5, 3, 4, 9, 6, 11])
+        self.assertEqual(excluded, {1: "unresolved_dependency", 7: "dependency_cycle",
+                                    8: "dependency_cycle", 10: "dependency_cycle"})
+        self.assertEqual({n: pr["depends"] for n, pr in pulls.items()}, requirements)
+
     def test_missing_dependency_excludes_only_its_dependency_chain(self):
         pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
                  3: {"depends": set(), "sha": "third"}}
@@ -395,5 +441,27 @@ class TimestampTests(unittest.TestCase):
         self.assertRegex(progress_prs.timestamp(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
+class MainTests(unittest.TestCase):
+    def test_a_directory_output_is_rejected_before_the_estimate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(progress_prs, "estimate") as estimate, \
+                    patch("sys.stderr"), self.assertRaises(SystemExit) as raised:
+                progress_prs.main(["--output", directory])
+            self.assertEqual(raised.exception.code, 2)
+            estimate.assert_not_called()
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_progress_prs.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = progress_prs_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

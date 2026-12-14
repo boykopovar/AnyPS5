@@ -9,43 +9,66 @@
 //
 // https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/stringpiece.cpp
 
-#include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 
 namespace {
 
-using Piece = Icu::Abi::StringPiece;
+class GuestChars {
+public:
+    GuestChars(const char* data, const char* caller) : base(reinterpret_cast<std::uintptr_t>(data)), name(caller) {}
 
-template<typename TValue>
-TValue& Require(TValue* value) {
-    if (!value) throw std::invalid_argument("StringPiece: null pointer");
-    return *value;
+    char At(std::int64_t index) {
+        const auto address = base + static_cast<std::uintptr_t>(index);
+        const auto page = address & ~(PageBytes - 1);
+        if (!loaded || page != start) {
+            if (!GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(page), PageBytes)) GuestFault_nid_no_patch(name);
+            start = page;
+            loaded = true;
+        }
+        return bytes[address - page];
+    }
+
+private:
+    static constexpr std::uintptr_t PageBytes = 4096;
+    std::uintptr_t base;
+    const char* name;
+    std::array<char, PageBytes> bytes{};
+    std::uintptr_t start = 0;
+    bool loaded = false;
+};
+
+template <typename T>
+T ReadField(const Icu::StringPiece* self, std::size_t offset, const char* caller) {
+    T value{};
+    if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const char*>(self) + offset, sizeof(value))) GuestFault_nid_no_patch(caller);
+    return value;
 }
 
-void Set(Piece* text, const char* source) {
-    Require(text).pointer = source;
-    text->length = source ? std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(std::strlen(source))) : 0;
 }
 
-void Slice(Piece* text, const Piece* source, std::int32_t position, std::int32_t count, bool hasCount) {
-    const auto length = Require(source).length;
-    if (position < 0) position = 0;
-    else if (position > length) position = length;
-    if (!source->pointer && length != 0) throw std::invalid_argument("StringPiece: null slice buffer");
-    if (hasCount) {
-        if (count < 0) count = 0;
-        else if (count > length - position) count = length - position;
-    } else count = length - position;
-    Require(text).pointer = source->pointer ? source->pointer + position : nullptr;
-    text->length = count;
+extern "C" std::int32_t APS5_VABI _ZN6icu_6811StringPiece4findES0_i_nid_postfix(Icu::StringPiece* self, Icu::StringPiece needle,
+                                                                                std::int32_t offset) {
+    const auto length = ReadField<std::int32_t>(self, offsetof(Icu::StringPiece, length), __func__);
+    if (length == 0 && needle.length == 0) return 0;
+    if (offset >= length) return -1;
+    if (needle.length <= 0) return offset;
+    GuestChars text(ReadField<const char*>(self, offsetof(Icu::StringPiece, data), __func__), __func__);
+    GuestChars pattern(needle.data, __func__);
+    for (std::int64_t position = offset; position < length; ++position) {
+        std::int64_t matched = 0;
+        while (matched < needle.length && text.At(position + matched) == pattern.At(matched)) ++matched;
+        if (matched == needle.length) return static_cast<std::int32_t>(position);
+    }
+    return -1;
 }
+
+namespace {
 
 void Read(void* output, const void* input, std::size_t count) {
     if (!GuestCopyIn_nid_no_patch(output, input, count)) throw std::invalid_argument("ICU StringPiece: unreadable input");
@@ -59,50 +82,7 @@ void ReadBytes(void* output, const char* data, std::size_t offset, std::size_t c
 
 }
 
-extern "C" {
-
-void APS5_VABI _ZN6icu_6811StringPieceC1EPKc_nid_postfix(Piece* text, const char* source) {
-    Set(text, source);
-}
-
-void APS5_VABI _ZN6icu_6811StringPieceC2EPKc_nid_postfix(Piece* text, const char* source) {
-    Set(text, source);
-}
-
-void APS5_VABI _ZN6icu_6811StringPieceC1ERKS0_i_nid_postfix(Piece* text, const Piece* source, std::int32_t position) {
-    Slice(text, source, position, 0, false);
-}
-
-void APS5_VABI _ZN6icu_6811StringPieceC2ERKS0_i_nid_postfix(Piece* text, const Piece* source, std::int32_t position) {
-    Slice(text, source, position, 0, false);
-}
-
-void APS5_VABI _ZN6icu_6811StringPieceC1ERKS0_ii_nid_postfix(Piece* text, const Piece* source, std::int32_t position, std::int32_t count) {
-    Slice(text, source, position, count, true);
-}
-
-void APS5_VABI _ZN6icu_6811StringPieceC2ERKS0_ii_nid_postfix(Piece* text, const Piece* source, std::int32_t position, std::int32_t count) {
-    Slice(text, source, position, count, true);
-}
-
-void APS5_VABI _ZN6icu_6811StringPiece3setEPKc_nid_postfix(Piece* text, const char* source) {
-    Set(text, source);
-}
-
-std::int32_t APS5_VABI _ZN6icu_6811StringPiece7compareES0__nid_postfix(const Piece* text, Piece other) {
-    const auto length = Require(text).length;
-    std::int32_t index = 0;
-    for (; index < length; ++index) {
-        if (index == other.length) return 1;
-        if (!text->pointer || !other.pointer) throw std::invalid_argument("StringPiece: null comparison buffer");
-        const auto first = static_cast<std::int8_t>(text->pointer[index]);
-        const auto second = static_cast<std::int8_t>(other.pointer[index]);
-        if (first != second) return first < second ? -1 : 1;
-    }
-    return index < other.length ? -1 : 0;
-}
-
-std::int8_t APS5_VABI _ZN6icu_68eqERKNS_11StringPieceES2__nid_postfix(const Icu::StringPiece* left, const Icu::StringPiece* right) {
+extern "C" std::int8_t APS5_VABI _ZN6icu_68eqERKNS_11StringPieceES2__nid_postfix(const Icu::StringPiece* left, const Icu::StringPiece* right) {
     Icu::StringPiece a{}, b{};
     constexpr auto fields = offsetof(Icu::StringPiece, length) + sizeof(a.length);
     Read(&a, left, fields);
@@ -125,6 +105,4 @@ std::int8_t APS5_VABI _ZN6icu_68eqERKNS_11StringPieceES2__nid_postfix(const Icu:
         offset += count;
     }
     return 1;
-}
-
 }

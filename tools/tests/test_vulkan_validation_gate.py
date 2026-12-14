@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -580,6 +581,49 @@ class CommandTests(FixtureTests):
                 time.sleep(max(0, deadline - time.time()) + .1)
                 self.assertFalse(marker.exists())
 
+    @contextlib.contextmanager
+    def denied_group_kill(self, platform, denied_probes, drain):
+        real_killpg = os.killpg
+        signals = []
+
+        def killpg(group, number):
+            signals.append(number)
+            if number == signal.SIGKILL or denied_probes is None or len(signals) <= denied_probes + 1:
+                raise PermissionError("not allowed")
+            real_killpg(group, number)
+
+        with unittest.mock.patch.object(gate.sys, "platform", platform), \
+                unittest.mock.patch.object(gate.os, "killpg", killpg), \
+                unittest.mock.patch.object(gate, "DRAIN_SECONDS", drain):
+            yield signals
+
+    def run_finished_command(self):
+        return gate.run([sys.executable, "-c", "pass"], self.root / "denied.log", os.environ, 5)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_reaps_the_command_and_waits_for_its_group(self):
+        command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        with self.denied_group_kill("darwin", denied_probes=2, drain=5) as signals:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.run(command, self.root / "denied.log", os.environ, 0.2)
+        self.assertEqual(signals, [signal.SIGKILL, 0, 0, 0])
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_darwin_denied_group_kill_fails_while_the_group_remains(self):
+        with self.denied_group_kill("darwin", denied_probes=None, drain=0.2) as signals:
+            with self.assertRaisesRegex(gate.GateError, "process group remains after termination"):
+                self.run_finished_command()
+        self.assertEqual(signals[0], signal.SIGKILL)
+        self.assertTrue(signals[1:])
+        self.assertEqual(set(signals[1:]), {0})
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_denied_group_kill_outside_darwin_still_fails(self):
+        with self.denied_group_kill("linux", denied_probes=None, drain=0.2) as signals:
+            with self.assertRaises(PermissionError):
+                self.run_finished_command()
+        self.assertEqual(signals, [signal.SIGKILL])
+
     def test_symlink_loops_are_setup_errors(self):
         try:
             (self.root / "first").symlink_to("second")
@@ -965,6 +1009,29 @@ class ArgumentTests(unittest.TestCase):
         for value in ("0", "-1", "nan", "inf"):
             with self.subTest(value=value), self.assertRaises(argparse.ArgumentTypeError):
                 gate.positive(value)
+
+    def refuse(self, extra, message):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "evidence"
+            arguments = ["--baseline", directory, "0" * 40, "--candidate", directory, "0" * 40,
+                         "--output", str(output), "--target", "fixture", "--tests", ".*", "--gpu", "fixture", *extra]
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as raised:
+                gate.main(arguments)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(f"error: {message}", stderr.getvalue())
+            self.assertFalse(output.exists())
+
+    def test_repeat_below_one_is_refused_before_output_creation(self):
+        for value in ("0", "-3"):
+            with self.subTest(value=value):
+                self.refuse(["--repeat", value], "--repeat must be positive")
+
+    def test_cmake_arguments_other_than_cache_definitions_are_refused_before_output_creation(self):
+        for value in ("-GNinja", "-DNAME", "-D1NAME=value", "-Dname:bool=ON", "CMAKE_BUILD_TYPE=Debug"):
+            with self.subTest(value=value):
+                self.refuse([f"--cmake-arg={value}"], "--cmake-arg accepts only -D cache definitions")
+        self.refuse(["--cmake-arg=-DNAME=ON", "--cmake-arg=-UNAME"], "--cmake-arg accepts only -D cache definitions")
 
 
 

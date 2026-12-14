@@ -1,5 +1,7 @@
 #include "prx/libSceJxr/include/GuidExports.hpp"
 #include "prx/libc/include/general/ExportMacros.hpp"
+#include <cstring>
+#include <stdexcept>
 
 extern "C" {
 
@@ -267,5 +269,97 @@ APS5_EXPORT("6DpPg7OgAhQ", GUID_PKPixelFormat40bppCMYKDIRECTAlpha_nid_no_patch);
 alignas(16) extern const JxrGuestGuid GUID_PKPixelFormat80bppCMYKDIRECTAlpha_nid_no_patch = {0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x43}};
 APS5_EXPORT("e6RoRSSlCwI", GUID_PKPixelFormat80bppCMYKDIRECTAlpha_nid_no_patch);
 
+const JxrGuestGuid* JxrExportedPixelFormat_nid_no_patch(const void* guid) {
+    static const JxrGuestGuid* const exported[] = {
+        &GUID_PKPixelFormatDontCare_nid_no_patch,
+        &GUID_PKPixelFormatBlackWhite_nid_no_patch,
+        &GUID_PKPixelFormat8bppGray_nid_no_patch,
+        &GUID_PKPixelFormat16bppRGB555_nid_no_patch,
+        &GUID_PKPixelFormat16bppRGB565_nid_no_patch,
+        &GUID_PKPixelFormat16bppGray_nid_no_patch,
+        &GUID_PKPixelFormat24bppBGR_nid_no_patch,
+        &GUID_PKPixelFormat24bppRGB_nid_no_patch,
+        &GUID_PKPixelFormat32bppBGR_nid_no_patch,
+        &GUID_PKPixelFormat32bppBGRA_nid_no_patch,
+        &GUID_PKPixelFormat32bppPBGRA_nid_no_patch,
+        &GUID_PKPixelFormat32bppGrayFloat_nid_no_patch,
+        &GUID_PKPixelFormat32bppRGB_nid_no_patch,
+        &GUID_PKPixelFormat32bppRGBA_nid_no_patch,
+        &GUID_PKPixelFormat32bppPRGBA_nid_no_patch,
+        &GUID_PKPixelFormat48bppRGBFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat16bppGrayFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat32bppRGB101010_nid_no_patch,
+        &GUID_PKPixelFormat48bppRGB_nid_no_patch,
+        &GUID_PKPixelFormat64bppRGBA_nid_no_patch,
+        &GUID_PKPixelFormat64bppPRGBA_nid_no_patch,
+        &GUID_PKPixelFormat96bppRGBFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat96bppRGBFloat_nid_no_patch,
+        &GUID_PKPixelFormat128bppRGBAFloat_nid_no_patch,
+        &GUID_PKPixelFormat128bppPRGBAFloat_nid_no_patch,
+        &GUID_PKPixelFormat128bppRGBFloat_nid_no_patch,
+        &GUID_PKPixelFormat32bppCMYK_nid_no_patch,
+        &GUID_PKPixelFormat64bppRGBAFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat64bppRGBFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat128bppRGBAFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat128bppRGBFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat64bppRGBAHalf_nid_no_patch,
+        &GUID_PKPixelFormat64bppRGBHalf_nid_no_patch,
+        &GUID_PKPixelFormat48bppRGBHalf_nid_no_patch,
+        &GUID_PKPixelFormat32bppRGBE_nid_no_patch,
+        &GUID_PKPixelFormat16bppGrayHalf_nid_no_patch,
+        &GUID_PKPixelFormat32bppGrayFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat64bppCMYK_nid_no_patch,
+        &GUID_PKPixelFormat24bpp3Channels_nid_no_patch,
+        &GUID_PKPixelFormat32bpp4Channels_nid_no_patch,
+        &GUID_PKPixelFormat40bpp5Channels_nid_no_patch,
+        &GUID_PKPixelFormat48bpp6Channels_nid_no_patch,
+        &GUID_PKPixelFormat56bpp7Channels_nid_no_patch,
+        &GUID_PKPixelFormat64bpp8Channels_nid_no_patch,
+        &GUID_PKPixelFormat48bpp3Channels_nid_no_patch,
+        &GUID_PKPixelFormat64bpp4Channels_nid_no_patch,
+        &GUID_PKPixelFormat80bpp5Channels_nid_no_patch,
+        &GUID_PKPixelFormat96bpp6Channels_nid_no_patch,
+        &GUID_PKPixelFormat112bpp7Channels_nid_no_patch,
+        &GUID_PKPixelFormat128bpp8Channels_nid_no_patch,
+        &GUID_PKPixelFormat40bppCMYKAlpha_nid_no_patch,
+        &GUID_PKPixelFormat80bppCMYKAlpha_nid_no_patch,
+        &GUID_PKPixelFormat32bpp3ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat40bpp4ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat48bpp5ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat56bpp6ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat64bpp7ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat72bpp8ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat64bpp3ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat80bpp4ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat96bpp5ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat112bpp6ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat128bpp7ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat144bpp8ChannelsAlpha_nid_no_patch,
+        &GUID_PKPixelFormat12bppYCC420_nid_no_patch,
+        &GUID_PKPixelFormat16bppYCC422_nid_no_patch,
+        &GUID_PKPixelFormat20bppYCC422_nid_no_patch,
+        &GUID_PKPixelFormat32bppYCC422_nid_no_patch,
+        &GUID_PKPixelFormat24bppYCC444_nid_no_patch,
+        &GUID_PKPixelFormat30bppYCC444_nid_no_patch,
+        &GUID_PKPixelFormat48bppYCC444_nid_no_patch,
+        &GUID_PKPixelFormat16bpp48bppYCC444FixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat20bppYCC420Alpha_nid_no_patch,
+        &GUID_PKPixelFormat24bppYCC422Alpha_nid_no_patch,
+        &GUID_PKPixelFormat30bppYCC422Alpha_nid_no_patch,
+        &GUID_PKPixelFormat48bppYCC422Alpha_nid_no_patch,
+        &GUID_PKPixelFormat32bppYCC444Alpha_nid_no_patch,
+        &GUID_PKPixelFormat40bppYCC444Alpha_nid_no_patch,
+        &GUID_PKPixelFormat64bppYCC444Alpha_nid_no_patch,
+        &GUID_PKPixelFormat64bppYCC444AlphaFixedPoint_nid_no_patch,
+        &GUID_PKPixelFormat32bppCMYKDIRECT_nid_no_patch,
+        &GUID_PKPixelFormat64bppCMYKDIRECT_nid_no_patch,
+        &GUID_PKPixelFormat40bppCMYKDIRECTAlpha_nid_no_patch,
+        &GUID_PKPixelFormat80bppCMYKDIRECTAlpha_nid_no_patch,
+    };
+    if (guid == nullptr) return nullptr;
+    for (const auto* candidate : exported)
+        if (std::memcmp(candidate, guid, sizeof(*candidate)) == 0) return candidate;
+    throw std::logic_error("jxrlib returned a pixel format GUID the module does not export");
+}
 
 }
