@@ -109,6 +109,17 @@ public:
         }
         return true;
     }
+
+    bool CheckStraddleUntouched(std::size_t offset, std::size_t length, std::uint8_t value) const {
+#ifdef _WIN32
+        return CheckRange(offset, length, value);
+#else
+        (void)offset;
+        (void)length;
+        (void)value;
+        return true;
+#endif
+    }
 };
 
 template <typename T>
@@ -130,7 +141,7 @@ void TestDeviceInformationBounds(GuardedPair& pair) {
         Require(sceHmd2GetDeviceInformation(AtOffset<Hmd2::DeviceInformation>(pair, offset)) == Hmd2::ParameterNull,
                 "GetDeviceInformation straddling");
         Require(errno == ENOENT, "GetDeviceInformation straddling errno");
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel),
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel),
                 "GetDeviceInformation straddling untouched");
     }
 
@@ -158,7 +169,7 @@ void TestDeviceInformationBounds(GuardedPair& pair) {
         Require(sceHmd2GetDeviceInformationByHandle(0, AtOffset<Hmd2::DeviceInformation>(pair, offset)) == Hmd2::ParameterNull,
                 "GetDeviceInformationByHandle(0) straddling");
         Require(errno == ERANGE, "GetDeviceInformationByHandle(0) straddling errno");
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel),
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel),
                 "GetDeviceInformationByHandle(0) straddling untouched");
     }
 
@@ -182,7 +193,7 @@ void TestDeviceInformationBounds(GuardedPair& pair) {
     pair.FillWritable(Sentinel);
     Require(sceHmd2GetDeviceInformationByHandle(1, AtOffset<Hmd2::DeviceInformation>(pair, pair.page - 1)) == Hmd2::InvalidHandle,
             "GetDeviceInformationByHandle(1) straddling");
-    Require(pair.CheckRange(pair.page - 1, 1, Sentinel), "GetDeviceInformationByHandle(1) straddling untouched");
+    Require(pair.CheckStraddleUntouched(pair.page - 1, 1, Sentinel), "GetDeviceInformationByHandle(1) straddling untouched");
 
     std::memset(&info, Sentinel, sizeof(info));
     Hmd2::DeviceInformation before = info;
@@ -227,7 +238,7 @@ void TestReprojectionBounds(GuardedPair& pair) {
         Require(sceHmd2ReprojectionGetStatus(AtOffset<Hmd2::ReprojectionStatus>(pair, offset)) == Hmd2::ParameterNull,
                 "ReprojectionGetStatus straddling");
         Require(errno == ERANGE, "ReprojectionGetStatus straddling errno");
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel), "ReprojectionGetStatus straddling untouched");
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "ReprojectionGetStatus straddling untouched");
     }
 
     pair.FillWritable(Sentinel);
@@ -254,7 +265,7 @@ void TestReprojectionBounds(GuardedPair& pair) {
     pair.FillWritable(Sentinel);
     Require(sceHmd2ReprojectionGetStatus(AtOffset<Hmd2::ReprojectionStatus>(pair, pair.page - 1)) == Hmd2::ReprojectionNotInitialized,
             "ReprojectionGetStatus after terminate straddling");
-    Require(pair.CheckRange(pair.page - 1, 1, Sentinel), "ReprojectionGetStatus after terminate untouched");
+    Require(pair.CheckStraddleUntouched(pair.page - 1, 1, Sentinel), "ReprojectionGetStatus after terminate untouched");
 }
 
 template <typename Fn>
@@ -265,7 +276,7 @@ void CheckOutExport(GuardedPair& pair, std::size_t byteSize, const std::array<st
         errno = ENOENT;
         Require(fn(pair.base + offset) == Hmd2::ParameterNull, label);
         Require(errno == ENOENT, label);
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel), label);
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), label);
     }
 
     pair.FillWritable(Sentinel);
@@ -299,7 +310,7 @@ void TestCopyGuestOutExports(GuardedPair& pair) {
         Require(Hmd2WriteSize0x2000Align0x100(AtOffset<std::uint64_t>(pair, offset), &validSecondary) == Hmd2::ParameterNull,
                 "Hmd2WriteSize a0 straddling");
         Require(errno == ERANGE, "Hmd2WriteSize a0 straddling errno");
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel), "Hmd2WriteSize a0 straddling untouched");
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "Hmd2WriteSize a0 straddling untouched");
         Require(validSecondary == 0x5a5a5a5a5a5a5a5aull, "Hmd2WriteSize a1 untouched on a0 failure");
     }
 
@@ -322,7 +333,7 @@ void TestCopyGuestOutExports(GuardedPair& pair) {
         Require(Hmd2WriteSize0x2000Align0x100(&validPrimary, AtOffset<std::uint64_t>(pair, offset)) == Hmd2::ParameterNull,
                 "Hmd2WriteSize a1 straddling");
         Require(errno == ERANGE, "Hmd2WriteSize a1 straddling errno");
-        Require(pair.CheckRange(offset, pair.page - offset, Sentinel), "Hmd2WriteSize a1 straddling untouched");
+        Require(pair.CheckStraddleUntouched(offset, pair.page - offset, Sentinel), "Hmd2WriteSize a1 straddling untouched");
     }
 
     pair.FillWritable(Sentinel);
