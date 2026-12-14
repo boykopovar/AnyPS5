@@ -123,7 +123,7 @@ public:
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
                 physicalFeatures2(physical, &features);
-                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
+                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
                 VkPhysicalDeviceDescriptorIndexingPropertiesEXT indexingLimits{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT, &subgroup};
@@ -492,10 +492,12 @@ void keyTests() {
     const auto withSampler = Abi::MakeKey(plain, InterfaceId, 9u, sampler);
     Require(withSampler[Table::SamplerClassWord] == 9u && withSampler[Table::SamplerWord + 3u] == 4u, "the bindless key lost its S# words");
     Require(Abi::PackSlot(5u, 3u) == (5u | (3u << Abi::SlotBits)) && Abi::SlotIndex(Abi::PackSlot(0x3ffffu, 0xfffu)) == 0x3ffffu && Abi::SlotGeneration(Abi::PackSlot(1u, 0xfffu)) == 0xfffu, "slot packing changed");
-    Require(!AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet + 1u}).has_value(), "a complete feature set was refused");
-    const auto missing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, false, false, Abi::HeapDescriptorSet + 1u});
+    Require(!AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet + 1u}).has_value(), "a complete feature set was refused");
+    const auto missing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, false, false, true, Abi::HeapDescriptorSet + 1u});
     Require(missing.has_value() && *missing == "descriptorBindingStorageImageUpdateAfterBind, descriptorBindingUpdateUnusedWhilePending", "the missing bindless features were not named");
-    const auto sets = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet});
+    const auto indexing = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, false, Abi::HeapDescriptorSet + 1u});
+    Require(indexing && indexing->find("shaderSampledImageArrayDynamicIndexing") != std::string::npos, "the heap admitted a device without dynamically indexed sampled images");
+    const auto sets = AgcDriver::Graphics::BindlessUnsupported({true, true, true, true, true, true, true, true, true, true, Abi::HeapDescriptorSet});
     Require(sets.has_value() && *sets == "maxBoundDescriptorSets " + std::to_string(Abi::HeapDescriptorSet) + " of " + std::to_string(Abi::HeapDescriptorSet + 1u), "a device without a descriptor set for the heap was not refused");
     std::cout << "bindless key tests passed\n";
 }

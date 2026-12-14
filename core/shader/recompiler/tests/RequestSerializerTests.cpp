@@ -1,4 +1,5 @@
 #include "ControlFlow/RequestSerializer.hpp"
+#include "PipelineSpecialization.hpp"
 
 #include <algorithm>
 #include <array>
@@ -921,7 +922,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u, ShaderRecompiler::BindlessGraphicsFieldsRequestVersion + 1u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1396,15 +1397,20 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{69u, 3u}}) {
-        auto invalid = first;
-        invalid[4] = version;
-        invalid[ditherByte] = dither;
+    request.target.bindlessImages = true;
+    request.context.pixel->ditheredAlphaSamples = 1u;
+    request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::E701;
+    const auto bindless = DecodeBase64(serializer.Serialize(request));
+    const auto replay = serializer.Deserialize(EncodeBase64(bindless));
+    Require(bindless[4] == ShaderRecompiler::BindlessImagesRequestVersion && replay.request.target.bindlessImages && replay.runtimeGraphicsFields == ShaderRecompiler::RuntimeGraphicsFieldsOff);
+    Require(bindless.at(ditherByte) == 3u && replay.request.context.pixel->singleSampleDither == ShaderRecompiler::SingleSampleDither::E701);
+    for (auto invalid : {first, bindless}) {
+        invalid[ditherByte] = 5u;
         bool rejected = false;
         try {
             static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
-        } catch (const std::runtime_error&) {
-            rejected = true;
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: invalid alpha-to-coverage dither value";
         }
         Require(rejected);
     }
@@ -1442,8 +1448,126 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyDescriptorLimits() {
+    using namespace ShaderRecompiler;
+    const RequestSerializer serializer;
+    RecompileRequest request{};
+    constexpr std::uint64_t missingPlaceholders = 0x00f0e0d0c0b0a090ull;
+    constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+    const DescriptorTargetLimits limits{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, missingPlaceholders};
+    request.target.windowSelects = true;
+    request.target.meshInlineFunctions = true;
+    request.context.convertedSamples = true;
+    const auto plain = serializer.Serialize(request);
+    Require(serializer.Version(plain) == ReplayOptionsRequestVersion);
+    Require(!serializer.Deserialize(plain).request.target.descriptorLimits.has_value());
+    request.target.descriptorLimits = limits;
+    const auto encoded = serializer.Serialize(request);
+    const bool writesLimits = PipelineSpecialization::RuntimeDescriptorFields(true);
+    Require(serializer.Version(encoded) == (writesLimits ? DescriptorLimitsRequestVersion : ReplayOptionsRequestVersion));
+    const auto roundTrip = serializer.Deserialize(encoded);
+    Require(roundTrip.request.target.descriptorLimits == (writesLimits ? request.target.descriptorLimits : std::nullopt));
+    Require(roundTrip.request.target.windowSelects && roundTrip.request.target.meshInlineFunctions && roundTrip.request.context.convertedSamples);
+
+    auto legacy = Version65Bytes(DecodeBase64(plain));
+    legacy[4] = 66u;
+    std::vector<std::uint8_t> limitTail;
+    for (std::uint32_t value = 1u; value <= 24u; ++value) {
+        for (std::uint32_t byte = 0u; byte < 4u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(value >> (8u * byte)));
+    }
+    for (std::uint32_t byte = 0u; byte < 8u; ++byte) limitTail.push_back(static_cast<std::uint8_t>(missingPlaceholders >> (8u * byte)));
+    legacy.insert(legacy.end(), limitTail.begin(), limitTail.end());
+    const auto replay = serializer.Deserialize(EncodeBase64(legacy));
+    Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
+    Require(replay.request.target.windowSelects && !replay.request.target.meshInlineFunctions && !replay.request.context.convertedSamples);
+
+    auto splitless = DecodeBase64(plain);
+    splitless.pop_back();
+    splitless[4] = 70u;
+    splitless.insert(splitless.end(), limitTail.begin(), limitTail.end());
+    const auto old = serializer.Deserialize(EncodeBase64(splitless));
+    Require(old.request.target.descriptorLimits == request.target.descriptorLimits && !old.request.target.bindlessImages);
+    Require(old.request.target.windowSelects && old.request.target.meshInlineFunctions && old.request.context.convertedSamples);
+
+    auto bytes = DecodeBase64(plain);
+    bytes[4] = DescriptorLimitsRequestVersion;
+    bytes.insert(bytes.end(), limitTail.begin(), limitTail.end());
+    for (std::size_t missing = 1u; missing <= limitBytes; missing += 4u) {
+        auto truncated = bytes;
+        truncated.resize(truncated.size() - missing);
+        bool rejected = false;
+        try {
+            static_cast<void>(serializer.Deserialize(EncodeBase64(truncated)));
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: truncated data";
+        }
+        Require(rejected);
+    }
+}
+
+void VerifyBindlessTarget() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.target.bindlessImages = true;
+    request.target.waveLdsMemoryBarriers = true;
+    for (const bool withLimits : {false, true}) {
+        if (withLimits) request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{.heapSampledImages = 1024u};
+        const auto encoded = serializer.Serialize(request);
+        Require(serializer.Version(encoded) == ShaderRecompiler::BindlessImagesRequestVersion);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.target.bindlessImages && replay.request.target.waveLdsMemoryBarriers);
+        const auto wantedLimits = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ? request.target.descriptorLimits : std::nullopt;
+        Require(replay.request.target.descriptorLimits == wantedLimits);
+        Require(serializer.Serialize(replay.request) == encoded);
+        auto splitless = DecodeBase64(encoded);
+        const auto limitBytes = wantedLimits ? 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t) : 0u;
+        splitless.erase(splitless.end() - static_cast<std::ptrdiff_t>(limitBytes + 2u));
+        splitless[4] = 71u;
+        const auto old = serializer.Deserialize(EncodeBase64(splitless));
+        Require(old.request.target.bindlessImages && old.request.target.waveLdsMemoryBarriers && !old.request.target.splitWaveGroups);
+        Require(old.request.target.descriptorLimits == wantedLimits);
+    }
+    request.graphics.emplace();
+    request.graphics->specializedImageSelectors = true;
+    request.graphics->emulateBarycentrics = true;
+    for (const bool bindless : {true, false}) {
+        request.target.bindlessImages = bindless;
+        const auto encoded = serializer.Serialize(request);
+        Require(serializer.Version(encoded) == (bindless ? ShaderRecompiler::BindlessGraphicsFieldsRequestVersion : ShaderRecompiler::GraphicsFieldsRequestVersion));
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.target.bindlessImages == bindless && replay.request.target.waveLdsMemoryBarriers);
+        Require(replay.request.graphics->specializedImageSelectors && replay.request.graphics->emulateBarycentrics);
+        Require(replay.request.target.descriptorLimits == request.target.descriptorLimits);
+        if (!bindless) continue;
+
+        auto splitless = DecodeBase64(encoded);
+        constexpr std::size_t limitBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+        constexpr std::size_t trailingBytes = 1u + limitBytes + sizeof(std::uint32_t) + 3u;
+        splitless.erase(splitless.end() - static_cast<std::ptrdiff_t>(trailingBytes + 1u));
+        splitless[4] = 73u;
+        const auto old = serializer.Deserialize(EncodeBase64(splitless));
+        Require(old.request.target.bindlessImages && old.request.target.waveLdsMemoryBarriers && !old.request.target.splitWaveGroups);
+        Require(old.request.graphics->specializedImageSelectors && old.request.graphics->emulateBarycentrics);
+        Require(old.request.target.descriptorLimits == request.target.descriptorLimits);
+    }
+    ShaderRecompiler::RecompileRequest mesh{};
+    mesh.shader.stage = ShaderRecompiler::ShaderStage::Mesh;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    mesh.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{.heapSampledImages = 1024u};
+    for (const bool bindless : {false, true}) {
+        mesh.target.bindlessImages = bindless;
+        const auto encoded = serializer.Serialize(mesh);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.target.bindlessImages == bindless && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+}
+
 int main() {
+    VerifyBindlessTarget();
     VerifySplitState();
+    VerifyDescriptorLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
