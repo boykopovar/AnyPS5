@@ -1090,6 +1090,15 @@ struct ResourcePlanInterval {
     std::uint64_t evictions = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
 void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is
