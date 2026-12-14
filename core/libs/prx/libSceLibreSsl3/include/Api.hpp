@@ -238,6 +238,7 @@ extern "C" {
 
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer);
 void APS5_VABI ASN1_OBJECT_free_nid_postfix(Asn1Object_nid_no_patch* object);
+unsigned char* APS5_VABI ASN1_STRING_data_nid_disambig1_nid_postfix(const Asn1String* string);
 const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1String* string);
 int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string);
 int APS5_VABI ASN1_STRING_type_nid_disambig1_nid_postfix(const Asn1String* string);
