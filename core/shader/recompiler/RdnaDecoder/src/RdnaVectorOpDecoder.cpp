@@ -2000,6 +2000,10 @@ void applyNativeVop3F16PackModifiers(RdnaInstruction& instruction, std::uint32_t
     instruction.source1.negate = (neg & 0x2u) != 0u;
     instruction.source0.absolute = (abs & 0x1u) != 0u;
     instruction.source1.absolute = (abs & 0x2u) != 0u;
+    if ((opSel & 0x8u) != 0u) {
+        instruction.destination.sdwaSel = 5u;
+        instruction.destination.sdwaDstUnused = 0u;
+    }
 }
 
 bool supportsNativeVop3SourceModifiers(RdnaOpcode opcode) {
@@ -2117,7 +2121,7 @@ bool isF64ToIntegerConversion(RdnaOpcode opcode) {
 }
 
 bool supportsNativeVop3Clamp(RdnaOpcode opcode) {
-    if (isNativeVop3F16TernaryOpcode(opcode)) {
+    if (isNativeVop3F16TernaryOpcode(opcode) || opcode == RdnaOpcode::VPackB32F16) {
         return true;
     }
     return supportsNativeVop3ResultModifiers(opcode) || usesInexactClampControl(opcode) || isF64ToIntegerConversion(opcode) ||
@@ -2236,7 +2240,7 @@ void checkNativeVop3Modifiers(RdnaOpcode opcode, bool permlane, bool carryInOut,
         return;
     }
     if (isNativeVop3F16PackOpcode(opcode)) {
-        if ((abs & ~0x3u) != 0u || (opSel & ~0x3u) != 0u || clamp != 0u || omod != 0u || (neg & ~0x3u) != 0u) {
+        if ((abs & ~0x3u) != 0u || (opSel & ~0xbu) != 0u || (clamp != 0u && opcode != RdnaOpcode::VPackB32F16) || omod != 0u || (neg & ~0x3u) != 0u) {
             throw std::invalid_argument("VOP3 source modifiers are not implemented");
         }
         return;
