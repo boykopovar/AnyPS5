@@ -2235,7 +2235,13 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
     static std::atomic<std::uint64_t> clamped{0};
     const auto count = clamped.fetch_add(1) + 1;
     if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] array view 0x%llx (%ux%u format %u, slices %u..%u, %llu MiB) starts in no registered guest allocation; read as its first slice; %llu such views\n", static_cast<unsigned long long>(resource.baseAddress), resource.width, resource.height, resource.format, resource.baseArray, resource.depthOrLastArray, static_cast<unsigned long long>(guestBytes >> 20u), static_cast<unsigned long long>(count));
-    return slice;
+    if (slice.dccAddress == 0 || slice.mipCount != 1u || slice.baseArray == 0u) return slice;
+    auto window = ViewedArrayWindow(slice, true);
+    const auto layerBytes = DescribeSurface(slice).layerBytes;
+    if (window.baseArray != 0u || window.baseAddress != slice.baseAddress + static_cast<std::uint64_t>(slice.baseArray) * layerBytes) return slice;
+    const auto layerKeys = slice.dccPipeAligned ? DccKeyCount(slice.tileMode, BytesPerElement(slice.format), slice.width, slice.height, layerBytes) : DccKeyBytes(layerBytes);
+    window.dccAddress = slice.dccAddress + static_cast<std::uint64_t>(slice.baseArray) * layerKeys;
+    return window;
 }
 
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType) {
