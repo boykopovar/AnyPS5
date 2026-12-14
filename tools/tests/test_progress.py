@@ -1107,7 +1107,7 @@ class ProgressTests(unittest.TestCase):
             empty.mkdir()
             half = Path(directory) / "half tree"
             (half / "core" / "libs" / "prx").mkdir(parents=True)
-            for name, path in (("missing", Path(directory) / "missing tree"), ("empty", empty), ("no opcodes", half)):
+            for name, path in (("missing", Path(directory) / "missing tree"), ("empty", empty)):
                 with self.subTest(name):
                     stderr = io.StringIO()
                     with patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
@@ -1115,6 +1115,43 @@ class ProgressTests(unittest.TestCase):
                     self.assertEqual(raised.exception.code, 2)
                     self.assertIn("is not a source tree", stderr.getvalue())
                     self.assertIn(str(path), stderr.getvalue())
+            stderr = io.StringIO()
+            with patch("sys.stderr", stderr), self.assertRaises(SystemExit) as raised:
+                progress.main(["--json", "--require-shader-source", "--root", str(half)])
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("is not a source tree", stderr.getvalue())
+            self.assertIn(str(half), stderr.getvalue())
+
+    def test_library_only_tree_scans_site_and_compare(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "tree"
+            prx = root / "core" / "libs" / "prx" / "libScePad"
+            prx.mkdir(parents=True)
+            (prx / "Pad.cpp").write_text(
+                'int APS5_VABI scePadInit() { return 0; }\n'
+                'APS5_EXPORT("AAAAAAAAAAA", scePadInit);\n',
+                encoding="utf-8",
+            )
+            base_out = Path(directory) / "base"
+            head_out = Path(directory) / "head"
+            with patch("sys.stderr", io.StringIO()):
+                self.assertEqual(progress.main(["--root", str(root), str(base_out)]), 0)
+                (prx / "Pad.cpp").write_text(
+                    'int APS5_VABI scePadInit() { return 0; }\n'
+                    'int APS5_VABI scePadOpen() { return 0; }\n'
+                    'APS5_EXPORT("AAAAAAAAAAA", scePadInit);\n'
+                    'APS5_EXPORT("BBBBBBBBBBB", scePadOpen);\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(progress.main(["--root", str(root), str(head_out)]), 0)
+            payload = json.loads((head_out / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(payload["shaders"]["total"], 0)
+            self.assertIn("unavailable", (head_out / "badge-shaders.svg").read_text(encoding="utf-8"))
+            self.assertIn("Shader sources are not present in this tree.", (head_out / "progress.html").read_text(encoding="utf-8"))
+            stdout = io.StringIO()
+            with patch("sys.stdout", stdout):
+                self.assertEqual(progress.main(["--compare", str(base_out / "progress.json"), str(head_out / "progress.json")]), 0)
+            self.assertIn("scePadOpen", stdout.getvalue())
 
     def test_root_with_an_unreadable_tree_is_not_a_source_tree(self):
         opcodes = progress.OPCODES.relative_to(progress.ROOT)
@@ -1551,6 +1588,19 @@ class ParallelLibraryScanTests(unittest.TestCase):
                 self.assertIn("AddedReady", grown["groups"][0]["done_names"])
                 self.assertEqual(grown["done"], first["done"])
             self.assertFalse((Path(directory) / ".cache").exists())
+
+
+class SourceBranchTests(unittest.TestCase):
+    def test_summary_uses_github_ref_and_progress_branch(self):
+        libraries = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "libShared", "shared_sources": "libExample"}]}
+        shaders = {"done": 1, "todo": 1, "total": 2, "percent": 50, "groups": [{"name": "SOP2", "done": 1, "todo": 1}], "extra": []}
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "GITHUB_REF_NAME": "AnyKyty"}, clear=False):
+            html_out = progress.summary(libraries, shaders)
+        self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/tools/progress.py", html_out)
+        self.assertIn("https://github.com/simnJS/AnyPS5/blob/AnyKyty/core/libs/prx/libExample", html_out)
+        self.assertIn("after relevant pushes to <code>AnyKyty</code>", html_out)
+        with patch.dict(os.environ, {"PROGRESS_BRANCH": "refs/heads/custom"}, clear=False):
+            self.assertEqual(progress.source_branch(), "custom")
 
 
 if __name__ == "__main__":
