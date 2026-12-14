@@ -50,6 +50,7 @@ constexpr std::array<std::uint32_t, 3> Indices{0, 1, 2};
 
 std::byte* ColorMemory = nullptr;
 std::byte* Pool = nullptr;
+std::byte* ReadOnlyRecords = nullptr;
 
 alignas(256) constexpr std::array<std::uint32_t, 10> VertexCode{
     0xe0382000, 0x80020005, 0xe0382010, 0x80020405, 0xbf8c3f70,
@@ -105,9 +106,13 @@ struct Case {
     Shape shape;
     Path path;
     Producer producer;
+    bool primeSettled = false;
+    bool disjointReadOnly = false;
 };
 
 constexpr Case GpuPath{"a draw whose records the GPU reads", Shape::Direct, Path::Gpu, Producer::Writer};
+constexpr Case GpuPathAfterSettled{"a draw previously read as settled stays on the GPU behind a pending address-based producer", Shape::Direct, Path::Gpu, Producer::Writer, true};
+constexpr Case GpuPathDisjointWritingLease{"a draw reading a read-only record buffer stays on the GPU while an unrelated address-based writer is pending", Shape::Direct, Path::Gpu, Producer::Writer, false, true};
 constexpr Case CpuRecords{"an indexed draw with no INDEX_BUFFER_SIZE, its records read by the driver", Shape::Indexed, Path::IndexLimitUnknown, Producer::Writer};
 constexpr Case CpuCount{"an indexed multi-draw with no INDEX_BUFFER_SIZE, its count read by the driver before it decides the draw is not empty", Shape::IndexedCount, Path::IndexLimitUnknown, Producer::Writer};
 constexpr Case CpuRecordsReadOnly{"an indexed draw with no INDEX_BUFFER_SIZE behind a dispatch that only reads through addresses", Shape::Indexed, Path::IndexLimitUnknown, Producer::Reader};
@@ -183,9 +188,10 @@ void ReadRecord(std::vector<std::uint32_t>& words) {
     Dispatch(words, AddressReaderCode.data(), userData);
 }
 
-std::vector<std::uint32_t> Commands(Shape shape, bool produce) {
+std::vector<std::uint32_t> Commands(Shape shape, bool produce, bool disjointReadOnly = false) {
     std::vector<std::uint32_t> words;
-    if (produce && shape == Shape::IndexedCount) Produce(words, CountOffset, {1u, 0u, 0u});
+    if (produce && disjointReadOnly) Produce(words, SinkOffset, {static_cast<std::uint32_t>(Indices.size()), 1u, 0u});
+    else if (produce && shape == Shape::IndexedCount) Produce(words, CountOffset, {1u, 0u, 0u});
     else if (produce) Produce(words, RecordOffset, {static_cast<std::uint32_t>(Indices.size()), 1u, 0u});
     const auto colorAddress = reinterpret_cast<std::uintptr_t>(ColorMemory);
     const auto vertexAddress = reinterpret_cast<std::uintptr_t>(VertexCode.data());
@@ -214,10 +220,12 @@ std::vector<std::uint32_t> Commands(Shape shape, bool produce) {
     const auto vertices = PoolAt(VertexOffset);
     const std::array<std::uint32_t, 4> descriptor{Low(vertices), (High(vertices) & 0xffffu) | (static_cast<std::uint32_t>(sizeof(Vertex)) << 16u), static_cast<std::uint32_t>(Vertices.size()), 0x01016facu};
     for (std::uint32_t i = 0; i < descriptor.size(); ++i) SetRegister(words, SetShReg, 0x08c + i, descriptor[i]);
-    words.insert(words.end(), {0xc0021100u, 1u, Low(PoolAt(0)), High(PoolAt(0))});
+    const auto indirectBase = disjointReadOnly ? reinterpret_cast<std::uintptr_t>(ReadOnlyRecords) : PoolAt(0);
+    const auto indirectOffset = disjointReadOnly ? 0u : static_cast<std::uint32_t>(RecordOffset);
+    words.insert(words.end(), {0xc0021100u, 1u, Low(indirectBase), High(indirectBase)});
     SetRegister(words, SetUconfigReg, 0x24a, 0u);
     if (shape == Shape::Direct) {
-        words.insert(words.end(), {0xc0032400u, static_cast<std::uint32_t>(RecordOffset), 0u, 0u, 2u});
+        words.insert(words.end(), {0xc0032400u, indirectOffset, 0u, 0u, 2u});
         return words;
     }
     words.insert(words.end(), {0xc0012600u, Low(PoolAt(0)), High(PoolAt(0))});
@@ -245,6 +253,11 @@ void ResetPool(bool record) {
         const std::array<std::uint32_t, 5> words{static_cast<std::uint32_t>(Indices.size()), 1u, 0u, 0u, 0u};
         std::memcpy(Pool + RecordOffset, words.data(), sizeof(words));
     }
+    if (ReadOnlyRecords != nullptr) {
+        std::memset(ReadOnlyRecords, 0, Block);
+        const std::array<std::uint32_t, 5> words{static_cast<std::uint32_t>(Indices.size()), 1u, 0u, 0u, 0u};
+        std::memcpy(ReadOnlyRecords, words.data(), sizeof(words));
+    }
 }
 
 std::size_t WrittenPixels() {
@@ -262,7 +275,7 @@ std::size_t WrittenPixels() {
 void Submit(const Case& test, Shape shape, bool produce) {
     std::vector<std::uint32_t> words;
     if (produce && test.producer == Producer::Reader) ReadRecord(words);
-    const auto commands = Commands(shape, produce && test.producer == Producer::Writer);
+    const auto commands = Commands(shape, produce && test.producer == Producer::Writer, test.disjointReadOnly);
     words.insert(words.end(), commands.begin(), commands.end());
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, std::string(test.name) + ": the submission failed");
@@ -278,8 +291,20 @@ void PrimeCpuPath(const Case& test) {
     Require(taken == 1 && WrittenPixels() == Width * Height, std::string(test.name) + ": the indexed draw that marks its vertex program as read by the driver did not draw through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path");
 }
 
+void PrimeSettledPath(const Case& test) {
+    ResetPool(true);
+    std::memset(ColorMemory, 0, ColorBytes);
+    const auto paths = AgcDriver::Graphics::IndirectDrawCounts();
+    Submit(test, Shape::Direct, false);
+    const auto pathsAfter = AgcDriver::Graphics::IndirectDrawCounts();
+    const auto settled = pathsAfter[static_cast<std::size_t>(Path::Settled)] - paths[static_cast<std::size_t>(Path::Settled)];
+    const auto notImported = pathsAfter[static_cast<std::size_t>(Path::NotImported)] - paths[static_cast<std::size_t>(Path::NotImported)];
+    Require((settled == 1 || notImported == 1) && WrittenPixels() == Width * Height, std::string(test.name) + ": the settled priming draw did not read its records on the CPU");
+}
+
 std::string Run(const Case& test) {
     if (test.shape == Shape::IndexedCount) PrimeCpuPath(test);
+    if (test.primeSettled) PrimeSettledPath(test);
     const bool reader = test.producer == Producer::Reader;
     ResetPool(test.shape == Shape::IndexedCount || reader);
     std::memset(ColorMemory, 0, ColorBytes);
@@ -302,7 +327,7 @@ std::string Run(const Case& test) {
     if (!reader && leasesAfter.writing == leases.writing) return "the address-based store was not counted as a lease that can write, so the draw would not wait for it";
     if (reader && PoolWord(SinkOffset) != Indices.size()) return "the address-based read stored " + std::to_string(PoolWord(SinkOffset)) + " in its buffer, expected the record's " + std::to_string(Indices.size()) + " vertices";
     const bool count = test.shape == Shape::IndexedCount;
-    const auto produced = count ? PoolWord(CountOffset) : PoolWord(RecordOffset);
+    const auto produced = test.disjointReadOnly ? PoolWord(SinkOffset) : count ? PoolWord(CountOffset) : PoolWord(RecordOffset);
     const std::uint32_t expected = count ? 1u : static_cast<std::uint32_t>(Indices.size());
     if (produced != expected) return "the producer's address-based store left " + std::to_string(produced) + " in the " + (count ? "count" : "record") + ", expected " + std::to_string(expected);
     if (written != Width * Height) return "the draw wrote " + std::to_string(written) + " of " + std::to_string(Width * Height) + " pixels (" + std::to_string(skipped) + " skipped as empty, " + std::to_string(taken) + " through the " + AgcDriver::Graphics::IndirectDrawPathName(test.path) + " path), expected the triangle its producer's " + (count ? "count" : "record") + " names";
@@ -327,11 +352,13 @@ int main(int argc, char** argv) {
         }
         ColorMemory = AllocateWatched(2 * Block);
         Pool = AllocateWatched(PoolBytes);
+        ReadOnlyRecords = AllocateWatched(Block);
         GuestAllocations::Mutation().Add(Pool, PoolBytes, true, true, true);
+        GuestAllocations::Mutation().Add(ReadOnlyRecords, Block, true, false, true);
         Register(VertexShader, VertexCode.data(), sizeof(VertexCode), 2);
         Register(PixelShader, PixelCode.data(), sizeof(PixelCode), 1);
         for (std::size_t i = 0; i < Vertices.size(); ++i) Vertices[i] = {{PositionX[i], PositionY[i], 0.5f, 1.0f}, {-1.0f, -1.0f, -1.0f, 0.0f}};
-        const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, CpuRecords, CpuCount, CpuRecordsReadOnly};
+        const std::vector<Case> cases = disabled ? std::vector<Case>{DisabledRecords} : std::vector<Case>{GpuPath, GpuPathAfterSettled, GpuPathDisjointWritingLease, CpuRecords, CpuCount, CpuRecordsReadOnly};
         std::size_t failed = 0;
         for (const auto& test : cases) {
             const auto failure = Run(test);
