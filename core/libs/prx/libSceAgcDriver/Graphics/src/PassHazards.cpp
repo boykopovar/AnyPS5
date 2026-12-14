@@ -26,6 +26,28 @@ bool GuestRangeSet::Overlaps(std::uint64_t begin, std::uint64_t end) const {
     return it != ranges.end() && it->first < end;
 }
 
+void DispatchRunAccess::Add(std::span<const Access> accesses) {
+    for (const auto& access : accesses) {
+        auto& kind = kinds[kindOf(access)];
+        ((access[2] & Written) != 0 ? kind.writes : kind.reads).Insert(access[0], access[1]);
+    }
+}
+
+bool DispatchRunAccess::Conflicts(std::span<const Access> accesses) const {
+    return std::any_of(accesses.begin(), accesses.end(), [&](const Access& access) {
+        const auto& kind = kinds[kindOf(access)];
+        if (kind.writes.Overlaps(access[0], access[1])) return true;
+        return (access[2] & Written) != 0 && kind.reads.Overlaps(access[0], access[1]);
+    });
+}
+
+void DispatchRunAccess::Clear() {
+    for (auto& kind : kinds) {
+        kind.reads.Clear();
+        kind.writes.Clear();
+    }
+}
+
 bool PassHazards::overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const {
     if (set.Empty()) return false;
     return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) { return set.Overlaps(range.first, range.second); });
