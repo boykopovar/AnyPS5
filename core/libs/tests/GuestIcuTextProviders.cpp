@@ -118,7 +118,20 @@ void ChunkEnd() {
     Require(utext_getNativeIndex_nid_postfix(emptyText) == 0, "empty UnicodeString index");
     Require(utext_equals_nid_postfix(emptyText, emptyText), "empty UnicodeString equals itself");
     Require(utext_next32_nid_postfix(emptyText) == -1, "empty UnicodeString has no code point");
+    Require(utext_next32From_nid_postfix(emptyText, -1) == -1, "empty UnicodeString next from before the start");
+    Require(emptyText->chunkOffset == 0, "empty UnicodeString pins a negative index");
+    Require(utext_previous32From_nid_postfix(emptyText, 1) == -1, "empty UnicodeString previous from past the end");
+    Require(emptyText->chunkOffset == 0, "empty UnicodeString pins an index past the end");
+    utext_setNativeIndex_nid_postfix(emptyText, 5);
+    Require(utext_previous32_nid_postfix(emptyText) == -1, "empty UnicodeString previous after a pinned index");
     Require(utext_close(emptyText) == nullptr, "close empty UnicodeString");
+
+    const GuestString nullAlias = AliasString(nullptr, 0);
+    UText* nullAliasText = utext_openConstUnicodeString_nid_postfix(nullptr, &nullAlias, &status);
+    Require(status == Success && nullAliasText->chunkContents == nullptr, "empty alias without an array");
+    Require(utext_next32From_nid_postfix(nullAliasText, -1) == -1, "empty alias next from before the start");
+    Require(utext_previous32From_nid_postfix(nullAliasText, 3) == -1, "empty alias previous from past the end");
+    Require(utext_close(nullAliasText) == nullptr, "close empty alias");
 
     const GuestString string = StackString(units, 2);
     UText* unicode = utext_openConstUnicodeString_nid_postfix(nullptr, &string, &status);

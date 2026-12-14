@@ -4,6 +4,7 @@
 // The upstream file's notice, verbatim:
 //   © 2016 and later: Unicode, Inc. and others.
 //   License & terms of use: http://www.unicode.org/copyright.html
+//
 //   Copyright (C) 2005-2016, International Business Machines
 //   Corporation and others.  All Rights Reserved.
 
@@ -66,9 +67,12 @@ std::int32_t Char32Start(const void* string, std::int32_t offset) {
     return offset;
 }
 
-std::int32_t PinIndex(std::int64_t index, std::int32_t limit) {
-    if (index < 0) return 0;
-    if (index > limit) return limit;
+std::int32_t PinIndex(std::int64_t& index, std::int64_t limit) {
+    if (index < 0) {
+        index = 0;
+    } else if (index > limit) {
+        index = limit;
+    }
     return static_cast<std::int32_t>(index);
 }
 
