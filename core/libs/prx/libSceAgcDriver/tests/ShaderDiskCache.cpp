@@ -511,6 +511,30 @@ void verifyResultRoundTrip() {
     require(!ShaderDiskCache::DecodeResult(bytes, decoded), "an incompatible runtime ABI result decodes");
 }
 
+void verifyElementFlagStorage() {
+    RecompileResult result;
+    auto& flags = result.bindings.emplace_back().bufferWritten;
+    const auto base = MetadataBytes(result);
+    flags.resize(64, true);
+    require(MetadataBytes(result) == base, "inline flags added a heap charge");
+    flags.reserve(4096);
+    const auto reserved = MetadataBytes(result);
+    require(reserved >= base + (4096u - 64u) / 8u, "reserved flag storage was not charged");
+    flags.push_back(true);
+    require(MetadataBytes(result) == reserved, "setting the first spilled flag changed the reserved charge");
+    flags.clear();
+    require(MetadataBytes(result) == reserved, "cleared flags lost the charge for their retained storage");
+    flags.resize(193);
+    for (const auto i : {0u, 63u, 64u, 127u, 128u, 192u}) flags[i] = true;
+    std::vector<std::size_t> set;
+    flags.ForEachSet([&](std::size_t i) { set.push_back(i); });
+    require(set == std::vector<std::size_t>{0, 63, 64, 127, 128, 192}, "wrong set bits across flag words");
+    const auto copy = flags;
+    flags.resize(64);
+    flags.resize(193);
+    require(flags[63] && !flags[64] && !flags[192] && copy[64] && copy[192], "shrinking and regrowing spilled flags kept stale bits or changed the copy");
+}
+
 void verifyElementFlags() {
     ElementFlags flags;
     flags.reserve(256);
@@ -3363,6 +3387,7 @@ int main(int argc, char** argv) {
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
         clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+        verifyElementFlagStorage();
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
