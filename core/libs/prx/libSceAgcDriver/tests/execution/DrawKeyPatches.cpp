@@ -74,6 +74,12 @@ void DriverTestAccess::CheckDrawKeyPatches() {
     const auto fresh = Driver::patchDataWords(flat, {19u});
     Require(fresh->bindings[3].guestDescriptor[0] == 19u, "draw key: the flat word was not patched");
     check(*fresh, movable, "draw key: lost or stale key after a flat data patch");
+    flat.shaderDataPatches = {{0u, 13u}};
+    const std::vector<std::uint32_t> words{19u};
+    Driver::applyShaderDataPatches(flat, &words);
+    Require(flat.compiled->bindings[3].guestDescriptor[0] == 19u && flat.compiled->bindings[2].guestDescriptor[0] == 13u,
+            "draw key: a combined patch lost shader or flat words");
+    check(*flat.compiled, movable, "draw key: lost or stale key after a combined patch");
     const auto moved = [&](std::vector<std::array<std::uint32_t, 3>> patches, bool same, std::uint32_t slot = 0u) {
         DispatchVariant variant;
         variant.compiled = source;

@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "Optimization/SrtWalker.hpp"
@@ -83,7 +84,9 @@ void Driver::writeDataWords(ShaderRecompiler::RecompileResult& result, const Dis
 std::shared_ptr<const ShaderRecompiler::RecompileResult> Driver::patchDataWords(const DispatchVariant& variant, const std::vector<std::uint32_t>& words) {
     auto patched = *variant.compiled;
     writeDataWords(patched, variant, words);
-    return Graphics::RecordPatchedGraphicsPipelineStageInput(*variant.compiled, std::move(patched));
+    auto recorded = Graphics::RecordPatchedGraphicsPipelineStageInput(*variant.compiled, std::move(patched));
+    if (recorded->bindings[variant.flatBinding].role == ShaderRecompiler::DescriptorRole::FlattenedSrt) Graphics::ShaderResources::ShareDrawKeyForDataPatch(*variant.compiled, *recorded);
+    return recorded;
 }
 
 bool Driver::syncPendingRuns(std::uint64_t program, std::uint32_t queue, const ShaderRecompiler::RecompileResult& compiled, std::span<const ShaderRecompiler::MemoryRegion> regions, std::uint64_t& synced, PendingView& pending, std::optional<SampledReadScope>& sampling, std::span<const VouchedRegions> skipped, const PreparedShaderState::UserDataLink* linking) {

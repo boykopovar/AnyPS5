@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
@@ -1456,6 +1457,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 if (programResults[i] == nullptr) continue;
                 resultIndex[i] = results.size();
                 results.push_back(*programResults[i]);
+                Graphics::ShaderResources::ShareDrawKeyForDataPatch(*programResults[i], results.back());
                 for (auto& stage : stages) {
                     if (stage.program == programResults[i]) stage.program = &results[resultIndex[i]];
                 }
