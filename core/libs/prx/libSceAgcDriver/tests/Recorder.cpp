@@ -19587,7 +19587,9 @@ std::filesystem::path pipelineCacheFileIn(const std::filesystem::path& directory
     Require(cache != files.end(), "the shader cache directory is missing the pipeline cache file");
     auto lock = *cache;
     lock += ".lock";
-    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock; }),
+    auto marker = *cache;
+    marker += ".seeded";
+    Require(std::ranges::all_of(files, [&](const auto& file) { return file == *cache || file == lock || file == marker; }),
         "the shader cache directory contains unexpected files alongside the pipeline cache");
     return *cache;
 }
@@ -19813,6 +19815,50 @@ int pipelineCacheFileTests(const Device& device) {
     {
         PipelineCache reloaded(context, properties);
         Require(holds(reloaded.Handle(), 0) && holds(reloaded.Handle(), 1), "an unseeded cache dropped pipelines from the cache file when it saved");
+    }
+    {
+        char version[17];
+        std::snprintf(version, sizeof(version), "%016llx", static_cast<unsigned long long>(ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion));
+        const auto setSeeding = [](const char* value) {
+#ifdef _WIN32
+            _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value);
+#else
+            if (*value != '\0') setenv("APS5_NO_PIPELINE_CACHE_SEED", value, 1);
+            else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+        };
+        const char* inherited = std::getenv("APS5_NO_PIPELINE_CACHE_SEED");
+        struct RestoreSeeding {
+            std::optional<std::string> value;
+            ~RestoreSeeding() {
+#ifdef _WIN32
+                _putenv_s("APS5_NO_PIPELINE_CACHE_SEED", value.has_value() ? value->c_str() : "");
+#else
+                if (value.has_value()) setenv("APS5_NO_PIPELINE_CACHE_SEED", value->c_str(), 1);
+                else unsetenv("APS5_NO_PIPELINE_CACHE_SEED");
+#endif
+            }
+        } restoreSeeding{inherited != nullptr ? std::optional<std::string>(inherited) : std::nullopt};
+        setSeeding("");
+        std::filesystem::remove_all(directory);
+        {
+            PipelineCache writer(context, properties);
+            build(writer.Handle(), 0);
+            build(writer.Handle(), 1);
+        }
+        std::filesystem::rename(directory / version, directory / "0000000000000001");
+        {
+            PipelineCache seeded(context, properties);
+            Require(holds(seeded.Handle(), 0) && holds(seeded.Handle(), 1), "a new shader cache version did not inherit the pipelines of the newest older one");
+        }
+        std::filesystem::remove_all(directory / version);
+        setSeeding("1");
+        {
+            PipelineCache optedOut(context, properties);
+            Require(!holds(optedOut.Handle(), 0), "the opt-out switch did not stop a new shader cache version from inheriting pipelines");
+        }
+        setSeeding("");
+        std::filesystem::remove_all(directory);
     }
     std::filesystem::remove_all(directory);
     {
