@@ -2,7 +2,7 @@
 
 ## change `_Genld`, `_Gentime`
 
-- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fwprep`, `_Genld`, `_Getcloc`, `_Getctyptab`, `_Getdst`, `_Getfld`, `_Getfloat`, `_Getgloballocale`
+- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fwprep` now switches a writable stream to write mode and answers 0, answers -1 for a closed one, and calls `GuestFault_nid_no_patch` for a null stream, mirroring `_Fgpos` and `_Fspos`, with the console answer unmeasured; `_Genld` still throws, and so do the names after it: `_Genld`, `_Getcloc`, `_Getctyptab`, `_Getdst`, `_Getfld`, `_Getfloat`, `_Getgloballocale`
 
 ## add Functional
 

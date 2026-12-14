@@ -2,7 +2,7 @@
 
 ## change [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fgpos`
 
-- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fofind`, `_Fofree`, `_Fopen`, `_Foprep`, `_Frprep`
+- [Additional imported names](../../../core/libs/prx/libSceLibcInternal/Export.cpp) (libSceLibcInternal) - `_Fofind`, `_Fofree`, `_Fopen`, `_Foprep`, `_Frprep`; `_Frprep` now switches a readable stream to read mode through the port's `FileStream` and answers 0, answers -1 for a closed one, and calls `GuestFault_nid_no_patch` for a null stream as `_Fgpos` does, with the console answer unmeasured; the other names still throw
 
 ## add Functional
 
