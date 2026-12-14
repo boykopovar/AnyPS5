@@ -77,13 +77,23 @@ void CheckMeasuredMonitorAnswers() {
         }
         return false;
     };
-    std::uint8_t buffer[16]{};
+    auto untouched = [](const std::uint8_t (&bytes)[16]) {
+        for (std::uint8_t byte : bytes) {
+            if (byte != 0xA5) return false;
+        }
+        return true;
+    };
+    std::uint8_t buffer[16];
+    for (std::uint8_t& byte : buffer) byte = 0xA5;
     Require(sceAvSettingNotifyResponseForSocialScreen(nullptr) == static_cast<int>(0x802A00FFu), "SocialScreen answers 0x802A00FF for null");
     Require(sceAvSettingNotifyResponseForSocialScreen(buffer) == Error0002, "SocialScreen answers 0x802A0002 for a buffer");
+    for (std::uint8_t& byte : buffer) byte = 0xA5;
     Require(faults([] { sceAvSettingIsVrSupportedByHdmiMonitorInfo2(nullptr); }), "VrSupported faults for null");
     Require(sceAvSettingIsVrSupportedByHdmiMonitorInfo2(buffer) == NotInitialized, "VrSupported answers 0x802A001A for a buffer");
+    Require(untouched(buffer), "VrSupported writes nothing to the buffer");
     Require(faults([] { sceAvSettingNotifyUmdEvent(nullptr); }), "UmdEvent faults for null");
     Require(sceAvSettingNotifyUmdEvent(buffer) == static_cast<int>(0x8a4a3635u), "UmdEvent answers 0x8a4a3635 for a buffer");
+    Require(untouched(buffer), "UmdEvent writes nothing to the buffer");
 }
 
 } // namespace
