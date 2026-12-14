@@ -77,6 +77,108 @@ class IsProductLibraryTests(unittest.TestCase):
                 build_mingw_host_only_tests.is_product_library(self.target("core/libs/prx/libX", sources), self.ROOT)
 
 
+class TargetReachedSourcesTests(unittest.TestCase):
+    ROOT = Path("root")
+
+    def target(self, identifier="t", kind="EXECUTABLE", source_dir="core/libs/tests/x",
+               sources=(), dependencies=(), fragments=(), artifacts=()):
+        return {"id": identifier, "name": identifier, "type": kind, "paths": {"source": source_dir},
+                "sources": list(sources), "dependencies": [{"id": dependency} for dependency in dependencies],
+                "artifacts": [{"path": artifact} for artifact in artifacts],
+                "link": {"commandFragments": [{"fragment": fragment} for fragment in fragments]}}
+
+    def test_collects_original_sources_and_skips_generated_ones(self):
+        target = self.target(sources=[{"path": "core/libs/tests/a.cpp"}, {"path": "build/g.cpp", "isGenerated": True}])
+        self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, self.ROOT),
+                         {"core/libs/tests/a.cpp"})
+
+    def test_skips_a_source_outside_the_root(self):
+        target = self.target(sources=[{"path": "/elsewhere/a.cpp"}])
+        self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, self.ROOT), set())
+
+    def test_walks_object_library_dependencies(self):
+        object_library = self.target("obj", kind="OBJECT_LIBRARY", source_dir="core/libs/prx/libX",
+                                     sources=[{"path": "core/libs/prx/libX/a.cpp"}])
+        target = self.target(sources=[{"path": "core/libs/tests/t.cpp"}], dependencies=["obj"])
+        self.assertEqual(
+            build_mingw_host_only_tests.target_reached_sources(target, {"t": target, "obj": object_library}, self.ROOT),
+            {"core/libs/tests/t.cpp", "core/libs/prx/libX/a.cpp"})
+
+    def test_prunes_a_product_shared_library_unless_asked_for_it(self):
+        shared = self.target("shared", kind="SHARED_LIBRARY", source_dir="core/libs/prx/libX",
+                             sources=[{"path": "core/libs/prx/libX/a.cpp"}])
+        target = self.target(dependencies=["shared"])
+        targets = {"t": target, "shared": shared}
+        self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, targets, self.ROOT), set())
+        self.assertEqual(build_mingw_host_only_tests.target_reached_sources(target, targets, self.ROOT, True),
+                         {"core/libs/prx/libX/a.cpp"})
+
+    def test_does_not_walk_a_dependency_that_is_not_a_library(self):
+        other = self.target("other", source_dir="core/libs/tests/other",
+                            sources=[{"path": "core/libs/tests/other.cpp"}])
+        target = self.target(dependencies=["other"])
+        self.assertEqual(
+            build_mingw_host_only_tests.target_reached_sources(target, {"t": target, "other": other}, self.ROOT),
+            set())
+
+    def test_an_unknown_dependency_is_refused(self):
+        target = self.target(dependencies=["missing"])
+        with self.assertRaisesRegex(ValueError, "unknown dependency target id"):
+            build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, self.ROOT)
+
+    def test_malformed_sources_are_refused(self):
+        for sources in (["a.cpp"], [{"path": ""}]):
+            target = self.target(sources=sources)
+            with self.assertRaisesRegex(ValueError, "invalid target source"):
+                build_mingw_host_only_tests.target_reached_sources(target, {"t": target}, self.ROOT)
+
+
+class LinksProductLibraryTests(unittest.TestCase):
+    ROOT = Path("root")
+
+    def target(self, identifier, kind="EXECUTABLE", source_dir="core/libs/tests/x", sources=(),
+               fragments=(), artifacts=(), name=None):
+        return {"id": identifier, "name": name or identifier, "type": kind, "paths": {"source": source_dir},
+                "sources": list(sources), "dependencies": [],
+                "artifacts": [{"path": artifact} for artifact in artifacts],
+                "link": {"commandFragments": [{"fragment": fragment} for fragment in fragments]}}
+
+    def product(self, identifier="libX", kind="STATIC_LIBRARY"):
+        return self.target(identifier, kind=kind, source_dir="core/libs/prx/libX",
+                           sources=[{"path": "core/libs/prx/libX/a.cpp"}],
+                           artifacts=[f"core/libs/prx/libX/lib{identifier}.a"])
+
+    def test_a_guest_libc_link_is_a_product_link(self):
+        for name, fragment in (("libc", None), ("probe", "out/core/libs/prox/libc.prx")):
+            fragments = () if fragment is None else (fragment,)
+            target = self.target("probe", name=name, fragments=fragments)
+            with self.subTest(name=name):
+                self.assertTrue(build_mingw_host_only_tests.links_product_library(target, {"probe": target}, self.ROOT))
+
+    def test_a_product_library_reached_through_the_link_line_counts(self):
+        product = self.product()
+        target = self.target("probe", fragments=("out/core/libs/prx/libX/liblibX.a",))
+        self.assertTrue(build_mingw_host_only_tests.links_product_library(
+            target, {"probe": target, "libX": product}, self.ROOT))
+
+    def test_a_library_built_only_from_test_sources_is_not_a_product(self):
+        helper = self.target("helper", kind="STATIC_LIBRARY", source_dir="core/libs/tests/helpers",
+                             sources=[{"path": "core/libs/tests/helpers/h.cpp"}],
+                             artifacts=["core/libs/tests/helpers/libhelper.a"])
+        target = self.target("probe", fragments=("out/core/libs/tests/helpers/libhelper.a",))
+        self.assertFalse(build_mingw_host_only_tests.links_product_library(
+            target, {"probe": target, "helper": helper}, self.ROOT))
+
+    def test_an_executable_that_links_a_product_library_is_not_traversed(self):
+        product = self.product()
+        wrapper = self.target("wrapper", fragments=("out/core/libs/prx/libX/liblibX.a",),
+                              artifacts=["out/wrapper.exe"])
+        target = self.target("probe", fragments=("out/wrapper.exe",))
+        self.assertEqual(wrapper["type"], "EXECUTABLE")
+        self.assertFalse(build_mingw_host_only_tests.links_product_library(
+            target, {"probe": target, "wrapper": wrapper, "libX": product}, self.ROOT))
+
+
 class TargetDocumentTests(unittest.TestCase):
     def test_minimal_and_full_targets_are_accepted(self):
         full = {"name": "t", "link": {"commandFragments": [{}]}, "artifacts": [{}], "sources": [{}]}

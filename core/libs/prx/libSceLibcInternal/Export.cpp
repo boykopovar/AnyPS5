@@ -216,12 +216,6 @@ int APS5_VABI sceLibcInternalPending4_140_nid_no_patch() {
 }
 APS5_EXPORT("BuxsERsopss", sceLibcInternalPending4_140_nid_no_patch);
 
-int APS5_VABI sceLibcInternalPending4_150_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-APS5_EXPORT("0OjBJZd9VeM", sceLibcInternalPending4_150_nid_no_patch);
-
 }
 
 namespace {
