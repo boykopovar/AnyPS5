@@ -1070,9 +1070,9 @@ void testRegisterWriteDataDoesNotDrain() {
         return fewest;
     };
     const auto marker = makePacket(0x79, {0x342u, 0xc1011882u, 0x6d617266u}, 4);
-    const auto baseline = bumps({marker, makePacket(0x10, {0u, 0u, 0u})});
+    const auto baseline = bumps({marker, makePacket(0x10, {0u, 0u, 0u, 0u})});
     check(bumps({marker, makePacket(0x37, {0x06010000u, 0xc343u, 0u, 0x00000065u}, 4)}) == baseline, "a tag marker followed by a register WRITE_DATA drained the device");
-    check(bumps({makePacket(0x37, {0x06000000u, 0xc340u, 0u, 1u}, 4), makePacket(0x37, {0x06000000u, 0xc341u, 0u, 2u}, 4)}) == bumps({makePacket(0x10, {0u, 0u, 0u}), makePacket(0x10, {0u, 0u, 0u})}), "register WRITE_DATA packets drained the device");
+    check(bumps({makePacket(0x37, {0x06000000u, 0xc340u, 0u, 1u}, 4), makePacket(0x37, {0x06000000u, 0xc341u, 0u, 2u}, 4)}) == bumps({makePacket(0x10, {0u, 0u, 0u, 0u}), makePacket(0x10, {0u, 0u, 0u, 0u})}), "register WRITE_DATA packets drained the device");
 }
 
 void testUserDataWriters() {
