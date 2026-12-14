@@ -93,6 +93,23 @@ class BaseRefTests(unittest.TestCase):
         for candidate in base_ref.CANDIDATES:
             self.assertIn(candidate, str(caught.exception))
 
+    def test_remote_head_symref_is_preferred_over_main(self):
+        stale = self.commit("first")
+        custom = self.commit("second")
+        self.point("refs/remotes/origin/main", stale)
+        self.point("refs/remotes/origin/AnyKyty", custom)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/AnyKyty")
+        self.assertEqual(base_ref.resolve(self.repo), "refs/remotes/origin/AnyKyty")
+
+    def test_upstream_head_symref_takes_precedence_over_origin_head(self):
+        first = self.commit("first")
+        second = self.commit("second")
+        self.point("refs/remotes/origin/main", first)
+        self.point("refs/remotes/upstream/AnyKyty", second)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.git("symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/AnyKyty")
+        self.assertEqual(base_ref.resolve(self.repo), "refs/remotes/upstream/AnyKyty")
+
 
 class ResolveTests(unittest.TestCase):
     def make_repo(self, directory):
