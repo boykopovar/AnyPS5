@@ -2275,7 +2275,7 @@ std::uint64_t vectorBytes(const std::vector<bool>& values) {
 }
 
 std::uint64_t vectorBytes(const ElementFlags& values) {
-    return values.size() > 64u ? (static_cast<std::uint64_t>(values.size()) + 7u) / 8u : 0u;
+    return values.SpillBytes();
 }
 
 std::uint64_t descriptorBindingBytes(const DescriptorBinding& binding) {
