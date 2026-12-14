@@ -234,6 +234,22 @@ struct GuardedLibraries {
     }
 };
 
+struct FakeFace {
+    FT_DriverRec driver{};
+    FT_FaceRec face{};
+    FT_SizeRec size{};
+
+    FakeFace(FT_Library library, FT_GlyphSlot slot) {
+        driver.root.library = library;
+        face.driver = &driver;
+        face.glyph = slot;
+        face.size = &size;
+        size.metrics.x_ppem = 0x7FFF;
+        size.metrics.y_ppem = 0x7FFF;
+        slot->face = &face;
+    }
+};
+
 struct LargeOutline {
     std::vector<FT_Vector> points;
     std::vector<unsigned char> tags;
@@ -294,6 +310,117 @@ static const std::int32_t Glyph496Xy[] = {
 static const unsigned char Glyph496Tags[] = {1, 1, 1, 1, 1, 1, 1, 1};
 static const unsigned short Glyph496Contours[] = {3, 7};
 static constexpr unsigned Glyph496Flags = 0;
+
+static const std::int32_t Glyph3Xy[] = {
+    28, -89, 23, -53, 36, -56, 46, -56, 59, -56, 75, -47, 80, -39, 84, -33,
+    92, -10, 93, -7, 95, 0, 7, 232, 50, 232, 98, 98, 107, 72, 115, 44,
+    122, 71, 131, 97, 181, 232, 220, 232, 132, -4, 117, -42, 110, -57, 99, -76,
+    72, -94, 53, -94, 42, -94,
+};
+static const unsigned char Glyph3Tags[] = {1, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 0, 1, 0};
+static const unsigned short Glyph3Contours[] = {26};
+static constexpr unsigned Glyph3Flags = 256;
+
+static const std::int32_t Glyph996Xy[] = {
+    181, 142, 44, 226, 32, 214, 23, 198, 19, 181, 122, 119, 31, 61, 23, 42,
+    22, 27, 22, 9, 170, 105, 176, 118, 180, 130,
+};
+static const unsigned char Glyph996Tags[] = {1, 1, 2, 2, 1, 1, 1, 2, 2, 1, 1, 2, 2};
+static const unsigned short Glyph996Contours[] = {12};
+static constexpr unsigned Glyph996Flags = 260;
+
+static const std::int32_t Glyph936Xy[] = {
+    5850, 3663, 2863, 3663, 1600, 4375, 250, 5138, 250, 6975, 250, 8075, 838, 9475, 1000, 9863,
+    1525, 10913, 1950, 10663, 1525, 9688, 1263, 8638, 1263, 8163, 1263, 6800, 2700, 6250, 3775, 5838,
+    5850, 5838, 11175, 5838, 13163, 5838, 14513, 6350, 16125, 6963, 16125, 8075, 16125, 8913, 15513, 9488,
+    15200, 9788, 14300, 10263, 13888, 9875, 12413, 11000, 11638, 11650, 11638, 12013, 11638, 14163, 12688, 15388,
+    13663, 16513, 16050, 17413, 19575, 18788, 19575, 16625, 16963, 15750, 14825, 15025, 13950, 14588, 13213, 14213,
+    13213, 13988, 13213, 13700, 14013, 13100, 14513, 12725, 15025, 12350, 16125, 11513, 17013, 10700, 17775, 10000,
+    18438, 9250, 18850, 8788, 19763, 7663, 20350, 6950, 20913, 6475, 21675, 5838, 22238, 5838, 23875, 5838,
+    23875, 3663, 22338, 3663, 21313, 3663, 20188, 4713, 19638, 5225, 18625, 6538, 18013, 7325, 17875, 7488,
+    17563, 7863, 16925, 8475, 16925, 6250, 15538, 5000, 14050, 3663, 11113, 3663, 19575, 22200, 19575, 20088,
+    16875, 19100, 14575, 17988, 12538, 17013, 11375, 16225, 11375, 17550, 11775, 18000, 14175, 19575, 15850, 20450,
+    17725, 21438, 11298, 700, 10373, -1113, 8323, -63, 9273, 1750, 8448, -463, 7511, -2250, 5448, -1188,
+    6423, 613,
+};
+static const unsigned char Glyph936Tags[] = {1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1};
+static const unsigned short Glyph936Contours[] = {69, 80, 84, 88};
+static constexpr unsigned Glyph936Flags = 0;
+
+static void RenderLargeHash(GuestLibrary& guest, const char* module, FT_Render_Mode mode, const std::int32_t* xy,
+                            std::size_t points, const unsigned char* tags, const unsigned short* contours,
+                            std::size_t contourCount, unsigned flags, unsigned expectedWidth, unsigned expectedRows,
+                            unsigned expectedPitch, unsigned expectedPixelMode, int expectedLeft, int expectedTop,
+                            std::uint64_t expectedHash) {
+    LargeOutline outline = MakeOutline(xy, points, tags, contours, contourCount, flags);
+    FT_GlyphSlot_InternalRec internal{};
+    FT_GlyphSlotRec slot = MakeSlot(guest.host, outline, internal);
+    slot.outline.flags = flags;
+    FT_Renderer renderer = Renderer(guest.host, module);
+    REQUIRE(renderer->clazz->render_glyph(renderer, &slot, mode, nullptr) == 0);
+    REQUIRE(slot.bitmap.width == expectedWidth);
+    REQUIRE(slot.bitmap.rows == expectedRows);
+    REQUIRE(slot.bitmap.pitch == expectedPitch);
+    REQUIRE(slot.bitmap.pixel_mode == expectedPixelMode);
+    REQUIRE(slot.bitmap_left == expectedLeft);
+    REQUIRE(slot.bitmap_top == expectedTop);
+    REQUIRE(slot.bitmap.buffer != nullptr);
+    REQUIRE(BitmapHash(slot.bitmap) == expectedHash);
+    REQUIRE(FT_Bitmap_Done(guest.host, &slot.bitmap) == 0);
+}
+
+static void TestRealGlyphs() {
+    GuardedLibraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    RenderLargeHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, Glyph3Xy, 27, Glyph3Tags, Glyph3Contours,
+                    1, Glyph3Flags, 12, 6, 12, 5, 0, 4, 0xa256c557b45d34bcull);
+    REQUIRE(libraries.memory.broken == 0);
+    RenderLargeHash(libraries.guest, "smooth-lcd", FT_RENDER_MODE_LCD, Glyph996Xy, 13, Glyph996Tags,
+                    Glyph996Contours, 1, Glyph996Flags, 9, 4, 12, 5, 0, 4, 0xf062f42730e7d234ull);
+    REQUIRE(libraries.memory.broken == 0);
+    RenderLargeHash(libraries.guest, "raster5", FT_RENDER_MODE_NORMAL, Glyph936Xy, 89, Glyph936Tags,
+                    Glyph936Contours, 4, Glyph936Flags, 369, 382, 372, 2, 4, 347, 0xb044bfa0975dcc1dull);
+    REQUIRE(libraries.memory.broken == 0);
+}
+
+static void TestRendererSelection() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleSmoothLcd_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleSmoothLcdv_nid_no_patch(&libraries.guest);
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer smooth = Renderer(libraries.guest.host, "smooth");
+    REQUIRE(reinterpret_cast<FT_Renderer>(libraries.guest.host->cur_renderer) == smooth);
+    LargeOutline outline = MakeOutline(Glyph3Xy, 27, Glyph3Tags, Glyph3Contours, 1, Glyph3Flags);
+    FT_GlyphSlot_InternalRec firstInternal{};
+    FT_GlyphSlotRec first = MakeSlot(libraries.guest.host, outline, firstInternal);
+    first.outline.flags = Glyph3Flags;
+    FakeFace firstFace(libraries.guest.host, &first);
+    REQUIRE(FT_Render_Glyph(&first, FT_RENDER_MODE_LCD) == 0);
+    REQUIRE(first.bitmap.buffer != nullptr);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &first.bitmap) == 0);
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "smooth-lcd");
+    REQUIRE(module != nullptr);
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+    REQUIRE(reinterpret_cast<FT_Renderer>(libraries.guest.host->cur_renderer) == Renderer(libraries.guest.host, "smooth-lcd"));
+    LargeOutline legacyOutline = MakeOutline(Glyph3Xy, 27, Glyph3Tags, Glyph3Contours, 1, Glyph3Flags);
+    FT_GlyphSlot_InternalRec legacyInternal{};
+    FT_GlyphSlotRec legacy = MakeSlot(libraries.guest.host, legacyOutline, legacyInternal);
+    legacy.outline.flags = Glyph3Flags;
+    FakeFace legacyFace(libraries.guest.host, &legacy);
+    REQUIRE(FT_Render_Glyph(&legacy, FT_RENDER_MODE_LCD) == 0);
+    REQUIRE(BitmapHash(legacy.bitmap) == 0xa256c557b45d34bcull);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &legacy.bitmap) == 0);
+    REQUIRE(sceFreeTypeOlFtaRemoveModuleSmoothLcd_nid_no_patch(&libraries.guest) == 0);
+    LargeOutline fallbackOutline = MakeOutline(Glyph3Xy, 27, Glyph3Tags, Glyph3Contours, 1, Glyph3Flags);
+    FT_GlyphSlot_InternalRec fallbackInternal{};
+    FT_GlyphSlotRec fallback = MakeSlot(libraries.guest.host, fallbackOutline, fallbackInternal);
+    fallback.outline.flags = Glyph3Flags;
+    FakeFace fallbackFace(libraries.guest.host, &fallback);
+    REQUIRE(FT_Render_Glyph(&fallback, FT_RENDER_MODE_LCD) == 0);
+    REQUIRE(fallback.bitmap.buffer != nullptr);
+    REQUIRE(FT_Bitmap_Done(libraries.guest.host, &fallback.bitmap) == 0);
+}
 
 static void TestRaster5Guard() {
     GuardedLibraries libraries;
@@ -716,6 +843,8 @@ int main() {
     TestRaster5Limits();
     TestRasterPoolFailure();
     TestSmoothDecompose();
+    TestRealGlyphs();
+    TestRendererSelection();
     TestFailurePaths();
     TestTransformAndCBox();
     TestLifecycle();
