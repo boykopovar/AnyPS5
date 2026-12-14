@@ -1,16 +1,13 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
-static void Require(bool condition) {
-    if (!condition) {
-        std::fprintf(stderr, "stringlist check failed\n");
-        std::abort();
-    }
-}
+#define Require(condition) do { if (!(condition)) { std::fprintf(stderr, "stringlist: line %d: %s\n", __LINE__, #condition); std::abort(); } } while (0)
 
 int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
@@ -42,6 +39,27 @@ int main() {
     char name[] = "borrowed";
     Require(sl_add_nid_postfix(borrowed, name) == 0);
     Require(sl_find_nid_postfix(borrowed, "borrowed") == name);
+
+    auto faults = [](auto&& call, const char* exportName, const char* what) {
+        (void)what;
+        errno = 71;
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            Require(message.starts_with(exportName) && message.find("faults on") != std::string::npos && errno == 71);
+            return;
+        }
+        Require(false);
+    };
+    faults([&] { sl_add_nid_postfix(reinterpret_cast<StringList*>(0x10), name); },
+           "sl_add_nid_postfix", "sl_add faults on an unreadable list");
+    faults([&] { sl_free_nid_postfix(reinterpret_cast<StringList*>(0x10), 1); },
+           "sl_free_nid_postfix", "sl_free faults on an unreadable list");
+    faults([&] { sl_find_nid_postfix(reinterpret_cast<StringList*>(0x10), "borrowed"); },
+           "sl_find_nid_postfix", "sl_find faults on an unreadable list");
+    faults([&] { sl_find_nid_postfix(borrowed, reinterpret_cast<const char*>(0x10)); },
+           "sl_find_nid_postfix", "sl_find faults on an unreadable name");
     sl_free_nid_postfix(borrowed, 0);
     return 0;
 }

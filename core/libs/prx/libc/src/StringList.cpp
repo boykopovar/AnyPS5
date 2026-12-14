@@ -26,20 +26,46 @@
 
 /* Adapted from FreeBSD release/11.4.0 lib/libc/gen/stringlist.c: https://github.com/freebsd/freebsd-src/blob/8c639945a44588f6cfdddfb057bb5aad88735da0/lib/libc/gen/stringlist.c */
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 namespace {
 
 constexpr std::size_t StringListChunk = 20;
+constexpr std::size_t StringListNameChunk = 4096;
+constexpr std::size_t StringListNameLimit = std::size_t{1} << 16;
+constexpr int NameTooLong = 63;
+constexpr int NoMemory = 12;
 
 [[noreturn]] void StringListFailed() {
     std::fprintf(stderr, "stringlist: %s\n", std::strerror(ENOMEM));
     exit_nid_postfix(1);
     std::abort();
+}
+
+StringList LoadList(StringList* list, const char* caller) {
+    StringList current{};
+    if (!GuestCopyIn_nid_no_patch(&current, list, sizeof(current))) GuestFault_nid_no_patch(caller);
+    return current;
+}
+
+void StoreList(StringList* list, const StringList& current, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(list, &current, sizeof(current))) GuestFault_nid_no_patch(caller);
+}
+
+bool LoadName(const char* name, std::string& wanted, const char* caller) {
+    for (std::size_t capacity = StringListNameChunk;; capacity *= 2) {
+        const int error = CopyGuestString_nid_no_patch(name, capacity, wanted);
+        if (error == 0) return true;
+        if (error == NameTooLong && capacity <= StringListNameLimit) continue;
+        if (error == NameTooLong || error == NoMemory) return false;
+        GuestFault_nid_no_patch(caller);
+    }
 }
 
 }
@@ -55,30 +81,39 @@ extern "C" StringList* APS5_VABI sl_init_nid_postfix() {
 }
 
 extern "C" int APS5_VABI sl_add_nid_postfix(StringList* list, char* name) {
-    if (list->sl_cur == list->sl_max - 1) {
-        list->sl_max += StringListChunk;
-        list->sl_str = static_cast<char**>(reallocf_nid_postfix(list->sl_str, list->sl_max * sizeof(char*)));
-        if (list->sl_str == nullptr) return -1;
+    StringList current = LoadList(list, __func__);
+    if (current.sl_cur == current.sl_max - 1) {
+        current.sl_max += StringListChunk;
+        current.sl_str = static_cast<char**>(reallocf_nid_postfix(current.sl_str, current.sl_max * sizeof(char*)));
+        if (current.sl_str == nullptr) {
+            StoreList(list, current, __func__);
+            return -1;
+        }
     }
-    list->sl_str[list->sl_cur++] = name;
+    current.sl_str[current.sl_cur++] = name;
+    StoreList(list, current, __func__);
     return 0;
 }
 
 extern "C" void APS5_VABI sl_free_nid_postfix(StringList* list, int all) {
     if (list == nullptr) return;
-    if (list->sl_str) {
+    const StringList current = LoadList(list, __func__);
+    if (current.sl_str != nullptr) {
         if (all) {
-            for (std::size_t i = 0; i < list->sl_cur; ++i) free_nid_postfix(list->sl_str[i]);
+            for (std::size_t i = 0; i < current.sl_cur; ++i) free_nid_postfix(current.sl_str[i]);
         }
-        free_nid_postfix(list->sl_str);
+        free_nid_postfix(current.sl_str);
     }
     free_nid_postfix(list);
 }
 
 extern "C" char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* name) {
     if (list == nullptr) return nullptr;
-    for (std::size_t i = 0; i < list->sl_cur; ++i) {
-        if (std::strcmp(list->sl_str[i], name) == 0) return list->sl_str[i];
+    const StringList current = LoadList(list, __func__);
+    std::string wanted;
+    if (!LoadName(name, wanted, __func__)) return nullptr;
+    for (std::size_t i = 0; i < current.sl_cur; ++i) {
+        if (std::strcmp(current.sl_str[i], wanted.c_str()) == 0) return current.sl_str[i];
     }
     return nullptr;
 }
