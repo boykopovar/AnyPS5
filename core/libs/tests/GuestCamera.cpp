@@ -149,6 +149,7 @@ void CheckSystemCalls(bool open) {
     Require(sceCameraSetTrackerMode(2) == ErrorParam && sceCameraSetTrackerMode(UINT32_MAX) == ErrorParam, "a tracker mode above 1 must be rejected");
     Require(sceCameraSetDebugStop(2) == ErrorParam && sceCameraSetDebugStop(UINT32_MAX) == ErrorParam, "a debug stop above 1 must be rejected");
     Require(sceCameraSetDebugStop(0) == 0 && sceCameraSetDebugStop(1) == 0, "debug stop 0 and 1 must answer 0");
+    Require(sceCameraSetForceActivate(0) == ErrorParam && sceCameraSetForceActivate(-1) == ErrorParam, "force activate must reject a non-positive handle");
     Require(sceCameraOpenByModuleId(1, 0, 0, nullptr, 0) == ErrorParam, "open by module must reject a user other than the system user");
     Require(sceCameraOpenByModuleId(SystemUser, 1, 0, nullptr, 0) == ErrorParam && sceCameraOpenByModuleId(SystemUser, 0, 1, nullptr, 0) == ErrorParam, "open by module must reject a type or index other than 0");
     CheckVideoSync(open);
@@ -162,7 +163,17 @@ void CheckSystemCalls(bool open) {
         Require(sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()) == ErrorNotInit, "Eve calibration data before open must report NOT_INIT");
         Require(sceCameraInitializeRegistryCalibData() == ErrorNotInit, "registry calibration before open must report NOT_INIT");
         Require(sceCameraGetCalibDataFromDevice(1, calib.data()) == ErrorNotInit, "device calibration before open must report NOT_INIT");
+        Require(sceCameraSetForceActivate(1) == ErrorNotOpen, "force activate before open must report NOT_OPEN");
         return;
+    }
+    {
+        bool forceThrew = false;
+        try {
+            static_cast<void>(sceCameraSetForceActivate(1));
+        } catch (const std::runtime_error&) {
+            forceThrew = true;
+        }
+        Require(forceThrew, "force activate on an open handle must throw");
     }
     Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorParam, "calibration data while open must reject an id other than 1");
     Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotConnected, "calibration data while open with no camera must report NOT_CONNECTED");
