@@ -578,18 +578,22 @@ int APS5_VABI _Foprep_nid_postfix() {
     return 0;
 }
 
-int APS5_VABI _Frprep_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Frprep_nid_postfix(FileStream* stream) {
+    if (stream == nullptr) GuestFault_nid_no_patch("_Frprep");
+    const FileStreamOperation_nid_no_patch operation(stream);
+    if (!operation.Open()) return -1;
+    return stream->SwitchToReading() ? 0 : -1;
 }
 
 int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
     return LibcSetFilePosition_nid_no_patch(stream, position, offset, way);
 }
 
-int APS5_VABI _Fwprep_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI _Fwprep_nid_postfix(FileStream* stream) {
+    if (stream == nullptr) GuestFault_nid_no_patch("_Fwprep");
+    const FileStreamOperation_nid_no_patch operation(stream);
+    if (!operation.Open()) return -1;
+    return stream->SwitchToWriting() ? 0 : -1;
 }
 
 int APS5_VABI _Genld_nid_postfix() {
