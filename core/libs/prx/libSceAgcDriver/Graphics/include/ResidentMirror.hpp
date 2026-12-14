@@ -25,6 +25,9 @@ void SetHeapMirrorBudget(std::uint64_t bytes);
 void SetDeviceHeapFullForTests(bool full);
 void SetHeapMirrorSlabReserveForTests(std::uint64_t bytes);
 std::uint64_t HeapMirrorSlabBudget();
+void SetHeapMirrorStagingWaveForTests(std::uint64_t bytes);
+std::uint64_t HeapMirrorStagingPeak();
+void HoldHeapMirrorStagingForTests(std::uint64_t bytes);
 std::shared_ptr<void> HoldHeapMirror(std::uint64_t address);
 
 class HeapMirrorSlabRefused : public std::runtime_error {
@@ -46,6 +49,7 @@ private:
 class ResidentBuffer : public std::enable_shared_from_this<ResidentBuffer> {
 public:
     static constexpr std::uint64_t BlockBytes = 65536;
+    static constexpr std::uint64_t ZeroRunBlocks = 8;
 
     static std::shared_ptr<ResidentBuffer> Create(const Context& context, std::uint64_t base, std::uint64_t bytes, const GuestRuns& backed);
     ~ResidentBuffer();
