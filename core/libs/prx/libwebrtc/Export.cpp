@@ -376,11 +376,6 @@ int APS5_VABI libwebrtcUnknown55(void) {
     return 0;
 }
 
-int APS5_VABI _ZN6webrtc18GetFormatParameterERKNS_14SdpAudioFormatENSt8__sce_v217basic_string_viewIcNS3_11char_traitsIcEEEE_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _ZN6webrtc21ControllerManagerImpl6CreateENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEEmN3rtc9ArrayViewIKiLln4711EEEimiibb_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
