@@ -1136,6 +1136,7 @@ bool ignoresVop1SdwaOutputModifiers(RdnaOpcode opcode) {
         case RdnaOpcode::VCvtNormI16F16:
         case RdnaOpcode::VCvtNormU16F16:
         case RdnaOpcode::VFrexpExpI16F16:
+        case RdnaOpcode::VFrexpExpI32F32:
         case RdnaOpcode::VSatPkU8I16: return true;
         default: return false;
     }
