@@ -3549,6 +3549,7 @@ void Driver::RegisterShader(const Shader* shader) {
     snapshot.header.resize(fields.header_size);
     std::memcpy(snapshot.header.data(), static_cast<const void*>(shader), fields.header_size);
 
+    std::shared_ptr<const ShaderSnapshot> duplicate;
     {
         std::lock_guard lock(mutex);
         rethrowFailure();
@@ -3557,12 +3558,23 @@ void Driver::RegisterShader(const Shader* shader) {
             if (found != shaders->end()) {
                 for (const auto& current : found->second) {
                     if (current->headerAddress == snapshot.headerAddress && current->type == snapshot.type && current->code == snapshot.code && current->header == snapshot.header && !RegisteredPreparationFailed(*current)) {
-                        const auto identical = current;
-                        PublishRegisteredShader(shaders, identical);
-                        transaction.Commit();
-                        return;
+                        duplicate = current;
+                        break;
                     }
                 }
+            }
+        }
+    }
+    if (duplicate != nullptr) {
+        transaction.Hold();
+        std::lock_guard lock(mutex);
+        rethrowFailure();
+        if (shaders != nullptr) {
+            const auto found = shaders->find(snapshot.codeAddress);
+            if (found != shaders->end() && std::ranges::find(found->second, duplicate) != found->second.end()) {
+                PublishRegisteredShader(shaders, duplicate);
+                transaction.Commit();
+                return;
             }
         }
     }
