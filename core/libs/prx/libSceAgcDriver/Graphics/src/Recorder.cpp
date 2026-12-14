@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/SubmissionSnapshots.hpp"
@@ -6024,6 +6025,17 @@ bool Recorder::Reap() {
         holdCounters.reapMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     }
     return inFlight.empty();
+}
+
+std::exception_ptr Recorder::ReapForSubmission() {
+    Reap();
+    if (!GuestMemory::GpuMutex().HeldByThisThread() || Active() != this || !storageReclaimRequested) return nullptr;
+    try {
+        storageReclaimRequested = ReclaimCompletedStorageImage(context, *this);
+    } catch (...) {
+        return std::current_exception();
+    }
+    return nullptr;
 }
 
 void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow, bool publishActions) {
