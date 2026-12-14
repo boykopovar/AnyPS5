@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEFREETYPE_INCLUDE_GUESTOBJECTS_HPP
 
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
+#include "prx/libSceFreeType/include/GuestList.hpp"
 #include "prx/libSceFreeType/include/GuestSfntTables.hpp"
 
 #include <ft2build.h>
@@ -12,6 +13,7 @@
 #include <bit>
 #include <cstdint>
 #include <list>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -29,6 +31,9 @@ constexpr bool InGlyphFormatRange(std::uint32_t format) {
 struct GuestLibrary {
     FT_Library host = nullptr;
     std::list<std::unique_ptr<GuestFace>> faces;
+    std::uint64_t references = 1;
+    GuestMemoryRec* guestMemory = nullptr;
+    std::unique_ptr<FT_MemoryRec_> memory;
 };
 
 extern "C" void UnregisterBitmap_nid_no_patch(const GuestBitmap* bitmap);
@@ -51,6 +56,15 @@ struct GuestStreamBridge {
     bool closed = false;
 };
 
+extern "C" void FreeTypeSyncCharmaps_nid_no_patch(GuestFace& face);
+
+struct CharmapRemoval;
+
+struct CharMapMemory {
+    GuestMemoryRec guest{};
+    FT_Memory host = nullptr;
+};
+
 struct GuestFace {
     GuestFaceRec rec{};
     GuestGlyphSlotRec slot{};
@@ -63,7 +77,11 @@ struct GuestFace {
     std::list<GuestSize> sizes;
     std::vector<unsigned char> bytes;
     std::vector<GuestBitmapSize> fixedSizes;
-    std::vector<GuestCharMapRec> charmaps;
+    std::map<FT_CharMap, GuestCMap> charmaps;
+    CharMapMemory charmapMemory{};
+    CharmapRemoval* charmapRemoval = nullptr;
+    const GuestCMapClass* nativeCharmapClass = nullptr;
+    std::map<FT_CharMap, GuestCharMapRec*> customCharmaps;
     std::vector<GuestCharMapRec*> charmapPointers;
     std::vector<GuestVector> outlinePoints;
     GuestSfntTables sfntTables{};
@@ -74,10 +92,15 @@ struct GuestFace {
 
 void RegisterBitmap_nid_no_patch(GuestFace& face);
 extern "C" int FreeTypeNewGlyph_nid_no_patch(GuestLibrary* library, std::uint32_t format, GuestGlyphRec** target);
+extern "C" int FreeTypeNewCacheManager_nid_no_patch(GuestLibrary* library, std::uint32_t maxFaces, std::uint32_t maxSizes,
+                                                  std::uint64_t maxBytes, GuestFaceRequester requester, void* reqData, void** target, const char* function);
+bool RegisterCacheLibrary_nid_no_patch(GuestLibrary* library);
+bool DestroyCacheManagers_nid_no_patch(GuestLibrary* library);
 
 GuestFace* FaceOf(const GuestFaceRec* face);
 GuestFace* FaceOf(const GuestGlyphSlotRec* slot);
 void SyncFace(GuestFace& face);
+void SyncFaceMetrics(GuestFace& face);
 void SyncSize(GuestFace& face);
 void SyncSizePointer_nid_no_patch(GuestFace& face);
 void SyncSizeRecord_nid_no_patch(GuestFace& face, GuestSizeRec& rec, FT_Size host);
@@ -87,5 +110,6 @@ void SyncSlot(GuestFace& face);
 
 extern "C" void FreeTypeSyncFace_nid_no_patch(FreeType::GuestFaceRec* face);
 extern "C" bool FreeTypeSyncBitmap_nid_no_patch(FreeType::GuestBitmap* guest, const FT_Bitmap& bitmap);
+extern "C" bool FreeTypeIsRegisteredLibrary_nid_no_patch(const FreeType::GuestLibrary* library);
 
 #endif

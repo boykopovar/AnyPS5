@@ -1,5 +1,7 @@
 #include "prx/libSceAudioIn/include/AudioIn.hpp"
 #include "prx/libSceAudioIn/include/Exports.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <array>
@@ -9,6 +11,7 @@
 
 namespace {
 
+constexpr int audioInErrorVmicUnavailable = static_cast<int>(0x80260100);
 constexpr int audioInErrorInvalidHandle = static_cast<int>(0x80260101);
 constexpr int audioInErrorInvalidSize = static_cast<int>(0x80260102);
 constexpr int audioInErrorInvalidFreq = static_cast<int>(0x80260103);
@@ -65,9 +68,9 @@ void TestMicLevelBounds() {
     }
 
     for (const int rawDeviceId : {-1, -2, -5, -100}) {
-        Require(Throws([&] { sceAudioInSetMicLevel(rawDeviceId, 0, 0, 0, 0); }));
-        Require(Throws([&] { sceAudioInSetMicLevel(rawDeviceId, 0, 50, 0, 0); }));
-        Require(Throws([&] { sceAudioInSetMicLevel(rawDeviceId, 0, 100, 0, 0); }));
+        Require(sceAudioInSetMicLevel(rawDeviceId, 0, 0, 0, 0) == audioInErrorInvalidDevice);
+        Require(sceAudioInSetMicLevel(rawDeviceId, 0, 50, 0, 0) == audioInErrorInvalidDevice);
+        Require(sceAudioInSetMicLevel(rawDeviceId, 0, 100, 0, 0) == audioInErrorInvalidDevice);
     }
 
     for (const int overLevel : {101, 102, 150, 200, 500}) {
@@ -97,9 +100,9 @@ void TestMicLevelBounds() {
     }
 
     for (const int rawDeviceId : {-1, -2, -10}) {
-        Require(Throws([&] { sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 0, 0); }));
-        Require(Throws([&] { sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 50, 0); }));
-        Require(Throws([&] { sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 100, 0); }));
+        Require(sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 0, 0) == audioInErrorInvalidDevice);
+        Require(sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 50, 0) == audioInErrorInvalidDevice);
+        Require(sceAudioInSetMicrophoneLevel(rawDeviceId, 0, 100, 0) == audioInErrorInvalidDevice);
     }
 
     Require(Throws([&] { sceAudioInSetUsbGain(); }));
@@ -109,27 +112,67 @@ void TestVmicParameterValidation() {
     Require(sceAudioInInit() == 0);
 
     for (const std::uint32_t badSize : {0u, 16u, 32u, 64u, 127u, 129u, 200u, 255u, 257u, 512u, 1024u, 2048u, 4096u}) {
+        Require(sceAudioInVmicCreate(userId, badSize, 48000, 0) == audioInErrorVmicUnavailable);
+        Require(sceAudioInVmicCreate(userId, badSize, 16000, 0) == audioInErrorVmicUnavailable);
+    }
+
+    for (const std::uint32_t badFreq : {0u, 8000u, 11025u, 22050u, 24000u, 32000u, 44100u, 96000u, 192000u}) {
+        Require(sceAudioInVmicCreate(userId, 128, badFreq, 0) == audioInErrorVmicUnavailable);
+        Require(sceAudioInVmicCreate(userId, 256, badFreq, 0) == audioInErrorVmicUnavailable);
+    }
+
+    Require(sceAudioInVmicCreate(userId, 512, 44100, 0) == audioInErrorVmicUnavailable);
+    Require(sceAudioInVmicCreate(userId, 0, 0, 0) == audioInErrorVmicUnavailable);
+
+    for (const std::uint32_t validSize : {128u, 256u}) {
+        for (const std::uint32_t validFreq : {16000u, 48000u}) {
+            Require(sceAudioInVmicCreate(userId, validSize, validFreq, 0) == audioInErrorVmicUnavailable);
+            Require(sceAudioInVmicCreate(userId, validSize, validFreq, 1) == audioInErrorVmicUnavailable);
+            Require(sceAudioInVmicCreate(userId, validSize, validFreq, 2) == audioInErrorVmicUnavailable);
+            Require(sceAudioInVmicCreate(0, validSize, validFreq, 0) == audioInErrorVmicUnavailable);
+            Require(sceAudioInVmicCreate(-1, validSize, validFreq, 0) == audioInErrorVmicUnavailable);
+        }
+    }
+}
+
+void TestVmicAvailableServiceValidation() {
+    Require(sceAudioInInit() == 0);
+
+    static constexpr char kShmName[] = "/vmicDdShmAin";
+    static constexpr char kEventFlagName[] = "/vmicDdEvfAin";
+    static constexpr std::uint32_t kSharedMulti = 0x100u | 0x20u;
+
+    static_cast<void>(shm_unlink_nid_postfix(kShmName));
+    KernelEventFlag staleFlag = nullptr;
+    if (sceKernelOpenEventFlag(&staleFlag, kEventFlagName) == 0) {
+        static_cast<void>(sceKernelDeleteEventFlag(staleFlag));
+    }
+
+    const int stagedShm = shm_open_nid_postfix(kShmName, SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0600);
+    Require(stagedShm >= 0);
+    KernelEventFlag stagedFlag = nullptr;
+    Require(sceKernelCreateEventFlag(&stagedFlag, kEventFlagName, kSharedMulti, 0, nullptr) == 0);
+
+    for (const std::uint32_t badSize : {0u, 16u, 64u, 129u, 512u}) {
         Require(sceAudioInVmicCreate(userId, badSize, 48000, 0) == audioInErrorInvalidSize);
         Require(sceAudioInVmicCreate(userId, badSize, 16000, 0) == audioInErrorInvalidSize);
     }
 
-    for (const std::uint32_t badFreq : {0u, 8000u, 11025u, 22050u, 24000u, 32000u, 44100u, 96000u, 192000u}) {
+    for (const std::uint32_t badFreq : {0u, 8000u, 44100u, 96000u}) {
         Require(sceAudioInVmicCreate(userId, 128, badFreq, 0) == audioInErrorInvalidFreq);
         Require(sceAudioInVmicCreate(userId, 256, badFreq, 0) == audioInErrorInvalidFreq);
     }
 
-    Require(sceAudioInVmicCreate(userId, 512, 44100, 0) == audioInErrorInvalidSize);
-    Require(sceAudioInVmicCreate(userId, 0, 0, 0) == audioInErrorInvalidSize);
-
     for (const std::uint32_t validSize : {128u, 256u}) {
         for (const std::uint32_t validFreq : {16000u, 48000u}) {
             Require(Throws([&] { sceAudioInVmicCreate(userId, validSize, validFreq, 0); }));
-            Require(Throws([&] { sceAudioInVmicCreate(userId, validSize, validFreq, 1); }));
-            Require(Throws([&] { sceAudioInVmicCreate(userId, validSize, validFreq, 2); }));
-            Require(Throws([&] { sceAudioInVmicCreate(0, validSize, validFreq, 0); }));
-            Require(Throws([&] { sceAudioInVmicCreate(-1, validSize, validFreq, 0); }));
         }
     }
+
+    Require(sceKernelDeleteEventFlag(stagedFlag) == 0);
+    Require(close_nid_postfix(stagedShm) == 0);
+    Require(shm_unlink_nid_postfix(kShmName) == 0);
+    Require(sceAudioInVmicCreate(userId, 128, 48000, 0) == audioInErrorVmicUnavailable);
 }
 
 void TestVmicLifecycleAndHandleBoundaries() {
@@ -149,13 +192,13 @@ void TestVmicLifecycleAndHandleBoundaries() {
 
         Require(sceAudioInGetSilentState(vmicHandle) == audioInErrorInvalidHandle);
         Require(sceAudioInGetRerouteCount(vmicHandle) == audioInErrorInvalidHandle);
-        Require(sceAudioInIsPadEmbeddedMic(vmicHandle) == audioInErrorInvalidHandle);
+        Require(sceAudioInIsPadEmbeddedMic(vmicHandle) == audioInErrorInvalidState);
         Require(sceAudioInGetHandleStatusInfo(vmicHandle, nullptr) == audioInErrorInvalidHandle);
     }
 
-    Require(sceAudioInIsSharedDevice(0x00040008) == audioInErrorInvalidHandle);
-    Require(sceAudioInIsSharedDevice(0x00040009) == audioInErrorInvalidHandle);
-    Require(sceAudioInIsSharedDevice(0x000400ff) == audioInErrorInvalidHandle);
+    Require(sceAudioInIsSharedDevice(0x00040008) == audioInErrorInvalidState);
+    Require(sceAudioInIsSharedDevice(0x00040009) == audioInErrorInvalidState);
+    Require(sceAudioInIsSharedDevice(0x000400ff) == audioInErrorInvalidState);
     Require(sceAudioInIsSharedDevice(0x00040000) == audioInErrorInvalidState);
     Require(sceAudioInIsSharedDevice(0x00040001) == audioInErrorInvalidState);
 }
@@ -165,6 +208,7 @@ void TestVmicLifecycleAndHandleBoundaries() {
 int main() {
     TestMicLevelBounds();
     TestVmicParameterValidation();
+    TestVmicAvailableServiceValidation();
     TestVmicLifecycleAndHandleBoundaries();
 
     LibcRunShutdown_nid_postfix();

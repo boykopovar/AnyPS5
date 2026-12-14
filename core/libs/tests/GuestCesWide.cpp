@@ -1,9 +1,12 @@
 #include "prx/libSceCesCs/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <array>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -24,6 +27,31 @@ struct Codecs {
 enum WideForm { Utf16Native, Utf16Be, Utf16Le, Utf32Be, Utf32Le, Utf32Scalar, WideFormCount };
 
 static constexpr std::uint32_t untouched = 0xEEEEEEEE;
+
+struct CodeRange {
+    std::uint32_t first;
+    std::uint32_t end;
+};
+
+static constexpr std::array<CodeRange, 4> codeShards{{{1, 0x44000}, {0x44000, 0x88000}, {0x88000, 0xCC000}, {0xCC000, 0x110000}}};
+
+static constexpr bool ShardsCoverEveryCode() {
+    std::uint32_t next = 1;
+    for (const CodeRange& shard : codeShards) {
+        if (shard.first != next || shard.end <= shard.first) return false;
+        next = shard.end;
+    }
+    return next == 0x110000;
+}
+
+static_assert(ShardsCoverEveryCode());
+
+static CodeRange SelectedCodes(int argc, char** argv) {
+    Require(argc == 3 && std::strcmp(argv[1], "--codes") == 0);
+    const char* shard = argv[2];
+    Require(shard[0] >= '0' && static_cast<std::size_t>(shard[0] - '0') < codeShards.size() && shard[1] == '\0');
+    return codeShards[static_cast<std::size_t>(shard[0] - '0')];
+}
 
 static void Put(std::uint8_t* target, std::uint32_t value, std::uint32_t width, bool bigEndian) {
     for (std::uint32_t i = 0; i < width; ++i) target[i] = static_cast<std::uint8_t>(value >> (8 * (bigEndian ? width - 1 - i : i)));
@@ -131,10 +159,6 @@ static void RequireWideEncoding(const void* profile, const Codecs& codecs, const
     RequireWideRefused(Utf32Le, beyond, 1, profile, codecs, true, 4);
     RequireWideRefused(Utf32Scalar, beyond, 1, profile, codecs, true, 4);
     RequireWideCode(profile, codecs, 0, nullptr, 0);
-    for (std::uint32_t code = 1; code < 0x110000; ++code) {
-        if (code >= 0xD800 && code <= 0xDFFF) continue;
-        RequireWideCode(profile, codecs, code, nullptr, 0);
-    }
     RequireWideCode(profile, codecs, sampleCode, bytes, size);
     std::uint8_t mbc[4] = {0xEE, 0xEE, 0xEE, 0xEE};
     std::uint32_t mbcLen = untouched;
@@ -231,8 +255,36 @@ static void RequireWideDecoding(Utf16Decode utf16le, Utf32Decode utf32be, Utf32D
     }
 }
 
-int main() {
+static const Codecs toEucJp = {sceCesUtf16ToEucJp, sceCesUtf16beToEucJp, sceCesUtf16leToEucJp, sceCesUtf32ToEucJp, sceCesUtf32beToEucJp, sceCesUtf32leToEucJp};
+static const Codecs toEucCn = {sceCesUtf16ToEucCn, sceCesUtf16beToEucCn, sceCesUtf16leToEucCn, sceCesUtf32ToEucCn, sceCesUtf32beToEucCn, sceCesUtf32leToEucCn};
+static const Codecs toGb = {sceCesUtf16ToGb, sceCesUtf16beToGb, sceCesUtf16leToGb, sceCesUtf32ToGb, sceCesUtf32beToGb, sceCesUtf32leToGb};
+static const Codecs toSjis = {sceCesUtf16ToSJis, sceCesUtf16beToSJis, sceCesUtf16leToSJis, sceCesUtf32ToSJis, sceCesUtf32beToSJis, sceCesUtf32leToSJis};
+
+static void RequireWideCodes(const void* profile, const Codecs& codecs, CodeRange codes) {
+    for (std::uint32_t code = codes.first; code < codes.end; ++code) {
+        if (code >= 0xD800 && code <= 0xDFFF) continue;
+        RequireWideCode(profile, codecs, code, nullptr, 0);
+    }
+}
+
+static void RequireWideCodeShard(CodeRange codes) {
+    alignas(8) std::uint8_t eucCnSheet[64] = {};
+    alignas(8) std::uint8_t eucJpSheet[64] = {};
+    alignas(8) std::uint8_t gbkSheet[64] = {};
+    alignas(8) std::uint8_t sjisSheet[64] = {};
+    RequireWideCodes(sceCesUcsProfileInitEucCnGb2312(eucCnSheet), toEucCn, codes);
+    RequireWideCodes(sceCesUcsProfileInitEucJpCp51932(eucJpSheet), toEucJp, codes);
+    RequireWideCodes(sceCesUcsProfileInitGbkCp936(gbkSheet), toGb, codes);
+    RequireWideCodes(sceCesUcsProfileInitSJis1997Cp932(sjisSheet), toSjis, codes);
+}
+
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        RequireWideCodeShard(SelectedCodes(argc, argv));
+        return 0;
+    }
     constexpr int invalidParameter = static_cast<int>(0x805C0001);
+    constexpr int invalidProfile = static_cast<int>(0x805C0004);
     constexpr int invalidSrcBuffer = static_cast<int>(0x805C0010);
     constexpr int srcBufferEnd = static_cast<int>(0x805C0011);
     constexpr int invalidEncode = static_cast<int>(0x805C0014);
@@ -266,7 +318,7 @@ int main() {
     Require(sceCesUcs2ToSbc(0x20AC, cp1252, &sbc) == 0 && sbc == 0x80);
     Require(sceCesUcs2ToSbc(0x0410, cp1251, &sbc) == 0 && sbc == 0xC0);
     Require(sceCesUcs2ToSbc(0x3042, cp1252, &sbc) == unassignedCode);
-    Require(sceCesUcs2ToSbc(0xD800, cp1252, &sbc) == invalidEncode);
+    Require(sceCesUcs2ToSbc(0xD800, cp1252, &sbc) == illegalCode && sbc == 0);
     Require(sceCesUcs2ToSbc(0x41, cp1252, nullptr) == invalidDstBuffer);
     Require(sceCesUcs2ToSbc(0x41, static_cast<const std::uint8_t*>(sjis), &sbc) == invalidParameter);
     const std::uint16_t euro[] = {0x20AC};
@@ -296,7 +348,7 @@ int main() {
     Require(sceCesUtf32beToSbc(nullptr, cp1252, &sbc) == invalidSrcBuffer);
     Require(sceCesUtf16beToSbc(nullptr, 1, &length, cp1252, &sbc) == invalidSrcBuffer);
     Require(sceCesUtf16leToSbc(nullptr, 1, &length, cp1252, &sbc) == invalidSrcBuffer);
-    Require(sceCesUtf32ToSbc(0x0178, nullptr, &sbc) == invalidParameter);
+    Require(sceCesUtf32ToSbc(0x0178, nullptr, &sbc) == invalidProfile && sbc == 0);
     for (int value = 0; value < 256; ++value) {
         if (value == 0x98) {
             Require(sceCesSbcToUtf32(cp1251, static_cast<std::uint8_t>(value), &utf32) == unassignedCode);
@@ -354,6 +406,31 @@ int main() {
     Require(sceCesMbcsStrToUtf16Str(context, Bytes("\x80\xE9"), 2, &length, utf16Out, 4, &outLength) == 0);
     Require(outLength == 2 && utf16Out[0] == 0x20AC && utf16Out[1] == 0x00E9);
 
+    for (const void* profile : {sceCesRefersUcsProfileCp1254(), sceCesRefersUcsProfileCp1258()}) {
+        Require(sceCesMbcsUcsContextInit(context, profile) == 0);
+        const auto checkDecode = [&](const std::uint8_t* source, std::uint32_t size, int status,
+                                     std::uint32_t count, std::uint16_t unit) {
+            length = outLength = 42;
+            Require(sceCesMbcsStrToUtf16Str(context, source, size, &length, utf16Out, 4, &outLength) == status);
+            Require(length == count && outLength == count);
+            if (count != 0) Require(utf16Out[0] == unit);
+            length = outLength = 42;
+            Require(sceCesMbcsStrGetUtf16Len(context, source, size, &length, &outLength) == status);
+            Require(length == count && outLength == count);
+        };
+        checkDecode(Bytes("\x80"), 1, 0, 1, 0x20AC);
+        checkDecode(Bytes("\x82"), 1, 0, 1, 0x201A);
+        checkDecode(Bytes("\x9F"), 1, 0, 1, 0x0178);
+        for (const std::uint8_t byte : {0x81, 0x8D, 0x8E, 0x8F, 0x90, 0x9D, 0x9E}) {
+            checkDecode(&byte, 1, unassignedCode, 0, 0);
+        }
+        if (profile == sceCesRefersUcsProfileCp1258()) {
+            checkDecode(Bytes("\x8A"), 1, unassignedCode, 0, 0);
+            checkDecode(Bytes("\x9A"), 1, unassignedCode, 0, 0);
+        }
+        checkDecode(Bytes("A\x81" "B"), 3, unassignedCode, 1, 'A');
+    }
+
     alignas(8) std::uint8_t eucJpSheet[64] = {};
     alignas(8) std::uint8_t eucCnSheet[64] = {};
     alignas(8) std::uint8_t gbkSheet[64] = {};
@@ -363,11 +440,6 @@ int main() {
     const void* gbk = sceCesUcsProfileInitGbkCp936(gbkSheet);
     const void* gb18030 = sceCesUcsProfileInitGb18030_2000(gb18030Sheet);
     Require(eucJp == eucJpSheet && eucCn == eucCnSheet && gbk == gbkSheet && gb18030 == gb18030Sheet);
-
-    const Codecs toEucJp = {sceCesUtf16ToEucJp, sceCesUtf16beToEucJp, sceCesUtf16leToEucJp, sceCesUtf32ToEucJp, sceCesUtf32beToEucJp, sceCesUtf32leToEucJp};
-    const Codecs toEucCn = {sceCesUtf16ToEucCn, sceCesUtf16beToEucCn, sceCesUtf16leToEucCn, sceCesUtf32ToEucCn, sceCesUtf32beToEucCn, sceCesUtf32leToEucCn};
-    const Codecs toGb = {sceCesUtf16ToGb, sceCesUtf16beToGb, sceCesUtf16leToGb, sceCesUtf32ToGb, sceCesUtf32beToGb, sceCesUtf32leToGb};
-    const Codecs toSjis = {sceCesUtf16ToSJis, sceCesUtf16beToSJis, sceCesUtf16leToSJis, sceCesUtf32ToSJis, sceCesUtf32beToSJis, sceCesUtf32leToSJis};
 
     RequireWideDecoding(sceCesEucCnToUtf16le, sceCesEucCnToUtf32be, sceCesEucCnToUtf32le, eucCn, gbk, Bytes("\xD6\xD0"), 0x4E2D);
     RequireWideDecoding(sceCesEucJpToUtf16le, sceCesEucJpToUtf32be, sceCesEucJpToUtf32le, eucJp, eucCn, Bytes("\xA4\xA2"), 0x3042);

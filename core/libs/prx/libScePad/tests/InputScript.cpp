@@ -1,8 +1,10 @@
 #include "prx/libScePad/include/InputScript.hpp"
+#include "prx/libScePad/include/PadRecording.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -34,6 +36,12 @@ int main() {
         Check(entries[3].stick == 0 && entries[3].axes[0] == 255 && entries[3].axes[1] == 0 && entries[3].startMs == 4000, "stick");
         Check(entries[4].startMs == 5000 && entries[5].startMs == 5100 && entries[6].startMs == 5200 && entries[6].buttons == Up && entries[6].holdMs == 20, "repeat with start");
         Check(entries[7].startMs == 0 && entries[8].startMs == 10 && entries[8].buttons == Touchpad, "repeat without start");
+
+        const auto plainUtf8 = Pad::InputScript::ParseText("0 cross # caf\xc3\xa9\n");
+        Check(plainUtf8.size() == 1 && plainUtf8.front().buttons == Cross, "plain UTF-8 script");
+        const auto bomUtf8 = Pad::InputScript::ParseText("\xef\xbb\xbf" "0 cross # caf\xc3\xa9\n");
+        Check(bomUtf8.size() == 1 && bomUtf8.front().buttons == Cross, "UTF-8 BOM before the first command");
+        Check(Fails("0 cross\n" "\xef\xbb\xbf" "1 circle\n", "line 2"), "embedded BOM names the malformed line");
 
         Check(Fails("1000 cross\n2000 bogus\n", "line 2"), "unknown button names the line");
         Check(Fails("1000 cross\n2000 bogus\n", "bogus"), "unknown button names the token");
@@ -70,6 +78,15 @@ int main() {
         Check(frame.stickMask == 2, "only the right stick is marked as scripted");
         Check(!script.Sample(5500000).hasSticks, "stick released");
 
+        Pad::InputScript shortPulses;
+        shortPulses.SetScript(Pad::InputScript::ParseText("100 cross 10\n120 circle 10\n"));
+        shortPulses.Start(1000000);
+        Pad::InputScript::Report pulseReport;
+        Check(shortPulses.Sample(1095000, &pulseReport).buttons == 0 && pulseReport.fired.empty(), "before a short pulse");
+        Check(shortPulses.Sample(1110000, &pulseReport).buttons == 0 && pulseReport.fired.empty(), "an unsampled pulse is not reported as fired");
+        Check(shortPulses.Sample(1120000, &pulseReport).buttons == Circle && pulseReport.fired.size() == 1 &&
+            pulseReport.fired[0].label == "circle", "the next sampled pulse still logs");
+
         Pad::InputScript looping;
         looping.SetScript(Pad::InputScript::ParseText("0 cross 100\n"));
         looping.SetLoopMs(900);
@@ -80,6 +97,34 @@ int main() {
         Pad::InputScript::Report second;
         Check(looping.Sample(1010000, &second).buttons == Cross && second.fired.size() == 1, "loop second cycle");
 
+        const auto maxTime = std::numeric_limits<std::uint64_t>::max();
+        for (const auto loopMs : {maxTime, maxTime / 1000}) {
+            for (const bool scriptFirst : {false, true}) {
+                Pad::InputScript overflow;
+                bool refused = false;
+                try {
+                    if (scriptFirst) overflow.SetScript(Pad::InputScript::ParseText("0 cross 1\n"));
+                    overflow.SetLoopMs(loopMs);
+                    if (!scriptFirst) overflow.SetScript(Pad::InputScript::ParseText("0 cross 1\n"));
+                } catch (const std::runtime_error& error) {
+                    refused = std::string(error.what()).find("APS5_PAD_SCRIPT_LOOP_MS") != std::string::npos;
+                }
+                Check(refused, "an unrepresentable loop period was accepted");
+            }
+        }
+
+        for (const bool scriptFirst : {false, true}) {
+            Pad::InputScript boundary;
+            if (scriptFirst) boundary.SetScript(Pad::InputScript::ParseText("0 cross 1\n"));
+            boundary.SetLoopMs((maxTime - 1000) / 1000);
+            if (!scriptFirst) boundary.SetScript(Pad::InputScript::ParseText("0 cross 1\n"));
+            boundary.Start(0);
+            Check(boundary.Sample(0).buttons == Cross, "the largest representable loop starts");
+            Check(boundary.Sample(1000).buttons == 0, "the largest representable loop has an idle gap");
+            const auto boundaryPeriod = ((maxTime - 1000) / 1000) * 1000 + 1000;
+            Check(boundary.Sample(boundaryPeriod).buttons == Cross, "the largest representable loop repeats");
+        }
+
         const auto path = std::filesystem::temp_directory_path() /
             ("anyps5-pad-script-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::remove(path);
@@ -89,7 +134,7 @@ int main() {
         live.Start(1000000);
         Check(live.Sample(1000000).buttons == 0, "missing live file");
         const auto append = [&](const std::string& text) { std::ofstream(path, std::ios::app | std::ios::binary) << text; };
-        append("0 cross\n200 circle 100\n0 nonsense\n");
+        append("\xef\xbb\xbf" "0 cross\n200 circle 100\n0 nonsense\n");
         Pad::InputScript::Report liveReport;
         Check(live.Sample(1100000, &liveReport).buttons == 0, "poll throttled");
         auto liveFrame = live.Sample(2000000, &liveReport);
@@ -148,6 +193,45 @@ int main() {
         Check(preexisting.Sample(6000000, &continuedReport).buttons == (Cross | 0x40), "appended valid input still runs after truncation");
         Check(continuedReport.errors.size() == 1 && continuedReport.errors[0].find("line 3:") != std::string::npos, "line numbers continue from the truncated file");
         std::filesystem::remove(path);
+
+        const auto bomRecording = Pad::ParseRecording("\xef\xbb\xbf" "APS5_PAD_RECORDING 1\n0 4000 255 0 128 128 0 200\n");
+        const Pad::RecordedState expectedRecorded{Cross, {255, 0, 128, 128}, {0, 200}};
+        Check(bomRecording.has_value() && bomRecording->size() == 1, "UTF-8 BOM recording parses");
+        Check(bomRecording->at(0).ms == 0 && bomRecording->at(0).state == expectedRecorded, "UTF-8 BOM recording sample matches");
+        Check(!Pad::ParseRecording("APS5_PAD_RECORDING 1\n\xef\xbb\xbf" "0 4000 255 0 128 128 0 200\n").has_value(),
+            "embedded UTF-8 BOM on sample line is rejected");
+
+        const auto recordingPath = std::filesystem::temp_directory_path() /
+            ("anyps5-pad-recording-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove(recordingPath);
+        {
+            std::ofstream(recordingPath, std::ios::binary) << "\xef\xbb\xbf" "APS5_PAD_RECORDING 1\n0 4000 255 0 128 128 0 200\n";
+        }
+        bool replayedOk = false;
+        try {
+            Pad::RecordingPlayer bomPlayer(recordingPath);
+            replayedOk = bomPlayer.Active() && bomPlayer.At(0) == expectedRecorded;
+        } catch (...) {
+            std::filesystem::remove(recordingPath);
+            throw;
+        }
+        std::filesystem::remove(recordingPath);
+        Check(replayedOk, "RecordingPlayer replays UTF-8 BOM file");
+
+        const auto recordingDir = std::filesystem::temp_directory_path() /
+            ("anyps5-pad-recording-dir-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::remove_all(recordingDir);
+        std::filesystem::create_directories(recordingDir);
+        bool dirRejected = false;
+        try {
+            Pad::RecordingPlayer dirPlayer(recordingDir);
+        } catch (const std::runtime_error& error) {
+            const std::string message = error.what();
+            dirRejected = message.find("APS5_PAD_REPLAY: cannot read") != std::string::npos &&
+                message.find("is not a recording") == std::string::npos;
+        }
+        std::filesystem::remove_all(recordingDir);
+        Check(dirRejected, "RecordingPlayer on directory reports cannot read");
     } catch (const std::exception& error) {
         std::cerr << error.what() << "\n";
         return 1;

@@ -15,9 +15,11 @@ int DuplicateTo(int descriptor, int target);
 int Close(int descriptor);
 void Forget(int descriptor);
 bool IsOpen(int descriptor);
+bool Releasing(int descriptor);
 int Family(int descriptor);
 int Type(int descriptor);
 bool Listening(int descriptor);
+bool Sendable(int descriptor);
 std::intptr_t NativeDescriptor(int descriptor);
 std::int64_t Read(int descriptor, void* buffer, std::size_t length);
 std::int64_t Write(int descriptor, const void* buffer, std::size_t length);
@@ -42,3 +44,5 @@ std::int64_t Writev(int descriptor, const Iovec* iov, int iovcnt);
 
 extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor);
 extern "C" bool GuestSocketReadGuest_nid_no_patch(void* destination, const void* source, std::size_t bytes);
+extern "C" void GuestSocketConnectStartForTests_nid_no_patch(void (*hook)(int descriptor));
+extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));

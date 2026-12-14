@@ -311,6 +311,17 @@ void relativeTableAndWholeFunction() {
     input.Data.push_back(data);
     require(AnalyzeStrictReachability(input).ImportSlots == std::set<std::uint64_t>{0x2000}, "Relative jump-table target was removed");
     input = fixture();
+    ripOperand(input, 0, {0x48, 0x8D, 0x05}, 0x1060);
+    emit(input, 7, {0xFF, 0xE0});
+    importThunk(input, 32, 0x2000);
+    importThunk(input, 64, 0x2008);
+    write<std::int32_t>(input.Text, 96, 0x1020 - 0x1060);
+    write<std::int32_t>(input.Text, 100, 0);
+    write<std::int32_t>(input.Text, 104, 0x1040 - 0x1060);
+    const auto codeTable = AnalyzeStrictReachability(input).ImportSlots;
+    require(codeTable.contains(0x2000), "Relative jump-table target in the code segment was removed");
+    require(!codeTable.contains(0x2008), "Relative jump table in the code segment was read past an entry pointing into itself");
+    input = fixture();
     emit(input, 0, {0xFF, 0xE0});
     importThunk(input, 32, 0x2000);
     input.Functions = {{0x1000, 0x1026, {}}};
@@ -726,6 +737,21 @@ void relativeTableTargetsBounds() {
     const auto modularWrap = ReadRelativeTableTargets(wrapData, std::numeric_limits<std::uint64_t>::max() - 0x7F, 0x1000, 0x200);
     require(modularWrap == std::vector<std::uint64_t>{0x1000},
             "Modular two's-complement displacement wrapping across the address boundary was lost");
+
+    std::vector<std::uint8_t> code(0x20, 0xCC);
+    write<std::int32_t>(code, 0x10, -0x10);
+    write<std::int32_t>(code, 0x14, 0);
+    write<std::int32_t>(code, 0x18, -0x8);
+    require(ReadRelativeTableTargets(code, 0x1010, 0x1000) == std::vector<std::uint64_t>{0x1000},
+            "Relative table reading in the code did not terminate at an entry pointing into the table");
+
+    requireFailure([&] {
+        ReadRelativeTableTargets(std::vector<std::uint8_t>{}, 0x1000, 0x1000);
+    }, "Empty code was accepted by relative table reader");
+
+    requireFailure([&] {
+        ReadRelativeTableTargets(code, std::numeric_limits<std::uint64_t>::max() - 0x10, std::numeric_limits<std::uint64_t>::max() - 0x10);
+    }, "Wrapping code range was accepted by relative table reader");
 }
 
 void pltCompactorBounds() {
@@ -1123,6 +1149,59 @@ void sceDynlibDataOffsets() {
                           "PT_SCE_DYNLIBDATA segment out of bounds",
                           "PT_SCE_DYNLIBDATA extending beyond file was accepted");
 
+    auto relaAtSceEnd = bytes;
+    write<std::uint64_t>(relaAtSceEnd, 264, 0x418);
+    write<std::uint64_t>(relaAtSceEnd, 272, 0x418);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaAtSceEnd)->TargetOfSlot(0x2040) == 0x1010,
+            "SCE RELA ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto relaPastSceEnd = bytes;
+    write<std::uint64_t>(relaPastSceEnd, 264, 0x417);
+    write<std::uint64_t>(relaPastSceEnd, 272, 0x417);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE RELA extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyRelaAtSceEnd = bytes;
+    write<std::uint64_t>(emptyRelaAtSceEnd, 264, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 272, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 0x318, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaAtSceEnd)->TargetOfSlot(0x2040),
+            "Empty SCE RELA at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyRelaPastSceEnd = emptyRelaAtSceEnd;
+    write<std::uint64_t>(emptyRelaPastSceEnd, 0x308, 0x401);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE RELA past PT_SCE_DYNLIBDATA inside file was accepted");
+
+    auto jmprelAtSceEnd = jmprel;
+    write<std::uint64_t>(jmprelAtSceEnd, 0x338, 0x430);
+    write<std::uint64_t>(jmprelAtSceEnd, 264, 0x448);
+    write<std::uint64_t>(jmprelAtSceEnd, 272, 0x448);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelAtSceEnd)->TargetOfSlot(0x2050) == 0x1010,
+            "SCE JMPREL ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto jmprelPastSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(jmprelPastSceEnd, 264, 0x447);
+    write<std::uint64_t>(jmprelPastSceEnd, 272, 0x447);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE JMPREL extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyJmprelAtSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 264, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 272, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 0x348, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelAtSceEnd)->TargetOfSlot(0x2050),
+            "Empty SCE JMPREL at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyJmprelPastSceEnd = emptyJmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelPastSceEnd, 0x338, 0x431);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE JMPREL past PT_SCE_DYNLIBDATA inside file was accepted");
+
     auto strictRel = bytes;
     write<std::int64_t>(strictRel, 0x320, 17);
     write<std::uint64_t>(strictRel, 0x328, 0);
@@ -1170,6 +1249,314 @@ void sceDynlibDataOffsets() {
     write<std::uint64_t>(outside, 0x908, (std::uint64_t{2} << 32) | 8);
     requireFailure([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, outside, input.Text, input.TextVaddr); },
                    "Strict filter accepted a RELATIVE relocation symbol outside the symbol table");
+}
+
+void strictFilterTableBounds() {
+    auto input = fixture();
+    emit(input, 0, {0xC3});
+    importThunk(input, 16, 0x2000);
+    const std::vector<Relinker::NidReference> references = {{"live", {}, 6, 0x900, 0x2000, 0}};
+
+    auto sceBytes = elfFixture(input);
+    sceBytes.resize(0xA00);
+    write<std::uint16_t>(sceBytes, 56, 4);
+    write<std::uint32_t>(sceBytes, 176, 2);
+    write<std::uint32_t>(sceBytes, 180, 6);
+    write<std::uint64_t>(sceBytes, 184, 0x300);
+    write<std::uint64_t>(sceBytes, 192, 0x2000);
+    write<std::uint64_t>(sceBytes, 208, 0x80);
+    write<std::uint64_t>(sceBytes, 216, 0x80);
+    write<std::uint64_t>(sceBytes, 224, 8);
+    write<std::uint32_t>(sceBytes, 232, 0x61000000);
+    write<std::uint32_t>(sceBytes, 236, 4);
+    write<std::uint64_t>(sceBytes, 240, 0x500);
+    write<std::uint64_t>(sceBytes, 264, 0x500);
+    write<std::uint64_t>(sceBytes, 272, 0x500);
+    write<std::uint64_t>(sceBytes, 280, 0x10);
+    write<std::int64_t>(sceBytes, 0x300, 0x6100002F);
+    write<std::uint64_t>(sceBytes, 0x308, 0x400);
+    write<std::int64_t>(sceBytes, 0x310, 0x61000031);
+    write<std::uint64_t>(sceBytes, 0x318, 24);
+    write<std::int64_t>(sceBytes, 0x320, 0x61000033);
+    write<std::uint64_t>(sceBytes, 0x328, 24);
+    write<std::uint64_t>(sceBytes, 0x900, 0x2040);
+    write<std::uint64_t>(sceBytes, 0x908, 8);
+    write<std::uint64_t>(sceBytes, 0x910, 0x1010);
+
+    auto relaAtSceEnd = sceBytes;
+    write<std::uint64_t>(relaAtSceEnd, 264, 0x418);
+    write<std::uint64_t>(relaAtSceEnd, 272, 0x418);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, relaAtSceEnd, input.Text, input.TextVaddr).size() == 1,
+            "Strict filter rejected SCE RELA ending exactly at PT_SCE_DYNLIBDATA end");
+
+    auto relaPastSceEnd = sceBytes;
+    write<std::uint64_t>(relaPastSceEnd, 264, 0x417);
+    write<std::uint64_t>(relaPastSceEnd, 272, 0x417);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, relaPastSceEnd, input.Text, input.TextVaddr); },
+                          "Strict filter: SCE table is outside PT_SCE_DYNLIBDATA",
+                          "Strict filter accepted SCE RELA extending past PT_SCE_DYNLIBDATA into file bytes");
+
+    auto emptyRelaAtSceEnd = sceBytes;
+    write<std::uint64_t>(emptyRelaAtSceEnd, 264, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 272, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 0x318, 0);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyRelaAtSceEnd, input.Text, input.TextVaddr).empty(),
+            "Strict filter rejected empty SCE RELA at PT_SCE_DYNLIBDATA end");
+
+    auto emptyRelaPastSceEnd = emptyRelaAtSceEnd;
+    write<std::uint64_t>(emptyRelaPastSceEnd, 0x308, 0x401);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyRelaPastSceEnd, input.Text, input.TextVaddr); },
+                          "Strict filter: SCE table is outside PT_SCE_DYNLIBDATA",
+                          "Strict filter accepted empty SCE RELA past PT_SCE_DYNLIBDATA");
+
+    auto sectionRel = sceBytes;
+    write<std::int64_t>(sectionRel, 0x330, 0x61000039);
+    write<std::uint64_t>(sectionRel, 0x338, 0x100);
+    write<std::int64_t>(sectionRel, 0x340, 0x6100003B);
+    write<std::uint64_t>(sectionRel, 0x348, 24);
+    write<std::int64_t>(sectionRel, 0x350, 0x6100003F);
+    write<std::uint64_t>(sectionRel, 0x358, 48);
+    write<std::uint8_t>(sectionRel, 0x61C, 3);
+    write<std::uint64_t>(sectionRel, 0x908, (std::uint64_t{1} << 32) | 8);
+
+    auto sectionRelPastSce = sectionRel;
+    write<std::uint64_t>(sectionRelPastSce, 0x338, 0x4E0);
+    write<std::uint8_t>(sectionRelPastSce, 0x9FC, 3);
+    write<std::uint64_t>(sectionRelPastSce, 264, 0x4F8);
+    write<std::uint64_t>(sectionRelPastSce, 272, 0x4F8);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, sectionRelPastSce, input.Text, input.TextVaddr); },
+                          "Strict filter: SCE table is outside PT_SCE_DYNLIBDATA",
+                          "Strict filter accepted section-symbol RELATIVE lookup past PT_SCE_DYNLIBDATA");
+
+    auto sceSymtab = elfFixture(input);
+    sceSymtab.resize(0xA00);
+    write<std::uint16_t>(sceSymtab, 56, 4);
+    write<std::uint32_t>(sceSymtab, 176, 2);
+    write<std::uint32_t>(sceSymtab, 180, 6);
+    write<std::uint64_t>(sceSymtab, 184, 0x300);
+    write<std::uint64_t>(sceSymtab, 192, 0x2000);
+    write<std::uint64_t>(sceSymtab, 208, 0x60);
+    write<std::uint64_t>(sceSymtab, 216, 0x60);
+    write<std::uint64_t>(sceSymtab, 224, 8);
+    write<std::uint32_t>(sceSymtab, 232, 0x61000000);
+    write<std::uint32_t>(sceSymtab, 236, 4);
+    write<std::uint64_t>(sceSymtab, 240, 0x500);
+    write<std::uint64_t>(sceSymtab, 264, 0x130);
+    write<std::uint64_t>(sceSymtab, 272, 0x130);
+    write<std::uint64_t>(sceSymtab, 280, 0x10);
+    write<std::int64_t>(sceSymtab, 0x300, 0x61000039);
+    write<std::uint64_t>(sceSymtab, 0x308, 0x100);
+    write<std::int64_t>(sceSymtab, 0x310, 0x6100003B);
+    write<std::uint64_t>(sceSymtab, 0x318, 24);
+    write<std::int64_t>(sceSymtab, 0x320, 0x6100003F);
+    write<std::uint64_t>(sceSymtab, 0x328, 48);
+    write<std::uint8_t>(sceSymtab, 0x61C, 0x12);
+    write<std::uint16_t>(sceSymtab, 0x61E, 1);
+    write<std::uint64_t>(sceSymtab, 0x620, 0x1010);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, sceSymtab, input.Text, input.TextVaddr).size() == 1,
+            "Strict filter rejected SCE SYMTAB ending exactly at PT_SCE_DYNLIBDATA end");
+
+    auto sceSymtabPastEnd = sceSymtab;
+    write<std::uint64_t>(sceSymtabPastEnd, 264, 0x12F);
+    write<std::uint64_t>(sceSymtabPastEnd, 272, 0x12F);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, sceSymtabPastEnd, input.Text, input.TextVaddr); },
+                          "Strict filter: SCE table is outside PT_SCE_DYNLIBDATA",
+                          "Strict filter accepted SCE SYMTAB extending past PT_SCE_DYNLIBDATA into file bytes");
+
+    auto sceSymtabHashPastEnd = sceSymtabPastEnd;
+    write<std::int64_t>(sceSymtabHashPastEnd, 0x320, 4);
+    write<std::uint64_t>(sceSymtabHashPastEnd, 0x328, 0x2060);
+    write<std::uint32_t>(sceSymtabHashPastEnd, 0x360, 1);
+    write<std::uint32_t>(sceSymtabHashPastEnd, 0x364, 2);
+    write<std::uint32_t>(sceSymtabHashPastEnd, 0x368, 1);
+    write<std::uint32_t>(sceSymtabHashPastEnd, 0x36C, 0);
+    write<std::uint32_t>(sceSymtabHashPastEnd, 0x370, 0);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, sceSymtabHashPastEnd, input.Text, input.TextVaddr); },
+                          "Strict filter: SCE table is outside PT_SCE_DYNLIBDATA",
+                          "Strict filter accepted hash-bounded SCE SYMTAB extending past PT_SCE_DYNLIBDATA");
+
+    auto stdRela = elfFixture(input);
+    stdRela.resize(0x600);
+    write<std::uint16_t>(stdRela, 56, 3);
+    write<std::uint32_t>(stdRela, 176, 2);
+    write<std::uint32_t>(stdRela, 180, 6);
+    write<std::uint64_t>(stdRela, 184, 0x300);
+    write<std::uint64_t>(stdRela, 192, 0x2000);
+    write<std::uint64_t>(stdRela, 208, 0x60);
+    write<std::uint64_t>(stdRela, 216, 0x60);
+    write<std::uint64_t>(stdRela, 224, 8);
+    write<std::int64_t>(stdRela, 0x300, 7);
+    write<std::uint64_t>(stdRela, 0x308, 0x20E8);
+    write<std::int64_t>(stdRela, 0x310, 8);
+    write<std::uint64_t>(stdRela, 0x318, 24);
+    write<std::int64_t>(stdRela, 0x320, 9);
+    write<std::uint64_t>(stdRela, 0x328, 24);
+    write<std::uint64_t>(stdRela, 0x3E8, 0x2080);
+    write<std::uint64_t>(stdRela, 0x3F0, 8);
+    write<std::uint64_t>(stdRela, 0x3F8, 0x1010);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, stdRela, input.Text, input.TextVaddr).size() == 1,
+            "Strict filter rejected DT_RELA ending exactly at PT_LOAD file end");
+
+    auto stdRelaPastLoad = stdRela;
+    write<std::uint64_t>(stdRelaPastLoad, 0x308, 0x20F0);
+    write<std::uint64_t>(stdRelaPastLoad, 0x3F0, 0x2080);
+    write<std::uint64_t>(stdRelaPastLoad, 0x3F8, 8);
+    write<std::uint64_t>(stdRelaPastLoad, 0x400, 0x1010);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, stdRelaPastLoad, input.Text, input.TextVaddr); },
+                          "Strict filter: virtual range is not file-backed",
+                          "Strict filter accepted DT_RELA extending past PT_LOAD file end into trailing file bytes");
+
+    auto sectionRelPastLoad = stdRela;
+    write<std::uint64_t>(sectionRelPastLoad, 208, 0x70);
+    write<std::uint64_t>(sectionRelPastLoad, 216, 0x70);
+    write<std::uint64_t>(sectionRelPastLoad, 0x308, 0x2090);
+    write<std::int64_t>(sectionRelPastLoad, 0x330, 6);
+    write<std::uint64_t>(sectionRelPastLoad, 0x338, 0x20D8);
+    write<std::int64_t>(sectionRelPastLoad, 0x340, 11);
+    write<std::uint64_t>(sectionRelPastLoad, 0x348, 24);
+    write<std::int64_t>(sectionRelPastLoad, 0x350, 0x6100003F);
+    write<std::uint64_t>(sectionRelPastLoad, 0x358, 48);
+    write<std::uint64_t>(sectionRelPastLoad, 0x390, 0x2080);
+    write<std::uint64_t>(sectionRelPastLoad, 0x398, (std::uint64_t{1} << 32) | 8);
+    write<std::uint64_t>(sectionRelPastLoad, 0x3A0, 0x1010);
+    write<std::uint64_t>(sectionRelPastLoad, 0x3E8, 0);
+    write<std::uint64_t>(sectionRelPastLoad, 0x3F0, 0);
+    write<std::uint64_t>(sectionRelPastLoad, 0x3F8, 0);
+    write<std::uint8_t>(sectionRelPastLoad, 0x3F4, 3);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, sectionRelPastLoad, input.Text, input.TextVaddr); },
+                          "Strict filter: virtual range is not file-backed",
+                          "Strict filter accepted section-symbol RELATIVE lookup past PT_LOAD file end");
+
+    auto stdSymtab = elfFixture(input);
+    stdSymtab.resize(0x600);
+    write<std::uint16_t>(stdSymtab, 56, 3);
+    write<std::uint32_t>(stdSymtab, 176, 2);
+    write<std::uint32_t>(stdSymtab, 180, 6);
+    write<std::uint64_t>(stdSymtab, 184, 0x300);
+    write<std::uint64_t>(stdSymtab, 192, 0x2000);
+    write<std::uint64_t>(stdSymtab, 208, 0x60);
+    write<std::uint64_t>(stdSymtab, 216, 0x60);
+    write<std::uint64_t>(stdSymtab, 224, 8);
+    write<std::int64_t>(stdSymtab, 0x300, 6);
+    write<std::uint64_t>(stdSymtab, 0x308, 0x20D0);
+    write<std::int64_t>(stdSymtab, 0x310, 11);
+    write<std::uint64_t>(stdSymtab, 0x318, 24);
+    write<std::int64_t>(stdSymtab, 0x320, 4);
+    write<std::uint64_t>(stdSymtab, 0x328, 0x2060);
+    write<std::uint32_t>(stdSymtab, 0x360, 1);
+    write<std::uint32_t>(stdSymtab, 0x364, 2);
+    write<std::uint32_t>(stdSymtab, 0x368, 1);
+    write<std::uint32_t>(stdSymtab, 0x36C, 0);
+    write<std::uint32_t>(stdSymtab, 0x370, 0);
+    write<std::uint8_t>(stdSymtab, 0x3EC, 0x12);
+    write<std::uint16_t>(stdSymtab, 0x3EE, 1);
+    write<std::uint64_t>(stdSymtab, 0x3F0, 0x1010);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, stdSymtab, input.Text, input.TextVaddr).size() == 1,
+            "Strict filter rejected DT_SYMTAB ending exactly at PT_LOAD file end");
+
+    auto stdSymtabPastLoad = stdSymtab;
+    write<std::uint64_t>(stdSymtabPastLoad, 0x308, 0x20D8);
+    write<std::uint8_t>(stdSymtabPastLoad, 0x3F4, 0x12);
+    write<std::uint16_t>(stdSymtabPastLoad, 0x3F6, 1);
+    write<std::uint64_t>(stdSymtabPastLoad, 0x3F8, 0x1010);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, stdSymtabPastLoad, input.Text, input.TextVaddr); },
+                          "Strict filter: virtual range is not file-backed",
+                          "Strict filter accepted DT_SYMTAB extending past PT_LOAD file end into trailing file bytes");
+
+    auto emptyGnuBoundary = elfFixture(input);
+    emptyGnuBoundary.resize(0xA00);
+    write<std::uint16_t>(emptyGnuBoundary, 56, 4);
+    write<std::uint32_t>(emptyGnuBoundary, 176, 2);
+    write<std::uint32_t>(emptyGnuBoundary, 180, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 184, 0x300);
+    write<std::uint64_t>(emptyGnuBoundary, 192, 0x2000);
+    write<std::uint64_t>(emptyGnuBoundary, 208, 0x60);
+    write<std::uint64_t>(emptyGnuBoundary, 216, 0x60);
+    write<std::uint64_t>(emptyGnuBoundary, 224, 8);
+    write<std::uint32_t>(emptyGnuBoundary, 232, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 236, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 240, 0x500);
+    write<std::uint64_t>(emptyGnuBoundary, 248, 0x2100);
+    write<std::uint64_t>(emptyGnuBoundary, 264, 48);
+    write<std::uint64_t>(emptyGnuBoundary, 272, 48);
+    write<std::uint64_t>(emptyGnuBoundary, 280, 0x10);
+    write<std::int64_t>(emptyGnuBoundary, 0x300, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 0x308, 0x2100);
+    write<std::int64_t>(emptyGnuBoundary, 0x310, 11);
+    write<std::uint64_t>(emptyGnuBoundary, 0x318, 24);
+    write<std::int64_t>(emptyGnuBoundary, 0x320, 0x6ffffef5);
+    write<std::uint64_t>(emptyGnuBoundary, 0x328, 0x2060);
+    write<std::uint32_t>(emptyGnuBoundary, 0x360, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x364, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x368, 1);
+    write<std::uint32_t>(emptyGnuBoundary, 0x36C, 6);
+    write<std::uint64_t>(emptyGnuBoundary, 0x370, 0);
+    write<std::uint32_t>(emptyGnuBoundary, 0x378, 0);
+    write<std::uint8_t>(emptyGnuBoundary, 0x51C, 0x1A);
+    write<std::uint16_t>(emptyGnuBoundary, 0x51E, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x520, 0x1010);
+    write<std::uint64_t>(emptyGnuBoundary, 40, 0x800);
+    write<std::uint16_t>(emptyGnuBoundary, 58, 64);
+    write<std::uint16_t>(emptyGnuBoundary, 60, 4);
+    write<std::uint32_t>(emptyGnuBoundary, 0x844, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x858, 0x200);
+    write<std::uint64_t>(emptyGnuBoundary, 0x860, input.Text.size());
+    write<std::uint32_t>(emptyGnuBoundary, 0x884, 11);
+    write<std::uint64_t>(emptyGnuBoundary, 0x898, 0x500);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8A0, 48);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8A8, 3);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8AC, 1);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8B8, 24);
+    write<std::uint32_t>(emptyGnuBoundary, 0x8C4, 3);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8D8, 0x530);
+    write<std::uint64_t>(emptyGnuBoundary, 0x8E0, 1);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuBoundary, input.Text, input.TextVaddr); },
+                          "Strict filter: IFUNC resolver is not modeled",
+                          "Empty GNU hash with DT_SYMTAB at PT_LOAD boundary resolved the wrong file offset for symbol count inference");
+
+    auto emptyGnuBoundaryValid = emptyGnuBoundary;
+    write<std::uint8_t>(emptyGnuBoundaryValid, 0x51C, 0x12);
+    require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuBoundaryValid, input.Text, input.TextVaddr).size() == 1,
+            "Empty GNU hash with valid DT_SYMTAB at PT_LOAD boundary was rejected");
+
+    auto emptyGnuOverlap = emptyGnuBoundaryValid;
+    write<std::uint16_t>(emptyGnuOverlap, 56, 5);
+    write<std::uint64_t>(emptyGnuOverlap, 264, 24);
+    write<std::uint64_t>(emptyGnuOverlap, 272, 24);
+    write<std::uint32_t>(emptyGnuOverlap, 288, 1);
+    write<std::uint32_t>(emptyGnuOverlap, 292, 6);
+    write<std::uint64_t>(emptyGnuOverlap, 296, 0x540);
+    write<std::uint64_t>(emptyGnuOverlap, 304, 0x2100);
+    write<std::uint64_t>(emptyGnuOverlap, 320, 48);
+    write<std::uint64_t>(emptyGnuOverlap, 328, 48);
+    write<std::uint64_t>(emptyGnuOverlap, 336, 0x10);
+    write<std::uint8_t>(emptyGnuOverlap, 0x55C, 0x12);
+    write<std::uint16_t>(emptyGnuOverlap, 0x55E, 1);
+    write<std::uint64_t>(emptyGnuOverlap, 0x560, 0x1010);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, emptyGnuOverlap, input.Text, input.TextVaddr); },
+                          "Strict filter: virtual range is not file-backed",
+                          "Empty GNU hash switched PT_LOAD mappings between symbol count inference and reading");
+
+    auto duplicateDynamic = elfFixture(input);
+    duplicateDynamic.resize(0x600);
+    write<std::uint16_t>(duplicateDynamic, 56, 4);
+    write<std::uint32_t>(duplicateDynamic, 176, 2);
+    write<std::uint32_t>(duplicateDynamic, 180, 6);
+    write<std::uint64_t>(duplicateDynamic, 184, 0x300);
+    write<std::uint64_t>(duplicateDynamic, 192, 0x2000);
+    write<std::uint64_t>(duplicateDynamic, 208, 0x20);
+    write<std::uint64_t>(duplicateDynamic, 216, 0x20);
+    write<std::uint64_t>(duplicateDynamic, 224, 8);
+    write<std::uint32_t>(duplicateDynamic, 232, 2);
+    write<std::uint32_t>(duplicateDynamic, 236, 6);
+    write<std::uint64_t>(duplicateDynamic, 240, 0x340);
+    write<std::uint64_t>(duplicateDynamic, 248, 0x2040);
+    write<std::uint64_t>(duplicateDynamic, 264, 0x20);
+    write<std::uint64_t>(duplicateDynamic, 272, 0x20);
+    write<std::uint64_t>(duplicateDynamic, 280, 8);
+    requireFailureMessage([&] { (void)Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, duplicateDynamic, input.Text, input.TextVaddr); },
+                          "Strict filter: multiple dynamic segments",
+                          "Strict filter accepted a second PT_DYNAMIC segment after an empty first PT_DYNAMIC");
 }
 
 void duplicatePointerRelocations() {
@@ -1558,6 +1945,32 @@ void gnuHashSymbolBounds() {
     require(Relinker::MakeStrictUnusedNidFilter(testProgress)->Filter(references, bytes, input.Text, input.TextVaddr).size() == 1,
             "Valid GNU hash table was rejected by strict filter");
 
+    auto emptyHash = bytes;
+    write<std::uint32_t>(emptyHash, 0x378, 0);
+    write<std::uint64_t>(emptyHash, 40, 0x800);
+    write<std::uint16_t>(emptyHash, 58, 64);
+    write<std::uint16_t>(emptyHash, 60, 4);
+    write<std::uint32_t>(emptyHash, 0x844, 1);
+    write<std::uint64_t>(emptyHash, 0x858, 0x200);
+    write<std::uint64_t>(emptyHash, 0x860, input.Text.size());
+    write<std::uint32_t>(emptyHash, 0x884, 11);
+    write<std::uint64_t>(emptyHash, 0x898, 0x600);
+    write<std::uint64_t>(emptyHash, 0x8A0, 48);
+    write<std::uint32_t>(emptyHash, 0x8A8, 3);
+    write<std::uint32_t>(emptyHash, 0x8AC, 1);
+    write<std::uint64_t>(emptyHash, 0x8B8, 24);
+    write<std::uint32_t>(emptyHash, 0x8C4, 3);
+    write<std::uint64_t>(emptyHash, 0x8D8, 0x630);
+    write<std::uint64_t>(emptyHash, 0x8E0, 1);
+    const auto filter = Relinker::MakeStrictUnusedNidFilter(testProgress);
+    require(filter->Filter(references, emptyHash, input.Text, input.TextVaddr).size() == 1,
+            "Empty GNU hash lost the import reached through a dynamic symbol");
+
+    write<std::uint64_t>(emptyHash, 40, emptyHash.size());
+    requireFailureMessage([&] {
+        filter->Filter(references, emptyHash, input.Text, input.TextVaddr);
+    }, "Section header table out of bounds", "Empty GNU hash accepted a truncated section table");
+
     auto badHeader = bytes;
     write<std::uint32_t>(badHeader, 0x360, 0);
     requireFailureMessage([&] {
@@ -1659,10 +2072,24 @@ void symbolCountApproachingUint32MaxBounds() {
     }, "Strict filter: symbol count exceeds image size", "Symbol count approaching UINT32_MAX without overflow was incorrectly accepted");
 }
 
+void defaultFilterExtraLandingPadRoots() {
+    auto input = fixture();
+    emit(input, 0, {0x0F, 0x0B});
+    importThunk(input, 64, 0x2000);
+    const auto bytes = elfFixture(input);
+    const std::vector<Relinker::NidReference> references = {{"target", {}, 6, 0x300, 0x2000, 0}};
+    const auto filter = Relinker::MakeUnusedNidFilter();
+    const auto pruned = filter->Filter(references, bytes, input.Text, input.TextVaddr, {});
+    require(pruned.empty(), "Default filter kept import in unreachable landing pad without extra root");
+    const auto kept = filter->Filter(references, bytes, input.Text, input.TextVaddr, {input.TextVaddr + 64});
+    require(kept.size() == 1, "Default filter dropped import in landing pad added as extra root");
+}
+
 }
 
 int main() {
     try {
+        defaultFilterExtraLandingPadRoots();
         deadTailAndExplicitEntry();
         ud1DeadTail();
         conditionalTailCall();
@@ -1688,6 +2115,7 @@ int main() {
         pltCompactorBounds();
         relativeRelocationTableBounds();
         sceDynlibDataOffsets();
+        strictFilterTableBounds();
         duplicatePointerRelocations();
         constructorArrayBounds();
         negativeRelativeRelocationTarget();

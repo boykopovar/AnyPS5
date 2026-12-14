@@ -30,10 +30,11 @@ differ inside a container:
     present. A PT_PHDR mapping different bytes from the input table is refused.
 
 Only decrypted containers are handled. A container whose load segments all look
-encrypted, or whose segments of 0x1000 bytes or more near eight bits per byte
-hold more than half of the load bytes, is refused instead of copied: the entropy
-of each load segment is measured at its start, middle and end, and the segments
-near eight bits per byte at all three are reported.
+encrypted is refused instead of copied. So is one with an executable load segment
+that looks encrypted, when such segments of 0x1000 bytes or more hold more than
+half of the load bytes; without one, high-entropy bytes are taken for compressed
+data. The entropy of each load segment is measured at its start, middle and end,
+and the segments near eight bits per byte at all three are reported.
 
 usage: unwrap_self.py <input.self> <output.elf> [--verbose]
 """
@@ -64,6 +65,7 @@ PT_DYNAMIC = 2
 PT_INTERP = 3
 PT_NOTE = 4
 PT_PHDR = 6
+PF_X = 1
 ENTROPY_LIMIT = 7.5
 ENTROPY_SAMPLE = 0x10000
 ENTROPY_LARGE = 0x1000
@@ -86,6 +88,7 @@ PHDR_NAMES = {
 }
 
 PT_TLS = 7
+PT_SCE_VERSION = 0x6FFFFF01
 
 
 class Refused(Exception):
@@ -116,10 +119,7 @@ def read_records(data):
     return records
 
 
-def parse_elf(data):
-    inner = data.find(b"\x7fELF")
-    if inner < 0:
-        raise Refused("no inner ELF header")
+def parse_elf_at(data, inner):
     if inner + 0x40 > len(data):
         raise Refused("inner ELF header is truncated")
     header = bytearray(data[inner:inner + 0x40])
@@ -166,6 +166,22 @@ def parse_elf(data):
             "align": alignment, "source": file_offset, "host": None, "container": None,
         })
     return inner, header, headers
+
+
+
+def parse_elf(data):
+    inner = data.find(b"\x7fELF")
+    if inner < 0:
+        raise Refused("no inner ELF header")
+    first_error = None
+    while inner >= 0:
+        try:
+            return parse_elf_at(data, inner)
+        except Refused as error:
+            if first_error is None:
+                first_error = error
+        inner = data.find(b"\x7fELF", inner + 1)
+    raise first_error
 
 
 def place_segments(data, headers, records):
@@ -215,6 +231,8 @@ def place_segments(data, headers, records):
             header["source"] = cursor
             cursor += header["size"]
             if cursor > len(data):
+                if header["type"] != PT_SCE_VERSION:
+                    raise Refused("segment %d does not fit the file" % header["index"])
                 header["source"] = 0
                 header["size"] = 0
     for header in loads:
@@ -290,6 +308,8 @@ def place_segments(data, headers, records):
             if header["source"] > len(data):
                 header["source"] = len(data)
             keep = max(0, len(data) - header["source"])
+            if header["size"] > keep and header["type"] not in (PT_SCE_VERSION, PT_NOTE):
+                raise Refused("segment %d does not fit the file" % header["index"])
             header["size"] = min(header["size"], keep)
             header["memory"] = min(header["memory"], keep)
 
@@ -313,6 +333,7 @@ def segment_entropy(data, header):
 def check_decrypted(data, headers):
     encrypted = []
     encrypted_large = 0
+    encrypted_code = False
     total = 0
     for header in headers:
         if header["type"] != PT_LOAD or header["size"] == 0:
@@ -321,10 +342,11 @@ def check_decrypted(data, headers):
         value = segment_entropy(data, header)
         if value >= ENTROPY_LIMIT:
             encrypted.append((header["index"], header["source"], value))
+            encrypted_code = encrypted_code or bool(header.get("flags", 0) & PF_X)
             if header["size"] >= ENTROPY_LARGE:
                 encrypted_large += header["size"]
     every = len(encrypted) == len([h for h in headers if h["type"] == PT_LOAD and h["size"]])
-    if encrypted and (every or encrypted_large * 2 > total):
+    if encrypted and (every or (encrypted_code and encrypted_large * 2 > total)):
         listed = ", ".join("segment %d at %#x (%.2f bits per byte)" % item for item in encrypted)
         if every:
             raise Refused("every load segment looks encrypted: " + listed)

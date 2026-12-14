@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <iterator>
+#include <string>
 #include <thread>
 
 namespace {
@@ -81,6 +82,11 @@ void Results() {
     ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
     Require(sceMsgDialogGetStatus() == StatusFinished, "the second dialog did not finish");
     Require(sceMsgDialogGetResult(&result) == 0 && result.button_id == 1, "the picked YES button was not returned");
+    Require(sceMsgDialogOpen(&param) == 0 && Session() == ModalDialogState::Showing, "a third dialog was not shown");
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Next);
+    ModalDialogPublishInput_nid_postfix(ModalDialogInputKind::Confirm);
+    Require(sceMsgDialogClose() == ErrNotRunning, "an answered dialog could be closed before its status was read");
+    Require(sceMsgDialogGetStatus() == StatusFinished && sceMsgDialogGetResult(&result) == 0 && result.button_id == 2, "closing an answered dialog discarded the picked NO button");
     Require(sceMsgDialogTerminate() == 0, "terminate");
     Require(sceMsgDialogGetResult(&result) == ErrNotInitialized, "a result after terminate");
     ModalDialogSetPresenter_nid_postfix(false);
@@ -201,6 +207,26 @@ void WithoutFlips() {
     ModalDialogSetPresenter_nid_postfix(false);
 }
 
+void LogTextSanitization() {
+    const std::string utf8 = "Caf\xC3\xA9 \xE4\xB8\xAD \xF0\x9F\x98\x80";
+    Require(MsgDialog::LogText(utf8) == utf8, "valid multi-byte UTF-8 text was not preserved");
+
+    const std::string controls = std::string("a\0b\x01\x1F\n~\x7F", 8);
+    Require(MsgDialog::LogText(controls) == "a?b??\n~?", "ASCII control bytes or DEL were not sanitized");
+
+    const std::string splitAt159 = std::string(159, 'a') + "\xC3\xA9";
+    Require(MsgDialog::LogText(splitAt159) == std::string(159, 'a'), "truncation at 160 bytes split a 2-byte UTF-8 character");
+
+    const std::string fitAt160 = std::string(158, 'a') + "\xC3\xA9";
+    Require(MsgDialog::LogText(fitAt160) == fitAt160, "2-byte UTF-8 character fitting in 160 bytes was truncated");
+
+    const std::string split3At158 = std::string(158, 'a') + "\xE4\xB8\xAD";
+    Require(MsgDialog::LogText(split3At158) == std::string(158, 'a'), "truncation at 160 bytes split a 3-byte UTF-8 character");
+
+    const std::string invalidBytes = "ok\xFF\x80\xC0\xAF\xE0\x9F\xBF\xED\xA0\x80\xF0\x8F\xBF\xBF\xF4\x90\x80\x80!";
+    Require(MsgDialog::LogText(invalidBytes) == "ok??????????????????!", "invalid UTF-8 bytes were not replaced with '?'");
+}
+
 }
 
 int main() {
@@ -210,5 +236,6 @@ int main() {
     NotPresented();
     WithoutFlips();
     OtherLibraryDialog();
+    LogTextSanitization();
     ModalDialogSetPresenter_nid_postfix(false);
 }

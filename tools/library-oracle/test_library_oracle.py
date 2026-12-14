@@ -171,17 +171,17 @@ class FetchTests(unittest.TestCase):
 
 class ModuleTests(unittest.TestCase):
     def test_required_modules_asks_the_replay_for_the_chain_it_resolves_through(self):
-        run = Script(Done(0, "MODULE\tlibc.prx\nMODULE\tlibkernel.prx\n", ""))
-        self.assertEqual(library_oracle.required_modules("replay", run), ["libc.prx", "libkernel.prx"])
-        self.assertEqual(run.commands, [["replay", "--required-modules"]])
+        run = Script(Done(0, "MODULE\tlibc.prx\nMODULE\tlibkernel.prx\nUNLOADABLE\tlibkernel.prx\tlibstdc++-6.dll not found\n", ""))
+        self.assertEqual(library_oracle.required_modules("replay", "/m/unpatched", run), {"libc.prx": "", "libkernel.prx": "libstdc++-6.dll not found"})
+        self.assertEqual(run.commands, [["replay", "--required-modules", "/m/unpatched"]])
 
     def test_required_modules_stays_quiet_about_a_replay_that_does_not_answer(self):
         run = Script(Done(2, "", "usage: replay MODULE_DIRECTORY ...\n"))
-        self.assertIsNone(library_oracle.required_modules("replay", run))
+        self.assertIsNone(library_oracle.required_modules("replay", "/m/unpatched", run))
 
     def test_required_modules_stays_quiet_when_the_replay_cannot_be_started(self):
         run = Script(FileNotFoundError(2, "No such file or directory"))
-        self.assertIsNone(library_oracle.required_modules("replay", run))
+        self.assertIsNone(library_oracle.required_modules("replay", "/m/unpatched", run))
 
     def test_absent_modules_names_the_chain_files_the_directory_lacks(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -207,8 +207,18 @@ class ModuleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "libc.prx").write_bytes(b"")
             note = library_oracle.missing_warning("replay", directory, {"a": ("missing", "scePthreadBarrierInit")}, run) or ""
-            self.assertEqual(run.commands, [["replay", "--required-modules"]])
+            self.assertEqual(run.commands, [["replay", "--required-modules", directory]])
             self.assertIn(f"libkernel_sys.prx is not in {directory}", note)
+
+    def test_a_missing_case_names_the_module_that_does_not_load_and_its_absent_runtime_libraries(self):
+        run = Script(Done(0, "MODULE\tlibc.prx\nUNLOADABLE\tlibc.prx\tlibstdc++-6.dll, libgcc_s_seh-1.dll not found\n"
+                             "MODULE\tlibScePosix.prx\nUNLOADABLE\tlibScePosix.prx\tnot found\n", ""))
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "libc.prx").write_bytes(b"")
+            note = library_oracle.missing_warning("replay", directory, {"a": ("missing", "strtol")}, run) or ""
+            self.assertIn(f"libScePosix.prx is not in {directory}", note)
+            self.assertIn(f"libc.prx (libstdc++-6.dll, libgcc_s_seh-1.dll not found) in {directory} does not load", note)
+            self.assertNotIn("libScePosix.prx (", note)
 
     def test_the_search_path_gets_no_empty_entry_when_the_variable_is_unset_or_empty(self):
         names = ("PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")

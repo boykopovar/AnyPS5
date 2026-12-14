@@ -9,6 +9,7 @@
 #include <cerrno>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <atomic>
 #include <array>
@@ -644,6 +645,9 @@ int APS5_VABI sceUserServiceGetTraditionalChineseInputType(int user_id, int32_t*
 }
 
 int APS5_VABI sceUserServiceGetNpAccountId(int user_id, uint64_t* account_id) {
+ if (!initialized.load()) {
+  return USER_SERVICE_ERROR_NOT_INITIALIZED;
+ }
  if (account_id == nullptr) {
   return USER_SERVICE_ERROR_INVALID_ARGUMENT;
  }
@@ -3053,8 +3057,16 @@ int APS5_VABI sceUserServiceGetUserGroupNameList(int groupIndex, char* nameList,
     if (size != 0x110 || !groupValid) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;
     }
-    const bool countWritable = GuestWritable_nid_no_patch(count, sizeof(*count));
-    const bool namesWritable = GuestWritable_nid_no_patch(nameList, size);
+    bool countWritable = false;
+    {
+        GuestArena::HostWrite guard(count, sizeof(*count));
+        countWritable = guard.Open() && GuestWritable_nid_no_patch(count, sizeof(*count));
+    }
+    bool namesWritable = false;
+    {
+        GuestArena::HostWrite guard(nameList, size);
+        namesWritable = guard.Open() && GuestWritable_nid_no_patch(nameList, size);
+    }
     errno = savedErrno;
     if (!countWritable || !namesWritable) {
         return USER_SERVICE_ERROR_INVALID_ARGUMENT;

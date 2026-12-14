@@ -60,6 +60,8 @@ std::atomic<std::uint32_t> currentPage{0};
 std::atomic<std::uint64_t> gpuTotal{0};
 std::atomic<std::uint64_t> driverTotal{0};
 std::atomic<std::uint64_t> pipelineTotal{0};
+std::atomic<std::uint64_t> drawPacketTotal{0};
+std::atomic<std::uint64_t> dispatchPacketTotal{0};
 std::atomic<OverlayDriverCounters (*)()> driverCounters{nullptr};
 
 struct PacketCounterRegistry {
@@ -177,6 +179,18 @@ void PerformanceCounters::AddDriverNanoseconds(std::uint64_t nanoseconds) {
 
 void PerformanceCounters::CountPipeline() {
     pipelineTotal.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PerformanceCounters::AddPacketNanoseconds(bool draw, std::uint64_t nanoseconds) {
+    (draw ? drawPacketTotal : dispatchPacketTotal).fetch_add(nanoseconds, std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DrawPacketNanoseconds() {
+    return drawPacketTotal.load(std::memory_order_relaxed);
+}
+
+std::uint64_t PerformanceCounters::DispatchPacketNanoseconds() {
+    return dispatchPacketTotal.load(std::memory_order_relaxed);
 }
 
 std::uint64_t PerformanceCounters::GpuNanoseconds() {
@@ -623,9 +637,7 @@ std::optional<OverlayMemory> ReadVramBudget(const Graphics::Context& context) {
     if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return std::nullopt;
     const auto heap = Graphics::LargestDeviceLocalHeap(context.memory);
     if (!heap) return std::nullopt;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-    context.memoryProperties2(context.physical, &properties);
+    const auto reported = context.ReportedBudget();
     if (reported.heapBudget[*heap] == 0) return std::nullopt;
     return OverlayMemory{reported.heapUsage[*heap], reported.heapBudget[*heap]};
 }

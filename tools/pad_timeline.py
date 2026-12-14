@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from pad_input import BUTTONS, COMMAND_FILE_BYTES, next_sequence, replace_command
+from pad_input import BUTTONS, COMMAND_FILE_BYTES, MAX_SEQUENCE, next_sequence, replace_command
 
 
 def load_timeline(path):
@@ -28,7 +28,7 @@ def integer(value, field, minimum, maximum):
 
 
 def compile_timeline(document, sequence, repeat=1, gap_ms=200):
-    integer(sequence, "sequence", 1, 2**64 - 1)
+    integer(sequence, "sequence", 1, MAX_SEQUENCE)
     integer(repeat, "repeat", 1, 4096)
     integer(gap_ms, "gap_ms", 0, 3600000)
     if not isinstance(document, dict) or set(document) != {"version", "events"}:
@@ -113,15 +113,23 @@ def main(argv=None):
     parser.add_argument("--gap-ms", type=int, default=200)
     args = parser.parse_args(argv)
     try:
-        if os.path.realpath(args.timeline) == os.path.realpath(args.path) or (args.path.exists() and os.path.samefile(args.timeline, args.path)):
+        path = args.path
+        if path.is_symlink():
+            try:
+                path = path.resolve()
+            except RuntimeError as error:
+                raise ValueError(f"symbolic link loop: {args.path}") from error
+            if path.is_symlink():
+                raise ValueError(f"symbolic link loop: {args.path}")
+        if os.path.realpath(args.timeline) == os.path.realpath(path) or (path.exists() and os.path.samefile(args.timeline, path)):
             raise ValueError("the command file must be separate from the timeline JSON")
-        if args.path.is_dir():
+        if path.is_dir():
             raise ValueError(f"{args.path} is a directory")
-        if not args.path.parent.is_dir():
-            raise ValueError(f"directory does not exist: {args.path.parent}")
+        if not path.parent.is_dir():
+            raise ValueError(f"directory does not exist: {path.parent}")
         document = load_timeline(args.timeline)
-        text = compile_timeline(document, next_sequence(args.path), args.repeat, args.gap_ms)
-        queue_timeline(args.path, text)
+        text = compile_timeline(document, next_sequence(path), args.repeat, args.gap_ms)
+        queue_timeline(path, text)
     except (OSError, ValueError, RecursionError) as error:
         parser.exit(2, f"pad_timeline: {error}\n")
     print(f"Queued {len(text.splitlines()) - 1} timed events in {args.path}")

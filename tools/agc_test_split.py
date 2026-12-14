@@ -19,6 +19,7 @@ INCLUDE = [
 
 OPEN = {"if": "endif", "foreach": "endforeach", "while": "endwhile", "function": "endfunction", "macro": "endmacro", "block": "endblock"}
 BRANCH = {"elseif", "else"}
+BRACKET = re.compile(r"\[(=*)\[")
 CALL = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(")
 UNIT = re.compile(r"[a-z][a-z0-9_]*_tests")
 MENTION = re.compile(r"(?<![A-Za-z0-9_{])[a-z][a-z0-9_]*_tests(?![A-Za-z0-9_])")
@@ -90,20 +91,20 @@ def arguments_of(text, position, line):
             token = (token or "") + text[position + 1:end]
             position = end + 1
             continue
-        bracket = re.match(r"\[(=*)\[", text[position:position + 32])
+        bracket = BRACKET.match(text, position)
         if bracket and token is None:
             close = text.find("]" + bracket[1] + "]", position + len(bracket[0]))
             if close < 0:
                 raise SplitError(f"line {line + 1}: unterminated bracket argument")
             value = text[position + len(bracket[0]):close]
             line += value.count("\n")
-            arguments.append(value)
+            arguments.append(value.removeprefix("\n"))
             position = close + len(bracket[0])
             continue
         if character == "#":
-            comment = re.match(r"#\[(=*)\[", text[position:position + 32])
+            comment = BRACKET.match(text, position + 1)
             if comment:
-                close = text.find("]" + comment[1] + "]", position + len(comment[0]))
+                close = text.find("]" + comment[1] + "]", comment.end())
                 if close < 0:
                     raise SplitError(f"line {line + 1}: unterminated bracket comment")
                 close += len(comment[1]) + 2
@@ -145,6 +146,17 @@ def commands(text):
     while index < len(lines):
         stripped = lines[index].strip()
         if not stripped or stripped.startswith("#"):
+            position = offsets[index] + lines[index].find("#")
+            comment = stripped and BRACKET.match(text, position + 1)
+            while comment:
+                close = text.find("]" + comment[1] + "]", comment.end())
+                if close < 0:
+                    raise SplitError(f"line {index + 1}: unterminated bracket comment")
+                index += text.count("\n", position, close)
+                position = close + len(comment[1]) + 2
+                rest = text[position:offsets[index + 1] - 1]
+                position += len(rest) - len(rest.lstrip())
+                comment = rest.lstrip().startswith("#") and BRACKET.match(text, position + 1)
             index += 1
             continue
         call = CALL.match(lines[index])
@@ -722,7 +734,9 @@ def fragment_text(lines, members):
             stack.append(block)
         if out and separated and out[-1].strip() and not opener(out[-1]):
             out.append("")
-        out.extend(line for line in lines[first:atom.node.last + 1] if not line.lstrip().startswith("#"))
+        inside = {index for command in flatten(atom.node) for index in range(command.first + 1, command.last + 1)}
+        out.extend(line for index, line in enumerate(lines[first:atom.node.last + 1], first)
+                   if index in inside or not line.lstrip().startswith("#"))
     while stack:
         block = stack.pop()
         out.extend(lines[block.end.first:block.end.last + 1])
@@ -864,8 +878,10 @@ def apply_change(base, change, lists, read, execution=()):
         if before == after:
             continue
         path = fragment_path(name)
-        merged, clash = merge(before, read(path), after, path)
-        written[path] = merged
+        current = read(path)
+        merged, clash = merge(before, current or "", after, path)
+        if current is not None or merged:
+            written[path] = merged
         if clash:
             conflicted.append(path)
     return written, conflicted
@@ -883,10 +899,13 @@ def command_resolve(root):
     if is_split(base) or is_split(ours) == is_split(theirs):
         sys.exit(f"{LISTS}: the conflict is not between a change made before the split and the split; resolve it by hand")
     lists, change = (ours, theirs) if is_split(ours) else (theirs, ours)
+    deleted_fragments = set(git(root, "ls-files", "--deleted", "-z", "--", FRAGMENTS).split("\0"))
 
     def read(path):
         file = root / path
-        return file.read_text(encoding="utf-8") if file.exists() else ""
+        if file.exists():
+            return file.read_text(encoding="utf-8")
+        return "" if path in deleted_fragments else None
 
     try:
         written, conflicted = apply_change(base, change, lists, read, known_targets(root))
@@ -918,12 +937,17 @@ def main(argv=None):
                              f"resolve: during a rebase or merge stopped on {LISTS}, apply the change's registrations to the "
                              "fragments and stage them")
     args = parser.parse_args(argv)
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
-    if os.name == "nt" and not root.is_dir():
-        root = (Path.cwd() / git(Path.cwd(), "rev-parse", "--show-cdup").strip()).resolve()
+    try:
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").removesuffix("\n"))
+        if os.name == "nt" and not root.is_dir():
+            root = (Path.cwd() / git(Path.cwd(), "rev-parse", "--show-cdup").strip()).resolve()
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"not a git repository: {error}")
     try:
         {"refactor": command_refactor, "split": command_split, "resolve": command_resolve}[args.command](root)
     except SplitError as error:
+        sys.exit(f"{LISTS}: {error}")
+    except OSError as error:
         sys.exit(f"{LISTS}: {error}")
 
 
