@@ -453,6 +453,21 @@ if(BUILD_TESTING)
     endif()
 endif()
 
+target_sources(libSceIcu PRIVATE BreakIteratorLocales.cpp)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_break_iterator_locales_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/BreakIteratorLocales.cpp)
+    target_include_directories(guest_icu_break_iterator_locales_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_break_iterator_locales_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_break_iterator_locales_tests)
+    add_test(NAME guest_icu_break_iterator_locales COMMAND guest_icu_break_iterator_locales_tests)
+    set_tests_properties(guest_icu_break_iterator_locales PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_break_iterator_locales PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
 target_sources(libSceIcu PRIVATE HashtableObject.cpp)
 
 if(BUILD_TESTING)

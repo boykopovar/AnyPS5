@@ -45,6 +45,7 @@
 #include "StringEnumerationObject.hpp"
 #include "Script.hpp"
 #include "SupplementalRegion.hpp"
+#include "BreakIteratorLocales.hpp"
 #include "ScriptCode.hpp"
 #include "CaseMapping.hpp"
 #include "Bidi.hpp"
