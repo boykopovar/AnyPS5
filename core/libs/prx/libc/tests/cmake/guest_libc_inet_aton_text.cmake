@@ -1,0 +1,12 @@
+if(BUILD_TESTING)
+add_test_executable(guest_libc_inet_aton_text_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcInetAtonText.cpp)
+target_include_directories(guest_libc_inet_aton_text_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(guest_libc_inet_aton_text_tests PRIVATE libc libkernel)
+configure_windows_unwind(guest_libc_inet_aton_text_tests)
+add_test(NAME guest_libc_inet_aton_text COMMAND guest_libc_inet_aton_text_tests)
+set_tests_properties(guest_libc_inet_aton_text PROPERTIES TIMEOUT 20)
+if(WIN32)
+    set_tests_properties(guest_libc_inet_aton_text PROPERTIES ENVIRONMENT_MODIFICATION
+        "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+endif()
