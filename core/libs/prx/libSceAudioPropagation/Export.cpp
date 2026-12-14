@@ -300,9 +300,23 @@ void destroyObject(AudioPropagationHandle system, AudioPropagationHandle handle,
     state.objects.erase(handle);
 }
 
-std::int32_t writeRaysCount(std::uint32_t* count, const char* function) {
+std::int32_t checkedRayCount(std::uint32_t* count, std::uint32_t expected, const char* function) {
     require(count != nullptr, function);
-    return copyGuestOut(count, std::uint32_t{0}) ? 0 : ErrorNullPointer;
+    std::uint32_t capacity = 0;
+    if (!copyGuestIn(capacity, count)) return ErrorNullPointer;
+    if (capacity != expected) return ErrorInvalidArgument;
+    if (!copyGuestOut(count, capacity)) return ErrorNullPointer;
+    return 0;
+}
+
+std::int32_t validateRays(const void* rays, std::uint32_t count) {
+    for (std::uint32_t index = 0; index < count; ++index) {
+        Ray ray{};
+        const auto* at = reinterpret_cast<const Ray*>(static_cast<const std::byte*>(rays) + static_cast<std::size_t>(index) * RaySize);
+        if (!copyGuestIn(ray, at)) return ErrorNullPointer;
+        if (ray.desc.id != RayId || ray.desc.size != RaySize) return ErrorInvalidDescriptor;
+    }
+    return 0;
 }
 
 void requireNoPropagation(bool none, const char* function) {
@@ -722,7 +736,8 @@ std::int32_t APS5_VABI sceAudioPropagationSystemGetRays(AudioPropagationHandle s
     std::lock_guard lock(state.mutex);
     requireSystem(state, system, __func__);
     require(rays != nullptr, __func__);
-    return writeRaysCount(count, __func__);
+    const auto result = checkedRayCount(count, SystemRayCount, __func__);
+    return result != 0 ? result : validateRays(rays, SystemRayCount);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSystemSetRays(AudioPropagationHandle system, const void* rays, std::uint32_t count) {
@@ -928,7 +943,8 @@ std::int32_t APS5_VABI sceAudioPropagationSourceGetRays(AudioPropagationHandle s
     std::lock_guard lock(state.mutex);
     requireObject(state, source, Kind::Source, __func__);
     require(rays != nullptr, __func__);
-    return writeRaysCount(count, __func__);
+    const auto result = checkedRayCount(count, SourceRayCount, __func__);
+    return result != 0 ? result : validateRays(rays, SourceRayCount);
 }
 
 std::int32_t APS5_VABI sceAudioPropagationSourceCalculateAudioPaths(AudioPropagationHandle source, const void* rays, std::uint32_t rayCount, std::uint32_t reflectionOrder, void* paths, std::uint32_t pathCount) {
