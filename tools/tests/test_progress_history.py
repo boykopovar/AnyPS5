@@ -769,14 +769,24 @@ class ProgressHistoryTests(unittest.TestCase):
                     "shaders": {"done": 1, "total": 1, "percent": 100.0}}
         points = [point("2026-01-01", 100), point("2026-01-02", 1505), point("2026-01-03", 1490)]
         svg = progress_history.daily(points)
-        ET.fromstring(svg)
+        root = ET.fromstring(svg)
         self.assertIn("2026-01-02: +1,405 implemented", svg)
         self.assertIn("2026-01-03: -15 implemented", svg)
         self.assertIn("Last 2 days +1,390", svg)
         self.assertIn("Last day -15", svg)
-        self.assertEqual(svg.count("<rect x="), 2)
+        bars = [rect for rect in root.findall("{*}rect") if rect.get("fill") == progress_history.LIBRARY_SERIES[2]]
+        self.assertEqual(len(bars), 2)
+        self.assertTrue(all(float(bar.get("height")) > 0 for bar in bars))
         self.assertEqual(progress_history.daily(points[:1]), "")
         self.assertIn("implemented per day", progress_history.page(points))
+
+    def test_daily_zero_has_a_tooltip_target(self):
+        libraries = {"done": 10, "total": 100, "percent": 10}
+        points = [{"date": day, "libraries": libraries} for day in ("2026-01-01", "2026-01-02")]
+        chart = ET.fromstring(progress_history.daily(points))
+        target = next(rect for rect in chart.findall("{*}rect") if rect.find("{*}title") is not None)
+        self.assertEqual(target.findtext("{*}title"), "2026-01-02: +0 implemented")
+        self.assertGreater(float(target.get("height")), 0)
 
     def test_axis_labels_fall_on_calendar_days_without_commits(self):
         start = date(2026, 8, 3).toordinal()

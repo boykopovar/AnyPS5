@@ -1,0 +1,6 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Frame capture of GPU-visible host ranges](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) - unwatched full pages and registered partial-page bytes are compared before deltas. Seeded watched full pages are compared once before their baselines are dropped; partial edges keep their baselines even under write watch. Ordinary checkpoints with tracked GPU-visible Host ranges settle outstanding work before inspecting memory, including at the final boundary. A stalled submission can therefore stop capture even if the bytes ultimately stay unchanged. Edge baselines retain up to two pages per snapshot piece. `Section` ranges get no deltas. Closes when: section ranges are tracked and watched edge comparisons distinguish CPU stores from replayed GPU writes.
+- [Host allocation reuse during capture](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) - retained Host spans do not revalidate allocation identity or current GPU eligibility. A replacement at the same address gets no new range snapshot; unwatched page and edge comparisons can persist readable replacement bytes even if the new allocation is not GPU-visible. Closes when: retained spans follow allocation lifetimes and re-registration snapshots the new eligible allocation.
