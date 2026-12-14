@@ -525,9 +525,6 @@ APS5_EXPORT("XpAJ1Ckg-q4", CMAC_Update_nid_no_patch);
 __asm__(APS5_ASM_FUNCTION("OCSP_resp_count_nid_no_patch") "jmp *__imp_OCSP_resp_count_nid_postfix(%rip)\n");
 APS5_EXPORT("Y4NRPm9miAc", OCSP_resp_count_nid_no_patch);
 
-__asm__(APS5_ASM_FUNCTION("ASN1_STRING_data_nid_no_patch") "jmp *__imp_ASN1_STRING_data_nid_postfix(%rip)\n");
-APS5_EXPORT("YcJlolMfV0k", ASN1_STRING_data_nid_no_patch);
-
 __asm__(APS5_ASM_FUNCTION("X509_free_nid_no_patch") "jmp *__imp_X509_free_nid_postfix(%rip)\n");
 APS5_EXPORT("YgfU8FqE-38", X509_free_nid_no_patch);
 
