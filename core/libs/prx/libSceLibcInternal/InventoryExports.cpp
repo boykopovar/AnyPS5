@@ -51,76 +51,6 @@ int APS5_VABI libSceLibcInternalInventory_002_nid_no_patch() {
 }
 APS5_EXPORT("HpAlvhNKb2Y", libSceLibcInternalInventory_002_nid_no_patch);
 
-int APS5_VABI libSceLibcInternalInventory_003_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("5bQqdR3hTZw", libSceLibcInternalInventory_003_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_004_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("1kvQkOSaaVo", libSceLibcInternalInventory_004_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_005_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("bBGvmspg3Xs", libSceLibcInternalInventory_005_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_006_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("95MaQlRbfC8", libSceLibcInternalInventory_006_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_007_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ki5SQPsB4m4", libSceLibcInternalInventory_007_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_008_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("6F1JfiING18", libSceLibcInternalInventory_008_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_009_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("HmcMLz3cPkM", libSceLibcInternalInventory_009_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_010_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("pyBabUesXN4", libSceLibcInternalInventory_010_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_011_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("uROsAczW6OU", libSceLibcInternalInventory_011_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_012_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("X69UlAXF-Oc", libSceLibcInternalInventory_012_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_013_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("GS1AvxBwVgY", libSceLibcInternalInventory_013_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_014_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("sTaUDDnGOpE", libSceLibcInternalInventory_014_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_015_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("OM0FnA7Tldk", libSceLibcInternalInventory_015_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_016_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("uVOxy7dQTFc", libSceLibcInternalInventory_016_nid_no_patch);
-
 int APS5_VABI libSceLibcInternalInventory_017_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -296,36 +226,6 @@ int APS5_VABI libSceLibcInternalInventory_083_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("pMWnITHysPc", libSceLibcInternalInventory_083_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_084_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("m7qAgircaZY", libSceLibcInternalInventory_084_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_085_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0il9qdo6fhs", libSceLibcInternalInventory_085_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_086_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0AeC+qCELEA", libSceLibcInternalInventory_086_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_087_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("iCoD0EOIbTM", libSceLibcInternalInventory_087_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_088_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("TDhjx3nyaoU", libSceLibcInternalInventory_088_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_089_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("0TADyPWrobI", libSceLibcInternalInventory_089_nid_no_patch);
 
 void APS5_VABI libSceLibcInternalInventory_090_nid_no_patch(void* self) {
     CodecvtUtf32Delete_nid_no_patch(self);

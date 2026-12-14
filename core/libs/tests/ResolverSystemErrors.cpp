@@ -13,6 +13,7 @@ namespace {
 int hostResult = EAI_SYSTEM;
 int hostError = EMFILE;
 int calls = 0;
+int nameLookups = 0;
 int copyError = 0;
 
 void Require(bool condition, const char* operation, int result, int expectedResult, int expectedError) {
@@ -33,7 +34,8 @@ extern "C" int __wrap_getaddrinfo(const char*, const char*, const addrinfo*, add
     return Fail();
 }
 
-extern "C" int __wrap_getnameinfo(const sockaddr*, socklen_t, char*, socklen_t, char*, socklen_t, int) {
+extern "C" int __wrap_getnameinfo(const sockaddr*, socklen_t, char*, socklen_t, char*, socklen_t, int flags) {
+    if (!(flags & NI_NUMERICHOST)) ++nameLookups;
     return Fail();
 }
 
@@ -58,7 +60,44 @@ extern "C" int CopyGuestString_nid_no_patch(const char* source, std::size_t maxi
     return 0;
 }
 
+static void CheckNumericHostPolicy() {
+    hostResult = EAI_NONAME;
+    const auto check = [](const auto& address, int expectedLookups) {
+        char host[64]{};
+        nameLookups = 0;
+        errno = 77;
+        const int result = getnameinfo_nid_postfix(address.data(), address.size(), host, sizeof(host), nullptr, 0, 0);
+        Require(result == 8 && errno == 77, "getnameinfo", result, 8, 77);
+        Require(nameLookups == expectedLookups, "getnameinfo reverse lookups", nameLookups, expectedLookups, 77);
+    };
+    std::array<unsigned char, 16> v4{16, 2};
+    for (const int first : {0, 224, 239, 240, 255}) {
+        v4[4] = first;
+        check(v4, 0);
+    }
+    for (const int first : {1, 127, 223}) {
+        v4[4] = first;
+        check(v4, 1);
+    }
+    std::array<unsigned char, 28> v6{28, 28};
+    check(v6, 0);
+    v6[23] = 1;
+    check(v6, 1);
+    v6[20] = 127;
+    check(v6, 0);
+    v6[18] = v6[19] = 0xff;
+    check(v6, 1);
+    v6[8] = 0xfe;
+    for (const int second : {0x7f, 0x80, 0xbf, 0xc0}) {
+        v6[9] = second;
+        check(v6, second == 0x80 || second == 0xbf ? 0 : 1);
+    }
+    v6[8] = 0xff;
+    check(v6, 0);
+}
+
 int main() {
+    CheckNumericHostPolicy();
     struct Scenario {
         int hostResult;
         int hostError;
