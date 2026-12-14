@@ -140,12 +140,28 @@ void CheckPendingLowSurrogate() {
 
 }
 
+void CheckPrepareMode() {
+    FileStream file(TemporaryFile::Open());
+    Require(fwrite_nid_postfix("0123456789", 1, 10, &file) == 10);
+    Require(_Fwprep_nid_postfix(&file) == 0);
+    Require(fseeko_nid_postfix(&file, 0, SEEK_SET) == 0);
+    Require(_Frprep_nid_postfix(&file) == 0);
+    Require(fgetc_nid_postfix(&file) == '0');
+    RequireThrow(Fault, [] { _Frprep_nid_postfix(nullptr); });
+    RequireThrow(Fault, [] { _Fwprep_nid_postfix(nullptr); });
+    file.Close();
+    errno = UntouchedErrno;
+    Require(_Frprep_nid_postfix(&file) == -1 && errno == UntouchedErrno);
+    Require(_Fwprep_nid_postfix(&file) == -1 && errno == UntouchedErrno);
+}
+
 int main() {
     CheckGetPosition();
     CheckSetPosition();
     CheckSetPositionErrors();
     CheckUnderStreamLock();
     CheckPendingLowSurrogate();
+    CheckPrepareMode();
     std::puts("libc internal file position checks passed");
     return 0;
 }
