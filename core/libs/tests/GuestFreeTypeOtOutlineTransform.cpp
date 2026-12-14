@@ -85,9 +85,27 @@ void Transform() {
     sceFreeTypeOtOutlineTransform_nid_no_patch(&untouched.outline, &shear);
     Require(untouched.Is({{5, 6}}), "a null argument or a negative short point count is a no-op");
 
+    Shape wide({{0x80000000LL, -(1LL << 40)}, {3, 5}}, {1});
+    const GuestMatrix mixed{0x10000, 0x18000, -0x8000, 0x30000};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&wide.outline, &mixed);
+    Require(wide.Is({{-1647119958016LL, -3299608625152LL}, {11, 13}}), "FT_MulFix multiplies coordinates outside 32 bits in 64 bits");
+    Shape largest({{INT64_MAX - 0x8000, 0}}, {0});
+    const GuestMatrix unit{1, 0, 0, 0};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&largest.outline, &unit);
+    Require(largest.Is({{0x7FFFFFFFFFFFLL, 0}}), "FT_MulFix accepts a rounded product up to INT64_MAX");
+    Shape overflowing({{1, 2}, {INT64_MAX - 0x7FFF, 0}}, {1});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&overflowing.outline, &unit); }) && overflowing.Is({{1, 2}, {INT64_MAX - 0x7FFF, 0}}),
+            "a rounded product above INT64_MAX throws before any point is written");
+    Shape minimum({{0, INT64_MIN}}, {0});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&minimum.outline, &shear); }) && minimum.Is({{0, INT64_MIN}}),
+            "an INT64_MIN coordinate throws");
+
     Shape small({{1, 2}}, {0});
     small.outline.points = nullptr;
-    Require(Throws([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with a positive count throw");
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, reinterpret_cast<const GuestMatrix*>(std::uintptr_t{0x10}));
+    Require(small.Is({{1, 2}}), "null points with one point are skipped without reading the matrix");
+    small.outline.n_points = 2;
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with two points are invalid");
 
     Shape guarded({{1, 2}}, {0});
     const auto* unmappedOutline = reinterpret_cast<const GuestOutline*>(std::uintptr_t{0x10});

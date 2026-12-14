@@ -257,6 +257,61 @@ void TestNativeKey() {
     Require(live.size() == baseline);
 }
 
+constexpr unsigned long RsaError(int reason) {
+    return (4ul << 24) | (0xffful << 12) | static_cast<unsigned long>(reason);
+}
+
+void TestDigestInfoObjects() {
+    const std::size_t baseline = live.size();
+    auto* rsa = NewNativeKey();
+    const auto hash = MessageHash();
+    ERR_clear_error_nid_postfix();
+
+    constexpr int Sha3_256Type = 1032;
+    Block signature{};
+    unsigned int signatureLength = 0;
+    Require(RSA_sign_nid_disambig1_nid_postfix(Sha3_256Type, hash.data(), hash.size(), signature.data(), &signatureLength, rsa) == 1);
+    Require(signatureLength == KeyBytes);
+    Block recovered{};
+    Require(RSA_public_decrypt_nid_disambig1_nid_postfix(KeyBytes, signature.data(), recovered.data(), rsa, LibreSsl3RsaPaddingPkcs1) == 51);
+    constexpr unsigned char Prefix[] {0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x08,
+        0x05, 0x00, 0x04, 0x20};
+    Require(std::memcmp(recovered.data(), Prefix, sizeof(Prefix)) == 0);
+    Require(std::memcmp(recovered.data() + sizeof(Prefix), hash.data(), hash.size()) == 0);
+    Require(RSA_verify_nid_disambig1_nid_postfix(Sha3_256Type, hash.data(), hash.size(), signature.data(), signatureLength, rsa) == 1);
+    Require(RSA_verify_nid_disambig1_nid_postfix(Sha256Type, hash.data(), hash.size(), signature.data(), signatureLength, rsa) == 0);
+    ERR_clear_error_nid_postfix();
+
+    Block unused{};
+    unsigned int unusedLength = 0;
+    Require(RSA_sign_nid_disambig1_nid_postfix(0, hash.data(), hash.size(), unused.data(), &unusedLength, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == RsaError(116));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    constexpr int KxRsaType = 959;
+    Require(RSA_sign_nid_disambig1_nid_postfix(KxRsaType, hash.data(), hash.size(), unused.data(), &unusedLength, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == RsaError(116));
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(RSA_verify_nid_disambig1_nid_postfix(KxRsaType, hash.data(), hash.size(), signature.data(), signatureLength, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == RsaError(116));
+    Require(ERR_get_error_nid_postfix() == 0);
+
+    constexpr int UnknownType = 5000;
+    constexpr unsigned long ObjectUnknownNid = (8ul << 24) | (0xffful << 12) | 101ul;
+    Require(RSA_sign_nid_disambig1_nid_postfix(UnknownType, hash.data(), hash.size(), unused.data(), &unusedLength, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == ObjectUnknownNid);
+    Require(ERR_get_error_nid_postfix() == RsaError(117));
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(RSA_verify_nid_disambig1_nid_postfix(UnknownType, hash.data(), hash.size(), signature.data(), signatureLength, rsa) == 0);
+    Require(ERR_get_error_nid_postfix() == ObjectUnknownNid);
+    Require(ERR_get_error_nid_postfix() == RsaError(117));
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(unusedLength == 0);
+
+    RSA_free_nid_disambig1_nid_postfix(rsa);
+    Require(live.size() == baseline);
+}
+
 void TestInvalidKeys() {
     auto* unreadable = reinterpret_cast<LibreSsl3Rsa*>(std::uintptr_t{1});
     Throws([] { RSA_size_nid_disambig1_nid_postfix(nullptr); });
@@ -286,6 +341,7 @@ int main() {
     TestParentRouting();
     TestParentCrypto();
     TestNativeKey();
+    TestDigestInfoObjects();
     TestInvalidKeys();
     return 0;
 }
