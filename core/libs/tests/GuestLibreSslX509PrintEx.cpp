@@ -559,12 +559,12 @@ void CheckRsaPssSignature() {
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
     Require(printed == invalidLine, "RSA-PSS null parameter name mismatch");
 
-    TestAsn1Type nullParam{5, 0, nullptr};
+    LibreSslAsn1Type nullParam{5, nullptr};
     fixture.sigAlg.parameter = &nullParam;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
     Require(printed == invalidLine + dump, "RSA-PSS NULL-type parameter mismatch");
-    TestAsn1Type oidParam{6, 0, &fixture.sigAlgObj};
+    LibreSslAsn1Type oidParam{6, &fixture.sigAlgObj};
     fixture.sigAlg.parameter = &oidParam;
     printed.clear();
     Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, nameOnly) == 1);
@@ -590,7 +590,7 @@ void CheckRsaPssSignature() {
     Require(printed == expectedFull, "RSA-PSS full certificate mismatch");
 
     Asn1String sequence{0, 16, nullptr, 0};
-    TestAsn1Type sequenceParam{16, 0, &sequence};
+    LibreSslAsn1Type sequenceParam{16, &sequence};
     fixture.sigAlg.parameter = &sequenceParam;
     RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly); }, "RSA-PSS SEQUENCE parameters");
     Require(liveBlocks == 0);
@@ -748,7 +748,7 @@ void CheckSerialVersionTimeAndUnloadableKey() {
         std::memcpy(nullKey.pubKeyAlgOid, alg.oid, alg.length);
         nullKey.pubAlgObj.length = static_cast<int>(alg.length);
         nullKey.pubkey.publicKey = nullptr;
-        nullKey.pubkey.pkey = nullptr;
+        nullKey.pubkey.key = nullptr;
         printed.clear();
         Require(X509_print_ex_nid_postfix(&bio.bio, &nullKey.cert, X509FlagCompat, pubOnly) == 1);
         Require(printed ==
