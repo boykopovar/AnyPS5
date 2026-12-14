@@ -192,3 +192,4 @@ int APS5_VABI libSceVideoOutUnknown_yoK0AjkkBkI_nid_no_patch();
 int APS5_VABI libSceVideoOutUnknown_ys239q8VgXY_nid_no_patch();
 
 }
+// SPDX-License-Identifier: GPL-2.0-only
