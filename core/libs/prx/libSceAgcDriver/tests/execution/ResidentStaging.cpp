@@ -722,7 +722,11 @@ std::string AddressReadSeesOwedShadow(const Scene& scene) {
         Submit(draw);
         std::vector<std::uint32_t> copy;
         AppendAddressCopy(copy, scene.nodes.Address() + std::size_t{CopiedRow} * Pitch, scene.fills.Address());
-        failure = scene.Wait(copy);
+        Submit(copy);
+        scene.Settle(delta);
+        const auto read = delta.Now();
+        std::vector<std::uint32_t> label;
+        failure = scene.Wait(label);
         const auto settled = delta.Now();
         scene.Release();
         std::size_t wrong = 0;
@@ -734,7 +738,8 @@ std::string AddressReadSeesOwedShadow(const Scene& scene) {
         }
         const auto counts = delta.Now();
         failure = Join({failure, wrong == 0 ? std::string{} : std::to_string(wrong) + " words an address-based dispatch read out of a buffer a draw stored to do not hold the draw's records" + first, NodeMismatches(scene.nodes, true, false), SwitchOffChecks(scene, counts), NothingLeftOwed()});
-        if (failure.empty() && scene.CountsChecked() && settled.landedAccess != 0) failure = "the address-based dispatch copied the owed shadow back instead of reading it: " + Describe(settled);
+        if (failure.empty() && scene.CountsChecked() && (read.owed != 1 || read.landed != 0)) failure = "the address-based dispatch copied the owed shadow back instead of reading it: " + Describe(read);
+        if (failure.empty() && scene.CountsChecked() && settled.landedAccess != 0) failure = "the label after the address-based dispatch copied the shadow back as an access: " + Describe(settled);
         if (!failure.empty()) failure = (round == 0 ? "first address-based read: " : "repeated address-based read: ") + failure;
     }
     return failure;
