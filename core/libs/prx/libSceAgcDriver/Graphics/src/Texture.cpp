@@ -6178,7 +6178,7 @@ bool& GpuOrderedSkipped() {
 bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, const StorageTexture* except, const char* reason, PublishScope scope, bool* published, bool waited, VkDevice device) {
     if (!FlushDepthPlanes(address, bytes, DepthPlaneScope::Overlapped, scope).empty()) waitForIdlePublish(reason);
     if (published != nullptr) *published = false;
-    static_cast<void>(LandResidentShadows(address, bytes, ResidentLand::Access, !GpuOrderedFlush()));
+    const bool landed = LandResidentShadows(address, bytes, ResidentLand::Access, !GpuOrderedFlush(), device);
     const auto nothingToStore = [&] {
         auto& pending = Pending();
         if (pending.flushingCount.load(std::memory_order_acquire) != 0) return false;
@@ -6190,10 +6190,10 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         }
         return scope == PublishScope::None || !AnyShadowedOverlaps(address, bytes);
     };
-    if (nothingToStore()) return false;
+    if (nothingToStore()) return landed;
     if (AgcDriver::DriverDetail::DrawPipeline::HeldReads(address, bytes)) {
         queuedReadHeld.fetch_add(1, std::memory_order_relaxed);
-        return false;
+        return landed;
     }
     std::unique_lock<GuestMemory::GpuMutexType> drawnHold;
     if (auto& drawnPending = Pending(); drawnPending.drawnCount.load(std::memory_order_acquire) != 0 && !GuestMemory::GpuMutex().HeldByThisThread()) {
