@@ -31,8 +31,11 @@ inline std::chrono::nanoseconds HandoffSpinWindowFor(const char* configured, uns
 }
 
 inline std::chrono::nanoseconds HandoffSpinWindow() {
-    static const std::chrono::nanoseconds window = HandoffSpinWindowFor(ProfileOr("APS5_HANDOFF_SPIN_US", std::getenv("APS5_HANDOFF_SPIN_US")), UsableProcessors());
-    return window;
+    static const char* const environment = std::getenv("APS5_HANDOFF_SPIN_US");
+    static const std::chrono::nanoseconds unprofiled = HandoffSpinWindowFor(environment, UsableProcessors());
+    if (environment != nullptr || PublishedProfileSettings().load(std::memory_order_acquire) == nullptr) return unprofiled;
+    static const std::chrono::nanoseconds profiled = HandoffSpinWindowFor(ProfileOr("APS5_HANDOFF_SPIN_US", nullptr), UsableProcessors());
+    return profiled;
 }
 
 template<typename TReady>

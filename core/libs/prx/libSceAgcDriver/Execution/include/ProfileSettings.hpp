@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace AgcDriver {
 
@@ -23,7 +24,23 @@ inline const char* ProfileOr(const char* name, const char* environment) {
     return found == settings->end() ? nullptr : found->second.c_str();
 }
 
+struct DrawInputsChoice {
+    bool copied = false;
+    bool inPlace = false;
+};
+
+inline DrawInputsChoice ResolveDrawInputs(const char* environmentCopied, const char* environmentInPlace) {
+    if (environmentCopied != nullptr) return {true, false};
+    if (environmentInPlace != nullptr) return {false, true};
+    return {ProfileOr("APS5_NO_DRAW_INPUTS_IN_PLACE", nullptr) != nullptr, ProfileOr("APS5_DRAW_INPUTS_IN_PLACE", nullptr) != nullptr};
+}
+
 inline const char* ProfiledVariable(const char* name) {
+    const std::string_view variable(name);
+    if (variable == "APS5_NO_DRAW_INPUTS_IN_PLACE" || variable == "APS5_DRAW_INPUTS_IN_PLACE") {
+        const auto choice = ResolveDrawInputs(std::getenv("APS5_NO_DRAW_INPUTS_IN_PLACE"), std::getenv("APS5_DRAW_INPUTS_IN_PLACE"));
+        return (variable == "APS5_NO_DRAW_INPUTS_IN_PLACE" ? choice.copied : choice.inPlace) ? "1" : nullptr;
+    }
     return ProfileOr(name, std::getenv(name));
 }
 

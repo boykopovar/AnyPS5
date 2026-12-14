@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Profiles.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileSettings.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -271,6 +272,24 @@ void SettingsAreChecked() {
     Check(refused, "a variable no reader takes from profiles was accepted");
 }
 
+void PublishedSettingsYieldToTheEnvironment() {
+    Check(AgcDriver::ProfileOr("APS5_DRAW_INPUTS_IN_PLACE", nullptr) == nullptr, "a value was read before profiles were published");
+    static const AgcDriver::ProfileSettingValues published{{"APS5_NO_DRAW_INPUTS_IN_PLACE", "1"}, {"APS5_HANDOFF_SPIN_US", "0"}};
+    AgcDriver::PublishedProfileSettings().store(&published);
+    Check(std::string(AgcDriver::ProfileOr("APS5_HANDOFF_SPIN_US", nullptr)) == "0", "a published value was not read");
+    Check(std::string(AgcDriver::ProfileOr("APS5_HANDOFF_SPIN_US", "40")) == "40", "a published value won over the environment");
+    Check(AgcDriver::ProfileOr("APS5_IMAGE_SLABS", nullptr) == nullptr, "an unpublished variable was read as set");
+    const auto profiled = AgcDriver::ResolveDrawInputs(nullptr, nullptr);
+    Check(profiled.copied && !profiled.inPlace, "the profile's draw input choice was not used");
+    const auto environment = AgcDriver::ResolveDrawInputs(nullptr, "1");
+    Check(!environment.copied && environment.inPlace, "the profile's copied choice overrode the environment's in-place choice");
+    const auto both = AgcDriver::ResolveDrawInputs("1", "1");
+    Check(both.copied && !both.inPlace, "the environment's copy no longer wins over its in-place choice");
+    Check(std::string(AgcDriver::ProfiledVariable("APS5_NO_DRAW_INPUTS_IN_PLACE")) == "1" && AgcDriver::ProfiledVariable("APS5_DRAW_INPUTS_IN_PLACE") == nullptr, "the memory policy lookup did not see the profile's draw input choice");
+    Check(std::string(AgcDriver::ProfiledVariable("APS5_HANDOFF_SPIN_US")) == "0", "the memory policy lookup did not read a published setting");
+    AgcDriver::PublishedProfileSettings().store(nullptr);
+}
+
 void SettingIsParsed() {
     Check(!AgcDriver::ParseProfilesSetting(nullptr) && !AgcDriver::ParseProfilesSetting("") && !AgcDriver::ParseProfilesSetting("0"), "an unset, empty or 0 setting turned profiles on");
     Check(AgcDriver::ParseProfilesSetting("profiles") == std::optional<std::filesystem::path>("profiles"), "a directory setting was not kept");
@@ -318,6 +337,7 @@ int main() {
     StrategiesAreWellFormed();
     ReportIsStable();
     SettingsAreChecked();
+    PublishedSettingsYieldToTheEnvironment();
     SettingIsParsed();
     ProfilesAreLoaded();
     return failures == 0 ? 0 : 1;

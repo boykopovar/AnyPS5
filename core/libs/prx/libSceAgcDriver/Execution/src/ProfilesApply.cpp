@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 
 namespace AgcDriver {
@@ -45,8 +46,13 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     const auto userSetting = ParseProfilesSetting(std::getenv("ANYPS5_PROFILE_USER"));
     const auto profiles = LoadProfiles(*directory, userSetting);
     const auto sources = SystemHostSources();
-    const auto title = GetAppTitleId_nid_postfix();
-    const auto capabilities = DescribeProfileCapabilities(gpu, std::string(title.value, strnlen(title.value, sizeof(title.value))), operatingSystemFamily(), attempt(sources.cpuThreads), attempt(sources.memoryMiB));
+    std::string title;
+    try {
+        const auto metadata = GetAppTitleId_nid_postfix();
+        title.assign(metadata.value, strnlen(metadata.value, sizeof(metadata.value)));
+    } catch (const std::exception&) {
+    }
+    const auto capabilities = DescribeProfileCapabilities(gpu, title, operatingSystemFamily(), attempt(sources.cpuThreads), attempt(sources.memoryMiB));
     ProfileEnvironment environment;
     environment.value = [](const std::string& name) -> std::optional<std::string> {
         const char* value = std::getenv(name.c_str());
@@ -60,10 +66,8 @@ void ApplyHostProfiles(const HostGpuFacts& gpu) {
     auto published = std::make_unique<ProfileSettingValues>();
     for (const auto& setting : resolution.settings) {
         if (setting.environment) continue;
-        if (strategyVariable(setting.name))
-            published->emplace(setting.name, setting.value);
-        else
-            Graphics::RuntimeSwitches::Assign(*Graphics::RuntimeSwitches::Find(setting.name), true);
+        if (strategyVariable(setting.name)) published->emplace(setting.name, setting.value);
+        if (const auto runtime = Graphics::RuntimeSwitches::Find(setting.name)) Graphics::RuntimeSwitches::Assign(*runtime, true);
     }
     PublishedProfileSettings().store(published.release(), std::memory_order_release);
     const auto text = FormatProfileReport(resolution);
