@@ -8,6 +8,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "Recompiler.hpp"
 #include "SplitStateAbi.hpp"
 #include "VulkanTestDevice.hpp"
@@ -331,7 +332,7 @@ std::uint32_t ServedCallee(std::uint32_t value, std::uint32_t callee) {
     }
 }
 
-void CheckSplitTableCall128() {
+void CheckSplitTableCall128(bool checkClock = false) {
     constexpr std::uint32_t TableLanes = 128;
     constexpr std::uint32_t TableGroups = 4;
     constexpr std::uint32_t TotalInvocations = TableLanes * TableGroups;
@@ -410,12 +411,28 @@ void CheckSplitTableCall128() {
 
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, true);
     const auto before = AgcDriver::VulkanDevice::SplitWaveDispatches();
+    const auto initial = KernelGuestClockPauseGeneration_nid_no_patch();
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     AgcDriver::Submit(&packet, 0);
     AgcDriverWaitIdle_nid_postfix();
     AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+    const auto cold = KernelGuestClockPauseGeneration_nid_no_patch();
+    const std::vector<std::uint32_t> untouched(TotalInvocations, Untouched);
+    AgcDriver::GuestMemory::Write(reinterpret_cast<std::uintptr_t>(output), std::as_bytes(std::span(untouched)));
     AgcDriver::Submit(&packet, 0);
     AgcDriverWaitIdle_nid_postfix();
+    const auto warm = KernelGuestClockPauseGeneration_nid_no_patch();
+    if (checkClock) {
+        const bool enabled = KernelGuestClockPauseEnabled_nid_no_patch();
+        std::cout << "Split table clock holds on miss " << cold - initial << ", on hit " << warm - cold << '\n';
+        Require(enabled ? cold > initial : cold == initial, "unexpected split table clock holds on a cold dispatch");
+        Require(warm == cold, "a cached split table dispatch held the guest clock");
+        if (enabled) {
+            KernelPauseGuestClock_nid_no_patch();
+            KernelResumeGuestClock_nid_no_patch();
+            Require(KernelGuestClockPauseGeneration_nid_no_patch() == warm + 1, "split table compilation left the clock paused");
+        }
+    }
     Require(AgcDriver::VulkanDevice::SplitWaveDispatches() == before, "a 128-thread split table call multiplied its workgroups");
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::SplitWaveGroups, false);
 
@@ -481,7 +498,7 @@ void Oversized(std::span<std::uint32_t> output) {
 int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch|--oversized]");
+        Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized" || mode == "--clock", "usage: agc_driver_split_wave_groups_tests [--forms|--dispatch|--oversized|--clock]");
 #ifdef _WIN32
         Require(_putenv_s("APS5_SPLIT_TABLE_CALLS", "1") == 0, "cannot set APS5_SPLIT_TABLE_CALLS");
 #else
@@ -500,6 +517,7 @@ int main(int argc, char** argv) {
         }
         if (runDispatch) Dispatches(output, applies);
         if (mode == "--oversized") Oversized(output);
+        if (mode == "--clock") CheckSplitTableCall128(true);
         AgcDriverShutdown_nid_postfix();
         std::puts("split wave group tests passed");
         return 0;
