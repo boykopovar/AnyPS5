@@ -253,7 +253,12 @@ static void CheckUnreadableArena() {
         void* arena = sceLibcMspaceCreate_nid_postfix("readonly", base, size, 0);
         Require(arena == base);
         guard.ReadOnly();
+        MallocManagedSize beforeCalloc{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &beforeCalloc) == 0);
         Require(faults([&] { sceLibcMspaceCalloc_nid_postfix(arena, 1, 64); }, "sceLibcMspaceCalloc_nid_postfix"));
+        MallocManagedSize afterCalloc{sizeof(MallocManagedSize), 1, 0, 0, 0, 0, 0};
+        Require(sceLibcMspaceMallocStats_nid_postfix(arena, &afterCalloc) == 0);
+        Require(afterCalloc.currentInuseSize == beforeCalloc.currentInuseSize);
         Require(sceLibcMspaceDestroy_nid_postfix(arena) == 0);
     }
     {

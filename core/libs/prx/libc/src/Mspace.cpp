@@ -274,14 +274,20 @@ void* APS5_VABI sceLibcMspaceCalloc_nid_postfix(void* handle, std::size_t count,
         return nullptr;
     }
     std::lock_guard lock(arenaMutex);
-    void* result = Allocate(Find(handle), count * size, Granule);
+    auto* arena = Find(handle);
+    void* result = Allocate(arena, count * size, Granule);
     if (result) {
-        char zeros[4096] = {};
-        const std::size_t bytes = count * size;
-        for (std::size_t offset = 0; offset < bytes;) {
-            const std::size_t chunk = (std::min)(bytes - offset, sizeof(zeros));
-            if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
-            offset += chunk;
+        try {
+            char zeros[4096] = {};
+            const std::size_t bytes = count * size;
+            for (std::size_t offset = 0; offset < bytes;) {
+                const std::size_t chunk = (std::min)(bytes - offset, sizeof(zeros));
+                if (!GuestCopyOut_nid_no_patch(static_cast<char*>(result) + offset, zeros, chunk)) GuestFault_nid_no_patch(__func__);
+                offset += chunk;
+            }
+        } catch (...) {
+            Release(*arena, arena->chunks.find(reinterpret_cast<std::uintptr_t>(result)));
+            throw;
         }
     }
     return result;
