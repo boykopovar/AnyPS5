@@ -73,8 +73,10 @@ int NullArguments(int* numGlyphs, int* numClusters, const char* function) {
 
 CairoScaledFont* CairoScaledFontCreate_nid_no_patch(CairoFontFace* face,
     const CairoMatrix* fontMatrix, const CairoMatrix* ctm,
-    const CairoContextFontOptions* options, bool failedOptions) {
+    const CairoContextFontOptions* options, bool failedOptions, bool unreadableMatrices) {
     auto* backend = CairoFontFaceBackend_nid_no_patch(face, "cairo_scaled_font_create");
+    if (unreadableMatrices && (!backend || aps5_cairo_font_face_status(backend) == CAIRO_STATUS_SUCCESS))
+        GuestFault_nid_no_patch("cairo_scaled_font_create");
     if (!backend || !fontMatrix || !ctm) {
         auto status = backend ? aps5_cairo_font_face_status(backend) : CAIRO_STATUS_NULL_POINTER;
         if (status == CAIRO_STATUS_SUCCESS && fontMatrix) {

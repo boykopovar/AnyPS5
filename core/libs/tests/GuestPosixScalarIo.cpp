@@ -158,6 +158,26 @@ int main() {
     Require(sceKernelLseek(shared, 0, 5) == static_cast<std::int32_t>(0x80020016u));
     RequirePosixFailure([&] { return lseek_nid_postfix(shared, 0, -1); }, EINVAL);
     Require(close_nid_postfix(shared) == 0);
+    for (const char* path : {"/dev/urandom", "/dev/random", "/dev/null"}) {
+        const int device = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+        Require(device >= 0);
+        for (const int whence : {3, 4}) {
+            for (const std::int64_t offset : {std::int64_t{0}, std::int64_t{7}, std::int64_t{-1}}) {
+                Require(sceKernelLseek(device, offset, whence) == static_cast<std::int32_t>(0x80020019u));
+                RequirePosixFailure([&] { return lseek_nid_postfix(device, offset, whence); }, 25);
+            }
+        }
+        Require(sceKernelLseek(device, 0, 5) == static_cast<std::int32_t>(0x80020016u));
+        RequirePosixFailure([&] { return lseek_nid_postfix(device, 0, 5); }, EINVAL);
+        Require(sceKernelClose(device) == 0);
+    }
+    {
+        const int null = sceKernelOpen("/dev/null", SCE_KERNEL_O_RDWR, 0);
+        Require(null >= 0);
+        Require(sceKernelLseek(null, 0, 3) == static_cast<std::int32_t>(0x80020019u));
+        RequirePosixFailure([&] { return lseek_nid_postfix(null, 0, 4); }, 25);
+        Require(sceKernelClose(null) == 0);
+    }
     Require(sceKernelRead(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelWrite(descriptor, nullptr, 1) == static_cast<std::int32_t>(0x8002000eu));
     Require(sceKernelRead(descriptor, nullptr, 0) == 0);
