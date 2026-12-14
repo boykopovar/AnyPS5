@@ -39,7 +39,6 @@ void testDrawQueueCopy() {
     check(packet == storage.words.data() && std::equal(expected.begin(), expected.end(), packet), "DCB COPY_DATA packet mismatch");
     check(storage.buffer.cursor_up == storage.words.data() + expected.size(), "DCB COPY_DATA cursor advance mismatch");
     check(sceAgcDcbCopyDataGetSize() == expected.size() * sizeof(std::uint32_t), "DCB COPY_DATA size differs from its packet");
-    expectFailure(storage, [&] { sceAgcDcbCopyData(&storage.buffer, 2, 0, 0x1000, 4, 0, 0x2000, 2, 0); }, "a DCB item size above 1 was accepted");
     expectFailure(storage, [&] { sceAgcDcbCopyData(&storage.buffer, 2, 0, 0x1000, 10, 0, 0x100000000ull, 0, 0); }, "a DCB 32-bit immediate wider than 32 bits was accepted");
 }
 
@@ -52,8 +51,6 @@ void testComputeQueueCopy() {
     check(sceAgcAcbCopyDataGetSize() == expected.size() * sizeof(std::uint32_t), "ACB COPY_DATA size differs from its packet");
     const auto* wide = sceAgcAcbCopyData(&storage.buffer, 1, 0, 0x1000, 5, 0, 0x100000000ull, 1, 0);
     check(wide == storage.words.data() + expected.size() && wide[1] == 0x10105u && wide[2] == 0 && wide[3] == 1, "ACB 64-bit immediate COPY_DATA packet mismatch");
-    expectFailure(storage, [&] { sceAgcAcbCopyData(&storage.buffer, 1, 0, 0x1000, 5, 0, 0x100000000ull, 0, 0); }, "an ACB 32-bit immediate wider than 32 bits was accepted");
-    expectFailure(storage, [&] { sceAgcAcbCopyData(&storage.buffer, 1, 0, 0x1000, 5, 0, 0, 0, 2); }, "an ACB write confirm above 1 was accepted");
 }
 
 template <typename TWriter>
@@ -72,6 +69,34 @@ void testConsoleArguments() {
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 0x11, 0x22, 0x33333333u, 0x44, 0x55, 0, 1, 0); }, {0x04012802u, 0, 0, 0x33333333u, 0});
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 1, 2, 3, 4, 5, 0, 1, 0); }, {0x04012002u, 0, 0, 3, 0});
     expectConsolePacket([](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 0x22, 0x44, 0, 0, 0, 0, 1, 0); }, {0x00010100u, 0, 0, 0, 0});
+}
+
+struct BitMaskCase {
+    std::uint8_t itemSize;
+    std::uint8_t writeConfirm;
+    std::uint64_t source;
+    std::uint32_t acbControl;
+    std::uint32_t dcbControl;
+};
+
+void testItemSizeAndWriteConfirmKeepOneBit() {
+    constexpr std::uint64_t destination = 0x1111222233334444ull;
+    constexpr std::uint64_t source = 0x5555666677778888ull;
+    const std::array<BitMaskCase, 8> cases{{
+        {2, 1, source, 0x04102305u, 0x44102102u},
+        {3, 1, source, 0x04112305u, 0x44112102u},
+        {0xff, 1, source, 0x04112305u, 0x44112102u},
+        {1, 2, source, 0x04012305u, 0x44012102u},
+        {1, 3, source, 0x04112305u, 0x44112102u},
+        {1, 0xff, source, 0x04112305u, 0x44112102u},
+        {0, 1, source, 0x04102305u, 0x44102102u},
+        {0, 1, 0x100000001ull, 0x04102305u, 0x44102102u},
+    }};
+    for (const auto& item : cases) {
+        const std::array<std::uint32_t, 4> body{static_cast<std::uint32_t>(item.source), static_cast<std::uint32_t>(item.source >> 32u), static_cast<std::uint32_t>(destination), static_cast<std::uint32_t>(destination >> 32u)};
+        expectConsolePacket([&](CommandBuffer* buffer) { return sceAgcAcbCopyData(buffer, 3, 2, destination, 5, 1, item.source, item.itemSize, item.writeConfirm); }, {item.acbControl, body[0], body[1], body[2], body[3]});
+        expectConsolePacket([&](CommandBuffer* buffer) { return sceAgcDcbCopyData(buffer, 3, 2, destination, 5, 1, item.source, item.itemSize, item.writeConfirm); }, {item.dcbControl, body[0], body[1], body[2], body[3]});
+    }
 }
 
 void testWriteDataSize() {
@@ -124,6 +149,7 @@ int main() {
         testDrawQueueCopy();
         testComputeQueueCopy();
         testConsoleArguments();
+        testItemSizeAndWriteConfirmKeepOneBit();
         testWriteDataSize();
         testWriteDataReadsPayloadBeforeCallback();
     } catch (const std::exception& error) {

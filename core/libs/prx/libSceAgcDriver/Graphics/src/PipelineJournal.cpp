@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "prx/libSceAgcDriver/Graphics/src/CacheFileLock.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
@@ -29,7 +30,6 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -47,16 +47,16 @@ static_assert(sizeof(VkStencilOpState) == 28, "VkStencilOpState changed: update 
 static_assert(sizeof(VkVertexInputBindingDescription) == 12, "VkVertexInputBindingDescription changed: update the recipe codec");
 static_assert(sizeof(VkVertexInputAttributeDescription) == 16, "VkVertexInputAttributeDescription changed: update the recipe codec");
 #if defined(__linux__) && defined(__x86_64__) && defined(__GLIBCXX__)
-static_assert(sizeof(State) == 1008, "State changed: update CanonicalPipelineState and the recipe codec");
-static_assert(sizeof(ShaderStages) == 164, "ShaderStages changed: update the recipe codec");
-static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 40, "MeshConfiguration changed: update the recipe codec");
+static_assert(sizeof(State) == 1032, "State changed: update CanonicalPipelineState and the recipe codec");
+static_assert(sizeof(ShaderStages) == 172, "ShaderStages changed: update the recipe codec");
+static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
 #endif
 
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 19u;
+constexpr std::uint32_t FileFormat = 22u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -159,11 +159,11 @@ void encodeOptional(Writer& writer, const std::optional<TValue>& value, void (*e
 }
 
 void encodeMesh(Writer& writer, const ShaderRecompiler::MeshConfiguration& mesh) {
-    for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize}) writer.U32(value);
+    for (const auto value : {mesh.inputPrimitive, mesh.primitivesPerGroup, mesh.verticesPerGroup, mesh.maxVertices, mesh.maxPrimitives, mesh.threadsPerGroup, mesh.ldsSizeDwords, mesh.provokingVertex, mesh.esgsItemSize, mesh.outputPrimitiveSize, mesh.verticesPerPrimitive}) writer.U32(value);
 }
 
 void decodeMesh(Reader& reader, ShaderRecompiler::MeshConfiguration& mesh) {
-    for (auto* value : {&mesh.inputPrimitive, &mesh.primitivesPerGroup, &mesh.verticesPerGroup, &mesh.maxVertices, &mesh.maxPrimitives, &mesh.threadsPerGroup, &mesh.ldsSizeDwords, &mesh.provokingVertex, &mesh.esgsItemSize, &mesh.outputPrimitiveSize}) *value = reader.U32();
+    for (auto* value : {&mesh.inputPrimitive, &mesh.primitivesPerGroup, &mesh.verticesPerGroup, &mesh.maxVertices, &mesh.maxPrimitives, &mesh.threadsPerGroup, &mesh.ldsSizeDwords, &mesh.provokingVertex, &mesh.esgsItemSize, &mesh.outputPrimitiveSize, &mesh.verticesPerPrimitive}) *value = reader.U32();
 }
 
 void encodeTessellation(Writer& writer, const ShaderRecompiler::TessellationConfiguration& tessellation) {
@@ -226,7 +226,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.topology));
     writer.Bool(state.primitiveRestart);
     writer.Bool(state.negativeOneToOne);
-    writer.Bool(state.depthClamp);
+    writer.Raw(state.depthClamp);
     writer.U32(static_cast<std::uint32_t>(state.conservativeRasterization));
     writer.U32(state.cullMode);
     writer.U32(static_cast<std::uint32_t>(state.polygonMode));
@@ -241,6 +241,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.Bool(state.mergedCoverage);
     writer.Bool(state.truncatedCoverage);
     for (const auto mask : state.quadSampleMask) writer.Raw(mask);
+    writer.Bool(state.pixelEarlyZ);
     writer.U32(state.depthRemap.mode);
     writer.Bool(state.vertexPoints);
     writer.Raw(state.pointSize);
@@ -302,7 +303,8 @@ void decodeState(Reader& reader, State& state) {
     state.topology = static_cast<VkPrimitiveTopology>(reader.U32());
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
-    state.depthClamp = reader.Bool();
+    state.depthClamp = reader.Raw<RasterDepthClamp>();
+    if (state.depthClamp > RasterDepthClamp::WithClip) reader.Fail();
     state.conservativeRasterization = static_cast<VkConservativeRasterizationModeEXT>(reader.U32());
     state.cullMode = reader.U32();
     state.polygonMode = static_cast<VkPolygonMode>(reader.U32());
@@ -317,6 +319,7 @@ void decodeState(Reader& reader, State& state) {
     state.mergedCoverage = reader.Bool();
     state.truncatedCoverage = reader.Bool();
     for (auto& mask : state.quadSampleMask) mask = reader.Raw<std::uint16_t>();
+    state.pixelEarlyZ = reader.Bool();
     state.depthRemap.mode = reader.U32();
     state.vertexPoints = reader.Bool();
     state.pointSize = reader.Raw<float>();
@@ -414,56 +417,6 @@ bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::
     return !error;
 #endif
 }
-
-class FileLock {
-public:
-    explicit FileLock(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped)) {
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
-#else
-        descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
-            ::close(descriptor);
-            descriptor = -1;
-        }
-#endif
-    }
-
-    ~FileLock() {
-#ifdef _WIN32
-        if (handle == INVALID_HANDLE_VALUE) return;
-        OVERLAPPED overlapped{};
-        UnlockFileEx(handle, 0, 1, 0, &overlapped);
-        CloseHandle(handle);
-#else
-        if (descriptor < 0) return;
-        ::flock(descriptor, LOCK_UN);
-        ::close(descriptor);
-#endif
-    }
-
-    FileLock(const FileLock&) = delete;
-    FileLock& operator=(const FileLock&) = delete;
-
-#ifdef _WIN32
-    bool Held() const { return handle != INVALID_HANDLE_VALUE; }
-#else
-    bool Held() const { return descriptor >= 0; }
-#endif
-
-private:
-#ifdef _WIN32
-    HANDLE handle = INVALID_HANDLE_VALUE;
-#else
-    int descriptor = -1;
-#endif
-};
 
 class JournalFile {
 public:
@@ -658,12 +611,12 @@ struct SpanScan {
     std::vector<RecordSpan> spans;
 };
 
-bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::array<std::byte, 20>& prefix, std::vector<std::byte>& graphics, std::uint64_t& hash) {
+bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::span<std::byte> prefix, std::vector<std::byte>* graphics, std::uint64_t& hash) {
     constexpr std::uint64_t MaxGraphicsBytes = 16u * 1024u * 1024u;
     PayloadHash hasher(record.payloadBytes);
     std::array<std::byte, 64u * 1024u> chunk{};
-    const bool capture = record.kind == GraphicsRecord && record.payloadBytes <= MaxGraphicsBytes;
-    if (capture) graphics.resize(static_cast<std::size_t>(record.payloadBytes));
+    const bool capture = graphics != nullptr && record.kind == GraphicsRecord && record.payloadBytes <= MaxGraphicsBytes;
+    if (capture) graphics->resize(static_cast<std::size_t>(record.payloadBytes));
     std::size_t copied = 0;
     std::uint64_t left = record.payloadBytes;
     while (left != 0) {
@@ -676,7 +629,7 @@ bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::array
         std::memcpy(prefix.data() + copied, bytes.data(), prefixBytes);
         if (prefixBytes < take) copied = prefix.size();
         else copied += take;
-        if (capture) std::memcpy(graphics.data() + (static_cast<std::size_t>(record.payloadBytes) - static_cast<std::size_t>(left)), bytes.data(), take);
+        if (capture) std::memcpy(graphics->data() + (static_cast<std::size_t>(record.payloadBytes) - static_cast<std::size_t>(left)), bytes.data(), take);
         left -= take;
     }
     hash = hasher.Finish();
@@ -709,7 +662,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
         std::array<std::byte, 20> prefix{};
         std::vector<std::byte> graphics;
         std::uint64_t hash = 0;
-        if (!readSpanPayload(file, record, prefix, graphics, hash) || hash != record.payloadHash) break;
+        if (!readSpanPayload(file, record, prefix, &graphics, hash) || hash != record.payloadHash) break;
         RecordSpan span;
         span.offset = cursor;
         span.bytes = end - cursor;
@@ -802,7 +755,7 @@ public:
         const auto started = std::chrono::steady_clock::now();
         bool read = false;
         {
-            FileLock fileLock(lockPath);
+            CacheFileLock fileLock(lockPath);
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
@@ -1057,7 +1010,7 @@ private:
             std::lock_guard lock(mutex);
             if (indexed) return true;
         }
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         {
             std::lock_guard lock(mutex);
             if (indexed) return true;
@@ -1226,7 +1179,7 @@ private:
         for (const auto& payload : missingPayloads) batchSize += recordBytes(payload.size());
         std::error_code error;
         std::filesystem::create_directories(path.parent_path(), error);
-        FileLock fileLock(lockPath);
+        CacheFileLock fileLock(lockPath);
         if (!fileLock.Held()) {
             static std::atomic<bool> reported{false};
             if (!reported.exchange(true)) std::fprintf(stderr, "[pipeline-journal] cannot lock %s; pipelines are not recorded while it cannot be locked\n", lockPath.string().c_str());
@@ -1470,6 +1423,10 @@ private:
         return result;
     }
 
+    bool servesHeap(const ShaderRecompiler::RecompileResult& result) const {
+        return !result.bindlessHeap || context.bindlessTable != nullptr;
+    }
+
     struct Held {
         explicit Held(std::uint64_t bytes) : bytes(bytes) {
             auto& counters = replayCounters();
@@ -1497,7 +1454,7 @@ private:
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -1529,7 +1486,7 @@ private:
         std::vector<CompiledShader> shaders;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             auto result = readModule(modules[index]->first, modules[index]->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -1622,6 +1579,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.mergedCoverage = state.mergedCoverage;
     canonical.truncatedCoverage = state.truncatedCoverage;
     canonical.quadSampleMask = state.quadSampleMask;
+    canonical.pixelEarlyZ = state.pixelEarlyZ;
     canonical.depthRemap.mode = state.depthRemap.mode;
     canonical.vertexPoints = state.vertexPoints;
     canonical.pointSize = state.pointSize;
@@ -1699,6 +1657,89 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
     Journal::Instance().RecordGraphics(recipe, shaders);
 }
 
+static std::filesystem::path NativeJournalPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code error;
+    auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal path", path, error);
+    return native;
+#else
+    return path;
+#endif
+}
+
+std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& requested) {
+    const auto path = NativeJournalPath(requested);
+    Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    Require(file.good(), "cannot open the pipeline journal");
+    const auto end = file.tellg();
+    Require(end >= 0, "cannot size the pipeline journal");
+    const auto size = static_cast<std::uint64_t>(end);
+    file.seekg(0);
+    FileHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
+    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
+    std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
+    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
+    auto cursor = padded(sizeof(FileHeader));
+    for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
+        RecordHeader record{};
+        file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
+        file.read(reinterpret_cast<char*>(&record), sizeof(record));
+        const auto payloadOffset = cursor + sizeof(RecordHeader);
+        if (file.gcount() != sizeof(record) || record.kind == 0 || record.kind > ComputeRecord || record.payloadBytes > size - payloadOffset || padded(payloadOffset + record.payloadBytes) > size) break;
+        constexpr std::size_t MaxZstdFrameHeaderBytes = 18u;
+        std::array<std::byte, ModuleHeaderBytes + MaxZstdFrameHeaderBytes> prefix{};
+        std::uint64_t hash = 0;
+        if (!readSpanPayload(file, record, prefix, nullptr, hash) || hash != record.payloadHash) break;
+        const auto payload = std::span<const std::byte>(prefix).first(static_cast<std::size_t>(std::min<std::uint64_t>(record.payloadBytes, prefix.size())));
+        if (record.kind == ModuleRecord) {
+            if (payload.size() < ModuleHeaderBytes) break;
+            Reader reader(payload);
+            const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
+            const auto stage = static_cast<ShaderRecompiler::ShaderStage>(reader.Raw<std::uint32_t>());
+            const auto bytes = reader.Raw<std::uint32_t>();
+            if (stage == ShaderRecompiler::ShaderStage::Compute) {
+                const auto frame = payload.subspan(ModuleHeaderBytes);
+                if (frame.empty() || bytes == 0 || ZSTD_getFrameContentSize(frame.data(), frame.size()) != bytes) break;
+                modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
+            }
+        } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
+            Reader reader(payload);
+            const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
+            const bool pushConstants = reader.Bool();
+            if (reader.Done()) finished.emplace(identity, pushConstants);
+        }
+        cursor = padded(payloadOffset + record.payloadBytes);
+    }
+    Require(cursor == size, "the pipeline journal scan was incomplete");
+    std::vector<JournalComputePipeline> result;
+    for (const auto& [identity, pushConstants] : finished) {
+        const auto module = modules.find(identity);
+        Require(module != modules.end(), "a recorded compute pipeline has no module");
+        result.push_back(module->second);
+        result.back().pushConstants = pushConstants;
+    }
+    return result;
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {
+    const auto path = NativeJournalPath(requested);
+    Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
+    std::ifstream file(path, std::ios::binary);
+    Require(file.good(), "cannot open the pipeline journal");
+    std::vector<std::byte> payload(static_cast<std::size_t>(pipeline.modulePayloadBytes));
+    file.seekg(static_cast<std::streamoff>(pipeline.moduleOffset), std::ios::beg);
+    file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    Require(file.gcount() == static_cast<std::streamsize>(payload.size()) && ShaderRecompiler::HashBytes(payload) == pipeline.modulePayloadHash, "the journal module record is unreadable");
+    auto bytes = std::make_shared<std::vector<std::byte>>();
+    auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
+    Require(expandModule(payload, *bytes) && ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
+    return result;
+}
+
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
@@ -1718,9 +1759,7 @@ void ReportPipelineJournal() {
 }
 
 std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties& properties) {
-    std::array<std::uint32_t, 7> words{properties.vendorID, properties.deviceID, properties.driverVersion, 0u, 0u, 0u, 0u};
-    static_assert(VK_UUID_SIZE == 16);
-    std::memcpy(words.data() + 3, properties.pipelineCacheUUID, VK_UUID_SIZE);
+    const std::array<std::uint32_t, 3> words{properties.vendorID, properties.deviceID, properties.driverVersion};
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 

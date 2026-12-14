@@ -1,11 +1,12 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include "prx/libc/include/General.hpp"
 
 namespace {
@@ -32,14 +33,22 @@ const unsigned char* APS5_VABI ASN1_STRING_get0_data_nid_postfix(const Asn1Strin
     return ReadString(string, __func__).data;
 }
 
+int APS5_VABI ASN1_STRING_length_nid_disambig1_nid_postfix(const Asn1String* string) {
+    if (!string) throw std::invalid_argument(std::string(__func__) + ": null string");
+    return ReadString(string, __func__).length;
+}
+
 void APS5_VABI ASN1_INTEGER_free_nid_postfix(Asn1String* integer) {
     if (!integer) return;
     const Asn1String fields = ReadString(integer, __func__);
     if (!(fields.flags & Asn1StringFlagNdef) && fields.data) {
         if (fields.length < 0) throw std::invalid_argument(std::string(__func__) + ": negative length");
-        const std::vector<unsigned char> zeros(static_cast<std::size_t>(fields.length));
+        static constexpr std::array<unsigned char, 4096> zeros{};
         const int savedErrno = errno;
-        Checked(GuestCopyOut_nid_no_patch(fields.data, zeros.data(), zeros.size()), savedErrno, __func__, "unwritable data");
+        for (std::size_t offset = 0, length = static_cast<std::size_t>(fields.length); offset < length; offset += zeros.size()) {
+            const std::size_t chunk = std::min(zeros.size(), length - offset);
+            Checked(GuestCopyOut_nid_no_patch(fields.data + offset, zeros.data(), chunk), savedErrno, __func__, "unwritable data");
+        }
         free_nid_postfix(fields.data);
     }
     free_nid_postfix(integer);

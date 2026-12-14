@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
@@ -207,6 +209,31 @@ void StageDataHitsRefreshTheirWords(bool libraries) {
         Require(refreshed.inserts == cached.inserts, mode + ": a stage data hit inserted a draw entry");
     }
     Require(BrightestColorByte() == 255, mode + ": the draw of constant 1.0 wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
+}
+
+void OversizedEntriesAreNotInserted() {
+    using AgcDriver::DriverDetail::Driver;
+    constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, nullptr) == 0 && Driver::DrawCacheEntryLimit(256 * MiB, "") == 0, "a draw-cache entry was limited without APS5_DRAW_CACHE_ENTRY_BYTES");
+    Require(Driver::DrawCacheEntryLimit(256 * MiB, "1048576") == MiB && Driver::DrawCacheEntryLimit(256 * MiB, "0") == 0, "APS5_DRAW_CACHE_ENTRY_BYTES did not set the draw-cache entry limit, with 0 for none");
+    Registered(TriangleVertexHeader, TriangleVertexCode.data(), sizeof(TriangleVertexCode), 2);
+    Registered(ConstantPixelHeader, ConstantPixelCode.data(), sizeof(ConstantPixelCode), 1);
+    ColorMemory.fill(std::byte{0});
+    PixelConstant[0] = 0.25f;
+    const auto limit = AgcDriver::DriverDetail::Driver::DrawCacheEntryBytes();
+    Require(limit != 0, "the entry limit run did not set APS5_DRAW_CACHE_ENTRY_BYTES");
+    const auto before = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
+    const auto rejected = SubmitConstantDraws(3);
+    const auto counts = std::to_string(rejected.lookups - before.lookups) + " lookups, " + std::to_string(rejected.inserts - before.inserts) + " inserts, " + std::to_string(rejected.hits - before.hits) + " hits, " + std::to_string(rejected.oversized - before.oversized) + " entries over the limit";
+    Require(rejected.lookups - before.lookups == 3 && rejected.oversized - before.oversized == 2, "three draws under a " + std::to_string(limit) + " byte entry limit made " + counts + ", expected 3 lookups and the two insert attempts over the limit");
+    Require(rejected.oversizedBytes - before.oversizedBytes > 2 * limit, "the two entries over the limit were counted as " + std::to_string(rejected.oversizedBytes - before.oversizedBytes) + " bytes, expected more than the limit each");
+    Require(rejected.inserts == before.inserts && rejected.hits == before.hits && AgcDriver::DriverDetail::Driver::Get().DrawCacheSize().entries == 0, "an entry over the limit was cached: " + counts);
+    Require(rejected.stageDataInserts == before.stageDataInserts && rejected.stageDataPositions == before.stageDataPositions, "entries over the limit were counted as " + std::to_string(rejected.stageDataInserts - before.stageDataInserts) + " stage inserts with " + std::to_string(rejected.stageDataPositions - before.stageDataPositions) + " data positions, expected none");
+    Require(BrightestColorByte() == 64, "the draws of constant 0.25 whose entries were not kept wrote " + std::to_string(BrightestColorByte()) + ", expected 64");
+    PixelConstant[0] = 1.0f;
+    const auto next = SubmitConstantDraws(1);
+    Require(next.hits == rejected.hits && next.oversized - rejected.oversized == 1, "a draw after its entry was refused hit the cache or was not refused again");
+    Require(BrightestColorByte() == 255, "the draw of constant 1.0 after its entry was refused wrote " + std::to_string(BrightestColorByte()) + ", expected 255");
 }
 
 void RefreshedStageDataVerifies() {
@@ -600,6 +627,17 @@ void FullVertexPushDataLeavesRoomForTheFragment(bool libraries) {
 
 }
 
+void PlansCameFromTheFinisher(const char* arm, bool on, bool onlyHandedOff = false) {
+    const auto counts = AgcDriver::Graphics::TakePreparedDrawCounts();
+    const auto text = std::string(arm) + ": the finisher prepared " + std::to_string(counts.prepared) + " handed-off draws and planned " + std::to_string(counts.planned) + " of them (" + std::to_string(counts.failed) + " refused), the committer took " + std::to_string(counts.used) + " plans (" + std::to_string(counts.otherDevice) + " for another device) and planned " + std::to_string(counts.inlinePlans) + " draws itself";
+    std::cout << text << '\n';
+    Require(counts.failed == 0 && counts.otherDevice == 0, text + ", expected no refused plan and none for another device");
+    if (on && onlyHandedOff) Require(counts.inlinePlans == 0 && counts.prepared == counts.planned, text + ", expected the finisher to plan every one of these handed-off draws and the committer none");
+    if (!on && onlyHandedOff) Require(counts.prepared != 0 && counts.inlinePlans == counts.prepared, text + ", expected every one of these draws to be handed off and then planned by the committer");
+    if (on) Require(counts.planned != 0 && counts.used == counts.planned, text + ", expected the committer to take every plan the finisher made");
+    else Require(counts.planned == 0 && counts.used == 0 && counts.inlinePlans != 0, text + ", expected the committer to plan every draw itself");
+}
+
 int main(int argc, char** argv) {
 #ifdef _WIN32
     _putenv_s("APS5_NO_GPU_UNFOLDED_INDIRECT", "1");
@@ -630,7 +668,27 @@ int main(int argc, char** argv) {
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
         if (std::getenv("APS5_VERIFY_DRAW_ENTRIES") != nullptr) {
             RefreshedStageDataVerifies();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--entry-limit") {
+            OversizedEntriesAreNotInserted();
+        } else if (argc == 2 && std::string_view(argv[1]) == "--finisher-prepare-switch") {
+            using AgcDriver::Graphics::RuntimeSwitch;
+            namespace Switches = AgcDriver::Graphics::RuntimeSwitches;
+            Require(Switches::Set(RuntimeSwitch::NoFinisherPrepare), "the run did not start with APS5_NO_FINISHER_PREPARE set");
+            static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
+            ThirdDrawHitsTheCache(libraries);
+            UserDataDrawsReuseTheirShape(libraries);
+            PlansCameFromTheFinisher("with APS5_NO_FINISHER_PREPARE set", false);
+            Switches::Assign(RuntimeSwitch::NoFinisherPrepare, false);
+            StageDataHitsRefreshTheirWords(libraries);
+            RetainedPixelCacheTransitions();
+            PlansCameFromTheFinisher("after APS5_NO_FINISHER_PREPARE was cleared mid-run", true, true);
+            Switches::Assign(RuntimeSwitch::NoFinisherPrepare, true);
+            FullVertexPushDataLeavesRoomForTheFragment(libraries);
+            PlansCameFromTheFinisher("after APS5_NO_FINISHER_PREPARE was set again mid-run", false, true);
         } else {
+            const std::string_view arm = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
+            Require(arm.empty() || arm == "--finisher-prepare" || arm == "--no-finisher-prepare", "unknown draw cache reuse argument");
+            static_cast<void>(AgcDriver::Graphics::TakePreparedDrawCounts());
             ThirdDrawHitsTheCache(libraries);
             UserDataDrawsReuseTheirShape(libraries);
             StageDataHitsRefreshTheirWords(libraries);
@@ -640,6 +698,8 @@ int main(int argc, char** argv) {
             FullVertexPushDataLeavesRoomForTheFragment(libraries);
             RecordWordsReachTheShader(libraries);
             IndirectPointsKeepTheirPointSize(libraries);
+            if (arm == "--finisher-prepare") PlansCameFromTheFinisher("by default", true);
+            if (arm == "--no-finisher-prepare") PlansCameFromTheFinisher("with APS5_NO_FINISHER_PREPARE set", false);
         }
         AgcDriverShutdown_nid_postfix();
         Require(AgcDriver::Graphics::PipelineLibraryWorkers() == 0, "the driver's shutdown left the pipeline library worker running");

@@ -55,6 +55,18 @@ public:
     virtual void Reset() = 0;
 };
 
+class CapacityRetry {
+public:
+    DecodeResult Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize);
+    void Clear();
+    void ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize);
+
+private:
+    std::vector<std::uint8_t> pendingAu;
+    std::vector<std::uint8_t> pendingPcm;
+    DecodeResult pendingResult{};
+};
+
 bool ParseMp3Header(const std::uint8_t* data, std::size_t size, Mp3Header& header);
 std::uint32_t AacSampleRate(std::uint32_t index);
 bool ValidAt9Config(const std::uint8_t (&config)[4]);

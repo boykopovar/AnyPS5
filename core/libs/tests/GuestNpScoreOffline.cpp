@@ -1,5 +1,8 @@
 #include "prx/libSceNpScoreRanking/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "SceTypes.hpp"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -10,6 +13,9 @@
 #include <initializer_list>
 #include <thread>
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -20,7 +26,6 @@ namespace {
 constexpr int SignedOut = static_cast<int>(0x80550006u);
 constexpr int InvalidArgument = static_cast<int>(0x80550704u);
 constexpr int TooManyObjects = static_cast<int>(0x80550706u);
-constexpr int Aborted = static_cast<int>(0x80550707u);
 constexpr int InsufficientArgument = static_cast<int>(0x8055070Cu);
 constexpr int InvalidId = static_cast<int>(0x8055070Eu);
 constexpr int InvalidAlignment = static_cast<int>(0x80550714u);
@@ -129,12 +134,18 @@ void CheckRequests() {
     int req = NewRequest();
     int result = 7;
     Require(sceNpScorePollAsync(req + 100, &result) == InvalidId, "sceNpScorePollAsync", "an unknown request was taken");
+    errno = 71;
+    Require(sceNpScorePollAsync(req, reinterpret_cast<int*>(0x10)) == InvalidArgument, "sceNpScorePollAsync", "unwritable result was not refused");
+    Require(errno == 71, "sceNpScorePollAsync", "errno was mutated");
+    Require(sceNpScoreWaitAsync(req, reinterpret_cast<int*>(0x10)) == InvalidArgument, "sceNpScoreWaitAsync", "unwritable result was not refused");
+    Require(errno == 71, "sceNpScoreWaitAsync", "errno was mutated");
     Require(sceNpScorePollAsync(req, &result) == PollRunning && result == 7, "sceNpScorePollAsync", "an unstarted request was not running");
     Require(sceNpScoreAbortRequest(req + 100) == InvalidId, "sceNpScoreAbortRequest", "an unknown request was taken");
     Require(sceNpScoreAbortRequest(req) == 0, "sceNpScoreAbortRequest", "aborting failed");
-    Require(sceNpScorePollAsync(req, nullptr) == PollFinished, "sceNpScorePollAsync", "a null result was not accepted");
-    Require(sceNpScorePollAsync(req, &result) == PollFinished && result == Aborted, "sceNpScoreAbortRequest", "an aborted request did not finish with ABORTED");
-    Require(sceNpScoreRecordScore(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == Aborted, "sceNpScoreRecordScore", "an aborted request did not return ABORTED");
+    Require(sceNpScorePollAsync(req, nullptr) == PollRunning, "sceNpScoreAbortRequest", "aborting finished a request with no operation started");
+    Require(sceNpScorePollAsync(req, &result) == PollRunning && result == 7, "sceNpScoreAbortRequest", "aborting a request with no operation started wrote a result");
+    Require(sceNpScoreRecordScore(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScore", "a request aborted before its operation started did not run it");
+    Require(sceNpScorePollAsync(req, &result) == PollFinished && result == SignedOut, "sceNpScoreRecordScore", "a request aborted before its operation started did not finish with SIGNED_OUT");
     sceNpScoreDeleteRequest(req);
 
     req = NewRequest();
@@ -145,10 +156,105 @@ void CheckRequests() {
     Require(sceNpScoreWaitAsync(req, reinterpret_cast<int*>(0x10)) == InvalidArgument, "sceNpScoreWaitAsync", "an unwritable result was not refused with INVALID_ARGUMENT");
     Require(errno == 71, "sceNpScoreWaitAsync", "errno was not preserved");
     Require(sceNpScoreAbortRequest(req) == 0, "sceNpScoreAbortRequest", "aborting a finished request failed");
-    Require(sceNpScorePollAsync(req, &result) == PollFinished && result == SignedOut, "sceNpScoreAbortRequest", "aborting a finished request changed its result");
+    Require(sceNpScorePollAsync(req, nullptr) == PollFinished, "sceNpScorePollAsync", "a null result was not accepted");
+    Require(sceNpScorePollAsync(req, &result) == PollFinished && result == SignedOut, "sceNpScoreAbortRequest", "aborting a request whose operation started changed its result");
     Require(sceNpScoreRecordScore(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScore", "a finished request was not reused");
     sceNpScoreDeleteRequest(req);
 
+    if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+        constexpr std::size_t kArenaBytes = 0x10000;
+        auto* const mapped = static_cast<unsigned char*>(GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes));
+        Require(mapped != nullptr, "sceNpScoreWaitAsync", "allocating guest arena watch page failed");
+#ifdef _WIN32
+        const HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, kArenaBytes, nullptr);
+        Require(section != nullptr, "sceNpScoreWaitAsync", "creating guest arena section failed");
+        GuestArena::GuestArenaMap_nid_postfix(mapped, kArenaBytes, section, 0, PAGE_READWRITE);
+        CloseHandle(section);
+        const bool watchedWrites = GuestArena::GuestArenaWriteWatched_nid_postfix();
+#else
+        GuestArena::GuestArenaCommit_nid_postfix(mapped, kArenaBytes, 0x04, kArenaBytes);
+        const bool watchedWrites = GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix();
+        if (watchedWrites) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, kArenaBytes);
+        }
+#endif
+        const auto collectDirty = [&]() -> bool {
+            if (!watchedWrites) {
+                return true;
+            }
+#ifdef _WIN32
+            bool any = false;
+            for (;;) {
+                std::array<void*, 64> pages{};
+                std::size_t count = pages.size();
+                Require(GuestArena::GuestArenaCollectWrites_nid_postfix(reinterpret_cast<std::uintptr_t>(mapped), kArenaBytes, pages.data(), &count, true),
+                        "sceNpScoreWaitAsync", "collecting guest arena writes failed");
+                if (count != 0) {
+                    any = true;
+                }
+                if (count < pages.size()) {
+                    break;
+                }
+            }
+            return any;
+#else
+            bool dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapped), kArenaBytes,
+                [](void* context, std::uintptr_t, std::uintptr_t) { *static_cast<bool*>(context) = true; }, &dirty),
+                "sceNpScoreWaitAsync", "collecting write-watched pages failed");
+            return dirty;
+#endif
+        };
+        const auto armWatch = [&](void* target) {
+            if (!watchedWrites) {
+                return;
+            }
+            static_cast<void>(collectDirty());
+            Require(!collectDirty(), "sceNpScoreWaitAsync", "write-watched page was still dirty");
+#ifdef _WIN32
+            MEMORY_BASIC_INFORMATION mbi{};
+            Require(VirtualQuery(target, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_READONLY,
+                    "sceNpScoreWaitAsync", "write-watched page was not armed PAGE_READONLY");
+#else
+            static_cast<void>(target);
+#endif
+        };
+        auto* const watched = reinterpret_cast<int*>(mapped);
+        req = NewRequest();
+        watched[0] = 9;
+        armWatch(watched);
+        errno = 71;
+        Require(sceNpScorePollAsync(req, watched) == PollRunning && watched[0] == 9, "sceNpScorePollAsync", "a write-watched pending poll result failed");
+        Require(errno == 71, "sceNpScorePollAsync", "errno was mutated on watched poll");
+        Require(sceNpScoreRecordScore(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScore", "a request failed before watched finish");
+        armWatch(watched);
+        errno = 71;
+        Require(sceNpScorePollAsync(req, watched) == PollFinished && watched[0] == SignedOut, "sceNpScorePollAsync", "a write-watched result was refused");
+        Require(errno == 71, "sceNpScorePollAsync", "errno was mutated on watched poll copyout");
+        Require(collectDirty(), "sceNpScorePollAsync", "write-watched poll result did not mark page dirty");
+        watched[0] = 9;
+        armWatch(watched);
+        errno = 71;
+        Require(sceNpScoreWaitAsync(req, watched) == 0 && watched[0] == SignedOut, "sceNpScoreWaitAsync", "a write-watched result was refused");
+        Require(errno == 71, "sceNpScoreWaitAsync", "errno was mutated on watched wait");
+        Require(collectDirty(), "sceNpScoreWaitAsync", "write-watched wait result did not mark page dirty");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(mapped), kArenaBytes, 0x02);
+        errno = 71;
+        Require(sceNpScorePollAsync(req, watched) == InvalidArgument && watched[0] == SignedOut, "sceNpScorePollAsync", "read-only watched result was accepted");
+        Require(errno == 71, "sceNpScorePollAsync", "errno was mutated on read-only poll");
+        errno = 71;
+        Require(sceNpScoreWaitAsync(req, watched) == InvalidArgument && watched[0] == SignedOut, "sceNpScoreWaitAsync", "read-only watched result was accepted");
+        Require(errno == 71, "sceNpScoreWaitAsync", "errno was mutated on read-only wait");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(mapped), kArenaBytes, 0x04);
+        sceNpScoreDeleteRequest(req);
+#ifndef _WIN32
+        if (watchedWrites) {
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapped, kArenaBytes);
+        }
+#endif
+        GuestArena::GuestArenaReset_nid_postfix(mapped, kArenaBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(mapped, kArenaBytes);
+    }
 }
 
 void CheckRecord() {
@@ -326,6 +432,11 @@ void CheckGameDataAndBoard() {
     Require(gameData(req, 1, emptyNpId, &totalSize, sizeof(data), data, nullptr) == InvalidArgument, "sceNpScoreGetGameData", "an empty online id was taken");
     Require(sceNpScorePollAsync(req, &result) == PollFinished && result == InvalidArgument, "sceNpScoreGetGameData", "an empty online id did not finish the request with INVALID_ARGUMENT");
     sceNpScoreDeleteRequest(req);
+    req = NewRequest();
+    errno = 71;
+    Require(gameData(req, 1, reinterpret_cast<const void*>(0x10), &totalSize, sizeof(data), data, nullptr) == InvalidArgument, "sceNpScoreGetGameData", "unmapped npId was not refused");
+    Require(errno == 71, "sceNpScoreGetGameData", "errno was mutated");
+    sceNpScoreDeleteRequest(req);
 
     req = NewRequest();
     Require(byAccountId(req, 1, 5, &totalSize, sizeof(data), data, board) == InvalidArgument, "sceNpScoreGetGameDataByAccountId", "an option was taken");
@@ -361,30 +472,32 @@ void CheckContextsAndWaiting() {
     sceNpScoreDeleteRequest(req);
     const int aborted = NewRequest();
     Require(sceNpScoreAbortRequest(aborted) == 0, "sceNpScoreAbortRequest", "aborting a request before waiting failed");
+    Require(sceNpScorePollAsync(aborted, nullptr) == PollRunning, "sceNpScoreAbortRequest", "aborting a request before waiting finished it");
+    Require(sceNpScoreRecordScoreAsync(aborted, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScoreAsync", "valid arguments did not return SIGNED_OUT");
     result = 0;
-    Require(waitAsync(aborted, &result) == 0 && result == Aborted, "sceNpScoreWaitAsync", "an aborted request did not report ABORTED");
+    Require(waitAsync(aborted, &result) == 0 && result == SignedOut, "sceNpScoreWaitAsync", "a request aborted before its operation started did not report the operation's result");
     sceNpScoreDeleteRequest(aborted);
 }
 
 void CheckBlockingWait() {
     const auto waitAsync = Resolve<WaitAsyncFn>("sceNpScoreWaitAsync");
-    for (const bool abort : {false, true}) {
-        const int req = NewRequest();
-        std::atomic<bool> returned = false;
-        int status = 1;
-        int result = 0;
-        std::thread waiter([&] {
-            status = waitAsync(req, &result);
-            returned = true;
-        });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        Require(!returned, "sceNpScoreWaitAsync", "a request with no operation started did not block");
-        if (abort) Require(sceNpScoreAbortRequest(req) == 0, "sceNpScoreAbortRequest", "aborting a waited request failed");
-        else Require(sceNpScoreRecordScoreAsync(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScoreAsync", "valid arguments did not return SIGNED_OUT");
-        waiter.join();
-        Require(status == 0 && result == (abort ? Aborted : SignedOut), "sceNpScoreWaitAsync", "a blocked wait did not report the request's result");
-        sceNpScoreDeleteRequest(req);
-    }
+    const int req = NewRequest();
+    std::atomic<bool> returned = false;
+    int status = 1;
+    int result = 0;
+    std::thread waiter([&] {
+        status = waitAsync(req, &result);
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!returned, "sceNpScoreWaitAsync", "a request with no operation started did not block");
+    Require(sceNpScoreAbortRequest(req) == 0, "sceNpScoreAbortRequest", "aborting a waited request failed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    Require(!returned, "sceNpScoreAbortRequest", "aborting released a wait on a request with no operation started");
+    Require(sceNpScoreRecordScoreAsync(req, 1, 5, nullptr, nullptr, nullptr, nullptr, nullptr) == SignedOut, "sceNpScoreRecordScoreAsync", "valid arguments did not return SIGNED_OUT");
+    waiter.join();
+    Require(status == 0 && result == SignedOut, "sceNpScoreWaitAsync", "a blocked wait did not report the request's result");
+    sceNpScoreDeleteRequest(req);
 }
 
 void CheckCrossSave() {

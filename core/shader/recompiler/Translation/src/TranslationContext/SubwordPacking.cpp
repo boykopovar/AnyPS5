@@ -17,6 +17,7 @@ std::array<IrU32, 2> TranslationContext::readU32Pair(const RdnaOperand& operand)
         case RdnaOperandKind::LiteralConstant: return {readU32(operand), IrU32(ir.Constant(IsSigned64BitIntegerOpcode(currentOpcode) && (operand.value & 0x80000000u) != 0u ? 0xffffffffu : 0u))};
         case RdnaOperandKind::IntegerInlineConstant: return {readU32(operand), IrU32(ir.Constant(operand.signedVal < 0 ? 0xffffffffu : 0u))};
         case RdnaOperandKind::FloatInlineConstant: {
+            if (operand.value == 0x3e22f983u) return {IrU32(ir.Constant(0x6dc9c882u)), IrU32(ir.Constant(0x3fc45f30u))};
             const auto bits = std::bit_cast<std::uint64_t>(static_cast<double>(std::bit_cast<float>(operand.value)));
             return {IrU32(ir.Constant(static_cast<std::uint32_t>(bits))), IrU32(ir.Constant(static_cast<std::uint32_t>(bits >> 32u)))};
         }
@@ -35,9 +36,7 @@ IrU64 TranslationContext::readU64(const RdnaOperand& operand) {
 
 std::array<IrU32, 2> TranslationContext::readF64Bits(const RdnaOperand& operand) {
     std::array<IrU32, 2> bits{IrU32(ir.Constant(0u)), IrU32(ir.Constant(operand.value))};
-    if (operand.kind == RdnaOperandKind::FloatInlineConstant && operand.value == 0x3e22f983u) {
-        bits = {IrU32(ir.Constant(0x6dc9c882u)), IrU32(ir.Constant(0x3fc45f30u))};
-    } else if (operand.kind != RdnaOperandKind::LiteralConstant) {
+    if (operand.kind != RdnaOperandKind::LiteralConstant) {
         RdnaOperand source = operand;
         source.absolute = false;
         source.negate = false;
@@ -107,17 +106,13 @@ IrU32 TranslationContext::readF16SourceBits(const RdnaOperand& operand) {
 
 IrF32 TranslationContext::readF16AsF32(const RdnaOperand& operand, bool nanPayloadUnused) {
     const IrU32 source = readF16SourceBits(operand);
-    const IrU32 raw = operand.opSel ? IrU32(ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&source.Value(), &ir.Constant(16u), &ir.Constant(16u)})) : source;
+    IrU32 raw = operand.opSel ? IrU32(ir.Emit(IrOpcode::BitFieldUExtract, IrType::U32, {&source.Value(), &ir.Constant(16u), &ir.Constant(16u)})) : source;
+    if (operand.absolute) raw = IrU32(ir.BitwiseAnd(raw.Value(), ir.Constant(0x7fffu)));
+    if (operand.negate) raw = IrU32(ir.BitwiseXor(raw.Value(), ir.Constant(0x8000u)));
     const IrU16 bits(ir.Emit(IrOpcode::ConvertU16U32, IrType::U16, {&raw.Value()}));
     const IrF16 half(ir.Emit(IrOpcode::BitCastF16U16, IrType::F16, {&bits.Value()}));
     IrF32 value(ir.Emit(IrOpcode::ConvertF32F16, IrType::F32, {&half.Value()}));
     if (nanPayloadUnused) value.Value().SetFlags(FloatConvertFlags{true});
-    if (operand.absolute) {
-        value = IrF32(ir.Emit(IrOpcode::FPAbs32, IrType::F32, {&value.Value()}));
-    }
-    if (operand.negate) {
-        value = IrF32(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&value.Value()}));
-    }
     return value;
 }
 
@@ -277,6 +272,10 @@ void TranslationContext::writeF16Conversion(const RdnaOperand& operand, IrF32 va
 }
 
 void TranslationContext::writeF16(const RdnaOperand& operand, IrF32 value, std::initializer_list<IrValue*> sources, IrValue* invalid) {
+    write16Bits(operand, clampF16Bits(operand, f16ResultBits(value, sources, invalid)));
+}
+
+IrU32 TranslationContext::f16ResultBits(IrF32 value, std::initializer_list<IrValue*> sources, IrValue* invalid) {
     const IrF16 half(ir.Emit(IrOpcode::ConvertF16F32, IrType::F16, {&clampF16Overflow(value, sources).Value()}));
     const IrU16 bits(ir.Emit(IrOpcode::BitCastU16F16, IrType::U16, {&half.Value()}));
     IrU32 word(ir.Emit(IrOpcode::ConvertU32U16, IrType::U32, {&bits.Value()}));
@@ -286,7 +285,7 @@ void TranslationContext::writeF16(const RdnaOperand& operand, IrF32 value, std::
         const IrU1 nan(ir.UGreaterThan(ir.BitwiseAnd(word.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)));
         word = IrU32(ir.Select(ir.LogicalAnd(nan.Value(), *invalid), ir.Constant(0xfe00u), word.Value()));
     }
-    write16Bits(operand, clampF16Bits(operand, word));
+    return word;
 }
 
 }

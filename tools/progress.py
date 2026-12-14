@@ -1,6 +1,9 @@
 import argparse
+import contextlib
+import errno
 import importlib.util
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -59,10 +62,10 @@ ISA = Path(__file__).resolve().parent / "rdna_isa.txt"
 ISA_FORMS = Path(__file__).resolve().parent / "rdna2_isa_forms.txt"
 ISA_GFX1013 = Path(__file__).resolve().parent / "gfx1013_isa_forms.txt"
 SOURCE = f'https://github.com/{os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")}/blob/main'
-DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:try\s*)?\{")
+DEFINITION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?(?:->\s*(?:[^;{}]|(?<=[\w>])\{[^;{}]*\})+)?(?:try\s*)?\{")
 STATIC_DECLARATION = re.compile(r"\bstatic\b[^;{}]*\bAPS5_VABI\s+(\w+)\s*\([^;{]*\)\s*(?:noexcept\s*)?;")
 _VABI_FUNCTION = re.compile(r"\bAPS5_VABI\s+(\w+)\s*\(")
-_VABI_DECLARATION = re.compile(_VABI_FUNCTION.pattern + r"[^;{]*\)\s*(?:noexcept\s*)?;")
+_VABI_DECLARATION = re.compile(_VABI_FUNCTION.pattern + r"[^;{]*\)\s*(?:noexcept\s*)?(?:->\s*(?:[^;{}]|(?<=[\w>])\{[^;{}]*\})+)?;")
 EXPORT = re.compile(r"\bAPS5_EXPORT\s*\(\s*LITERAL\s*,\s*(\w+)\s*\)")
 ASM_DEFINITION = re.compile(rf'\b(?:{"|".join(sorted(tokenizer.ASM_FUNCTION_MACROS))})\s*\(\s*"(\w+)"\s*\)')
 STUB = "NotImplemented_nid_no_patch"
@@ -81,7 +84,7 @@ DISCARD = re.compile(r"\(void\)\s*\w+\s*;")
 EMPTY_RETURN = re.compile(r"return\s*;")
 CONST_RETURN = re.compile(r"return\s+(?:[+-]?\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|\w+|\"(?:\\.|[^\"\\])*\")\s*;")
 WRAPPER_RETURN = re.compile(r"return\s+(\w+)\s*\(([^()]*)\)\s*;")
-BARE_THROW = re.compile(r"throw\b[^;]*;")
+BARE_THROW = re.compile(r"(?:throw\b|(?:::\s*)?GuestFault_nid_no_patch\s*\()[^;]*;")
 FLAT_SEGMENTS = ("GLOBAL_", "SCRATCH_")
 OPCODE_SENTINELS = {"Invalid", "Count", "Unknown", "Unsupported"}
 OPCODE_ALIASES = {
@@ -1471,7 +1474,7 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         '<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>AnyPS5 progress</title>',
         '<style>body{font-family:sans-serif;max-width:1000px;margin:auto;padding:16px}img{max-width:100%}'
-        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:1fr}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
+        '.bar{background:#6e7681;width:100%;min-width:120px;height:14px}.bar i{display:block;height:14px}td.n{text-align:right}td.names{text-align:left}.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:24px}.cols table{width:100%}@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}th,td{overflow-wrap:anywhere}}table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:2px 8px}td+td,th+th{text-align:right}</style>',
         '</head><body>',
         "<h1>Progress</h1>",
         '<img src="progress.svg" alt="progress">',
@@ -1479,8 +1482,9 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',
         table("System libraries", "Library", libraries),
-        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>; "
-        "comparison reports separately mark implemented functions whose body only returns a constant or throws. "
+        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>. "
+        "A call to <code>GuestFault_nid_no_patch</code>, for an input the console module itself faults on, is a throw and does not make it pending. "
+        "Comparison reports separately mark implemented functions whose body only returns a constant or throws. "
         f'The total only includes functions already declared in <a href="{SOURCE}/core/libs/prx">core/libs/prx</a>, '
         "not every function exported by the PS5 firmware. Shared-source libraries are counted only at their source library. "
         "Libraries with no exports only provide an empty module for titles that load them. "
@@ -1501,7 +1505,7 @@ def details(icon, title, column, items):
     if not items:
         return []
     rows = [f"<details>\n<summary>{icon} {len(items)} {title}</summary>\n", f"| {column} | Name |", "| - | - |"]
-    rows += [f"| {group} | `{name}` |" for group, name in sorted(items)[:REPORT_ROWS]]
+    rows += [f"| {group} | `{name}` |" for group, name in heapq.nsmallest(REPORT_ROWS, items)]
     if len(items) > REPORT_ROWS:
         rows.append(f"| ... | {len(items) - REPORT_ROWS} more |")
     return rows + ["\n</details>"]
@@ -1800,6 +1804,23 @@ def regenerate_isa_forms(xml):
     return 0
 
 
+@contextlib.contextmanager
+def closed_stdout_ignored():
+    try:
+        yield
+        sys.stdout.flush()
+    except OSError as error:
+        if not (isinstance(error, BrokenPipeError) or (sys.platform == "win32" and error.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+
+
 def main(argv=None):
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
@@ -1843,7 +1864,8 @@ def main(argv=None):
                 except ValueError as error:
                     parser.error(f"{path}: {error}")
             base, head = snapshots
-            print(report(base, head), end="")
+            with closed_stdout_ignored():
+                print(report(base, head), end="")
             return 0
         if args.regenerate_isa_forms or args.regenerate_gfx1013_forms:
             try:
@@ -1891,20 +1913,21 @@ def main(argv=None):
                 parser.error(str(error))
             except OSError as error:
                 parser.error(f"{args.output}: {error.strerror or error}")
-        if args.json:
-            print(json.dumps(site_data(libraries, shaders, shader_source, open_pr_progress), indent=2))
-        else:
-            print(f'libraries {libraries["done"]}/{libraries["total"]} ({libraries["percent"]}%)')
-            print(f'shader opcode names declared {shaders["done"]}/{shaders["total"]} ({shaders["percent"]}%)')
-            if shader_source:
-                instructions = shader_source["instructions"]
-                print(f'shader forms decoded {instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(shader_source)}%), '
-                      f'translated {instructions["translated"]}, unsupported throws {shader_source["unsupported_throws"]}')
-                profile = shader_source.get("profiles", {}).get("gfx1013")
-                if profile:
-                    instructions = profile["instructions"]
-                    print(f'gfx1013 reference forms decoded {instructions["decoded"]}/{instructions["total"]} '
-                          f'({shader_source_percent(profile)}%), translated {instructions["translated"]}')
+        with closed_stdout_ignored():
+            if args.json:
+                print(json.dumps(site_data(libraries, shaders, shader_source, open_pr_progress), indent=2))
+            else:
+                print(f'libraries {libraries["done"]}/{libraries["total"]} ({libraries["percent"]}%)')
+                print(f'shader opcode names declared {shaders["done"]}/{shaders["total"]} ({shaders["percent"]}%)')
+                if shader_source:
+                    instructions = shader_source["instructions"]
+                    print(f'shader forms decoded {instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(shader_source)}%), '
+                          f'translated {instructions["translated"]}, unsupported throws {shader_source["unsupported_throws"]}')
+                    profile = shader_source.get("profiles", {}).get("gfx1013")
+                    if profile:
+                        instructions = profile["instructions"]
+                        print(f'gfx1013 reference forms decoded {instructions["decoded"]}/{instructions["total"]} '
+                              f'({shader_source_percent(profile)}%), translated {instructions["translated"]}')
         return 0
     finally:
         PRX, OPCODES = previous

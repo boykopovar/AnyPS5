@@ -11,7 +11,9 @@
 #include <array>
 #include <bit>
 #include <map>
+#include <mutex>
 #include <new>
+#include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -28,6 +30,22 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
     errno = preserved;
     return ok;
+}
+
+static std::mutex& CharSetMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+static std::unordered_set<const FcCharSet*>& LiveCharSets() {
+    static std::unordered_set<const FcCharSet*> sets;
+    return sets;
+}
+
+static bool IsLiveCharSet(const FcCharSet* set) {
+    if (!set) return false;
+    std::lock_guard lock(CharSetMutex());
+    return LiveCharSets().contains(set);
 }
 
 static bool IsSubset(const FcCharSet& subset, const FcCharSet& superset) {
@@ -65,7 +83,8 @@ FcFontSet* APS5_VABI FcFontList(FcConfig* config, FcPattern*, FcObjectSet*) {
 }
 
 FcPattern* APS5_VABI FcFontSetMatch(FcConfig* config, FcFontSet** sets, int, FcPattern* pattern, FcResult* result) {
-    if (!sets || !pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!sets || !pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -87,7 +106,8 @@ int APS5_VABI FcInitBringUptoDate() {
 }
 
 FcPattern* APS5_VABI FcFontMatch(FcConfig* config, FcPattern* pattern, FcResult* result) {
-    if (!pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -95,7 +115,7 @@ FcPattern* APS5_VABI FcFontMatch(FcConfig* config, FcPattern* pattern, FcResult*
 }
 
 uint32_t APS5_VABI FcCharSetSubtractCount(const FcCharSet* first, const FcCharSet* second) {
-    if (!first || !second) return 0;
+    if (!IsLiveCharSet(first) || !IsLiveCharSet(second)) return 0;
     uint32_t count = 0;
     for (const auto& [number, leaf] : first->leaves) {
         const auto found = second->leaves.find(number);
@@ -108,7 +128,8 @@ uint32_t APS5_VABI FcCharSetSubtractCount(const FcCharSet* first, const FcCharSe
 }
 
 FcFontSet* APS5_VABI FcFontSort(FcConfig* config, FcPattern* pattern, FcBool, FcCharSet**, FcResult* result) {
-    if (!pattern || !result) NotImplemented_nid_no_patch(__func__);
+    if (!result) GuestFault_nid_no_patch(__func__);
+    if (!pattern) NotImplemented_nid_no_patch(__func__);
     const FcResult noMatch = FcResultNoMatch;
     if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
@@ -116,7 +137,7 @@ FcFontSet* APS5_VABI FcFontSort(FcConfig* config, FcPattern* pattern, FcBool, Fc
 }
 
 int APS5_VABI FcCharSetMerge(FcCharSet* target, const FcCharSet* source, int* changed) {
-    if (!target || !source) return 0;
+    if (!IsLiveCharSet(target) || !IsLiveCharSet(source)) return 0;
     if (changed) {
         const int didChange = !IsSubset(*source, *target);
         if (!CopyGuestOut(changed, &didChange, sizeof(didChange))) return 0;
@@ -134,11 +155,31 @@ int APS5_VABI FcCharSetMerge(FcCharSet* target, const FcCharSet* source, int* ch
 }
 
 void APS5_VABI FcCharSetDestroy(FcCharSet* set) {
-    if (set && set->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete set;
+    if (!set) return;
+    bool destroy = false;
+    {
+        std::lock_guard lock(CharSetMutex());
+        auto& live = LiveCharSets();
+        if (!live.contains(set)) return;
+        if (set->references.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            live.erase(set);
+            destroy = true;
+        }
+    }
+    if (destroy) delete set;
 }
 
 FcCharSet* APS5_VABI FcCharSetCreate() {
-    return new (std::nothrow) FcCharSet;
+    auto* set = new (std::nothrow) FcCharSet;
+    if (!set) return nullptr;
+    std::lock_guard lock(CharSetMutex());
+    try {
+        LiveCharSets().insert(set);
+    } catch (const std::bad_alloc&) {
+        delete set;
+        return nullptr;
+    }
+    return set;
 }
 
 std::uint32_t APS5_VABI FcFreeTypeCharIndex(FreeType::GuestFaceRec* face, std::uint32_t character) {
@@ -162,7 +203,7 @@ std::uint32_t APS5_VABI FcFreeTypeCharIndex(FreeType::GuestFaceRec* face, std::u
 }
 
 int APS5_VABI FcCharSetAddChar(FcCharSet* set, uint32_t character) {
-    if (!set) return 0;
+    if (!IsLiveCharSet(set)) return 0;
     const uint16_t number = static_cast<uint16_t>(character >> 8);
     if (character > 0x00ffffff && !set->leaves.contains(number)) return 0;
     try {
@@ -189,7 +230,7 @@ void APS5_VABI FcMatrixMultiply(FcMatrix* result, const FcMatrix* first, const F
 }
 
 void APS5_VABI FcDefaultSubstitute(FcPattern* pattern) {
-    if (!pattern) NotImplemented_nid_no_patch(__func__);
+    if (!pattern) GuestFault_nid_no_patch(__func__);
     FcValue value{};
     const auto absent = [&](const char* object) {
         return FcPatternGet_nid_postfix(pattern, object, 0, &value) == FcResultNoMatch;

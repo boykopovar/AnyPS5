@@ -54,7 +54,7 @@ int APS5_VABI sceVideoOutGetHdmiMonitorInfoNoMask_();
 int APS5_VABI sceVideoOutGetHdmiMonitorInfo_();
 int APS5_VABI sceVideoOutGetHdmiRawEdid_();
 int APS5_VABI sceVideoOutGetMonitorInfo();
-int APS5_VABI sceVideoOutGetOutputStatusEx();
+int APS5_VABI sceVideoOutGetOutputStatusEx(int handle, void* status);
 int APS5_VABI sceVideoOutGetPipelineStatus(std::uint32_t* out, std::uint64_t reserved);
 int APS5_VABI sceVideoOutGetPortStatusInfoByBusSpecifier_();
 int APS5_VABI sceVideoOutGetPortStatusInfo_();

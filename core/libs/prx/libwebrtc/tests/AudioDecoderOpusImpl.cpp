@@ -1,6 +1,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/GuestStringStorage.hpp"
 
 #ifdef _WIN32
@@ -11,6 +12,7 @@
 #endif
 
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -447,6 +449,118 @@ void TestParsePayloadAllocationFailure() {
     Require(allocations.empty());
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    FakeFieldTrials trials {FakeFieldTrialsVtable + 2, "Enabled"};
+    WebRtcAudioDecoderOpusImpl dec{};
+    _ZN6webrtc20AudioDecoderOpusImplC1ERKNS_15FieldTrialsViewEmi_nid_postfix(&dec, reinterpret_cast<const WebRtcFieldTrialsView*>(&trials), 1, 48000);
+
+    GuardedPage roPage;
+    roPage.SetReadOnly();
+    const auto mono48k = EncodeTonePacket(48000, 1, 960, OPUS_APPLICATION_AUDIO);
+    auto* parseBuf = static_cast<std::uint8_t*>(_Znam_nid_postfix(mono48k.size()));
+    std::memcpy(parseBuf, mono48k.data(), mono48k.size());
+    WebRtcBuffer payload {mono48k.size(), mono48k.size(), parseBuf};
+    WebRtcParseResultVector parsed{};
+    Slot<ParsePayloadFn>(dec.vtable, 2)(&parsed, &dec, &payload, 96000);
+    void* const* frameVtable = *reinterpret_cast<void* const* const*>(parsed.begin[0].frame);
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcAudioDecoderOpusImpl>());
+        g_expectedHostWriteSize = sizeof(WebRtcAudioDecoderOpusImpl);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            _ZN6webrtc20AudioDecoderOpusImplC1ERKNS_15FieldTrialsViewEmi_nid_postfix(
+                roPage.As<WebRtcAudioDecoderOpusImpl>(), reinterpret_cast<const WebRtcFieldTrialsView*>(&trials), 1, 48000);
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        std::array<std::int16_t, 960> pcm{};
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcDecodeResultOptional>());
+        g_expectedHostWriteSize = sizeof(WebRtcDecodeResultOptional);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<FrameDecodeFn>(frameVtable, 4)(roPage.As<WebRtcDecodeResultOptional>(), parsed.begin[0].frame, pcm.data(), pcm.size());
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcBuffer dummyPayload{};
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcParseResultVector>());
+        g_expectedHostWriteSize = sizeof(WebRtcParseResultVector);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<ParsePayloadFn>(dec.vtable, 2)(roPage.As<WebRtcParseResultVector>(), &dec, &dummyPayload, 0);
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcParseResultVector dummyOut{};
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcBuffer>());
+        g_expectedHostWriteSize = sizeof(WebRtcBuffer);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<ParsePayloadFn>(dec.vtable, 2)(&dummyOut, &dec, roPage.As<WebRtcBuffer>(), 0);
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::int32_t>());
+        g_expectedHostWriteSize = sizeof(std::int32_t);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<DecodeInternalFn>(dec.vtable, 13)(&dec, mono48k.data(), mono48k.size(), 48000, pcm.data(), roPage.As<std::int32_t>());
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        std::int32_t speechType = 0;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::int16_t>());
+        g_expectedHostWriteSize = 960 * sizeof(std::int16_t);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<DecodeInternalFn>(dec.vtable, 13)(&dec, mono48k.data(), mono48k.size(), 48000, roPage.As<std::int16_t>(), &speechType);
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcInt16Buffer>());
+        g_expectedHostWriteSize = sizeof(WebRtcBuffer);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireThrows<std::invalid_argument>([&] {
+            Slot<GeneratePlcFn>(dec.vtable, 5)(&dec, 960, roPage.As<WebRtcInt16Buffer>());
+        });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+    }
+
+    _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(&parsed.begin[0]);
+    _ZdlPv_nid_postfix(parsed.begin);
+    _ZN6webrtc20AudioDecoderOpusImplD1Ev_nid_postfix(&dec);
+    Require(allocations.empty());
+}
+
 }
 
 int main() {
@@ -461,6 +575,7 @@ int main() {
     TestParsePayloadAndOpusFrame();
     TestValidationAndGuardedPointers();
     TestParsePayloadAllocationFailure();
+    TestHostWriteGuards();
     std::puts("libwebrtc AudioDecoderOpusImpl tests passed");
     return 0;
 }

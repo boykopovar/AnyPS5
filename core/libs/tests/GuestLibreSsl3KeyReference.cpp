@@ -1,6 +1,10 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 
 #include <array>
 #include <atomic>
@@ -60,6 +64,9 @@ public:
         return static_cast<T*>(data);
     }
 
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
+
     void Protect() {
 #ifdef _WIN32
         DWORD previous{};
@@ -73,6 +80,15 @@ private:
     void* data = nullptr;
     std::size_t bytes = 0;
 };
+
+static std::uintptr_t g_hostWriteAddr = 0;
+static std::size_t g_hostWriteBytes = 0;
+static std::size_t g_hostWriteHits = 0;
+
+static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
 
 template <typename TCall>
 static void Rejects(TCall call, const char* message) {
@@ -192,8 +208,41 @@ static void CheckKey(TRetain retain, std::size_t referenceOffset) {
         ReadOnlyPage page;
         TKey* readOnly = page.Set(value);
         page.Protect();
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&readOnly->references);
+        g_hostWriteBytes = sizeof(readOnly->references);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
         Rejects([&] { retain(readOnly); }, "retain of a read-only object did not reject");
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(g_hostWriteHits == 1, "retain did not open HostWrite before writable check");
         Require(std::memcmp(readOnly, &value, sizeof(value)) == 0, "rejected retain changed a read-only object");
+    }
+    {
+        TKey value;
+        std::memset(&value, 0x4D, sizeof(value));
+        value.references = 5;
+        ReadOnlyPage page;
+        TKey* mapped = page.Set(value);
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&mapped->references);
+        g_hostWriteBytes = sizeof(mapped->references);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(retain(mapped) == 1 && mapped->references == 6 && errno == EINVAL, "mapped retain changed errno");
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(g_hostWriteHits == 1, "mapped retain did not open HostWrite");
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page.Data(), page.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(page.Data()), page.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(page.Data()), page.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(page.Data()), page.Size(), ignore, nullptr);
+                Require(retain(mapped) == 1 && mapped->references == 7, "retain on write-watched page failed");
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page.Data(), page.Size());
+        }
+#endif
     }
     errno = EINVAL;
     guarded.key.references = 5;

@@ -110,7 +110,7 @@ struct Format {
     std::uint32_t bits;
 };
 
-constexpr std::array<Format, 8> Formats{{
+constexpr std::array<Format, 9> Formats{{
     {"16_SINT", 12u, 1u, 16u},
     {"8_8_SINT", 19u, 2u, 8u},
     {"32_SINT", 21u, 1u, 32u},
@@ -119,6 +119,7 @@ constexpr std::array<Format, 8> Formats{{
     {"32_32_SINT", 63u, 2u, 32u},
     {"16_16_16_16_SINT", 70u, 4u, 16u},
     {"32_32_32_32_SINT", 76u, 4u, 32u},
+    {"8_SINT", 6u, 1u, 8u},
 }};
 
 struct Write {
@@ -322,7 +323,7 @@ int main() {
             CheckTexels(texels, format, StoreWrites, "image_store d16", true);
         }
         RequireRefused(*device, texels, PackedCode, 61u, "storage image descriptor uses an unsupported format", "image_store_pck of 8_8_8_8_SINT");
-        RequireRefused(*device, texels, AtomicCode, 12u, "atomic image descriptor uses an unsupported format 12", "image_atomic_add of 16_SINT");
+        RequireRefused(*device, texels, AtomicCode, 19u, "atomic image descriptor uses an unsupported format 19", "image_atomic_add of 8_8_SINT");
         RequireRefused(*device, texels, StoreCode, 73u, "storage image descriptor uses an unsupported format", "image_store of 32_32_32_SINT");
         for (const auto index : {2u, 5u, 7u}) {
             Store(*device, texels, PackedWideCode, Formats[index].format, SwizzleOf(Formats[index]));
