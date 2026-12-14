@@ -4,6 +4,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -582,7 +583,30 @@ void TestUnsupported() {
     bio->initialized = 1;
     Require(bio->method->write(bio, nullptr, 1) == -1, "reject null raw write source");
     RequireError(0x20fff073);
+    Require(bio->method->write(bio, nullptr, -1) == -1, "null source is checked before a negative raw write size");
+    RequireError(0x20fff073);
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -1) == -1 && (bio->flags & 0xf) == 0 && bio->bytesWritten == 0,
+        "negative raw write on an empty BIO fails and clears retry flags");
+    RequireError(0x07fff041);
+    RequireData(bio, "");
+    Require(BIO_puts_nid_postfix(bio, "abc") == 3, "fill before negative raw writes");
+    bio->flags |= 0x9;
+    Require(bio->method->write(bio, "a", -4) == -1 && (bio->flags & 0xf) == 0, "negative raw write below the buffered length fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(bio->method->write(bio, "a", std::numeric_limits<int>::min()) == -1, "INT_MIN raw write fails");
+    RequireError(0x07fff041);
+    RequireData(bio, "abc");
+    Require(BIO_write_nid_postfix(bio, "a", -1) == 0, "BIO_write returns 0 for a negative size before dispatch");
+    RequireError(0);
+    RequireData(bio, "abc");
     Require(BIO_free_nid_postfix(bio) == 1, "free after method errors");
+    bio = BIO_new_mem_buf_nid_postfix("ab", 2);
+    Require(bio->method->write(bio, "a", -1) == -1, "read-only is checked before a negative raw write size");
+    RequireError(0x20fff07e);
+    RequireData(bio, "ab");
+    Require(BIO_free_nid_postfix(bio) == 1, "free read-only BIO after negative raw write");
 }
 
 #ifndef ANYPS5_BIO_DYNAMIC
@@ -606,6 +630,45 @@ void TestSslMethod() {
         "unattached get-SSL returns zero without writing its output");
     Require(BIO_ctrl_nid_postfix(bio, 119, 1, nullptr) == 0, "unattached SSL mode returns zero");
     Require(BIO_ctrl_nid_postfix(bio, 126, 0, nullptr) == 0, "unattached renegotiate count returns zero");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, wpending, flush and handshake return zero");
+    RequireError(0);
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_write_nid_postfix(bio, nullptr, 1) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write with null buffer fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, nullptr) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts with null string fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on unattached BIO fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on unattached BIO return zero");
+    char sslOutput[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    bool directReadThrew = false;
+    try { method->read(bio, sslOutput, sizeof(sslOutput)); }
+    catch (const std::invalid_argument& error) { directReadThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directReadThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on unattached BIO throws before clearing flags");
+    bool directWriteThrew = false;
+    try { method->write(bio, "abc", 3); }
+    catch (const std::invalid_argument& error) { directWriteThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directWriteThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on unattached BIO throws before clearing flags");
+    RequireError(0);
+    bio->flags = 0;
+    bio->retryReason = 0;
     bool nullSetThrew = false;
     try { BIO_ctrl_nid_postfix(bio, 109, 0, nullptr); }
     catch (const std::invalid_argument&) { nullSetThrew = true; }
@@ -1369,12 +1432,52 @@ void TestCertificateFileLoadPaths() {
 }
 #endif
 
+#ifndef ANYPS5_BIO_DYNAMIC
+int APS5_VABI ShortWrite(LibreSsl::Bio*, const char*, int size) {
+    return size > 0 ? 1 : 0;
+}
+
+int APS5_VABI InitShort(LibreSsl::Bio* bio) {
+    bio->initialized = 1;
+    return 1;
+}
+
+void TestPrintfShortWrite() {
+    LibreSsl::BioMethod method{};
+    method.name = "short";
+    method.write = ShortWrite;
+    method.create = InitShort;
+    Bio* bio = BIO_new_nid_postfix(&method);
+    Require(bio != nullptr, "new short-write BIO");
+    Require(BIO_printf_nid_postfix(bio, "%s", "abc") == 1, "BIO_printf returns what BIO_write returns on a short write");
+    Require(bio->bytesWritten == 1, "a short write counts the bytes it wrote");
+    Require(BIO_free_nid_postfix(bio) == 1, "free short-write BIO");
+}
+
+void TestPrintf() {
+    Bio* bio = BIO_new_nid_postfix(BIO_s_mem_nid_postfix());
+    Require(bio != nullptr, "new memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(bio, "%s-%d", "ab", 42) == 5, "BIO_printf returns the formatted length");
+    RequireData(bio, "ab-42");
+    Require(BIO_printf_nid_postfix(bio, "%0600d", 7) == 600, "BIO_printf output longer than the stack buffer");
+    RequireData(bio, "ab-42" + std::string(599, '0') + "7");
+    Require(BIO_printf_nid_postfix(bio, "") == 0, "BIO_printf empty format writes nothing");
+    Require(BIO_free_nid_postfix(bio) == 1, "free BIO_printf BIO");
+
+    Bio* readOnly = BIO_new_mem_buf_nid_postfix("x", 1);
+    Require(readOnly != nullptr, "read-only memory BIO for BIO_printf");
+    Require(BIO_printf_nid_postfix(readOnly, "y") == -1, "BIO_printf on a read-only BIO fails");
+    RequireError(0x20fff07e);
+    Require(BIO_free_nid_postfix(readOnly) == 1, "free read-only BIO_printf BIO");
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
 #ifdef ANYPS5_BIO_DYNAMIC
     Require(argc == 2, "patched BIO test needs the libraries directory");
-    InitializePatched(std::filesystem::absolute(argv[1]));
+    InitializePatched(std::filesystem::absolute(ArgumentPath(argv, 1)));
 #else
     static_cast<void>(argc);
     static_cast<void>(argv);
@@ -1398,6 +1501,8 @@ int main(int argc, char** argv) {
     TestCertificateChainFileErrorPaths();
     TestPemReadX509FileWrapper();
     TestCertificateFileLoadPaths();
+    TestPrintf();
+    TestPrintfShortWrite();
 #endif
     Require(allocations == 0, "BIO tests leaked guest heap storage");
     Require(ERR_get_error_nid_postfix() == 0, "BIO tests left an unexpected error");

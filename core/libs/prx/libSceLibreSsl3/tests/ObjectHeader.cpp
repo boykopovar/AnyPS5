@@ -1,7 +1,12 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -119,11 +124,105 @@ void RejectsAnUnwritableCursorBeforeStoringAnything() {
 #endif
 }
 
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
+void GuardsGuestWritesWithHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    void* base = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(base != nullptr);
+    void* roBase = VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(roBase != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* base = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(base != MAP_FAILED);
+    void* roBase = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roBase != MAP_FAILED);
+#endif
+    struct Outputs {
+        const unsigned char* input;
+        std::int64_t length;
+        int tag;
+        int tagClass;
+    };
+    const unsigned char bytes[]{4, 0};
+    auto* mapped = static_cast<Outputs*>(base);
+    mapped->input = bytes;
+    mapped->length = 123;
+    mapped->tag = 456;
+    mapped->tagClass = 789;
+    auto* roSlot = static_cast<int*>(roBase);
+    *roSlot = 7;
+#ifdef _WIN32
+    DWORD previous;
+    Require(VirtualProtect(roBase, page, PAGE_READONLY, &previous));
+#else
+    Require(mprotect(roBase, page, PROT_READ) == 0);
+#endif
+
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roSlot);
+    g_hostWriteBytes = sizeof(*roSlot);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    errno = EINVAL;
+    bool threw = false;
+    try {
+        ASN1_get_object_nid_postfix(&mapped->input, &mapped->length, &mapped->tag, roSlot, 2);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(threw && errno == EINVAL && g_hostWriteHits == 1);
+
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&mapped->tagClass);
+    g_hostWriteBytes = sizeof(mapped->tagClass);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    errno = EINVAL;
+    Require(ASN1_get_object_nid_postfix(&mapped->input, &mapped->length, &mapped->tag, &mapped->tagClass, 2) == 0);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(errno == EINVAL && g_hostWriteHits == 2 && mapped->tag == 4 && mapped->tagClass == 0 && mapped->length == 0);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(base, page);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(base), page)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            mapped->input = bytes;
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(base), page, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(base), page, ignore, nullptr);
+            Require(ASN1_get_object_nid_postfix(&mapped->input, &mapped->length, &mapped->tag, &mapped->tagClass, 2) == 0);
+            Require(mapped->tag == 4 && mapped->tagClass == 0 && mapped->length == 0 && mapped->input == bytes + 2);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(base, page);
+    }
+#endif
+
+#ifdef _WIN32
+    VirtualFree(roBase, 0, MEM_RELEASE);
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(roBase, page);
+    munmap(base, page);
+#endif
+}
+
 }
 
 int main() {
     RejectsAnUnwritableOutputBeforeStoringAnything();
     RejectsAnUnwritableCursorBeforeStoringAnything();
+    GuardsGuestWritesWithHostWrite();
     for (int identifier = 0; identifier < 256; ++identifier) {
         if ((identifier & 31) == 31) continue;
         for (int length = 0; length < 128; ++length) {

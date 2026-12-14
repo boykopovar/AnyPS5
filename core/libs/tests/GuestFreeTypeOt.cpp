@@ -5,6 +5,7 @@
 #include "FontFixture.hpp"
 #include "Type1Fixture.hpp"
 #include "prx/libSceFreeTypeOt/libSceFreeTypeOt.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
@@ -12,6 +13,7 @@
 #include FT_STROKER_H
 #include FT_TRIGONOMETRY_H
 #include FT_GLYPH_H
+#include <freetype/ftgxval.h>
 #include FT_MODULE_H
 #include FT_RENDER_H
 #include FT_TRUETYPE_TABLES_H
@@ -36,6 +38,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 using FreeType::GuestOutline;
@@ -44,6 +48,9 @@ using FreeType::GuestVector;
 
 extern "C" {
 
+#if ANYPS5_FREETYPE_BUNDLED
+extern const FT_Module_Class gxv_module_class;
+#endif
 int (APS5_VABI *FreeTypeOtValidatorSetjmpTarget)(std::uint64_t*) = nullptr;
 [[gnu::returns_twice]] int APS5_VABI FreeTypeOtValidatorSetjmp(std::uint64_t* buffer);
 
@@ -97,6 +104,20 @@ void Require(bool condition, const char* message) {
     std::exit(1);
 }
 
+bool IsGuestFault(const std::exception& error) {
+    return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+}
+
+void ValidatorRun(decltype(&ft_validator_run_nid_postfix) run) {
+    std::array<std::uint8_t, 120> validator;
+    validator.fill(0xA5);
+    const auto original = validator;
+    Require(run(validator.data()) == -1, "validator run returns failure");
+    Require(validator == original, "validator run leaves its argument unchanged");
+    Require(run(nullptr) == -1, "validator run ignores a null argument");
+    Require(run(reinterpret_cast<void*>(1)) == -1, "validator run ignores an inaccessible argument");
+}
+
 struct ForwardedExports {
     decltype(&FT_Init_FreeType_nid_postfix) init;
     decltype(&FT_Done_FreeType_nid_postfix) finish;
@@ -122,6 +143,8 @@ struct ForwardedExports {
     decltype(&FT_Open_Face_nid_postfix) open;
     decltype(&FT_GlyphSlot_Oblique_nid_postfix) oblique;
     decltype(&FT_GlyphSlot_Embolden_nid_postfix) embolden;
+    decltype(&FT_ClassicKern_Validate_nid_postfix) validateClassicKern;
+    decltype(&FT_ClassicKern_Free_nid_postfix) freeClassicKern;
 };
 
 ForwardedExports forwarded;
@@ -165,13 +188,46 @@ void ValidatorErrors(decltype(&ft_validator_error_nid_postfix) report) {
         Require(fixture.before == canary && fixture.after == canary, "validator error preserves surrounding storage");
     }
     for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
         try {
             report(bad, 3);
-        } catch (const std::exception&) {
-            continue;
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
         }
-        Require(false, "validator error rejects an inaccessible record");
+        Require(faulted, "validator error faults on an inaccessible record");
     }
+}
+
+void ValidatorErrorStoresBeforeFault(decltype(&ft_validator_error_nid_postfix) report) {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* base = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(base != nullptr, "allocate validator pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(base + page, page, PAGE_NOACCESS, &previous) != 0, "protect the jump buffer page");
+#else
+    const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapped = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED, "allocate validator pages");
+    auto* base = static_cast<std::uint8_t*>(mapped);
+    Require(mprotect(base + page, page, PROT_NONE) == 0, "protect the jump buffer page");
+#endif
+    auto* validator = reinterpret_cast<ValidatorFixture*>(base + page - offsetof(ValidatorFixture, jumpBuffer));
+    validator->error = 0;
+    bool faulted = false;
+    try {
+        report(validator, 9);
+    } catch (const std::exception& error) {
+        faulted = IsGuestFault(error);
+    }
+    Require(faulted && validator->error == 9, "validator error stores the error before reading the jump buffer");
+#ifdef _WIN32
+    VirtualFree(base, 0, MEM_RELEASE);
+#else
+    munmap(base, 2 * page);
+#endif
 }
 
 void* APS5_VABI Allocate(FreeType::GuestMemoryRec* memory, std::int64_t size) {
@@ -377,6 +433,50 @@ void Glyphs() {
     Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release glyph libraries");
 }
 
+void ClassicKern() {
+    const auto kern = FontFixture::Words({0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, -25});
+    const std::vector<unsigned char> kernBytes = FontFixture::BuildFont(3, {{"kern", kern}});
+    const std::vector<unsigned char> invalidBytes = FontFixture::BuildFont(3, {{"kern", {0}}});
+    const std::vector<unsigned char> missingBytes = FontFixture::BuildFont(3, {});
+    FreeType::GuestLibrary* library = nullptr;
+    FT_Library native = nullptr;
+    Require(forwarded.init(&library) == 0 && library && FT_Init_FreeType(&native) == 0, "initialize classic kern libraries");
+#if ANYPS5_FREETYPE_BUNDLED
+    if (FT_Get_Module(native, "gxvalid") == nullptr) Require(FT_Add_Module(native, &gxv_module_class) == 0, "add the gxvalid module to the oracle library");
+#endif
+    const bool hasGx = FT_Get_Module(native, "gxvalid") != nullptr;
+    const auto check = [&](const std::vector<unsigned char>& bytes, int expectedError, const std::vector<unsigned char>* expected) {
+        FreeType::GuestFaceRec* face = nullptr;
+        FT_Face oracle = nullptr;
+        Require(forwarded.newMemoryFace(library, bytes.data(), static_cast<std::int64_t>(bytes.size()), 0, &face) == 0 && face, "open classic kern guest face");
+        Require(FT_New_Memory_Face(native, bytes.data(), static_cast<FT_Long>(bytes.size()), 0, &oracle) == 0 && oracle, "open classic kern oracle face");
+        for (const std::uint32_t flags : {0u, static_cast<std::uint32_t>(FT_VALIDATE_MS), static_cast<std::uint32_t>(FT_VALIDATE_CKERN)}) {
+            const unsigned char* actual = reinterpret_cast<const unsigned char*>(1);
+            const unsigned char* nativeTable = nullptr;
+            const int result = forwarded.validateClassicKern(face, flags, &actual);
+            Require(result == FT_ClassicKern_Validate(oracle, flags, &nativeTable), "classic kern validation disagrees with the host");
+            const int expectedResult = hasGx ? expectedError : FT_Err_Unimplemented_Feature;
+            Require(expectedResult < 0 ? result != 0 : result == expectedResult, "classic kern validation returned an unexpected error");
+            if (result == 0) {
+                Require((actual == nullptr) == (nativeTable == nullptr), "classic kern table presence disagrees with the host");
+                if (actual) {
+                    Require(expected && std::memcmp(actual, expected->data(), expected->size()) == 0, "classic kern table differs from the fixture table");
+                    Require(std::memcmp(actual, nativeTable, expected->size()) == 0, "classic kern table differs from the host table");
+                }
+            } else {
+                Require(actual == nullptr, "a failed classic kern validation did not publish a null table");
+            }
+            forwarded.freeClassicKern(face, actual);
+            FT_ClassicKern_Free(oracle, nativeTable);
+        }
+        Require(forwarded.doneFace(face) == 0 && FT_Done_Face(oracle) == 0, "close classic kern faces");
+    };
+    check(missingBytes, 0, nullptr);
+    check(kernBytes, 0, &kern);
+    check(invalidBytes, -1, nullptr);
+    Require(forwarded.finish(library) == 0 && FT_Done_FreeType(native) == 0, "release classic kern libraries");
+}
+
 void Synthesis() {
     const std::vector<unsigned char> bytes = SquareGlyphFont('A', 700);
     FreeType::GuestLibrary* library = nullptr;
@@ -446,7 +546,8 @@ void Variations() {
     FT_Long nativeDesign = design;
     Require(variations.mmDesign(face, 1, &design) == FT_Set_MM_Design_Coordinates(oracle, 1, &nativeDesign), "MM design result");
     FT_Fixed nativeBlend = blend;
-    Require(variations.mmBlend(face, 1, &blend) == FT_Set_MM_Blend_Coordinates(oracle, 1, &nativeBlend), "MM blend result");
+    Require(variations.mmBlend(face, 1, &blend) == 0 && FT_Set_Var_Blend_Coordinates(oracle, 1, &nativeBlend) == 0, "MM blend result");
+    Require((face->face_flags & FT_FACE_FLAG_VARIATION) && (oracle->face_flags & FT_FACE_FLAG_VARIATION), "MM blend variation flag");
     Require(FT_Done_Face(oracle) == 0 && FT_Done_FreeType(native) == 0, "release native variation face and library");
     Require(forwarded.doneFace(face) == 0 && forwarded.finish(library) == 0, "release variation face and library");
 }
@@ -817,12 +918,15 @@ void ValidatorInitialization(decltype(&ft_validator_init_nid_postfix) initialize
     Require(validator.base == nullptr && validator.limit == nullptr && validator.level == 0 && validator.error == 0,
             "validator stores null bounds");
     Require(validator.jumpBuffer == originalJumpBuffer, "reinitialization preserves jump buffer");
-    try {
-        initialize(nullptr, table.data(), table.data() + table.size(), 0);
-    } catch (const std::exception&) {
-        return;
+    for (auto* bad : {static_cast<void*>(nullptr), reinterpret_cast<void*>(1)}) {
+        bool faulted = false;
+        try {
+            initialize(bad, table.data(), table.data() + table.size(), 0);
+        } catch (const std::exception& error) {
+            faulted = IsGuestFault(error);
+        }
+        Require(faulted, "validator init faults on an inaccessible destination");
     }
-    Require(false, "validator rejects an inaccessible destination");
 }
 
 }
@@ -884,7 +988,7 @@ int main(int argc, char** argv) {
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    void* library = LoadLibraryA(argv[1]);
+    void* library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     void* library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     if (!library) std::fprintf(stderr, "%s\n", dlerror());
@@ -913,6 +1017,15 @@ int main(int argc, char** argv) {
     Require(ot.setRenderer(nullptr, nullptr, 0, nullptr) == FT_Set_Renderer(nullptr, nullptr, 0, nullptr),
             "reject a missing library");
 #ifdef _WIN32
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_ValidateForward_nid_no_patch");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_FreeForward_nid_no_patch");
+#else
+    Resolve(forwarded.validateClassicKern, library, patched, "pO0sA7m+UKY", "FT_ClassicKern_Validate_nid_postfix");
+    Resolve(forwarded.freeClassicKern, library, patched, "exDiYq9Q1GM", "FT_ClassicKern_Free_nid_postfix");
+#endif
+    Require(forwarded.validateClassicKern(nullptr, 0, nullptr) == FT_ClassicKern_Validate(nullptr, 0, nullptr), "a classic kern validation of a missing face was not rejected like the host");
+    forwarded.freeClassicKern(nullptr, nullptr);
+#ifdef _WIN32
     void* guestLibc = GetModuleHandleA("libc.prx");
 #else
     void* guestLibc = library;
@@ -922,6 +1035,7 @@ int main(int argc, char** argv) {
     decltype(&ft_validator_error_nid_postfix) validatorError = nullptr;
     Resolve(validatorError, library, patched, "CfkNVHnT78w", "ft_validator_error_nid_postfix");
     ValidatorErrors(validatorError);
+    ValidatorErrorStoresBeforeFault(validatorError);
     if (forwards) {
         Resolve(forwarded.version, library, patched, "5qqbXOGlHw4", "FT_Library_Version_nid_postfix");
         Resolve(forwarded.pixelSizes, library, patched, "lJxMIwj81SQ", "FT_Set_Pixel_Sizes_nid_postfix");
@@ -946,6 +1060,7 @@ int main(int argc, char** argv) {
         Libraries();
         Reallocations();
         Glyphs();
+        ClassicKern();
         Synthesis();
     }
     AttachMetrics(library, dependency, patched);
@@ -1030,6 +1145,9 @@ int main(int argc, char** argv) {
     Trigonometry();
     Outlines();
     if (forwards) Strokers();
+    decltype(&ft_validator_run_nid_postfix) runValidator = nullptr;
+    Resolve(runValidator, library, patched, "5DQUuOYK190", "ft_validator_run_nid_postfix");
+    ValidatorRun(runValidator);
     std::puts("libSceFreeTypeOt: trigonometry, outline helpers and forwarded exports match FreeType");
     return 0;
 }

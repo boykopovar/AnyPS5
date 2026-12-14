@@ -10,6 +10,7 @@
 #include "prx/libkernel/File/include/RandomDevice.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -299,6 +300,17 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     }
 }
 
+static void DispatchEvent(KernelEqueueEvent& event) {
+    event.enabled = false;
+    if (event.event.filter == EVFILT_USER && event.filter.resetFunc != nullptr) {
+        event.filter.resetFunc(&event);
+        return;
+    }
+    event.triggered = false;
+    event.event.fflags = 0;
+    event.event.data = 0;
+}
+
 int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
     if (m_reportOncePerWait) {
         return CollectOncePerWait(ev, num);
@@ -323,10 +335,7 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
                 break;
             }
             if ((e.event.flags & EV_DISPATCH) != 0) {
-                e.enabled = false;
-                e.triggered = false;
-                e.event.fflags = 0;
-                e.event.data = 0;
+                DispatchEvent(e);
                 break;
             }
             if (e.filter.resetFunc != nullptr) {
@@ -375,10 +384,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
             continue;
         }
         if ((e.event.flags & EV_DISPATCH) != 0) {
-            e.enabled = false;
-            e.triggered = false;
-            e.event.fflags = 0;
-            e.event.data = 0;
+            DispatchEvent(e);
         } else if (e.filter.resetFunc != nullptr) {
             e.filter.resetFunc(&e);
         } else if ((e.event.flags & EV_CLEAR) != 0) {
@@ -798,6 +804,10 @@ int APS5_VABI sceKernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int
     KernelEvent stackEvents[STACK_EVENTS];
     std::unique_ptr<KernelEvent[]> heapEvents;
     const int capacity = std::min(num, MAX_WAIT_EVENTS);
+    static const bool trace = std::getenv("APS5_TRACE_EQUEUE") != nullptr;
+    static std::atomic<std::uint64_t> cappedWaits{0};
+    if (const auto cappedWait = trace && capacity != num ? ++cappedWaits : 0; std::has_single_bit(cappedWait))
+        std::fprintf(stderr, "[equeue] %s: wait for %d events capped at %d; events past the cap stay pending for the next wait (capped wait %llu)\n", owner->GetName().c_str(), num, MAX_WAIT_EVENTS, static_cast<unsigned long long>(cappedWait));
     KernelEvent* target = stackEvents;
     if (capacity > STACK_EVENTS) {
         heapEvents = std::make_unique<KernelEvent[]>(static_cast<std::size_t>(capacity));
@@ -961,12 +971,7 @@ int APS5_VABI sceKernelAddAmprSystemEvent(KernelEqueue eq, int id, void* udata) 
 }
 
 int APS5_VABI sceKernelDeleteAmprEvent(KernelEqueue eq, int id) {
-    if (eq == 0) {
-        return EQUEUE_OK;
-    }
-    EqueueDeleteEvent_nid_postfix(eq, static_cast<uintptr_t>(id), EVFILT_AMPR);
-
-    return EQUEUE_OK;
+    return EqueueDeleteEvent_nid_postfix(eq, static_cast<uintptr_t>(id), EVFILT_AMPR);
 }
 
 int APS5_VABI sceKernelDeleteAmprSystemEvent(KernelEqueue eq, int id) {
@@ -1015,7 +1020,8 @@ static int AddDescriptorEvent(KernelEqueue eq, int fd, std::size_t size, void* u
 }
 
 int APS5_VABI sceKernelAddReadEvent(KernelEqueue eq, int fd, std::size_t size, void* udata) {
-    if (File::IsRandomDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (File::IsRandomDevice(fd) || File::IsNullDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (IsKsemDescriptor_nid_no_patch(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_EINVAL : SCE_KERNEL_ERROR_EBADF;
     return AddDescriptorEvent(eq, fd, size, udata, EVFILT_READ);
 }
 
@@ -1024,7 +1030,8 @@ int APS5_VABI sceKernelDeleteReadEvent(KernelEqueue eq, int fd) {
 }
 
 int APS5_VABI sceKernelAddWriteEvent(KernelEqueue eq, int fd, std::size_t size, void* udata) {
-    if (File::IsRandomDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (File::IsRandomDevice(fd) || File::IsNullDevice(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_ENODEV : SCE_KERNEL_ERROR_EBADF;
+    if (IsKsemDescriptor_nid_no_patch(fd)) return EqueuePin_nid_postfix(eq) ? SCE_KERNEL_ERROR_EINVAL : SCE_KERNEL_ERROR_EBADF;
     return AddDescriptorEvent(eq, fd, size, udata, EVFILT_WRITE);
 }
 
@@ -1044,7 +1051,7 @@ KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t
         std::int64_t data = 0;
         bool eof = false;
         if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
-            if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+            if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
                 return false;
             }
             data = 0;

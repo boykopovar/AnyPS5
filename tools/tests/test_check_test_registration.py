@@ -67,5 +67,183 @@ class CheckTestRegistrationTests(unittest.TestCase):
         self.assertEqual(lines, ["python3 a.py", "python3 b.py", "echo hi"])
 
 
+    def test_workflow_run_lines_ignores_disabled_jobs_and_steps(self):
+        content = (
+            "jobs:\n  always_off:\n    steps:\n"
+            "      - run: python3 tools/test_disabled_job.py\n"
+            "    if: false\n"
+            "  build:\n    steps:\n"
+            "      - if: ${{ false }}\n        run: python3 tools/test_disabled_before.py\n"
+            "      - run: >-\n          python3\n          tools/test_disabled_after.py\n"
+            "        if: 'false' # disabled for now\n"
+            "      - if: runner.os == 'Linux'\n        run: python3 tools/test_conditional.py\n"
+            "      - run: python3 tools/test_unconditional.py\n"
+            "  off_first:\n    if: ${{ false }}\n    steps:\n"
+            "      - run: |\n          python3 tools/test_disabled_early_job.py\n"
+        )
+        lines = [line.strip() for line in check_test_registration.workflow_run_lines(content)]
+        self.assertEqual(lines, ["python3 tools/test_conditional.py", "python3 tools/test_unconditional.py"])
+
+    def test_workflow_run_lines_reads_entire_plain_condition(self):
+        content = (
+            "jobs:\n  build:\n    if: false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: false # first term\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: false\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_handles_block_conditions(self):
+        content = (
+            "jobs:\n  off:\n    if: >- # job disabled\n      false\n"
+            "    steps:\n      - run: python3 tools/test_disabled_job.py\n"
+            "  build:\n    if: >-\n      false\n"
+            "      || github.event_name == 'push'\n"
+            "    steps:\n"
+            "      - if: |2-\n          ${{\n          false\n          }}\n"
+            "        run: python3 tools/test_disabled_step.py\n"
+            "      - if: >-\n          false\n"
+            "          || github.event_name == 'push'\n"
+            "        run: python3 tools/test_live.py\n"
+            "      - if: |-\n          false # block content, not a YAML comment\n"
+            "        run: python3 tools/test_block_text.py\n"
+        )
+        lines = list(check_test_registration.workflow_run_lines(content))
+        self.assertEqual(lines, ["python3 tools/test_live.py", "python3 tools/test_block_text.py"])
+
+    def test_workflow_run_lines_excludes_comments_outside_condition_blocks(self):
+        for header in (">-", ">4-", "|-4"):
+            with self.subTest(header=header):
+                content = (
+                    "jobs:\n  build:\n    steps:\n"
+                    f"      - if: {header}\n"
+                    "            false\n"
+                    "          # disabled temporarily\n"
+                    "        run: python3 tools/test_disabled.py\n"
+                    "      - run: python3 tools/test_live.py\n"
+                )
+                self.assertEqual(list(check_test_registration.workflow_run_lines(content)),
+                                 ["python3 tools/test_live.py"])
+
+    def test_workflow_run_lines_keeps_quotes_inside_condition_blocks(self):
+        content = (
+            "jobs:\n  build:\n    steps:\n"
+            "      - if: >-\n          'false'\n"
+            "        run: python3 tools/test_truthy.py\n"
+            "      - if: 'false'\n"
+            "        run: python3 tools/test_disabled.py\n"
+        )
+        self.assertEqual(list(check_test_registration.workflow_run_lines(content)), ["python3 tools/test_truthy.py"])
+    def test_unittest_classes_reads_local_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+            "    def helper(self):\n        pass\n"
+            "class Helper:\n"
+            "    def test_thing(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": {"test_one"}})
+
+    def test_unittest_classes_collects_methods_from_a_local_base(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(suites["Base"], {"test_shared"})
+        self.assertEqual(suites["Derived"], {"test_shared", "test_own"})
+
+    def test_unittest_classes_reports_an_imported_base_as_unresolved(self):
+        suites = self._classes(
+            "from helpers import SharedTestCase\n"
+            "class Sample(SharedTestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {"Sample": None})
+
+    def test_unittest_classes_accepts_only_known_class_decorators(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def enrich(cls):\n    return cls\n"
+            "@enrich\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "@unittest.skip('later')\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+
+    def test_unittest_classes_resolves_metaclass_type_only_when_it_is_the_builtin(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "def build():\n    return object\n"
+            "type = build()\n"
+            "class Sample(unittest.TestCase, metaclass=type):\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": None})
+
+    def test_unittest_classes_treats_a_base_init_subclass_as_unresolved(self):
+        self.assertEqual(self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_one(self):\n        pass\n"
+        ), {"Sample": {"test_one"}})
+        inherited = self._classes(
+            "import unittest\n"
+            "class Base(unittest.TestCase):\n"
+            "    def __init_subclass__(cls):\n        pass\n"
+            "    def test_shared(self):\n        pass\n"
+            "class Derived(Base):\n"
+            "    def test_own(self):\n        pass\n"
+        )
+        self.assertEqual(inherited["Base"], {"test_shared"})
+        self.assertIsNone(inherited["Derived"])
+
+    def test_unittest_classes_omits_a_class_without_test_methods(self):
+        suites = self._classes(
+            "import unittest\n"
+            "class Sample(unittest.TestCase):\n"
+            "    def helper(self):\n        pass\n"
+        )
+        self.assertEqual(suites, {})
+
+    def test_unrun_scripts_match_a_whole_path_and_a_trailing_suffix_only(self):
+        files = ["tools/tests/test_a.py", "tools/tests/helper.py", "core/libs/tests/GuestThing.cpp"]
+        scripts, unrun = check_test_registration._unrun_scripts_from(files, ["test_a.py"])
+        self.assertEqual(scripts, ["tools/tests/test_a.py"])
+        self.assertEqual(unrun, [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["tools/tests/test_a.py"])[1], [])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, [])[1], ["tools/tests/test_a.py"])
+        self.assertEqual(check_test_registration._unrun_scripts_from(files, ["other/tests/test_a.py"])[1],
+                         ["tools/tests/test_a.py"])
+        boundary = ["tools/tests/test_a.py", "tools/mytests/test_a.py"]
+        self.assertEqual(check_test_registration._unrun_scripts_from(boundary, ["tests/test_a.py"])[1],
+                         ["tools/mytests/test_a.py"])
+
+    def _classes(self, source):
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test_sample.py"
+            path.write_text(source, encoding="utf-8")
+            return check_test_registration.unittest_classes(path)
+
+
 if __name__ == "__main__":
     unittest.main()

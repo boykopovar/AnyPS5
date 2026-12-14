@@ -140,6 +140,30 @@ static void UnboundSocketNameIsZero() {
     }
 }
 
+static void SendAfterPeerResetFailsBrokenPipe() {
+    constexpr int BrokenPipe = 32;
+    constexpr int NoSignal = 0x20000;
+    for (const bool useSendTo : {false, true}) {
+        const int listener = socket_nid_postfix(2, 1, 0);
+        Require(listener >= 0);
+        std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+        Require(bind_nid_postfix(listener, address.data(), address.size()) == 0 && listen_nid_postfix(listener, 1) == 0);
+        std::uint32_t size = address.size();
+        Require(getsockname_nid_postfix(listener, address.data(), &size) == 0);
+        const int client = socket_nid_postfix(2, 1, 0);
+        Require(client >= 0 && connect_nid_postfix(client, address.data(), address.size()) == 0);
+        const int accepted = accept_nid_postfix(listener, nullptr, nullptr);
+        Require(accepted >= 0);
+        const std::array<std::int32_t, 2> resetOnClose{1, 0};
+        Require(setsockopt_nid_postfix(accepted, 0xffff, 0x80, resetOnClose.data(), sizeof(resetOnClose)) == 0);
+        Require(close_nid_postfix(accepted) == 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto sent = useSendTo ? sendto_nid_postfix(client, "x", 1, NoSignal, nullptr, 0) : send_nid_postfix(client, "x", 1, NoSignal);
+        Require(sent == -1 && *__error_nid_postfix() == BrokenPipe);
+        Require(close_nid_postfix(client) == 0 && close_nid_postfix(listener) == 0);
+    }
+}
+
 static void WaitAllReceivesTheWholeRequest() {
     constexpr int WaitAll = 0x40;
     const int listener = socket_nid_postfix(2, 1, 0);
@@ -404,6 +428,7 @@ int main() {
     SocketNameFaults();
     ListenersShareAPortAcrossFamilies();
     AcceptedSocketsFollowListenerBlocking();
+    SendAfterPeerResetFailsBrokenPipe();
     WaitAllReceivesTheWholeRequest();
     ReceiveAnsweredWithoutTheHost();
     BlockedReceiveEndsAtShutRead();
