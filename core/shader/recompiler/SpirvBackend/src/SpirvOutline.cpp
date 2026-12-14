@@ -231,7 +231,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     if (result != 0u && resultDefinitions != 1u) return keepInline();
     if (Opcode(At(words, instructions.back())) != spv::OpPhi && Opcode(At(words, instructions.back())) != spv::OpLabel) return keepInline();
     const auto& moduleScope = state.module.ModuleScopeResults();
-    std::erase_if(idWords, [&](std::size_t index) { return words[index] == 0u || moduleScope.contains(words[index]); });
+    std::erase_if(idWords, [&](std::size_t index) { return words[index] == 0u || moduleScope.at(words[index]); });
     std::vector<std::uint32_t> order;
     std::unordered_set<std::uint32_t> candidates;
     for (const auto index : idWords) {
@@ -240,7 +240,7 @@ bool SpirvOutline::End(std::uint32_t resultType, std::uint32_t result) {
     }
     std::vector<std::uint32_t> parameterTypes;
     for (const auto id : order) {
-        const auto type = state.module.FunctionLabel(id) ? std::nullopt : state.module.FunctionResultType(id);
+        const auto type = state.module.FunctionResultType(id);
         if (!type.has_value() || !state.module.ValueType(*type)) return keepInline();
         parameterTypes.push_back(*type);
     }

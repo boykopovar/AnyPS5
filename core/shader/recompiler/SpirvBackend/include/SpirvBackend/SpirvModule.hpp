@@ -70,9 +70,8 @@ public:
     void AppendCaptured(std::span<const std::uint32_t> words);
     void AbandonCapture() noexcept;
     void AppendHelperFunction(std::span<const std::uint32_t> words);
-    [[nodiscard]] const std::unordered_set<std::uint32_t>& ModuleScopeResults() const;
+    [[nodiscard]] const std::vector<bool>& ModuleScopeResults() const;
     [[nodiscard]] std::optional<std::uint32_t> FunctionResultType(std::uint32_t id) const;
-    [[nodiscard]] bool FunctionLabel(std::uint32_t id) const;
     [[nodiscard]] bool Decorated(std::uint32_t target, std::uint32_t decoration) const;
     [[nodiscard]] std::vector<std::uint32_t> DecorationKey(std::uint32_t target) const;
     [[nodiscard]] bool ValueType(std::uint32_t type) const;
@@ -299,9 +298,8 @@ private:
     void scanBallots();
     struct ResultIndex {
         std::array<std::size_t, 6> scanned{};
-        std::unordered_set<std::uint32_t> moduleScope;
-        std::unordered_map<std::uint32_t, std::uint32_t> functionTypes;
-        std::unordered_set<std::uint32_t> functionLabels;
+        std::vector<bool> moduleScope;
+        std::vector<std::uint32_t> functionTypes;
         std::size_t annotationsScanned = 0;
         std::unordered_map<std::uint32_t, std::vector<std::uint32_t>> decorations;
         std::unordered_map<std::uint32_t, std::vector<std::vector<std::uint32_t>>> decorationWords;

@@ -192,6 +192,8 @@ void SpirvModule::indexResults() const {
             break;
         }
     }
+    resultIndex.moduleScope.resize(nextId);
+    resultIndex.functionTypes.resize(nextId);
     for (std::size_t index = 0; index < sections.size(); ++index) {
         const auto& section = *sections[index];
         const bool function = index >= 4u;
@@ -202,38 +204,31 @@ void SpirvModule::indexResults() const {
             if (count == 0u || count > section.size() - offset) throw std::runtime_error("SpirvModule malformed instruction while indexing results");
             const auto opcode = static_cast<spv::Op>(section[offset] & spv::OpCodeMask);
             if (function) {
-                if (opcode == spv::OpFunction && count >= 3u) resultIndex.moduleScope.insert(section[offset + 2u]);
-                if (entry && opcode == spv::OpLabel && count >= 2u) resultIndex.functionLabels.insert(section[offset + 1u]);
+                if (opcode == spv::OpFunction && count >= 3u) resultIndex.moduleScope.at(section[offset + 2u]) = true;
                 bool hasResult = false;
                 bool hasType = false;
                 spv::HasResultAndType(opcode, &hasResult, &hasType);
-                if (entry && hasResult && hasType && count >= 3u) resultIndex.functionTypes.emplace(section[offset + 2u], section[offset + 1u]);
+                if (entry && hasResult && hasType && count >= 3u) resultIndex.functionTypes.at(section[offset + 2u]) = section[offset + 1u];
             } else {
                 bool hasResult = false;
                 bool hasType = false;
                 spv::HasResultAndType(opcode, &hasResult, &hasType);
-                if (hasResult && count > (hasType ? 2u : 1u)) resultIndex.moduleScope.insert(section[offset + (hasType ? 2u : 1u)]);
+                if (hasResult && count > (hasType ? 2u : 1u)) resultIndex.moduleScope.at(section[offset + (hasType ? 2u : 1u)]) = true;
             }
             offset += count;
         }
     }
 }
 
-const std::unordered_set<std::uint32_t>& SpirvModule::ModuleScopeResults() const {
+const std::vector<bool>& SpirvModule::ModuleScopeResults() const {
     indexResults();
     return resultIndex.moduleScope;
 }
 
 std::optional<std::uint32_t> SpirvModule::FunctionResultType(std::uint32_t id) const {
     indexResults();
-    const auto found = resultIndex.functionTypes.find(id);
-    if (found == resultIndex.functionTypes.end()) return std::nullopt;
-    return found->second;
-}
-
-bool SpirvModule::FunctionLabel(std::uint32_t id) const {
-    indexResults();
-    return resultIndex.functionLabels.contains(id);
+    const auto type = resultIndex.functionTypes.at(id);
+    return type != 0u ? std::optional(type) : std::nullopt;
 }
 
 bool SpirvModule::computeValueType(std::uint32_t type) const {
