@@ -201,9 +201,15 @@ std::size_t dropEveryOther(TMap& map) {
 
 }
 
-void Driver::learnPendingRelocation() {
-    const auto pending = drawRelocationPending;
-    drawRelocationPending = {};
+void Driver::learnPendingRelocation(std::uint64_t key) {
+    const auto pending = drawRelocationsPending.find(key);
+    if (pending == drawRelocationsPending.end()) return;
+    const auto learned = pending->second;
+    drawRelocationsPending.erase(pending);
+    learnPendingRelocation(learned);
+}
+
+void Driver::learnPendingRelocation(const DrawRelocationPending& pending) {
     if (pending.key == 0) return;
     const auto inserted = drawCache.find(pending.key);
     std::shared_ptr<const DrawEntry> learned;
