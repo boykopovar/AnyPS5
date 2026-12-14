@@ -33,7 +33,7 @@
 namespace AgcDriver::DriverDetail {
 
 struct DriverTestAccess {
-    static std::shared_ptr<DispatchVariant> Insert(const std::shared_ptr<const ShaderSnapshot>& shader, const ShaderRecompiler::RecompileRequest& request, bool disabled = false, std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>>* dependencies = nullptr) {
+    static std::shared_ptr<DispatchVariant> Insert(const std::shared_ptr<const ShaderSnapshot>& shader, const ShaderRecompiler::RecompileRequest& request, bool disabled = false, std::vector<std::weak_ptr<const ShaderRecompiler::SrtGuestWords>>* dependencies = nullptr, std::uint64_t key = 14u) {
         auto& driver = Driver::Get();
         auto memory = std::make_shared<ShaderMemory>(request.context.memory);
         std::shared_ptr<const PreparedShaderState::UserDataLink> linking;
@@ -48,8 +48,36 @@ struct DriverTestAccess {
         auto phaseLap = lap;
         std::array<double, DriverPhaseCount> phases{};
         DispatchPhaseTiming timing{false, lap, phases, phaseLap};
-        driver.insertDispatch(shader->codeAddress, 14u, disabled, false, shader, forget, request.context.memory, memory, captured, capture, result, {}, false, attached, timing, linking);
+        driver.insertDispatch(shader->codeAddress, key, disabled, false, shader, forget, request.context.memory, memory, captured, capture, result, {}, false, attached, timing, linking);
         return attached;
+    }
+
+    static std::uint64_t VariantBytes(const DispatchVariant& variant) {
+        return Driver::variantBytes(variant);
+    }
+
+    static std::uint64_t ResultBytes(const DispatchVariant& variant) {
+        return ShaderRecompiler::MetadataBytes(*variant.compiled);
+    }
+
+    static std::size_t Entries() {
+        return Driver::dispatchCacheEntries();
+    }
+
+    static std::uint64_t Evictions() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        return driver.dispatchCacheEvictions;
+    }
+
+    static std::uint64_t RetainedBytes() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.dispatchCacheMutex);
+        std::uint64_t bytes = 0;
+        for (const auto& [key, entry] : driver.dispatchCache) {
+            for (const auto& variant : entry->variants) bytes += Driver::variantBytes(*variant);
+        }
+        return bytes;
     }
 
     static void Evict() {
@@ -235,6 +263,42 @@ void Run(const std::string& mode, std::string_view watch) {
     auto original = DriverTestAccess::Insert(shader, request);
     Require(original != nullptr, "the initial prepared dispatch was not cached");
     Require(DriverTestAccess::Lookup(*shader, request) == original, "unchanged linking inputs missed the dispatch cache");
+    if (mode == "metadata-budget") {
+        auto& driver = Driver::Get();
+        const auto budget = Driver::DispatchCacheBytes();
+        Require(budget < std::uint64_t{1} << 30u, "the metadata budget case needs a byte budget of its own");
+        const auto charged = driver.DispatchCacheSize();
+        const auto payload = DriverTestAccess::VariantBytes(*original);
+        const auto metadata = DriverTestAccess::ResultBytes(*original);
+        const auto chargedMessage = "the first dispatch variant charged " + std::to_string(charged.variantBytes) + " bytes, not its " + std::to_string(payload) + " variant bytes and " + std::to_string(metadata) + " result metadata bytes";
+        Require(charged.variantBytes == payload + metadata, chargedMessage.c_str());
+        auto evictions = DriverTestAccess::Evictions();
+        auto live = payload;
+        auto evicted = false;
+        std::uint64_t variants = 1;
+        for (std::uint64_t key = 100u; key < 400u && !evicted; ++key) {
+            const auto variant = DriverTestAccess::Insert(shader, request, false, nullptr, key);
+            Require(variant != nullptr, "a dispatch variant within the byte budget was not retained");
+            const auto bytes = DriverTestAccess::VariantBytes(*variant);
+            const auto now = DriverTestAccess::Evictions();
+            evicted = now != evictions;
+            live += bytes;
+            evictions = now;
+            ++variants;
+        }
+        const auto footprint = driver.DispatchCacheSize();
+        const auto retained = DriverTestAccess::RetainedBytes();
+        Require(evicted, "retained shader metadata did not trigger a dispatch-cache byte eviction");
+        const auto metadataMessage = "the dispatch cache charged " + std::to_string(footprint.variantBytes) + " bytes for " + std::to_string(retained) + " bytes of variants, so no result metadata reached its budget";
+        Require(footprint.variantBytes > retained, metadataMessage.c_str());
+        const auto payloadMessage = "the " + std::to_string(live) + " bytes of inserted variant payload exceeded the " + std::to_string(budget) + " byte budget, so the metadata charge did not cause the eviction";
+        Require(live <= budget, payloadMessage.c_str());
+        const auto budgetMessage = "the dispatch cache holds " + std::to_string(footprint.variantBytes) + " accounted bytes over its budget of " + std::to_string(budget);
+        Require(footprint.entries == 1 || footprint.variantBytes <= budget, budgetMessage.c_str());
+        Require(footprint.entries < DriverTestAccess::Entries(), "the entry cap evicted the dispatch entries, not the byte budget");
+        std::printf("dispatch-cache metadata budget: %llu accounted bytes of a %llu byte budget over %llu variants; %llu variant bytes and %llu result metadata bytes\n", static_cast<unsigned long long>(footprint.variantBytes), static_cast<unsigned long long>(budget), static_cast<unsigned long long>(variants), static_cast<unsigned long long>(live), static_cast<unsigned long long>(footprint.variantBytes - retained));
+        return;
+    }
     if (nested) Require(original->linking != nullptr && original->linking->Overlaps(outerAddress + 64u, 16u), "the nested descriptor is not a linking dependency");
     if (verify) {
         Require(!original->dataPositions.empty() && original->linking != nullptr && !original->linking->dependencies.empty(), "the verifier fixture has no data words or external callees");
@@ -392,7 +456,15 @@ void Run(const std::string& mode, std::string_view watch) {
 int main(int argc, char** argv) {
     try {
         Require(argc == 2 || argc == 3, "expected a linking dependency case");
-        Run(argv[1], argc == 3 ? std::string_view(argv[2]) : std::string_view{});
+        const std::string mode = argv[1];
+        if (mode == "metadata-budget") {
+#ifdef _WIN32
+            _putenv_s("APS5_DISPATCH_CACHE_BYTES", "131072");
+#else
+            setenv("APS5_DISPATCH_CACHE_BYTES", "131072", 1);
+#endif
+        }
+        Run(mode, argc == 3 ? std::string_view(argv[2]) : std::string_view{});
         LibcRunShutdown_nid_postfix();
         std::puts("linked-code dependency tests passed");
         return 0;

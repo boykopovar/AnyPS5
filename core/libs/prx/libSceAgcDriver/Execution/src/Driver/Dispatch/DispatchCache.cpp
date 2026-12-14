@@ -3,6 +3,7 @@
 #include "ControlFlow/GraphBuilder.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -85,12 +86,25 @@ std::uint64_t Driver::variantBytes(const DispatchVariant& variant) {
 }
 
 void Driver::accountVariant(const DispatchVariant& variant, bool added) {
+    auto bytes = variantBytes(variant);
+    if (const auto* result = variant.compiled.get(); result != nullptr) {
+        if (added) {
+            if (dispatchCacheResultReferences[result]++ == 0) bytes += ShaderRecompiler::MetadataBytes(*result);
+        } else {
+            const auto found = dispatchCacheResultReferences.find(result);
+            assert(found != dispatchCacheResultReferences.end());
+            if (--found->second == 0) {
+                bytes += ShaderRecompiler::MetadataBytes(*result);
+                dispatchCacheResultReferences.erase(found);
+            }
+        }
+    }
     if (added) {
         ++dispatchCacheVariants;
-        dispatchCacheVariantBytes += variantBytes(variant);
+        dispatchCacheVariantBytes += bytes;
     } else {
         --dispatchCacheVariants;
-        dispatchCacheVariantBytes -= variantBytes(variant);
+        dispatchCacheVariantBytes -= bytes;
     }
 }
 

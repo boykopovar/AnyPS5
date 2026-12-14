@@ -173,6 +173,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                     dispatchCacheEvictions += dispatchCache.size();
                     dispatchCache.clear();
                     dispatchOrder.clear();
+                    dispatchCacheResultReferences.clear();
                     dispatchCacheVariants = 0;
                     dispatchCacheVariantBytes = 0;
                 }
