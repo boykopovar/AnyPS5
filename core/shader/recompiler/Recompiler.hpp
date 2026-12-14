@@ -632,16 +632,18 @@ public:
     };
 
     ElementFlags() = default;
-    explicit ElementFlags(std::size_t size) : count(size), spill(size > InlineFlags ? size : 0u, false) {}
+    explicit ElementFlags(std::size_t size) : count(size), spill(SpillWords(size)) {}
     ElementFlags(std::initializer_list<bool> flags) {
         for (const bool flag : flags) push_back(flag);
     }
     std::size_t size() const { return count; }
     bool empty() const { return count == 0; }
-    void reserve(std::size_t size) {
-        if (size > InlineFlags) spill.reserve(size);
+    void reserve(std::size_t size) { spill.reserve(SpillWords(size)); }
+    std::size_t SpillBytes() const { return spill.capacity() * sizeof(std::uint64_t); }
+    bool operator[](std::size_t index) const {
+        const auto word = index < InlineFlags ? bits : spill[index / InlineFlags - 1];
+        return ((word >> (index % InlineFlags)) & 1u) != 0;
     }
-    bool operator[](std::size_t index) const { return count <= InlineFlags ? ((bits >> index) & 1u) != 0 : spill[index]; }
     reference operator[](std::size_t index) { return {*this, index}; }
     bool back() const { return (*this)[count - 1]; }
     reference back() { return {*this, count - 1}; }
@@ -650,15 +652,8 @@ public:
         return (*this)[index];
     }
     void push_back(bool flag) {
-        if (count < InlineFlags) {
-            if (flag) bits |= std::uint64_t{1} << count;
-            ++count;
-            return;
-        }
-        if (count == InlineFlags) {
-            for (std::size_t index = 0; index < InlineFlags; ++index) spill.push_back(((bits >> index) & 1u) != 0);
-        }
-        spill.push_back(flag);
+        if (count >= InlineFlags && count % InlineFlags == 0) spill.push_back(0);
+        if (flag) set(count, true);
         ++count;
     }
     void clear() {
@@ -682,8 +677,7 @@ public:
     const_iterator begin() const { return {this, 0}; }
     const_iterator end() const { return {this, count}; }
     bool operator==(const ElementFlags& other) const {
-        if (count != other.count) return false;
-        return count <= InlineFlags ? bits == other.bits : spill == other.spill;
+        return count == other.count && bits == other.bits && spill == other.spill;
     }
     bool operator==(const std::vector<bool>& other) const {
         if (count != other.size()) return false;
@@ -694,27 +688,25 @@ public:
     }
     template<typename TVisit>
     void ForEachSet(TVisit&& visit) const {
-        if (count <= InlineFlags) {
-            for (auto rest = bits; rest != 0; rest &= rest - 1) visit(static_cast<std::size_t>(std::countr_zero(rest)));
-            return;
-        }
-        for (auto it = std::find(spill.begin(), spill.end(), true); it != spill.end(); it = std::find(it + 1, spill.end(), true)) visit(static_cast<std::size_t>(it - spill.begin()));
+        const auto scan = [&](std::uint64_t word, std::size_t base) {
+            for (; word != 0; word &= word - 1) visit(base + static_cast<std::size_t>(std::countr_zero(word)));
+        };
+        scan(bits, 0);
+        for (std::size_t i = 0; i < spill.size(); ++i) scan(spill[i], (i + 1) * InlineFlags);
     }
 
 private:
+    static constexpr std::size_t SpillWords(std::size_t size) { return size == 0 ? 0 : (size - 1) / InlineFlags; }
     void set(std::size_t index, bool flag) {
-        if (count > InlineFlags) {
-            spill[index] = flag;
-            return;
-        }
-        const auto bit = std::uint64_t{1} << index;
-        bits = flag ? bits | bit : bits & ~bit;
+        auto& word = index < InlineFlags ? bits : spill[index / InlineFlags - 1];
+        const auto bit = std::uint64_t{1} << (index % InlineFlags);
+        word = flag ? word | bit : word & ~bit;
     }
 
     static constexpr std::size_t InlineFlags = 64;
     std::uint64_t bits = 0;
     std::size_t count = 0;
-    std::vector<bool> spill;
+    std::vector<std::uint64_t> spill;
 };
 
 struct DescriptorBinding {
