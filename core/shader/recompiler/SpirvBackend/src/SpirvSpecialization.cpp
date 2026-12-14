@@ -270,6 +270,14 @@ bool VisitInputs(const Instruction& instruction, const TVisitor& visit) {
 struct ScalarType {
     std::uint32_t width;
     bool boolean;
+    bool signedInteger = false;
+
+    std::uint32_t mask() const { return width >= 32u ? UINT32_MAX : (1u << width) - 1u; }
+
+    std::uint32_t literal(std::uint32_t bits) const {
+        if (signedInteger && width != 0u && width < 32u && (bits & (1u << (width - 1u))) != 0u) return bits | ~mask();
+        return bits;
+    }
 };
 
 template <typename T>
@@ -389,9 +397,9 @@ public:
             if (op == spv::OpDecorate || op == spv::OpDecorateId || op == spv::OpDecorateString) decoratedResults.insert(instruction.at(1));
             if (op == spv::OpGroupDecorate) for (std::size_t index = 2; index < instruction.size(); ++index) decoratedResults.insert(instruction[index]);
             if (op == spv::OpTypeBool) types.emplace(instruction.at(1), ScalarType{1u, true});
-            if (op == spv::OpTypeInt) types.emplace(instruction.at(1), ScalarType{instruction.at(2), false});
+            if (op == spv::OpTypeInt) types.emplace(instruction.at(1), ScalarType{instruction.at(2), false, instruction.at(3) != 0u});
             if (op == spv::OpTypeVector) vectorTypes.insert(instruction.at(1));
-            if (op == spv::OpConstant && types.contains(instruction.at(1)) && types.at(instruction[1]).width <= 32u) values.emplace(instruction.at(2), instruction.at(3));
+            if (op == spv::OpConstant && types.contains(instruction.at(1)) && types.at(instruction[1]).width <= 32u) values.emplace(instruction.at(2), instruction.at(3) & types.at(instruction[1]).mask());
             if (op == spv::OpConstantTrue || op == spv::OpConstantFalse) values.emplace(instruction.at(2), op == spv::OpConstantTrue ? 1u : 0u);
             if ((op == spv::OpConstant || op == spv::OpConstantTrue || op == spv::OpConstantFalse) && values.contains(instruction.at(2))) canonical.emplace(std::pair{instruction.at(1), values.at(instruction[2])}, instruction[2]);
             if (op == spv::OpConstantComposite && instruction.size() >= 3u) composites.emplace(instruction.at(2), std::vector<std::uint32_t>(instruction.begin() + 3, instruction.end()));
@@ -663,11 +671,11 @@ private:
             const auto result = evaluate(instruction, constPointers);
             if (!result) continue;
             const auto type = types.at(instruction[1]);
-            const auto bits = type.width == 32u ? *result : *result & ((1u << type.width) - 1u);
+            const auto bits = *result & type.mask();
             values[instruction[2]] = bits;
             const auto [existing, created] = canonical.emplace(std::pair{instruction[1], bits}, instruction[2]);
             if (!created) aliases.emplace(instruction[2], existing->second);
-            constants.push_back(type.boolean ? Make(bits != 0u ? spv::OpConstantTrue : spv::OpConstantFalse, {instruction[1], instruction[2]}) : Make(spv::OpConstant, {instruction[1], instruction[2], bits}));
+            constants.push_back(type.boolean ? Make(bits != 0u ? spv::OpConstantTrue : spv::OpConstantFalse, {instruction[1], instruction[2]}) : Make(spv::OpConstant, {instruction[1], instruction[2], type.literal(bits)}));
             instruction.clear();
             changed = true;
         }
@@ -738,7 +746,11 @@ private:
                 if (const auto selector = value(terminal.at(1))) {
                     target = terminal.at(2);
                     if ((terminal.size() - 3u) % 2u != 0u) throw std::runtime_error("invalid prepared 32-bit switch");
-                    for (std::size_t index = 3; index < terminal.size(); index += 2u) if (terminal[index] == *selector) target = terminal[index + 1u];
+                    const auto type = types.at(resultTypes.at(terminal.at(1)));
+                    const auto mask = type.width < 32u ? (1u << type.width) - 1u : ~0u;
+                    for (std::size_t index = 3; index < terminal.size(); index += 2u) {
+                        if ((terminal[index] & mask) == (*selector & mask)) target = terminal[index + 1u];
+                    }
                 }
             }
             if (target != 0u) {
