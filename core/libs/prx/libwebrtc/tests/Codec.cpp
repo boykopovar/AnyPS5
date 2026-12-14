@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <new>
 #include <set>
 #include <source_location>
@@ -461,6 +462,87 @@ void TestAllocationFailure() {
     Require(live.empty());
 }
 
+bool GetParam(const WebRtcCodec* codec, std::string_view name, WebRtcGuestString* out) {
+    WebRtcGuestString key;
+    InitGuestString(key, name);
+    const bool found = _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(codec, &key, out);
+    if (key.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(key.pointer, key.capacity + 1);
+    return found;
+}
+
+void ReleaseGuestString(WebRtcGuestString& value) {
+    if (value.capacity > WebRtcGuestStringInlineCapacity)
+        GuestStringStorage::Deallocate(value.pointer, value.capacity + 1);
+    InitGuestString(value, "");
+}
+
+void TestGetParam() {
+    WebRtcSdpVideoFormat format;
+    InitFormat(format, "H264");
+    AttachParameters(format);
+    auto* left = MakeNode("level-id", "1", false);
+    left->links.parent = format.parameters.root;
+    format.parameters.root->links.left = left;
+    format.parameters.beginNode = left;
+    auto* accented = MakeNode("\xE9t\xE9", "accent", true);
+    accented->links.parent = format.parameters.root->links.right;
+    format.parameters.root->links.right->links.right = accented;
+    format.parameters.size = 4;
+    WebRtcCodec codec;
+    Require(_ZN7cricket16CreateVideoCodecERKN6webrtc14SdpVideoFormatE_nid_postfix(&codec, &format) == &codec);
+    _ZN6webrtc14SdpVideoFormatD1Ev_nid_postfix(&format);
+    const WebRtcCodec codecBefore = codec;
+
+    WebRtcGuestString out;
+    InitGuestString(out, "");
+    Require(GetParam(&codec, "profile-id", &out) && ReadGuestString(out) == "0" && out.capacity == 15 && out.buffer[1] == '\0');
+    Require(GetParam(&codec, "level-id", &out) && ReadGuestString(out) == "1" && out.capacity == 15);
+    Require(GetParam(&codec, "\xE9t\xE9", &out) && ReadGuestString(out) == "accent");
+    Require(GetParam(&codec, "x-long-parameter", &out) && ReadGuestString(out) == std::string(60, 'p'));
+    Require(out.capacity == 63 && out.pointer[60] == '\0' && live.count(out.pointer) == 1);
+    char* const storage = out.pointer;
+    Require(GetParam(&codec, "profile-id", &out) && out.pointer == storage && out.capacity == 63 && ReadGuestString(out) == "0" && storage[1] == '\0');
+    ReleaseGuestString(out);
+
+    InitGuestString(out, std::string(40, 'o'));
+    Require(out.capacity == 47);
+    char* const previous = out.pointer;
+    Require(GetParam(&codec, "x-long-parameter", &out) && ReadGuestString(out) == std::string(60, 'p'));
+    Require(out.capacity == 70 && out.pointer != previous && live.count(previous) == 0);
+    ReleaseGuestString(out);
+    InitGuestString(out, std::string(20, 'o'));
+    Require(GetParam(&codec, "x-long-parameter", &out) && out.capacity == 63);
+    ReleaseGuestString(out);
+
+    InitGuestString(out, "untouched");
+    const WebRtcGuestString outBefore = out;
+    for (std::string_view missing : {"profile", "profile-id-", "a", "zzz", "", "\xE9t", "\xE9t\xE9\xE9", "x-long-parameter "})
+        Require(!GetParam(&codec, missing, &out) && std::memcmp(&out, &outBefore, sizeof(out)) == 0);
+    Require(!GetParam(&codec, "missing", nullptr));
+
+    WebRtcGuestString& stored = codec.params.root->value;
+    Require(GetParam(&codec, "profile-id", &stored) && ReadGuestString(stored) == "0");
+    Require(std::memcmp(&codec, &codecBefore, sizeof(codec)) == 0);
+
+    const ReadOnlyPage readOnly;
+    Require(ThrowsInvalid([&] { GetParam(&codec, "profile-id", nullptr); }));
+    Require(ThrowsInvalid([&] { GetParam(&codec, "profile-id", static_cast<WebRtcGuestString*>(readOnly.address)); }));
+    Require(ThrowsInvalid([&] { GetParam(nullptr, "profile-id", &out); }));
+    Require(ThrowsInvalid([&] { _ZNK7cricket5Codec8GetParamERKNSt8__sce_v212basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEEPS7__nid_postfix(&codec, nullptr, &out); }));
+    WebRtcGuestString broken = out;
+    broken.size = 16;
+    Require(ThrowsInvalid([&] { GetParam(&codec, "profile-id", &broken); }));
+    const std::size_t sizeBefore = codec.params.size;
+    codec.params.size = 7;
+    Require(ThrowsInvalid([&] { GetParam(&codec, "profile-id", &out); }));
+    codec.params.size = sizeBefore;
+    Require(std::memcmp(&out, &outBefore, sizeof(out)) == 0);
+
+    DestroyCodec(codec);
+    Require(live.empty());
+}
+
 void TestInvalid() {
     WebRtcSdpVideoFormat format;
     InitFormat(format, "VP8");
@@ -551,6 +633,7 @@ int main() {
     TestDestructorReleasesEveryMember();
     TestAllocationFailure();
     TestInvalid();
+    TestGetParam();
     std::puts("libwebrtc Codec tests passed");
     return 0;
 }

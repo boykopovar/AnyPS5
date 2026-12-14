@@ -34,6 +34,12 @@ the last 40 matches. Raise `--limit` to inspect earlier events, such as the mapp
 records, not confirmation that each attempted operation succeeded; no matching event does not prove the address was
 unmapped.
 
+Use the guest virtual address for `--address`. For example, `--address 0x100000010` finds the mapping
+`[memory] map direct 0x100000000+0x4000 phys=0x8000`. To find the physical offset of the queried byte,
+calculate `phys + (guest address - mapping start)`. Here that gives `0x8000 + (0x100000010 - 0x100000000) = 0x8010`.
+The query skips `allocate physical` and `release physical` records. Check the original log for records whose
+physical ranges contain the calculated offset, especially when only part of a mapping is released.
+
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
 from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
 `address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
@@ -123,6 +129,30 @@ See [Build](BUILD.md#performance-trace) for the trace format, summary fields and
 For an event trace, repeat `--thread <name>` with exact track names to focus the digest on selected threads.
 Quote a name that contains spaces. This option applies to `aps5-trace-*.json.gz` and uncompressed event traces.
 Use the interval digest without a thread filter for `aps5-summary.jsonl`.
+
+### Investigating missed frame budgets
+
+Run `python tools/trace_digest.py capture.json.gz --budget-ms 16.667 --top 10` for a roughly 60 Hz target.
+Use the target interval for the scene. Add `--json` for the same data under `diagnostics`.
+This requires event timestamps. Summary intervals alone cannot show which scopes overlapped.
+
+1. **Find bursts of slow frames.** Consecutive positive-length frames strictly over budget form a run.
+   Runs are ranked by the sum of their excess milliseconds. Use the start time to locate the burst in
+   `tools/trace_timeline.py`. The last present needs an end marker or matching summary to count as a frame.
+2. **Compare exclusive costs.** Each thread assigns each instant to its most recently started active slice,
+   with shorter slices winning equal starts. A child of an active wait inherits wait status.
+   The two means include frames where that scope did no recorded work. The delta subtracts the within-budget
+   mean from the over-budget mean. If one group is empty, the report ranks by the available mean and leaves
+   the delta blank. Different threads can overlap, so their costs need not sum to frame duration.
+3. **Check parallel work.** The concurrency table partitions elapsed time by budget group, number of
+   non-waiting CPU tracks with open slices and presence of GPU slices. Nested GPU ranges count once.
+4. **Inspect waits.** Each exclusive wait is split into time overlapping GPU activity, time with only other
+   CPU work and time with neither recorded. Coincidence alone cannot identify what woke a thread.
+
+`--top` limits each ranked list. The concurrency table and counts always cover all retained data.
+`--thread` filters the source tracks before analysis, so include `gpu` when studying CPU and GPU overlap.
+Folded counters have no individual slice boundaries. Short folded scopes, dropped events and missing GPU
+timestamps can all leave apparent gaps. See [performance tracing](BUILD.md#performance-trace) for capture limits.
 
 ## Shader registers
 

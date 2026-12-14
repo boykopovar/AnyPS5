@@ -171,6 +171,7 @@ class FileStream {
     bool guestError = false;
     bool randomDevice = false;
     bool directory = false;
+    bool archivedDirectory = false;
     std::atomic<int> _orientation{0};
     char16_t lowSurrogate = 0;
     unsigned pushedBack = 0;
@@ -406,6 +407,11 @@ public:
         directory = true;
     }
 
+    void MarkArchivedDirectory() {
+        directory = true;
+        archivedDirectory = true;
+    }
+
     bool IsDirectory() const {
         return directory;
     }
@@ -421,6 +427,7 @@ public:
         lowSurrogate = 0;
         pushedBack = 0;
         directory = false;
+        archivedDirectory = false;
         seekableCache = -1;
         if (!handle) {
             StoreHandleAtomic_nid_no_patch(nullptr);
@@ -684,6 +691,12 @@ public:
     }
 
     bool SwitchToReadingUnlocked() {
+        if (archivedDirectory) {
+            guestError = true;
+            SyncUnlockedStatus();
+            errno = EISDIR;
+            return false;
+        }
 #ifdef _WIN32
         constexpr long UcrtReading = 0x0001;
         constexpr long UcrtWriting = 0x0002;
@@ -737,10 +750,9 @@ public:
         constexpr long UcrtWriting = 0x0002;
         constexpr long UcrtUpdate = 0x0004;
         constexpr long UcrtEndOfFile = 0x0008;
-        if (randomDevice) return true;
         auto* native = reinterpret_cast<UcrtStreamState*>(GetHandle());
         std::atomic_ref<long> state(native->flags);
-        if ((state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
+        if (randomDevice || (state.load() & (UcrtWriting | UcrtUpdate)) == 0) {
             guestError = true;
             SyncUnlockedStatus();
             return false;
@@ -752,7 +764,7 @@ public:
         SyncUnlockedStatus();
         return true;
 #else
-        if (randomDevice || OpenForWriting()) return true;
+        if (!randomDevice && OpenForWriting()) return true;
         guestError = true;
         SyncUnlockedStatus();
         return false;
