@@ -1395,6 +1395,11 @@ int main() {
             }
         }
         Require(peakA > 0.005f && peakB > 0.005f, "fractional filtered reflection produced signal");
+        Require(std::fabs(initialResp[2][186] - 0.0017161389f) <= 1e-5f &&
+                std::fabs(initialResp[2][187] - 0.0059929369f) <= 1e-5f &&
+                std::fabs(initialResp[2][188] - 0.0020627892f) <= 1e-5f &&
+                std::fabs(initialResp[2][189] - 0.0016689302f) <= 1e-5f,
+                "fractional filtered impulse matches pre-FFT FIR around samples 2234-2237");
 
         for (int frame = 0; frame < 252; ++frame) {
             outA.fill(0.0f);
