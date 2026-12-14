@@ -17,6 +17,7 @@ int main() {
     Require(list != nullptr);
     Require(list->sl_cur == 0 && list->sl_max == 20);
     Require(sl_find_nid_postfix(list, "absent") == nullptr);
+    Require(sl_find_nid_postfix(list, nullptr) == nullptr);
 
     char* stored[45];
     for (int i = 0; i < 45; ++i) {

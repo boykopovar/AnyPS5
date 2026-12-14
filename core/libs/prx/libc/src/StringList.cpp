@@ -115,6 +115,7 @@ extern "C" void APS5_VABI sl_free_nid_postfix(StringList* list, int all) {
 extern "C" char* APS5_VABI sl_find_nid_postfix(StringList* list, const char* name) {
     if (list == nullptr) return nullptr;
     const StringList current = LoadList(list, __func__);
+    if (current.sl_cur == 0) return nullptr;
     std::string wanted;
     if (!LoadName(name, wanted, __func__)) return nullptr;
     for (std::size_t i = 0; i < current.sl_cur; ++i) {
