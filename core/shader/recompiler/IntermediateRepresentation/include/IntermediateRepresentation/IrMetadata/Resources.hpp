@@ -34,6 +34,8 @@ struct BufferResource {
     std::uint32_t formattedReadMask = 0;
     bool scalar = false;
     std::uint8_t typedAlignment = 1;
+    bool dynamicAccess = false;
+    std::uint32_t staticReadExtent = 0;
     bool baseFormattedReads = false;
     std::vector<BufferReadZeroMask> baseReadZeroMasks;
 
@@ -112,6 +114,7 @@ struct ImageResource {
     bool constantSwizzle = false;
     bool constantSwizzleCompatible = true;
     bool cubeFaceCompatible = true;
+    bool shortCubeCompatible = true;
     bool flatVolumeCompatible = true;
     bool singleMipPlaneBiasCompatible = false;
     bool volumeArraySampleCompatible = false;
@@ -121,6 +124,7 @@ struct ImageResource {
     bool dimensionQueryOnly = true;
     bool sampledOnly = true;
     bool foldTexelOffsetsOnly = false;
+    bool cubeTexelOffsetsOnly = false;
     bool convertedSamples = false;
     bool remappedDepth1D = false;
     bool gathered = false;

@@ -1236,6 +1236,41 @@ void Http1ChunkWhitespace(int ssl) {
     Require(accepted == 9, "HTTP1 valid chunk extension whitespace rejected");
 }
 
+void StreamedUpload(int ssl) {
+    const std::pair<Mode, int> cases[] = {{Mode::Http11, 2}, {Mode::Normal, 3}};
+    std::string upload(8192 + 8192 + 412, 'u');
+    for (std::size_t index = 0; index < upload.size(); ++index) upload[index] = static_cast<char>('a' + index % 23);
+    for (const auto& [mode, version] : cases) {
+        for (const bool emptyFirst : {true, false}) {
+            std::fprintf(stderr, "streamed upload version %d empty first %d\n", version, emptyFirst ? 1 : 0);
+            Server server(mode);
+            Client client(ssl, 1, 0, version);
+            client.Create(server.Url(), "POST", upload.size());
+            if (emptyFirst) Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "streamed upload empty first call");
+            std::array<char, 8192> piece{};
+            for (std::size_t done = 0; done < upload.size(); done += piece.size()) {
+                const std::size_t step = std::min(upload.size() - done, piece.size());
+                std::memcpy(piece.data(), upload.data() + done, step);
+                Require(sceHttp2SendRequest(client.request, piece.data(), step) == 0, "streamed upload piece");
+                piece.fill('?');
+            }
+            Response(client, 200);
+            server.Join();
+            Require(server.Upload() == upload, "streamed upload joined body");
+            Require(server.Headers().find("content-length")->second == std::to_string(upload.size()), "streamed upload declared length");
+        }
+    }
+    Client client(ssl);
+    client.Create("https://127.0.0.1:1/", "POST", 10);
+    Require(sceHttp2SendRequest(client.request, "abcd", 4) == 0, "piece before an abort");
+    Require(sceHttp2AbortRequest(client.request) == 0, "abort between pieces");
+    Require(sceHttp2SendRequest(client.request, "efgh", 4) == static_cast<int>(0x817b1080), "piece after an abort");
+    Client excess(ssl);
+    excess.Create("https://127.0.0.1:1/", "POST", 6);
+    Require(sceHttp2SendRequest(excess.request, "abcd", 4) == 0, "piece before an excess");
+    Require(Throws([&] { sceHttp2SendRequest(excess.request, "efgh", 4); }), "bytes past the declared length");
+}
+
 void Http1Transport(int ssl) {
     const std::pair<Mode, int> cases[] = {{Mode::Http10, 1}, {Mode::Http11, 2}, {Mode::Http11Chunked, 2}, {Mode::Http11Close, 2}, {Mode::Http1Plain, 2}, {Mode::Http1Plain, 3}};
     for (const auto& [mode, version] : cases) {
@@ -3068,6 +3103,7 @@ int main(int argc, char** argv) {
     } else if (argc == 2 && std::string_view(argv[1]) == "--gzip-default") {
         GzipByDefault(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--http1") {
+        StreamedUpload(ssl);
         Http1GzipPolicy(ssl);
         Http1Transport(ssl);
         Http1ChunkWhitespace(ssl);

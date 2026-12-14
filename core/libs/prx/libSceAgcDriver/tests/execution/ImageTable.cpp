@@ -198,6 +198,20 @@ alignas(256) constexpr std::array<std::uint32_t, 25> ReadTableCutCode{
     0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 25> ReadTablePartialCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0x7da800ffu, 0x00000025u,
+    0xf0008f08u, 0x00090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u,
+    0xbf810000u,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 26> ReadTableBarrierCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
+    0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf0008f08u, 0x00090401u,
+    0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf060100u, 0xbf850001u,
+    0xbf8a0000u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 23> ReadTableD16Code{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0x8f108202u, 0xf4200444u,
     0x20000000u, 0x9312b011u, 0xf42c0802u, 0x24000000u, 0x360200bfu, 0x7e040280u, 0xf000a388u, 0x80090401u,
@@ -751,6 +765,7 @@ struct Outcome {
     std::uint32_t imageTableFaults = 0;
     std::uint32_t poisonedSrtReads = 0;
     bool cacheable = false;
+    bool fullSubgroups = false;
     bool bindlessHeap = false;
     std::vector<ShaderRecompiler::BindlessImageAbi::TableRegistration> bindlessTables;
     std::vector<std::array<std::uint32_t, 4>> samplers;
@@ -787,6 +802,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.imageTableFaults = result.imageTableFaults;
     outcome.poisonedSrtReads = result.poisonedSrtReads;
     outcome.cacheable = AgcDriver::DriverDetail::CacheableResult(result);
+    outcome.fullSubgroups = result.fullSubgroups;
     outcome.imageTableRanges = result.imageTableRanges;
     outcome.imageTableReadRanges = result.imageTableReadRanges;
     outcome.bindlessHeap = result.bindlessHeap;
@@ -854,7 +870,7 @@ Outcome Run(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, Cod
 }
 
 template <std::size_t CodeWords>
-Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups) {
+Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, CodeWords>& code, std::uint32_t groups, std::uint32_t mappedBytes = PaletteBytes) {
     auto* root = Root.data();
     const auto palette = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(root)) + PaletteOffset + 0x100u;
     const auto keys = Buffer(Keys.data(), static_cast<std::uint32_t>(sizeof(Keys)));
@@ -867,7 +883,7 @@ Outcome RunPointer(AgcDriver::VulkanDevice& device, const std::array<std::uint32
     const std::span<const std::uint32_t> span(code);
     const std::array<ShaderRecompiler::MemoryRegion, 3> memory{{
         {reinterpret_cast<std::uintptr_t>(span.data()), std::as_bytes(span)},
-        {reinterpret_cast<std::uintptr_t>(root), std::as_bytes(std::span(root, PaletteBytes / 4u))},
+        {reinterpret_cast<std::uintptr_t>(root), std::as_bytes(std::span(root, mappedBytes / 4u))},
         {reinterpret_cast<std::uintptr_t>(Keys.data()), std::as_bytes(std::span(Keys))},
     }};
     return Execute(device, span, root, memory, groups, Lanes, 64);
@@ -1117,20 +1133,59 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         const auto packedFloat = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
         Require(!Faulted(packedFloat), name + ": an 11_11_10 float table T#, sampled through a float view, was classed as an integer image:\n" + packedFloat.log);
         Require(Group(packedFloat, 0) == Group(packedDirect, 0), name + ": the 11_11_10 float table T# disagrees with its direct control");
+        const auto uintImage = Image(UintTexels.data(), Format32UInt);
+        const auto sintImage = Image(SintTexels.data(), Format32SInt);
+        const auto directUint = RunDirect(device, PointClamp, uintImage);
+        Require(!Faulted(directUint), name + ": the direct uint control faulted");
+        RequireRed(directUint, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " direct uint texels");
+        auto borderTableCode = TableCode;
+        borderTableCode[18] = 0x40000000u;
+        auto borderTableSamplerCode = TableSamplerCode;
+        borderTableSamplerCode[20] = 0x40000000u;
+        const std::uint32_t expectedFloatBorder = border == 2u ? 0x3f800000u : 0u;
+        const std::uint32_t expectedIntBorder = border == 2u ? 1u : 0u;
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
+        SetRecord(2, sampler, uintImage);
+        SetRecord(3, sampler, sintImage);
         for (const bool tableImage : {false, true}) {
             const auto pair = name + (tableImage ? " table T#/table S#" : " direct T#/table S#");
             Keys[0] = 0;
             Keys[1] = 1;
             const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
-            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
+            Require(inactiveSampler.bindlessHeap || Holds(inactiveSampler.samplerTable, sampler), pair + ": the border S# was not included in the snapshot");
+            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive border S# changed the active pair:\n" + inactiveSampler.log);
             Keys[0] = 1;
             Keys[1] = 0;
-            const auto activeSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            requireFault(activeSampler, "sampler table entry with a border needs dynamic texture numeric-class pairing", pair);
+            const auto activeFloatSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
+            Require(!Faulted(activeFloatSampler) && Group(activeFloatSampler, 0) == Group(direct, 0), pair + " float: active border S# faulted or returned wrong texels:\n" + activeFloatSampler.log);
+            const auto borderFloat = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, floatImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, floatImage);
+            Require(!Faulted(borderFloat), pair + " float border: faulted:\n" + borderFloat.log);
+            RequireRed(borderFloat, 0, Lanes, [&](std::uint32_t) { return expectedFloatBorder; }, pair + " float border value");
+            Keys[0] = 2;
+            Keys[1] = 0;
+            const auto activeUintSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, uintImage) : RunDirectCode(device, TableSamplerCode, PointClamp, uintImage);
+            Require(!Faulted(activeUintSampler) && Group(activeUintSampler, 0) == Group(directUint, 0), pair + " uint: active border S# faulted or returned wrong texels:\n" + activeUintSampler.log);
+            const auto borderUint = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, uintImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, uintImage);
+            Require(!Faulted(borderUint), pair + " uint border: faulted:\n" + borderUint.log);
+            RequireRed(borderUint, 0, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, pair + " uint border value");
+            Keys[0] = 3;
+            Keys[1] = 0;
+            const auto borderSint = tableImage ? RunDirectCode(device, borderTableCode, PointClamp, sintImage) : RunDirectCode(device, borderTableSamplerCode, PointClamp, sintImage);
+            Require(!Faulted(borderSint), pair + " sint border: faulted:\n" + borderSint.log);
+            RequireRed(borderSint, 0, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, pair + " sint border value");
         }
+        Keys[0] = 1;
+        Keys[1] = 2;
+        Keys[2] = 3;
+        const auto mixedBorder = Run(device, borderTableCode, 3, Lanes, 64);
+        Require(!Faulted(mixedBorder), name + " mixed-class table border: faulted:\n" + mixedBorder.log);
+        RequireRed(mixedBorder, 0, Lanes, [&](std::uint32_t) { return expectedFloatBorder; }, name + " mixed-class float border value");
+        RequireRed(mixedBorder, 1, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, name + " mixed-class uint border value");
+        RequireRed(mixedBorder, 2, Lanes, [&](std::uint32_t) { return expectedIntBorder; }, name + " mixed-class sint border value");
+        Keys[2] = 0;
+        SetRecord(0, PointClamp, floatImage);
+        SetRecord(1, sampler, floatImage);
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
         Require(inactiveExec.bindlessHeap || Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
@@ -1561,6 +1616,66 @@ void RunModeTests(AgcDriver::VulkanDevice& device) {
     SetClassRecords();
 }
 
+alignas(256) std::array<std::uint32_t, Width * Height> PackedTexels{};
+
+void FillPackedTexels() {
+    std::uint32_t seed = 0x12345678u;
+    for (auto& texel : PackedTexels) {
+        seed = seed * 1664525u + 1013904223u;
+        texel = seed;
+    }
+    constexpr std::array<std::uint32_t, 16> edges{0u, 0xffffffffu, 0x7ff003ffu, 0x0007ffffu, 0x001fffe0u, 0xffc00000u, 0x3ff003ffu, 0x80000000u, 0x000007c0u, 0x003e07c0u, 0x00000001u, 0x7c1f07ffu, 0x0000003fu, 0x00000fc0u, 0xc0000000u, 0x3fffffffu};
+    std::copy(edges.begin(), edges.end(), PackedTexels.begin());
+}
+
+std::array<std::uint32_t, 4> Swizzled(std::array<std::uint32_t, 4> image, std::uint32_t pattern) {
+    constexpr std::array<std::uint32_t, 6> valid{0u, 1u, 4u, 5u, 6u, 7u};
+    std::uint32_t selectors = 0u;
+    for (std::uint32_t component = 0; component < 4u; ++component) selectors |= valid[(pattern + component) % valid.size()] << (component * 3u);
+    image[3] = (image[3] & ~0xfffu) | selectors;
+    return image;
+}
+
+void RunConversionModeTests(AgcDriver::VulkanDevice& device, std::uint32_t group) {
+    FillPackedTexels();
+    struct Conversion {
+        std::uint32_t format;
+        const char* name;
+    };
+    constexpr std::array<Conversion, 9> conversions{{{34u, "11_11_10 UINT"}, {41u, "10_11_11 UINT"}, {48u, "2_10_10_10 UINT"}, {30u, "11_11_10 UNORM"}, {37u, "10_11_11 UNORM"}, {44u, "2_10_10_10 UNORM"}, {36u, "11_11_10 FLOAT"}, {43u, "10_11_11 FLOAT"}, {131u, "6E4 FLOAT"}}};
+    for (std::uint32_t index = group * 3u; index < group * 3u + 3u; ++index) {
+        const auto& conversion = conversions.at(index);
+        const std::string name = std::string("image table conversion: ") + conversion.name;
+        for (std::uint32_t pattern = 0; pattern < 6u; ++pattern) {
+            const auto image = Swizzled(Image(PackedTexels.data(), conversion.format), pattern);
+            SetRecord(0, PointClamp, image);
+            RequireModeEntry(device, ReadTableCode, ReadDirectCode, 0, image, name + " image_load with swizzle pattern " + std::to_string(pattern));
+        }
+        const auto image = Swizzled(Image(PackedTexels.data(), conversion.format), 3u);
+        SetRecord(0, PointClamp, image);
+        RequireModeEntry(device, ReadTableD16Code, ReadDirectD16Code, 0, image, name + " d16 image_load");
+        Keys = {};
+        const auto full = Run(device, ReadTableCode, 1, Lanes, 64);
+        const auto cut = Run(device, ReadTablePartialCode, 1, Lanes, 64);
+        const auto guarded = Run(device, ReadTableBarrierCode, 1, Lanes, 64);
+        Require(guarded.fullSubgroups == full.fullSubgroups, name + ": a read followed by a barrier in a scalar branch " + (guarded.fullSubgroups ? "spans" : "does not span") + " host subgroups where the read alone " + (full.fullSubgroups ? "does" : "does not"));
+        if (Faulted(full)) {
+            Require(Zeros(cut), name + ": a refused entry read with part of EXEC clear returned texels:\n" + cut.log);
+            Require(Zeros(guarded), name + ": a refused entry read followed by a barrier in a scalar branch returned texels:\n" + guarded.log);
+            continue;
+        }
+        Require(!Faulted(guarded) && guarded.words == full.words, name + ": a read followed by a barrier in a scalar branch differs from the read alone:\n" + guarded.log);
+        Require(!Faulted(cut), name + ": a read with part of EXEC clear faulted:\n" + cut.log);
+        constexpr std::uint32_t ActiveLanes = 37u;
+        for (std::size_t word = 0; word < full.words.size(); ++word) {
+            const bool active = word / 4u < ActiveLanes;
+            const auto expected = active ? full.words[word] : 0xdeadbeefu;
+            Require(cut.words[word] == expected, name + ": word " + std::to_string(word) + " of a read with lanes " + std::to_string(ActiveLanes) + " to 63 clear in EXEC is " + Hex(cut.words[word]) + ", expected " + (active ? "the full read's " : "the untouched ") + Hex(expected));
+        }
+    }
+    SetClassRecords();
+}
+
 void RunStoreTests(AgcDriver::VulkanDevice& device) {
     struct Registration {
         void* data;
@@ -1894,6 +2009,59 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
         Require(Group(reads, group) == Group(control, 0), "pointer image table read: key " + Hex(readKeys[group]) + " differs from the direct binding of its masked entry");
     }
     RequireRed(reads, 4, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "pointer image table read: key 0x1ff masked to entry 255");
+}
+
+void RunLayoutOnlyTests(AgcDriver::VulkanDevice& device) {
+    const char* scan = std::getenv("APS5_IMAGE_TABLE_KEY_SCAN");
+    Require(BindlessHeap() && scan != nullptr && std::string_view(scan) == "0", "layout-only table: needs APS5_BINDLESS_IMAGES=1 and APS5_IMAGE_TABLE_KEY_SCAN=0");
+    const bool layoutOnly = std::getenv("APS5_NO_BINDLESS_UNREAD_TABLES") == nullptr;
+    Fill();
+    std::fill(Root.begin(), Root.end(), 0u);
+    SetEntry(0, Image(FloatTexels.data(), Format32Float));
+    SetEntry(1, Image(UintTexels.data(), Format32UInt));
+    SetEntry(2, Image(SintTexels.data(), Format32SInt));
+    Keys = {};
+    Keys[0] = 2;
+    Keys[1] = 0x08000000u;
+    const auto before = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto first = RunPointer(device, UnboundedPointerCode, 2);
+    const auto afterFirst = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(first), "layout-only table: valid entries faulted:\n" + first.log);
+    const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> expected{{{0u, 2u}, {1u, 0u}}};
+    for (const auto& [group, entry] : expected) {
+        const auto* words = Root.data() + (PaletteOffset + entry * 32u) / 4u;
+        const auto control = RunDirect(device, PointClamp, {words[0], words[1], words[2], words[3]});
+        Require(Group(first, group) == Group(control, 0), "layout-only table: key " + Hex(Keys[group]) + " differs from the direct binding of entry " + std::to_string(entry));
+    }
+    Require(layoutOnly == (afterFirst.wordsRead == before.wordsRead), layoutOnly ? "layout-only table: the capture read the words of an unbounded bindless pointer column" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the column words");
+    Require(afterFirst.layoutShared == before.layoutShared, "layout-only table: the first capture reused a layout snapshot");
+    const auto second = RunPointer(device, UnboundedPointerCode, 2);
+    const auto afterSecond = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterSecond.layoutShared > afterFirst.layoutShared), layoutOnly ? "layout-only table: a second capture of an unchanged column did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a layout snapshot");
+    Require(!Faulted(second) && second.words == first.words && second.variantId == first.variantId, "layout-only table: the reused layout read differently:\n" + second.log);
+    Keys[0] = 300;
+    const auto past = RunPointer(device, UnboundedPointerCode, 1);
+    RequireSnapshotFault(past, "unmapped", "layout-only table: an entry past the captured palette did not fault as unmapped", true);
+    Keys[0] = 0x10000u;
+    const auto capped = RunPointer(device, UnboundedPointerCode, 1);
+    RequireSnapshotFault(capped, "outside the snapshot", "layout-only table: a key past the key cap did not fault as outside the snapshot", true);
+    SetEntry(300, Image(UintTexels.data(), Format32UInt));
+    Keys[0] = 300;
+    constexpr std::uint32_t ExpandedPaletteBytes = PaletteOffset + 301u * 32u;
+    const auto beforeExpanded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    const auto expanded = RunPointer(device, UnboundedPointerCode, 1, ExpandedPaletteBytes);
+    const auto afterExpanded = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(!Faulted(expanded), "layout-only table: a formerly unreadable entry that became readable at the same address faulted:\n" + expanded.log);
+    const auto* expandedWords = Root.data() + (PaletteOffset + 300u * 32u) / 4u;
+    const auto expandedControl = RunDirect(device, PointClamp, {expandedWords[0], expandedWords[1], expandedWords[2], expandedWords[3]});
+    Require(Group(expanded, 0) == Group(expandedControl, 0), "layout-only table: newly readable entry 300 differs from its direct binding");
+    Require(afterExpanded.layoutShared == beforeExpanded.layoutShared, "layout-only table: making an unreadable entry readable at the same address reused the stale layout");
+    Require(layoutOnly == (afterExpanded.wordsRead == beforeExpanded.wordsRead), layoutOnly ? "layout-only table: the rewalked layout read the column words" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES did not read the expanded column words");
+    const auto expandedAgain = RunPointer(device, UnboundedPointerCode, 1, ExpandedPaletteBytes);
+    const auto afterExpandedAgain = ShaderRecompiler::ResourceMaterializer::TableReuse();
+    Require(layoutOnly == (afterExpandedAgain.layoutShared > afterExpanded.layoutShared), layoutOnly ? "layout-only table: a second capture of the expanded column did not reuse its layout" : "layout-only table: APS5_NO_BINDLESS_UNREAD_TABLES reused a layout snapshot after expansion");
+    Require(!Faulted(expandedAgain) && expandedAgain.words == expanded.words && expandedAgain.variantId == expanded.variantId, "layout-only table: the reused expanded layout read differently:\n" + expandedAgain.log);
+    std::puts(layoutOnly ? "layout-only table: an unbounded bindless pointer column keeps its layout, is reused, invalidates on readability changes and reads the same entries" : "layout-only table: the column words are read with APS5_NO_BINDLESS_UNREAD_TABLES");
 }
 
 void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
@@ -4451,8 +4619,18 @@ int main(int argc, char** argv) {
             RunPointerFixedVsharpTests(*device, 0x40u);
             return 0;
         }
+        for (const auto& [option, group] : {std::pair{"--conversion-uint", 0u}, std::pair{"--conversion-unorm", 1u}, std::pair{"--conversion-float", 2u}}) {
+            if (argc == 2 && std::strcmp(argv[1], option) == 0) {
+                RunConversionModeTests(*device, group);
+                return 0;
+            }
+        }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--layout-only") == 0) {
+            RunLayoutOnlyTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {
