@@ -203,7 +203,7 @@ void TestTwoAllocators() {
     const Pair steps[] = {
         {"A third allocation fails", &a, &firstParameter, true, 3, static_cast<int>(0x80851000), true, "Aa32 Aa16 Aa200 "},
         {"B initializes without an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 "},
-        {"A frees only its own block", &a, &firstParameter, false, 0, 0, false, "Af0 "},
+        {"A frees its wrapper and its block", &a, &firstParameter, false, 0, 0, false, "Af1 Af0 "},
         {"B frees its own wrapper and block", &b, &secondParameter, false, 0, 0, false, "Bf1 Bf0 "},
         {"B initializes with an engine block", &b, &secondParameter, true, 0, 0, true, "Ba32 Ba16 Ba200 "},
         {"B terminates", &b, &secondParameter, false, 0, 0, false, "Bf4 Bf3 Bf2 "},
@@ -246,7 +246,7 @@ void TestWrapperOwnership() {
         first.log.clear();
         second.log.clear();
         Require(Terminate(&a, &firstParameter) == 0 && a.impl == nullptr, "the failed handle terminates");
-        Require(first.log == "Af0 ", "the failed handle frees only its own block");
+        Require(first.log == "Af1 Af0 ", "the failed handle frees its wrapper and its block");
         Require(second.log.empty(), "the other initializer's allocator is untouched");
         Require(second.blocks.size() == 2 && second.blocks[1] != nullptr, "the other initializer keeps its wrapper");
         second.log.clear();
@@ -279,6 +279,35 @@ void TestWrapperOwnership() {
         for (void* block : first.blocks) {
             if (block != nullptr) std::free(block);
         }
+    }
+}
+
+void TestPreservedWrapperRelease() {
+    NamedAllocator shared{{&g_namedVtable}, 'S', reinterpret_cast<void*>(0x1234)};
+    const XmlInitParameter parameter{&shared.base, shared.userData, {0x10000, 0x7777}};
+    XmlHandle a{nullptr};
+    XmlHandle b{nullptr};
+    XmlHandle c{nullptr};
+    shared.failAt = 3;
+    Require(Initialize(&a, &parameter) == static_cast<int>(0x80851000) && a.impl != nullptr, "the failed initializer keeps its handle");
+    Require(shared.log == "Sa32 Sa16 Sa200 ", "the failed initializer allocated its block and wrapper");
+    shared.log.clear();
+    shared.failAt = shared.allocations + 2;
+    Require(Initialize(&b, &parameter) == static_cast<int>(0x80850001) && b.impl == nullptr, "the second initializer fails at its wrapper");
+    Require(shared.log == "Sa32 Sa16 Sf2 ", "the second initializer frees only its own block");
+    shared.log.clear();
+    shared.failAt = 0;
+    Require(Initialize(&c, &parameter) == 0 && c.impl != nullptr, "the third initializer succeeds");
+    Require(shared.log == "Sa32 Sa16 Sa200 ", "the third initializer installs its own wrapper");
+    shared.log.clear();
+    Require(Terminate(&a, &parameter) == 0 && a.impl == nullptr, "the failed handle terminates");
+    Require(shared.log == "Sf5 Sf1 Sf0 ", "the preserved wrapper is freed through its own allocator");
+    Require(shared.blocks.size() == 6, "the shared allocator recorded six blocks");
+    Require(shared.blocks[0] == nullptr && shared.blocks[1] == nullptr && shared.blocks[2] == nullptr && shared.blocks[5] == nullptr,
+            "no block of the failed initializers or the released engine remains live");
+    Require(shared.blocks[3] != nullptr && shared.blocks[4] != nullptr, "the successful initializer keeps its own block and wrapper");
+    for (void* block : shared.blocks) {
+        if (block != nullptr) std::free(block);
     }
 }
 
@@ -517,6 +546,7 @@ void TestSaxSplitUtf8Bom() {
 }
 
 int main() {
+    TestPreservedWrapperRelease();
     TestWrapperOwnership();
     TestMemAllocatorBase();
     TestInitializerNullValidation();
