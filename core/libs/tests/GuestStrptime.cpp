@@ -605,12 +605,18 @@ static void TestEpochSeconds() {
     GuestTm tmNegEpochIsoWeek{};
     rem = strptime_nid_postfix("-62198755200 01", "%s %V", &tmNegEpochIsoWeek);
     Require(rem != nullptr && *rem == '\0');
-    Require(tmNegEpochIsoWeek.tm_year == negEpochBase.tm_year);
-    Require(tmNegEpochIsoWeek.tm_mon == 0);
     Require(tmNegEpochIsoWeek.tm_wday == 1);
     if (negEpochBase.tm_year == -1901) {
+        Require(tmNegEpochIsoWeek.tm_year == -1901);
+        Require(tmNegEpochIsoWeek.tm_mon == 0);
         Require(tmNegEpochIsoWeek.tm_mday == 4);
         Require(tmNegEpochIsoWeek.tm_yday == 3);
+    } else {
+        Require(negEpochBase.tm_year == -1902);
+        Require(tmNegEpochIsoWeek.tm_year == -1903);
+        Require(tmNegEpochIsoWeek.tm_mon == 11);
+        Require(tmNegEpochIsoWeek.tm_mday == 29);
+        Require(tmNegEpochIsoWeek.tm_yday == 362);
     }
 
     GuestTm tmBad{};

@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -236,8 +235,7 @@ def execute_replay_trial(command, directory, environment, timeout, log_bytes):
                         with contextlib.suppress(OSError):
                             process.kill()
                     else:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
+                        processes.kill_group(process)
                     process.wait(timeout=10)
             except (OSError, subprocess.SubprocessError, processes.GateError) as error:
                 errors.append(f"process cleanup failed: {error}")
@@ -309,11 +307,12 @@ def _comparison_checks(report):
     for run in report["runs"]:
         if run["phase"] != "trial" or run["assessment"]["issues"]:
             continue
-        host = run["assessment"]["host"]
+        context = evidence.comparison_host_context(run["assessment"].get("host"))
+        if context is None:
+            report["issues"].append("observed invocation host context is unavailable")
+        else:
+            contexts.append(context)
         native = run["assessment"]["native"]
-        contexts.append({section: {key: host[section].get(key) for key in keys} for section, keys in (
-            ("system", ("os", "cpu", "cpu_threads")),
-            ("gpu", ("device", "vendor_id", "device_id", "driver", "driver_info", "driver_version_raw", "vulkan_api")))})
         work.append({key: native[key] for key in ("frames", "submits", "threads", "frames_compared")})
     if contexts and any(context != contexts[0] for context in contexts[1:]):
         report["issues"].append("observed host/GPU/driver context differs between trials")

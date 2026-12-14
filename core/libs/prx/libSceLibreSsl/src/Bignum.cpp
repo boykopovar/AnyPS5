@@ -346,12 +346,12 @@ void APS5_VABI BN_CTX_free_nid_postfix(BignumContext* ctx) {
 }
 
 void APS5_VABI BN_CTX_start_nid_postfix(BignumContext* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     ctx->marks.push_back(0);
 }
 
 void APS5_VABI BN_CTX_end_nid_postfix(BignumContext* ctx) {
-    if (!ctx) throw std::invalid_argument(std::string(__func__) + ": null context");
+    if (!ctx) GuestFault_nid_no_patch(__func__);
     if (!ctx->marks.empty()) ctx->marks.pop_back();
 }
 
