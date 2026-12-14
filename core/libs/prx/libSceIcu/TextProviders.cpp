@@ -72,27 +72,27 @@ std::int32_t PinIndex(std::int64_t index, std::int32_t limit) {
     return static_cast<std::int32_t>(index);
 }
 
-UText* APS5_VABI StringClone(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
+UText* APS5_VABI UnicodeStringClone_nid_no_patch(UText* destination, const UText* source, std::int8_t deep, std::int32_t* status) {
     destination = Icu::ShallowCloneText_nid_no_patch(destination, source, status);
     if (deep != 0 && !Icu::Failure(status)) NotImplemented_nid_no_patch("utext_clone: deep clone of a UnicodeString text");
     return destination;
 }
 
-void APS5_VABI StringClose(UText* text) {
+void APS5_VABI UnicodeStringClose_nid_no_patch(UText* text) {
     if (text->providerProperties & ProviderOwnsText) NotImplemented_nid_no_patch("utext_close: owned UnicodeString");
 }
 
-std::int64_t APS5_VABI StringLength(UText* text) {
+std::int64_t APS5_VABI UnicodeStringLength_nid_no_patch(UText* text) {
     return Length(text->context);
 }
 
-std::int8_t APS5_VABI StringAccess(UText* text, std::int64_t index, std::int8_t forward) {
+std::int8_t APS5_VABI UnicodeStringAccess_nid_no_patch(UText* text, std::int64_t index, std::int8_t forward) {
     const std::int32_t length = text->chunkLength;
     text->chunkOffset = PinIndex(index, length);
     return static_cast<std::int8_t>((forward != 0 && index < length) || (forward == 0 && index > 0));
 }
 
-std::int32_t APS5_VABI StringExtract(UText* text, std::int64_t start, std::int64_t limit, char16_t* destination,
+std::int32_t APS5_VABI UnicodeStringExtract_nid_no_patch(UText* text, std::int64_t start, std::int64_t limit, char16_t* destination,
     std::int32_t destinationCapacity, std::int32_t* status) {
     const void* string = text->context;
     std::int32_t length = Length(string);
@@ -120,11 +120,11 @@ std::int32_t APS5_VABI StringExtract(UText* text, std::int64_t start, std::int64
     return length;
 }
 
-std::int32_t APS5_VABI StringReplace(UText*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*) {
+std::int32_t APS5_VABI UnicodeStringReplace_nid_no_patch(UText*, std::int64_t, std::int64_t, const char16_t*, std::int32_t, std::int32_t*) {
     NotImplemented_nid_no_patch("utext_replace: UnicodeString text");
 }
 
-void APS5_VABI StringCopy(UText*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*) {
+void APS5_VABI UnicodeStringCopy_nid_no_patch(UText*, std::int64_t, std::int64_t, std::int64_t, std::int8_t, std::int32_t*) {
     NotImplemented_nid_no_patch("utext_copy: UnicodeString text");
 }
 
@@ -133,15 +133,15 @@ const UTextFuncs StringFunctions = {
     0,
     0,
     0,
-    StringClone,
-    StringLength,
-    StringAccess,
-    StringExtract,
-    StringReplace,
-    StringCopy,
+    UnicodeStringClone_nid_no_patch,
+    UnicodeStringLength_nid_no_patch,
+    UnicodeStringAccess_nid_no_patch,
+    UnicodeStringExtract_nid_no_patch,
+    UnicodeStringReplace_nid_no_patch,
+    UnicodeStringCopy_nid_no_patch,
     nullptr,
     nullptr,
-    StringClose,
+    UnicodeStringClose_nid_no_patch,
     nullptr,
     nullptr,
     nullptr,
