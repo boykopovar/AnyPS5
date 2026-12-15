@@ -420,6 +420,91 @@ const BootFeatureCapture bootFeatureCapture = [] {
     return capture;
 }();
 #endif
+PFN_vkGetPhysicalDeviceMemoryProperties2 realMemoryProperties2 = nullptr;
+
+struct BudgetMemo {
+    std::mutex mutex;
+    VkPhysicalDevice physical = VK_NULL_HANDLE;
+    std::chrono::steady_clock::time_point at{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+    std::uint64_t epoch = ~std::uint64_t{0};
+};
+
+std::atomic<std::uint64_t> memoryEpoch{0};
+std::atomic<PFN_vkGetDeviceProcAddr> budgetResolver{nullptr};
+std::atomic<PFN_vkAllocateMemory> realAllocateMemory{nullptr};
+std::atomic<PFN_vkFreeMemory> realFreeMemory{nullptr};
+
+VKAPI_ATTR VkResult VKAPI_CALL budgetTrackedAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
+    const auto result = realAllocateMemory.load(std::memory_order_acquire)(device, info, allocator, memory);
+    if (result == VK_SUCCESS) memoryEpoch.fetch_add(1u, std::memory_order_acq_rel);
+    return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL budgetTrackedFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator) {
+    realFreeMemory.load(std::memory_order_acquire)(device, memory, allocator);
+    if (memory != VK_NULL_HANDLE) memoryEpoch.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL budgetTrackingDeviceProc(VkDevice device, const char* name) {
+    const auto resolver = budgetResolver.load(std::memory_order_acquire);
+    if (resolver == nullptr || name == nullptr) return nullptr;
+    const auto real = resolver(device, name);
+    if (real == nullptr) return nullptr;
+    if (std::strcmp(name, "vkAllocateMemory") == 0) {
+        realAllocateMemory.store(reinterpret_cast<PFN_vkAllocateMemory>(real), std::memory_order_release);
+        return reinterpret_cast<PFN_vkVoidFunction>(&budgetTrackedAllocateMemory);
+    }
+    if (std::strcmp(name, "vkFreeMemory") == 0) {
+        realFreeMemory.store(reinterpret_cast<PFN_vkFreeMemory>(real), std::memory_order_release);
+        return reinterpret_cast<PFN_vkVoidFunction>(&budgetTrackedFreeMemory);
+    }
+    return real;
+}
+
+PFN_vkGetDeviceProcAddr TrackBudgetChanges(PFN_vkGetDeviceProcAddr resolver) {
+    PFN_vkGetDeviceProcAddr expected = nullptr;
+    if (!budgetResolver.compare_exchange_strong(expected, resolver, std::memory_order_acq_rel) && expected != resolver) return resolver;
+    return &budgetTrackingDeviceProc;
+}
+
+BudgetMemo& budgetMemo() {
+    static BudgetMemo memo;
+    return memo;
+}
+
+void VKAPI_PTR memoizedMemoryProperties2(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2* properties) {
+    auto* chained = static_cast<VkBaseOutStructure*>(properties->pNext);
+    if (chained != nullptr && (chained->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT || chained->pNext != nullptr)) {
+        realMemoryProperties2(physical, properties);
+        return;
+    }
+    static const auto window = std::chrono::microseconds([] {
+        const char* text = std::getenv("APS5_BUDGET_QUERY_US");
+        return text != nullptr ? std::strtoll(text, nullptr, 10) : 1000ll;
+    }());
+    auto& memo = budgetMemo();
+    std::lock_guard lock(memo.mutex);
+    const auto now = std::chrono::steady_clock::now();
+    const auto epoch = memoryEpoch.load(std::memory_order_acquire);
+    if (memo.physical != physical || window.count() <= 0 || now - memo.at >= window || memo.epoch != epoch) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 fresh{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+        realMemoryProperties2(physical, &fresh);
+        memo.physical = physical;
+        memo.at = now;
+        memo.epoch = epoch;
+        memo.memory = fresh.memoryProperties;
+        memo.budget = budget;
+    }
+    properties->memoryProperties = memo.memory;
+    if (chained != nullptr) {
+        auto* out = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(chained);
+        std::memcpy(out->heapBudget, memo.budget.heapBudget, sizeof(out->heapBudget));
+        std::memcpy(out->heapUsage, memo.budget.heapUsage, sizeof(out->heapUsage));
+    }
+}
 
 std::atomic<unsigned long long> descriptorUse[7 * 4];
 
@@ -3131,6 +3216,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->contextReady = true;
         return;
     }
+    if (state->memoryBudget) state->deviceProc = TrackBudgetChanges(state->deviceProc);
     if (checkpoints) state->deviceProc = Graphics::CheckpointCommandKinds(state->device, state->deviceProc);
     if (state->deferDestruction) state->contextDeviceProc = Graphics::DeferDestructionToIdle(state->device, state->deviceProc);
     if (calibratedTimestamps != nullptr) {
@@ -3985,7 +4071,7 @@ bool VulkanDevice::CanWaitUnlocked() const {
 
 std::uint64_t VulkanDevice::SubmitAndEpoch() {
     if (!state->recorder) return 0;
-    if (OpportunisticReap()) state->recorder->Reap();
+    if (OpportunisticReap()) state->recorder->ReapIfDue();
     return state->recorder->SubmitAndEpoch();
 }
 
@@ -4097,7 +4183,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
             return submitForEarlyLabel(reap);
         }
     }
-    if (reap) recorder.Reap();
+    if (reap) recorder.ReapIfDue();
     if (recorder.Idle()) return 1;
     const auto unimported = [&] {
         if (const int reason = behindCompletions()) return reason;
@@ -4164,7 +4250,7 @@ void VulkanDevice::DropEarlyLabelReap() {
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
     if (!state->recorder) return false;
-    if (reapFirst && OpportunisticReap()) state->recorder->Reap();
+    if (reapFirst && OpportunisticReap()) state->recorder->ReapIfDue();
     return state->recorder->AfterRecordedWork(std::move(action));
 }
 
@@ -4178,7 +4264,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
     if (!state->recorder) return false;
     auto& recorder = *state->recorder;
     constexpr std::size_t bytes = Pm4::SampleDumpBytes;
-    if (OpportunisticReap()) recorder.Reap();
+    if (OpportunisticReap()) recorder.ReapIfDue();
     if (state->CopiedWriterOverlaps(address, bytes) || (Graphics::Recorder::PendingCompletionLabels() != 0 && recorder.CompletionLabelIn(address, bytes))) return false;
     const auto context = graphicsContext();
     Graphics::StorageTexture::FlushPending(address, bytes, nullptr, "occlusion counter dump", Graphics::PublishScope::PartialUnits);
@@ -4196,7 +4282,7 @@ bool VulkanDevice::DumpSamplesOnGpu(std::uint64_t address, std::uint32_t blocks)
 bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::span<const std::uint32_t, 4> pattern) {
     if (!state->recorder || bytes == 0 || bytes % 16 != 0 || address % 16 != 0) return false;
     auto& recorder = *state->recorder;
-    if (OpportunisticReap()) recorder.Reap();
+    if (OpportunisticReap()) recorder.ReapIfDue();
     const auto context = graphicsContext();
     const Graphics::HostImport* import = Graphics::HostImportFor(context, address, bytes);
     if (import == nullptr) import = Graphics::HostImportJoinedFor(context, address, bytes);
@@ -6100,7 +6186,8 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.sampleLocationGridSampleCounts = state->sampleLocationGridSampleCounts;
     context.sampleLocationGridSizes = state->sampleLocationGridSizes;
     context.shaderStencilExport = state->shaderStencilExport;
-    context.memoryProperties2 =state->memoryBudget ? state->InstanceFunction<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2") : nullptr;
+    if (state->memoryBudget && realMemoryProperties2 == nullptr) realMemoryProperties2 = state->InstanceFunction<PFN_vkGetPhysicalDeviceMemoryProperties2>("vkGetPhysicalDeviceMemoryProperties2");
+    context.memoryProperties2 = state->memoryBudget && realMemoryProperties2 != nullptr ? memoizedMemoryProperties2 : nullptr;
     context.singlePassStorage = state->storageImageWithoutFormat;
     context.cacheReclaim = Graphics::ReleaseTextureCaches;
     context.retainedImageReclaim = Graphics::ReleaseRetainedImageMemory;

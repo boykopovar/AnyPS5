@@ -528,6 +528,7 @@ public:
     bool Reap();
     std::exception_ptr ReapForSubmission();
     void RequestStorageReclaim() { storageReclaimRequested = true; }
+    void ReapIfDue();
     std::uint64_t Submissions() const { return submissions; }
     std::uint64_t TimingPoolsCreated() const { return timingPoolsCreated; }
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
@@ -1157,6 +1158,8 @@ private:
     TFunction function(TFunction resolved, FunctionName name) const {
         return resolved != nullptr ? resolved : context.Function<TFunction>(name);
     }
+    VkFence pendingFront = VK_NULL_HANDLE;
+    std::chrono::steady_clock::time_point pendingSeen{};
     VkResult fenceStatus(VkFence fence) const { return function(getFenceStatus, "vkGetFenceStatus")(context.device, fence); }
     bool gpuDone(const Batch& batch) const;
     VkFence takeFence();
