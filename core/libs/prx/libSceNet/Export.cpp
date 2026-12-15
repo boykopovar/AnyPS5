@@ -2922,7 +2922,7 @@ int APS5_VABI sceNetSetsockopt(int s, int level, int optname, const void* optval
         if (optname == NET_SO_USECRYPTO) it->second.useCrypto = value != 0;
         if (optname == NET_SO_USESIGNATURE) it->second.useSignature = value != 0;
         if (optname == NET_SO_KEEPALIVE) it->second.keepalive = value != 0 ? NET_SO_KEEPALIVE : 0;
-        if (optname == NET_SO_DONTROUTE || optname == NET_SO_BROADCAST)
+        if ((optname == NET_SO_DONTROUTE || optname == NET_SO_BROADCAST) && it->second.native == socket.native)
             it->second.routingFlags = value != 0 ? it->second.routingFlags | optname : it->second.routingFlags & ~optname;
     }
     return 0;
