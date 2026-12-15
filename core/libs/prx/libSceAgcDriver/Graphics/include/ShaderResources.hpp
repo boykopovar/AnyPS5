@@ -285,6 +285,21 @@ struct PresyncSurface {
     bool dccKeys;
 };
 
+class StorageTexture;
+struct ThinRecordMemo {
+    std::array<std::uint64_t, 4> stamp{};
+    std::vector<std::weak_ptr<StorageTexture>> targets;
+};
+struct ThinDrawWords {
+    std::span<const std::span<const std::uint32_t>> userData;
+    std::span<const std::span<const std::uint32_t>> shaderData;
+    std::span<const std::span<const std::uint32_t>> flat;
+    ThinRecordMemo* memo = nullptr;
+    std::span<const std::span<const std::uint32_t>> buffers;
+};
+void SetThinDrawWords(const ThinDrawWords* words);
+const ThinDrawWords* ThinDrawWordsInUse();
+
 class ShaderResources {
 public:
     ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes);
@@ -392,6 +407,16 @@ public:
     bool SpaceReuse() const { return spaceReuse; }
     static bool SpaceReuseDisabled();
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
+    const Context& OwnerContext() const { return context; }
+    struct ThinDataSlot {
+        std::size_t stage;
+        ShaderRecompiler::DescriptorRole role;
+        std::size_t allocation;
+    };
+    const std::vector<ThinDataSlot>& ThinDataSlots() const { return thinDataSlots; }
+    std::shared_ptr<DrawBindings> ThinBindings(Recorder& recorder, std::span<const std::span<const std::uint32_t>> words) const;
+    bool ThinEligible(const ThinDrawWords& words, int* reason = nullptr) const;
+    std::vector<ThinDataSlot> thinDataSlots;
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
     bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
@@ -478,6 +503,13 @@ public:
     bool Revalidate(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(std::span<const CompiledShader>(&shader, 1), report); }
     // The proof a recipe hit runs on its template (design_cpu_final M4): Revalidate by that name.
     bool ProveCurrent(std::span<const CompiledShader> shaders, ProofReport* report = nullptr) { return Revalidate(shaders, report); }
+    void SnapshotProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>& out) const;
+    bool ProofBlocksUnchanged() const;
+    void KeepProofBlocks(std::vector<std::pair<std::uint64_t, std::uint32_t>>&& blocks) const;
+    void ForgetProofBlocks() const;
+    std::uint32_t ChangedBlockSource() const;
+    bool ProofBlocksValid() const { return proofBlocksValid; }
+    static thread_local bool lastProofEpochHit;
     bool ProveCurrent(const CompiledShader& shader, ProofReport* report = nullptr) { return Revalidate(shader, report); }
     // FNV over the ShaderData/FlattenedSrt words, in binding order: of this object's data buffers
     // as the recorded work will find them (maintained by addDataBuffer and RefreshData), and of a

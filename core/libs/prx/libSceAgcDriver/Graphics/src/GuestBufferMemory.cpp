@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/DeviceFault.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
@@ -657,6 +658,7 @@ void countImportFreed(const HostImport& entry) noexcept {
 }
 
 void destroyImport(const Context& context, const HostImport& entry) {
+    FreedRangeRing::Instance().Note(entry.address, entry.bytes, entry.base, "import (destroyed)");
     context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, entry.buffer, nullptr);
     countImportFreed(entry);
     MemoryAccounting::Free(context, entry.memory);
@@ -688,6 +690,7 @@ struct RetiredImport {
     RetiredImport& operator=(const RetiredImport&) = delete;
     ~RetiredImport() {
         const auto& entry = node.mapped();
+        FreedRangeRing::Instance().Note(entry.address, entry.bytes, entry.base, pinned ? "import (retired, held)" : "import (retired at once)");
         destroyBuffer(device, entry.buffer, nullptr);
         countImportFreed(entry);
         MemoryAccounting::Free(freeMemory, device, entry.memory);
@@ -986,6 +989,11 @@ const char* bindImport(const Context& context, HostImport& entry, VkExternalMemo
     const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, entry.buffer};
     entry.address = context.Function<PFN_vkGetBufferDeviceAddressKHR>("vkGetBufferDeviceAddressKHR")(context.device, &addressInfo);
     if (entry.address == 0) return failed("vkGetBufferDeviceAddressKHR", VK_ERROR_UNKNOWN);
+    if (AgcDriver::BindingReportRing::Requested()) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "host import of guest 0x%llx+0x%llx (%s)", static_cast<unsigned long long>(entry.base), static_cast<unsigned long long>(entry.bytes), handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ? "host pointer" : "handle");
+        AgcDriver::BindingReportRing::Instance().Label(reinterpret_cast<std::uint64_t>(entry.buffer), text);
+    }
     return nullptr;
 }
 

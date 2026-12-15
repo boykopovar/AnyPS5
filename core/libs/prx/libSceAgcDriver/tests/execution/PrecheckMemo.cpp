@@ -19,7 +19,8 @@ struct DriverTestAccess {
     static std::optional<DrawVerdict> Precheck(const QueueState& queue, const Pm4::DrawParameters& parameters, std::string& rejected, bool& traceIndirect) {
         static const Submission submission{};
         static const std::array<std::uint32_t, 4> packet{0xc0001000u, 0u, 0u, 0u};
-        return Driver::Get().precheckDraw(queue, submission, 0, packet, parameters, rejected, traceIndirect);
+        auto state = queue;
+        return Driver::Get().precheckDraw(state, submission, 0, packet, parameters, rejected, traceIndirect);
     }
     static PrecheckMemoCounts Counts() { return Driver::precheckMemoCounts(); }
     static void Reset() { Driver::resetPrecheckMemo(); }
