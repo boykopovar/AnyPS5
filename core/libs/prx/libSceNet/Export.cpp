@@ -2165,6 +2165,8 @@ int APS5_VABI sceNetConnect(int s, const void* addr, uint32_t addrlen) {
         if (timedBegan) {
             if (const auto hook = g_connectStartForTests.load()) hook(s);
         }
+#else
+        if (const auto hook = g_connectStartForTests.load()) hook(s);
 #endif
         const int error = connect_within(socket.native->value, reinterpret_cast<const sockaddr*>(&native), native_length, connectTimeout);
 #ifdef __linux__
