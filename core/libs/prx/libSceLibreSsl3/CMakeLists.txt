@@ -1627,6 +1627,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_libressl3_obj_obj2txt PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
+
+    add_test_executable(guest_libressl3_i2t_asn1_object_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/I2tAsn1Object.cpp)
+    target_include_directories(guest_libressl3_i2t_asn1_object_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_i2t_asn1_object_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_i2t_asn1_object_tests)
+    add_test(NAME guest_libressl3_i2t_asn1_object COMMAND guest_libressl3_i2t_asn1_object_tests)
+    set_tests_properties(guest_libressl3_i2t_asn1_object PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_i2t_asn1_object PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
 endif()
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/I2dPubkey.cpp)
