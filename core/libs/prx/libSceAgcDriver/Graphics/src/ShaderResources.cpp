@@ -2261,6 +2261,7 @@ GuestTextureResource UnmappedArrayViewSlice(const GuestTextureResource& resource
     if (resource.dimension != TextureDimension::k2DArray && resource.dimension != TextureDimension::k1DArray) return resource;
     const auto guestBytes = SurfaceGuestBytes(resource);
     if (guestBytes < (1ull << 30u) || GuestAllocations::GuestAllocationsLookup_nid_postfix(resource.baseAddress, false) != nullptr) return resource;
+    if (DescribeSurface(resource).levelMajor || StorageTexture::FindPending(resource.baseAddress, guestBytes) != nullptr) return resource;
     auto slice = resource;
     slice.depthOrLastArray = slice.baseArray;
     std::uint64_t committed = 0;
