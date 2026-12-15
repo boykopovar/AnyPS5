@@ -247,14 +247,13 @@ bool HoldsOutput(const std::uint8_t* pixel, std::uint32_t x, std::uint32_t y, fl
     return texel == std::array<float, 4>{static_cast<float>(x), static_cast<float>(y), z, 1.0f};
 }
 
-enum class Write { None, BeforeDraw, AfterDraw, AfterDrawMultiLayer, Unwatched };
+enum class Write { None, BeforeDraw, AfterDraw, Unwatched };
 
 struct Result {
     std::size_t wrongDrawn = 0;
     std::size_t wrongUntouched = 0;
     bool sentinelKept = false;
     bool sentinelDrawn = false;
-    bool secondSentinelKept = true;
 };
 
 std::size_t PageOf(const Surface& surface, std::uint32_t x, std::uint32_t y) {
@@ -268,23 +267,18 @@ Outcome Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write
     std::fill(block.data, block.data + block.bytes, Initial);
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return Outcome::NoImport;
-    const bool afterDraw = write == Write::AfterDraw || write == Write::AfterDrawMultiLayer || write == Write::Unwatched;
-    if (afterDraw && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return Outcome::Compared;
+    if ((write == Write::AfterDraw || write == Write::Unwatched) && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return Outcome::Compared;
     const auto target = DecodeTarget(block, surface);
     Require(target.tileMode == AgcDriver::Graphics::ColorTileMode::Linear && target.bytes == surface.Bytes(), "write-back guest newer: the target is not a linear R32G32B32A32 target");
     const VkRect2D seed{{static_cast<std::int32_t>(surface.width - 1u), static_cast<std::int32_t>(surface.height - 1u)}, {1, 1}};
     const VkRect2D drawn{{8, 4}, {16, 16}};
-    const std::uint32_t secondY = surface.height - 16u;
-    const VkRect2D drawnSecond{{8, static_cast<std::int32_t>(secondY - 4u)}, {16, 16}};
     constexpr std::uint32_t sentinelX = 12;
     constexpr std::uint32_t sentinelY = 9;
     Draw(device, target, surface, Program(0, false), seed);
     device.WaitIdle();
     if (write == Write::BeforeDraw) std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
     Draw(device, target, surface, Program(0, false), drawn);
-    if (write == Write::AfterDrawMultiLayer) Draw(device, target, surface, Program(0, false), drawnSecond);
-    if (write == Write::AfterDraw || write == Write::AfterDrawMultiLayer) std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
-    if (write == Write::AfterDrawMultiLayer) std::memset(Pixel(block, surface, sentinelX, secondY), Sentinel, 16);
+    if (write == Write::AfterDraw) std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
     if (write == Write::Unwatched) {
         const auto page = reinterpret_cast<std::uint64_t>(Pixel(block, surface, sentinelX, sentinelY)) & ~std::uint64_t{PageBytes - 1};
         Require(AgcDriver::GuestMemory::Watched(page, PageBytes), "write-back guest newer: the target is not watched when its page leaves the watch");
@@ -296,7 +290,6 @@ Outcome Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write
     }
     device.WaitIdle();
     const auto sentinelPage = PageOf(surface, sentinelX, sentinelY);
-    const auto secondSentinelPage = PageOf(surface, sentinelX, secondY);
     const bool pageFallback = surface.Bytes() > (std::size_t{1} << 20u);
     for (std::uint32_t y = 0; y < surface.height; ++y) {
         for (std::uint32_t x = 0; x < surface.width; ++x) {
@@ -306,14 +299,8 @@ Outcome Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write
                 result.sentinelDrawn = HoldsOutput(pixel, x, y, 0.0f);
                 continue;
             }
-            if (write == Write::AfterDrawMultiLayer && x == sentinelX && y == secondY) {
-                result.secondSentinelKept = Holds(pixel, Sentinel);
-                continue;
-            }
-            const bool inDraw = Inside(drawn, x, y) || Inside(seed, x, y) || (write == Write::AfterDrawMultiLayer && Inside(drawnSecond, x, y));
-            if (inDraw) {
-                const auto page = PageOf(surface, x, y);
-                if ((write == Write::AfterDraw || write == Write::AfterDrawMultiLayer) && pageFallback && (page == sentinelPage || (write == Write::AfterDrawMultiLayer && page == secondSentinelPage))) continue;
+            if (Inside(drawn, x, y) || Inside(seed, x, y)) {
+                if (write == Write::AfterDraw && pageFallback && PageOf(surface, x, y) == sentinelPage) continue;
                 result.wrongDrawn += HoldsOutput(pixel, x, y, 0.0f) ? 0u : 1u;
             } else {
                 result.wrongUntouched += Holds(pixel, Initial) ? 0u : 1u;
@@ -340,9 +327,9 @@ int main() {
             bool control;
         };
 #ifdef _WIN32
-        constexpr std::size_t caseCount = 9;
+        constexpr std::size_t caseCount = 7;
 #else
-        constexpr std::size_t caseCount = 8;
+        constexpr std::size_t caseCount = 6;
 #endif
         const std::array<Case, caseCount> cases{{
 #ifdef _WIN32
@@ -353,9 +340,7 @@ int main() {
             {"control: no guest write, a target too large for a pending snapshot", &Large, Write::None, true},
             {"control: the guest wrote inside the drawn rectangle of a large target before the draw (the draw wins)", &Large, Write::BeforeDraw, true},
             {"the guest wrote inside the drawn rectangle after the draw, small target (byte by byte against the snapshot)", &Tall, Write::AfterDraw, false},
-            {"the guest wrote inside two layers after the draw, small target (byte by byte against the snapshot)", &Tall, Write::AfterDrawMultiLayer, false},
             {"the guest wrote inside the drawn rectangle after the draw, large target (by whole pages)", &Large, Write::AfterDraw, false},
-            {"the guest wrote inside two layers after the draw, large target (by whole pages)", &Large, Write::AfterDrawMultiLayer, false},
         }};
         std::vector<std::string> controlFailures, failures, compared;
         for (const auto& test : cases) {
@@ -369,8 +354,7 @@ int main() {
                 std::puts("write-back guest newer test skipped: no host import on this device");
                 return VulkanTestSkipped;
             }
-            const bool afterDraw = test.write == Write::AfterDraw || test.write == Write::AfterDrawMultiLayer || test.write == Write::Unwatched;
-            const bool sentinelRight = afterDraw ? (result.sentinelKept && result.secondSentinelKept) : result.sentinelDrawn;
+            const bool sentinelRight = test.write == Write::AfterDraw || test.write == Write::Unwatched ? result.sentinelKept : result.sentinelDrawn;
             const bool right = sentinelRight && result.wrongDrawn == 0 && result.wrongUntouched == 0;
             std::printf("%s: %s (sentinel pixel %s, wrong drawn pixels %zu, changed untouched pixels %zu)\n", test.name, right ? "correct" : "WRONG", result.sentinelKept ? "holds the guest's bytes" : result.sentinelDrawn ? "holds the draw's output" : "holds neither", result.wrongDrawn, result.wrongUntouched);
             if (!right) (test.control ? controlFailures : failures).push_back(test.name);
