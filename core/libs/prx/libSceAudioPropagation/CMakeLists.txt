@@ -1,6 +1,10 @@
 add_library(libSceAudioPropagation SHARED EXCLUDE_FROM_ALL Export.cpp InventoryExports.cpp)
 target_include_directories(libSceAudioPropagation PRIVATE ${LIBS_INCLUDE_DIR})
 configure_windows_unwind(libSceAudioPropagation)
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(libSceAudioPropagation PRIVATE -Wa,-muse-unaligned-vector-move)
+    target_link_options(libSceAudioPropagation PRIVATE -Wa,-muse-unaligned-vector-move)
+endif()
 
 if(BUILD_TESTING)
     add_test_executable(guest_audio_propagation_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioPropagation.cpp)

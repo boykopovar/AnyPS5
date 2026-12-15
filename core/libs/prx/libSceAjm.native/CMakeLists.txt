@@ -2,11 +2,11 @@ enable_language(C)
 
 set(LIBATRAC9_DIR ${CMAKE_SOURCE_DIR}/3rdparty/LibAtrac9/C/src)
 set(LIBATRAC9_PATCHED_DIR ${CMAKE_CURRENT_BINARY_DIR}/atrac9)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIBATRAC9_DIR}/unpack.c ${LIBATRAC9_DIR}/bit_reader.c ${LIBATRAC9_DIR}/decinit.c ${LIBATRAC9_DIR}/utility.c)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${LIBATRAC9_DIR}/unpack.c ${LIBATRAC9_DIR}/bit_reader.c ${LIBATRAC9_DIR}/decinit.c ${LIBATRAC9_DIR}/utility.c ${LIBATRAC9_DIR}/bit_allocation.c)
 include(${CMAKE_CURRENT_SOURCE_DIR}/PatchLibAtrac9.cmake)
 add_library(atrac9 STATIC EXCLUDE_FROM_ALL
         ${LIBATRAC9_DIR}/band_extension.c
-        ${LIBATRAC9_DIR}/bit_allocation.c
+        ${LIBATRAC9_PATCHED_DIR}/bit_allocation.c
         ${LIBATRAC9_PATCHED_DIR}/bit_reader.c
         ${LIBATRAC9_PATCHED_DIR}/decinit.c
         ${LIBATRAC9_DIR}/decoder.c
@@ -62,6 +62,15 @@ if(BUILD_TESTING)
         target_link_libraries(atrac9_config_data_tests PRIVATE m)
     endif()
     add_test(NAME atrac9_config_data COMMAND atrac9_config_data_tests)
+
+    add_test_executable(atrac9_fine_precision_tests tests/Atrac9FinePrecision.c)
+    configure_host_test_executable(atrac9_fine_precision_tests)
+    target_include_directories(atrac9_fine_precision_tests PRIVATE ${LIBATRAC9_DIR})
+    target_link_libraries(atrac9_fine_precision_tests PRIVATE atrac9)
+    if(NOT WIN32)
+        target_link_libraries(atrac9_fine_precision_tests PRIVATE m)
+    endif()
+    add_test(NAME atrac9_fine_precision COMMAND atrac9_fine_precision_tests)
 
     add_test_executable(guest_ajm_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjm.cpp)
     target_include_directories(guest_ajm_tests PRIVATE ${LIBS_INCLUDE_DIR})

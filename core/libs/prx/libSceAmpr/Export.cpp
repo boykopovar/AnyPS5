@@ -489,10 +489,10 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(buffer) + member);
     };
     const auto load = [&](auto& value, std::size_t member) {
-        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyIn_nid_no_patch(&value, field(member), sizeof(value))) GuestFault_nid_no_patch(function);
     };
     const auto store = [&](const auto& value, std::size_t member) {
-        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) NotImplemented_nid_no_patch(function);
+        if (!GuestCopyOut_nid_no_patch(field(member), &value, sizeof(value))) GuestFault_nid_no_patch(function);
     };
     std::uintptr_t base;
     load(base, offsetof(Apr::CommandBufferObject, base));
@@ -523,7 +523,7 @@ int APS5_VABI sceAmprAprCommandBufferReadFile(Apr::CommandBufferObject* buffer, 
         (static_cast<std::uint32_t>(offset) & 0xfffc0000u) | static_cast<std::uint32_t>(address >> 32u),
         static_cast<std::uint32_t>(offset >> 32u)
     };
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) NotImplemented_nid_no_patch(function);
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(base + current), command.data(), bytes)) GuestFault_nid_no_patch(function);
     load(count, offsetof(Apr::CommandBufferObject, numCommands));
     store(count + 1u, offsetof(Apr::CommandBufferObject, numCommands));
     store(current + bytes, offsetof(Apr::CommandBufferObject, offset));
