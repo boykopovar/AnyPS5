@@ -635,8 +635,8 @@ int main(int argc, char** argv) {
     Require(sceAudiodecUnregisterCodec(reference.data(), 3) == 0, "Unregister M4AAC on module context");
 
     std::memset(lock, 0, 16);
-    Require(sceAudiodecRegisterCodec(context, 1) == 0, "RegisterCodec succeeds");
-    Require(sceAudiodecUnregisterCodec(context, 1) == 0, "UnregisterCodec succeeds");
+    Require(sceAudiodecRegisterCodec(reference.data(), 1) == 0, "RegisterCodec succeeds");
+    Require(sceAudiodecUnregisterCodec(reference.data(), 1) == 0, "UnregisterCodec succeeds");
 
     CheckHostWriteGuards(reference);
 
