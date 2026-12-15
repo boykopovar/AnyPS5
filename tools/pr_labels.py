@@ -54,21 +54,21 @@ def repository():
 
 
 def default_base_branch():
-    for var in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME"):
+    for var in ("PR_LABELS_BASE", "GITHUB_BASE_REF"):
         value = os.environ.get(var, "").strip()
         if value:
             return value.removeprefix("refs/heads/")
     for remote in ("upstream", "origin"):
-        result = subprocess.run(
-            ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-        )
+        try:
+            result = subprocess.run(
+                ["git", "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            )
+        except OSError:
+            return "main"
         prefix = f"refs/remotes/{remote}/"
         if result.returncode == 0 and result.stdout.strip().startswith(prefix):
             return result.stdout.strip().removeprefix(prefix)
-    for ref in ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty"):
-        if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^0"], capture_output=True).returncode == 0:
-            return "AnyKyty"
     return "main"
 
 
@@ -216,7 +216,7 @@ def main(argv=None):
     which = parser.add_mutually_exclusive_group(required=True)
     which.add_argument("--pr", type=int, help="label one pull request")
     which.add_argument("--all", action="store_true", help="label every open pull request")
-    parser.add_argument("--base", help="base branch for --all (default: env or remote HEAD / AnyKyty / main)")
+    parser.add_argument("--base", help="base branch for --all (default: PR_LABELS_BASE / GITHUB_BASE_REF, remote HEAD, or main)")
     parser.add_argument("--dry-run", action="store_true", help="print the planned changes and write nothing")
     parser.add_argument("--json", action="store_true", help="emit a dry-run plan as JSON")
     args = parser.parse_args(argv)

@@ -633,24 +633,26 @@ class DefaultBaseBranchTests(unittest.TestCase):
             return "[]"
 
         output = io.StringIO()
-        with patch.object(pr_labels, "repository", return_value="simnJS/AnyPS5"), \
+        with patch.object(pr_labels, "repository", return_value="example/repo"), \
                 patch.object(pr_labels, "gh", side_effect=fake_gh), \
                 contextlib.redirect_stdout(output):
-            self.assertEqual(pr_labels.main(["--all", "--base", "AnyKyty", "--dry-run", "--json"]), 0)
-        self.assertEqual(calls, [("api", "--paginate", "repos/simnJS/AnyPS5/pulls?state=open&base=AnyKyty&per_page=100")])
+            self.assertEqual(pr_labels.main(["--all", "--base", "release", "--dry-run", "--json"]), 0)
+        self.assertEqual(calls, [("api", "--paginate", "repos/example/repo/pulls?state=open&base=release&per_page=100")])
 
     def test_default_base_branch_uses_env_or_remote_head(self):
-        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/AnyKyty"}, clear=False):
-            self.assertEqual(pr_labels.default_base_branch(), "AnyKyty")
-        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME")}
+        with patch.dict(pr_labels.os.environ, {"PR_LABELS_BASE": "refs/heads/release"}, clear=False):
+            self.assertEqual(pr_labels.default_base_branch(), "release")
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
         with patch.dict(pr_labels.os.environ, clean_env, clear=True):
-            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/AnyKyty\n", stderr="")):
-                self.assertEqual(pr_labels.default_base_branch(), "AnyKyty")
+            with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 0, stdout="refs/remotes/origin/release\n", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "release")
 
     def test_default_base_branch_falls_back_to_main(self):
-        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF", "GITHUB_REF_NAME")}
+        clean_env = {k: v for k, v in pr_labels.os.environ.items() if k not in ("PR_LABELS_BASE", "GITHUB_BASE_REF")}
         with patch.dict(pr_labels.os.environ, clean_env, clear=True):
             with patch.object(pr_labels.subprocess, "run", return_value=subprocess.CompletedProcess(["git"], 1, stdout="", stderr="")):
+                self.assertEqual(pr_labels.default_base_branch(), "main")
+            with patch.object(pr_labels.subprocess, "run", side_effect=FileNotFoundError("git")):
                 self.assertEqual(pr_labels.default_base_branch(), "main")
 
 
