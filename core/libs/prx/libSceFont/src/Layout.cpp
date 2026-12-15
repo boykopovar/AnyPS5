@@ -622,6 +622,7 @@ int Font::RenderCodeWithStyle(FontHandle handle, std::uint32_t code, const Style
 }
 
 bool Font::BuildTrueOutline(GeneratedGlyph& glyph) {
+    if (!TryGetState(glyph.owner)) return false;
     auto* font = GetNativeFont(glyph.owner);
     std::uint32_t previousFontLock = 0;
     if (!AcquireFontLock(font, previousFontLock)) return false;
