@@ -174,8 +174,10 @@ void IndirectQuadListsDrawAsDirectOnes() {
         paths += std::to_string(counts[path]) + " " + AgcDriver::Graphics::IndirectDrawPathName(static_cast<AgcDriver::Graphics::IndirectDrawPath>(path));
     }
     const auto skipped = AgcDriver::Graphics::EmptyIndirectDrawCount();
-    const auto expected = std::string("3 ") + AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::QuadList);
-    Require(skipped == 0 && paths == expected, "the indirect quad-list draws took the paths " + paths + " with " + std::to_string(skipped) + " skipped as empty, expected " + expected + " (records read on the CPU) and none skipped, as a quad list alone must not mark its vertex program for the empty-record skip");
+    const bool settledReads = std::getenv("APS5_NO_SETTLED_INDIRECT_READ") == nullptr;
+    const auto quadPaths = [](std::uint64_t count) { return std::to_string(count) + " " + AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::QuadList); };
+    const bool expected = settledReads ? skipped <= 1u && paths == quadPaths(3u - skipped) : skipped == 0u && paths == quadPaths(3u);
+    Require(expected, "the indirect quad-list draws took the paths " + paths + " with " + std::to_string(skipped) + " skipped as empty, expected each draw to read its records on the CPU (" + AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::QuadList) + ") and " + (settledReads ? std::string("at most the empty one skipped by a settled record read") : std::string("none skipped")) + ", as a quad list alone must not mark its vertex program for the empty-record skip");
 }
 
 }

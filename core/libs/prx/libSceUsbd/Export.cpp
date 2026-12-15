@@ -208,13 +208,6 @@ HandleEntry* FindHandle(std::vector<HandleEntry>& handles, libusb_device_handle*
     return nullptr;
 }
 
-const HandleEntry* FindHandle(const std::vector<HandleEntry>& handles, libusb_device_handle* handle) {
-    for (const auto& entry : handles) {
-        if (entry.handle == handle) return &entry;
-    }
-    return nullptr;
-}
-
 struct UsbdState {
     std::mutex mutex;
     libusb_context* context = nullptr;
