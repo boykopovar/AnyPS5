@@ -130,6 +130,37 @@ void Run() {
     Require(Decode(truncated) == nullptr, "a truncated certificate fails");
     Require(Decode(std::vector<unsigned char>{0x30, 0x00}) == nullptr, "an empty sequence fails");
     Require(allocations == baseline, "failures leave nothing allocated");
+
+    LibreSsl3Certificate* held = Decode(Certificate);
+    Require(held != nullptr, "the certificate decodes for the failed replacement");
+    Require(X509_up_ref_nid_postfix(reinterpret_cast<LibreSsl3X509*>(held)) == 1, "a second reference");
+    const std::vector<unsigned char> empty{0x30, 0x00};
+    LibreSsl::Bio* malformed = BIO_new_mem_buf_nid_postfix(empty.data(), static_cast<int>(empty.size()));
+    Require(malformed != nullptr, "bio");
+    LibreSsl3Certificate* target = held;
+    Require(d2i_X509_bio_nid_postfix(malformed, &target) == nullptr, "a malformed certificate fails");
+    BIO_free_nid_postfix(malformed);
+    Require(target == nullptr, "a failed decode clears the output");
+    Require(reinterpret_cast<LibreSsl3X509*>(held)->references == 1, "a failed decode drops the output's reference");
+    Require(Encode(held) == Certificate, "the certificate held elsewhere survives the failed decode");
+    target = held;
+    malformed = BIO_new_mem_buf_nid_postfix(empty.data(), static_cast<int>(empty.size()));
+    Require(malformed != nullptr, "bio");
+    Require(d2i_X509_bio_nid_postfix(malformed, &target) == nullptr && target == nullptr, "the sole reference is released");
+    BIO_free_nid_postfix(malformed);
+    Require(allocations == baseline, "a failed decode frees the last reference");
+
+    LibreSsl3Certificate* kept = Decode(Certificate);
+    Require(kept != nullptr, "the certificate decodes for the short read");
+    const std::vector<unsigned char> shortRead(Certificate.begin(), Certificate.begin() + 10);
+    LibreSsl::Bio* partial = BIO_new_mem_buf_nid_postfix(shortRead.data(), static_cast<int>(shortRead.size()));
+    Require(partial != nullptr, "bio");
+    target = kept;
+    Require(d2i_X509_bio_nid_postfix(partial, &target) == nullptr, "a short read fails");
+    BIO_free_nid_postfix(partial);
+    Require(target == kept && reinterpret_cast<LibreSsl3X509*>(kept)->references == 1, "a failed read leaves the output");
+    FreeCertificate_nid_no_patch(kept);
+    Require(allocations == baseline, "the kept certificate is released");
 }
 
 }
