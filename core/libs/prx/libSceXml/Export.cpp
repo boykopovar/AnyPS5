@@ -264,6 +264,7 @@ int APS5_VABI _ZN3sce3Xml11Initializer10initializeEPKNS0_13InitParameterE(XmlHan
     if (localParam.allocator == nullptr) throw std::invalid_argument("sce::Xml::Initializer::initialize: null allocator");
     void* impl = XmlAllocate(localParam.allocator, XmlInitializerImplSize, localParam.userData);
     if (impl == nullptr) return XmlErrorNoMemory;
+    RemoveWrapperOwner(impl);
     std::memcpy(impl, &localParam, XmlInitializerImplSize);
     localSelf.impl = impl;
     if (!CopyOutGuest(self, localSelf)) {

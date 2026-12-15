@@ -295,6 +295,16 @@ static void LongSleepRemainderIgnoresGpuCompletions() {
     }
 }
 
+static void PendingCompletionKeepsOriginalWakeEligibility() {
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(SleepWake::Sleep(Millisecond, Millisecond));
+    Require(!SleepWake::Sleep(Millisecond, Millisecond));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(!SleepWake::Sleep(Millisecond, 2 * Millisecond));
+}
+
 static void SatisfiedSleepDoesNotSleepThePauseAgain() {
     unsigned calls = 0;
     const auto start = GuestNanos();
@@ -478,6 +488,7 @@ int main(int argc, char** argv) {
     NanosleepSpanningPauseWaitsOutThePause();
     LibcxxSleepForSpanningPauseWaitsOutThePause();
     LongSleepRemainderIgnoresGpuCompletions();
+    PendingCompletionKeepsOriginalWakeEligibility();
     SatisfiedSleepDoesNotSleepThePauseAgain();
     WokenSleepReturnsAfterAPause();
     SleepSpanningTwoPausesRetriesAnEarlyWake();
