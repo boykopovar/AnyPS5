@@ -48,6 +48,7 @@ std::optional<int> OpenArchivedFile(const std::filesystem::path& native, int fla
     if (!AppArchiveOnly_nid_no_patch(native)) return std::nullopt;
     AppArchiveNode node{};
     if (!AppArchiveLookup_nid_no_patch(native, &node)) throw std::logic_error("OpenArchivedFile: " + native.string() + " left app0.zar while opening");
+    if (!node.Directory && !native.has_filename()) return -ENOTDIR;
     if ((flags & (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) == (SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL)) return -EEXIST;
     if ((flags & SCE_KERNEL_O_ACCMODE) != SCE_KERNEL_O_RDONLY || (flags & SCE_KERNEL_O_TRUNC) != 0) return -EROFS;
     if (node.Directory) NotImplemented_nid_no_patch(("opening the app0.zar directory " + native.string()).c_str());
