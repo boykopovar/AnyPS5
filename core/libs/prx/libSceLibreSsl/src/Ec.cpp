@@ -1732,6 +1732,7 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
     const std::lock_guard lock(key->privateKey->mutex);
+    key->privateKey->guestValueValid = false;
     Check(GroupGenerateKey(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
     if (key->privateKey->guestValue != nullptr) RefreshCachedPrivateKey(*key->privateKey, __func__);
     return 1;
