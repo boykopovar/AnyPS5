@@ -991,7 +991,7 @@ void SkipWhitespace(InputStream& stream) {
         auto* reader = static_cast<BufferReader*>(stream.context);
         const char* cur = reader->current;
         const char* const end = reader->end;
-        while (cur < end) {
+        while (cur != end) {
             const char c = *cur;
             if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
                 reader->current = cur + 1;
@@ -1101,7 +1101,7 @@ bool ParseString(String& out, InputStream& stream) {
             const char* const start = reader->current;
             const char* const end = reader->end;
             const char* cur = start;
-            while (cur < end) {
+            while (cur != end) {
                 const auto uc = static_cast<unsigned char>(*cur);
                 if (uc < 0x20 || uc == '"' || uc == '\\') break;
                 ++cur;
@@ -1110,7 +1110,7 @@ bool ParseString(String& out, InputStream& stream) {
                 Append(out, start, static_cast<std::size_t>(cur - start));
                 reader->current = cur;
             }
-            if (cur < end && *cur == '"') {
+            if (cur != end && *cur == '"') {
                 reader->current = cur + 1;
                 stream.status = 0;
                 stream.character = '"';
