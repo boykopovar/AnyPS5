@@ -9738,6 +9738,7 @@ struct PassShadows {
     static constexpr std::uint64_t MaxBytes = std::uint64_t{256} << 20u;
     AgcDriver::Mutex mutex;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::shared_ptr<PassShadow>> entries;
+    std::vector<std::shared_ptr<PassShadow>> detached;
     std::map<std::pair<std::uint64_t, std::uint64_t>, SharedShadow> shared;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> aliasing;
 };
@@ -9745,6 +9746,27 @@ struct PassShadows {
 PassShadows& Passes() {
     static PassShadows shadows;
     return shadows;
+}
+
+void detachPassShadow(PassShadows& shadows, const std::shared_ptr<PassShadow>& shadow) {
+    std::erase_if(shadows.detached, [](const auto& entry) { return !entry->counted && !entry->trapped; });
+    if ((shadow->counted || shadow->trapped) && std::find(shadows.detached.begin(), shadows.detached.end(), shadow) == shadows.detached.end()) shadows.detached.push_back(shadow);
+}
+
+template <typename Visit>
+void forEachTracked(const PassShadows& shadows, Visit&& visit) {
+    for (const auto& [range, shadow] : shadows.entries) visit(shadow);
+    for (const auto& shadow : shadows.detached) {
+        const auto listed = shadows.entries.find({shadow->begin, shadow->end});
+        if (listed == shadows.entries.end() || listed->second != shadow) visit(shadow);
+    }
+}
+
+template <typename Test>
+bool anyTracked(const PassShadows& shadows, Test&& test) {
+    bool found = false;
+    forEachTracked(shadows, [&](const std::shared_ptr<PassShadow>& shadow) { found = found || test(*shadow); });
+    return found;
 }
 
 std::atomic<std::uint64_t> passShadowsJoined{0};
@@ -9776,14 +9798,15 @@ void releaseResidentTrap(PassShadow& shadow) {
 void clearPassShadows(VkDevice device) {
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    for (auto& [range, shadow] : shadows.entries) {
-        if (shadow->device != device) continue;
+    forEachTracked(shadows, [&](const std::shared_ptr<PassShadow>& shadow) {
+        if (shadow->device != device) return;
         releaseResidentTrap(*shadow);
-        if (!shadow->counted) continue;
+        if (!shadow->counted) return;
         uncountResident(*shadow);
         residentLost.fetch_add(1, std::memory_order_relaxed);
-    }
+    });
     std::erase_if(shadows.entries, [&](const auto& entry) { return entry.second->device == device; });
+    std::erase_if(shadows.detached, [&](const auto& entry) { return entry->device == device; });
     std::erase_if(shadows.shared, [&](const auto& entry) { return entry.second.device == device; });
 }
 
@@ -9811,9 +9834,9 @@ void refreshResidentReach() {
     auto& shadows = Passes();
     {
         std::lock_guard lock(shadows.mutex);
-        for (const auto& [range, shadow] : shadows.entries) {
+        forEachTracked(shadows, [&](const std::shared_ptr<PassShadow>& shadow) {
             if (shadow->counted && shadow->reachSerial != serial) stale.push_back(shadow);
-        }
+        });
     }
     for (const auto& shadow : stale) {
         const auto topology = guestTopology(shadow->begin, shadow->end);
@@ -9828,9 +9851,9 @@ std::vector<std::shared_ptr<PassShadow>> owedResidents(std::uint64_t address, st
     refreshResidentReach();
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    for (const auto& [range, shadow] : shadows.entries) {
+    forEachTracked(shadows, [&](const std::shared_ptr<PassShadow>& shadow) {
         if (shadow->counted && reachOverlaps(*shadow, address, end) && !(honourExempt && joinExempt(*shadow))) found.push_back(shadow);
-    }
+    });
     return found;
 }
 
@@ -9841,6 +9864,7 @@ void releaseLandedTrap(PassShadow& shadow, std::uint64_t release) {
     std::lock_guard lock(Passes().mutex);
     if (shadow.trapRelease != release || shadow.counted || shadow.landing) return;
     releaseResidentTrap(shadow);
+    std::erase_if(Passes().detached, [](const auto& entry) { return !entry->counted && !entry->trapped; });
 }
 
 void releaseTrapAfterCopyBack(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder) {
@@ -9969,7 +9993,7 @@ bool residentOwedOn(VkDevice device, VkBuffer buffer) {
     if (residentOwed.load(std::memory_order_acquire) == 0) return false;
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) { return entry.second->counted && entry.second->device == device && entry.second->copySource == buffer; });
+    return anyTracked(shadows, [&](const PassShadow& shadow) { return shadow.counted && shadow.device == device && shadow.copySource == buffer; });
 }
 
 void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function<bool(std::uint64_t, std::uint64_t)>& registered) {
@@ -9978,9 +10002,9 @@ void landResidentForRetire(VkDevice device, VkBuffer buffer, const std::function
     {
         auto& shadows = Passes();
         std::lock_guard lock(shadows.mutex);
-        for (const auto& [range, shadow] : shadows.entries) {
+        forEachTracked(shadows, [&](const std::shared_ptr<PassShadow>& shadow) {
             if (shadow->counted && shadow->device == device && shadow->copySource == buffer) owed.push_back(shadow);
-        }
+        });
     }
     auto* recorder = GuestMemory::GpuMutex().HeldByThisThread() && !Recorder::InCompletion() ? Recorder::Active() : nullptr;
     for (const auto& shadow : owed) {
@@ -10039,7 +10063,10 @@ std::shared_ptr<Buffer> sharedStagingBuffer(const Context& context, std::uint64_
 void forgetPassShadow(std::uint64_t begin, std::uint64_t end) {
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    shadows.entries.erase(std::pair{begin, end});
+    const auto found = shadows.entries.find(std::pair{begin, end});
+    if (found == shadows.entries.end()) return;
+    detachPassShadow(shadows, found->second);
+    shadows.entries.erase(found);
 }
 
 void rememberPassShadow(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder) {
@@ -10048,13 +10075,18 @@ void rememberPassShadow(const std::shared_ptr<PassShadow>& shadow, Recorder& rec
         auto& shadows = Passes();
         std::lock_guard lock(shadows.mutex);
         auto& slot = shadows.entries[{shadow->begin, shadow->end}];
-        if (slot != nullptr && slot != shadow && slot->counted) evicted.push_back(slot);
+        if (slot != nullptr && slot != shadow) {
+            if (slot->counted) evicted.push_back(slot);
+            detachPassShadow(shadows, slot);
+        }
         slot = shadow;
         std::uint64_t bytes = 0;
         for (const auto& [range, entry] : shadows.entries) bytes += 2u * (range.second - range.first);
         if (shadows.entries.size() > std::min(PassShadows::MaxEntries, residentCap.load(std::memory_order_relaxed)) || bytes > PassShadows::MaxBytes) {
             for (const auto& [range, entry] : shadows.entries) {
-                if (entry != shadow && entry->counted) evicted.push_back(entry);
+                if (entry == shadow) continue;
+                if (entry->counted) evicted.push_back(entry);
+                detachPassShadow(shadows, entry);
             }
             shadows.entries.clear();
             shadows.entries[{shadow->begin, shadow->end}] = shadow;
@@ -10184,7 +10216,7 @@ bool ResidentShadowsOverlap(std::uint64_t address, std::size_t bytes) {
     const auto end = address + bytes;
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) { return entry.second->counted && reachOverlaps(*entry.second, address, end); });
+    return anyTracked(shadows, [&](const PassShadow& shadow) { return shadow.counted && reachOverlaps(shadow, address, end); });
 }
 
 bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
@@ -10194,10 +10226,7 @@ bool ResidentTrapsShareBlocks(std::uint64_t address, std::size_t bytes) {
     const auto last = (address + bytes + TrapBlock - 1) & ~(TrapBlock - 1);
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    return std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) {
-        const auto& shadow = *entry.second;
-        return shadow.trapped && (shadow.begin & ~(TrapBlock - 1)) < last && first < ((shadow.end + TrapBlock - 1) & ~(TrapBlock - 1));
-    });
+    return anyTracked(shadows, [&](const PassShadow& shadow) { return shadow.trapped && (shadow.begin & ~(TrapBlock - 1)) < last && first < ((shadow.end + TrapBlock - 1) & ~(TrapBlock - 1)); });
 }
 
 bool LandResidentShadows(std::uint64_t address, std::size_t bytes, ResidentLand cause, bool wait, VkDevice device) {
@@ -10238,7 +10267,7 @@ ResidentAliasFence::ResidentAliasFence(std::uint64_t base, std::uint64_t bytes) 
     span = *widened;
     auto& shadows = Passes();
     std::lock_guard lock(shadows.mutex);
-    if (std::any_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) { return entry.second->trapped && pagesOverlap({entry.second->begin, entry.second->end}, span); })) {
+    if (anyTracked(shadows, [&](const PassShadow& shadow) { return shadow.trapped && pagesOverlap({shadow.begin, shadow.end}, span); })) {
         held = false;
         return;
     }
@@ -10287,9 +10316,9 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                     recheck = !keep;
                 } else {
                     const auto [first, last] = blocks(*shadow);
-                    claimed = std::none_of(shadows.entries.begin(), shadows.entries.end(), [&](const auto& entry) {
-                        if (entry.second == shadow || (!entry.second->counted && !entry.second->trapped)) return false;
-                        const auto [otherFirst, otherLast] = blocks(*entry.second);
+                    claimed = !anyTracked(shadows, [&](const PassShadow& other) {
+                        if (&other == shadow.get() || (!other.counted && !other.trapped)) return false;
+                        const auto [otherFirst, otherLast] = blocks(other);
                         return otherFirst < last && first < otherLast;
                     });
                     if (claimed) {
