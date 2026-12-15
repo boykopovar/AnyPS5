@@ -1039,7 +1039,10 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--closed-stdout") return CheckClosedStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--exclusive-stdout") return CheckExclusiveStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--reopen-closed-stdout") return CheckReopenedClosedStandardOutput();
-    if (argc == 4 && std::string_view(argv[1]) == "--guest-assert-child") RunGuestAssertChild(argv[2], argv[3]);
+    if (argc > 1 && std::string_view(argv[1]) == "--guest-assert-child") {
+        Require(argc == 4);
+        RunGuestAssertChild(argv[2], argv[3]);
+    }
     CheckGuestAssert(argv[0]);
     CheckClosedStreamWrites();
     CheckClosedStreamReopen();
