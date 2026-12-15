@@ -83,6 +83,7 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 #include <mutex>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <thread>
 #include <stop_token>
@@ -500,6 +501,14 @@ struct HostImports {
 #endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
+    struct SmallLabelHit {
+        std::uint64_t bytes = 0;
+        std::uint64_t backingSerial = 0;
+        std::uint64_t lastSeen = 0;
+        std::uint32_t hits = 0;
+    };
+    std::unordered_map<std::uint64_t, SmallLabelHit> smallLabelHits;
+    std::uint64_t smallLabelSeen = 0;
     std::map<std::uint64_t, ImportFailure> failed;
     std::map<std::uint64_t, ImportFailure> failedJoins;
     std::map<std::uint64_t, std::uint64_t> sparseRunEnds;
@@ -515,6 +524,8 @@ struct HostImports {
     std::atomic<std::size_t> trapRefusalCount{0};
     // Registry generation the imports were last reconciled with.
     std::uint64_t refreshedGeneration = 0;
+    std::unordered_set<std::uint64_t> uncovered;
+    std::uint64_t uncoveredGeneration = 0;
     std::vector<RefreshedRange> refreshedRanges;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> loggedChanges;
     std::vector<const HostImport*> loggedImports;
@@ -1443,6 +1454,9 @@ ImportWatchRequest importWatchRequest() {
 #endif
 
 bool importsStale(const Context& context, const HostImports& state);
+void clearImportChanges();
+bool changesTouchImports(const HostImports& state);
+bool importChangeLogEnabled();
 
 constexpr std::uint64_t settleFloorBytes = 0x100000;
 constexpr std::uint64_t writeWatchBlockBytes = 0x10000;
@@ -2765,7 +2779,32 @@ const HostImport* importAllocation(const Context& context, HostImports& state, s
     const auto index = leasedIndexContaining(lease, address);
     const auto window = requester == ImportRequester::Label ? std::max<std::uint64_t>(LabelImportWindow, context.hostImportAlignment) : rangeImportWindow.load(std::memory_order_relaxed);
     const auto windowBounds = index != lease.size() && end != 0 ? importWindowBounds(*lease[index], address, end, context.hostImportAlignment, window) : std::nullopt;
-    if (requester == ImportRequester::Label && !windowBounds) return nullptr;
+    if (requester == ImportRequester::Label && !windowBounds) {
+        static const bool repeatedLabelImports = std::getenv("APS5_NO_REPEATED_LABEL_IMPORTS") == nullptr;
+        if (!repeatedLabelImports || index == lease.size() || end == 0) return nullptr;
+        const auto& range = *lease[index];
+        if (range.bytes == 0 || range.bytes > window || address < range.address || end > range.address + range.bytes) return nullptr;
+        const auto stamp = ++state.smallLabelSeen;
+        auto found = state.smallLabelHits.find(range.address);
+        if (found != state.smallLabelHits.end() && found->second.bytes == range.bytes && found->second.backingSerial == range.backingSerial) {
+            found->second.lastSeen = stamp;
+            if (found->second.hits < 2) ++found->second.hits;
+            if (found->second.hits < 2) return nullptr;
+        } else {
+            if (found == state.smallLabelHits.end() && state.smallLabelHits.size() >= 512) {
+                auto oldest = state.smallLabelHits.begin();
+                for (auto it = std::next(oldest); it != state.smallLabelHits.end(); ++it) {
+                    if (it->second.lastSeen < oldest->second.lastSeen) oldest = it;
+                }
+                state.smallLabelHits.erase(oldest);
+            }
+            state.smallLabelHits.insert_or_assign(range.address, HostImports::SmallLabelHit{range.bytes, range.backingSerial, stamp, 1});
+            return nullptr;
+        }
+        auto run = leasedRun(lease, index, index);
+        if (run.ranges.empty()) return nullptr;
+        return importRunAt(context, state, std::move(run), false, address, lease, end, evict, requester);
+    }
     const bool complete = !windowBounds || (windowBounds->first == lease[index]->address && windowBounds->second == lease[index]->address + lease[index]->bytes);
     if (budget != 0 && index != lease.size() && complete && stillRefused(state, rememberedRun(state.refusals, lease, index, index), budget) && findImport(state, address, address + 1) == nullptr) {
         auto& counts = state.counts[static_cast<std::size_t>(requester)];
@@ -3387,6 +3426,8 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         state.evictingRefusals.clear();
         state.gateRefusals.clear();
         forgetTrapRefusals(state);
+        state.smallLabelHits.clear();
+        state.smallLabelSeen = 0;
         state.ceiling = 0;
         state.allocationFailures = 0;
         state.allocationFailed = false;
@@ -3413,6 +3454,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (generation == state.refreshedGeneration) return;
+    clearImportChanges();
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
     forgetTrapRefusalsBefore(state, generation);
@@ -5482,6 +5524,8 @@ void ClearHostImports(VkDevice device, bool retiringDevice) {
     state.evictingRefusals.clear();
     state.gateRefusals.clear();
     forgetTrapRefusals(state);
+    state.smallLabelHits.clear();
+    state.smallLabelSeen = 0;
     state.ceiling = 0;
     state.allocationFailures = 0;
     state.allocationFailed = false;
@@ -6071,9 +6115,73 @@ std::uint64_t HostImportsSettled() {
     return settledImports.load(std::memory_order_relaxed);
 }
 
+namespace {
+
+struct ImportChangeLog {
+    AgcDriver::Mutex mutex;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    bool overflow = false;
+    std::uint64_t clearedAt = 0;
+};
+
+ImportChangeLog& Changes() {
+    static ImportChangeLog log;
+    return log;
+}
+
+void noteImportChange(std::uintptr_t address, std::size_t bytes) {
+    auto& log = Changes();
+    std::lock_guard lock(log.mutex);
+    if (log.ranges.size() >= 4096) {
+        log.overflow = true;
+        return;
+    }
+    log.ranges.emplace_back(address, address + bytes);
+}
+
+bool importChangeLogEnabled() {
+    static const bool enabled = [] {
+        if (std::getenv("APS5_NO_IMPORT_CHANGE_LOG") != nullptr) return false;
+        GuestMemory::SetImportChangeHook(&noteImportChange);
+        return true;
+    }();
+    return enabled;
+}
+
+bool changedSinceReconcile(std::uint64_t begin, std::uint64_t end) {
+    auto& log = Changes();
+    std::lock_guard lock(log.mutex);
+    if (log.overflow) return true;
+    return std::any_of(log.ranges.begin(), log.ranges.end(), [&](const auto& range) { return range.first < end && begin < range.second; });
+}
+
+bool changesTouchImports(const HostImports& state) {
+    auto& log = Changes();
+    std::lock_guard lock(log.mutex);
+    if (log.overflow) return true;
+    for (const auto& [begin, end] : log.ranges) {
+        auto it = state.imports.upper_bound(begin);
+        if (it != state.imports.begin()) --it;
+        for (; it != state.imports.end() && it->first < end; ++it) {
+            if (it->second.base < end && begin < it->second.base + it->second.bytes) return true;
+        }
+    }
+    return false;
+}
+
+void clearImportChanges() {
+    auto& log = Changes();
+    std::lock_guard lock(log.mutex);
+    log.ranges.clear();
+    log.overflow = false;
+}
+
+}
+
 const HostImport* HostImportFor(const Context& context, std::uint64_t address, std::size_t bytes, ImportRequester requester) {
     if (context.hostImportAlignment == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return nullptr;
     ensurePinWaiter();
+    const bool changeLog = importChangeLogEnabled();
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
 #ifdef _WIN32
@@ -6084,9 +6192,26 @@ const HostImport* HostImportFor(const Context& context, std::uint64_t address, s
     if (!sweep && (!importsStale(context, state) || refreshedFromLoggedChanges(context, state))) {
         if (const auto* entry = findImport(state, address, address + bytes)) return entry;
     }
+    if (!sweep && changeLog && state.device == context.device && state.refreshedGeneration != 0) {
+        if (const auto* entry = findImport(state, address, address + bytes); entry != nullptr && !changedSinceReconcile(entry->base, entry->base + entry->bytes)) {
+            entry->lastUse = ++state.useCounter;
+            return entry;
+        }
+    }
+    static const bool negativeCache = std::getenv("APS5_NO_IMPORT_MISS_CACHE") == nullptr;
+    const auto rangeKey = (address * 0x9e3779b97f4a7c15ull) ^ bytes;
+    const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    if (!sweep && negativeCache && state.device == context.device && state.uncoveredGeneration == generation && state.uncovered.contains(rangeKey)) return nullptr;
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
     if (sweep) retireIdleImports(context, state, lease, address, address + bytes);
+    if (negativeCache && !runCovers(lease, address, address + bytes)) {
+        if (state.uncoveredGeneration != generation) {
+            state.uncovered.clear();
+            state.uncoveredGeneration = generation;
+        }
+        if (state.uncovered.size() < 65536) state.uncovered.insert(rangeKey);
+    }
     return importAccess(context, state, address, address + bytes, lease, requester);
 }
 
