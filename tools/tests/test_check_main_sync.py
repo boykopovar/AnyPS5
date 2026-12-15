@@ -599,29 +599,34 @@ class ResolveBaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, ", ".join(map(re.escape, check_main_sync.BASES))):
                 check_main_sync.resolve_base(Path("."), None)
 
-    def test_anykyty_fallback_resolves_without_main(self):
-        git, _ = self.fake_git({"refs/remotes/origin/AnyKyty"})
-        with unittest.mock.patch.object(check_main_sync, "git", git):
-            self.assertEqual(check_main_sync.resolve_base(Path("."), None), "refs/remotes/origin/AnyKyty")
-
-    def test_remote_head_symref_is_preferred(self):
+    def test_upstream_main_beats_origin_head_when_upstream_head_unset(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "repo"
             repo.mkdir()
             Repo(repo)
-            subprocess.run(["git", "-C", str(repo), "branch", "-m", "AnyKyty"], check=True)
-            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/AnyKyty", "HEAD"], check=True)
-            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
-            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/AnyKyty"], check=True)
-            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/origin/AnyKyty")
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/upstream/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/fork-default", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/fork-default"], check=True)
+            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/upstream/main")
 
-    def test_fetch_without_base_works_on_anykyty_only_remote(self):
+    def test_remote_head_symref_is_preferred_when_upstream_main_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "repo"
+            repo.mkdir()
+            Repo(repo)
+            subprocess.run(["git", "-C", str(repo), "branch", "-m", "trunk"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/trunk", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+            subprocess.run(["git", "-C", str(repo), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"], check=True)
+            self.assertEqual(check_main_sync.resolve_base(repo, None), "refs/remotes/origin/trunk")
+
+    def test_fetch_without_base_uses_remote_head(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             remote = root / "upstream"
             remote.mkdir()
             upstream_repo = Repo(remote)
-            subprocess.run(["git", "-C", str(remote), "branch", "-m", "AnyKyty"], check=True)
+            subprocess.run(["git", "-C", str(remote), "branch", "-m", "trunk"], check=True)
             clone = root / "clone"
             subprocess.run(["git", "clone", "-q", str(remote), str(clone)], check=True, capture_output=True)
             (remote / "new.txt").write_text("update\n", encoding="utf-8")
@@ -632,7 +637,7 @@ class ResolveBaseTests(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/AnyKyty", result.stdout)
+            self.assertIn("0 ahead and 1 behind refs/remotes/upstream/trunk", result.stdout)
 
 
 class GitVersionTests(unittest.TestCase):

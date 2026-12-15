@@ -10,7 +10,6 @@ import base_ref
 
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
 BASES = base_ref.CANDIDATES
-EXTRA_BASES = ("refs/remotes/upstream/AnyKyty", "refs/remotes/origin/AnyKyty", "refs/heads/AnyKyty")
 PATHSPEC_CHUNK = 200
 PATHSPEC_CHARS = 24000
 
@@ -50,27 +49,31 @@ def names(repo, *args):
     return [name for name in git(repo, *args).stdout.split("\0") if name]
 
 
-def remote_default_base(repo):
-    for head in ("refs/remotes/upstream/HEAD", "refs/remotes/origin/HEAD"):
-        sym = git(repo, "symbolic-ref", "--quiet", head, check=False)
-        if sym.returncode == 0:
-            target = getattr(sym, "stdout", "").strip()
-            if target:
-                return target
+def remote_head(repo, remote):
+    sym = git(repo, "symbolic-ref", "--quiet", f"refs/remotes/{remote}/HEAD", check=False)
+    if sym.returncode == 0:
+        target = getattr(sym, "stdout", "").strip()
+        if target:
+            return target
     return None
 
 
+def default_candidates(repo):
+    ordered = []
+    upstream_head = remote_head(repo, "upstream")
+    origin_head = remote_head(repo, "origin")
+    for candidate in (upstream_head, BASES[0], origin_head, *BASES[1:]):
+        if candidate and candidate not in ordered:
+            ordered.append(candidate)
+    return tuple(ordered)
+
+
 def resolve_base(repo, name):
-    if name:
-        candidates = (name,)
-    else:
-        head_target = remote_default_base(repo)
-        all_defaults = (*BASES, *EXTRA_BASES)
-        candidates = (head_target, *(c for c in all_defaults if c != head_target)) if head_target else all_defaults
+    candidates = (name,) if name else default_candidates(repo)
     for candidate in candidates:
         if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
-    raise RuntimeError(f"no base ref found ({name or ', '.join((*BASES, *EXTRA_BASES))}); fetch the upstream remote first")
+    raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
 
 
 def git_version(repo):
@@ -151,7 +154,7 @@ def main(argv=None):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description="report whether a branch is in step with the upstream main before you push or test")
-    parser.add_argument("--base", help="the base ref to compare against (default: remote HEAD, or main / AnyKyty)")
+    parser.add_argument("--base", help="the base ref to compare against (default: remote HEAD or upstream/main, origin/main, main)")
     parser.add_argument("--head", default="HEAD", help="the branch or commit to check (default: HEAD)")
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     parser.add_argument("--fetch", action="store_true", help="fetch the base's remote first")
@@ -172,15 +175,9 @@ def main(argv=None):
                 fetch(args.base)
             else:
                 remotes = set(lines(args.repo, "remote"))
-                target = remote_default_base(args.repo)
                 fetched = False
                 last_error = None
-                if target and target.startswith("refs/remotes/"):
-                    remote, _, _ = target.removeprefix("refs/remotes/").partition("/")
-                    if remote in remotes:
-                        fetch(target)
-                        fetched = True
-                for candidate in () if fetched else (*BASES, *EXTRA_BASES):
+                for candidate in default_candidates(args.repo):
                     if not candidate.startswith("refs/remotes/"):
                         continue
                     remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
