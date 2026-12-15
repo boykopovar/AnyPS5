@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -20,6 +21,15 @@ void Require(bool condition) {
     if (!condition) {
         std::abort();
     }
+}
+
+bool OptParamInitializeFaults(std::uintptr_t address) {
+    try {
+        sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(address));
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
+    }
+    return false;
 }
 
 alignas(16) std::uint8_t g_stackA[16384];
@@ -245,7 +255,7 @@ void TestOptParamInitializeAndBuildVersion() {
     }
 
     errno = 71;
-    Require(sceFiberOptParamInitialize(reinterpret_cast<FiberOptParam*>(0x10)) == FiberErrorInvalid);
+    Require(OptParamInitializeFaults(0x10));
     Require(errno == 71);
 
     constexpr std::size_t kOptParamSize = 0x80;

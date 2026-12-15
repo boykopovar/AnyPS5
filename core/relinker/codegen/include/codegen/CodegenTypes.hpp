@@ -3,7 +3,8 @@
 
 #include <codegen/AddressMap.hpp>
 #include <codegen/x86/Amd64OnlySubstitutionTypes.hpp>
-#include <domain/Types.hpp>
+#include <domain/AddressTypes.hpp>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 

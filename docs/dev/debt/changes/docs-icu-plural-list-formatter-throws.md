@@ -2,7 +2,7 @@
 
 ## change [ICU plural rules exports]
 
-- [ICU plural rules exports](../../../core/libs/prx/libSceIcu/PluralRules.cpp) implement the early returns of ICU 68.2 ([upluralrules.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/upluralrules.cpp): `uplrules_close` 74-78, `uplrules_openForType` 68-72). A null handle returns without action. A failing `UErrorCode` (above zero) returns early with the status untouched; warnings reach the argument checks that precede object use. A null `UErrorCode`, inaccessible guest memory and a non-null handle that `uplrules_openForType` did not return or that is already closed throw `NotImplemented_nid_no_patch`. Unverified on a console. Closes when: those are implemented and compared with the console.
+- [ICU plural rules exports](../../../core/libs/prx/libSceIcu/PluralRules.cpp) implement the early returns of ICU 68.2 ([upluralrules.cpp](https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/i18n/upluralrules.cpp): `uplrules_close` 74-78, `uplrules_openForType` 68-72). A null handle returns without action. A failing `UErrorCode` (above zero) returns early with the status untouched; warnings reach the argument checks that precede object use. A null `UErrorCode` and inaccessible guest memory fault. A non-null handle that `uplrules_openForType` did not return or that is already closed throws `NotImplemented_nid_no_patch` in `uplrules_close` and `uplrules_getKeywords` and faults in `uplrules_selectWithFormat`. Unverified on a console. Closes when: those are implemented and compared with the console.
 
 ## change [ICU list formatter exports]
 

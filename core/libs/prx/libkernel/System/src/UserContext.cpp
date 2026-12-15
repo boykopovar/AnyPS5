@@ -33,6 +33,11 @@ int APS5_VABI swapcontext_nid_postfix(UserUcontext* saved, const UserUcontext* n
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI __Ux86_64_setcontext(const UserUcontext* context) {
+    static_cast<void>(context);
+    NotImplemented_nid_no_patch(__func__);
+}
+
 }
 #else
 namespace {
@@ -70,6 +75,12 @@ constexpr int GuestEinval = 22;
 constexpr int GuestSigBlock = 1;
 constexpr int GuestSigSetmask = 3;
 constexpr std::uint64_t CarryFlag = 0x1;
+constexpr std::uint64_t ParityFlag = 0x4;
+constexpr std::uint64_t AdjustFlag = 0x10;
+constexpr std::uint64_t ZeroFlag = 0x40;
+constexpr std::uint64_t SignFlag = 0x80;
+constexpr std::uint64_t OverflowFlag = 0x800;
+constexpr std::uint64_t StatusFlags = CarryFlag | ParityFlag | AdjustFlag | ZeroFlag | SignFlag | OverflowFlag;
 constexpr std::uint32_t McontextFlagMask = 0x7;
 constexpr std::uint32_t McontextHasFpxstate = 0x4;
 constexpr std::uint64_t UserChangeableFlags = 0x254dd5;
@@ -79,6 +90,9 @@ constexpr std::uint32_t InitialMxcsr = 0x1f80;
 constexpr std::size_t FxsaveMxcsr = 24;
 constexpr std::size_t FxsaveMxcsrMask = 28;
 constexpr std::uint32_t DefaultMxcsrMask = 0xffbf;
+constexpr std::size_t UnwindRegisters = offsetof(UserUcontext, mcontext) + offsetof(UserMcontext, rdi);
+constexpr std::size_t UnwindFpstate = offsetof(UserUcontext, mcontext) + offsetof(UserMcontext, ownedfp) + sizeof(std::uint64_t);
+constexpr std::uintptr_t FxsaveAlignment = 16;
 
 int Fail(int error) {
     *__error_nid_postfix() = error;
@@ -94,6 +108,18 @@ std::uint32_t HostMxcsrMask() {
         return value != 0 ? value : DefaultMxcsrMask;
     }();
     return mask;
+}
+
+std::uint64_t CompareFlags(std::uint64_t value, std::uint64_t operand) {
+    const std::uint64_t result = value - operand;
+    std::uint64_t flags = 0;
+    if (value < operand) flags |= CarryFlag;
+    if (__builtin_parity(static_cast<unsigned>(result & 0xff)) == 0) flags |= ParityFlag;
+    if (((value ^ operand ^ result) & AdjustFlag) != 0) flags |= AdjustFlag;
+    if (result == 0) flags |= ZeroFlag;
+    if ((result >> 63) != 0) flags |= SignFlag;
+    if ((((value ^ operand) & (value ^ result)) >> 63) != 0) flags |= OverflowFlag;
+    return flags;
 }
 
 }
@@ -152,6 +178,14 @@ asm(".text\n"
     "    mov %rsp, %rdx\n"
     "    call " APS5_ASM_SYMBOL("Aps5SwapcontextFinish_nid_no_patch") "\n"
     APS5_CONTEXT_RETURN
+    APS5_ASM_FUNCTION("__Ux86_64_setcontext")
+    APS5_CONTEXT_CAPTURE
+    "    mov %rsp, %rsi\n"
+    "    call " APS5_ASM_SYMBOL("Aps5UnwindSetcontextFinish_nid_no_patch") "\n"
+    "    mov %rbp, %rsp\n"
+    "    pop %rbp\n"
+    "    lea 8(%rsp), %rsp\n"
+    "    jmp " APS5_ASM_SYMBOL("Aps5UnwindSetcontextFault_nid_no_patch") "\n"
     APS5_ASM_FUNCTION("Aps5ContextRestore_nid_no_patch")
     "    mov %rdi, %r12\n"
     "    xor %eax, %eax\n"
@@ -302,6 +336,54 @@ int APS5_VABI Aps5SwapcontextFinish_nid_no_patch(UserUcontext* saved, const User
     if (saved == nullptr || next == nullptr) return Fail(GuestEinval);
     if (const int error = Aps5GetcontextFinish_nid_no_patch(saved, frame)) return error;
     return setcontext_nid_postfix(next);
+}
+
+void APS5_VABI Aps5UnwindSetcontextFinish_nid_no_patch(const UserUcontext* context, const RegisterFrame* entry) {
+    const auto address = reinterpret_cast<std::uintptr_t>(context);
+    const int savedErrno = *__error_nid_postfix();
+    sigprocmask_nid_postfix(GuestSigSetmask, context, nullptr);
+    *__error_nid_postfix() = savedErrno;
+    UserUcontext local{};
+    auto* image = reinterpret_cast<std::uint8_t*>(&local);
+    if (!GuestCopyIn_nid_no_patch(image + UnwindRegisters, reinterpret_cast<const void*>(address + UnwindRegisters), UnwindFpstate - UnwindRegisters)) return;
+    const auto& machine = local.mcontext;
+    RegisterFrame frame{};
+    std::uint64_t flags = CompareFlags(machine.ownedfp, FpOwnedFpu);
+    if (machine.ownedfp == FpOwnedFpu) flags = CompareFlags(machine.fpformat, FpFormatXmm);
+    if (machine.ownedfp == FpOwnedFpu && machine.fpformat == FpFormatXmm) {
+        if ((address + UnwindFpstate) % FxsaveAlignment != 0) return;
+        if (!GuestCopyIn_nid_no_patch(frame.fxsave, reinterpret_cast<const void*>(address + UnwindFpstate), sizeof(frame.fxsave))) return;
+        std::uint32_t mxcsr = 0;
+        std::memcpy(&mxcsr, frame.fxsave + FxsaveMxcsr, sizeof(mxcsr));
+        if ((mxcsr & ~HostMxcsrMask()) != 0) return;
+    } else {
+        std::memcpy(frame.fxsave, entry->fxsave, sizeof(frame.fxsave));
+    }
+    frame.rax = machine.rax;
+    frame.rbx = machine.rbx;
+    frame.rcx = machine.rcx;
+    frame.rdx = machine.rdx;
+    frame.rsi = machine.rsi;
+    frame.rdi = machine.rdi;
+    frame.rbp = machine.rbp;
+    frame.rsp = machine.rsp;
+    frame.r8 = machine.r8;
+    frame.r9 = machine.r9;
+    frame.r10 = entry->rcx;
+    frame.r11 = (entry->rflags & ~StatusFlags) | ZeroFlag | ParityFlag;
+    frame.r12 = machine.r12;
+    frame.r13 = machine.r13;
+    frame.r14 = machine.r14;
+    frame.r15 = machine.r15;
+    frame.rip = machine.rip;
+    frame.rflags = (entry->rflags & ~StatusFlags) | flags;
+    const std::uint64_t returnSlot = machine.rsp - sizeof(machine.rip);
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(returnSlot), &machine.rip, sizeof(machine.rip))) return;
+    Aps5ContextRestore_nid_no_patch(&frame);
+}
+
+[[noreturn]] void APS5_VABI Aps5UnwindSetcontextFault_nid_no_patch() {
+    GuestFault_nid_no_patch("__Ux86_64_setcontext");
 }
 
 }

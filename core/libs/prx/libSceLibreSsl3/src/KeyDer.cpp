@@ -350,6 +350,8 @@
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
+#include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -357,6 +359,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -627,7 +630,7 @@ bool IsOid(std::span<const unsigned char> value, std::span<const unsigned char> 
 LibreSsl3Bignum* DecodeBn(std::span<const unsigned char> value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return nullptr;
     return reinterpret_cast<LibreSsl3Bignum*>(
-        BN_bin2bn_nid_postfix(value.data(), static_cast<int>(value.size()), nullptr));
+        LibreSslBinToBignum_nid_no_patch(value.data(), static_cast<int>(value.size()), nullptr));
 }
 
 bool EncodeBn(const LibreSsl3Bignum* value, std::vector<unsigned char>& bytes) {
@@ -657,7 +660,6 @@ LibreSsl3EvpPkey* AssignRsaToPkey(std::array<LibreSsl3Bignum*, 8>& components, b
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         return nullptr;
     }
-    pkey->method = FindNativePkeyAsn1Method_nid_no_patch(LibreSsl3PkeyRsa);
     if (!RSA_set0_key_nid_postfix(rsa, components[0], components[1], privateKey ? components[2] : nullptr)) {
         for (auto* component : components) BN_clear_free_nid_postfix(component);
         EVP_PKEY_free_nid_disambig1_nid_postfix(pkey);
@@ -892,7 +894,7 @@ LibreSsl3EvpPkey* DecodeSpki(std::span<const unsigned char>& input) {
         return key;
     }
     if (type == EcType) {
-        EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(curve);
+        EcKey* ec = LibreSslEcKeyNewByCurveName_nid_no_patch(curve);
         if (!ec) {
             PutError(ErrLibX509, X509RPublicKeyDecodeError);
             return nullptr;
@@ -978,7 +980,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
         return nullptr;
     }
 
-    EcKey* ec = EC_KEY_new_by_curve_name_nid_postfix(curve);
+    EcKey* ec = LibreSslEcKeyNewByCurveName_nid_no_patch(curve);
     if (!ec) return nullptr;
     EC_KEY_set_asn1_flag_nid_postfix(ec, EcNamedCurveFlag);
     if (!EC_KEY_generate_key_nid_postfix(ec)) {
@@ -1007,7 +1009,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
         }
-        Bignum* privBn = BN_bin2bn_nid_postfix(
+        Bignum* privBn = LibreSslBinToBignum_nid_no_patch(
             privOctet.content.data(), static_cast<int>(privOctet.content.size()), nullptr);
         if (!privBn) {
             EC_KEY_free_nid_postfix(ec);
@@ -1742,6 +1744,50 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_bio_nid_postfix(
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
     const unsigned char* input = bytes.data();
     return d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(output, &input, static_cast<std::int64_t>(bytes.size()));
+}
+
+LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3Certificate** output) {
+    std::vector<unsigned char> bytes;
+    if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
+    if (output) {
+        LibreSsl3Certificate* previous = nullptr;
+        if (!CopyGuestIn(&previous, output, sizeof(previous)))
+            throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        std::int32_t* references = nullptr;
+        if (previous) {
+            references = &reinterpret_cast<LibreSsl3X509*>(previous)->references;
+            const auto slot = reinterpret_cast<std::uintptr_t>(output);
+            const auto count = reinterpret_cast<std::uintptr_t>(references);
+            if (slot <= count ? count - slot < sizeof(LibreSsl3Certificate*) : slot - count < sizeof(std::int32_t))
+                throw std::invalid_argument("d2i_X509_bio: output slot aliases the previous certificate");
+            if (!GuestReadable_nid_no_patch(references, sizeof(std::int32_t)) ||
+                !GuestWritable_nid_no_patch(references, sizeof(std::int32_t)))
+                throw std::invalid_argument("d2i_X509_bio: unreadable output pointer");
+        }
+        if (!GuestWritable_nid_no_patch(output, sizeof(LibreSsl3Certificate*)))
+            throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+        if (previous) {
+            LibreSsl3Certificate* cleared = nullptr;
+            if (!CopyGuestOut(output, &cleared, sizeof(cleared)))
+                throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+            std::atomic_ref<std::int32_t> count(*references);
+            if (count.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
+        }
+    }
+    std::span<const unsigned char> input(bytes);
+    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
+    if (certificate && output) {
+        struct CertificateGuard {
+            LibreSsl3Certificate* value;
+            ~CertificateGuard() {
+                if (value) FreeCertificate_nid_no_patch(value);
+            }
+        } guard{certificate};
+        if (!CopyGuestOut(output, &certificate, sizeof(certificate)))
+            throw std::invalid_argument("d2i_X509_bio: unwritable output pointer");
+        guard.value = nullptr;
+    }
+    return certificate;
 }
 
 LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** output) {

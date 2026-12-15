@@ -23,4 +23,15 @@ if(BUILD_TESTING)
         set_tests_properties(guest_content_search_metadata PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceContentSearch>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>")
     endif()
+
+    add_test_executable(guest_content_search_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestContentSearchBounds.cpp)
+    target_include_directories(guest_content_search_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_content_search_bounds_tests PRIVATE libSceContentSearch libkernel_sys libSceUserService libc)
+    configure_windows_unwind(guest_content_search_bounds_tests)
+    add_test(NAME guest_content_search_bounds COMMAND guest_content_search_bounds_tests)
+    set_tests_properties(guest_content_search_bounds PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_content_search_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceContentSearch>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel_sys>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceUserService>")
+    endif()
 endif()

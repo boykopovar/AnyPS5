@@ -1,0 +1,5 @@
+# libkernel
+
+## change [sceCoredumpAttachUserFile, sceCoredumpAttachMemoryRegionAsUserFile]
+
+- [sceCoredumpAttachUserFile, sceCoredumpAttachMemoryRegionAsUserFile](../../../core/libs/prx/libkernel/System/src/Coredump.cpp) cannot write files to an active coredump. Null-name checks, the signed 32-bit length and SDK 6.50 flag validation are recovered. Measured on a PS5 (firmware 11.60) from a payload with no registered handler: a nonnull name returns 0 (flags 0, 1, 0x40000000, 0x7fffffff; lengths 0x1618, 0, -1; 4096 characters), a null one 0x81180000, an unreadable one faults. Without a registered handler both return 0; with one, nonnegative ones return the outside-handler error (not measured). An unreadable name or path calls `GuestFault_nid_no_patch`; both variants read up to 1024 bytes. Kernel path handling and capture limits remain unimplemented. PPSA21480 calls the memory variant (0x83177-0x83186) with 0, a 0x1618-byte buffer and a name, and the file variant (0x831cb, 0x831d2) with 0 and a string. It checks only negative results; the argument meanings are unknown.

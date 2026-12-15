@@ -33,7 +33,8 @@ struct CodeRange {
     std::uint32_t end;
 };
 
-static constexpr std::array<CodeRange, 4> codeShards{{{1, 0x44000}, {0x44000, 0x88000}, {0x88000, 0xCC000}, {0xCC000, 0x110000}}};
+static constexpr std::array<CodeRange, 8> codeShards{{{1, 0x22000}, {0x22000, 0x44000}, {0x44000, 0x66000}, {0x66000, 0x88000},
+                                                       {0x88000, 0xAA000}, {0xAA000, 0xCC000}, {0xCC000, 0xEE000}, {0xEE000, 0x110000}}};
 
 static constexpr bool ShardsCoverEveryCode() {
     std::uint32_t next = 1;

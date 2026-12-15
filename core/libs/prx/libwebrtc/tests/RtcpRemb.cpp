@@ -4,6 +4,7 @@
 
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -354,6 +355,21 @@ void TestInaccessibleGuestPointersThrow() {
     Require(std::memcmp(&remb, &before, sizeof(remb)) == 0 && storage.As<std::uint32_t>()[1] == 8);
 }
 
+void TestConstructorAndDestructorRejectInaccessibleObjects() {
+    const int freed = frees;
+    GuardedPages readOnly;
+    readOnly.Protect(Access::ReadOnly);
+    GuardedPages hidden;
+    hidden.Protect(Access::None);
+    errno = 71;
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp4RembC1Ev_nid_postfix(readOnly.As<WebRtcRtcpRemb>()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp4RembC1Ev_nid_postfix(hidden.As<WebRtcRtcpRemb>()); }));
+    Require(ThrowsInvalidArgument([&] { _ZN6webrtc4rtcp4RembD1Ev_nid_postfix(hidden.As<WebRtcRtcpRemb>()); }));
+    Require(errno == 71 && frees == freed);
+    _ZN6webrtc4rtcp4RembD1Ev_nid_postfix(readOnly.As<WebRtcRtcpRemb>());
+    Require(frees == freed);
+}
+
 }
 
 int main() {
@@ -373,6 +389,7 @@ int main() {
         TestCreateFullBuffer();
         TestDestructors();
         TestInaccessibleGuestPointersThrow();
+        TestConstructorAndDestructorRejectInaccessibleObjects();
         Require(allocations == frees);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

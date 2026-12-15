@@ -2,7 +2,7 @@
 
 ## change [sceUserServiceInitialize](../../../core/libs/prx/libSceUserService/Export.cpp) - returning `0x80960005`
 
-- [sceUserServiceInitialize](../../../core/libs/prx/libSceUserService/Export.cpp) - returning `0x80960005` (`USER_SERVICE_ERROR_INVALID_ARGUMENT`) for an unmapped or unreadable parameter pointer is a defensive host-safety fallback; measured on a PS5 Pro payload process (13.60): an unwritable non-null parameter faults the calling process while a null parameter is accepted with return 0, so the console stores through the pointer and this implementation's error code is the deviation; priorities are validated against [256..767] before initialization state - 0, 1, 255, 768 and -1 answer `0x80960005`, first calls with 256, 700 and 767 answer 0, and a repeated valid call answers `0x80960003` - matching the host range constants and check order.
+- [sceUserServiceInitialize](../../../core/libs/prx/libSceUserService/Export.cpp) - a parameter it cannot read calls `GuestFault_nid_no_patch`, and one it can read but not write is accepted; measured on a PS5 Pro payload process (13.60): an unwritable non-null parameter faults the calling process (how that run made it unwritable is not recorded, so a read-only parameter is unsettled) while a null parameter is accepted with return 0, as here; priorities are validated against [256..767] before initialization state - 0, 1, 255, 768 and -1 answer `0x80960005`, first calls with 256, 700 and 767 answer 0, and a repeated valid call answers `0x80960003` - matching the host range constants and check order.
 
 ## change [sceUserServiceGetEvent](../../../core/libs/prx/libSceUserService/Export.cpp) (libSceUserService) - login and logout events
 

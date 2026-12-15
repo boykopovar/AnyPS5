@@ -1,9 +1,11 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
@@ -126,6 +128,8 @@ void SignAndVerify(int nid) {
     EC_KEY_free_nid_postfix(key);
 }
 
+constexpr std::uint64_t EcdsaPassedNullParameter = (42ULL << 24) | (0xfffULL << 12) | 67;
+
 void MissingParameters() {
     const Bytes digest = Digest(32, 3);
     bool threw = false;
@@ -139,17 +143,32 @@ void MissingParameters() {
     Require(empty != nullptr);
     Require(ECDSA_do_sign_nid_postfix(digest.data(), 32, empty) == nullptr);
     EC_KEY_free_nid_postfix(empty);
+    Require(ERR_get_error_nid_postfix() == 0);
     EcKey* noPrivate = EC_KEY_new_by_curve_name_nid_postfix(415);
     Require(noPrivate != nullptr);
     Require(ECDSA_do_sign_nid_postfix(digest.data(), 32, noPrivate) == nullptr);
+    Require(ERR_get_error_nid_postfix() == EcdsaPassedNullParameter);
+    Require(ERR_get_error_nid_postfix() == 0);
     EcKey* source = EC_KEY_new_by_curve_name_nid_postfix(415);
     Require(source != nullptr);
     Require(EC_KEY_generate_key_nid_postfix(source) == 1);
     Require(EC_KEY_set_public_key_nid_postfix(noPrivate, EC_KEY_get0_public_key_nid_postfix(source)) == 1);
     Require(ECDSA_do_sign_nid_postfix(digest.data(), 32, noPrivate) == nullptr);
+    Require(ERR_get_error_nid_postfix() == EcdsaPassedNullParameter);
+    Require(ERR_get_error_nid_postfix() == 0);
     LibreSsl3EcdsaSig* signature = ECDSA_do_sign_nid_postfix(digest.data(), 32, source);
     Require(signature != nullptr);
     Require(Verify(digest, Encode(signature), noPrivate) == 1);
+    for (const int length : {-1, 32}) {
+        bool invalid = false;
+        try {
+            ECDSA_do_sign_nid_postfix(length < 0 ? digest.data() : reinterpret_cast<const unsigned char*>(std::uintptr_t{16}), length, source);
+        } catch (const std::invalid_argument&) {
+            invalid = true;
+        }
+        Require(invalid);
+    }
+    Require(ERR_get_error_nid_postfix() == 0);
     ECDSA_SIG_free_nid_postfix(signature);
     EC_KEY_free_nid_postfix(source);
     EC_KEY_free_nid_postfix(noPrivate);

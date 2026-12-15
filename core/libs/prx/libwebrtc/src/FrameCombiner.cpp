@@ -90,7 +90,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <atomic>
+#include <limits>
 #include <memory>
+#include <new>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -323,7 +327,67 @@ const std::int16_t* FrameData(const WebRtcAudioFrame* frame) {
 }
 
 constexpr std::size_t FramePointerChunk = 4096 / sizeof(WebRtcAudioFrame*);
+constexpr std::size_t PacketInfoEntryChunk = 32;
+constexpr std::size_t CsrcChunk = 4096 / sizeof(std::uint32_t);
 constexpr const char* CombinerMessage = "FrameCombiner::Combine requires a constructed FrameCombiner and an output frame";
+constexpr const char* PacketInfosMessage = "FrameCombiner::Combine requires valid RTP packet infos";
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct PacketInfosHeader {
+    WebRtcRtpPacketInfoEntry* begin;
+    WebRtcRtpPacketInfoEntry* end;
+    WebRtcRtpPacketInfoEntry* capacity;
+};
+
+constexpr std::size_t VectorOffset = offsetof(WebRtcRtpPacketInfosData, begin);
+static_assert(offsetof(WebRtcRtpPacketInfosData, end) == VectorOffset + offsetof(PacketInfosHeader, end));
+static_assert(offsetof(WebRtcRtpPacketInfosData, capacity) == VectorOffset + offsetof(PacketInfosHeader, capacity));
+
+struct StagedPacketInfo {
+    std::uint32_t ssrc = 0;
+    std::vector<std::uint32_t> csrcs;
+    std::array<std::uint8_t, sizeof(WebRtcRtpPacketInfoEntry::trivial)> trivial{};
+};
+
+struct OwnedPacketInfos {
+    WebRtcRtpPacketInfosData* data = nullptr;
+    WebRtcRtpPacketInfoEntry* entries = nullptr;
+    std::vector<std::uint32_t*> csrcs;
+
+    OwnedPacketInfos() = default;
+    OwnedPacketInfos(const OwnedPacketInfos&) = delete;
+    OwnedPacketInfos& operator=(const OwnedPacketInfos&) = delete;
+    OwnedPacketInfos(OwnedPacketInfos&&) = delete;
+    OwnedPacketInfos& operator=(OwnedPacketInfos&&) = delete;
+    ~OwnedPacketInfos() { Reset(); }
+
+    void Reset() noexcept {
+        const ErrnoGuard errnoGuard;
+        for (std::size_t i = csrcs.size(); i > 0; --i) {
+            if (csrcs[i - 1])
+                _ZdlPv_nid_postfix(csrcs[i - 1]);
+        }
+        csrcs.clear();
+        if (entries) {
+            _ZdlPv_nid_postfix(entries);
+            entries = nullptr;
+        }
+        if (data) {
+            _ZdlPv_nid_postfix(data);
+            data = nullptr;
+        }
+    }
+
+    void Release() noexcept {
+        csrcs.clear();
+        entries = nullptr;
+        data = nullptr;
+    }
+};
 
 struct MixTiming {
     std::uint32_t timestamp = 0;
@@ -349,14 +413,161 @@ void WriteFrame(WebRtcAudioFrame* frame, const WebRtcAudioFrame& host) {
 bool GuestWritableWithHostWrite(void* address, std::size_t size) {
     if (!address)
         return false;
-    const int savedErrno = errno;
+    const ErrnoGuard savedErrno;
     bool writable = false;
     {
         const GuestArena::HostWrite guard(address, size);
         writable = guard.Open() && GuestWritable_nid_no_patch(address, size);
     }
-    errno = savedErrno;
     return writable;
+}
+
+template<typename TValue>
+std::size_t CheckedVectorCount(const TValue* begin, const TValue* end, const TValue* capacity) {
+    const auto first = reinterpret_cast<std::uintptr_t>(begin);
+    const auto last = reinterpret_cast<std::uintptr_t>(end);
+    const auto limit = reinterpret_cast<std::uintptr_t>(capacity);
+    if (last < first || limit < last || (!first && limit) || first % alignof(TValue) ||
+        (last - first) % sizeof(TValue) || (limit - first) % sizeof(TValue))
+        throw std::invalid_argument(PacketInfosMessage);
+    return (last - first) / sizeof(TValue);
+}
+
+bool RangesOverlap(const void* a, std::size_t aSize, const void* b, std::size_t bSize) {
+    if (!a || !b || aSize == 0 || bSize == 0)
+        return false;
+    const auto aStart = reinterpret_cast<std::uintptr_t>(a);
+    const auto bStart = reinterpret_cast<std::uintptr_t>(b);
+    return aStart < bStart ? (bStart - aStart < aSize) : (aStart - bStart < bSize);
+}
+
+bool OverlapsAnyWriteTarget(const void* address, std::size_t bytes, const WebRtcFrameCombiner* combiner,
+                            std::size_t numberOfStreams, const WebRtcAudioFrame* output,
+                            const std::vector<StagedFrame>& frames, std::size_t channels) {
+    if (RangesOverlap(address, bytes, output, sizeof(*output)) ||
+        (numberOfStreams > 1 && RangesOverlap(address, bytes, combiner, sizeof(*combiner))))
+        return true;
+    for (const StagedFrame& staged : frames) {
+        if (RemixedChannels(staged.host.get(), channels) != staged.host->numChannels &&
+            RangesOverlap(address, bytes, staged.guest, sizeof(WebRtcAudioFrame)))
+            return true;
+    }
+    return false;
+}
+
+PacketInfosHeader ReadPacketInfosHeader(const void* pointer) {
+    if (!pointer || reinterpret_cast<std::uintptr_t>(pointer) % alignof(WebRtcRtpPacketInfosData) != 0)
+        throw std::invalid_argument(PacketInfosMessage);
+    PacketInfosHeader header{};
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    if (address > std::numeric_limits<std::uintptr_t>::max() - sizeof(WebRtcRtpPacketInfosData) ||
+        !GuestPtr<PacketInfosHeader>(reinterpret_cast<const void*>(address + VectorOffset)).CopyIn(header))
+        throw std::invalid_argument(PacketInfosMessage);
+    return header;
+}
+
+void ReadCsrcs(const std::uint32_t* begin, std::size_t count, std::vector<std::uint32_t>& destination) {
+    if (count == 0)
+        return;
+    std::array<std::uint32_t, CsrcChunk> chunk{};
+    for (std::size_t base = 0; base < count; base += chunk.size()) {
+        const std::size_t batch = std::min(chunk.size(), count - base);
+        const auto address = reinterpret_cast<std::uintptr_t>(begin) + base * sizeof(std::uint32_t);
+        if (!GuestPtr<std::uint32_t>(reinterpret_cast<const void*>(address)).CopyIn(chunk.data(), batch))
+            throw std::invalid_argument(PacketInfosMessage);
+        destination.insert(destination.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(batch));
+    }
+}
+
+void ReadPacketInfosEntries(const PacketInfosHeader& header, std::vector<StagedPacketInfo>* destination) {
+    const std::size_t count = CheckedVectorCount(header.begin, header.end, header.capacity);
+    if (count == 0)
+        return;
+    std::array<WebRtcRtpPacketInfoEntry, PacketInfoEntryChunk> chunk{};
+    for (std::size_t base = 0; base < count; base += chunk.size()) {
+        const std::size_t batch = std::min(chunk.size(), count - base);
+        const auto address = reinterpret_cast<std::uintptr_t>(header.begin) + base * sizeof(WebRtcRtpPacketInfoEntry);
+        if (!GuestPtr<WebRtcRtpPacketInfoEntry>(reinterpret_cast<const void*>(address)).CopyIn(chunk.data(), batch))
+            throw std::invalid_argument(PacketInfosMessage);
+        for (std::size_t i = 0; i < batch; ++i) {
+            const WebRtcRtpPacketInfoEntry& entry = chunk[i];
+            const std::size_t csrcCount = CheckedVectorCount(entry.csrcsBegin, entry.csrcsEnd, entry.csrcsCapacity);
+            if (!destination)
+                continue;
+            StagedPacketInfo staged;
+            staged.ssrc = entry.ssrc;
+            std::memcpy(staged.trivial.data(), entry.trivial, sizeof(entry.trivial));
+            ReadCsrcs(entry.csrcsBegin, csrcCount, staged.csrcs);
+            destination->push_back(std::move(staged));
+        }
+    }
+}
+
+std::vector<StagedPacketInfo> StagePacketInfos(const std::vector<StagedFrame>& frames) {
+    std::vector<StagedPacketInfo> staged;
+    for (const StagedFrame& frame : frames) {
+        if (!frame.host->packetInfos)
+            continue;
+        const PacketInfosHeader header = ReadPacketInfosHeader(frame.host->packetInfos);
+        ReadPacketInfosEntries(header, &staged);
+    }
+    return staged;
+}
+
+void ValidateOldPacketInfos(WebRtcRtpPacketInfosData* oldPacketInfos, const WebRtcFrameCombiner* combiner,
+                            std::size_t numberOfStreams, const WebRtcAudioFrame* output,
+                            const std::vector<StagedFrame>& frames, std::size_t channels) {
+    if (!oldPacketInfos)
+        return;
+    const PacketInfosHeader header = ReadPacketInfosHeader(oldPacketInfos);
+    if (OverlapsAnyWriteTarget(oldPacketInfos, sizeof(*oldPacketInfos), combiner, numberOfStreams, output, frames, channels))
+        throw std::invalid_argument(PacketInfosMessage);
+    if (!GuestWritableWithHostWrite(oldPacketInfos, sizeof(*oldPacketInfos)))
+        throw std::invalid_argument(PacketInfosMessage);
+    const auto references = oldPacketInfos->refCount.load(std::memory_order_relaxed);
+    if (references <= 0)
+        throw std::invalid_argument(PacketInfosMessage);
+    const std::size_t count = CheckedVectorCount(header.begin, header.end, header.capacity);
+    if (count != 0 &&
+        OverlapsAnyWriteTarget(header.begin, count * sizeof(WebRtcRtpPacketInfoEntry), combiner, numberOfStreams, output, frames, channels))
+        throw std::invalid_argument(PacketInfosMessage);
+    ReadPacketInfosEntries(header, nullptr);
+}
+
+void BuildPacketInfos(const std::vector<StagedPacketInfo>& staged, OwnedPacketInfos& owned) {
+    if (staged.empty())
+        return;
+    const ErrnoGuard errnoGuard;
+    const std::size_t count = staged.size();
+    if (count > std::numeric_limits<std::size_t>::max() / sizeof(WebRtcRtpPacketInfoEntry))
+        throw std::bad_alloc();
+    owned.data = static_cast<WebRtcRtpPacketInfosData*>(_Znwm_nid_postfix(sizeof(WebRtcRtpPacketInfosData)));
+    owned.entries = static_cast<WebRtcRtpPacketInfoEntry*>(_Znwm_nid_postfix(count * sizeof(WebRtcRtpPacketInfoEntry)));
+    owned.csrcs.resize(count, nullptr);
+    for (std::size_t i = 0; i < count; ++i) {
+        const StagedPacketInfo& source = staged[i];
+        std::uint32_t* csrcBuffer = nullptr;
+        if (!source.csrcs.empty()) {
+            if (source.csrcs.size() > std::numeric_limits<std::size_t>::max() / sizeof(std::uint32_t))
+                throw std::bad_alloc();
+            csrcBuffer = static_cast<std::uint32_t*>(_Znwm_nid_postfix(source.csrcs.size() * sizeof(std::uint32_t)));
+            owned.csrcs[i] = csrcBuffer;
+            if (!GuestPtr<std::uint32_t>(csrcBuffer).CopyOut(source.csrcs.data(), source.csrcs.size()))
+                throw std::invalid_argument(PacketInfosMessage);
+        }
+        WebRtcRtpPacketInfoEntry entry{};
+        entry.ssrc = source.ssrc;
+        entry.csrcsBegin = csrcBuffer;
+        entry.csrcsEnd = csrcBuffer ? csrcBuffer + source.csrcs.size() : nullptr;
+        entry.csrcsCapacity = entry.csrcsEnd;
+        std::memcpy(entry.trivial, source.trivial.data(), sizeof(entry.trivial));
+        if (!GuestPtr<WebRtcRtpPacketInfoEntry>(owned.entries + i).CopyOut(entry))
+            throw std::invalid_argument(PacketInfosMessage);
+    }
+    const GuestArena::HostWrite write(owned.data, sizeof(*owned.data));
+    if (!write.Open() || !GuestWritable_nid_no_patch(owned.data, sizeof(*owned.data)))
+        throw std::invalid_argument(PacketInfosMessage);
+    new (owned.data) WebRtcRtpPacketInfosData{1, owned.entries, owned.entries + count, owned.entries + count};
 }
 
 std::vector<StagedFrame> ReadFrames(WebRtcAudioFrameList mixList, const WebRtcAudioFrame* output) {
@@ -383,7 +594,7 @@ std::vector<StagedFrame> ReadFrames(WebRtcAudioFrameList mixList, const WebRtcAu
 }
 
 MixTiming Validate(const WebRtcFrameCombiner& combiner, const std::vector<StagedFrame>& frames, std::size_t channels, int sampleRate,
-                   std::size_t numberOfStreams, const WebRtcAudioFrame& hostOutput) {
+                   std::size_t numberOfStreams) {
     if (!combiner.dataDumper)
         throw std::invalid_argument(CombinerMessage);
     if (sampleRate < 0)
@@ -395,8 +606,6 @@ MixTiming Validate(const WebRtcFrameCombiner& combiner, const std::vector<Staged
     MixTiming timing;
     for (std::size_t i = 0; i < frames.size(); ++i) {
         const WebRtcAudioFrame& frame = *frames[i].host;
-        if (frame.packetInfos || hostOutput.packetInfos)
-            throw std::invalid_argument("FrameCombiner::Combine: merging RtpPacketInfos is not implemented");
         const std::size_t remixed = RemixedChannels(&frame, channels);
         if (remixed < frame.numChannels && !frame.muted && frame.samplesPerChannel > MaxDataSamples / frame.numChannels)
             throw std::invalid_argument("FrameCombiner::Combine: a frame to downmix holds more samples than an AudioFrame");
@@ -478,9 +687,15 @@ void APS5_VABI _ZN6webrtc13FrameCombiner7CombineEN3rtc9ArrayViewIKPNS_10AudioFra
         !GuestWritableWithHostWrite(output, sizeof(*output)))
         throw std::invalid_argument(CombinerMessage);
     const std::vector<StagedFrame> frames = ReadFrames(mixList, output);
-    const MixTiming timing = Validate(*hostCombiner, frames, numberOfChannels, sampleRate, numberOfStreams, *hostOutput);
+    const MixTiming timing = Validate(*hostCombiner, frames, numberOfChannels, sampleRate, numberOfStreams);
     if (numberOfStreams > 1 && !GuestWritableWithHostWrite(combiner, sizeof(*combiner)))
         throw std::invalid_argument(CombinerMessage);
+    std::vector<StagedPacketInfo> stagedPacketInfos;
+    auto* const oldPacketInfos = static_cast<WebRtcRtpPacketInfosData*>(hostOutput->packetInfos);
+    if (!frames.empty()) {
+        stagedPacketInfos = StagePacketInfos(frames);
+        ValidateOldPacketInfos(oldPacketInfos, combiner, numberOfStreams, output, frames, numberOfChannels);
+    }
     const std::size_t samplesPerChannel = static_cast<std::size_t>(sampleRate) / BuffersPerSecond;
     _ZN6webrtc10AudioFrame11UpdateFrameEjPKsmiNS0_10SpeechTypeENS0_11VADActivityEm_nid_postfix(
         hostOutput.get(), 0, nullptr, samplesPerChannel, sampleRate, WebRtcAudioFrameSpeechUndefined, WebRtcAudioFrameVadUnknown, numberOfChannels);
@@ -509,35 +724,49 @@ void APS5_VABI _ZN6webrtc13FrameCombiner7CombineEN3rtc9ArrayViewIKPNS_10AudioFra
             if (total != 0)
                 std::memcpy(destination.data, source, total * sizeof(std::int16_t));
         }
-        for (const StagedFrame* staged : remixedFrames)
-            WriteFrame(staged->guest, *staged->host);
-        WriteFrame(output, *hostOutput);
-        return;
-    }
-    const std::size_t mixSamples = std::min(samplesPerChannel, MaxChannelSize);
-    float* mixing = hostCombiner->mixingBuffer;
-    std::fill(mixing, mixing + mixSamples * numberOfChannels, 0.0f);
-    for (const StagedFrame& staged : frames) {
-        const std::int16_t* frameData = FrameData(staged.host.get());
-        for (std::size_t j = 0; j < numberOfChannels; ++j) {
-            float* channel = mixing + j * mixSamples;
-            for (std::size_t k = 0; k < mixSamples; ++k)
-                channel[k] += frameData[numberOfChannels * k + j];
+    } else {
+        const std::size_t mixSamples = std::min(samplesPerChannel, MaxChannelSize);
+        float* mixing = hostCombiner->mixingBuffer;
+        std::fill(mixing, mixing + mixSamples * numberOfChannels, 0.0f);
+        for (const StagedFrame& staged : frames) {
+            const std::int16_t* frameData = FrameData(staged.host.get());
+            for (std::size_t j = 0; j < numberOfChannels; ++j) {
+                float* channel = mixing + j * mixSamples;
+                for (std::size_t k = 0; k < mixSamples; ++k)
+                    channel[k] += frameData[numberOfChannels * k + j];
+            }
+        }
+        if (hostCombiner->useLimiter)
+            ProcessLimiter(hostCombiner->limiter, mixing, mixSamples, numberOfChannels);
+        const WebRtcMutableInterleavedView16 destination = MutableData(hostOutput.get(), mixSamples, numberOfChannels);
+        for (std::size_t i = 0; i < numberOfChannels; ++i) {
+            const float* channel = mixing + i * mixSamples;
+            for (std::size_t j = 0; j < mixSamples; ++j)
+                destination.data[numberOfChannels * j + i] = FloatS16ToS16(channel[j]);
         }
     }
-    if (hostCombiner->useLimiter)
-        ProcessLimiter(hostCombiner->limiter, mixing, mixSamples, numberOfChannels);
-    const WebRtcMutableInterleavedView16 destination = MutableData(hostOutput.get(), mixSamples, numberOfChannels);
-    for (std::size_t i = 0; i < numberOfChannels; ++i) {
-        const float* channel = mixing + i * mixSamples;
-        for (std::size_t j = 0; j < mixSamples; ++j)
-            destination.data[numberOfChannels * j + i] = FloatS16ToS16(channel[j]);
+    OwnedPacketInfos newPacketInfos;
+    if (!stagedPacketInfos.empty()) {
+        BuildPacketInfos(stagedPacketInfos, newPacketInfos);
+        hostOutput->packetInfos = newPacketInfos.data;
+    } else if (!frames.empty()) {
+        hostOutput->packetInfos = nullptr;
+    }
+    ErrnoGuard commitErrno;
+    std::optional<GuestArena::HostWrite> oldPacketInfosGuard;
+    if (!frames.empty() && oldPacketInfos) {
+        oldPacketInfosGuard.emplace(oldPacketInfos, sizeof(*oldPacketInfos));
+        if (!oldPacketInfosGuard->Open() || !GuestWritable_nid_no_patch(oldPacketInfos, sizeof(*oldPacketInfos)))
+            throw std::invalid_argument(PacketInfosMessage);
     }
     for (const StagedFrame* staged : remixedFrames)
         WriteFrame(staged->guest, *staged->host);
-    if (!GuestPtr<WebRtcFrameCombiner>(combiner).CopyOut(*hostCombiner))
+    if (numberOfStreams > 1 && !GuestPtr<WebRtcFrameCombiner>(combiner).CopyOut(*hostCombiner))
         throw std::invalid_argument(CombinerMessage);
     WriteFrame(output, *hostOutput);
+    newPacketInfos.Release();
+    if (!frames.empty() && oldPacketInfos)
+        ReleaseRtpPacketInfos(oldPacketInfos);
 }
 
 }
