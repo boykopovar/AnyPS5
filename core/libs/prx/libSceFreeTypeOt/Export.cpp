@@ -126,6 +126,11 @@ int APS5_VABI sceFreeTypeOtGlyphTransform_nid_no_patch(FreeType::GuestGlyphRec* 
 }
 APS5_EXPORT("AVEEb57HhUw", sceFreeTypeOtGlyphTransform_nid_no_patch);
 
+void APS5_VABI sceFreeTypeOtLibraryVersion_nid_no_patch(FreeType::GuestLibrary* library, std::int32_t* major, std::int32_t* minor, std::int32_t* patch) {
+    FreeTypeLibraryVersion_nid_no_patch(library, major, minor, patch, 2, 4, 11);
+}
+APS5_EXPORT("5qqbXOGlHw4", sceFreeTypeOtLibraryVersion_nid_no_patch);
+
 int APS5_VABI sceFreeTypeOtLibrarySetLcdFilter_nid_no_patch() {
     return 7;
 }
