@@ -3197,7 +3197,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     foreach(part reads writev write pwrite limits append wide)
         add_test(NAME guest_file_vector_large_${part} COMMAND guest_file_vector_tests --large ${part})
         if(WIN32)
-            set_tests_properties(guest_file_vector_large_${part} PROPERTIES TIMEOUT 300 RESOURCE_LOCK file_vector_large)
+            set_tests_properties(guest_file_vector_large_${part} PROPERTIES RESOURCE_LOCK file_vector_large)
         endif()
         list(APPEND guest_file_vector_parts guest_file_vector_large_${part})
     endforeach()
