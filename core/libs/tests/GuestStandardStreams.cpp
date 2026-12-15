@@ -20,11 +20,15 @@
 #include <atomic>
 #include <thread>
 #include <stdexcept>
+#include <algorithm>
+#include <string>
 #ifdef _WIN32
 #include <fcntl.h>
+#include <process.h>
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 extern "C" {
@@ -969,11 +973,57 @@ static void CheckStandardStreamDeleteSharing() {
 }
 #endif
 
+static void RunGuestAssertChild(const char* probe, const char* variant) {
+    if (std::freopen(probe, "w", stderr) == nullptr) std::exit(2);
+    if (std::string_view(variant) == "unreadable") {
+        _Assert_nid_postfix(reinterpret_cast<const char*>(0x10), nullptr);
+    }
+    _Assert_nid_postfix("message", "location");
+}
+
+static int SpawnSelf(const char* executable, const char* mode, const char* probe, const char* variant) {
+    std::string program(executable), flag(mode), path(probe), selection(variant);
+    char* arguments[] = {program.data(), flag.data(), path.data(), selection.data(), nullptr};
+#ifdef _WIN32
+    return static_cast<int>(_spawnv(_P_WAIT, executable, arguments));
+#else
+    const pid_t child = ::fork();
+    Require(child >= 0);
+    if (child == 0) {
+        ::execv(executable, arguments);
+        ::_exit(127);
+    }
+    int status = 0;
+    Require(::waitpid(child, &status, 0) == child);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+#endif
+}
+
+static void CheckGuestAssert(const char* executable) {
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::filesystem::path probe = std::filesystem::temp_directory_path() /
+        ("anyps5-guest-assert-" + std::to_string(stamp) + ".txt");
+    const std::string path = probe.string();
+    auto content = [&probe] {
+        std::ifstream stream(probe, std::ios::binary);
+        std::string text{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
+        text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+        return text;
+    };
+    Require(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "readable") != 0);
+    Require(content().starts_with("[libc] guest assertion failed: message (location)\n"));
+    Require(SpawnSelf(executable, "--guest-assert-child", path.c_str(), "unreadable") != 0);
+    Require(content().starts_with("[libc] guest assertion failed: ? (?)\n"));
+    Require(std::filesystem::remove(probe));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--update-stdout") return CheckUpdateStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--closed-stdout") return CheckClosedStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--exclusive-stdout") return CheckExclusiveStandardOutput();
     if (argc > 1 && std::string_view(argv[1]) == "--reopen-closed-stdout") return CheckReopenedClosedStandardOutput();
+    if (argc == 4 && std::string_view(argv[1]) == "--guest-assert-child") RunGuestAssertChild(argv[2], argv[3]);
+    CheckGuestAssert(argv[0]);
     CheckClosedStreamWrites();
     CheckClosedStreamReopen();
     CheckSetvbufInvalidMode();
