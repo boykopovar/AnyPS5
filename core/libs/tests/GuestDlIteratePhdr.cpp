@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -17,16 +18,17 @@ int RecordInvocation(dl_phdr_info*, std::size_t, void* data) {
     return 42;
 }
 
-void CheckNullCallbackThrowsInvalidArgument() {
+void CheckNullCallbackFaults() {
     bool caught = false;
     try {
         dl_iterate_phdr_nid_postfix(nullptr, nullptr);
-    } catch (const std::invalid_argument&) {
-        caught = true;
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        caught = std::strncmp(message, "dl_iterate_phdr_nid_postfix", 27) == 0 && std::strstr(message, "faults on") != nullptr;
     } catch (const std::exception&) {
-        Require(false, "expected std::invalid_argument on null callback, caught another std::exception");
+        Require(false, "expected console-fault std::runtime_error on null callback, caught another std::exception");
     }
-    Require(caught, "expected std::invalid_argument on null callback");
+    Require(caught, "expected console-fault std::runtime_error on null callback");
 }
 
 void CheckNonNullCallbackDispatches() {
@@ -48,7 +50,7 @@ void CheckNonNullCallbackDispatches() {
 }
 
 int main() {
-    CheckNullCallbackThrowsInvalidArgument();
+    CheckNullCallbackFaults();
     CheckNonNullCallbackDispatches();
     return 0;
 }

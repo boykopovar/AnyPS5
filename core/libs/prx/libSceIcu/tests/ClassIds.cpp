@@ -30,6 +30,11 @@ int main() {
         Expect(_ZNK6icu_6810Normalizer17getDynamicClassIDEv_nid_postfix(self) == normalizer,
                "Normalizer::getDynamicClassID returns the static class ID");
     }
+    void* canonicalIterator = _ZN6icu_6817CanonicalIterator16getStaticClassIDEv_nid_postfix();
+    Expect(canonicalIterator != nullptr, "CanonicalIterator::getStaticClassID is not null");
+    Expect(canonicalIterator != normalizer && canonicalIterator != breakIterator, "CanonicalIterator has its own class ID");
+    Expect(_ZN6icu_6817CanonicalIterator16getStaticClassIDEv_nid_postfix() == canonicalIterator,
+           "CanonicalIterator::getStaticClassID is stable");
     std::puts("class id tests passed");
     return 0;
 }

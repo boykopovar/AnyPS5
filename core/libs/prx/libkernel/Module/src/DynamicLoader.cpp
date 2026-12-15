@@ -32,6 +32,7 @@
 #else
 #include <link.h>
 #ifdef __linux__
+#include <climits>
 #include <unistd.h>
 #endif
 #endif
@@ -243,6 +244,22 @@ char* APS5_VABI dlerror_nid_postfix() {
     return LoaderError().data();
 }
 #ifdef __linux__
+static std::vector<std::string> LinuxDeferredDependencies(const std::uint64_t* table) {
+    constexpr std::uint32_t dependenciesMagic = 0x44504541;
+    constexpr std::uint32_t maximumDependencies = 4096;
+    std::vector<std::string> names;
+    const auto* cursor = reinterpret_cast<const char*>(table + 8 + table[4] + table[5]);
+    std::uint32_t header[2];
+    std::memcpy(header, cursor, sizeof(header));
+    if (header[0] != dependenciesMagic || header[1] == 0 || header[1] > maximumDependencies) return names;
+    cursor += sizeof(header);
+    for (std::uint32_t index = 0; index < header[1]; ++index) {
+        names.emplace_back(cursor);
+        cursor += names.back().size() + 1;
+    }
+    return names;
+}
+
 static void InitializeLinuxGuestModule(void* native) {
     auto* table = static_cast<std::uint64_t*>(::dlsym(native, "__aps5_guest_lifecycle_nid_no_patch"));
     if (!table) return;
@@ -256,8 +273,43 @@ static void InitializeLinuxGuestModule(void* native) {
     if (table[0] != 0x415053354c494658ull) throw std::runtime_error("dlopen: unsupported guest lifecycle metadata");
     using Entry = int (APS5_VABI *)(std::size_t, const void*, void*);
     using Initializer = void (APS5_VABI *)(int, char**, char**);
+    struct ResolvingStorage {};
+    auto& resolving = HostThreadLocal<std::vector<const std::uint64_t*>, ResolvingStorage>();
+    if (std::find(resolving.begin(), resolving.end(), table) != resolving.end()) return;
     static std::mutex initializedLock;
     static std::condition_variable initializedChanged;
+    {
+        std::lock_guard started(initializedLock);
+        if (table[6] == 2) return;
+    }
+    if (const auto names = LinuxDeferredDependencies(table); !names.empty()) {
+        char origin[PATH_MAX] = {};
+        if (::dlinfo(native, RTLD_DI_ORIGIN, origin) != 0) throw std::runtime_error("dlopen: cannot find the directory of a deferred guest module");
+        auto* pendingArgs = const_cast<PendingModuleArgs*>(static_cast<const PendingModuleArgs*>(__aps5_get_pending_module_args_nid_no_patch()));
+        const auto initiating = *pendingArgs;
+        resolving.push_back(table);
+        try {
+            for (const auto& name : names) {
+                const auto path = std::string(origin) + "/" + name;
+                void* dependency = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+                if (!dependency) throw std::runtime_error("dlopen: deferred dependency " + path + " of " + requested->l_name + " is not mapped");
+                try {
+                    InitializeLinuxGuestModule(dependency);
+                } catch (...) {
+                    ::dlclose(dependency);
+                    throw;
+                }
+                ::dlclose(dependency);
+                *pendingArgs = initiating;
+            }
+        } catch (...) {
+            *pendingArgs = initiating;
+            resolving.pop_back();
+            throw;
+        }
+        resolving.pop_back();
+        __aps5_set_module_init_result_nid_no_patch(0);
+    }
     const auto thread = static_cast<std::uint64_t>(::gettid());
     std::unique_lock lock(initializedLock);
     while (table[6] == 1) {

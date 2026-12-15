@@ -18,7 +18,9 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libc/include/GuestStacks.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
@@ -27,6 +29,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <unordered_set>
@@ -54,6 +57,7 @@
 #endif
 
 #ifdef __linux__
+#include <linux/futex.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 static std::atomic<std::thread::id> initialThreadId {std::this_thread::get_id()};
@@ -74,6 +78,7 @@ static constexpr std::size_t GUEST_THREAD_NAME_CAPACITY = 32;
 static constexpr int GUEST_EINVAL = 22;
 
 static constexpr std::size_t HOST_STACK_MARGIN = 1u << 20;
+static constexpr std::size_t MIN_STACK_SIZE = 16384;
 static constexpr int DETACH_DETACHED = 1;
 static constexpr std::size_t THREAD_NAME_CAPACITY = 32;
 static constexpr std::uint16_t GUEST_THREAD_FPU_CONTROL = 0x037f;
@@ -155,6 +160,7 @@ static std::atomic<std::uintptr_t> guestMainStackHigh{0};
 
 #if defined(__linux__)
 static constexpr std::size_t GUEST_STACK_GUARD = PS5_PAGE_SIZE;
+static constexpr std::size_t GUEST_STACK_TOP_MARGIN = 0x10000;
 
 struct RetiredStack {
     void* address;
@@ -275,16 +281,17 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
     GuestArena::GuestArenaRange_nid_postfix(&arenaBase, &arenaBytes);
     const std::uintptr_t top = GuestArena::GuestAddressOffset + GUEST_MAIN_STACK_TOP;
     const std::size_t bytes = GuestMainStackBytes() + GUEST_STACK_GUARD;
-    if (top - bytes < arenaBase || top > arenaBase + arenaBytes)
+    const std::size_t mappedBytes = bytes + GUEST_STACK_TOP_MARGIN;
+    if (top - bytes < arenaBase || top > arenaBase + arenaBytes || arenaBase + arenaBytes - top < GUEST_STACK_TOP_MARGIN)
         throw std::runtime_error("EnterGuestMainStack: the guest arena does not cover the console's main stack range");
     void* mapping = reinterpret_cast<void*>(top - bytes);
-    const int mapped = DoMapAnon(&mapping, bytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
+    const int mapped = DoMapAnon(&mapping, mappedBytes, 3, GUEST_MAP_FIXED, PS5_PAGE_SIZE, true);
     if (mapped == SCE_KERNEL_ERROR_ENOMEM) {
         char message[160];
-        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top));
+        std::snprintf(message, sizeof(message), "EnterGuestMainStack: the guest main stack [%#zx, %#zx) overlaps a guest mapping", static_cast<std::size_t>(top - bytes), static_cast<std::size_t>(top + GUEST_STACK_TOP_MARGIN));
         throw std::runtime_error(message);
     }
-    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) + bytes != top)
+    if (mapped != 0 || reinterpret_cast<std::uintptr_t>(mapping) != top - bytes)
         throw std::runtime_error("EnterGuestMainStack: cannot map the guest main stack");
     if (DoMprotect(mapping, GUEST_STACK_GUARD, 0) != 0) throw std::runtime_error("EnterGuestMainStack: cannot protect the guest main stack guard");
     guestMainStackHigh.store(top, std::memory_order_release);
@@ -299,7 +306,7 @@ extern "C" [[noreturn]] void APS5_VABI EnterGuestMainStack_nid_no_patch(void* ar
 }
 
 static void AllocateGuestStack(PthreadPrivate* thread, std::size_t usableBytes) {
-    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD;
+    const std::size_t bytes = (usableBytes + PS5_PAGE_SIZE - 1) / PS5_PAGE_SIZE * PS5_PAGE_SIZE + GUEST_STACK_GUARD + GUEST_STACK_TOP_MARGIN;
     FinishedStack spare{};
     if (TakeSpareStack(bytes, &spare)) {
         if (DoMprotect(spare.address, spare.bytes, 3) == 0 && DoMprotect(spare.address, GUEST_STACK_GUARD, 0) == 0) {
@@ -561,22 +568,26 @@ bool GuestThreadStack(std::uintptr_t address, std::uintptr_t* start, std::uintpt
     return false;
 }
 
-bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
+std::vector<std::pair<std::uintptr_t, std::uintptr_t>> GuestThreadStackHostRanges(std::uintptr_t start, std::uintptr_t end) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges;
 #if defined(__linux__)
     std::lock_guard lock(guestStackMappingsLock);
     auto it = guestStackMappings.upper_bound(start);
     if (it != guestStackMappings.begin()) --it;
     for (; it != guestStackMappings.end() && it->first < end; ++it) {
-        const auto mappingStart = it->first;
         const auto& stack = it->second;
-        if (start < stack.stackStart && end > mappingStart) return true;
-        if (start < stack.mappingEnd && end > stack.stackEnd) return true;
+        for (const auto& [low, high] : {std::pair{it->first, stack.stackStart}, std::pair{stack.stackEnd, stack.mappingEnd}})
+            if (start < high && end > low) ranges.emplace_back(std::max(start, low), std::min(end, high));
     }
 #else
     (void)start;
     (void)end;
 #endif
-    return false;
+    return ranges;
+}
+
+bool GuestThreadStackHostRangeOverlaps(std::uintptr_t start, std::uintptr_t end) {
+    return !GuestThreadStackHostRanges(start, end).empty();
 }
 
 struct CpuClockRegistry {
@@ -596,7 +607,7 @@ static CpuClockRegistry& CpuClocks() {
 static bool GuestThreadEnded(const PthreadPrivate* thread) {
     if (thread->_finished.load(std::memory_order_acquire)) return true;
 #ifdef _WIN32
-    return thread->hostAdopted && WaitForSingleObject(static_cast<HANDLE>(thread->nativeHandle), 0) == WAIT_OBJECT_0;
+    return thread->started.load(std::memory_order_acquire) && thread->hostAdopted && WaitForSingleObject(static_cast<HANDLE>(thread->nativeHandle), 0) == WAIT_OBJECT_0;
 #else
     return false;
 #endif
@@ -837,23 +848,79 @@ bool GuestThreadIsLive(const PthreadPrivate* thread) {
     return LockLiveGuestThread(thread).owns_lock();
 }
 
+static void WaitParkWord(std::atomic<std::uint32_t>& word, std::uint32_t observed) {
+#ifdef __linux__
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAIT_PRIVATE, observed, nullptr, nullptr, 0);
+#else
+    word.wait(observed, std::memory_order_acquire);
+#endif
+}
+
+static void WakeParkWord(std::atomic<std::uint32_t>& word) {
+#ifdef __linux__
+    ::syscall(SYS_futex, reinterpret_cast<std::uint32_t*>(&word), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+#else
+    word.notify_all();
+#endif
+}
+
+static std::atomic<PthreadPrivate*> suspendAllHolder{nullptr};
+
+bool HoldsSuspendAllSlot(const PthreadPrivate* thread) {
+    return thread != nullptr && suspendAllHolder.load(std::memory_order_seq_cst) == thread;
+}
+
+static void AcquireSuspendAllSlot(PthreadPrivate* self) {
+    constexpr std::uint64_t PollNanos = 1000000;
+    for (PthreadPrivate* expected = nullptr; !suspendAllHolder.compare_exchange_strong(expected, self, std::memory_order_seq_cst); expected = nullptr) {
+        TimedWait::SleepNanos(PollNanos);
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+}
+
+struct SuspendAllSlot {
+    explicit SuspendAllSlot(PthreadPrivate* self) { AcquireSuspendAllSlot(self); }
+    ~SuspendAllSlot() { suspendAllHolder.store(nullptr, std::memory_order_seq_cst); }
+    SuspendAllSlot(const SuspendAllSlot&) = delete;
+    SuspendAllSlot& operator=(const SuspendAllSlot&) = delete;
+};
+
+static void ReleaseParkedThread(PthreadPrivate* thread) {
+    thread->suspended.store(false, std::memory_order_seq_cst);
+    thread->parkEpoch.fetch_add(1, std::memory_order_acq_rel);
+    WakeParkWord(thread->parkEpoch);
+    ReleaseGuestThreadPark(thread);
+}
+
+extern "C" void ParkCurrentGuestThread_nid_no_patch() {
+    PthreadPrivate* self = CurrentGuestState().current;
+    if (self == nullptr || HoldsSuspendAllSlot(self)) return;
+    for (;;) {
+        const std::uint32_t epoch = self->parkEpoch.load(std::memory_order_acquire);
+        if (!self->suspended.load(std::memory_order_seq_cst)) break;
+        self->parked.store(1, std::memory_order_release);
+        WakeParkWord(self->parked);
+        WaitParkWord(self->parkEpoch, epoch);
+        self->parked.store(0, std::memory_order_seq_cst);
+    }
+}
+
 extern "C" int ResumeGuestThread_nid_no_patch(PthreadPrivate* thread) {
     constexpr int GuestEsrch = 3;
     const auto live = LockLiveGuestThread(thread);
     if (!live.owns_lock()) return GuestEsrch;
-    thread->suspended.store(false, std::memory_order_release);
-    thread->suspended.notify_all();
+    ReleaseParkedThread(thread);
     return 0;
 }
 
 extern "C" void ResumeAllGuestThreads_nid_no_patch() {
-    const auto* self = CurrentGuestState().current;
+    PthreadPrivate* self = scePthreadSelf();
+    const SuspendAllSlot slot(self);
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
     for (const auto& [id, thread] : registry.threads) {
         if (thread == self) continue;
-        thread->suspended.store(false, std::memory_order_release);
-        thread->suspended.notify_all();
+        ReleaseParkedThread(thread);
     }
 }
 
@@ -887,6 +954,7 @@ bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int prio
         if (thread->tid != tid || GuestThreadEnded(thread)) continue;
         thread->schedPolicy.store(policy, std::memory_order_relaxed);
         thread->priority.store(priority, std::memory_order_relaxed);
+        ApplyHostThreadPriority(thread, priority);
         return true;
     }
     return false;
@@ -1089,6 +1157,91 @@ static void finishThread(PthreadPrivate* self, void* retval) {
 #endif
 }
 
+#ifdef _WIN32
+static void ReleaseThread(PthreadPrivate* thread);
+
+static void HoldStackUntilCollected(PthreadPrivate* self) {
+    std::unique_lock<std::mutex> lk(self->_join_mtx);
+    self->_collected_cv.wait(lk, [self] { return self->_detached.load(std::memory_order_acquire) || self->_joined.load(std::memory_order_acquire); });
+}
+
+struct EndedStack {
+    void* guestStart;
+    std::size_t guestBytes;
+    void* allocation = nullptr;
+};
+
+static constexpr std::size_t ENDED_STACK_LIMIT = 64u << 20;
+static TimedWait::QueueLock endedStacksLock;
+static std::array<EndedStack, ENDED_STACK_LIMIT / MIN_STACK_SIZE + 1> endedStacks{};
+static std::size_t oldestEndedStack = 0;
+static std::size_t endedStackCount = 0;
+static std::size_t endedStackBytes = 0;
+
+static void ReportEndedStackFailure(const char* call, const void* stack, DWORD error) {
+    std::fprintf(stderr, "[thread] %s failed for the stack of an ended thread at %p, error %lu\n", call, stack, error);
+}
+
+static void ReleaseEndedStacks(std::unique_lock<TimedWait::QueueLock>& lock, std::size_t keptBytes) {
+    while (endedStackBytes > keptBytes) {
+        const auto stack = endedStacks[oldestEndedStack];
+        const bool released = VirtualFree(stack.allocation, 0, MEM_RELEASE);
+        const auto error = GetLastError();
+        endedStackBytes -= stack.guestBytes;
+        oldestEndedStack = (oldestEndedStack + 1) % endedStacks.size();
+        --endedStackCount;
+        if (released) continue;
+        lock.unlock();
+        ReportEndedStackFailure("VirtualFree", stack.allocation, error);
+        lock.lock();
+    }
+}
+
+static void ReleaseAllEndedStacks() {
+    std::unique_lock lock(endedStacksLock);
+    ReleaseEndedStacks(lock, 0);
+}
+
+static void KeepEndedStack(EndedStack stack) {
+    MEMORY_BASIC_INFORMATION memory{};
+    if (VirtualQuery(stack.guestStart, &memory, sizeof(memory)) != sizeof(memory)) {
+        ReportEndedStackFailure("VirtualQuery", stack.guestStart, GetLastError());
+        return;
+    }
+    stack.allocation = memory.AllocationBase;
+    const auto margin = reinterpret_cast<std::uintptr_t>(stack.guestStart) - reinterpret_cast<std::uintptr_t>(stack.allocation);
+    const auto unusedBytes = margin / PS5_PAGE_SIZE * PS5_PAGE_SIZE;
+    if (unusedBytes != 0 && !VirtualFree(stack.allocation, unusedBytes, MEM_DECOMMIT)) ReportEndedStackFailure("VirtualFree", stack.allocation, GetLastError());
+    std::unique_lock lock(endedStacksLock);
+    endedStacks[(oldestEndedStack + endedStackCount) % endedStacks.size()] = stack;
+    endedStackBytes += stack.guestBytes;
+    ++endedStackCount;
+    ReleaseEndedStacks(lock, ENDED_STACK_LIMIT);
+}
+
+static void APS5_VABI EndHostThread(void* opaque) {
+    const auto& stack = *static_cast<const EndedStack*>(opaque);
+    if (!GuestArena::GuestArenaContains_nid_postfix(stack.guestStart, stack.guestBytes)) KeepEndedStack(stack);
+    _endthreadex(0);
+}
+
+static void* AllocateExitStack() {
+    return VirtualAlloc(nullptr, HOST_STACK_MARGIN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+[[noreturn]] static void LeaveHostThread(PthreadPrivate* self) {
+    EndedStack stack{self->stackAddress, self->stackSize};
+    void* exitStack = AllocateExitStack();
+    if (exitStack == nullptr) {
+        ReleaseAllEndedStacks();
+        exitStack = AllocateExitStack();
+    }
+    ReleaseThread(self);
+    if (exitStack != nullptr) GuestStacks::EnterHostStack_nid_no_patch(exitStack, HOST_STACK_MARGIN, &stack, &EndHostThread);
+    _endthreadex(0);
+}
+#endif
+
 bool ThreadCancel::Requested() {
     return CurrentGuestState().current && !CurrentGuestState().exiting && CurrentGuestState().cancelState == GUEST_CANCEL_ENABLE && CurrentGuestState().current->cancelPending.load();
 }
@@ -1108,13 +1261,23 @@ void ThreadCancel::CleanupRestore(void* mark) {
 void ThreadCancel::BeginWait(TimedWait::Condition* condition) {
     auto& state = CurrentGuestState();
     if (!state.current) return;
+#ifndef _WIN32
+    TimedWait::DeliveryDeferral deferral;
+#endif
     std::lock_guard lock(state.current->cancelLock);
     state.current->cancelWait = condition;
-    state.current->cancelWaitExiting = condition && state.exiting;
+    state.current->cancelWaitInactive = condition && (state.exiting || state.cancelState != GUEST_CANCEL_ENABLE);
 }
 
 void ThreadCancel::EndWait() {
+#ifndef _WIN32
+    if (CurrentGuestState().current) {
+        BeginWait(nullptr);
+        TimedWait::DeliverDeferred();
+    }
+#else
     BeginWait(nullptr);
+#endif
 }
 
 extern "C" void* APS5_VABI Aps5CallGuestEntry_nid_no_patch(PthreadEntry entry, void* arg);
@@ -1164,7 +1327,8 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     GuestGsSet_nid_no_patch(args->gsBase);
 #endif
     args.reset();
-    self->suspended.wait(true, std::memory_order_acquire);
+    self->started.store(true, std::memory_order_seq_cst);
+    ParkCurrentGuestThread_nid_no_patch();
 #ifdef _WIN32
     DeliverPendingException_nid_no_patch(self);
 #else
@@ -1174,6 +1338,7 @@ static void RunThread(std::unique_ptr<ThreadArgs> args) {
     pthread_sigmask(SIG_SETMASK, &hostMask, nullptr);
 #else
     pthread_sigmask(SIG_SETMASK, &signalMask, nullptr);
+    UnblockGuestThreadPark();
 #endif
 #endif
     finishThread(self, Aps5CallGuestEntry_nid_no_patch(entry, arg));
@@ -1198,12 +1363,126 @@ static void ReleaseThread(PthreadPrivate* thread) {
             hook(reinterpret_cast<Pthread>(thread));
     }
 #ifdef _WIN32
+    HANDLE nativeToClose = nullptr;
+    {
+        auto& registry = CpuClocks();
+        std::lock_guard lock(registry.lock);
+        RetireGuestThreadCpu(registry, thread);
+        nativeToClose = static_cast<HANDLE>(thread->nativeHandle);
+        thread->nativeHandle = nullptr;
+    }
     if (thread->wakeEvent)
         CloseHandle(static_cast<HANDLE>(thread->wakeEvent));
-    if (!CloseHandle(thread->nativeHandle))
+    if (nativeToClose && !CloseHandle(nativeToClose))
         throw std::system_error(GetLastError(), std::system_category(), "Closing guest thread handle");
 #endif
     delete thread;
+}
+
+struct SuspendMark {
+    bool referenced = false;
+    bool started = false;
+    bool request = false;
+    std::uint32_t epoch = 0;
+};
+
+static bool HostAdoptedThread(const PthreadPrivate* thread) {
+#ifdef _WIN32
+    return thread->hostAdopted;
+#else
+    return thread->_adopted;
+#endif
+}
+
+static void NoteGuestThreadStarted(PthreadPrivate* thread, SuspendMark& mark) {
+    mark.started = true;
+    auto references = thread->references.load(std::memory_order_relaxed);
+    while (!thread->_adopted && !mark.referenced && references != 0)
+        mark.referenced = thread->references.compare_exchange_weak(references, references + 1, std::memory_order_acq_rel, std::memory_order_relaxed);
+    mark.request = mark.referenced || thread->_adopted;
+}
+
+static bool MarkGuestThreadSuspended(PthreadPrivate* thread, SuspendMark& mark) {
+    mark.epoch = thread->parkEpoch.load(std::memory_order_acquire);
+    thread->suspended.store(true, std::memory_order_seq_cst);
+    if (thread->parked.load(std::memory_order_seq_cst) != 0) return false;
+    if (thread->started.load(std::memory_order_seq_cst)) NoteGuestThreadStarted(thread, mark);
+    return true;
+}
+
+static bool WaitGuestThreadParked(PthreadPrivate* thread, SuspendMark mark) {
+    constexpr std::uint64_t PollNanos = 1000000;
+    std::unique_ptr<PthreadPrivate, decltype(&ReleaseThread)> reference(mark.referenced ? thread : nullptr, &ReleaseThread);
+    for (;;) {
+        if (mark.request) {
+            mark.request = false;
+            try {
+                if (!RequestGuestThreadPark(thread)) return false;
+            } catch (...) {
+                const auto live = LockLiveGuestThread(thread);
+                if (live.owns_lock() && thread->parkEpoch.load(std::memory_order_acquire) == mark.epoch) ReleaseParkedThread(thread);
+                throw;
+            }
+        }
+        {
+            const auto live = LockLiveGuestThread(thread);
+            if (!live.owns_lock()) return false;
+            if (thread->parked.load(std::memory_order_acquire) != 0 || !thread->suspended.load(std::memory_order_acquire)) return true;
+            if (!mark.started && thread->started.load(std::memory_order_seq_cst) && HostAdoptedThread(thread)) {
+                NoteGuestThreadStarted(thread, mark);
+                if (mark.referenced) reference.reset(thread);
+            }
+        }
+        if (mark.request) continue;
+        TimedWait::SleepNanos(PollNanos);
+        ParkCurrentGuestThread_nid_no_patch();
+    }
+}
+
+extern "C" int SuspendGuestThread_nid_no_patch(PthreadPrivate* thread) {
+    constexpr int GuestEsrch = 3;
+    constexpr int GuestEdeadlk = 11;
+    if (thread == CurrentGuestState().current) return GuestEdeadlk;
+    SuspendMark mark;
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live.owns_lock()) return GuestEsrch;
+        if (!MarkGuestThreadSuspended(thread, mark)) return 0;
+    }
+    static_cast<void>(WaitGuestThreadParked(thread, mark));
+    return 0;
+}
+
+extern "C" void SuspendAllGuestThreads_nid_no_patch() {
+    PthreadPrivate* self = scePthreadSelf();
+    const SuspendAllSlot slot(self);
+    auto& registry = CpuClocks();
+    {
+        std::lock_guard lock(registry.lock);
+        for (const auto& [id, thread] : registry.threads) {
+            if (thread != self && !thread->_finished.load(std::memory_order_acquire)) thread->suspended.store(true, std::memory_order_seq_cst);
+        }
+    }
+    std::vector<int> exited;
+    for (;;) {
+        PthreadPrivate* pending = nullptr;
+        int pendingId = 0;
+        SuspendMark mark;
+        {
+            std::lock_guard lock(registry.lock);
+            for (const auto& [id, thread] : registry.threads) {
+                if (thread == self || thread->_finished.load(std::memory_order_acquire)) continue;
+                if (std::find(exited.begin(), exited.end(), id) != exited.end()) continue;
+                if (MarkGuestThreadSuspended(thread, mark)) {
+                    pending = thread;
+                    pendingId = id;
+                    break;
+                }
+            }
+        }
+        if (pending == nullptr) return;
+        if (!WaitGuestThreadParked(pending, mark)) exited.push_back(pendingId);
+    }
 }
 
 class GuestThreadReference {
@@ -1219,6 +1498,7 @@ public:
         }
         return false;
     }
+    PthreadPrivate* Detach() { return std::exchange(thread, nullptr); }
     void Reset() {
         if (!thread) return;
         auto* retained = thread;
@@ -1233,33 +1513,62 @@ private:
     PthreadPrivate* thread = nullptr;
 };
 
+#ifdef _WIN32
+std::shared_ptr<PthreadPrivate> RetainLiveGuestThread(PthreadPrivate* thread) {
+    auto live = LockLiveGuestThread(thread);
+    if (!live.owns_lock()) return nullptr;
+    GuestThreadReference reference;
+    if (!reference.Retain(thread)) return nullptr;
+    live.unlock();
+    return std::shared_ptr<PthreadPrivate>(reference.Detach(), ReleaseThread);
+}
+#endif
+
 extern "C" void APS5_Test_SetFinalThreadReleaseHook(Pthread thread, FinalThreadReleaseTestHook hook) {
     finalThreadReleaseTestHook.store(hook, std::memory_order_relaxed);
     finalThreadReleaseTestTarget.store(static_cast<PthreadPrivate*>(thread), std::memory_order_release);
 }
+
+static constexpr std::size_t MAX_RETAINED_JOINED_THREADS = 100;
+
+struct RetainedJoinedThread {
+    PthreadPrivate* thread;
+    std::list<Pthread*>::iterator order;
+};
 
 extern "C" void APS5_Test_SetJoinWindowHook(Pthread thread, JoinWindowTestHook hook) {
     joinWindowTestHook.store(hook, std::memory_order_relaxed);
 }
 
 static std::mutex joinedLock;
-static std::map<Pthread*, PthreadPrivate*> joinedThreads;
+static std::list<Pthread*> joinedOrder;
+static std::map<Pthread*, RetainedJoinedThread> joinedThreads;
+
+static PthreadPrivate* ForgetJoinedThread(std::map<Pthread*, RetainedJoinedThread>::iterator found) {
+    PthreadPrivate* const joined = found->second.thread;
+    joinedOrder.erase(found->second.order);
+    joinedThreads.erase(found);
+    return joined;
+}
 
 static void RetainJoinedThread(PthreadPrivate* thread) {
     std::lock_guard lock(joinedLock);
     Pthread* const storage = thread->_handleStorage;
-    const auto found = joinedThreads.find(storage);
-    if (found != joinedThreads.end() && found->second != thread) ReleaseThread(found->second);
-    joinedThreads[storage] = thread;
+    if (const auto found = joinedThreads.find(storage); found != joinedThreads.end()) {
+        PthreadPrivate* const previous = ForgetJoinedThread(found);
+        if (previous != thread) ReleaseThread(previous);
+    }
+    joinedOrder.push_back(storage);
+    joinedThreads.emplace(storage, RetainedJoinedThread{thread, std::prev(joinedOrder.end())});
+    if (joinedThreads.size() > MAX_RETAINED_JOINED_THREADS)
+        ReleaseThread(ForgetJoinedThread(joinedThreads.find(joinedOrder.front())));
 }
 
 static void RecycleJoinedThread(Pthread* storage) {
     std::lock_guard lock(joinedLock);
     const auto found = joinedThreads.find(storage);
     if (found == joinedThreads.end()) return;
-    PthreadPrivate* joined = found->second;
-    joinedThreads.erase(found);
-    ReleaseThread(joined);
+    ReleaseThread(ForgetJoinedThread(found));
 }
 
 #ifdef _WIN32
@@ -1363,10 +1672,10 @@ static unsigned __stdcall StartNativeThread(void* opaque) {
     auto guest = std::move(args->guest);
     args.reset();
     RunThread(std::move(guest));
+    HoldStackUntilCollected(self);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
-    ReleaseThread(self);
-    return 0;
+    LeaveHostThread(self);
 }
 #else
 static void* StartNativeThread(void* opaque) {
@@ -1422,39 +1731,48 @@ static void* StartNativeThread(void* opaque) {
 extern "C" {
 
 int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, PthreadEntry entry, void* arg, const char* name) {
-    if (!thread || !entry) throw std::runtime_error("scePthreadCreate: null arg");
+    if (!thread) GuestFault_nid_no_patch(__func__);
+    if (!entry) throw std::runtime_error("scePthreadCreate: null arg");
+    Pthread previous = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&previous, thread, sizeof(previous)) || !GuestCopyOut_nid_no_patch(thread, &previous, sizeof(previous)))
+        return SCE_KERNEL_ERROR_EFAULT;
+    PthreadAttr attributes = nullptr;
+    if (attr && !GuestCopyIn_nid_no_patch(&attributes, attr, sizeof(attributes)))
+        return SCE_KERNEL_ERROR_EFAULT;
     std::string nameCopy;
     if (name) {
         const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, nameCopy);
         if (error != 0) {
             *thread = nullptr;
-            if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            if (error == 63) {
+                *__error_nid_postfix() = error;
+                return SCE_KERNEL_ERROR_ENAMETOOLONG;
+            }
             if (error == 12) return SCE_KERNEL_ERROR_ENOMEM;
             return SCE_KERNEL_ERROR_EFAULT;
         }
     }
-    if (attr && !*attr) attr = nullptr;
     std::unique_ptr<PthreadPrivate> p;
     try {
-        p = std::make_unique<PthreadPrivate>(attr ? *attr : nullptr);
+        p = std::make_unique<PthreadPrivate>(attributes);
     } catch (const std::invalid_argument&) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     bool detached = false;
-    if (attr && *attr) detached = ((*attr)->_detachstate == DETACH_DETACHED);
+    if (attributes) detached = (attributes->_detachstate == DETACH_DETACHED);
     p->_detached = detached;
-    p->stackSize = attr ? (*attr)->_stacksize : GetDefaultStackSize_nid_no_patch();
-    if (attr) {
-        if ((*attr)->_inheritsched != GUEST_INHERIT_SCHED)
-            p->scope = (*attr)->_scope;
+    p->stackSize = attributes ? attributes->_stacksize : GetDefaultStackSize_nid_no_patch();
+    if (attributes) {
+        if (attributes->_inheritsched != GUEST_INHERIT_SCHED)
+            p->scope = attributes->_scope;
         else if (CurrentGuestState().current)
             p->scope = CurrentGuestState().current->scope;
     } else if (CurrentGuestState().current) {
         p->scope = CurrentGuestState().current->scope;
     }
     if (name) p->name = std::move(nameCopy);
-    p->createdSuspended = attr && (*attr)->_createSuspended;
-    p->suspended.store(p->createdSuspended, std::memory_order_relaxed);
+    p->createdSuspended = attributes && attributes->_createSuspended;
+    if (p->createdSuspended) p->suspended.store(true, std::memory_order_seq_cst);
     p->pendingException.store(0, std::memory_order_relaxed);
     std::promise<bool> start;
     auto args = std::make_unique<ThreadArgs>(ThreadArgs{entry, arg, p.get()});
@@ -1465,15 +1783,23 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #ifdef _WIN32
     SYSTEM_INFO system{};
     GetSystemInfo(&system);
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<unsigned>::max() - HOST_STACK_MARGIN - system.dwPageSize)
         throw std::runtime_error("scePthreadCreate: invalid Windows stack size");
     const std::size_t nativeStack = (p->stackSize + HOST_STACK_MARGIN + system.dwPageSize - 1) / system.dwPageSize * system.dwPageSize;
     auto native = std::make_unique<NativeThreadArgs>(NativeThreadArgs{std::move(args), start.get_future(), {}});
     auto initialized = native->initialized.get_future();
-    const auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    auto handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    if (handle == 0) {
+        ReleaseAllEndedStacks();
+        handle = _beginthreadex(nullptr, static_cast<unsigned>(nativeStack), StartNativeThread, native.get(), 0, nullptr);
+    }
     if (handle == 0)
         throw std::system_error(errno, std::generic_category(), "Creating guest thread");
-    p->nativeHandle = reinterpret_cast<void*>(handle);
+    {
+        std::lock_guard lock(CpuClocks().lock);
+        p->nativeHandle = reinterpret_cast<void*>(handle);
+        ApplyHostThreadPriority(p.get(), p->priority.load(std::memory_order_relaxed));
+    }
     native.release();
     try {
         initialized.get();
@@ -1493,7 +1819,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
 #else
     const auto reserve = HostStackReserve();
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
-    if (p->stackSize < 16384 || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
+    if (p->stackSize < MIN_STACK_SIZE || p->stackSize > std::numeric_limits<std::size_t>::max() - reserve - HOST_STACK_MARGIN - page)
         throw std::runtime_error("scePthreadCreate: invalid stack size");
     const std::size_t nativeStack = (p->stackSize + reserve + HOST_STACK_MARGIN + page - 1) / page * page;
     sigset_t creatorMask;
@@ -1511,7 +1837,7 @@ int APS5_VABI scePthreadCreate(Pthread* thread, const PthreadAttr* attr, Pthread
         throw std::system_error(result, std::generic_category(), "Creating guest thread");
     }
 #if defined(__linux__)
-    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD);
+    int created = pthread_attr_setstack(&nativeAttr, static_cast<char*>(p->guestStack) + GUEST_STACK_GUARD, p->guestStackBytes - GUEST_STACK_GUARD - GUEST_STACK_TOP_MARGIN);
 #else
     int created = pthread_attr_setstacksize(&nativeAttr, nativeStack);
 #endif
@@ -1609,6 +1935,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
         if (thread->_joined.exchange(true, std::memory_order_acq_rel)) return SCE_KERNEL_ERROR_ESRCH;
     }
 #ifdef _WIN32
+    thread->_collected_cv.notify_all();
     if (WaitForSingleObject(thread->nativeHandle, INFINITE) != WAIT_OBJECT_0)
         throw std::system_error(GetLastError(), std::system_category(), "Joining guest thread");
 #else
@@ -1640,6 +1967,7 @@ int APS5_VABI scePthreadDetach(Pthread thread) {
     }
     registered.unlock();
 #ifdef _WIN32
+    thread->_collected_cv.notify_all();
     ReleaseThread(thread);
 #else
     if (const int result = pthread_detach(thread->hostThread); result != 0)
@@ -1655,13 +1983,26 @@ void APS5_VABI scePthreadExit(void* retval) {
         throw std::runtime_error("scePthreadExit: current thread is not registered");
     auto* self = CurrentGuestState().current;
     CurrentGuestState().exiting = true;
+#ifndef _WIN32
+    {
+        TimedWait::DeliveryDeferral deferral;
+        TimedWait::RunThreadExitCleanup();
+        ThreadCancel::EndWait();
+        TimedWait::ReleaseAbandonedWaits();
+    }
+    TimedWait::DeliverDeferred();
+#else
+    TimedWait::RunThreadExitCleanup();
+    ThreadCancel::EndWait();
+    TimedWait::ReleaseAbandonedWaits();
+#endif
     while (CurrentGuestState().cleanupHandlers) __pthread_cleanup_pop_imp_nid_postfix(1);
     finishThread(self, retval);
     CurrentGuestState().current = nullptr;
     asm volatile("ldmxcsr %0" : : "m"(self->hostMxcsr));
 #ifdef _WIN32
-    ReleaseThread(self);
-    _endthreadex(0);
+    HoldStackUntilCollected(self);
+    LeaveHostThread(self);
 #else
     if (threadExitJump)
         _longjmp(*threadExitJump, 1);
@@ -1688,7 +2029,9 @@ Pthread APS5_VABI scePthreadSelf() {
         adopted->references.store(1, std::memory_order_relaxed);
         TimedWait::BindThreadWaitState(&adopted->waitCount);
         SetStackFromHost(adopted.get());
-        CurrentGuestState().current = adopted.release();
+        auto* published = adopted.release();
+        CurrentGuestState().current = published;
+        published->started.store(true, std::memory_order_seq_cst);
     }
 #else
     if (!CurrentGuestState().current) {
@@ -1707,6 +2050,10 @@ Pthread APS5_VABI scePthreadSelf() {
 #endif
         SetStackFromHost(adoptedThread.get());
         CurrentGuestState().current = adoptedThread.get();
+#ifdef __linux__
+        UnblockGuestThreadPark();
+#endif
+        adoptedThread->started.store(true, std::memory_order_seq_cst);
     }
 #endif
     return CurrentGuestState().current;
@@ -1745,15 +2092,30 @@ int APS5_VABI scePthreadCancel(Pthread thread) {
     if (!reference.Retain(thread)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
     thread->cancelPending.store(true);
+#ifdef _WIN32
     for (;;) {
         {
             std::lock_guard lock(thread->cancelLock);
-            if (!thread->cancelWait || thread->cancelWaitExiting) return SCE_OK;
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) return SCE_OK;
             thread->cancelWait->NotifyAll();
+            if (thread->parked.load(std::memory_order_seq_cst) != 0) return SCE_OK;
         }
         scePthreadYield();
-
     }
+#else
+    for (;;) {
+        bool done = false;
+        {
+            TimedWait::DeliveryDeferral deferral;
+            std::lock_guard lock(thread->cancelLock);
+            if (thread->_finished.load(std::memory_order_acquire) || !thread->cancelWait || thread->cancelWaitInactive) done = true;
+            else thread->cancelWait->NotifyAll();
+        }
+        TimedWait::DeliverDeferred();
+        if (done) return SCE_OK;
+        scePthreadYield();
+    }
+#endif
 }
 
 void APS5_VABI __pthread_cleanup_push_imp_nid_postfix(void (APS5_VABI* routine)(void*), void* argument, void* info) {
@@ -1803,9 +2165,14 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
     return SCE_OK;
 }
 
+static int ThreadNameFault() {
+    *__error_nid_postfix() = 14;
+    return SCE_KERNEL_ERROR_EFAULT;
+}
+
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
     if (!thread) return SCE_KERNEL_ERROR_ESRCH;
-    if (!name) return SCE_KERNEL_ERROR_EFAULT;
+    if (!name) return ThreadNameFault();
     char copy[THREAD_NAME_CAPACITY];
     std::size_t length = 0;
     {
@@ -1816,7 +2183,7 @@ int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
         std::memcpy(copy, thread->name.data(), length);
         copy[length] = '\0';
     }
-    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return SCE_KERNEL_ERROR_EFAULT;
+    if (!GuestCopyOut_nid_no_patch(name, copy, length + 1)) return ThreadNameFault();
     return SCE_OK;
 }
 
@@ -1840,8 +2207,11 @@ int APS5_VABI scePthreadRename(Pthread thread, const char* name) {
     if (!LockRegisteredGuestThread(thread)) return SCE_KERNEL_ERROR_ESRCH;
     std::string copy;
     if (name) {
-        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy))
-            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : error == 63 ? SCE_KERNEL_ERROR_ENAMETOOLONG : SCE_KERNEL_ERROR_ENOMEM;
+        if (const int error = CopyGuestString_nid_no_patch(name, GUEST_THREAD_NAME_CAPACITY, copy)) {
+            if (error != 14 && error != 63) return SCE_KERNEL_ERROR_ENOMEM;
+            *__error_nid_postfix() = error;
+            return error == 14 ? SCE_KERNEL_ERROR_EFAULT : SCE_KERNEL_ERROR_ENAMETOOLONG;
+        }
     }
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
@@ -1878,13 +2248,14 @@ int APS5_VABI scePthreadSetaffinity(Pthread thread, KernelCpumask mask) {
 
 int APS5_VABI scePthreadSetcancelstate(int state, int* old_state) {
     if (state != GUEST_CANCEL_ENABLE && state != GUEST_CANCEL_DISABLE) return SCE_KERNEL_ERROR_EINVAL;
+    const int previous = CurrentGuestState().cancelState;
+    CurrentGuestState().cancelState = state;
     if (old_state) {
         const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(old_state, &CurrentGuestState().cancelState, sizeof(int));
+        const bool copied = GuestCopyOut_nid_no_patch(old_state, &previous, sizeof(previous));
         errno = savedErrno;
-        if (!copied) return SCE_KERNEL_ERROR_EFAULT;
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
-    CurrentGuestState().cancelState = state;
     if (CurrentGuestState().cancelType == GUEST_CANCEL_ASYNCHRONOUS) ThreadCancel::Check();
     return SCE_OK;
 }
@@ -1916,6 +2287,7 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
         return SCE_KERNEL_ERROR_EINVAL;
     }
     thread->priority.store(prio, std::memory_order_relaxed);
+    ApplyHostThreadPriority(thread, prio);
     return SCE_OK;
 }
 
@@ -1988,6 +2360,25 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
+}
+
+void ApplyHostThreadPriority(PthreadPrivate* thread, int priority) {
+#ifdef _WIN32
+    if (!thread || !thread->nativeHandle) return;
+    const auto level = static_cast<std::uint32_t>(priority) & 0xffffu;
+    int hostPriority = THREAD_PRIORITY_NORMAL;
+    if (level < static_cast<std::uint32_t>(DEFAULT_THREAD_PRIORITY)) {
+        hostPriority = THREAD_PRIORITY_ABOVE_NORMAL;
+    } else if (level > 767u) {
+        hostPriority = THREAD_PRIORITY_LOWEST;
+    } else if (level > static_cast<std::uint32_t>(DEFAULT_THREAD_PRIORITY)) {
+        hostPriority = THREAD_PRIORITY_BELOW_NORMAL;
+    }
+    SetThreadPriority(static_cast<HANDLE>(thread->nativeHandle), hostPriority);
+#else
+    (void)thread;
+    (void)priority;
+#endif
 }
 
 extern "C" {

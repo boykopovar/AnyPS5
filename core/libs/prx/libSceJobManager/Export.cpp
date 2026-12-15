@@ -10,6 +10,7 @@
 #include "prx/libSceAgc/Cb/include/Dispatch.hpp"
 #include "prx/libSceAgc/Acb/include/Sync.hpp"
 #include "prx/libSceAgc/Acb/include/Memory.hpp"
+#include "prx/libSceAgc/DcbState/include/Marker.hpp"
 #include "prx/libSceAgc/Acb/include/Dispatch.hpp"
 #include "prx/libSceAgc/Acb/include/Control.hpp"
 #include <atomic>
@@ -93,7 +94,7 @@ ComputeCommandSizes MeasureComputeCommands() {
     bool encoded = sceAgcAcbAcquireMem(&buffer, 0x20380, nullptr, 0, 0x190) != nullptr;
     encoded = encoded && sceAgcCbSetShRegistersDirect(&buffer, &shaderRegister, 1) != nullptr;
     encoded = encoded && sceAgcCbSetShRegisterRangeDirect(&buffer, UserDataRegister, userData.data(), 2) != nullptr;
-    encoded = encoded && sceAgcAcbPushMarker(&buffer, "1234567890123456789012345678901", 0) != nullptr;
+    encoded = encoded && AgcPushNopMarker_nid_no_patch(&buffer, "1234567890123456789012345678901", "sceAgcAcbPushMarker") != nullptr;
     encoded = encoded && sceAgcCbDispatch(&buffer, 1, 1, 1, 0) != nullptr;
     encoded = encoded && sceAgcAcbPopMarker(&buffer) != nullptr;
     const auto dispatchBytes = static_cast<std::uint64_t>(buffer.cursor_up - words.data()) * 4;
@@ -185,7 +186,7 @@ public:
     bool Open(Manager* owner, const Counters& limit, std::uint32_t runQueue, const char* name);
     void Abandon();
     int WaitAndClose(std::uint32_t index);
-    void Advance();
+    void Advance(bool publisherCanRun = false);
     void DispatchCompleted(std::uint32_t invocations);
     void CollectCompute();
     void SetComputeStorage(std::uint32_t* commands, const ComputeCommandSizes& sizes, Label* completion);
@@ -304,7 +305,7 @@ static_assert(sizeof(Manager) <= StateEnd - StateOffset);
 
 thread_local Manager* currentWorker = nullptr;
 
-void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun = true) {
+void WakeWorkers(Manager& manager, std::uint32_t invocations, bool publisherCanRun) {
     manager.workEpoch.fetch_add(1, std::memory_order_release);
     const std::uint32_t available = invocations - (publisherCanRun && currentWorker == &manager ? 1u : 0u);
     manager.wakeTokens += std::min(available, manager.sleepingWorkers - manager.wakeTokens);
@@ -398,7 +399,7 @@ void Sequence::RemoveWait(Item* item) {
     }
 }
 
-void Sequence::Advance() {
+void Sequence::Advance(bool publisherCanRun) {
     while (cursor != nullptr) {
         Item& item = *cursor;
         if (item.type == ItemType::Dispatch) {
@@ -416,7 +417,8 @@ void Sequence::Advance() {
             cursor = item.next;
             manager->runQueues[priority].Push(&item);
             manager->pendingInvocations -= item.cpu.count;
-            WakeWorkers(*manager, item.cpu.count);
+            WakeWorkers(*manager, item.cpu.count, publisherCanRun);
+            publisherCanRun = false;
             continue;
         }
         if (item.type == ItemType::Compute || item.type == ItemType::ComputeIndirect) {
@@ -485,7 +487,7 @@ void Sequence::DispatchCompleted(std::uint32_t invocations) {
     completed.invocations += invocations;
     ++completed.dispatches;
     --outstanding;
-    if (outstanding == 0) Advance();
+    if (outstanding == 0) Advance(true);
 }
 
 void Sequence::CancelWaits() {
@@ -536,7 +538,7 @@ void Sequence::SubmitCompute(const Item& item) {
         bool encoded = sceAgcAcbAcquireMem(&buffer, 0x20380u | (batchStarted ? 0u : 1u), nullptr, 0, 0x190) != nullptr;
         encoded = encoded && sceAgcCbSetShRegistersDirect(&buffer, registers, registerCount) != nullptr;
         encoded = encoded && sceAgcCbSetShRegisterRangeDirect(&buffer, UserDataRegister, userDataWords.data(), 2) != nullptr;
-        if (item.name != nullptr) encoded = encoded && sceAgcAcbPushMarker(&buffer, item.name, 0) != nullptr;
+        if (item.name != nullptr) encoded = encoded && AgcPushNopMarker_nid_no_patch(&buffer, item.name, "sceAgcAcbPushMarker") != nullptr;
         if (item.type == ItemType::Compute) {
             encoded = encoded && sceAgcCbDispatch(&buffer, item.gpu.groups[0], item.gpu.groups[1], item.gpu.groups[2], modifier) != nullptr;
         } else {

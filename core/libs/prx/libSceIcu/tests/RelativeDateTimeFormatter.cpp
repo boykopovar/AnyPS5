@@ -74,8 +74,10 @@ void Run() {
     }
 
     std::int32_t status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status) == nullptr);
-    Require(status == MissingResource);
+    auto* opened = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    Require(opened != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(opened);
+    RequireInvalidHandle([&] { ureldatefmt_close_nid_postfix(opened); });
 }
 
 }
@@ -130,7 +132,8 @@ void Run() {
     Require(ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status) == nullptr && status == 1);
 
     status = 0;
-    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status); });
+    RequireFault([&] { ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status); });
+    Require(status == 0);
 
     status = 0;
     Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status) == nullptr && status == IllegalArgument);
@@ -140,12 +143,14 @@ void Run() {
             (status == IllegalArgument || status == MissingResource));
 
     status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status) == nullptr &&
-            (status == IllegalArgument || status == MissingResource));
+    auto* unknownContext = ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status);
+    Require(unknownContext != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(unknownContext);
 
     status = 0;
-    Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status) == nullptr);
-    Require(status == MissingResource);
+    auto* sentence = ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status);
+    Require(sentence != nullptr && status <= 0);
+    ureldatefmt_close_nid_postfix(sentence);
 
     char oversizedLocale[300]{};
     std::memset(oversizedLocale, 'a', sizeof(oversizedLocale) - 1);
@@ -206,16 +211,38 @@ void Run() {
     IcuRecoveredTest::Require(ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, buffer, 2, roFailing) == 0);
 
     rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, badStatus); });
-    rejectsRuntime([&] {
-        std::int32_t status = 0;
+    std::int32_t localeStatus = 0;
+    RequireFault([&] {
         ureldatefmt_open_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), nullptr, 0,
-                                     CapitalizationNone, &status);
+                                     CapitalizationNone, &localeStatus);
     });
+    IcuRecoveredTest::Require(localeStatus == 0);
     IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, roFailing) == nullptr);
 
+    void* pages = nullptr;
 #ifdef _WIN32
+    pages = VirtualAlloc(nullptr, pageSize * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    IcuRecoveredTest::Require(pages != nullptr);
+#else
+    pages = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    IcuRecoveredTest::Require(pages != MAP_FAILED);
+#endif
+    auto* unterminated = static_cast<char*>(pages) + pageSize - 2;
+    std::memcpy(unterminated, "en", 2);
+#ifdef _WIN32
+    IcuRecoveredTest::Require(
+        VirtualProtect(static_cast<char*>(pages) + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    IcuRecoveredTest::Require(mprotect(static_cast<char*>(pages) + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    RequireFault([&] { ureldatefmt_open_nid_postfix(unterminated, nullptr, 0, CapitalizationNone, &localeStatus); });
+    IcuRecoveredTest::Require(localeStatus == 0);
+
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
     VirtualFree(roPage, 0, MEM_RELEASE);
 #else
+    munmap(pages, pageSize * 2);
     munmap(roPage, pageSize);
 #endif
 }

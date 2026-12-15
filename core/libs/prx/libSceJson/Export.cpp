@@ -1,4 +1,5 @@
 #include "prx/libSceJson/include/Api.hpp"
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <clocale>
@@ -198,7 +199,12 @@ void SetParent(Value& value, const Value* parent);
 
 void CopyValue(Value& value, const Value& source) {
     InitValue(value);
-    SetValue(value, source);
+    try {
+        SetValue(value, source);
+    } catch (...) {
+        DestroyValue(value);
+        throw;
+    }
 }
 
 ListNode* InsertBefore(Array& array, ListNode* where, const Value& value) {
@@ -599,17 +605,71 @@ void SetReal(Value& value, double source) {
     value.payload.real = source;
 }
 
+struct LocalValue {
+    Value value {};
+
+    LocalValue() { InitValue(value); }
+    LocalValue(const LocalValue&) = delete;
+    LocalValue& operator=(const LocalValue&) = delete;
+    ~LocalValue() noexcept(false) { DestroyValue(value); }
+};
+
+const void* PayloadAddress(const Value& value) {
+    if (value.type == TypeString) return value.payload.string;
+    if (value.type == TypeArray) return value.payload.array;
+    if (value.type == TypeObject) return value.payload.object;
+    return nullptr;
+}
+
+bool OwnsPayload(const Value& owner, const void* payload) {
+    if (PayloadAddress(owner) == payload) return true;
+    if (owner.type == TypeArray && owner.payload.array != nullptr) {
+        const Array& array = *owner.payload.array;
+        for (const ListNode* node = array.head->next; node != array.head; node = node->next) {
+            if (OwnsPayload(node->value, payload)) return true;
+        }
+    } else if (owner.type == TypeObject && owner.payload.object != nullptr) {
+        const Object& object = *owner.payload.object;
+        for (TreeNode* node = object.head->left; node != object.head; node = Next(node)) {
+            if (&node->key == payload || OwnsPayload(node->value, payload)) return true;
+        }
+    }
+    return false;
+}
+
+bool NestedPayload(const Value& value, const void* payload) {
+    return PayloadAddress(value) != payload && OwnsPayload(value, payload);
+}
+
 void SetString(Value& value, const String& source) {
+    if (NestedPayload(value, &source)) {
+        LocalString copy;
+        Assign(copy.text, source);
+        SetString(value, copy.text);
+        return;
+    }
     SetType(value, TypeString);
     Assign(*Required(value.payload.string), source);
 }
 
 void SetArray(Value& value, const Array& source) {
+    if (NestedPayload(value, &source)) {
+        LocalValue copy;
+        SetArray(copy.value, source);
+        SetArray(value, *copy.value.payload.array);
+        return;
+    }
     SetType(value, TypeArray);
     AssignArray(*Required(value.payload.array), source);
 }
 
 void SetObject(Value& value, const Object& source) {
+    if (NestedPayload(value, &source)) {
+        LocalValue copy;
+        SetObject(copy.value, source);
+        SetObject(value, *copy.value.payload.object);
+        return;
+    }
     SetType(value, TypeObject);
     AssignObject(*Required(value.payload.object), source);
 }
@@ -645,13 +705,24 @@ void SetValue(Value& value, const Value& source) {
     }
 }
 
-void ConstructRootParam(RootParam& root) {
-    root.callback = nullptr;
-    root.context = nullptr;
+void ConstructRootParam(RootParam* root) {
+    if (!GuestWritable_nid_no_patch(root, sizeof(RootParam))) GuestFault_nid_no_patch(__func__);
+    const RootParam prefix {};
+    if (!GuestCopyOut_nid_no_patch(root, &prefix, offsetof(RootParam, nullValue))) GuestFault_nid_no_patch(__func__);
     auto* value = static_cast<Value*>(AllocateRequired(sizeof(Value)));
-    InitValue(*value);
-    SetType(*value, TypeNull);
-    root.nullValue = value;
+    try {
+        InitValue(*value);
+        SetType(*value, TypeNull);
+        if (!GuestCopyOut_nid_no_patch(&root->nullValue, &value, sizeof(value))) GuestFault_nid_no_patch(__func__);
+    } catch (...) {
+        Release(value);
+        throw;
+    }
+}
+
+void ConstructInitializer(Initializer* self) {
+    const bool initialized = false;
+    if (!GuestCopyOut_nid_no_patch(self, &initialized, sizeof(initialized))) GuestFault_nid_no_patch(__func__);
 }
 
 void DestroyRootParam(RootParam& root) {
@@ -675,7 +746,7 @@ void SetParent(Value& value, const Value* parent) {
         if (value.root == nullptr) {
             auto* root = static_cast<RootParam*>(AllocateRequired(sizeof(RootParam)));
             try {
-                ConstructRootParam(*root);
+                ConstructRootParam(root);
             } catch (...) {
                 Release(root);
                 throw;
@@ -787,48 +858,73 @@ void ToString(const Value& value, String& out) {
     }
 }
 
+constexpr std::array<bool, 256> MakeJsonEscapeLut() {
+    std::array<bool, 256> lut{};
+    for (int c = 0; c < 0x20; ++c) lut[c] = true;
+    lut[static_cast<unsigned char>('"')] = true;
+    lut[static_cast<unsigned char>('/')] = true;
+    lut[static_cast<unsigned char>('\\')] = true;
+    lut[static_cast<unsigned char>(0x7f)] = true;
+    return lut;
+}
+
+constexpr auto kJsonEscapeLut = MakeJsonEscapeLut();
+
+void ReserveAdditional(String& out, std::size_t extra) {
+    if (extra > MaxStringSize - out.size) throw std::length_error("sce::Json: string too long");
+    const std::size_t needed = out.size + extra;
+    if (needed > out.capacity) Reserve(out, needed);
+}
+
 void AppendEscaped(String& out, const String& text) {
+    if (text.size == 0) return;
+    ReserveAdditional(out, text.size);
+    const char* const data = Data(text);
+    std::size_t spanStart = 0;
     for (std::size_t index = 0; index < text.size; ++index) {
-        const auto character = static_cast<unsigned char>(Data(text)[index]);
+        const auto character = static_cast<unsigned char>(data[index]);
+        if (!kJsonEscapeLut[character]) continue;
+        if (index > spanStart) Append(out, data + spanStart, index - spanStart);
         switch (character) {
         case '\b':
-            Append(out, "\\b");
+            Append(out, "\\b", 2);
             break;
         case '\t':
-            Append(out, "\\t");
+            Append(out, "\\t", 2);
             break;
         case '\n':
-            Append(out, "\\n");
+            Append(out, "\\n", 2);
             break;
         case '\f':
-            Append(out, "\\f");
+            Append(out, "\\f", 2);
             break;
         case '\r':
-            Append(out, "\\r");
+            Append(out, "\\r", 2);
             break;
         case '"':
-            Append(out, "\\\"");
+            Append(out, "\\\"", 2);
             break;
         case '/':
-            Append(out, "\\/");
+            Append(out, "\\/", 2);
             break;
         case '\\':
-            Append(out, "\\\\");
+            Append(out, "\\\\", 2);
             break;
         default:
-            if (character < 0x20 || character == 0x7f) {
+            {
                 static constexpr char Hex[] = "0123456789abcdef";
                 const char escape[6] = {'\\', 'u', '0', '0', Hex[character >> 4], Hex[character & 0xf]};
                 Append(out, escape, sizeof(escape));
-            } else {
-                Append(out, static_cast<char>(character));
             }
             break;
         }
+        spanStart = index + 1;
     }
+    if (text.size > spanStart) Append(out, data + spanStart, text.size - spanStart);
 }
 
 void AppendQuoted(String& out, const String& text) {
+    if (text.size <= MaxStringSize - 2) ReserveAdditional(out, text.size + 2);
     Append(out, '"');
     AppendEscaped(out, text);
     Append(out, '"');
@@ -934,6 +1030,16 @@ int Get(InputStream& stream) {
         stream.pushedBack = false;
         return stream.character;
     }
+    if (stream.read == ReadBuffer) {
+        auto* reader = static_cast<BufferReader*>(stream.context);
+        stream.status = 0;
+        if (reader->current == reader->end) {
+            stream.character = 0xff;
+            return stream.character;
+        }
+        stream.character = static_cast<unsigned char>(*reader->current++);
+        return stream.character;
+    }
     char character = static_cast<char>(0xff);
     stream.status = stream.read(character, stream.context);
     stream.character = static_cast<unsigned char>(character);
@@ -951,6 +1057,27 @@ bool BufferExhausted(const InputStream& stream) {
 }
 
 void SkipWhitespace(InputStream& stream) {
+    if (!stream.pushedBack && stream.read == ReadBuffer) {
+        auto* reader = static_cast<BufferReader*>(stream.context);
+        const char* cur = reader->current;
+        const char* const end = reader->end;
+        while (cur != end) {
+            const char c = *cur;
+            if (c != ' ' && c != '\t' && c != '\n' && c != '\r') {
+                reader->current = cur + 1;
+                stream.status = 0;
+                stream.character = static_cast<unsigned char>(c);
+                stream.pushedBack = true;
+                return;
+            }
+            ++cur;
+        }
+        reader->current = end;
+        stream.status = 0;
+        stream.character = 0xff;
+        stream.pushedBack = true;
+        return;
+    }
     for (;;) {
         const int character = Get(stream);
         if (stream.status < 0) return;
@@ -1039,6 +1166,27 @@ bool ParseCodePoint(String& out, InputStream& stream) {
 
 bool ParseString(String& out, InputStream& stream) {
     for (;;) {
+        if (!stream.pushedBack && stream.read == ReadBuffer) {
+            auto* reader = static_cast<BufferReader*>(stream.context);
+            const char* const start = reader->current;
+            const char* const end = reader->end;
+            const char* cur = start;
+            while (cur != end) {
+                const auto uc = static_cast<unsigned char>(*cur);
+                if (uc < 0x20 || uc == '"' || uc == '\\') break;
+                ++cur;
+            }
+            if (cur > start) {
+                Append(out, start, static_cast<std::size_t>(cur - start));
+                reader->current = cur;
+            }
+            if (cur != end && *cur == '"') {
+                reader->current = cur + 1;
+                stream.status = 0;
+                stream.character = '"';
+                return true;
+            }
+        }
         if (BufferExhausted(stream)) AllocationFailed();
         const int character = Get(stream);
         if (stream.status < 0) return false;
@@ -1308,12 +1456,12 @@ void APS5_VABI _ZN3sce4Json4FreeEPv_nid_no_patch(void* pointer) {
 APS5_EXPORT("bnk+edDbqMk", _ZN3sce4Json4FreeEPv_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamC1Ev_nid_no_patch(RootParam* self) {
-    ConstructRootParam(*self);
+    ConstructRootParam(self);
 }
 APS5_EXPORT("Xkq8nvo4tKg", _ZN3sce4Json9RootParamC1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json9RootParamC2Ev_nid_no_patch(RootParam* self) {
-    ConstructRootParam(*self);
+    ConstructRootParam(self);
 }
 APS5_EXPORT("qDu+t28zExY", _ZN3sce4Json9RootParamC2Ev_nid_no_patch);
 
@@ -1328,12 +1476,12 @@ void APS5_VABI _ZN3sce4Json9RootParamD2Ev_nid_no_patch(RootParam* self) {
 APS5_EXPORT("gyz287utQ6c", _ZN3sce4Json9RootParamD2Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json11InitializerC1Ev_nid_no_patch(Initializer* self) {
-    self->initialized = false;
+    ConstructInitializer(self);
 }
 APS5_EXPORT("cK6bYHf-Q5E", _ZN3sce4Json11InitializerC1Ev_nid_no_patch);
 
 void APS5_VABI _ZN3sce4Json11InitializerC2Ev_nid_no_patch(Initializer* self) {
-    self->initialized = false;
+    ConstructInitializer(self);
 }
 APS5_EXPORT("6qFqND4iwPA", _ZN3sce4Json11InitializerC2Ev_nid_no_patch);
 

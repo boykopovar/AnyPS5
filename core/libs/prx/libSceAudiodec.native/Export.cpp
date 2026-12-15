@@ -659,16 +659,23 @@ int APS5_VABI sceAudiodecGetContext(void* out) {
 int APS5_VABI sceAudiodecInitialize(void* context) {
     if (context == nullptr) return AudiodecErrorArgument;
     const auto address = reinterpret_cast<std::uintptr_t>(context);
-    if (address > UINTPTR_MAX - 0x1Fu) return AudiodecErrorArgument;
+    if (address > UINTPTR_MAX - 0x1Fu) GuestFault_nid_no_patch(__func__);
     const std::lock_guard contextsLock(g_contextsMutex);
     ContextIds ids{};
+    bool unwritable = false;
     const int status = [&] {
         if (const int result = RetryService([&] { return sceAjmiInitialize(0, &ids[0]); }); result != 0) return result;
         if (const int result = RetryService([&] { return sceAjmInitialize(0, &ids[1]); }); result != 0) return result;
-        if (!WriteGuest(static_cast<ContextIds*>(context), ids)) return AjmInvalidContextPointer;
+        if (!WriteGuest(static_cast<ContextIds*>(context), ids)) {
+            unwritable = true;
+            return AudiodecErrorArgument;
+        }
         const auto lockAddress = (address + 0xFu) & ~static_cast<std::uintptr_t>(7u);
         const std::array<std::uint32_t, 2> flags{};
-        if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lockAddress + 8u), flags)) return AudiodecErrorArgument;
+        if (!WriteGuest(reinterpret_cast<std::array<std::uint32_t, 2>*>(lockAddress + 8u), flags)) {
+            unwritable = true;
+            return AudiodecErrorArgument;
+        }
         auto* const lock = reinterpret_cast<PthreadRwlock*>(lockAddress);
         const auto [entry, inserted] = g_contexts.try_emplace(ids[1], NativeContext{ids[0], lock});
         if (!inserted) return AjmInvalidContext;
@@ -680,6 +687,7 @@ int APS5_VABI sceAudiodecInitialize(void* context) {
         if (ids[0] != 0) RetryService([&] { return sceAjmiFinalize(ids[0]); });
         if (ids[1] != 0) RetryService([&] { return sceAjmFinalize(ids[1]); });
     }
+    if (unwritable) GuestFault_nid_no_patch(__func__);
     return status;
 }
 

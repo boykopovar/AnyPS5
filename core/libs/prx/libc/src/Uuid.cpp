@@ -75,10 +75,6 @@ constexpr std::size_t UuidStringBytes = 37;
 
 std::atomic<UuidgenFn_nid_no_patch> registeredUuidgen{nullptr};
 
-void SetStatus(std::uint32_t* status, std::uint32_t value) {
-    if (status != nullptr) *status = value;
-}
-
 constexpr std::size_t UuidBytes = 16;
 
 [[noreturn]] void InvalidUuidAddress(const char* function) {
@@ -106,6 +102,42 @@ void WriteGuestBytes(void* destination, const void* source, std::size_t bytes, c
     if (!copied) InvalidUuidAddress(function);
 }
 
+void SetStatus(std::uint32_t* status, std::uint32_t value, const char* function) {
+    if (status != nullptr) WriteGuestBytes(status, &value, sizeof(value), function);
+}
+
+GuestUuid ReadUuid(const GuestUuid* source, const char* function) {
+    GuestUuid copy{};
+    ReadGuestUuid(&copy, source, function);
+    return copy;
+}
+
+constexpr std::size_t GuestTextChunkBytes = 256;
+constexpr std::size_t GuestPageBytes = 4096;
+
+std::size_t ReadGuestUuidText(char (&kept)[UuidStringBytes + 1], const char* text, const char* function) {
+    std::size_t length = 0;
+    const auto address = reinterpret_cast<std::uintptr_t>(text);
+    char chunk[GuestTextChunkBytes];
+    for (;;) {
+        const std::uintptr_t at = address + length;
+        std::size_t bytes = GuestPageBytes - static_cast<std::size_t>(at % GuestPageBytes);
+        if (bytes > GuestTextChunkBytes) bytes = GuestTextChunkBytes;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(chunk, reinterpret_cast<const void*>(at), bytes);
+        errno = savedErrno;
+        if (!copied) InvalidUuidAddress(function);
+        for (std::size_t i = 0; i < bytes; ++i) {
+            if (length < UuidStringBytes) kept[length] = chunk[i];
+            if (chunk[i] == '\0') {
+                kept[length < UuidStringBytes ? length : UuidStringBytes] = '\0';
+                return length;
+            }
+            ++length;
+        }
+    }
+}
+
 bool UuidIsNil(const GuestUuid* uuid) {
     if (uuid == nullptr) return true;
     if (uuid->time_low != 0 || uuid->time_mid != 0 || uuid->time_hi_and_version != 0) return false;
@@ -114,6 +146,10 @@ bool UuidIsNil(const GuestUuid* uuid) {
         if (byte != 0) return false;
     }
     return true;
+}
+
+bool UuidIsNilCopy(const GuestUuid& copy) {
+    return UuidIsNil(&copy);
 }
 
 bool IsUuidText(const char* text) {
@@ -128,13 +164,21 @@ bool IsUuidText(const char* text) {
     return true;
 }
 
+bool UuidIsNilAt(const GuestUuid* guest, const char* function) {
+    return UuidIsNilCopy(ReadUuid(guest, function));
 }
 
-extern "C" std::int32_t APS5_VABI uuid_compare_nid_postfix(const GuestUuid* a, const GuestUuid* b, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
-    if (a == b) return 0;
-    if (a == nullptr) return UuidIsNil(b) ? 0 : -1;
-    if (b == nullptr) return UuidIsNil(a) ? 0 : 1;
+}
+
+extern "C" std::int32_t APS5_VABI uuid_compare_nid_postfix(const GuestUuid* guestA, const GuestUuid* guestB, std::uint32_t* status) {
+    SetStatus(status, UuidStatusOk, __func__);
+    if (guestA == guestB) return 0;
+    if (guestA == nullptr) return UuidIsNilAt(guestB, __func__) ? 0 : -1;
+    if (guestB == nullptr) return UuidIsNilAt(guestA, __func__) ? 0 : 1;
+    const GuestUuid copyA = ReadUuid(guestA, __func__);
+    const GuestUuid copyB = ReadUuid(guestB, __func__);
+    const GuestUuid* a = &copyA;
+    const GuestUuid* b = &copyB;
     if (a->time_low != b->time_low) return a->time_low < b->time_low ? -1 : 1;
     if (a->time_mid != b->time_mid) return a->time_mid < b->time_mid ? -1 : 1;
     if (a->time_hi_and_version != b->time_hi_and_version) return a->time_hi_and_version < b->time_hi_and_version ? -1 : 1;
@@ -159,25 +203,32 @@ extern "C" void APS5_VABI uuid_create_nid_postfix(GuestUuid* uuid, std::uint32_t
 }
 
 extern "C" void APS5_VABI uuid_create_nil_nid_postfix(GuestUuid* uuid, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
-    if (uuid != nullptr) std::memset(uuid, 0, sizeof(*uuid));
+    SetStatus(status, UuidStatusOk, __func__);
+    if (uuid == nullptr) InvalidUuidAddress(__func__);
+    const GuestUuid nil{};
+    WriteGuestBytes(uuid, &nil, sizeof(nil), __func__);
 }
 
 extern "C" std::int32_t APS5_VABI uuid_equal_nid_postfix(const GuestUuid* a, const GuestUuid* b, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
+    SetStatus(status, UuidStatusOk, __func__);
     if (a == b) return 1;
-    if (a == nullptr) return UuidIsNil(b) ? 1 : 0;
-    if (b == nullptr) return UuidIsNil(a) ? 1 : 0;
-    return std::memcmp(a, b, sizeof(GuestUuid)) == 0 ? 1 : 0;
+    if (a == nullptr) return UuidIsNilAt(b, __func__) ? 1 : 0;
+    if (b == nullptr) return UuidIsNilAt(a, __func__) ? 1 : 0;
+    const GuestUuid copyA = ReadUuid(a, __func__);
+    const GuestUuid copyB = ReadUuid(b, __func__);
+    return std::memcmp(&copyA, &copyB, sizeof(GuestUuid)) == 0 ? 1 : 0;
 }
 
-extern "C" void APS5_VABI uuid_from_string_nid_postfix(const char* text, GuestUuid* uuid, std::uint32_t* status) {
-    if (text == nullptr || *text == '\0') {
+extern "C" void APS5_VABI uuid_from_string_nid_postfix(const char* guestText, GuestUuid* uuid, std::uint32_t* status) {
+    char text[UuidStringBytes + 1];
+    std::size_t length = 0;
+    if (guestText != nullptr) length = ReadGuestUuidText(text, guestText, __func__);
+    if (guestText == nullptr || length == 0) {
         uuid_create_nil_nid_postfix(uuid, status);
         return;
     }
-    SetStatus(status, UuidStatusInvalidString);
-    if (std::strlen(text) != 36) return;
+    SetStatus(status, UuidStatusInvalidString, __func__);
+    if (length != 36) return;
     if (!IsUuidText(text)) return;
     GuestUuid parsed{};
     const int converted = std::sscanf(text, "%8x-%4hx-%4hx-%2hhx%2hhx-%2hhx%2hhx%2hhx%2hhx%2hhx%2hhx",
@@ -185,30 +236,38 @@ extern "C" void APS5_VABI uuid_from_string_nid_postfix(const char* text, GuestUu
         &parsed.clock_seq_hi_and_reserved, &parsed.clock_seq_low, &parsed.node[0],
         &parsed.node[1], &parsed.node[2], &parsed.node[3], &parsed.node[4], &parsed.node[5]);
     if (converted != 11) return;
-    if (uuid != nullptr) *uuid = parsed;
+    if (uuid != nullptr) WriteGuestBytes(uuid, &parsed, sizeof(parsed), __func__);
     const unsigned int variant = parsed.clock_seq_hi_and_reserved;
     if ((variant & 0x80) != 0x00 && (variant & 0xc0) != 0x80 && (variant & 0xe0) != 0xc0) {
-        SetStatus(status, UuidStatusBadVersion);
+        SetStatus(status, UuidStatusBadVersion, __func__);
     } else {
-        SetStatus(status, UuidStatusOk);
+        SetStatus(status, UuidStatusOk, __func__);
     }
 }
 
 extern "C" std::uint16_t APS5_VABI uuid_hash_nid_postfix(const GuestUuid* uuid, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
-    return uuid != nullptr ? static_cast<std::uint16_t>(uuid->time_low & 0xffff) : 0;
+    SetStatus(status, UuidStatusOk, __func__);
+    if (uuid == nullptr) return 0;
+    std::uint32_t timeLow = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&timeLow, &uuid->time_low, sizeof(timeLow));
+    errno = savedErrno;
+    if (!copied) InvalidUuidAddress(__func__);
+    return static_cast<std::uint16_t>(timeLow & 0xffff);
 }
 
 extern "C" std::int32_t APS5_VABI uuid_is_nil_nid_postfix(const GuestUuid* uuid, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
-    return UuidIsNil(uuid) ? 1 : 0;
+    SetStatus(status, UuidStatusOk, __func__);
+    if (uuid == nullptr) return 1;
+    return UuidIsNilCopy(ReadUuid(uuid, __func__)) ? 1 : 0;
 }
 
-extern "C" void APS5_VABI uuid_to_string_nid_postfix(const GuestUuid* uuid, char** text, std::uint32_t* status) {
-    SetStatus(status, UuidStatusOk);
+extern "C" void APS5_VABI uuid_to_string_nid_postfix(const GuestUuid* guestUuid, char** text, std::uint32_t* status) {
+    SetStatus(status, UuidStatusOk, __func__);
     if (text == nullptr) return;
-    GuestUuid nil{};
-    if (uuid == nullptr) uuid = &nil;
+    GuestUuid copy{};
+    if (guestUuid != nullptr) ReadGuestUuid(&copy, guestUuid, __func__);
+    const GuestUuid* uuid = &copy;
     auto* buffer = static_cast<char*>(malloc_nid_postfix(UuidStringBytes));
     if (buffer != nullptr) {
         std::snprintf(buffer, UuidStringBytes, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
@@ -219,8 +278,21 @@ extern "C" void APS5_VABI uuid_to_string_nid_postfix(const GuestUuid* uuid, char
             static_cast<unsigned int>(uuid->node[3]), static_cast<unsigned int>(uuid->node[4]),
             static_cast<unsigned int>(uuid->node[5]));
     }
-    *text = buffer;
-    if (buffer == nullptr) SetStatus(status, UuidStatusNoMemory);
+    const int savedErrno = errno;
+    bool copied = false;
+    try {
+        copied = GuestCopyOut_nid_no_patch(text, &buffer, sizeof(buffer));
+    } catch (...) {
+        errno = savedErrno;
+        if (buffer != nullptr) free_nid_postfix(buffer);
+        throw;
+    }
+    errno = savedErrno;
+    if (!copied) {
+        if (buffer != nullptr) free_nid_postfix(buffer);
+        InvalidUuidAddress(__func__);
+    }
+    if (buffer == nullptr) SetStatus(status, UuidStatusNoMemory, __func__);
 }
 
 extern "C" void APS5_VABI uuid_enc_le_nid_postfix(void* buffer, const GuestUuid* source) {

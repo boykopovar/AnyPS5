@@ -51,6 +51,27 @@ bool MountedCountThrows(std::int32_t reserved, std::uint32_t* count) {
     return false;
 }
 
+bool PrepareThrows(const SaveDataMountPoint* point, const SaveDataPrepareParam& prepare, int* result) {
+    try {
+        *result = sceSaveDataPrepare(point, &prepare);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+bool CommitThrows(std::int32_t resource, std::uint32_t mode, int* result) {
+    SaveDataCommitParam commit{};
+    commit.resource = resource;
+    commit.commit_mode = mode;
+    try {
+        *result = sceSaveDataCommit(&commit);
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
 bool Umount2Throws(std::uint32_t mode, const SaveDataMountPoint* point) {
     try {
         static_cast<void>(sceSaveDataUmount2(mode, point));
@@ -601,8 +622,12 @@ struct FailedStep {
 };
 
 bool LeavesCopies(const std::string& name) {
-    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old", "_sd_restore_tmp", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_tmp", "_sd_backup_old"}) {
         if (std::filesystem::exists(std::filesystem::path(root) / name)) return true;
+    }
+    if (!std::filesystem::exists("_sd_transaction")) return false;
+    for (const auto& entry : std::filesystem::directory_iterator("_sd_transaction")) {
+        if (entry.is_directory()) return true;
     }
     return false;
 }
@@ -659,7 +684,7 @@ void CheckStagedRestore() {
     const auto before = Snapshot(live);
     SaveDataRestoreBackupData restore{};
     restore.dir_name = &name;
-    const FailedStep failures[] = {{"restore.copy", 1}, {"restore.copy", 3}, {"restore.copy", 6}, {"restore.aside", 1}, {"restore.aside", 2}, {"restore.place", 1}, {"restore.place", 3}};
+    const FailedStep failures[] = {{"transaction.copy", 1}, {"transaction.copy", 3}, {"transaction.copy", 6}, {"transaction.aside", 1}, {"transaction.aside", 2}, {"transaction.place", 1}, {"transaction.place", 3}};
     for (const FailedStep& failure : failures) {
         const std::string what = std::string("a restore whose ") + failure.step + " step " + std::to_string(failure.call) + " fails";
         FailStep(failure.step, failure.call);
@@ -830,7 +855,7 @@ void CheckLinkedPaths() {
     }
     const auto inside = Snapshot(live);
 
-    for (const char* root : {"_sd_backup_old", "_sd_restore_old"}) {
+    for (const char* root : {"_sd_backup_old", "_sd_transaction"}) {
         std::error_code error;
         std::filesystem::remove_all(root, error);
         const std::string what = std::string("a ") + root + " root that links outside";
@@ -1038,6 +1063,142 @@ void CheckTransactionInvalidation() {
     SaveDataEvent event{};
     Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, "invalidation produces no backup event");
     Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the transaction resource releases");
+}
+
+void CheckTransactionPerFile() {
+    SceSaveDataDirName name{};
+    std::memcpy(name.data, "per_file", sizeof("per_file"));
+    SaveDataMountResult mounted{};
+    Check(MountSave(&name, MountCreate2, &mounted), "the save with one transaction per file mounts");
+    const auto live = std::filesystem::path("_sd") / name.data;
+    const std::array<std::uint32_t, 5> modes{0, 0, 1, 2, 3};
+    int result = 0;
+    for (std::size_t index = 0; index < modes.size(); ++index) {
+        const std::string file = "file" + std::to_string(index);
+        SaveDataPrepareParam prepare{};
+        prepare.resource = sceSaveDataCreateTransactionResource(0);
+        prepare.prepare_mode = modes[index];
+        SaveDataPrepareParam next{};
+        next.resource = sceSaveDataCreateTransactionResource(0);
+        const std::string what = " for " + file + " with prepare mode " + std::to_string(modes[index]);
+        const auto commits = [&](std::int32_t resource) {
+            SaveDataCommitParam commit{};
+            commit.resource = resource;
+            return sceSaveDataCommit(&commit);
+        };
+        const auto keepsMount = [&](const std::string& state) {
+            Check(sceSaveDataPrepare(&mounted.mount_point, &next) == SaveDataErrorBusy, state + " keeps its mount" + what);
+        };
+        const auto failsToCommit = [&] {
+            FailStep("transaction.place", 1);
+            Check(commits(prepare.resource) == SaveDataErrorInternal, "a failed commit is reported" + what);
+            ClearFailingStep();
+        };
+        Check(!PrepareThrows(&mounted.mount_point, prepare, &result) && result == 0, "the mount is prepared with a new resource" + what);
+        WriteText(ResolveDiskPath_nid_no_patch(mounted.mount_point.data) / file, file);
+        Check(!std::filesystem::exists(live / file), "the write waits for its commit" + what);
+        static_cast<void>(commits(next.resource));
+        keepsMount("a transaction after another resource's commit");
+        failsToCommit();
+        keepsMount("a transaction after a failed commit");
+        Check(commits(prepare.resource) == 0 && ReadText(live / file) == file, "the commit publishes the file" + what);
+        Check(!PrepareThrows(&mounted.mount_point, prepare, &result) && result == 0, "the same resource prepares again" + what);
+        keepsMount("a transaction prepared again");
+        Check(commits(prepare.resource) == 0, "the transaction prepared again commits" + what);
+        failsToCommit();
+        keepsMount("a transaction whose last commit failed");
+        Check(commits(prepare.resource) == 0, "the last commit succeeds" + what);
+        Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0, "the resource releases" + what);
+    }
+    for (const std::uint32_t mode : {4u, 5u, 0x80000000u}) {
+        SaveDataPrepareParam unknown{};
+        unknown.resource = sceSaveDataCreateTransactionResource(0);
+        unknown.prepare_mode = mode;
+        Check(PrepareThrows(&mounted.mount_point, unknown, &result), "prepare throws on unknown mode " + std::to_string(mode));
+    }
+    Check(sceSaveDataUmount2(1, &mounted.mount_point) == 0, "the save with one transaction per file unmounts");
+    for (std::size_t index = 0; index < modes.size(); ++index) {
+        const std::string file = "file" + std::to_string(index);
+        Check(ReadText(live / file) == file, "the unmounted save keeps " + file);
+    }
+}
+
+void CheckCommitBackup() {
+    const std::array<std::string, 2> saves{"commit_backup_a", "commit_backup_b"};
+    std::array<SaveDataMountResult, 2> mounted{};
+    SaveDataPrepareParam prepare{};
+    prepare.resource = sceSaveDataCreateTransactionResource(0);
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        SceSaveDataDirName name{};
+        std::memcpy(name.data, saves[i].c_str(), saves[i].size() + 1);
+        Check(MountSave(&name, MountReadWrite | MountCreate2, &mounted[i]), saves[i] + " mounts");
+        SaveDataParam metadata{};
+        std::memcpy(metadata.title, saves[i].c_str(), saves[i].size() + 1);
+        Check(sceSaveDataSetParam(&mounted[i].mount_point, 0, &metadata, sizeof(metadata)) == 0, saves[i] + " stores its metadata");
+        Check(sceSaveDataPrepare(&mounted[i].mount_point, &prepare) == 0, saves[i] + " is prepared");
+    }
+    const auto write = [&](const std::string& body) {
+        for (const auto& mount : mounted) WriteText(ResolveDiskPath_nid_no_patch(mount.mount_point.data) / "data.bin", body);
+    };
+    const auto live = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd") / saves[i] / "data.bin"); };
+    const auto backup = [&](std::size_t i) { return ReadText(std::filesystem::path("_sd_backup") / saves[i] / "save" / "data.bin"); };
+    const auto noEvent = [&](const std::string& what) {
+        SaveDataEvent event{};
+        Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, what + " posts no further event");
+    };
+    const auto events = [&](int error, const std::string& what) {
+        for (const auto& save : saves) {
+            SaveDataEvent event{};
+            Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4, what + " posts a commit backup event for " + save);
+            Check(event.error_code == error && event.user_id == 7, what + " reports the result and the user of " + save);
+            Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0 && event.dir_name.data == save, what + " names " + save);
+        }
+        noEvent(what);
+    };
+    int result = -1;
+
+    write("first");
+    Check(!CommitThrows(prepare.resource, 0, &result) && result == 0, "commit mode 0 succeeds");
+    Check(live(0) == "first" && live(1) == "first", "commit mode 0 publishes both saves");
+    Check(!std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "commit mode 0 makes no backup");
+    noEvent("commit mode 0");
+
+    write("second");
+    for (const std::uint32_t mode : {2u, 3u, 4u, 0x10000u, 0x80000001u}) {
+        Check(CommitThrows(prepare.resource, mode, &result), "commit throws on unknown mode " + std::to_string(mode));
+    }
+    Check(live(0) == "first" && live(1) == "first", "a refused commit mode publishes nothing");
+    FailStep("transaction.place", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == SaveDataErrorInternal, "commit mode 1 reports a failed publication");
+    ClearFailingStep();
+    Check(live(0) == "first" && !std::filesystem::exists(std::filesystem::path("_sd_backup") / saves[0]), "a failed publication makes no backup");
+    noEvent("a failed publication");
+
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "commit mode 1 succeeds");
+    for (std::size_t i = 0; i < saves.size(); ++i) {
+        Check(live(i) == "second", "commit mode 1 publishes " + saves[i]);
+        Check(backup(i) == "second", "commit mode 1 backs up " + saves[i]);
+        SaveDataMountInfo info{};
+        Check(sceSaveDataGetMountInfo(&mounted[i].mount_point, &info) == 0, "commit mode 1 keeps the mount of " + saves[i]);
+    }
+    events(0, "commit mode 1");
+
+    write("third");
+    FailStep("backup.copy", 1);
+    Check(!CommitThrows(prepare.resource, 1, &result) && result == 0, "a failed backup does not fail the commit");
+    ClearFailingStep();
+    Check(live(0) == "third" && live(1) == "third", "the commit with a failed backup publishes both saves");
+    Check(backup(0) == "second" && backup(1) == "third", "a failed backup keeps the previous copy and the other save is backed up");
+    SaveDataEvent event{};
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == SaveDataErrorInternal, "a failed backup is reported in its event");
+    Check(sceSaveDataGetEventResult(nullptr, &event) == 0 && event.type == 4 && event.error_code == 0, "the other backup reports success");
+    noEvent("a commit with a failed backup");
+
+    const std::int32_t unused = sceSaveDataCreateTransactionResource(0);
+    Check(!CommitThrows(unused, 1, &result) && result == 0, "commit mode 1 without a prepared save succeeds");
+    noEvent("commit mode 1 without a prepared save");
+    for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "the backed up save unmounts");
+    Check(sceSaveDataDeleteTransactionResource(prepare.resource) == 0 && sceSaveDataDeleteTransactionResource(unused) == 0, "the commit backup resources release");
 }
 
 bool BlockPublicationAndRollback(const char* step, const char* path) {
@@ -1369,6 +1530,8 @@ int main() {
     CheckBackupGuestErrors();
     CheckUmount2BackupModes();
     CheckTransactionInvalidation();
+    CheckTransactionPerFile();
+    CheckCommitBackup();
     CheckFailedPublicationRecovery();
     Check(sceSaveDataTerminate() == 0, "SaveData terminates");
     CheckStartupPublicationRecovery();

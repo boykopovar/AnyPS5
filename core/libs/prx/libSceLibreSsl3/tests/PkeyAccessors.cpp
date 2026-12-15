@@ -208,7 +208,7 @@ void FreeKeyData() {
     Require(rejected && dhKey->type == 0 && dhKey->key == nullptr);
     EVP_PKEY_free_nid_disambig1_nid_postfix(dhKey);
 
-    for (const int type : {855, 950, 952}) {
+    for (const int type : {950, 952}) {
         LibreSsl3EvpPkey* tableKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
         Require(tableKey != nullptr);
         rejected = false;
@@ -220,6 +220,48 @@ void FreeKeyData() {
         Require(rejected && tableKey->type == 0 && tableKey->key == nullptr);
         EVP_PKEY_free_nid_disambig1_nid_postfix(tableKey);
     }
+
+    {
+        const unsigned char secret[] {1, 2, 3};
+        auto* source = EVP_PKEY_new_mac_key_nid_postfix(855, nullptr, secret, sizeof(secret));
+        Require(source != nullptr && source->key != nullptr);
+        void* const hmacData = source->key;
+        source->key = nullptr;
+        EVP_PKEY_free_nid_disambig1_nid_postfix(source);
+        LibreSsl3EvpPkey* hmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+        Require(hmacKey != nullptr);
+        Require(EVP_PKEY_assign_nid_postfix(hmacKey, 855, hmacData) == 1);
+        Require(hmacKey->type == 855 && hmacKey->key == hmacData && hmacKey->method != nullptr);
+        EVP_PKEY_free_nid_disambig1_nid_postfix(hmacKey);
+    }
+
+    const int cmacBaseline = liveAllocations;
+    LibreSslCmac* cmac = CMAC_CTX_new_nid_postfix();
+    Require(cmac != nullptr);
+    LibreSsl3EvpPkey* cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    Require(cmacKey->type == 894 && cmacKey->key == cmac && cmacKey->method == nullptr);
+    LibreSsl3EcKey cmacReplacement{};
+    cmacReplacement.references = 2;
+    Require(EVP_PKEY_assign_nid_postfix(cmacKey, 408, &cmacReplacement) == 1);
+    Require(liveAllocations == cmacBaseline + 1 && cmacKey->key == &cmacReplacement && cmacReplacement.references == 2);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    Require(liveAllocations == cmacBaseline && cmacReplacement.references == 1);
+    cmac = CMAC_CTX_new_nid_postfix();
+    cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(cmac != nullptr && cmacKey != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    Require(liveAllocations == cmacBaseline && ERR_get_error_nid_postfix() == 0);
+    cmac = CMAC_CTX_new_nid_postfix();
+    cmacKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    LibreSsl3Rsa* cmacRsa = RSA_new_nid_disambig1_nid_postfix();
+    const int rsaBaseline = liveAllocations;
+    Require(cmac != nullptr && cmacKey != nullptr && cmacRsa != nullptr && EVP_PKEY_assign_nid_postfix(cmacKey, 894, cmac) == 1);
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(cmacKey, cmacRsa) == 1);
+    Require(liveAllocations < rsaBaseline && cmacKey->type == 6 && cmacKey->key == cmacRsa);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(cmacKey);
+    RSA_free_nid_disambig1_nid_postfix(cmacRsa);
+    Require(liveAllocations == cmacBaseline && ERR_get_error_nid_postfix() == 0);
 
     while (ERR_get_error_nid_postfix() != 0) {}
     for (const int type : {0, -1, 811, 815, 1034, 1087, 12345, std::numeric_limits<int>::max()}) {
@@ -244,19 +286,28 @@ void FreeKeyData() {
     Require(ERR_get_error_nid_postfix() == 0x06fff09c);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(std::memcmp(readOnlyUnknown, &zeroKey, sizeof(zeroKey)) == 0);
+    LibreSsl3PkeyAsn1Method noFree{};
+    LibreSsl3EvpPkey methodOnly{};
+    methodOnly.references = 1;
+    methodOnly.method = &noFree;
+    ReadOnlyPage methodPage;
+    LibreSsl3EvpPkey* readOnlyMethod = methodPage.Set(methodOnly);
+    methodPage.Protect();
+    Require(EVP_PKEY_assign_nid_postfix(readOnlyMethod, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(std::memcmp(readOnlyMethod, &methodOnly, sizeof(methodOnly)) == 0);
 
     LibreSsl3Rsa heldRsa{};
     heldRsa.references = 2;
     LibreSsl3EvpPkey* heldKey = EVP_PKEY_new_nid_disambig1_nid_postfix();
     Require(heldKey != nullptr && EVP_PKEY_assign_nid_postfix(heldKey, 6, &heldRsa) == 1);
-    rejected = false;
-    try {
-        EVP_PKEY_assign_nid_postfix(heldKey, 12345, &guestData);
-    } catch (const std::exception&) {
-        rejected = true;
-    }
-    Require(rejected && heldKey->type == 6 && heldKey->key == &heldRsa);
+    Require(EVP_PKEY_assign_nid_postfix(heldKey, 12345, &guestData) == 0);
+    Require(ERR_get_error_nid_postfix() == 0x06fff09c);
     Require(ERR_get_error_nid_postfix() == 0);
+    Require(heldKey->type == 6 && heldKey->key == nullptr && heldRsa.references == 1);
+    heldRsa.references = 2;
+    heldKey->key = &heldRsa;
     EVP_PKEY_free_nid_disambig1_nid_postfix(heldKey);
     Require(heldRsa.references == 1);
     Require(liveAllocations == 0);
@@ -298,6 +349,21 @@ void AssignNullKeySetsBaseType() {
     Require(liveAllocations == 0);
 }
 
+void AssignParentRsa() {
+    const int baseline = liveAllocations;
+    LibreSslRsa* first = RSA_new_nid_postfix();
+    LibreSslRsa* second = RSA_new_nid_postfix();
+    Require(first != nullptr && first->meth != nullptr && second != nullptr && second->meth != nullptr);
+    LibreSsl3EvpPkey* key = EVP_PKEY_new_nid_disambig1_nid_postfix();
+    Require(key != nullptr && EVP_PKEY_assign_nid_postfix(key, 6, first) == 1);
+    Require(key->type == 6 && key->key == first && key->method == nullptr);
+    const int withFirst = liveAllocations;
+    Require(EVP_PKEY_assign_nid_postfix(key, 912, second) == 1);
+    Require(key->type == 912 && key->key == second && key->method == nullptr && liveAllocations == withFirst - 1);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+    Require(liveAllocations == baseline);
+}
+
 std::uintptr_t g_expectedHostWriteAddress = 0;
 std::size_t g_expectedHostWriteHits = 0;
 
@@ -328,7 +394,7 @@ int main() {
     LibreSsl3Rsa rsa{};
     rsa.references = 1;
     Require(EVP_PKEY_assign_nid_postfix(&key, 6, &rsa) == 1);
-    Require(key.type == 6 && key.key == &rsa && key.method == nullptr);
+    Require(key.type == 6 && key.key == &rsa && key.method == FindNativePkeyAsn1Method_nid_no_patch(LibreSsl3PkeyRsa));
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&key) == &rsa);
     Require(rsa.references == 2);
     Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&key) == &rsa);
@@ -388,6 +454,24 @@ int main() {
     Require(replacedEc.references == 2);
     Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
     Require(replacedEc.references == 1 && firstRsa.references == 2);
+    LibreSsl3EcKey secondEc{};
+    secondEc.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(firstRsa.references == 1 && secondEc.references == 2);
+    Require(ecKey.type == 408 && ecKey.key == &secondEc && ecKey.method == nullptr);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(secondEc.references == 2 && ecKey.key == &secondEc);
+    secondEc.references = 1;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &secondEc) == 1);
+    Require(secondEc.references == 1 && ecKey.key == &secondEc);
+    secondEc.references = 2;
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, &replacedEc) == 1);
+    Require(secondEc.references == 1 && replacedEc.references == 2 && ecKey.key == &replacedEc);
+    Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&ecKey, nullptr) == 0);
+    Require(replacedEc.references == 1 && ecKey.type == 408 && ecKey.key == nullptr);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(&ecKey, &firstRsa) == 1);
+    Require(firstRsa.references == 2);
 
     LibreSsl3Rsa replacedPss{};
     replacedPss.references = 2;
@@ -421,14 +505,13 @@ int main() {
     Require(overflowed && overflowRsa.references == std::numeric_limits<std::int32_t>::max());
     Require(overflowKey.type == 6 && overflowKey.key == &overflowRsa && overflowKey.method != nullptr);
 
+    const std::int32_t rsaReferences = rsa.references;
+    const std::int32_t ecReferences = ec.references;
+    Require(key.type == 6 && key.key == &rsa && rsaReferences > 1);
+    Require(EVP_PKEY_assign_nid_postfix(&key, 408, &ec) == 1);
+    Require(rsa.references == rsaReferences - 1 && ec.references == ecReferences);
+    Require(key.type == 408 && key.key == &ec && key.method == nullptr);
     bool threw = false;
-    try {
-        EVP_PKEY_assign_nid_postfix(&key, 408, &ec);
-    } catch (const std::exception&) {
-        threw = true;
-    }
-    Require(threw);
-    threw = false;
     try {
         EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(nullptr);
     } catch (const std::invalid_argument&) {
@@ -453,6 +536,7 @@ int main() {
     Set1RsaGuestPointers();
     FreeKeyData();
     AssignNullKeySetsBaseType();
+    AssignParentRsa();
     {
         const ScopedHostWriteHook hostWriteHook;
         static const LibreSsl3EvpPkey readOnlyKey{1};

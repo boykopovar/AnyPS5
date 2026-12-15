@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -88,6 +89,31 @@ std::uint16_t APS5_VABI GroupThousandsSep(const GuestLocale::WideNumpunctFacet*)
 GuestLocale::String* APS5_VABI GroupGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, g_grouping.c_str()); }
 GuestLocale::String* APS5_VABI GroupFalse(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, "false"); }
 GuestLocale::String* APS5_VABI GroupTrue(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) { return LibcAssignCString_nid_no_patch(result, "true"); }
+GuestLocale::String* APS5_VABI OversizedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->size = GuestLocale::StringInlineCapacity + 1;
+    result->capacity = GuestLocale::StringInlineCapacity;
+    return result;
+}
+GuestLocale::String* APS5_VABI LargeUnreadableGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x20});
+    result->capacity = 0x1000;
+    return result;
+}
+GuestLocale::String* APS5_VABI MaxCapacityGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(std::uintptr_t{0x20});
+    result->capacity = std::numeric_limits<std::size_t>::max();
+    return result;
+}
+alignas(0x20) unsigned char g_fakeHeap[0x40]{};
+GuestLocale::String* APS5_VABI MismatchedGrouping(GuestLocale::String* result, const GuestLocale::WideNumpunctFacet*) {
+    *result = {};
+    result->pointer = reinterpret_cast<char*>(g_fakeHeap + 0x20);
+    result->capacity = 0x1000;
+    return result;
+}
 
 const GuestLocale::WideNumpunctVtable g_wideGroupVtable{{FacetNop, FacetDelete, FacetRetain, FacetRelease}, GroupDecimalPoint, GroupThousandsSep, GroupGrouping, GroupFalse, GroupTrue};
 
@@ -152,6 +178,56 @@ void CheckPunctuationAndWiden() {
     _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
 }
 
+void CheckNullCallbacks() {
+    const std::uint64_t savedPunctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t savedCtypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    if (_ZNSt8numpunctIwE2idE_nid_postfix == 0) _ZNSt8numpunctIwE2idE_nid_postfix = 1;
+    if (_ZNSt5ctypeIwE2idE_nid_postfix == 0) _ZNSt5ctypeIwE2idE_nid_postfix = 2;
+    const std::uint64_t punctId = _ZNSt8numpunctIwE2idE_nid_postfix;
+    const std::uint64_t ctypeId = _ZNSt5ctypeIwE2idE_nid_postfix;
+    const std::size_t maxId = punctId > ctypeId ? punctId : ctypeId;
+    std::vector<GuestLocale::Facet*> facets(maxId + 1, nullptr);
+    GuestLocale::WideNumpunctVtable numpunct = g_wideGroupVtable;
+    GuestLocale::WideNumpunctFacet punct{{&numpunct.facet, 1, 0}, nullptr, u',', u'\'', nullptr, nullptr};
+    GuestLocale::WideCtypeVtable ctype{};
+    ctype.facet = {FacetNop, FacetDelete, FacetRetain, FacetRelease};
+    ctype.widenMethods[1] = reinterpret_cast<const void*>(CustomWidenRange);
+    GuestLocale::Facet ctypeFacet{&ctype.facet, 1, 0};
+    facets[punctId] = &punct.base;
+    facets[ctypeId] = &ctypeFacet;
+    GuestLocale::Implementation implementation{{nullptr, 1, 0}, facets.data(), facets.size(), 0, false, "C"};
+    GuestLocale::Implementation* locale = &implementation;
+    g_grouping = "\3";
+    numpunct.decimalPoint = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct decimalPoint");
+    numpunct.decimalPoint = g_wideGroupVtable.decimalPoint;
+    numpunct.thousandsSep = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct thousandsSep");
+    numpunct.thousandsSep = g_wideGroupVtable.thousandsSep;
+    numpunct.grouping = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null numpunct grouping");
+    numpunct.grouping = g_wideGroupVtable.grouping;
+    numpunct.grouping = OversizedGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string larger than its capacity");
+    numpunct.grouping = LargeUnreadableGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a large grouping string with an unreadable storage header");
+    numpunct.grouping = MaxCapacityGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping string with maximum capacity");
+    *reinterpret_cast<void**>(g_fakeHeap + 0x20 - sizeof(void*)) = reinterpret_cast<void*>(std::uintptr_t{0x1234});
+    numpunct.grouping = MismatchedGrouping;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a grouping storage header that does not point back to the string");
+    numpunct.grouping = g_wideGroupVtable.grouping;
+    numpunct.decimalPoint = reinterpret_cast<decltype(numpunct.decimalPoint)>(&g_grouping);
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable numpunct decimalPoint");
+    numpunct.decimalPoint = g_wideGroupVtable.decimalPoint;
+    ctype.widenMethods[1] = nullptr;
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a null ctype widenRange");
+    ctype.widenMethods[1] = reinterpret_cast<const void*>(&g_grouping);
+    Require(Throws([&] { PutWideFloat(&locale, 0, 0, "12345.67"); }), "wide _Fput rejects a non-executable ctype widenRange");
+    _ZNSt8numpunctIwE2idE_nid_postfix = savedPunctId;
+    _ZNSt5ctypeIwE2idE_nid_postfix = savedCtypeId;
+}
+
 void CheckErrors() {
     GuestLocale::Implementation** classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
     GuestLocale::IosBase ios{};
@@ -163,6 +239,11 @@ void CheckErrors() {
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, nullptr, u'*', digits, 3); }), "wide _Fput rejects null stream");
     GuestLocale::IosBase noLocale{};
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &noLocale, u'*', digits, 3); }), "wide _Fput rejects stream without locale");
+    auto* const unmappedStream = reinterpret_cast<GuestLocale::IosBase*>(std::uintptr_t{0x10});
+    Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, unmappedStream, u'*', digits, 3); }), "wide _Fput rejects an unreadable stream");
+    GuestLocale::IosBase unmappedLocale{};
+    unmappedLocale.locale = reinterpret_cast<GuestLocale::Implementation**>(std::uintptr_t{0x10});
+    Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &unmappedLocale, u'*', digits, 3); }), "wide _Fput rejects an unreadable locale pointer");
     Require(Throws([&] { WideFloatPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', nullptr, 1); }), "wide _Fput rejects null digits with positive count");
 }
 
@@ -177,6 +258,7 @@ int main() {
     ApplicationHeapRegister_nid_no_patch(api.data());
     CheckFormatting();
     CheckPunctuationAndWiden();
+    CheckNullCallbacks();
     CheckErrors();
     std::puts("libc internal wide num_put float field checks passed");
     return 0;

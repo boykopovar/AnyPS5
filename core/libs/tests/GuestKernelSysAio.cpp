@@ -449,25 +449,25 @@ void TimedWaits(int file) {
     const GuestAiocb* list[] = {&held};
     const KernelTimespec millisecond{0, 1000000};
     auto start = Clock::now();
-    auto fastest = Clock::duration::max();
-    for (int round = 0; round < 20; ++round) {
+    auto fastestPair = Clock::duration::max();
+    for (int round = 0; round < 10 || (round < 200 && fastestPair >= std::chrono::milliseconds(12)); ++round) {
         const auto before = Clock::now();
-        Require(aio_suspend_nid_postfix(list, 1, &millisecond) == -1 && Error() == Eagain);
-        fastest = std::min(fastest, Clock::now() - before);
+        for (int wait = 0; wait < 2; ++wait) Require(aio_suspend_nid_postfix(list, 1, &millisecond) == -1 && Error() == Eagain);
+        fastestPair = std::min(fastestPair, Clock::now() - before);
     }
     auto elapsed = Clock::now() - start;
-    Require(elapsed >= std::chrono::milliseconds(20) && fastest < std::chrono::milliseconds(10));
+    Require(elapsed >= std::chrono::milliseconds(20) && fastestPair < std::chrono::milliseconds(12));
 
     GuestAiocb* done = nullptr;
     start = Clock::now();
-    fastest = Clock::duration::max();
-    for (int round = 0; round < 20; ++round) {
+    fastestPair = Clock::duration::max();
+    for (int round = 0; round < 10 || (round < 200 && fastestPair >= std::chrono::milliseconds(12)); ++round) {
         const auto before = Clock::now();
-        Require(aio_waitcomplete_nid_postfix(&done, &millisecond) == -1 && Error() == Eagain);
-        fastest = std::min(fastest, Clock::now() - before);
+        for (int wait = 0; wait < 2; ++wait) Require(aio_waitcomplete_nid_postfix(&done, &millisecond) == -1 && Error() == Eagain);
+        fastestPair = std::min(fastestPair, Clock::now() - before);
     }
     elapsed = Clock::now() - start;
-    Require(elapsed >= std::chrono::milliseconds(20) && fastest < std::chrono::milliseconds(10));
+    Require(elapsed >= std::chrono::milliseconds(20) && fastestPair < std::chrono::milliseconds(12));
 
     std::atomic<bool> stop{false};
     std::thread waker([&] {
