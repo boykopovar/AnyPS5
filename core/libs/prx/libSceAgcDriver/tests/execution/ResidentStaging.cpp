@@ -883,6 +883,32 @@ std::string LaterViewSeesOwedBytes(const Scene& scene) {
     const auto counts = delta.Now();
     return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
 }
+
+std::string OtherViewWaitsForCopyBack(const Scene& scene) {
+    if (scene.shared == nullptr) return {};
+    auto& shared = *scene.shared;
+    scene.Reset();
+    const auto view = shared.MapView();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), shared.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    static_cast<void>(AgcDriver::Graphics::LandResidentShadows(shared.Address(), shared.bytes, AgcDriver::Graphics::ResidentLand::Access));
+    const auto recorded = delta.Now();
+    AgcDriver::GuestMemory::FlushGpuWrites(view, shared.bytes);
+    auto failure = NodeMismatchesAt(view, true, false);
+    if (!failure.empty()) failure = "read through the other view while the copy-back was recorded but not yet run: " + failure;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1 || idle.landed != 0) failure = "the storing draw did not leave its shadow owed: " + Describe(idle);
+        else if (recorded.landedAccess != 1 || recorded.owed != 0) failure = "the access through the first view did not record the copy-back: " + Describe(recorded);
+    }
+    AgcDriver::GuestMemory::FlushGpuWrites(shared.Address(), shared.bytes);
+    scene.Release();
+    const auto counts = delta.Now();
+    return Join({failure, NodeMismatches(shared, true, false), TargetMismatches(scene.targetA), SwitchOffChecks(scene, counts), NothingLeftOwed()});
+}
 #endif
 
 std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
@@ -958,6 +984,7 @@ void RunAll(const Scene& scene, std::vector<std::string>& failures) {
         {"two dispatches filling one staged buffer", DispatchesShareOneShadow},
 #ifdef _WIN32
         {"a CPU access through a guest view mapped after a draw stored", LaterViewSeesOwedBytes},
+        {"a CPU access through a second view while the copy-back is in flight", OtherViewWaitsForCopyBack},
 #endif
         {"work scoped to a second device", OtherDeviceLeavesShadowOwed},
     };

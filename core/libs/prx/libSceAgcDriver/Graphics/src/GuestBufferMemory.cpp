@@ -9884,6 +9884,7 @@ bool ownedElsewhere(const PassShadow& shadow, VkDevice device, const Recorder* r
 }
 
 bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder, ResidentLand cause) {
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> views;
     {
         std::lock_guard lock(Passes().mutex);
         if (!shadow->counted || shadow->landing) return false;
@@ -9895,6 +9896,9 @@ bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder,
             return false;
         }
         shadow->landing = true;
+        for (const auto& view : shadow->reach) {
+            if (view != std::pair{shadow->begin, shadow->end}) views.push_back(view);
+        }
     }
     const auto owed = shadow->owed;
     try {
@@ -9902,6 +9906,10 @@ bool landResident(const std::shared_ptr<PassShadow>& shadow, Recorder& recorder,
         if (!owed.empty()) {
             recorder.NotePendingWrites(owed);
             for (const auto& [from, to] : owed) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
+            if (!views.empty()) {
+                recorder.NotePendingWrites(views);
+                for (const auto& [from, to] : views) GuestMemory::MarkWritten(from, static_cast<std::size_t>(to - from));
+            }
         }
     } catch (...) {
         std::lock_guard lock(Passes().mutex);
