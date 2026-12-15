@@ -54,6 +54,11 @@ void fileContents(const std::filesystem::path& directory) {
             output.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
         output.close();
         require(static_cast<bool>(output), "Cannot prepare the prefix-read fixture");
+        const Io::FileReader reader;
+        const auto name = Io::Utf8Path(path);
+        require(reader.ReadLimited(name, expected.size()) == expected, "Incorrect bounded read at exact size");
+        if (!expected.empty())
+            requireError([&] { reader.ReadLimited(name, expected.size() - 1); }, "File exceeds input limit: " + name);
         prefixes(path, expected);
         require(Io::FileReader().Read(Io::Utf8Path(path)) == expected, "Prefix reads changed the input file");
     }

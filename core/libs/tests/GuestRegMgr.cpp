@@ -253,9 +253,9 @@ static void CheckStringAndMemsetHelpers() {
     Require(errno == 71);
     Require(sceRegMgrMemset(nullptr, 0xAA, 4) == errorPtr);
     Require(errno == 71);
-    Require(sceRegMgrMemset(reinterpret_cast<void*>(0x10), 0xAA, 4) == errorPtr);
+    Require(Faults([&] { sceRegMgrMemset(reinterpret_cast<void*>(0x10), 0xAA, 4); }));
     Require(errno == 71);
-    Require(sceRegMgrMemset(pages + page - 2, 0xAA, 4) == errorPtr);
+    Require(Faults([&] { sceRegMgrMemset(pages + page - 2, 0xAA, 4); }));
     Require(errno == 71);
 
     char copied[8];
@@ -283,10 +283,10 @@ static void CheckStringAndMemsetHelpers() {
     Require(errno == 71);
     Require(copied[0] == 0x5A);
 
-    Require(sceRegMgrStrncpy(copied, reinterpret_cast<const char*>(0x10), 4) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(copied, reinterpret_cast<const char*>(0x10), 4); }));
     Require(errno == 71);
     Require(copied[0] == 0x5A);
-    Require(sceRegMgrStrncpy(reinterpret_cast<char*>(0x10), "abc", 4) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(reinterpret_cast<char*>(0x10), "abc", 4); }));
     Require(errno == 71);
 
     char* input = pages + page - 3;
@@ -298,7 +298,7 @@ static void CheckStringAndMemsetHelpers() {
 
     std::memcpy(input, "abc", 3);
     std::memset(copied, 0x5A, sizeof(copied));
-    Require(sceRegMgrStrncpy(copied, input, sizeof(copied)) == errorStr);
+    Require(Faults([&] { sceRegMgrStrncpy(copied, input, sizeof(copied)); }));
     Require(errno == 71);
     Require(copied[0] == 0x5A);
 

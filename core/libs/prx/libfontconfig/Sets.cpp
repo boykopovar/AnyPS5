@@ -1,28 +1,57 @@
 #include "prx/libfontconfig/include/Sets.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <algorithm>
 #include <cstdarg>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <string>
 
 namespace {
-
-char* CopyObject(const char* object) {
-    const std::size_t size = std::strlen(object) + 1;
-    char* copy = static_cast<char*>(std::malloc(size));
-    if (!copy) return nullptr;
-    std::memcpy(copy, object, size);
-    return copy;
-}
 
 bool ReadGuestBytes(void* destination, const void* source, std::size_t bytes) {
     const int savedErrno = errno;
     const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     return ok;
+}
+
+bool ReadGuestCString(const char* source, std::string& destination) {
+    destination.clear();
+    const auto base = reinterpret_cast<std::uintptr_t>(source);
+    std::size_t offset = 0;
+    for (;;) {
+        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+        const auto current = base + offset;
+        const std::size_t toPageEnd = 4096u - (current % 4096u);
+        const std::size_t chunk = toPageEnd < 256u ? toPageEnd : 256u;
+        char buffer[256];
+        if (!ReadGuestBytes(buffer, reinterpret_cast<const void*>(current), chunk)) return false;
+        if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
+            destination.append(buffer, static_cast<std::size_t>(end - buffer));
+            return true;
+        }
+        destination.append(buffer, chunk);
+        offset += chunk;
+    }
+}
+
+char* CopyObject(const char* object, const char* caller) {
+    std::string text;
+    try {
+        if (!ReadGuestCString(object, text)) GuestFault_nid_no_patch(caller);
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+    char* copy = static_cast<char*>(std::malloc(text.size() + 1));
+    if (!copy) return nullptr;
+    std::memcpy(copy, text.c_str(), text.size() + 1);
+    return copy;
 }
 
 bool WriteGuestBytes(void* destination, const void* source, std::size_t bytes) {
@@ -46,23 +75,28 @@ int APS5_VABI FcFontSetAdd(FcFontSet* set, FcPattern* pattern) {
     if (!ReadGuestBytes(&record, set, sizeof(record))) GuestFault_nid_no_patch(__func__);
     if (record.nfont < 0 || record.sfont < 0 || record.nfont >= 1024)
         return 0;
-    const bool grows = record.nfont >= record.sfont / static_cast<int>(sizeof(FcPattern*));
+    if (record.nfont > 0 && !record.fonts) return 0;
+    const auto existing = static_cast<std::size_t>(record.nfont) * sizeof(FcPattern*);
+    const auto required = existing + sizeof(FcPattern*);
+    const bool grows = required > static_cast<std::size_t>(record.sfont);
     FcFontSet updated = record;
     void* grown = nullptr;
     if (grows) {
-        if (record.sfont >= 8192) return 0;
-        constexpr int increment = 16 * sizeof(FcPattern*);
-        if (record.sfont > std::numeric_limits<int>::max() - increment) return 0;
-        const auto next = static_cast<std::size_t>(record.sfont + increment);
+        if (record.sfont >= 8192 || required > 8192) return 0;
+        constexpr std::size_t increment = 16 * sizeof(FcPattern*);
+        const auto base = std::max(static_cast<std::size_t>(record.sfont), existing);
+        const auto next = std::min<std::size_t>(8192, base + increment);
+        if (next < required) return 0;
         grown = std::malloc(next);
         if (!grown) return 0;
-        const auto existing = static_cast<std::size_t>(record.nfont) * sizeof(FcPattern*);
         if (existing && !ReadGuestBytes(grown, record.fonts, existing)) {
             std::free(grown);
             GuestFault_nid_no_patch(__func__);
         }
         updated.fonts = static_cast<FcPattern**>(grown);
         updated.sfont = static_cast<int>(next);
+    } else if (!record.fonts) {
+        return 0;
     }
     FcPattern* duplicate = FcPatternDuplicate_nid_postfix(pattern);
     if (!duplicate) {
@@ -140,13 +174,23 @@ FcObjectSet* APS5_VABI FcObjectSetBuild(const char* first, ...) {
     va_start(args, first);
 #endif
     bool ok = true;
-    for (const char* object = first; object; object = va_arg(args, const char*)) {
-        char* copy = CopyObject(object);
-        if (!copy) {
-            ok = false;
-            break;
+    try {
+        for (const char* object = first; object; object = va_arg(args, const char*)) {
+            char* copy = CopyObject(object, __func__);
+            if (!copy) {
+                ok = false;
+                break;
+            }
+            set->objects[set->nobject++] = copy;
         }
-        set->objects[set->nobject++] = copy;
+    } catch (...) {
+#ifdef _WIN32
+        __builtin_sysv_va_end(args);
+#else
+        va_end(args);
+#endif
+        FcObjectSetDestroy(set);
+        throw;
     }
 #ifdef _WIN32
     __builtin_sysv_va_end(args);

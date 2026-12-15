@@ -86,7 +86,7 @@ void installProcessParameters(bool present = true) {
     DWORD restored = 0;
     VirtualProtect(target, sizeof(*target), oldProtect, &restored);
 #elif defined(__linux__) || defined(__APPLE__)
-    require(ProcessParametersFixture::Install(process.data(), process.size()));
+    require(ProcessParametersFixture::Install(process.data(), present ? process.size() : 0));
 #endif
 }
 
@@ -319,7 +319,6 @@ int main(int argc, char** argv) {
         require(initializes == 1);
         return 0;
     }
-#ifdef _WIN32
     if (argc > 1 && std::strcmp(argv[1], "none") == 0) {
         installProcessParameters(false);
         auto* pointer = static_cast<unsigned char*>(_Znwm_nid_postfix(40));
@@ -335,7 +334,6 @@ int main(int argc, char** argv) {
         ApplicationHeapFree_nid_no_patch(aligned);
         return 0;
     }
-#endif
     if (argc > 1 && std::strcmp(argv[1], "default") == 0) {
         std::array<void*, 10> partial{};
         partial[0] = reinterpret_cast<void*>(&allocate);

@@ -1,0 +1,11 @@
+# libSceOpusDec
+
+## change [sceOpusDecGetAjmContext]
+
+- [sceOpusDecGetAjmContext](../../../core/libs/prx/libSceOpusDec/Export.cpp) hashes to `OyDFNZOLrp0`. The public 3.20 catalogue does not list it. Two version-labelled images contain function records `OyDFNZOLrp0#D#A` and `OyDFNZOLrp0#E#A`, respectively. Dynamic metadata maps those library IDs and module ID 0 to `libSceOpusDec`. The older module words are `0x08540001` and `0x03200004`. The later ones are `0x13590001` and `0x13600007`. Their 15 and 30 function NIDs have sorted-LF SHA-256 values `f4a21bfa5759129658496cfc706b1aa43d45e5c38f04838e964b09dc97e37cbf` and `323309a804d747d76ac694770153c20644f7d30b210ca7eaaf6c15f949e05837`, using the [static ELF membership procedure](https://github.com/boykopovar/AnyPS5/pull/12367#issuecomment-6470603298). Labels do not authenticate retail provenance. The digests identify NID sets only. Independent verification requires matching images.
+
+## add Functional
+
+- [sceOpusDecGetAjmContext and sceOpusMultistreamDecGetAjmContext](../../../core/libs/prx/libSceOpusDec/Export.cpp) copy a 32-bit word from guest state +0x88 and +0x90 respectively, even for an unregistered state. A null state returns `0x81740000` before the null-output check, which returns 0 without reading state. These are the [firmware 13.42 loads at 0x1fc and 0x115c](https://github.com/boykopovar/AnyPS5/pull/19122). A [13.60 payload](https://github.com/boykopovar/AnyPS5/pull/24660) confirmed the null cases. Inaccessible memory throws as a host safeguard.
+
+- [Opus decoder context storage](../../../core/libs/prx/libSceOpusDec/include/OpusDecoder.hpp) writes the host context ID into that word when Create or CreateEx succeeds. This is inferred from the getters, the [13.42 Cancel loads at 0xf95 and 0x2015 and implicit multistream Create at 0x11db](https://github.com/boykopovar/AnyPS5/pull/19494) and [single-stream Create](https://github.com/boykopovar/AnyPS5/pull/25121). The creation stores were not observed. The host registry still owns the decoder independently of guest edits. The IDs do not register with AJM. If Terminate releases an idle module context, the next implicit Create obtains a new one. Console release and recreation behavior remains unmeasured.

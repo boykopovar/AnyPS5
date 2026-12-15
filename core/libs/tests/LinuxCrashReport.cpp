@@ -534,7 +534,8 @@ int main(int argc, char** argv) {
         const auto taken = run("hang-signal-taken", 0);
         Expect(Has(taken, "[libc] APS5_HANG_DUMP_SECS unavailable: host signal ") && Has(taken, "no dump was made") && !Has(taken, "timed dump"), "a taken dump signal was not refused");
         const auto ignored = run("hang-not-a-number", 0);
-        Expect(Has(ignored, "no dump was made") && !Has(ignored, "APS5_HANG_DUMP_SECS"), "a value that is not a number was not ignored");
+        Expect(Has(ignored, "[libc] APS5_HANG_DUMP_SECS: ignoring invalid value"), "invalid dump time warning missing");
+        Expect(Has(ignored, "no dump was made") && !Has(ignored, "timed dump"), "invalid dump time started the watchdog");
     } else return 2;
     std::filesystem::remove_all(root);
     if (failures != 0) return 1;

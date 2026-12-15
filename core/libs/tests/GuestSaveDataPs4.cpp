@@ -28,6 +28,7 @@ constexpr int SaveDataErrorNotInitialized = -2137063423;
 constexpr int SaveDataErrorNotFound = -2137063416;
 constexpr int SaveDataErrorNotMounted = -2137063420;
 constexpr int SaveDataErrorBusy = -2137063421;
+constexpr int SaveDataErrorInternal = -2137063413;
 constexpr int SaveDataErrorInvalidLoginUser = -2137063407;
 constexpr int SaveDataErrorMountFull = -2137063412;
 constexpr std::uint32_t MountReadWrite = 2;
@@ -195,6 +196,91 @@ void TestSaveDataMemoryV1() {
     Check(sceSaveDataTerminate() == 0, "Terminate after v1 Initialize");
 }
 
+void TestLegacySaveDataMemory() {
+    constexpr std::array<char, 8> legacyBytes{'o', 'l', 'd', '\0', 's', 'a', 'v', 'e'};
+    constexpr std::array<char, 8> currentBytes{'n', 'e', 'w', '\0', 's', 'a', 'v', 'e'};
+    constexpr std::array<char, 16> grownBytes{'o', 'l', 'd', '\0', 's', 'a', 'v', 'e'};
+    const auto writeFixture = [&](const std::filesystem::path& path, const std::array<char, 8>& bytes) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream file(path, std::ios::binary);
+        file.write(bytes.data(), bytes.size());
+        file.close();
+        Check(static_cast<bool>(file), "write save-data fixture " + path.string());
+    };
+    const auto legacySlot0 = std::filesystem::path("_sd/sce_sdmemory/17/memory.dat");
+    const auto legacySlot2 = std::filesystem::path("_sd/sce_sdmemory2/17/memory.dat");
+    const auto legacySlot3 = std::filesystem::path("_sd/sce_sdmemory3/17/memory.dat");
+    const auto legacyRetry = std::filesystem::path("_sd/sce_sdmemory/18/memory.dat");
+    const auto blockedSlotDirectory = std::filesystem::path("_sd_mem/u18");
+    writeFixture(legacySlot0, legacyBytes);
+    writeFixture(legacySlot2, legacyBytes);
+    writeFixture(legacySlot3, legacyBytes);
+    writeFixture("_sd_mem/u17/slot3.bin", currentBytes);
+    writeFixture(legacyRetry, legacyBytes);
+    writeFixture(blockedSlotDirectory, currentBytes);
+
+    Check(sceSaveDataInitialize(nullptr) == 0, "Initialize before legacy memory setup");
+    SaveDataMemorySetup2 setup{};
+    setup.user_id = 17;
+    setup.memory_size = grownBytes.size();
+    SaveDataMemorySetupResult result{};
+    Check(sceSaveDataSetupSaveDataMemory2(&setup, &result) == 0, "setup legacy slot 0");
+    Check(result.existed_memory_size == legacyBytes.size(), "legacy slot 0 reports its existing size");
+    std::array<char, 16> read{};
+    Check(sceSaveDataGetSaveDataMemory(17, read.data(), read.size(), 0) == 0 && read == grownBytes,
+          "legacy slot 0 preserves bytes and zero-fills growth");
+
+    SaveDataMemoryData data{};
+    data.buf = read.data();
+    SaveDataMemoryGet2 get{};
+    get.user_id = 17;
+    get.data = &data;
+    setup.slot_id = 2;
+    setup.memory_size = 4;
+    result = {};
+    Check(sceSaveDataSetupSaveDataMemory2(&setup, &result) == 0, "setup legacy slot 2");
+    Check(result.existed_memory_size == legacyBytes.size(), "legacy slot 2 reports its existing size");
+    get.slot_id = 2;
+    data.buf_size = legacyBytes.size();
+    read = {};
+    Check(sceSaveDataGetSaveDataMemory2(&get) == 0 && read == grownBytes,
+          "legacy slot 2 preserves bytes beyond a smaller setup size");
+
+    setup.slot_id = 3;
+    setup.memory_size = currentBytes.size();
+    result = {};
+    Check(sceSaveDataSetupSaveDataMemory2(&setup, &result) == 0 && result.existed_memory_size == currentBytes.size(),
+          "setup slot 3 uses its current file");
+    get.slot_id = 3;
+    std::array<char, 8> current{};
+    data.buf = current.data();
+    Check(sceSaveDataGetSaveDataMemory2(&get) == 0 && current == currentBytes,
+          "legacy memory does not replace existing current memory");
+
+    setup.user_id = 18;
+    setup.slot_id = 0;
+    setup.memory_size = legacyBytes.size();
+    result = {};
+    Check(sceSaveDataSetupSaveDataMemory2(&setup, &result) == SaveDataErrorInternal,
+          "legacy import reports a blocked destination");
+    Check(std::filesystem::is_regular_file(blockedSlotDirectory), "legacy import does not replace the obstruction");
+    std::filesystem::remove(blockedSlotDirectory);
+    Check(sceSaveDataSetupSaveDataMemory2(&setup, &result) == 0 && result.existed_memory_size == legacyBytes.size(),
+          "legacy import retry reports the original size");
+    current = {};
+    Check(sceSaveDataGetSaveDataMemory(18, current.data(), current.size(), 0) == 0 && current == legacyBytes,
+          "legacy import retry recovers the original data");
+
+    for (const auto& path : {legacySlot0, legacySlot2, legacySlot3, legacyRetry}) {
+        std::array<char, 8> stored{};
+        std::ifstream file(path, std::ios::binary);
+        Check(static_cast<bool>(file.read(stored.data(), stored.size())) && stored == legacyBytes &&
+                  file.peek() == std::char_traits<char>::eof(),
+              "legacy fixture is left intact " + path.string());
+    }
+    Check(sceSaveDataTerminate() == 0, "Terminate after legacy memory setup");
+}
+
 void TestInitialize2() {
     using Initialize2 = int (APS5_VABI*)(const void*);
 #ifdef _WIN32
@@ -283,6 +369,7 @@ int main() {
     TestTransferringMountPs4();
     TestDirNameSearchPs4();
     TestSaveDataMemoryV1();
+    TestLegacySaveDataMemory();
     TestInitialize2();
     TestMountPs4();
     TestMount2();

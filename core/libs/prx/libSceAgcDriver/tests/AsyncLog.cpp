@@ -151,11 +151,113 @@ void LongLine() {
 
 void Coalescing() {
     auto& log = AgcDriver::AsyncLog::Get();
+    log.FlushCoalesced(nullptr);
     const std::string line = "[gpu] coalescing test line\n";
     int printed = 0;
     for (int i = 0; i < 50; ++i) printed += log.Admit(line) ? 1 : 0;
     Check(printed == 3, "identical lines in one window were not limited to the first three");
     Check(log.Admit("[gpu] another line\n"), "a different line was suppressed");
+    Check(log.FlushCoalesced(nullptr) == 47, "flushing active coalesced windows did not report suppressed repeats");
+}
+
+void CoalescingExpiryAndFlush() {
+    std::FILE* file = TemporaryFile::Open();
+    Check(file != nullptr, "temporary file");
+    auto& log = AgcDriver::AsyncLog::Get();
+    log.FlushCoalesced(nullptr);
+    const auto t0 = Clock::now();
+    const std::string line = "[gpu] deferred write-back failed: busy\n";
+    int admitted = 0;
+    for (int i = 0; i < 10; ++i) admitted += log.AdmitAt(line, t0 + std::chrono::milliseconds(i * 100), file) ? 1 : 0;
+    Check(admitted == 3, "first window did not admit exactly three lines");
+    Check(ReadAll(file).empty(), "summary was emitted before window expiry");
+    std::fseek(file, 0, SEEK_END);
+    Check(log.AdmitAt(line, t0 + AgcDriver::AsyncLog::CoalesceWindow, file), "first line of next window was not admitted");
+    const std::string afterExpiry = ReadAll(file);
+    std::fseek(file, 0, SEEK_END);
+    Check(afterExpiry == "[gpu] deferred write-back failed: busy (repeated 7 more times in the last 10 s)\n",
+          "window expiry summary did not match expected suppressed count");
+    int nextAdmitted = 0;
+    for (int i = 0; i < 4; ++i) nextAdmitted += log.AdmitAt(line, t0 + AgcDriver::AsyncLog::CoalesceWindow + std::chrono::seconds(1), file) ? 1 : 0;
+    Check(nextAdmitted == 2, "second window did not admit two more lines after reset");
+    const std::uint64_t flushed = log.FlushCoalesced(file);
+    Check(flushed == 2, "FlushCoalesced did not report pending suppressed count");
+    const std::string afterFlush = ReadAll(file);
+    std::fseek(file, 0, SEEK_END);
+    Check(afterFlush.find("(repeated 2 more times in the last 10 s)\n") != std::string::npos,
+          "FlushCoalesced did not write pending suppression summary");
+    Check(log.FlushCoalesced(file) == 0, "second FlushCoalesced emitted duplicate summaries");
+    std::fclose(file);
+}
+
+void CoalescingBoundsAndConcurrency() {
+    std::FILE* file = TemporaryFile::Open();
+    Check(file != nullptr, "temporary file");
+    auto& log = AgcDriver::AsyncLog::Get();
+    log.FlushCoalesced(nullptr);
+    const auto t0 = Clock::now();
+    const std::uint64_t overflowBefore = log.CoalesceOverflowCount();
+    const std::string oversized(AgcDriver::AsyncLog::CoalesceMaxKeyBytes + 1, 'z');
+    Check(log.AdmitAt(oversized, t0, file), "oversized line was not admitted");
+    Check(log.CoalesceOverflowCount() == overflowBefore + 1, "oversized line did not increment overflow counter");
+    for (std::size_t i = 0; i < AgcDriver::AsyncLog::CoalesceKeys; ++i) {
+        Check(log.AdmitAt("[gpu] key " + std::to_string(i) + "\n", t0, file), "distinct key within capacity was not admitted");
+    }
+    const std::uint64_t overflowAtCap = log.CoalesceOverflowCount();
+    Check(log.AdmitAt("[gpu] key overflow\n", t0, file), "distinct key above capacity was not admitted");
+    Check(log.CoalesceOverflowCount() == overflowAtCap + 1, "capacity overflow did not increment overflow counter");
+    log.FlushCoalesced(nullptr);
+
+    const std::size_t maxKeySlots = AgcDriver::AsyncLog::CoalesceMaxBytes / AgcDriver::AsyncLog::CoalesceMaxKeyBytes;
+    const auto makeMaxKey = [](std::size_t index) {
+        const std::string prefix = "[gpu] big-" + std::to_string(index) + "-";
+        return prefix + std::string(AgcDriver::AsyncLog::CoalesceMaxKeyBytes - prefix.size(), 'a');
+    };
+    const std::uint64_t overflowBeforeBytes = log.CoalesceOverflowCount();
+    for (std::size_t i = 0; i < maxKeySlots; ++i) {
+        Check(log.AdmitAt(makeMaxKey(i), t0, file), "large key within byte budget was not admitted");
+    }
+    Check(log.CoalesceOverflowCount() == overflowBeforeBytes, "large keys within byte budget triggered overflow");
+    Check(log.AdmitAt(makeMaxKey(maxKeySlots), t0, file), "large key above byte budget was not admitted");
+    Check(log.CoalesceOverflowCount() == overflowBeforeBytes + 1, "total-bytes cap did not increment overflow counter");
+    log.FlushCoalesced(nullptr);
+
+    const auto expired = Clock::now() - AgcDriver::AsyncLog::CoalesceWindow - std::chrono::seconds(1);
+    for (std::size_t i = 0; i < maxKeySlots; ++i) {
+        Check(log.AdmitAt(makeMaxKey(i), expired, file), "expired large key was not admitted");
+    }
+    bool reclaimed = false;
+    const auto reclaimDeadline = Clock::now() + 3s;
+    const std::string probeKey = makeMaxKey(maxKeySlots + 1);
+    while (Clock::now() < reclaimDeadline) {
+        const std::uint64_t beforeProbe = log.CoalesceOverflowCount();
+        log.AdmitAt(probeKey, Clock::now(), file);
+        if (log.CoalesceOverflowCount() == beforeProbe) {
+            reclaimed = true;
+            break;
+        }
+        std::this_thread::sleep_for(25ms);
+    }
+    Check(reclaimed, "housekeeping did not reclaim coalesceBytes after window expiry");
+    log.FlushCoalesced(nullptr);
+
+    for (int i = 0; i < 5; ++i) log.AdmitAt("[gpu] flush-at-end repeat\n", Clock::now(), nullptr);
+    AgcDriver::AsyncLog::FlushAtEnd();
+    Check(log.FlushCoalesced(file) == 0, "FlushAtEnd did not flush pending coalesced summaries");
+
+    std::atomic<int> admitted{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&] {
+            for (int i = 0; i < 25; ++i) {
+                if (log.AdmitAt("[gpu] concurrent error\n", t0, file)) admitted.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    Check(admitted.load() == 3, "concurrent producers did not admit exactly three lines");
+    Check(log.FlushCoalesced(file) == 97, "concurrent producers lost suppressed repeats");
+    std::fclose(file);
 }
 
 void FlushWaitsForHeldStream() {
@@ -324,11 +426,58 @@ void LinesSurviveEnd(const std::string& self, const std::string& mode) {
     Check(text == expected, "lines queued before the process ended were lost or changed");
 }
 
+[[noreturn]] void CoalescedBlockedChild() {
+#ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#else
+    const rlimit noCore{0, 0};
+    setrlimit(RLIMIT_CORE, &noCore);
+#endif
+#ifdef __linux__
+    prctl(PR_SET_DUMPABLE, 0);
+#endif
+    std::thread([] {
+        std::this_thread::sleep_for(6s);
+        std::_Exit(99);
+    }).detach();
+    AgcDriver::InstallAsyncLog_nid_no_patch();
+    auto& log = AgcDriver::AsyncLog::Get();
+    log.FlushCoalesced(nullptr);
+    for (int i = 0; i < 5; ++i) log.AdmitAt("[gpu] held stderr coalesced summary\n", Clock::now(), nullptr);
+    HeldStream held(stderr);
+    const auto start = Clock::now();
+    AgcDriver::AsyncLog::FlushAtEnd();
+    const auto elapsed = Clock::now() - start;
+    if (elapsed < 1900ms || elapsed >= 4500ms) std::_Exit(2);
+    held.Release();
+    std::_Exit(0);
+}
+
+void FlushAtEndBoundedWithHeldStderr(const std::string& self) {
+#ifdef _WIN32
+    (void)self;
+    std::wstring executable(32768, L'\0');
+    executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    const std::wstring command = L"\"\"" + executable + L"\" child-coalesced-blocked\"";
+    const auto start = Clock::now();
+    const int status = _wsystem(command.c_str());
+#else
+    const std::string command = Quote(self) + " child-coalesced-blocked";
+    const auto start = Clock::now();
+    const int status = std::system(command.c_str());
+#endif
+    const auto lived = Clock::now() - start;
+    Check(status == 0, "FlushAtEnd with held stderr and pending coalesced summary failed or timed out");
+    Check(lived >= 1900ms && lived < 5500ms, "FlushAtEnd with held stderr did not return within the bounded window");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         ClearLogEnvironment();
+        if (argc == 2 && std::strcmp(argv[1], "child-coalesced-blocked") == 0) CoalescedBlockedChild();
         if (argc == 4 && std::strcmp(argv[1], "child") == 0) EndChild(argv[2], argv[3]);
         if (argc == 2 && std::strcmp(argv[1], "fatal") == 0) {
             LinesSurviveEnd(argv[0], "abort");
@@ -344,9 +493,12 @@ int main(int argc, char** argv) {
         OrderPerThread();
         LongLine();
         Coalescing();
+        CoalescingExpiryAndFlush();
+        CoalescingBoundsAndConcurrency();
         FlushWaitsForHeldStream();
         BoundedFlushGivesUp();
         FullQueueBlocksCaller();
+        FlushAtEndBoundedWithHeldStderr(argv[0]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << std::endl;
         return 1;

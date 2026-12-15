@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -102,8 +103,20 @@ extern "C" void AgcDriverWaitIdle_nid_postfix() try {
     LibcAwaitExit_nid_postfix();
 }
 
+extern "C" void AgcDriverWaitForVideoOutReopen_nid_no_patch(std::uint32_t handle, std::uint64_t address, std::size_t bytes) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitForVideoOutReopen(handle, address, bytes);
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
 extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
     AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds));
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
+extern "C" void AgcDriverWaitGnmSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds), true);
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }
@@ -225,6 +238,10 @@ extern "C" bool AgcDriverSettled_nid_postfix() {
     return AgcDriver::DriverDetail::Driver::Get().Settled();
 }
 
+extern "C" void AgcDriverUnsettledState_nid_postfix(AgcDriver::UnsettledState* state) {
+    *state = AgcDriver::DriverDetail::Driver::Get().Unsettled();
+}
+
 extern "C" void AgcDriverSubmitFlip_nid_postfix(const AgcDriver::FlipInfo& info) try {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     if (recorder == nullptr) {
@@ -263,6 +280,10 @@ extern "C" void AgcDriverDrawProfileTotals_nid_no_patch(AgcDriver::DrawProfileTo
 
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {
     AgcDriver::Graphics::Recorder::RequestBatchStamps();
+}
+
+extern "C" void AgcDriverProfileLine_nid_postfix(const char* line) {
+    AgcDriver::ProfilePrint_nid_no_patch(line);
 }
 
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)()) {
@@ -340,6 +361,14 @@ void captureFailure(std::exception_ptr* failure, Work&& work) noexcept {
     }
 }
 
+}
+
+extern "C" void AgcDriverSetPacketObserver_nid_no_patch(AgcDriver::IPacketObserver* observer, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().SetPacketObserver(observer); });
+}
+
+extern "C" void AgcDriverFinishObservedWork_nid_no_patch(std::uint32_t queue, std::exception_ptr* failure) {
+    captureFailure(failure, [&] { AgcDriver::DriverDetail::Driver::Get().FinishObservedWork(queue); });
 }
 
 extern "C" void AgcDriverFlushGuestMemory_nid_no_patch(std::uint64_t address, std::size_t bytes, std::exception_ptr* failure) {

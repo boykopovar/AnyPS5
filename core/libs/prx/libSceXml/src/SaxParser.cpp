@@ -446,7 +446,7 @@ int ParserReset(XmlHandle* self) {
 
 int ParserSetDocumentHandler(XmlHandle* self, void* handler) {
     if (self == nullptr) throw std::invalid_argument("sce::Xml::Sax::Parser::setDocumentHandler: null object");
-    if (self->impl == nullptr) throw std::logic_error("sce::Xml::Sax::Parser::setDocumentHandler: the 13.42 module returns without setting a result before initialize");
+    if (self->impl == nullptr) return 0;
     ParserState* state = StateOf(self);
     if (state->adapterBlock != nullptr) {
         Deallocate(state, state->adapterBlock);

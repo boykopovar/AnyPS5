@@ -28,7 +28,7 @@ void RequireTerminateWins(Finish finish) {
     std::atomic<int> done{0};
     std::thread terminator([&] {
         for (int i = 1; i <= kRaceRounds; ++i) {
-            while (round.load() != i) {}
+            while (round.load() != i) std::this_thread::yield();
             sceNpSnsFacebookDialogTerminate();
             done.fetch_add(1);
         }
@@ -37,7 +37,7 @@ void RequireTerminateWins(Finish finish) {
         Require(sceNpSnsFacebookDialogInitialize() == 0);
         round.store(i);
         finish();
-        while (done.load() != i) {}
+        while (done.load() != i) std::this_thread::yield();
         Require(sceNpSnsFacebookDialogGetStatus() == kStatusNone);
     }
     terminator.join();

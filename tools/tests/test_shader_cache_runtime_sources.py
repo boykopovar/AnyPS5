@@ -167,11 +167,11 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         for enabled in (False, True):
             with self.subTest(spirv_tools=enabled):
                 fixture = self.fixture(enabled)
-                generated = fixture.generated / 'ShaderCacheVersion.cpp'
+                generated = {fixture.generated / 'ShaderCacheVersion.cpp', fixture.generated / 'RequestFieldTable.cpp'}
                 selected = {Path(line) for line in (fixture.build / 'runtime-sources-Release.txt').read_text(encoding='utf-8').splitlines()}
                 self.assertEqual(set(fixture.compiled), selected)
-                self.assertNotIn(generated, fixture.sources())
-                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - {generated})
+                self.assertTrue(generated.isdisjoint(fixture.sources()))
+                self.assertEqual({path for path in fixture.sources() if path.suffix in ('.cpp', '.cc', '.cxx')}, selected - generated)
                 self.assertIn(fixture.recompiler / 'tests/DummyShaders.cpp', fixture.sources())
                 self.assertEqual(fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp' in fixture.sources(), enabled)
                 fixture.version()
@@ -298,6 +298,14 @@ class ShardTests(unittest.TestCase):
             with self.subTest(count=count):
                 sharded = [test.id() for index in range(count) for test in iter_test_cases(shard_suite(index, count))]
                 self.assertEqual(sorted(sharded), discovered)
+
+    def test_registered_shard_count_gives_each_case_its_own_shard(self):
+        discovered = list(iter_test_cases(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])))
+        registered = re.findall(r'^    def test_', Path(__file__).read_text(encoding='utf-8'), re.M)
+        self.assertEqual(len(registered), len(discovered))
+        for index in range(len(registered)):
+            with self.subTest(index=index):
+                self.assertEqual(len(list(iter_test_cases(shard_suite(index, len(registered))))), 1)
 
     def test_invalid_shard_is_rejected(self):
         for index, count in ((0, 0), (-1, 2), (2, 2)):

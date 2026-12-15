@@ -41,7 +41,7 @@ int APS5_VABI sceNpTextToSpeechInitialize(const void* param) {
     const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(bytes, param, sizeof(bytes));
     errno = savedErrno;
-    if (!copied) return SCE_NP_TTS_ERROR_INVALID_ARGUMENT;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::uint32_t value;
     std::memcpy(&value, bytes, sizeof(value));
     if (value != INITIALIZE_PARAM_VALUE) return SCE_NP_TTS_ERROR_INVALID_ARGUMENT;

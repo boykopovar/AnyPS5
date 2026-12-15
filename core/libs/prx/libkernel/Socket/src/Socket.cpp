@@ -13,6 +13,7 @@
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketSelectDeadline.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <algorithm>
 #include <array>
@@ -30,11 +31,17 @@
 
 namespace {
 
+constexpr int GuestEintr = 4;
 constexpr int GuestEbadf = 9;
 constexpr int GuestEfault = 14;
 constexpr int GuestEinval = 22;
 constexpr int SelectDescriptorLimit = 1024;
 constexpr int SelectPollSliceMilliseconds = 10;
+#ifdef _WIN32
+constexpr int SelectWaitMilliseconds = SelectPollSliceMilliseconds;
+#else
+constexpr int SelectWaitMilliseconds = 100;
+#endif
 constexpr std::size_t SelectScanBytes = 4096;
 
 struct GuestTimeval {
@@ -95,6 +102,10 @@ int Kqueues(KernelSocketPoll::Entry* entries, int count, int timeoutMilliseconds
     }
 }
 
+short WithHungUpWriter(short events, short revents) {
+    return (revents & KernelSocketPoll::HangUp) != 0 ? static_cast<short>(revents | (events & KernelSocketPoll::Writable)) : revents;
+}
+
 #ifndef _WIN32
 
 short HostEventFlags(short events) {
@@ -124,7 +135,7 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
     if (result < 0) return -errno;
     for (std::size_t index = 0; index < native.size(); ++index) {
         if ((native[index].revents & POLLNVAL) != 0) return -EBADF;
-        descriptors[index].revents = KernelEventFlags(native[index].revents);
+        descriptors[index].revents = WithHungUpWriter(descriptors[index].events, KernelEventFlags(native[index].revents));
     }
     return result;
 }
@@ -138,7 +149,8 @@ int HostPoll(KernelSocketPoll::Entry* descriptors, int count, int timeoutMillise
         for (int index = 0; index < count; ++index) {
             auto& entry = descriptors[index];
             if (!DescriptorIsOpen_nid_no_patch(entry.descriptor)) return -GuestEbadf;
-            if (!GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = KernelSocketPoll::Unknown;
+            if (GuestSockets::PipeReady(entry.descriptor, entry.events, entry.revents)) entry.revents = WithHungUpWriter(entry.events, entry.revents);
+            else entry.revents = KernelSocketPoll::Unknown;
             if (entry.revents != 0) ++ready;
         }
         if (ready > 0 || std::chrono::steady_clock::now() >= deadline) return ready;
@@ -216,6 +228,14 @@ void KernelSetSocketNativeLookup_nid_no_patch(KernelSocketPoll::NativeLookup loo
 bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native) {
     const auto lookup = g_socketNativeLookup.load();
     return lookup != nullptr && lookup(descriptor, owner, native);
+}
+
+bool KernelReapRaisedDeliveries_nid_no_patch() {
+#ifdef _WIN32
+    return TimedWait::ReapDeliveryDrain();
+#else
+    return false;
+#endif
 }
 
 static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exceptfds, const void* timeout) {
@@ -301,12 +321,13 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = limit == nullptr ? std::chrono::steady_clock::time_point::max()
         : KernelSocketSelect::DeadlineAfter(start, limit->seconds, limit->microseconds);
+    const bool waits = limit == nullptr || limit->seconds != 0 || limit->microseconds != 0;
     for (;;) {
-        int waitMilliseconds = 100;
+        int waitMilliseconds = SelectWaitMilliseconds;
         if (limit != nullptr) {
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now()).count();
             const auto roundedMilliseconds = remaining > 0 ? remaining / 1000 + (remaining % 1000 != 0) : 0;
-            waitMilliseconds = static_cast<int>(std::clamp<std::int64_t>(roundedMilliseconds, 0, 100));
+            waitMilliseconds = static_cast<int>(std::clamp<std::int64_t>(roundedMilliseconds, 0, SelectWaitMilliseconds));
         }
         if (devicesReady) waitMilliseconds = 0;
         if (groups.empty()) {
@@ -355,6 +376,10 @@ static int SelectDescriptors(int nfds, void* readfds, void* writefds, void* exce
             }
             ClearDescriptorsFrom(nfds, readfds, writefds, exceptfds);
             return ready;
+        }
+        if (waits && KernelReapRaisedDeliveries_nid_no_patch()) {
+            *__error_nid_postfix() = GuestEintr;
+            return -1;
         }
         if (limit != nullptr && std::chrono::steady_clock::now() >= deadline) {
             for (const auto& entry : requested) {

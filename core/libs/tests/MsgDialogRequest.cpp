@@ -67,14 +67,17 @@ int main() {
     Require(request.buttons.size() == 2 && request.buttons[0] == u"OK" && request.buttons[1] == u"Cancel", "OK and Cancel buttons");
     Require(request.focus == 0 && request.cancel == 1, "OK and Cancel focus and cancel");
 
-    Require(MsgDialog::BuildRequest(Parsed(MsgDialog::ButtonTypeYesNoFocusNo), request), "Yes and No with focus on No was refused");
-    Require(request.buttons.size() == 2 && request.focus == 1 && request.cancel == 1, "Yes and No with focus on No");
+    Require(MsgDialog::BuildRequest(Parsed(7), request), "Yes and No with focus on No was refused");
+    Require(request.buttons.size() == 2 && request.buttons[0] == u"Yes" && request.buttons[1] == u"No" && request.focus == 1 && request.cancel == 1, "Yes and No with focus on No");
+
+    Require(MsgDialog::BuildRequest(Parsed(8), request), "OK and Cancel with focus on Cancel was refused");
+    Require(request.buttons.size() == 2 && request.buttons[0] == u"OK" && request.buttons[1] == u"Cancel" && request.focus == 1 && request.cancel == 1, "OK and Cancel with focus on Cancel");
 
     Require(MsgDialog::BuildRequest(Parsed(MsgDialog::ButtonTypeOk, "caf\xC3\xA9"), request) && request.message == u"café", "the message is not decoded");
 
     const ModalDialogRequest kept = request;
     Require(!MsgDialog::BuildRequest(Parsed(MsgDialog::ButtonTypeNone), request), "a dialog without buttons was presented");
-    Require(!MsgDialog::BuildRequest(Parsed(5), request), "an unknown button type was presented");
+    for (const int type : {4, 5, 6, 9}) Require(!MsgDialog::BuildRequest(Parsed(type), request), "an unknown button type was presented");
     Require(!MsgDialog::BuildRequest(Parsed(-1), request), "a negative button type was presented");
     MsgDialog::ParsedParam progress = Parsed(MsgDialog::ButtonTypeOk);
     progress.mode = MsgDialog::ModeProgressBar;

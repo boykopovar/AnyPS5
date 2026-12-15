@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <pthread.h>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -30,7 +31,8 @@ void APS5_VABI OnTerm(int) {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool masks = argc < 2 || std::string_view(argv[1]) != "--first-signal";
     GuestSigaction action{};
     action.handler = reinterpret_cast<std::uintptr_t>(&OnTerm);
     Require(sigaction_nid_postfix(Term, &action, nullptr) == 0, "install the handler");
@@ -48,7 +50,7 @@ int main() {
     blocked.bits[0] = 1u << (Term - 1);
     for (int index = 0; index < Threads; ++index) {
         workers.emplace_back([&, index] {
-            Require(pthread_sigmask_nid_postfix(1, &blocked, nullptr) == 0, "block the signal on a worker");
+            Require(!masks || pthread_sigmask_nid_postfix(1, &blocked, nullptr) == 0, "block the signal on a worker");
             natives[index] = pthread_self();
             ++ready;
             std::vector<void*> blocks;
@@ -57,7 +59,7 @@ int main() {
                 for (void* block : blocks) std::free(block);
                 blocks.clear();
             }
-            Require(pthread_sigmask_nid_postfix(2, &blocked, nullptr) == 0, "unblock the signal on a worker");
+            Require(!masks || pthread_sigmask_nid_postfix(2, &blocked, nullptr) == 0, "unblock the signal on a worker");
         });
     }
     while (ready.load() < Threads) std::this_thread::yield();

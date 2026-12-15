@@ -60,6 +60,10 @@ int BaseType(int type) {
 
 }
 
+extern "C" int APS5_VABI EVP_PKEY_type_nid_disambig1_nid_postfix(int type) {
+    return BaseType(type);
+}
+
 extern "C" int APS5_VABI EVP_PKEY_base_id_nid_postfix(const LibreSsl3EvpPkey* key) {
     if (!key) throw std::invalid_argument("EVP_PKEY_base_id requires a key");
     LibreSsl3EvpPkey guestKey{};

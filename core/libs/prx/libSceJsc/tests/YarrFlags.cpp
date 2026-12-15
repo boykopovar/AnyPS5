@@ -99,8 +99,8 @@ void TestNullCharacters() {
     bool threw = false;
     try {
         _ZN3JSC4Yarr10parseFlagsEN3WTF10StringViewE(StringView{nullptr, 1, true});
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string(error.what()).find("faults on") != std::string::npos;
     }
     Require(threw);
 }

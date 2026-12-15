@@ -55,6 +55,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 
 #include <cstdint>
 #include <stdexcept>
@@ -128,9 +129,9 @@ void* const Vtable[] = {
 extern "C" {
 
 void APS5_VABI _ZN6webrtc4rtcp3PliC1Ev_nid_postfix(WebRtcRtcpPli* pli) {
-    pli->vtable = Vtable + 2;
-    pli->senderSsrc = 0;
-    pli->mediaSsrc = 0;
+    const WebRtcRtcpPli host{Vtable + 2, 0, 0};
+    if (!GuestPtr<WebRtcRtcpPli>(pli).CopyOut(host))
+        throw std::invalid_argument("Pli constructor requires a writable packet object");
 }
 
 bool APS5_VABI _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRtcRtcpPli* pli, const WebRtcRtcpCommonHeader* packet) {
@@ -138,12 +139,19 @@ bool APS5_VABI _ZN6webrtc4rtcp3Pli5ParseERKNS0_12CommonHeaderE_nid_postfix(WebRt
         throw std::invalid_argument("Pli::Parse requires a packet object");
     if (!packet)
         throw std::invalid_argument("Pli::Parse requires a common header");
-    if (packet->payloadSize < WebRtcRtcpCommonFeedbackSize)
+    WebRtcRtcpCommonHeader header{};
+    if (!GuestPtr<WebRtcRtcpCommonHeader>(packet).CopyIn(header))
+        throw std::invalid_argument("Pli::Parse requires a readable common header");
+    if (header.payloadSize < WebRtcRtcpCommonFeedbackSize)
         return false;
-    if (!packet->payload)
+    if (!header.payload)
         throw std::invalid_argument("Pli::Parse requires a payload");
-    pli->senderSsrc = ReadBigEndian(packet->payload);
-    pli->mediaSsrc = ReadBigEndian(packet->payload + 4);
+    std::uint8_t payload[WebRtcRtcpCommonFeedbackSize];
+    if (!GuestPtr<std::uint8_t>(header.payload).CopyIn(payload, sizeof(payload)))
+        throw std::invalid_argument("Pli::Parse requires a readable payload");
+    const std::uint32_t ssrcs[2] = {ReadBigEndian(payload), ReadBigEndian(payload + 4)};
+    if (!GuestPtr<std::uint32_t>(&pli->senderSsrc).CopyOut(ssrcs, 2))
+        throw std::invalid_argument("Pli::Parse requires a writable packet object");
     return true;
 }
 

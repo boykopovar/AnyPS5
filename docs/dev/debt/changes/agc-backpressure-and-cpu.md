@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Submission back-pressure](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Queues/Submission.cpp) (libSceAgcDriver) - a submission waits while the title is `APS5_SUBMIT_AHEAD` (12) or more submissions ahead of the oldest one graphics queue 0 has not finished, or `APS5_SUBMIT_AHEAD_ALL` (36) or more ahead of the oldest one any queue has not finished, whether or not queue 0 has work; a console does not wait. PPSA01342 refills a compute buffer's descriptor table about 50 submissions after submitting it, and queue 0x20 ran it with a rewritten table (`runtime image / buffer descriptor is invalid`). Both limits are counts chosen from that title, not a measured console ring capacity; the queue-0 limit alone crashed at 20 or more, and 32 with the all-queue bound crashed on a cold shader cache. The wait ends when every queue is parked on a label only the title writes, or after 1 s on each oldest submission. Closes when: the queues keep up, or the limits follow a measured ring capacity.

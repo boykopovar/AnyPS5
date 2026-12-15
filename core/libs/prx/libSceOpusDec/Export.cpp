@@ -85,9 +85,7 @@ int APS5_VABI sceOpusDecDecodeWithPriorityAndTimeout(void* state, const std::uin
 extern "C" {
 
 int APS5_VABI sceOpusDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    if (ajmContext == nullptr) return 0;
-    NotImplemented_nid_no_patch(__func__);
+    return library.GetAjmContext(state, ajmContext, OpusDecoderLibrary::SingleContextOffset);
 }
 
 }
@@ -210,9 +208,7 @@ int APS5_VABI sceOpusMultistreamDecCtl(void* state, int request, ...) {
 }
 
 int APS5_VABI sceOpusMultistreamDecGetAjmContext(const void* state, std::uint32_t* ajmContext) {
-    if (state == nullptr) return static_cast<int>(ErrorBase);
-    if (ajmContext == nullptr) return 0;
-    NotImplemented_nid_no_patch(__func__);
+    return library.GetAjmContext(state, ajmContext, OpusDecoderLibrary::MultistreamContextOffset);
 }
 
 }
