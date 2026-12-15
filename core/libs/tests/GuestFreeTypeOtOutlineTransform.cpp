@@ -85,9 +85,27 @@ void Transform() {
     sceFreeTypeOtOutlineTransform_nid_no_patch(&untouched.outline, &shear);
     Require(untouched.Is({{5, 6}}), "a null argument or a negative short point count is a no-op");
 
+    Shape wide({{0x80000000LL, -(1LL << 40)}, {3, 5}}, {1});
+    const GuestMatrix mixed{0x10000, 0x18000, -0x8000, 0x30000};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&wide.outline, &mixed);
+    Require(wide.Is({{-1647119958016LL, -3299608625152LL}, {11, 13}}), "FT_MulFix multiplies coordinates outside 32 bits in 64 bits");
+    Shape largest({{INT64_MAX - 0x8000, 0}}, {0});
+    const GuestMatrix unit{1, 0, 0, 0};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&largest.outline, &unit);
+    Require(largest.Is({{0x7FFFFFFFFFFFLL, 0}}), "FT_MulFix accepts a rounded product up to INT64_MAX");
+    Shape overflowing({{1, 2}, {INT64_MAX - 0x7FFF, 0}}, {1});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&overflowing.outline, &unit); }) && overflowing.Is({{1, 2}, {INT64_MAX - 0x7FFF, 0}}),
+            "a rounded product above INT64_MAX throws before any point is written");
+    Shape minimum({{0, INT64_MIN}}, {0});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&minimum.outline, &shear); }) && minimum.Is({{0, INT64_MIN}}),
+            "an INT64_MIN coordinate throws");
+
     Shape small({{1, 2}}, {0});
     small.outline.points = nullptr;
-    Require(Throws([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with a positive count throw");
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, reinterpret_cast<const GuestMatrix*>(std::uintptr_t{0x10}));
+    Require(small.Is({{1, 2}}), "null points with one point are skipped without reading the matrix");
+    small.outline.n_points = 2;
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with two points are invalid");
 
     Shape guarded({{1, 2}}, {0});
     const auto* unmappedOutline = reinterpret_cast<const GuestOutline*>(std::uintptr_t{0x10});
@@ -151,6 +169,31 @@ void Embolden() {
     Shape huge({{0, 0}, {0, 0x40000000}, {0x40000000, 0x40000000}, {0x40000000, 0}}, {3});
     Require(Overflows([&] { sceFreeTypeOtOutlineEmbolden_nid_no_patch(&huge.outline, 128); }) && huge.Is({{0, 0}, {0, 0x40000000}, {0x40000000, 0x40000000}, {0x40000000, 0}}),
             "an overflowing product throws its own error unchanged");
+
+    Shape strong({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&strong.outline, 1LL << 33) == 0 &&
+                strong.Is({{0, 0}, {0, 8589935232}, {8589935232, 8589935232}, {8589935232, 0}}),
+            "a strength above 32 bits goes through the FT_LONG64 FT_MulDiv");
+    Shape strongX({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmboldenXY_nid_no_patch(&strongX.outline, 1LL << 33, 64) == 0 &&
+                strongX.Is({{0, 0}, {0, 704}, {8589935232, 704}, {8589935232, 0}}),
+            "FT_Outline_EmboldenXY takes one strength above 32 bits");
+    Shape thin({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&thin.outline, -(1LL << 33)) == 0 &&
+                thin.Is({{-4294966656, -4294966656}, {-4294966656, -4294967296}, {-4294967296, -4294967296}, {-4294967296, -4294966656}}),
+            "a negative strength above 32 bits keeps the signs of FT_MulDiv");
+    Shape wide({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&wide.outline, 32) == 0 &&
+                wide.Is({{0, 0}, {0, 536870944}, {536870944, 536870944}, {536870944, 0}}),
+            "cross products above 32 bits go through the FT_LONG64 FT_MulDiv");
+    Shape spike({{0, 0}, {320, 1280}, {640, 0}}, {2});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&spike.outline, 1LL << 34) == 0 &&
+                spike.Is({{-2416187808, 0}, {8589934912, 44177114896}, {19596057632, 0}}),
+            "a sharp corner with a strength above 32 bits follows the 2.4.11 bisector");
+    Shape wider({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}, {3});
+    Require(Overflows([&] { sceFreeTypeOtOutlineEmbolden_nid_no_patch(&wider.outline, 64); }) &&
+                wider.Is({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}),
+            "an FT_MulDiv product above INT64_MAX throws before any point is written");
 }
 
 }

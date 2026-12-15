@@ -67,9 +67,10 @@ def main():
                 continue
             before = [run[name][metric] for run in samples["base"]]
             after = [run[name][metric] for run in samples["change"]]
-            ratios = [b and a / b for a, b in zip(after, before)]
+            ratios = [a / b for a, b in zip(after, before) if b]
+            ratio = statistics.median(ratios) if ratios else 0.0
             print(f"{name:26} {metric:12} {statistics.median(before):12.1f} {spread(before):8.1f} "
-                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {statistics.median(ratios):11.3f}")
+                  f"{statistics.median(after):12.1f} {spread(after):8.1f} {ratio:11.3f}")
 
 
 if __name__ == "__main__":
