@@ -6186,6 +6186,7 @@ bool GuestBufferMemory::AcquireRegisteredCached() {
     space = std::move(current);
     for (const auto& range : space->copied) addCopiedRange(range);
     regionsSorted = sortedLookup;
+    offLockSpace = true;
     return true;
 }
 
@@ -8098,7 +8099,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     // GuestMemory::Read stores pending GPU results first (the flush hook locks for itself).
     for (auto& region : regions) {
         if (region.pending || region.mirror != nullptr || region.direct != nullptr) continue;
-        if (sparseHeapCandidate(region) || (region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin)))) {
+        if (sparseHeapCandidate(region) || (region.writable && (offLockSpace || WritesOverlap(region.begin, static_cast<std::size_t>(region.end - region.begin))))) {
             region.pending = true;
             continue;
         }

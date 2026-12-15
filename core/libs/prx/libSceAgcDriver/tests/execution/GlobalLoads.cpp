@@ -187,7 +187,7 @@ void VerifyUnlockedStageA(AgcDriver::VulkanDevice& device, GuestBlock& guest, st
     };
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
-    const bool splitEnabled = std::getenv("APS5_NO_BDA_DISPATCH_SPLIT") == nullptr;
+    const bool splitEnabled = std::getenv("APS5_NO_BDA_DISPATCH_SPLIT") == nullptr && std::getenv("APS5_NO_ADDRESS_SPACE_CACHE") == nullptr;
     const auto verifyOutput = [&] {
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
             const auto& expected = Rows[tid].results;
@@ -204,7 +204,7 @@ void VerifyUnlockedStageA(AgcDriver::VulkanDevice& device, GuestBlock& guest, st
         Require(AgcDriver::VulkanDevice::PreparedUnlockedAddress(*prepared), "global loads unlocked stage A: cached address space did not prepare off-lock");
         Require(!AgcDriver::VulkanDevice::PreparedStaleUnlockedAddress(*prepared), "global loads unlocked stage A: fresh prepared dispatch marked stale");
     } else {
-        Require(!AgcDriver::VulkanDevice::PreparedUnlockedAddress(*prepared), "global loads unlocked stage A: prepared off-lock despite APS5_NO_BDA_DISPATCH_SPLIT");
+        Require(!AgcDriver::VulkanDevice::PreparedUnlockedAddress(*prepared), "global loads unlocked stage A: prepared off-lock with the dispatch split or the address space cache off");
     }
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
