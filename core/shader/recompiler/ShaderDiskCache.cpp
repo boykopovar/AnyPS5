@@ -2496,6 +2496,7 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    if (decoded.artifact.liftedOffsetValues.size() != decoded.bindings.layout.liftedOffsetCount) return LoadStatus::Rejected;
     const auto words = decoded.artifact.spirv.Words();
     if (words.size() < 5u || words[0] != spv::MagicNumber) return LoadStatus::Rejected;
     try {

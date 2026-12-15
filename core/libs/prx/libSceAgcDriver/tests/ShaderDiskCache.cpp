@@ -582,6 +582,13 @@ void verifyLiftedOffsetCapacity() {
         require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, oversized), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
         require(rejected.info.bindings.liftedOffsetCount == 0 && rejected.bindings.layout.liftedOffsetCount == 0 && rejected.artifact.liftedOffsetValues.empty(), what + " changed the variant it was rejected into");
     }
+    for (const std::size_t values : {std::size_t{0}, std::size_t{LiftedOffsetCapacity - 1u}, std::size_t{LiftedOffsetCapacity + 1u}}) {
+        auto mismatched = atCapacity;
+        mismatched.artifact.liftedOffsetValues.resize(values, 0x7cu);
+        const std::string what = "an entry with " + std::to_string(values) + " lifted offset values for " + std::to_string(LiftedOffsetCapacity) + " lifted words";
+        CompiledVariant rejected;
+        require(decodeWithoutThrow(ShaderDiskCache::EncodeEntry(key, mismatched), key, rejected, what) == ShaderDiskCache::LoadStatus::Rejected, what + " is not rejected");
+    }
 }
 
 void verifyEntryRoundTrip() {
