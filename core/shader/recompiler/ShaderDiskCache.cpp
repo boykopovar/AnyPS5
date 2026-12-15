@@ -859,7 +859,10 @@ void decodeLayout(Reader& reader, IrBindingLayout& layout) {
     reader.Value(layout.runtimeImageCount);
     reader.Value(layout.runtimeStateDwords);
     reader.Value(layout.liftedOffsetCount);
-    if (layout.liftedOffsetCount > LiftedOffsetCapacity) throw std::runtime_error("shader cache: lifted offsets exceed their capacity");
+    if (layout.liftedOffsetCount > LiftedOffsetCapacity) {
+        reader.Fail();
+        layout.liftedOffsetCount = 0;
+    }
     reader.Values(layout.userDataRegisters);
     reader.List(layout.descriptors, 12, [](Reader& in, IrDescriptorBinding& descriptor) {
         in.Value(descriptor.kind);
