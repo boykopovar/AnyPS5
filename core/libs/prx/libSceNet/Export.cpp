@@ -2739,7 +2739,7 @@ static int absent_socket_option_error(int optname, bool set) {
         case NET_SO_OOBINLINE: case NET_SO_REUSEPORT: case NET_SO_SNDBUF: case NET_SO_RCVBUF: case NET_SO_SNDTIMEO:
         case NET_SO_RCVTIMEO: case NET_SO_SCE_SNDTIMEO: case NET_SO_SCE_RCVTIMEO: case NET_SO_SCE_CONNECTTIMEO:
         case NET_SO_NBIO: case NET_SO_ONESBCAST:
-        case 0x1: case 0x40: case 0x400: case 0x800: case 0x2000: case 0x20000: case 0x1003: case 0x1004: case 0x1017:
+        case 0x1: case 0x40: case 0x400: case 0x800: case 0x2000: case 0x20000: case 0x40000: case 0x1003: case 0x1004: case 0x1017:
         case 0x1108: case 0x1201: case 0x1203:
             return 0;
         case NET_SO_ACCEPTCONN: case NET_SO_ERROR: case NET_SO_TYPE: case NET_SO_PROTOCOL: case 0x1011: case 0x1012:
