@@ -65,7 +65,10 @@ ISA_GFX1013 = Path(__file__).resolve().parent / "gfx1013_isa_forms.txt"
 
 
 def source_branch():
-    branch = (os.environ.get("PROGRESS_BRANCH") or os.environ.get("GITHUB_REF_NAME") or "").strip().removeprefix("refs/heads/")
+    branch = (os.environ.get("PROGRESS_BRANCH") or "").strip()
+    if not branch and os.environ.get("GITHUB_REF_TYPE", "branch").strip() in ("", "branch"):
+        branch = (os.environ.get("GITHUB_REF_NAME") or "").strip()
+    branch = branch.removeprefix("refs/heads/")
     return branch or "main"
 
 

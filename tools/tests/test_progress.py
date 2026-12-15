@@ -1625,6 +1625,12 @@ class SourceBranchTests(unittest.TestCase):
             self.assertEqual(progress.source_branch(), "custom")
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "simnJS/AnyPS5", "PROGRESS_BRANCH": "feature/#123"}, clear=False):
             self.assertEqual(progress.source_url(), "https://github.com/simnJS/AnyPS5/blob/feature/%23123")
+        with patch.dict(os.environ, {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.2.3", "PROGRESS_BRANCH": ""}, clear=False):
+            self.assertEqual(progress.source_branch(), "main")
+        with patch.dict(os.environ, {"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": "v1.2.3", "PROGRESS_BRANCH": "custom"}, clear=False):
+            self.assertEqual(progress.source_branch(), "custom")
+        with patch.dict(os.environ, {"GITHUB_REF_TYPE": "branch", "GITHUB_REF_NAME": "AnyKyty", "PROGRESS_BRANCH": ""}, clear=False):
+            self.assertEqual(progress.source_branch(), "AnyKyty")
 
 
 if __name__ == "__main__":
