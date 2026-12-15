@@ -14,6 +14,8 @@
 #include <freetype/internal/ftobjs.h>
 #include <freetype/internal/ftdebug.h>
 
+#include "LegacySpan.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
@@ -83,27 +85,13 @@ FT_Error LegacyRasterPoolApply(FT_Renderer render) {
   }
 
 
-constexpr FT_Int64 LegacyPosLimit()
-{
-  return ( (FT_Int64)1 << ( sizeof ( FT_Pos ) * 8 - 1 ) );
-}
-
-bool LegacyFitsPos( FT_Int64 value )
-{
-  const FT_Int64 limit = LegacyPosLimit();
-
-  return value >= -limit && value < limit;
-}
-
 bool LegacyRoundSpan( FT_Pos    low,
                       FT_Pos    high,
                       FT_Int64& roundedLow,
                       FT_Int64& roundedHigh )
 {
-  roundedLow  = ( (FT_Int64)low  + 32 ) & ~(FT_Int64)63;
-  roundedHigh = ( (FT_Int64)high + 32 ) & ~(FT_Int64)63;
-
-  return LegacyFitsPos( roundedLow ) && LegacyFitsPos( roundedHigh );
+  return LegacySpan::Round<FT_Pos>( low, roundedLow ) &&
+         LegacySpan::Round<FT_Pos>( high, roundedHigh );
 }
 
 bool LegacyFloorCeilSpan( FT_Pos    low,
@@ -111,15 +99,7 @@ bool LegacyFloorCeilSpan( FT_Pos    low,
                           FT_Int64& roundedLow,
                           FT_Int64& roundedHigh )
 {
-  roundedLow  = ( (FT_Int64)low ) & ~(FT_Int64)63;
-  roundedHigh = ( (FT_Int64)high + 63 ) & ~(FT_Int64)63;
-
-  return LegacyFitsPos( roundedLow ) && LegacyFitsPos( roundedHigh );
-}
-
-constexpr FT_Int64 Span( FT_Int64 high, FT_Int64 low )
-{
-  return ( high - low ) >> 6;
+  return LegacySpan::FloorCeil<FT_Pos>( low, high, roundedLow, roundedHigh );
 }
 
   static FT_Error
@@ -244,11 +224,12 @@ constexpr FT_Int64 Span( FT_Int64 high, FT_Int64 low )
     }
 
     {
-      const FT_Int64 width_pixels  = Span( cbox.xMax, cbox.xMin );
-      const FT_Int64 height_pixels = Span( cbox.yMax, cbox.yMin );
+      std::uint64_t width_pixels  = 0;
+      std::uint64_t height_pixels = 0;
 
-      if ( width_pixels < 0 || height_pixels < 0 ||
-           width_pixels > FT_INT_MAX || height_pixels > FT_INT_MAX )
+      if ( !LegacySpan::Span( cbox.xMin, cbox.xMax, width_pixels ) ||
+           !LegacySpan::Span( cbox.yMin, cbox.yMax, height_pixels ) ||
+           width_pixels > (std::uint64_t)FT_INT_MAX || height_pixels > (std::uint64_t)FT_INT_MAX )
       {
         error = FT_Err_Raster_Overflow;
         goto Exit;
@@ -479,20 +460,6 @@ constexpr FT_Int64 Span( FT_Int64 high, FT_Int64 low )
 
 
   static FT_Error
-  LegacySmoothRender( FT_Renderer       render,
-                    FT_GlyphSlot      slot,
-                    FT_Render_Mode    mode,
-                    const FT_Vector*  origin )
-  {
-    if ( mode == FT_RENDER_MODE_LIGHT )
-      mode = FT_RENDER_MODE_NORMAL;
-
-    return LegacySmoothRenderGeneric( render, slot, mode, origin,
-                                     FT_RENDER_MODE_NORMAL );
-  }
-
-
-  static FT_Error
   LegacySmoothRenderLcd( FT_Renderer       render,
                         FT_GlyphSlot      slot,
                         FT_Render_Mode    mode,
@@ -524,6 +491,36 @@ constexpr FT_Int64 Span( FT_Int64 high, FT_Int64 low )
 
     return error;
   }
+
+static FT_Error
+  LegacyRaster5GuardedRender( FT_Raster                 raster,
+                              const FT_Raster_Params*   params )
+  {
+    if ( params && params->target )
+    {
+      const FT_Bitmap* target = params->target;
+      const std::uint64_t limit = ( params->flags & FT_RASTER_FLAG_AA ) ? 16384 : 32768;
+      const std::uint64_t width = target->width;
+      const std::uint64_t rows  = target->rows;
+
+      if ( width > 0xFFFF || rows > 0xFFFF )
+        return FT_Err_Invalid_Argument;
+
+      if ( width >= limit || rows >= limit )
+        return FT_Err_Raster_Overflow;
+    }
+
+    return legacy_ft_standard_raster.raster_render( raster, params );
+  }
+
+const FT_Raster_Funcs legacy_ft_raster5_guarded = {
+    FT_GLYPH_FORMAT_OUTLINE,
+    legacy_ft_standard_raster.raster_new,
+    legacy_ft_standard_raster.raster_reset,
+    legacy_ft_standard_raster.raster_set_mode,
+    LegacyRaster5GuardedRender,
+    legacy_ft_standard_raster.raster_done
+};
 
 static FT_Error
   LegacyRaster1Init( FT_Renderer  render )
@@ -635,9 +632,17 @@ static FT_Error
     }
 
     {
-      const FT_Int64 width_pixels  = Span( cbox.xMax, cbox.xMin );
-      const FT_Int64 height_pixels = Span( cbox.yMax, cbox.yMin );
-      const FT_Int64 limit         = ( mode & FT_RENDER_MODE_MONO ) ? 32768 : 16384;
+      std::uint64_t width_pixels  = 0;
+      std::uint64_t height_pixels = 0;
+
+      if ( !LegacySpan::Span( cbox.xMin, cbox.xMax, width_pixels ) ||
+           !LegacySpan::Span( cbox.yMin, cbox.yMax, height_pixels ) )
+      {
+        error = FT_Err_Raster_Overflow;
+        goto Exit;
+      }
+
+      const std::uint64_t limit = ( mode & FT_RENDER_MODE_MONO ) ? 32768 : 16384;
 
       if ( width_pixels > 0xFFFF || height_pixels > 0xFFFF )
       {
@@ -645,8 +650,7 @@ static FT_Error
         goto Exit;
       }
 
-      if ( width_pixels < 0 || height_pixels < 0 ||
-           width_pixels >= limit || height_pixels >= limit )
+      if ( width_pixels >= limit || height_pixels >= limit )
       {
         error = FT_Err_Raster_Overflow;
         goto Exit;
@@ -773,6 +777,6 @@ FT_DEFINE_RENDERER(ft_raster5_renderer_class,
     (FT_Renderer_TransformFunc)LegacyRaster1Transform,
     (FT_Renderer_GetCBoxFunc)LegacyRaster1GetCBox,
     (FT_Renderer_SetModeFunc)LegacyRaster1SetMode,
-    (FT_Raster_Funcs*)&legacy_ft_standard_raster)
+    (FT_Raster_Funcs*)&legacy_ft_raster5_guarded)
 
 }

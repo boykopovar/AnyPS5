@@ -1,4 +1,5 @@
 #include "prx/libSceFreeTypeOl/libSceFreeTypeOl.hpp"
+#include "prx/libSceFreeTypeOl/LegacySpan.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "LegacyFreeTypeOlRendererExpected.hpp"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 using FreeType::GuestLibrary;
@@ -553,10 +555,88 @@ static void TestRaster5SpanEdges() {
         for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
         FT_GlyphSlot_InternalRec internal{};
         FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
-        const FT_Error span = renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr);
-        if (span != entry.expected)
-            std::fprintf(stderr, "span %lld..%lld got=%d want=%d\n", entry.xMin, entry.xMax, span, entry.expected);
-        REQUIRE(span == entry.expected);
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr) == entry.expected);
+    }
+}
+
+static void TestSpanArithmetic() {
+    constexpr std::int64_t kMax = std::numeric_limits<std::int64_t>::max();
+    constexpr std::int64_t kMin = std::numeric_limits<std::int64_t>::min();
+    constexpr std::int32_t kMax32 = std::numeric_limits<std::int32_t>::max();
+    constexpr std::int32_t kMin32 = std::numeric_limits<std::int32_t>::min();
+    std::int64_t roundedLow = 0;
+    std::int64_t roundedHigh = 0;
+
+    REQUIRE(LegacySpan::Fits<std::int32_t>(kMax32));
+    REQUIRE(!LegacySpan::Fits<std::int32_t>(static_cast<std::int64_t>(kMax32) + 1));
+    REQUIRE(LegacySpan::Fits<std::int32_t>(kMin32));
+    REQUIRE(!LegacySpan::Fits<std::int32_t>(static_cast<std::int64_t>(kMin32) - 1));
+    REQUIRE(LegacySpan::Fits<std::int64_t>(kMax));
+    REQUIRE(LegacySpan::Fits<std::int64_t>(kMin));
+
+    REQUIRE(LegacySpan::Round<std::int64_t>(0, roundedLow) && roundedLow == 0);
+    REQUIRE(LegacySpan::Round<std::int64_t>(512, roundedLow) && roundedLow == 512);
+    REQUIRE(LegacySpan::Round<std::int64_t>(-1, roundedLow) && roundedLow == 0);
+    REQUIRE(!LegacySpan::Round<std::int64_t>(kMax - 15, roundedLow));
+    REQUIRE(!LegacySpan::Round<std::int32_t>(static_cast<std::int64_t>(kMax32) - 15, roundedLow));
+    REQUIRE(LegacySpan::Round<std::int64_t>(kMax - 64, roundedLow));
+
+    REQUIRE(LegacySpan::FloorCeil<std::int64_t>(-1, 63, roundedLow, roundedHigh));
+    REQUIRE(roundedLow == -64 && roundedHigh == 64);
+    REQUIRE(!LegacySpan::FloorCeil<std::int64_t>(kMin, kMax, roundedLow, roundedHigh));
+    REQUIRE(LegacySpan::FloorCeil<std::int64_t>(kMin, kMax - 63, roundedLow, roundedHigh));
+    REQUIRE(roundedLow == kMin);
+
+    std::uint64_t span = 0;
+    REQUIRE(LegacySpan::Span<std::int64_t>(kMin, kMax, span));
+    REQUIRE(span > 0xFFFF);
+    REQUIRE(LegacySpan::Span<std::int64_t>(64, 64 * 16384, span));
+    REQUIRE(span == 16383);
+    REQUIRE(!LegacySpan::Span<std::int64_t>(100, 50, span));
+}
+
+static void TestOutlineApiLimits() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+    REQUIRE(module != nullptr);
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+    const struct {
+        int width;
+        int height;
+        FT_Error expected;
+    } cases[] = {
+        {16384, 2, FT_Err_Raster_Overflow},
+        {8, 20000, FT_Err_Raster_Overflow},
+        {65535, 2, FT_Err_Raster_Overflow},
+        {65536, 2, FT_Err_Invalid_Argument},
+        {16383, 2, 0},
+    };
+    for (const auto& entry : cases) {
+        OutlineData outline{};
+        outline.points[0] = {0, 0};
+        outline.points[1] = {static_cast<FT_Pos>(entry.width) * 64, 0};
+        outline.points[2] = {0, static_cast<FT_Pos>(entry.height) * 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_Outline native{};
+        native.n_points = outline.pointCount;
+        native.n_contours = outline.contourCount;
+        native.points = outline.points;
+        native.tags = outline.tags;
+        native.contours = outline.contours;
+        const int pitch = ((entry.width + 3) / 4) * 4;
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(pitch) * static_cast<std::size_t>(entry.height), 0);
+        FT_Bitmap bitmap{};
+        bitmap.rows = static_cast<unsigned>(entry.height);
+        bitmap.width = static_cast<unsigned>(entry.width);
+        bitmap.pitch = pitch;
+        bitmap.buffer = pixels.data();
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+        REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap) == entry.expected);
     }
 }
 
@@ -978,6 +1058,8 @@ int main() {
     TestRaster5Guard();
     TestRaster5Limits();
     TestRaster5SpanEdges();
+    TestSpanArithmetic();
+    TestOutlineApiLimits();
     TestRasterPoolFailure();
     TestOutlineApiBeforeRender();
     TestRasterPoolReentrancy();
