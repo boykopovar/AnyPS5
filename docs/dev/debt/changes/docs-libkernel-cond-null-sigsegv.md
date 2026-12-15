@@ -1,0 +1,5 @@
+# libkernel
+
+## change [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast]
+
+- [pthread_cond_init, pthread_cond_wait, pthread_cond_timedwait, pthread_cond_reltimedwait_np, pthread_cond_signal, pthread_cond_broadcast](../../../core/libs/prx/libkernel/Pthread/Posix/Cond.cpp) (libkernel) - passing a null condition variable or mutex pointer returns `EINVAL` (22) as a defensive host-safety fallback; console behavior is unmeasured for the wait calls, and FreeBSD 11.4 `thr_cond.c` faults on null dereference (only `abstime == NULL` and `tv_nsec` validation in `_pthread_cond_timedwait` follow FreeBSD). Only null condition variable and mutex pointers are checked (`pthread_cond_timedwait` also copies `abstime` in). Measured in a payload process on a PS5 (firmware 11.60, two runs each, prototypes assumed): `pthread_cond_init(NULL, NULL)`, `pthread_cond_signal(NULL)`, `pthread_cond_broadcast(NULL)` and `pthread_cond_destroy(NULL)` raised `SIGSEGV`, so the `EINVAL` here is a host-safety fallback; a title process may differ, and the wait calls are not measured.

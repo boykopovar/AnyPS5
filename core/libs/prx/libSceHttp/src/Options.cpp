@@ -1,30 +1,36 @@
 #include "prx/libSceHttp/include/Http.hpp"
 #include "prx/libSceHttp/src/Options.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceHttp/src/GuestAccess.hpp"
 #include "prx/libSceHttp/src/HttpErrors.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 
 constexpr std::uint32_t SocketCreationCallbackSdkVersion = 0x01500000u;
-
-std::uint32_t CompiledSdkVersion() {
-    const auto* process = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-    std::uint32_t sdkVersion;
-    std::memcpy(&sdkVersion, process + 16, sizeof(sdkVersion));
-    return sdkVersion;
-}
 
 constexpr std::uint32_t PrivateSslFlags = 0x2dffu;
 
 std::mutex g_optionsMutex;
 std::unordered_map<int, bool> g_contextAcceptEncodingGzip;
 std::unordered_map<int, HttpOptions> g_objectOptions;
+
+bool EraseHttpHeaders(HttpOptions& options, const std::string& name) {
+    return std::erase_if(options.headers, [&name](const auto& header) {
+        return std::equal(header.first.begin(), header.first.end(), name.begin(), name.end(), [](unsigned char left, unsigned char right) {
+            const auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
+            return lower(left) == lower(right);
+        });
+    }) != 0;
+}
 
 }
 
@@ -51,17 +57,20 @@ bool IsHttpContext(int contextId) {
     return g_contextAcceptEncodingGzip.contains(contextId);
 }
 
-void AddHttpTemplate(int templateId, int contextId) {
+void AddHttpTemplate(int templateId, int contextId, std::string userAgent) {
     std::lock_guard lock(g_optionsMutex);
     HttpOptions options;
     if (const auto context = g_contextAcceptEncodingGzip.find(contextId); context != g_contextAcceptEncodingGzip.end()) options.acceptEncodingGzip = context->second;
-    g_objectOptions[templateId] = options;
+    options.headers.emplace_back("User-Agent", std::move(userAgent));
+    g_objectOptions[templateId] = std::move(options);
 }
 
-void AddHttpChild(int id, int parentId) {
+void AddHttpChild(int id, int parentId, HttpObjectKind kind) {
     std::lock_guard lock(g_optionsMutex);
     const auto parent = g_objectOptions.find(parentId);
-    g_objectOptions[id] = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    HttpOptions options = parent != g_objectOptions.end() ? parent->second : HttpOptions{};
+    options.kind = kind;
+    g_objectOptions[id] = std::move(options);
 }
 
 void RemoveHttpObject(int id) {
@@ -74,6 +83,30 @@ std::optional<HttpOptions> FindHttpOptions(int id) {
     const auto found = g_objectOptions.find(id);
     if (found == g_objectOptions.end()) return std::nullopt;
     return found->second;
+}
+
+std::optional<HttpObjectKind> FindHttpObjectKind(int id) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return std::nullopt;
+    return found->second.kind;
+}
+
+int AddHttpHeader(int id, std::string name, std::optional<std::string> value, bool overwrite) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
+    if (overwrite) EraseHttpHeaders(found->second, name);
+    if (!value) return ERROR_INVALID_VALUE;
+    found->second.headers.emplace_back(std::move(name), std::move(*value));
+    return 0;
+}
+
+int RemoveHttpHeader(int id, const std::string& name) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return ERROR_INVALID_ID;
+    return EraseHttpHeaders(found->second, name) ? 0 : ERROR_HTTP_NOT_FOUND;
 }
 
 bool SetHttpOption(int id, bool HttpOptions::*option, bool enable) {
@@ -89,6 +122,25 @@ bool SetHttpCookieEnabled(int id, int enable) {
     const auto found = g_objectOptions.find(id);
     if (found == g_objectOptions.end()) return false;
     found->second.cookieEnabled = enable;
+    return true;
+}
+
+bool SetHttpProxy(int id, int httpConf, int wlanConf, std::string host, std::uint16_t port) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return false;
+    found->second.proxyHttpConf = httpConf;
+    found->second.proxyWlanConf = wlanConf;
+    found->second.proxyHost = std::move(host);
+    found->second.proxyPort = port;
+    return true;
+}
+
+bool SetHttpEpollId(int id, int epollId) {
+    std::lock_guard lock(g_optionsMutex);
+    const auto found = g_objectOptions.find(id);
+    if (found == g_objectOptions.end()) return false;
+    found->second.epollId = epollId;
     return true;
 }
 
@@ -116,7 +168,7 @@ int APS5_VABI sceHttpGetAutoRedirect(int id, int* enable) {
     if (!enable) return ERROR_INVALID_VALUE;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *enable = options->autoRedirect ? 1 : 0;
+    if (!HttpGuest::Store(enable, options->autoRedirect ? 1 : 0)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -125,7 +177,7 @@ int APS5_VABI sceHttpGetNonblock(int id, int* enable) {
     if (!enable) return ERROR_INVALID_VALUE;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *enable = options->nonblock ? 1 : 0;
+    if (!HttpGuest::Store(enable, options->nonblock ? 1 : 0)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -138,7 +190,7 @@ int APS5_VABI sceHttpGetAcceptEncodingGZIPEnabled(int id, int* enable) {
     if (!enable) return ERROR_INVALID_VALUE;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *enable = options->acceptEncodingGzip ? 1 : 0;
+    if (!HttpGuest::Store(enable, options->acceptEncodingGzip ? 1 : 0)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -152,8 +204,8 @@ int APS5_VABI sceHttpGetEpoll(int id, HttpEpollHandle* epoll, void** argument) {
     if (!epoll) return ERROR_INVALID_VALUE;
     const auto options = FindHttpOptions(id);
     if (!options) return ERROR_INVALID_ID;
-    *epoll = options->epoll;
-    if (argument) *argument = options->epollArgument;
+    if (!HttpGuest::Store(epoll, options->epoll)) return ERROR_INVALID_VALUE;
+    if (argument && !HttpGuest::Store(argument, options->epollArgument)) return ERROR_INVALID_VALUE;
     return 0;
 }
 
@@ -178,7 +230,7 @@ int APS5_VABI sceHttpSetSocketCreationCallback(std::int32_t id, HttpSocketCreati
     (void)callback;
     (void)userArg;
     if (!FindHttpOptions(id)) return ERROR_INVALID_ID;
-    return CompiledSdkVersion() < SocketCreationCallbackSdkVersion ? ERROR_INVALID_VALUE : 0;
+    return ApplicationCompiledSdkVersion() < SocketCreationCallbackSdkVersion ? ERROR_INVALID_VALUE : 0;
 }
 
 }

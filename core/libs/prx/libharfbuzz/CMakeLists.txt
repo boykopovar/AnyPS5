@@ -1,8 +1,8 @@
 set(harfbuzzSourceDir ${CMAKE_SOURCE_DIR}/3rdparty/harfbuzz)
-add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc)
+add_library(harfbuzz_backend STATIC EXCLUDE_FROM_ALL ${harfbuzzSourceDir}/src/harfbuzz.cc ${harfbuzzSourceDir}/src/hb-icu.cc)
 target_include_directories(harfbuzz_backend PUBLIC ${harfbuzzSourceDir}/src)
-target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE)
-target_link_libraries(harfbuzz_backend PRIVATE freetype)
+target_compile_definitions(harfbuzz_backend PRIVATE HAVE_FREETYPE HAVE_ICU)
+target_link_libraries(harfbuzz_backend PRIVATE freetype icu_common)
 set_target_properties(harfbuzz_backend PROPERTIES
         POSITION_INDEPENDENT_CODE ON
         CXX_VISIBILITY_PRESET hidden
@@ -51,6 +51,7 @@ if(BUILD_TESTING)
         endif()
     endforeach()
     include(Lifecycle.cmake)
+    include(FreeTypeShaping.cmake)
     add_test_executable(guest_harfbuzz_font_tests ${LIBS_INCLUDE_DIR}/tests/GuestHarfBuzzFont.cpp)
     target_include_directories(guest_harfbuzz_font_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_harfbuzz_font_tests PRIVATE harfbuzz_backend ${CMAKE_DL_LIBS})
@@ -97,6 +98,8 @@ if(BUILD_TESTING)
         set_tests_properties(guest_harfbuzz_font_nid PROPERTIES ENVIRONMENT_MODIFICATION
             "LD_LIBRARY_PATH=path_list_prepend:${UNPATCHED_DIR};LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:guest_harfbuzz_font_tests>;LD_LIBRARY_PATH=path_list_prepend:${harfbuzzFontModuleDir}")
     endif()
+    include(GposShaping.cmake)
+    include(ContextualGsubShaping.cmake)
 endif()
 
 include(Shaping.cmake)

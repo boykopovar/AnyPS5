@@ -2,10 +2,12 @@
 #include "prx/libc/include/HostThread.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
@@ -15,9 +17,13 @@
 
 namespace AgcDriver {
 
-inline const char* CaptureTracePath() {
+inline std::filesystem::path CaptureTracePath() {
+#ifdef _WIN32
+    const wchar_t* configuredPath = _wgetenv(L"APS5_CAPTURE_TRACE_PATH");
+#else
     const char* configuredPath = std::getenv("APS5_CAPTURE_TRACE_PATH");
-    if (configuredPath != nullptr && configuredPath[0] != '\0') return configuredPath;
+#endif
+    if (configuredPath != nullptr && configuredPath[0] != 0) return configuredPath;
     return "capture-trace.log";
 }
 
@@ -71,6 +77,10 @@ public:
         return enabled;
     }
 
+    static void Stop() {
+        if (auto* trace = current.load(std::memory_order_acquire)) trace->stop();
+    }
+
     template<typename... TArgs>
     static void Log(const char* format, TArgs... args) {
         if (!Enabled()) return;
@@ -100,15 +110,23 @@ private:
     friend struct CaptureTraceTestAccess;
 
     static CaptureTrace& instance() {
-        static CaptureTrace trace;
-        return trace;
+        static auto* const trace = [] {
+            static CaptureTrace value;
+            current.store(&value, std::memory_order_release);
+            return &value;
+        }();
+        return *trace;
     }
 
     CaptureTrace() {
-        const char* path = CaptureTracePath();
+        const auto path = CaptureTracePath();
         output.open(path, std::ios::binary);
         if (!output.is_open()) {
-            std::fprintf(stderr, "Capture trace open failed for %s\n", path);
+            try {
+                std::fprintf(stderr, "Capture trace open failed for %s\n", path.string().c_str());
+            } catch (...) {
+                std::fputs("Capture trace open failed\n", stderr);
+            }
             return;
         }
         active = true;
@@ -117,12 +135,18 @@ private:
     }
 
     ~CaptureTrace() {
-        {
-            std::lock_guard lock(mutex);
-            stopping = true;
-        }
-        changed.notify_one();
-        if (worker.joinable()) worker.join();
+        stop();
+    }
+
+    void stop() {
+        std::call_once(stopped, [this] {
+            {
+                std::lock_guard lock(mutex);
+                stopping = true;
+            }
+            changed.notify_one();
+            if (worker.joinable()) worker.join();
+        });
     }
 
     void append(std::string line) {
@@ -195,6 +219,8 @@ private:
         }
     }
 
+    inline static std::atomic<CaptureTrace*> current{nullptr};
+    std::once_flag stopped;
     std::ofstream output;
     std::mutex mutex;
     std::condition_variable changed;

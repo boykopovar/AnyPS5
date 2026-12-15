@@ -18,12 +18,32 @@ BASE = (f"# libSceExample technical debt\n\n### Silent stubs\n\n"
         f"- On Windows the [example worker]({LINK}) is not joined at exit\n")
 
 
+BASE_TEXT = (f"# libSceExample technical debt\n\n### Silent stubs\n\n"
+             f"- [sceExampleA]({LINK}) (libSceExample) - returns 0\n"
+             f"- [sceExampleB]({LINK}) (libSceExample) - returns 0 without reading its argument\n")
+
+
 class FoldTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.write(DEBT, BASE)
+
+    def test_unreadable_fragment_is_reported_cleanly_in_check_mode(self):
+        name = "docs/dev/debt/changes/invalid-encoding.md"
+        self.write(name, "")
+        fragment = self.root / name
+        fragment.write_bytes(b"\xff")
+        original = (self.root / DEBT).read_bytes()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--check"])
+        self.assertEqual(status, 1)
+        self.assertIn(str(fragment), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertEqual((self.root / DEBT).read_bytes(), original)
+        self.assertTrue(fragment.is_file())
 
     def write(self, name, text):
         path = self.root / name
@@ -73,10 +93,28 @@ class FoldTests(unittest.TestCase):
                                                          f"- [sceExampleE]({LINK}) (libSceExample) - returns 1", "",
                                                          "### Unknown function info"])
 
+    def test_show_writes_a_debt_file_outside_the_ansi_code_page_as_utf8(self):
+        self.write(DEBT, BASE.replace("returns 0 without reading its argument", "returns ∞"))
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+            code = debt_fold.main(["--root", str(self.root), "--show", "libSceExample"])
+            stdout.flush()
+        self.assertEqual(code, 0)
+        self.assertIn("returns ∞", stdout.buffer.getvalue().decode("utf-8"))
+
     def test_add_creates_a_missing_section(self):
         self.fragment("a", f"# libSceExample\n\n## add Pending exports\n\n- [sceExampleF]({LINK}) (libSceExample) - throws\n")
         self.run_fold()
         self.assertTrue(self.debt().endswith(f"### Pending exports\n\n- [sceExampleF]({LINK}) (libSceExample) - throws\n"))
+
+    def test_a_fragment_saved_with_a_byte_order_mark_folds_without_it(self):
+        path = self.root / "docs/dev/debt/changes/a.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"﻿# libSceExample\r\n\r\n## add Silent stubs\r\n\r\n- [sceExampleD]({LINK}) (libSceExample) - returns 0\r\n".encode("utf-8"))
+        self.assertEqual(self.run_fold("--check")[0], 0)
+        self.assertEqual(self.run_fold()[0], 0)
+        self.assertIn(f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n", self.debt())
+        self.assertNotIn("﻿", self.debt())
 
     def test_change_and_remove_by_a_unique_piece_of_text(self):
         self.fragment("a", f"# libSceExample\n\n## change [sceExampleA]\n\n- [sceExampleA]({LINK}) (libSceExample) - clears the pool, as the 4.03 module does\n\n"
@@ -99,7 +137,7 @@ class FoldTests(unittest.TestCase):
         self.fragment("b", "# libSceExample\n\n## remove [sceExampleC]\n")
         code, _, error = self.run_fold()
         self.assertEqual(code, 1)
-        self.assertIn("changes/b.md:3 and docs/dev/debt/changes/a.md:3 both remove the same libSceExample entry", error)
+        self.assertIn("changes/b.md:3 and docs/dev/debt/changes/a.md:3 both target the same libSceExample entry", error)
         self.assertEqual(self.debt(), BASE)
 
     def test_refuses_an_unknown_library(self):
@@ -107,6 +145,85 @@ class FoldTests(unittest.TestCase):
         code, _, error = self.run_fold()
         self.assertEqual(code, 1)
         self.assertIn("no debt file for libSceMissing", error)
+
+    def test_refuses_an_operation_before_the_library_line(self):
+        entry = f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+        self.fragment("a", f"## add Silent stubs\n\n{entry}")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:1: operation before a '# <library>' line", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_a_heading_that_is_neither_a_library_nor_an_operation(self):
+        self.fragment("a", "# libSceExample\n\n## note\n\n- one entry\n")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3: expected '# <library>' or '## add|change|remove ...'", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_text_outside_an_operation(self):
+        self.fragment("a", "# libSceExample\n\nstray text\n")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3: text outside an operation", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_the_wrong_number_of_entries_per_operation(self):
+        entry = f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+        cases = [
+            ("## add Silent stubs\n", "'add' takes one or more entries"),
+            (f"## change [sceExampleA]\n\n{entry}{entry}", "'change' takes one entry"),
+            (f"## remove [sceExampleA]\n\n{entry}", "'remove' takes no entry"),
+        ]
+        for operation, expected in cases:
+            with self.subTest(operation=operation.splitlines()[0]):
+                self.fragment("a", f"# libSceExample\n\n{operation}")
+                code, _, error = self.run_fold()
+                self.assertEqual(code, 1)
+                self.assertIn("changes/a.md:3: ", error)
+                self.assertIn(expected, error)
+                self.assertEqual(self.debt(), BASE)
+
+    def test_refuses_the_same_entry_twice_in_one_fragment(self):
+        changed = f"- [sceExampleA]({LINK}) (libSceExample) - returns 0, as the module does\n"
+        self.fragment("a", f"# libSceExample\n\n## change [sceExampleA]\n\n{changed}\n"
+                           f"## change [sceExampleA]\n\n{changed}")
+        code, _, error = self.run_fold()
+        self.assertEqual(code, 1)
+        self.assertIn("changes/a.md:3 and docs/dev/debt/changes/a.md:7 both target the same libSceExample entry", error)
+        self.assertIn("name each entry once per fragment", error)
+        self.assertEqual(self.debt(), BASE)
+
+    def test_add_creates_a_section_after_a_file_without_a_trailing_newline(self):
+        self.write(DEBT, BASE.rstrip("\n"))
+        entry = f"- [sceExampleF]({LINK}) (libSceExample) - throws\n"
+        self.fragment("a", f"# libSceExample\n\n## add Pending exports\n\n{entry}")
+        self.assertEqual(self.run_fold()[0], 0)
+        self.assertEqual(self.debt(), BASE + f"\n### Pending exports\n\n{entry}")
+
+    def test_add_keeps_an_entry_with_a_continuation_line(self):
+        entry = (f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n"
+                 "  because the module does\n")
+        later = f"- [sceExampleE]({LINK}) (libSceExample) - returns 1\n"
+        self.fragment("a", f"# libSceExample\n\n## add Silent stubs\n\n{entry}\n"
+                           f"## add Silent stubs\n\n{later}")
+        self.assertEqual(self.run_fold()[0], 0)
+        lines = self.debt().split("\n")
+        added = lines.index(f"- [sceExampleD]({LINK}) (libSceExample) - returns 0")
+        self.assertEqual(lines[added + 1], "  because the module does")
+        self.assertEqual(lines[added + 2], later.rstrip("\n"))
+
+    def test_change_replaces_an_entry_with_a_continuation_line(self):
+        replacement = (f"- [sceExampleB]({LINK}) (libSceExample) - clears the pool\n"
+                       "  and returns the previous owner\n")
+        later = f"- [sceExampleF]({LINK}) (libSceExample) - throws\n"
+        self.fragment("a", f"# libSceExample\n\n## change [sceExampleB]\n\n{replacement}\n"
+                           f"## add Silent stubs\n\n{later}")
+        self.assertEqual(self.run_fold()[0], 0)
+        lines = self.debt().split("\n")
+        changed = lines.index(f"- [sceExampleB]({LINK}) (libSceExample) - clears the pool")
+        self.assertEqual(lines[changed + 1], "  and returns the previous owner")
+        self.assertEqual(lines[changed + 2], later.rstrip("\n"))
 
     def test_check_and_show_leave_the_files(self):
         self.fragment("a", "# libSceExample\n\n## remove [sceExampleB]\n")
@@ -347,6 +464,96 @@ class FoldTests(unittest.TestCase):
         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), readme)
         self.assertEqual((self.root / "docs/dev/TechnicalDebt.md").read_text(encoding="utf-8"), index)
         self.assertEqual((self.root / "docs/dev/debt/changes/mixed.md").read_text(encoding="utf-8"), mixed_frag)
+
+
+class OutputTests(unittest.TestCase):
+    def test_show_into_a_closed_pipe_exits_cleanly_without_traceback(self):
+        import os
+        import subprocess
+        # A temporary root, so pending fragments in the real checkout cannot change the exit code.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs/dev/debt/changes").mkdir(parents=True)
+            line = f"- [sceExampleA]({LINK}) (libc) - returns 0\n"
+            (root / "docs/dev/debt/libc.md").write_text("# libc technical debt\n\n### Silent stubs\n\n" + line * 4096, encoding="utf-8")
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, str(Path(debt_fold.__file__).resolve()), "--root", str(root), "--show", "libc"],
+                    stdout=write_fd,
+                    stderr=subprocess.PIPE,
+                )
+            finally:
+                os.close(write_fd)
+            try:
+                _, stderr_bytes = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, stderr_bytes = process.communicate()
+                raise
+            stderr = stderr_bytes.decode("utf-8", errors="replace")
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertEqual(stderr, "")
+
+
+class SpaceTests(unittest.TestCase):
+    def test_space_adds_blank_before_entries_after_text(self):
+        import debt_fold
+        self.assertEqual(debt_fold.space(["- a", "- b"]), ["- a", "", "- b"])
+        self.assertEqual(debt_fold.space(["text", "- a"]), ["text", "", "- a"])
+        self.assertEqual(debt_fold.space(["- a", "", "- b"]), ["- a", "", "- b"])
+
+
+class SpacedTests(unittest.TestCase):
+    def test_spaced_is_false_when_two_entries_touch(self):
+        import debt_fold
+        apart = [(0, 1, "- a"), (2, 3, "- b")]
+        touching = [(0, 1, "- a"), (1, 2, "- b")]
+        self.assertTrue(debt_fold.spaced(apart))
+        self.assertFalse(debt_fold.spaced(touching))
+class TargetTests(unittest.TestCase):
+    def test_target_is_none_without_a_target_marker(self):
+        import debt_fold
+        self.assertIsNone(debt_fold.target("- plain entry with no target"))
+
+
+class ParseFragmentTests(unittest.TestCase):
+    def test_parse_refuses_a_library_with_no_debt_file(self):
+        import debt_fold
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragment = root / "fragment.md"
+            fragment.write_text("# libMissing\n", encoding="utf-8")
+            with self.assertRaisesRegex(debt_fold.FoldError, "no debt file for libMissing"):
+                debt_fold.parse(fragment, root)
+
+class UnitsTests(unittest.TestCase):
+    def test_units_keeps_data_rows_and_skips_header_and_separator(self):
+        text = "| Name | Value |\n| --- | --- |\n| x | y |\n"
+        self.assertEqual(debt_fold.units(text), {3: "| x | y |"})
+
+    def test_units_lists_bullet_entries_by_their_line(self):
+        found = debt_fold.units(BASE_TEXT)
+        self.assertEqual(sorted(found), [5, 6])
+        self.assertTrue(found[5].startswith(f"- [sceExampleA]({LINK})"))
+
+
+
+class FindTests(unittest.TestCase):
+    def operation(self, target):
+        return debt_fold.Operation("fragment.md", 9, "libSceExample", "change", target, "")
+
+    def test_find_returns_the_span_of_the_one_matching_entry(self):
+        self.assertEqual(debt_fold.find(debt_fold.spans(BASE_TEXT)[0], self.operation("sceExampleA")), (4, 5))
+
+    def test_find_refuses_a_target_matching_several_entries(self):
+        with self.assertRaisesRegex(debt_fold.FoldError, "matches 2 entries"):
+            debt_fold.find(debt_fold.spans(BASE_TEXT)[0], self.operation("sceExample"))
+
+    def test_find_refuses_a_target_matching_no_entry(self):
+        with self.assertRaisesRegex(debt_fold.FoldError, "matches 0 entries"):
+            debt_fold.find(debt_fold.spans(BASE_TEXT)[0], self.operation("sceMissing"))
 
 
 if __name__ == "__main__":

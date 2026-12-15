@@ -30,6 +30,11 @@ def number(value, name):
     return value
 
 
+def unsigned_count(value, name, bits=64, minimum=0):
+    if type(value) is not int or not minimum <= value < 1 << bits:
+        raise ValueError(f"{name} must be an unsigned {bits}-bit integer of at least {minimum}")
+
+
 def validate(summary):
     for key in ("commit", "trace", *CONTEXT):
         if not isinstance(summary.get(key), str):
@@ -38,8 +43,8 @@ def validate(summary):
         if key in summary and not isinstance(summary[key], str):
             raise ValueError(f"{key} must be a string")
     for key in OPTIONAL_INTEGERS:
-        if key in summary and (type(summary[key]) is not int or summary[key] < 0):
-            raise ValueError(f"{key} must be a non-negative integer")
+        if key in summary:
+            unsigned_count(summary[key], key, 32 if key == "cpu_threads" else 64)
     if type(summary.get("trace_dropped")) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     if "trace_dropped_threads" in summary:
@@ -53,6 +58,8 @@ def validate(summary):
                 raise ValueError(f"trace_dropped_threads.{name}.totals_full must be a boolean")
             if "events_lost" in thread and (type(thread["events_lost"]) is not int or thread["events_lost"] < 0):
                 raise ValueError(f"trace_dropped_threads.{name}.events_lost must be a non-negative integer")
+            if not summary["trace_dropped"] and (thread.get("events_lost", 0) or thread.get("totals_full", False)):
+                raise ValueError(f"trace_dropped_threads.{name} disagrees with trace_dropped")
     if "dirty" not in summary or (summary["dirty"] is not None and type(summary["dirty"]) is not bool):
         raise ValueError("dirty must be a boolean or null")
     env = summary.get("env")
@@ -63,11 +70,8 @@ def validate(summary):
         raise ValueError("window must contain a string spec")
     if number(window.get("ms"), "window.ms") == 0:
         raise ValueError("window.ms must be positive")
-    if type(window.get("first_present")) is not int or window["first_present"] < 0:
-        raise ValueError("window.first_present must be a non-negative integer")
-    if type(summary.get("presents")) is not int or summary["presents"] <= 0:
-        raise ValueError("presents must be a positive integer")
-    number(summary["presents"], "presents")
+    unsigned_count(window.get("first_present"), "window.first_present")
+    unsigned_count(summary.get("presents"), "presents", minimum=1)
     frames = summary.get("frame_ms")
     if not isinstance(frames, dict):
         raise ValueError("frame_ms must be an object")
@@ -80,14 +84,18 @@ def validate(summary):
         raise ValueError("worker_busy_pct must be an object")
     for name, value in workers.items():
         number(value, f"worker_busy_pct.{name}")
-    phases = summary.get("top_phases_ms_per_frame")
-    if not isinstance(phases, dict):
-        raise ValueError("top_phases_ms_per_frame must be an object")
-    for name, value in phases.items():
-        number(value, f"top_phases_ms_per_frame.{name}")
-    graphics = summary.get("graphics_track", {})
-    if not isinstance(graphics, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in graphics.items()):
-        raise ValueError("graphics_track must map names to non-negative integers")
+    for field, phases in (("top_phases_ms_per_frame", summary.get("top_phases_ms_per_frame")),
+                          ("phase_totals_ms", summary.get("phase_totals_ms", {}))):
+        if not isinstance(phases, dict):
+            raise ValueError(f"{field} must be an object")
+        for name, value in phases.items():
+            number(value, f"{field}.{name}")
+    for field in ("graphics_track", "owned_draw_counts"):
+        counters = summary.get(field, {})
+        if not isinstance(counters, dict) or any(not isinstance(name, str) for name in counters):
+            raise ValueError(f"{field} must map names to unsigned 64-bit integers")
+        for name, value in counters.items():
+            unsigned_count(value, f"{field}.{name}")
     return summary
 
 
@@ -100,31 +108,54 @@ def unique_json_object(pairs):
     return result
 
 
-def load_summary(path, trace=None):
+def check_finite_json(record):
+    pending = list(record.values())
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("summary contains a non-finite JSON number")
+
+
+def load_summary(path, trace=None, *, summary_line=None):
     selected = None
     count = 0
-    with Path(path).open(encoding="utf-8-sig") as source:
-        for line_number, line in enumerate(source, 1):
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line, object_pairs_hook=unique_json_object)
-                if not isinstance(record, dict):
-                    raise ValueError("summary must be an object")
-            except (ValueError, RecursionError) as error:
-                raise ValueError(f"{path}:{line_number}: {error}") from error
-            if trace is None or record.get("trace") == trace:
-                count += 1
-                if count == 1:
-                    selected = (line_number, record)
+    try:
+        with Path(path).open(encoding="utf-8-sig") as source:
+            for line_number, line in enumerate(source, 1):
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line, object_pairs_hook=unique_json_object)
+                    if not isinstance(record, dict):
+                        raise ValueError("summary must be an object")
+                except (ValueError, RecursionError) as error:
+                    raise ValueError(f"{path}:{line_number}: {error}") from error
+                if summary_line is not None:
+                    matches = line_number == summary_line
+                else:
+                    matches = trace is None or record.get("trace") == trace
+                if matches:
+                    count += 1
+                    if count == 1:
+                        selected = (line_number, record)
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{path}: {error}") from error
     if count != 1:
+        if summary_line is not None:
+            raise ValueError(f"{path}:{summary_line}: expected a summary on this line")
         selection = f" matching trace {trace!r}" if trace is not None else ""
         raise ValueError(f"{path}: expected one summary{selection}, found {count}; "
                          "select a unique trace with --baseline-trace/--candidate-trace "
-                         "or provide a file containing one summary line")
+                         "or select a line with --baseline-line/--candidate-line")
     line_number, record = selected
     try:
-        return validate(record)
+        validate(record)
+        check_finite_json(record)
+        return record
     except ValueError as error:
         raise ValueError(f"{path}:{line_number}: {error}") from error
 
@@ -157,6 +188,14 @@ def graphics_metrics(summary):
         raise ValueError("graphics track rate is outside the finite numeric range") from None
 
 
+def phase_per_present(summary, name):
+    ranked = summary["top_phases_ms_per_frame"]
+    if name in ranked:
+        return ranked[name]
+    total = summary.get("phase_totals_ms", {}).get(name)
+    return total / summary["presents"] if total is not None else None
+
+
 def compare(baseline, candidate):
     metrics = {f"frame_ms.{key}": delta(baseline["frame_ms"][key], candidate["frame_ms"][key])
                for key in PERCENTILES}
@@ -165,7 +204,7 @@ def compare(baseline, candidate):
     metrics["gpu_busy_ms_per_present"] = delta(baseline["gpu_busy_ms_per_present"], candidate["gpu_busy_ms_per_present"])
     before_phases = baseline["top_phases_ms_per_frame"]
     after_phases = candidate["top_phases_ms_per_frame"]
-    phases = {name: delta(before_phases.get(name), after_phases.get(name))
+    phases = {name: delta(phase_per_present(baseline, name), phase_per_present(candidate, name))
               for name in sorted(before_phases.keys() | after_phases.keys())}
     before_workers, after_workers = baseline["worker_busy_pct"], candidate["worker_busy_pct"]
     workers = {name: delta(before_workers.get(name), after_workers.get(name))
@@ -178,16 +217,17 @@ def compare(baseline, candidate):
         context = {key: summary[key] for key in CONTEXT}
         context.update({key: summary[key] for key in (*OPTIONAL_STRINGS, *OPTIONAL_INTEGERS) if key in summary})
         context["window.spec"] = summary["window"]["spec"]
-        if re.fullmatch(r"seconds [0-9]+:[0-9]+", summary["window"]["spec"]) is None:
+        if re.fullmatch(r"seconds [0-9]+:[0-9]+|summary_every [0-9]+", summary["window"]["spec"]) is None:
             context["window.first_present"] = summary["window"]["first_present"]
-        context.update({f"env.{key}": value for key, value in summary["env"].items()})
+        context.update({f"env.{key}": value for key, value in summary["env"].items()
+                        if key != "APS5_TRACE_DIR"})
         contexts.append(context)
     differences = {key: {"baseline": contexts[0].get(key), "candidate": contexts[1].get(key)}
                    for key in sorted(contexts[0].keys() | contexts[1].keys())
                    if contexts[0].get(key) != contexts[1].get(key)}
     notes = ["Compare captures from the same machine, title, content version and scene; matching recorded metadata cannot verify the physical machine or scene.",
              "Changes are candidate minus baseline. A negative frame-time change means a shorter frame interval.",
-             "A missing top phase is unreported, not zero; its change is unavailable.",
+             "Phases outside a capture's top list use its recorded total divided by presents when available.",
              "Worker busy changes are percentage points; change (%) is relative to the baseline. "
              "Workers are matched by their recorded names; a missing worker is unreported, not idle."]
     if any(values["baseline"] is not None or values["candidate"] is not None for values in graphics.values()):
@@ -199,7 +239,10 @@ def compare(baseline, candidate):
         totals_full = any(thread.get("totals_full", False) for thread in threads.values())
         if totals_full:
             notes.append(f"{label}: phase totals are incomplete because a thread's totals table overflowed.")
-        if summary["trace_dropped"] and (not threads or any(thread.get("events_lost", 0) for thread in threads.values())):
+        unbound = summary.get("owned_draw_counts", {}).get("OwnedDraw.unbound", 0)
+        if unbound:
+            notes.append(f"{label}: {unbound} unbound draw counts could not be attributed.")
+        if summary["trace_dropped"] and ((not threads and not unbound) or any(thread.get("events_lost", 0) for thread in threads.values())):
             if totals_full:
                 notes.append(f"{label}: trace events were dropped; the event trace is incomplete.")
             else:
@@ -215,6 +258,8 @@ def compare(baseline, candidate):
 
 
 def cell(value):
+    if value is None:
+        return "<em>not recorded</em>"
     text = json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("|", "&#124;").replace("\r", " ").replace("\n", " ")
 
@@ -250,6 +295,21 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
+def positive_line_number(value):
+    line = int(value)
+    if line < 1:
+        raise argparse.ArgumentTypeError("line number must be a positive integer")
+    return line
+
+
+def add_summary_selectors(parser):
+    for side in ("baseline", "candidate"):
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(f"--{side}-trace", help=f"exact trace field to select in the {side} JSONL")
+        group.add_argument(f"--{side}-line", type=positive_line_number,
+                           help=f"one-based file line in the {side} JSONL, counting blank lines")
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -260,12 +320,13 @@ def main(argv=None):
     parser.add_argument("candidate", type=Path, help="Candidate summary JSONL file")
     parser.add_argument("--require-matching-context", action="store_true",
                         help="reject differences in recorded configuration, including optional machine/title metadata; scene identity is not checked")
-    parser.add_argument("--baseline-trace", help="Exact trace field to select in the baseline file")
-    parser.add_argument("--candidate-trace", help="Exact trace field to select in the candidate file")
+    add_summary_selectors(parser)
     parser.add_argument("--json", action="store_true", help="Write JSON instead of Markdown")
     args = parser.parse_args(argv)
     try:
-        report = compare(load_summary(args.baseline, args.baseline_trace), load_summary(args.candidate, args.candidate_trace))
+        baseline = load_summary(args.baseline, args.baseline_trace, summary_line=args.baseline_line)
+        candidate = load_summary(args.candidate, args.candidate_trace, summary_line=args.candidate_line)
+        report = compare(baseline, candidate)
         if args.require_matching_context and report["configuration_differences"]:
             raise ValueError("recorded configuration differs: " + ", ".join(report["configuration_differences"]))
         if args.json:

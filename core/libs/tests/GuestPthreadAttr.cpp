@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
@@ -89,7 +90,7 @@ static void CheckGuardSize() {
 
     Require(scePthreadAttrInit(&attr) == SCE_OK);
     Require(scePthreadAttrGetguardsize(&attr, nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(scePthreadAttrGetguardsize(&attr, &guardSize) == SCE_OK && guardSize == 4096);
+    Require(scePthreadAttrGetguardsize(&attr, &guardSize) == SCE_OK && guardSize == 16384);
 
     for (const std::size_t size : std::array<std::size_t, 5>{0, 4096, 8192, 16384, 65536}) {
         Require(scePthreadAttrSetguardsize(&attr, size) == SCE_OK);
@@ -188,6 +189,8 @@ static void CheckSchedPolicyAndStackGetters() {
         Require(pthread_attr_getstacksize_nid_postfix(invalid, &size) == GUEST_EINVAL && size == 7);
         Require(pthread_attr_getstackaddr_nid_postfix(invalid, &address) == GUEST_EINVAL && address == &policy);
         Require(pthread_attr_getstack_nid_postfix(invalid, &address, &size) == GUEST_EINVAL && address == &policy && size == 7);
+        Require(scePthreadAttrGetstack(invalid, &address, &size) == SCE_KERNEL_ERROR_EINVAL && address == &policy && size == 7);
+        Require(scePthreadAttrSetstackaddr(invalid, &policy) == SCE_KERNEL_ERROR_EINVAL);
     }
     int policy = -1;
     void* address = &policy;
@@ -196,6 +199,11 @@ static void CheckSchedPolicyAndStackGetters() {
     Require(pthread_attr_getstackaddr_nid_postfix(&live, nullptr) == GUEST_EINVAL);
     Require(pthread_attr_getstack_nid_postfix(&live, nullptr, &size) == GUEST_EINVAL && size == 7);
     Require(pthread_attr_getstack_nid_postfix(&live, &address, nullptr) == GUEST_EINVAL && address == &policy);
+    Require(scePthreadAttrGetstack(&live, nullptr, &size) == SCE_KERNEL_ERROR_EINVAL && size == 7);
+    Require(scePthreadAttrGetstack(&live, &address, nullptr) == SCE_KERNEL_ERROR_EINVAL && address == &policy);
+    Require(scePthreadAttrSetstackaddr(&live, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadAttrSetstackaddr(&live, &size) == SCE_OK);
+    Require(pthread_attr_getstackaddr_nid_postfix(&live, &address) == 0 && address == &size);
     Require(scePthreadAttrDestroy(&live) == SCE_OK);
 }
 
@@ -438,9 +446,21 @@ static void CheckGetprioOfTheCallingThread() {
     Require(scePthreadSetprio(self, CREATION_PRIORITY) == SCE_OK);
     Require(scePthreadGetprio(self, &priority) == SCE_OK && priority == CREATION_PRIORITY);
     Require(scePthreadGetprio(self, nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(scePthreadGetprio(nullptr, &priority) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadGetprio(self, reinterpret_cast<int*>(std::uintptr_t{0x10})) == SCE_KERNEL_ERROR_EFAULT);
+    Require(scePthreadGetprio(nullptr, &priority) == SCE_KERNEL_ERROR_ESRCH);
     Require(scePthreadSetprio(self, original) == SCE_OK);
     Require(scePthreadGetprio(self, &priority) == SCE_OK && priority == original);
+}
+
+static void CheckGetprioOfEndedThreads() {
+    constexpr int UNTOUCHED = -77;
+    int priority = UNTOUCHED;
+    Pthread finished = nullptr;
+    Require(scePthreadCreate(&finished, nullptr, Finish, nullptr, nullptr) == SCE_OK);
+    Require(ReportedEnded(finished));
+    Require(scePthreadGetprio(finished, &priority) == SCE_KERNEL_ERROR_ESRCH && priority == UNTOUCHED);
+    Require(scePthreadJoin(finished, nullptr) == SCE_OK);
+    Require(scePthreadGetprio(finished, &priority) == SCE_KERNEL_ERROR_ESRCH && priority == UNTOUCHED);
 }
 
 static void CheckSetStackSizeOnUnsetAttributes() {
@@ -519,8 +539,15 @@ static void CheckBadPointers() {
         Require(pthread_attr_setstacksize_nid_postfix(attrs, STACK_SIZE) == GUEST_EFAULT);
         void* stackAddress = reinterpret_cast<void*>(1);
         Require(pthread_attr_getstack_nid_postfix(attrs, &stackAddress, &size) == GUEST_EFAULT && stackAddress == reinterpret_cast<void*>(1) && size == 1);
+        *__error_nid_postfix() = 42;
+        Require(pthread_attr_getstackaddr_nid_postfix(attrs, &stackAddress) == GUEST_EFAULT && stackAddress == reinterpret_cast<void*>(1));
+        Require(*__error_nid_postfix() == 42);
+        Require(scePthreadAttrGetstack(attrs, &stackAddress, &size) == SCE_KERNEL_ERROR_EFAULT && stackAddress == reinterpret_cast<void*>(1) && size == 1);
+        Require(*__error_nid_postfix() == 42);
         Require(pthread_attr_setstack_nid_postfix(attrs, &value, STACK_SIZE) == GUEST_EFAULT);
         Require(scePthreadAttrSetstack(attrs, &value, STACK_SIZE) == SCE_KERNEL_ERROR_EFAULT);
+        Require(scePthreadAttrSetstackaddr(attrs, &value) == SCE_KERNEL_ERROR_EFAULT);
+        Require(scePthreadAttrSetstackaddr(attrs, nullptr) == SCE_KERNEL_ERROR_EFAULT);
         Require(pthread_attr_setsolosched_np_nid_postfix(attrs, 0) == GUEST_EFAULT);
         Require(pthread_attr_destroy_nid_postfix(attrs) == GUEST_EFAULT);
 
@@ -536,6 +563,15 @@ static void CheckBadPointers() {
         Require(pthread_attr_setschedparam_nid_postfix(&attr, params) == GUEST_EFAULT);
         Require(pthread_attr_getstack_nid_postfix(&attr, static_cast<void**>(pointer), sizes) == GUEST_EFAULT);
         Require(pthread_attr_getstack_nid_postfix(&attr, &stackAddress, sizes) == GUEST_EFAULT);
+        *__error_nid_postfix() = 42;
+        Require(pthread_attr_getstackaddr_nid_postfix(&attr, static_cast<void**>(pointer)) == GUEST_EFAULT);
+        Require(*__error_nid_postfix() == 42);
+        Require(scePthreadAttrGetstack(&attr, static_cast<void**>(pointer), sizes) == SCE_KERNEL_ERROR_EFAULT);
+        Require(*__error_nid_postfix() == 42);
+        Require(scePthreadAttrGetstack(&attr, &stackAddress, sizes) == SCE_KERNEL_ERROR_EFAULT);
+        Require(*__error_nid_postfix() == 42);
+        Require(scePthreadAttrGetstack(&attr, static_cast<void**>(pointer), &size) == SCE_KERNEL_ERROR_EFAULT);
+        Require(*__error_nid_postfix() == 42);
         Require(pthread_attr_destroy_nid_postfix(&attr) == 0);
     }
 }
@@ -566,6 +602,7 @@ int main() {
     CheckBadPointers();
     CheckGetNpPointers();
     CheckGetprioOfTheCallingThread();
+    CheckGetprioOfEndedThreads();
     CheckStackSizeLimit();
     CheckGuardSize();
     CheckSoloSched();

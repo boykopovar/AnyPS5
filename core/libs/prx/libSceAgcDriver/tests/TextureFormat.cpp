@@ -1,9 +1,13 @@
+#include "AllocationCounter.hpp"
 #include "GraphicsTests.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include <array>
 #include <cmath>
 #include <limits>
@@ -23,7 +27,7 @@ VkFormat unsampledFormats[2]{};
 
 void unsampledFormatProperties(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
     *properties = {};
-    if (format != unsampledFormats[0] && format != unsampledFormats[1]) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (format != unsampledFormats[0] && format != unsampledFormats[1]) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 }
 
 std::uint32_t decodedWithout(VkFormat first = VK_FORMAT_UNDEFINED, VkFormat second = VK_FORMAT_UNDEFINED) {
@@ -94,6 +98,11 @@ void sampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* pro
     properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
 }
 
+void transferSampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+}
+
 void noSampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
     *properties = {};
 }
@@ -116,6 +125,23 @@ void scaledFormatTests() {
     reject([&] { SampledTextureFormat(context, 10u); }, "unsupported guest texture format");
     Require(SampledTextureFormat(context, 4u) == VK_FORMAT_R8_SSCALED && SampledTextureFormat(context, 9u) == VK_FORMAT_R16_USCALED, "scaled formats the host samples must resolve");
     Require(SampledTextureFormat(context, 128u) == VK_FORMAT_R8_SRGB, "a device without scaled-image support still samples sRGB");
+}
+
+void optionalFormatTests() {
+    Context context{};
+    context.optionalSampledFormats = OptionalSampledFormats(transferSampledFormatProperties, VK_NULL_HANDLE);
+    Require(SampledTextureFormat(context, 51u) == VK_FORMAT_A2B10G10R10_SNORM_PACK32 && SampledTextureFormat(context, 55u) == VK_FORMAT_A2B10G10R10_SINT_PACK32, "10_10_10_2 SNORM and SINT must sample natively where the host supports them");
+    Require(SampledTextureFormat(context, 137u) == VK_FORMAT_R4G4_UNORM_PACK8, "4_4 must sample natively where the host supports R4G4_UNORM_PACK8");
+    context.optionalSampledFormats = OptionalSampledFormats(sampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : {51u, 55u, 137u}) reject([&] { SampledTextureFormat(context, format); }, "unsupported guest texture format " + std::to_string(format));
+    context.optionalSampledFormats = OptionalSampledFormats(noSampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : {51u, 55u, 137u}) reject([&] { SampledTextureFormat(context, format); }, "unsupported guest texture format " + std::to_string(format));
+    Require(SampledTextureFormat(context, 50u) == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && SampledTextureFormat(context, 54u) == VK_FORMAT_A2B10G10R10_UINT_PACK32, "10_10_10_2 UNORM and UINT do not depend on the optional formats");
+    unsampledFormats[0] = VK_FORMAT_A2B10G10R10_SINT_PACK32;
+    unsampledFormats[1] = VK_FORMAT_A2B10G10R10_SINT_PACK32;
+    context.optionalSampledFormats = OptionalSampledFormats(unsampledFormatProperties, VK_NULL_HANDLE);
+    Require(SampledTextureFormat(context, 51u) == VK_FORMAT_A2B10G10R10_SNORM_PACK32, "10_10_10_2 SNORM must sample where only SINT is missing");
+    reject([&] { SampledTextureFormat(context, 55u); }, "unsupported guest texture format 55");
 }
 
 void packedChannelTests() {
@@ -145,7 +171,7 @@ bool sameValue(float left, float right) {
 
 void repackedFormatTests() {
     constexpr std::uint32_t guest = 43u;
-    Require(IsRepackedTextureFormat(guest) && !IsRepackedTextureFormat(36u) && !IsRepackedTextureFormat(20u), "only texture format 43 is sampled through a repacked copy");
+    Require(IsRepackedTextureFormat(guest) && TextureRepackFor(guest) == TextureRepack::Float10_11_11 && !IsRepackedTextureFormat(36u) && !IsRepackedTextureFormat(20u), "texture format 43 must be sampled through a repacked copy and formats 36 and 20 must not");
     Context context{};
     Require(SampledTextureFormat(context, guest) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ResolveTextureFormat(guest) == VK_FORMAT_R32_UINT, "format 43 must be sampled as B10G11R11_UFLOAT and stored as R32_UINT");
     Require(SampledTextureFormat(context, 36u) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ResolveTextureFormat(36u) == VK_FORMAT_R32_UINT, "format 36 must be sampled as B10G11R11_UFLOAT and stored as R32_UINT");
@@ -176,6 +202,45 @@ void repackedFormatTests() {
     Require(TextureComponentChannel(guest, VK_COMPONENT_SWIZZLE_A) == VK_COMPONENT_SWIZZLE_A && TextureComponentChannel(guest, VK_COMPONENT_SWIZZLE_ZERO) == VK_COMPONENT_SWIZZLE_ZERO, "format 43 keeps alpha and constant selectors");
 }
 
+VkFormat r5g5b5a1Copyable = VK_FORMAT_UNDEFINED;
+
+void packedStorageFormatProperties(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    *properties = {};
+    constexpr VkFormatFeatureFlags copyable = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (format == VK_FORMAT_R16_UINT) properties->optimalTilingFeatures = copyable | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (format == VK_FORMAT_A1R5G5B5_UNORM_PACK16 || format == r5g5b5a1Copyable) properties->optimalTilingFeatures = copyable;
+}
+
+void rotatedFormatTests() {
+    constexpr std::uint32_t guest = 135u;
+    Require(IsRepackedTextureFormat(guest) && TextureRepackFor(guest) == TextureRepack::Rotate1_5_5_5 && !IsRepackedTextureFormat(134u), "texture format 135 must be sampled through a rotated copy and format 134 must not");
+    reject([] { TextureRepackFor(134u); }, "is not sampled through a repacked copy");
+    Context context{};
+    Require(SampledTextureFormat(context, guest) == VK_FORMAT_A1R5G5B5_UNORM_PACK16, "format 135 must be sampled as A1R5G5B5_UNORM, which every Vulkan device samples");
+    Require(ResolveTextureFormat(guest) == VK_FORMAT_R5G5B5A1_UNORM_PACK16 && DccClearTextureFormat(guest) == VK_FORMAT_R5G5B5A1_UNORM_PACK16, "format 135 must keep its guest bit layout for storage images and DCC clear texels");
+    constexpr std::array<int, 4> lowBits{0, 1, 6, 11};
+    constexpr std::array<std::uint32_t, 4> widths{1u, 5u, 5u, 5u};
+    constexpr std::array components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    for (std::uint32_t texel = 0; texel < 0x10000u; ++texel) {
+        const auto neighbour = texel ^ 0xb6d5u;
+        const auto rotated = RotateTextureWord(texel | (neighbour << 16u));
+        for (const auto& [half, original] : std::array{std::pair{rotated & 0xffffu, texel}, std::pair{rotated >> 16u, neighbour}}) {
+            for (std::size_t component = 0; component < components.size(); ++component) {
+                const auto mask = (1u << widths[component]) - 1u;
+                const auto low = channelLowBit(VK_FORMAT_A1R5G5B5_UNORM_PACK16, TextureComponentChannel(guest, components[component]));
+                Require(((half >> low) & mask) == ((original >> lowBits[component]) & mask), "the rotated texel " + std::to_string(half) + " does not read guest component " + std::to_string(component) + " of " + std::to_string(original));
+            }
+        }
+    }
+    context.formatProperties = packedStorageFormatProperties;
+    context.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x1350});
+    Require(HostStorageFormat(context, VK_FORMAT_R5G5B5A1_UNORM_PACK16) == VK_FORMAT_R16_UINT, "a device that cannot copy R5G5B5A1_UNORM must keep 1_5_5_5 storage images in their R16_UINT form");
+    Require(HostStorageFormat(context, VK_FORMAT_A1R5G5B5_UNORM_PACK16) == VK_FORMAT_A1R5G5B5_UNORM_PACK16, "a packed format the device copies must keep its own storage image format");
+    r5g5b5a1Copyable = VK_FORMAT_R5G5B5A1_UNORM_PACK16;
+    context.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x1351});
+    Require(HostStorageFormat(context, VK_FORMAT_R5G5B5A1_UNORM_PACK16) == VK_FORMAT_R5G5B5A1_UNORM_PACK16, "a device that copies R5G5B5A1_UNORM must keep it for 1_5_5_5 storage images");
+}
+
 void gcnBufferFormatTests() {
     using ShaderRecompiler::IrBufferFormat;
     const auto& formats = ShaderRecompiler::GcnBufferFormats();
@@ -204,6 +269,10 @@ void convertedDccClearTests() {
         resource.format = format;
         return TextureClearKeys(resource, keys.size() * 256u);
     };
+    reject([&] { read(131u, 0x40); }, "DCC clear code 0001 of converted texture format 131");
+    reject([&] { read(131u, 0x80); }, "DCC clear code 1110 of converted texture format 131");
+    reject([&] { read(131u, 0xc0); }, "DCC clear code 1111 of converted texture format 131");
+    Require(read(131u, 0x00) == DccKeys::Clear0000, "format 131 must keep its 0000 DCC clear code");
     for (const std::uint32_t format : {30u, 34u, 37u, 41u, 44u, 48u}) {
         reject([&] { read(format, 0x40); }, "DCC clear code 0001 of converted texture format " + std::to_string(format));
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
@@ -237,6 +306,258 @@ void singleDccKeysTests() {
     Require(read(74) == DccKeys::Uncompressed, "comp-to-single keys of a format whose element does not divide 256 bytes must read as stored");
     keys[1] = 0xff;
     Require(read(56) == DccKeys::Uncompressed, "comp-to-single keys mixed with uncompressed ones must read as stored");
+}
+
+void htileDepthSampleKeysTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 22;
+    resource.dccAddress = address;
+    DccKeyProof proofSlot;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto sample = [&](std::uint32_t word, bool filled) {
+        std::fill(words.begin(), words.end(), word);
+        if (filled) NoteHtileDepthClear(address, bytes);
+        DccKeys keys;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+        }
+        forget();
+        return keys;
+    };
+    const auto unlockedSample = [&](std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        NoteHtileDepthClear(address, bytes);
+        const auto keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+        forget();
+        return keys;
+    };
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (stencil in HTILE) must sample as 1.0");
+    Require(sample(0xfffffff0u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (depth only) must sample as 1.0");
+    Require(sample(0u, true) == DccKeys::Clear0000, "an HTILE fill to the clear depth 0.0 must sample as 0.0");
+    Require(sample(0xfffc000fu, true) == DccKeys::Uncompressed, "an expanded HTILE word means the depth plane holds its texels: read as stored");
+    Require(sample(0xfffc0000u, false) == DccKeys::Uncompressed, "HTILE words nothing filled are not read as a clear");
+    Require(unlockedSample(0xfffc0000u) == DccKeys::Uncompressed, "a caller without the GPU lock reads a covered, proved HTILE clear as stored");
+    Require(unlockedSample(0xfffc000fu) == DccKeys::Uncompressed, "a caller without the GPU lock still reads an expanded HTILE word as stored");
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    words[words.size() / 2] = 0xfffc000fu;
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    }
+    forget();
+    std::fill(words.begin(), words.begin() + words.size() / 2, 0xfffffff0u);
+    std::fill(words.begin() + words.size() / 2, words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    }
+    forget();
+    resource.dimension = TextureDimension::k2DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a cube texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from layer 0");
+    resource.dimension = TextureDimension::k1DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer 1D array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered 1D array texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer 1D array view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
+    {
+        alignas(64) std::array<std::uint8_t, 1024> clearKeys{};
+        clearKeys.fill(0xc0);
+        auto uncovered = resource;
+        uncovered.dccAddress = reinterpret_cast<std::uint64_t>(clearKeys.data());
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered cube texture with clear DCC keys must read as its clear value");
+        uncovered.dimension = TextureDimension::k2DArray;
+        uncovered.depthOrLastArray = 3u;
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered layered texture with clear DCC keys must read as its clear value");
+    }
+    resource.dimension = TextureDimension::k2D;
+    resource.depthOrLastArray = 0u;
+    resource.baseArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 2D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k1D;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 1D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k2D;
+    resource.baseArray = 0u;
+    resource.samples = 4u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multisampled texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multisampled texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from the HTILE words");
+    resource.samples = 1u;
+    resource.mipCount = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.mipCount = 1u;
+    resource.lastLevel = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multi-level view over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from level 0");
+    resource.lastLevel = 0u;
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
+    }
+    forget();
+}
+
+void htileR16DepthSampleKeysTests() {
+    constexpr VkExtent2D extent{64, 64};
+    constexpr std::uint64_t guestBytes = extent.width * extent.height * 2u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 7;
+    resource.dccAddress = address;
+    Require(ResolveTextureFormat(resource.format) == VK_FORMAT_R16_UNORM, "guest format 7 must be the R16 unorm depth view");
+    DccKeyProof proofSlot;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto sample = [&](std::uint32_t word, bool filled, bool locked) {
+        std::fill(words.begin(), words.end(), word);
+        if (filled) NoteHtileDepthClear(address, bytes);
+        DccKeys keys;
+        if (locked) {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keys = TextureClearKeys(resource, guestBytes);
+        } else {
+            keys = TextureClearKeys(resource, guestBytes);
+        }
+        forget();
+        return keys;
+    };
+    Require(sample(0xfffc0000u, true, true) == DccKeys::Clear1111, "an R16 depth view over an HTILE fill to 1.0 (stencil in HTILE) must sample as 1.0");
+    Require(sample(0xfffffff0u, true, true) == DccKeys::Clear1111, "an R16 depth view over an HTILE fill to 1.0 (depth only) must sample as 1.0");
+    Require(sample(0u, true, true) == DccKeys::Clear0000, "an R16 depth view over an HTILE fill to 0.0 must sample as 0.0");
+    Require(sample(0xfffc000fu, true, true) == DccKeys::Uncompressed, "an R16 depth view over expanded HTILE words must read its texels as stored");
+    Require(sample(0xfffc0000u, false, true) == DccKeys::Uncompressed, "an R16 depth view over HTILE words nothing filled must not read as a clear");
+    Require(sample(0xfffc0000u, true, false) == DccKeys::Uncompressed, "an R16 depth view read without the GPU lock must read a covered HTILE clear as stored");
+    std::fill(words.begin(), words.end(), 0u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(ProvedClearKeys(resource, guestBytes, proofSlot) == DccKeys::Clear0000, "a proved lookup of an R16 depth view over an HTILE fill must give the clear depth");
+    }
+    forget();
+    resource.dimension = TextureDimension::k2DArray;
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true, true) == DccKeys::Uncompressed, "a layered R16 depth view over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+}
+
+void htileFillDropTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xfffc0000u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 22;
+    resource.dccAddress = address;
+    const auto keys = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(resource, extent.width * extent.height * 4u);
+    };
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto base = RegisteredHtileFillCount();
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        Require(RegisteredHtileFillCount() == base + 1u, "a fill noted in dispatch preparation must be registered");
+        Require(keys() == DccKeys::Uncompressed, "a fill whose dispatch is not recorded yet must not prove a sampled clear");
+    }
+    Require(RegisteredHtileFillCount() == base, "a dispatch dropped after preparation must take its HTILE fill record back");
+    Require(keys() == DccKeys::Uncompressed, "a dispatch dropped after preparation must not leave a sampled clear");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        fill.Commit();
+        Require(keys() == DccKeys::Clear1111, "a fill whose dispatch is recorded must prove the sampled clear");
+    }
+    Require(keys() == DccKeys::Clear1111, "a committed fill must stay registered after its dispatch returns");
+    forget();
+    NoteHtileDepthClear(address, bytes);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        Require(keys() == DccKeys::Uncompressed, "a pending refill of a filled range must not prove a sampled clear");
+    }
+    Require(keys() == DccKeys::Clear1111, "a dropped refill must bring back the earlier recorded fill");
+    Require(RegisteredHtileFillCount() == base + 1u, "a dropped refill must leave exactly the earlier record");
+    forget();
+    {
+        PendingHtileFill outer;
+        NoteHtileDepthClear(address, bytes, 0u, outer.note);
+        {
+            PendingHtileFill inner;
+            NoteHtileDepthClear(address, bytes, 0u, inner.note);
+        }
+        Require(RegisteredHtileFillCount() == base + 1u && keys() == DccKeys::Uncompressed, "a dropped re-dispatch must leave the outer dispatch's fill pending");
+        outer.Commit();
+        Require(keys() == DccKeys::Clear1111, "the outer dispatch's fill must prove the clear once recorded");
+    }
+    forget();
+    {
+        PendingHtileFill outer;
+        NoteHtileDepthClear(address, bytes, 0u, outer.note);
+        {
+            PendingHtileFill inner;
+            NoteHtileDepthClear(address, bytes, 0u, inner.note);
+            inner.Commit();
+        }
+    }
+    Require(keys() == DccKeys::Clear1111, "an outer dispatch returning after its re-dispatch was recorded must keep the recorded fill");
+    forget();
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        forget();
+    }
+    Require(RegisteredHtileFillCount() == base, "a drop after the range was retired must not bring the record back");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        NoteHtileDepthClear(address, bytes);
+    }
+    Require(keys() == DccKeys::Clear1111, "a drop must leave a later fill noted outside a dispatch");
+    forget();
+    Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
 }
 
 void packedFloatDccClearTests() {
@@ -287,6 +608,51 @@ void fillContractTests() {
     for (std::size_t index = 0; index < large.size(); ++index) Require(large[index] == (index < 1000u ? halfOne[index % 8u] : std::byte{0}), "a clear fill over many elements did not repeat the element up to the last whole one");
 }
 
+void singleComponentDccClearTests() {
+    std::array<std::byte, 16> texels{};
+    struct Format {
+        VkFormat vk;
+        std::size_t bytes;
+        std::uint32_t one;
+    };
+    const std::array formats{
+        Format{VK_FORMAT_R8_UNORM, 1u, 0xffu},
+        Format{VK_FORMAT_R16_SNORM, 2u, 0x7fffu},
+        Format{VK_FORMAT_R16_SINT, 2u, 0x7fffu},
+        Format{VK_FORMAT_R16_SFLOAT, 2u, 0x3c00u},
+        Format{VK_FORMAT_R32_SFLOAT, 4u, 0x3f800000u},
+        Format{VK_FORMAT_R32_UINT, 4u, 0xffffffffu},
+    };
+    struct Clear {
+        DccKeys keys;
+        bool alphaOnMsb;
+        bool one;
+    };
+    const std::array clears{
+        Clear{DccKeys::Clear0000, false, false}, Clear{DccKeys::Clear0000, true, false},
+        Clear{DccKeys::Clear0001, false, false}, Clear{DccKeys::Clear0001, true, true},
+        Clear{DccKeys::Clear1110, false, true}, Clear{DccKeys::Clear1110, true, false},
+        Clear{DccKeys::Clear1111, false, true}, Clear{DccKeys::Clear1111, true, true},
+    };
+    for (const auto& format : formats) {
+        for (const auto& clear : clears) {
+            texels.fill(std::byte{0x5a});
+            Require(FillDccClear(format.vk, clear.keys, clear.alphaOnMsb, texels), "a single-channel DCC clear was not encoded");
+            const auto expected = clear.one ? format.one : 0u;
+            for (std::size_t i = 0; i < texels.size(); ++i) {
+                const auto byte = static_cast<std::byte>((expected >> ((i % format.bytes) * 8u)) & 0xffu);
+                Require(texels[i] == byte, "a single-channel DCC clear filled the wrong channel value");
+            }
+        }
+    }
+    std::array legacyTexels{0u, 0u};
+    const bool previousProfile = ShaderRecompiler::GcnGuestShaders();
+    ShaderRecompiler::SetGcnGuestShaders(true);
+    const bool filled = FillDccClear(VK_FORMAT_R32_UINT, DccKeys::Clear0001, false, std::as_writable_bytes(std::span(legacyTexels)));
+    ShaderRecompiler::SetGcnGuestShaders(previousProfile);
+    Require(filled && legacyTexels == std::array{0xffffffffu, 0xffffffffu}, "the GCN single-channel DCC clear changed");
+}
+
 void guestFormatLookupTests() {
     Require(FindGuestTextureFormat(VK_FORMAT_R8_UNORM, 1) == 1u, "format 1 must look up from R8_UNORM");
     Require(FindGuestTextureFormat(VK_FORMAT_R8G8B8A8_UNORM, 4) == 56u, "format 56 must look up from R8G8B8A8_UNORM");
@@ -307,12 +673,30 @@ void guestFormatLookupTests() {
 
 }
 
+void RunSampledFormatMessageTests() {
+#ifdef APS5_AGC_ALLOCATION_COUNT
+    Context context{};
+    static_cast<void>(SampledTextureFormat(context, 129));
+    static_cast<void>(TextureRepackFor(43));
+    BeginAllocationCount_nid_no_patch();
+    for (int index = 0; index < 32; ++index) {
+        static_cast<void>(SampledTextureFormat(context, 129));
+        static_cast<void>(TextureRepackFor(43));
+    }
+    const auto allocations = EndAllocationCount_nid_no_patch();
+    Require(allocations == 0, "a sampled texture format that resolves must build no failure message: 64 lookups allocated " + std::to_string(allocations) + " times");
+#endif
+}
+
 void RunTextureFormatTests() {
+    RunSampledFormatMessageTests();
     srgbDecodeTests();
     srgbTwinTests();
     scaledFormatTests();
+    optionalFormatTests();
     packedChannelTests();
     repackedFormatTests();
+    rotatedFormatTests();
     Require(ResolveTextureFormat(1) == VK_FORMAT_R8_UNORM, "format 1 must resolve to R8_UNORM");
     Require(ResolveTextureFormat(2) == VK_FORMAT_R8_SNORM, "format 2 must resolve to R8_SNORM");
     Require(BytesPerElement(1) == 1u, "format 1 must be one byte wide");
@@ -372,6 +756,10 @@ void RunTextureFormatTests() {
     Require(BytesPerElement(34) == BytesPerElement(20), "remapped format 34 must share the width of format 20");
     Require(ResolveTextureFormat(30) == ResolveTextureFormat(20), "format 30 must remap to format 20");
     Require(BytesPerElement(30) == 4u, "remapped format 30 must be four bytes wide");
+    Require(ResolveTextureFormat(131) == VK_FORMAT_R32_UINT && BytesPerElement(131) == 4u && !IsBlockCompressed(131), "format 131 must be held in a four-byte R32_UINT image");
+    Require(IsConvertedTextureFormat(131) && !IsRepackedTextureFormat(131), "format 131 must be converted in the shader and have no repacked copy");
+    Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrTextureNumericClass::Uint, "format 131 must be read as unsigned integer words");
+    Require(ShaderRecompiler::RemapTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt && ShaderRecompiler::RemapStorageTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt, "format 131 must remap to a 32-bit unsigned integer format");
     for (std::uint32_t format = 0; format < 512u; ++format) {
         const auto remapped = static_cast<std::uint32_t>(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)));
         if (remapped == format) continue;
@@ -385,12 +773,16 @@ void RunTextureFormatTests() {
     reject([] { IsBlockCompressed(200); }, "unsupported guest texture format");
     for (const std::uint32_t format : {128u, 129u, 130u, 170u, 172u, 174u, 182u}) Require(IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must be an sRGB texture format");
     for (const std::uint32_t format : {1u, 14u, 56u, 71u, 169u, 171u, 173u, 181u}) Require(!IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must not be an sRGB texture format");
-    for (const std::uint32_t format : {7u, 13u, 22u, 36u, 50u, 77u, 132u, 133u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
-    for (const std::uint32_t format : {1u, 2u, 14u, 15u, 56u, 57u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
+    for (const std::uint32_t format : {7u, 11u, 13u, 20u, 22u, 28u, 36u, 50u, 51u, 55u, 62u, 70u, 74u, 75u, 77u, 132u, 133u, 135u, 141u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
+    for (const std::uint32_t format : {1u, 2u, 5u, 6u, 14u, 15u, 18u, 19u, 56u, 57u, 60u, 61u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
     convertedDccClearTests();
     singleDccKeysTests();
+    htileDepthSampleKeysTests();
+    htileR16DepthSampleKeysTests();
+    htileFillDropTests();
     packedFloatDccClearTests();
     fillContractTests();
+    singleComponentDccClearTests();
     gcnBufferFormatTests();
     guestFormatLookupTests();
 }

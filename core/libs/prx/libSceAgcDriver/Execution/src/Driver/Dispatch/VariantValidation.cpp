@@ -1,9 +1,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
-#include "ThreadOwned.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +13,13 @@ namespace AgcDriver::DriverDetail {
 namespace {
 
 enum class QueuedOverlap : std::uint8_t { None, Stored, Unknown };
+
+struct VariantScratch {
+    std::vector<VouchedRegions> vouched;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> checked;
+};
+
+struct VariantScratchTag {};
 
 QueuedOverlap QueuedWritesOver(DrawPipeline& pipeline, std::span<const ShaderRecompiler::MemoryRegion> regions) {
     auto answer = QueuedOverlap::None;
@@ -28,6 +35,22 @@ QueuedOverlap QueuedWritesOver(DrawPipeline& pipeline, std::span<const ShaderRec
 }
 
 void Driver::appendEntryRegions(const DispatchVariant& variant, std::vector<ShaderRecompiler::MemoryRegion>& regions, const std::vector<std::uint32_t>* words) {
+    if (words == nullptr && !variant.chunks.empty()) {
+        regions.reserve(regions.size() + variant.runs.size());
+        std::size_t chunk = 0;
+        std::size_t offset = 0;
+        for (const auto& [begin, end] : variant.runs) {
+            const auto count = static_cast<std::size_t>((end - begin) / sizeof(std::uint32_t));
+            while (count != 0 && chunk < variant.chunks.size() && offset == variant.chunks[chunk]->words.size()) {
+                ++chunk;
+                offset = 0;
+            }
+            Graphics::Require(count == 0 || (chunk < variant.chunks.size() && offset + count <= variant.chunks[chunk]->words.size()), "a cache entry's shared pages do not cover its runs");
+            regions.push_back({begin, count == 0 ? std::span<const std::byte>{} : std::as_bytes(std::span<const std::uint32_t>(variant.chunks[chunk]->words).subspan(offset, count))});
+            offset += count;
+        }
+        return;
+    }
     const auto& source = words != nullptr ? *words : variant.words;
     regions.reserve(regions.size() + variant.runs.size());
     std::size_t offset = 0;
@@ -124,20 +147,19 @@ EntryOutcome Driver::validateVariant(std::uint64_t program, std::uint32_t queue,
         auto& pipeline = DrawPipeline::Queue0();
         if (pipeline.Busy() && pipeline.OverlapsAny(variant.runs)) {
             if (!knownValueVerify() && QueuedWritesOver(pipeline, regions) == QueuedOverlap::Stored) return EntryOutcome::QueuedStores;
-            pipeline.Drain(DrawPipeline::DrainReason::Capture);
+            pipeline.Drain(DrawPipeline::DrainReason::Capture, 0x100, "variant_runs");
         }
     }
     const bool masked = live != nullptr && !variant.dataPositions.empty();
     const DataMask mask{variant.dataPositions, live};
-    thread_local std::vector<VouchedRegions>* vouchedSlot = nullptr;
-    auto& vouched = ShaderRecompiler::ThreadOwned(vouchedSlot);
+    auto& scratch = ThreadScratch<VariantScratch, VariantScratchTag>();
+    auto& vouched = scratch.vouched;
     vouched.clear();
     if (!variant.shared.empty() && vouchedValidation() && !validateLegacy() && variant.runs.size() == regions.size()) VouchSharedRegions(variant.shared, regions.size(), &QueryPendingSpan, vouched, variant.linking != nullptr ? std::span(variant.linking->dependencies) : std::span<const std::shared_ptr<const ShaderRecompiler::SrtGuestWords>>{}, &PreparedShaderState::UserDataLink::Restamp);
     PendingView pending;
     pending.Load();
     std::erase_if(vouched, [&](const VouchedRegions& range) { return pending.Overlaps(range.low, static_cast<std::size_t>(range.high - range.low)); });
-    thread_local std::vector<std::pair<std::uint64_t, std::uint64_t>>* checkedSlot = nullptr;
-    auto& checked = ShaderRecompiler::ThreadOwned(checkedSlot);
+    auto& checked = scratch.checked;
     checked.clear();
     if (!vouched.empty()) {
         for (std::size_t index = 0, range = 0; index < variant.runs.size(); ++index) {

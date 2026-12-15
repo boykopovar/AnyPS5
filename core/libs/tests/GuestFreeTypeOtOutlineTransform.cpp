@@ -1,4 +1,5 @@
 #include "prx/libSceFreeTypeOt/include/OutlineTransform.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,16 @@ template <typename TCall> bool Throws(TCall call) {
         call();
     } catch (const std::runtime_error&) {
         return true;
+    }
+    return false;
+}
+
+template <typename TCall> bool Invalid(TCall call) {
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return errno == 71;
     }
     return false;
 }
@@ -74,9 +85,39 @@ void Transform() {
     sceFreeTypeOtOutlineTransform_nid_no_patch(&untouched.outline, &shear);
     Require(untouched.Is({{5, 6}}), "a null argument or a negative short point count is a no-op");
 
+    Shape wide({{0x80000000LL, -(1LL << 40)}, {3, 5}}, {1});
+    const GuestMatrix mixed{0x10000, 0x18000, -0x8000, 0x30000};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&wide.outline, &mixed);
+    Require(wide.Is({{-1647119958016LL, -3299608625152LL}, {11, 13}}), "FT_MulFix multiplies coordinates outside 32 bits in 64 bits");
+    Shape largest({{INT64_MAX - 0x8000, 0}}, {0});
+    const GuestMatrix unit{1, 0, 0, 0};
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&largest.outline, &unit);
+    Require(largest.Is({{0x7FFFFFFFFFFFLL, 0}}), "FT_MulFix accepts a rounded product up to INT64_MAX");
+    Shape overflowing({{1, 2}, {INT64_MAX - 0x7FFF, 0}}, {1});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&overflowing.outline, &unit); }) && overflowing.Is({{1, 2}, {INT64_MAX - 0x7FFF, 0}}),
+            "a rounded product above INT64_MAX throws before any point is written");
+    Shape minimum({{0, INT64_MIN}}, {0});
+    Require(Overflows([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&minimum.outline, &shear); }) && minimum.Is({{0, INT64_MIN}}),
+            "an INT64_MIN coordinate throws");
+
     Shape small({{1, 2}}, {0});
     small.outline.points = nullptr;
-    Require(Throws([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with a positive count throw");
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, reinterpret_cast<const GuestMatrix*>(std::uintptr_t{0x10}));
+    Require(small.Is({{1, 2}}), "null points with one point are skipped without reading the matrix");
+    small.outline.n_points = 2;
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&small.outline, &shear); }), "null points with two points are invalid");
+
+    Shape guarded({{1, 2}}, {0});
+    const auto* unmappedOutline = reinterpret_cast<const GuestOutline*>(std::uintptr_t{0x10});
+    const auto* unmappedMatrix = reinterpret_cast<const GuestMatrix*>(std::uintptr_t{0x10});
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(unmappedOutline, &shear); }), "an unmapped outline is invalid");
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&guarded.outline, unmappedMatrix); }), "an unmapped matrix is invalid");
+    Shape empty({{7, 8}}, {0});
+    empty.outline.n_points = 0;
+    sceFreeTypeOtOutlineTransform_nid_no_patch(&empty.outline, unmappedMatrix);
+    Require(empty.Is({{7, 8}}), "an outline without points never reads the matrix");
+    guarded.outline.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+    Require(Invalid([&] { sceFreeTypeOtOutlineTransform_nid_no_patch(&guarded.outline, &shear); }), "unmapped points are invalid");
 }
 
 void Embolden() {
@@ -111,12 +152,48 @@ void Embolden() {
     weak.outline.points = nullptr;
     Require(sceFreeTypeOtOutlineEmboldenXY_nid_no_patch(&weak.outline, 1, -1) == 0, "strengths that halve to zero return before reading the outline");
 
+    Shape unmapped({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    errno = 71;
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(reinterpret_cast<GuestOutline*>(std::uintptr_t{0x10}), 128) == 0x06 && errno == 71,
+            "an unmapped outline is Invalid_Argument");
+    unmapped.outline.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&unmapped.outline, 128) == 0x06 && errno == 71, "unmapped points are Invalid_Argument");
+    unmapped.outline.points = unmapped.points.data();
+    unmapped.outline.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&unmapped.outline, 128) == 0x06 && errno == 71 && unmapped.Is({{0, 0}, {0, 640}, {640, 640}, {640, 0}}),
+            "unmapped contours are Invalid_Argument and leave the points unchanged");
+
     Shape outside({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {4});
     Require(Throws([&] { sceFreeTypeOtOutlineEmbolden_nid_no_patch(&outside.outline, 128); }) && outside.Is({{0, 0}, {0, 640}, {640, 640}, {640, 0}}),
             "a contour end past the points throws unchanged");
     Shape huge({{0, 0}, {0, 0x40000000}, {0x40000000, 0x40000000}, {0x40000000, 0}}, {3});
     Require(Overflows([&] { sceFreeTypeOtOutlineEmbolden_nid_no_patch(&huge.outline, 128); }) && huge.Is({{0, 0}, {0, 0x40000000}, {0x40000000, 0x40000000}, {0x40000000, 0}}),
             "an overflowing product throws its own error unchanged");
+
+    Shape strong({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&strong.outline, 1LL << 33) == 0 &&
+                strong.Is({{0, 0}, {0, 8589935232}, {8589935232, 8589935232}, {8589935232, 0}}),
+            "a strength above 32 bits goes through the FT_LONG64 FT_MulDiv");
+    Shape strongX({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmboldenXY_nid_no_patch(&strongX.outline, 1LL << 33, 64) == 0 &&
+                strongX.Is({{0, 0}, {0, 704}, {8589935232, 704}, {8589935232, 0}}),
+            "FT_Outline_EmboldenXY takes one strength above 32 bits");
+    Shape thin({{0, 0}, {0, 640}, {640, 640}, {640, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&thin.outline, -(1LL << 33)) == 0 &&
+                thin.Is({{-4294966656, -4294966656}, {-4294966656, -4294967296}, {-4294967296, -4294967296}, {-4294967296, -4294966656}}),
+            "a negative strength above 32 bits keeps the signs of FT_MulDiv");
+    Shape wide({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}, {3});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&wide.outline, 32) == 0 &&
+                wide.Is({{0, 0}, {0, 536870944}, {536870944, 536870944}, {536870944, 0}}),
+            "cross products above 32 bits go through the FT_LONG64 FT_MulDiv");
+    Shape spike({{0, 0}, {320, 1280}, {640, 0}}, {2});
+    Require(sceFreeTypeOtOutlineEmbolden_nid_no_patch(&spike.outline, 1LL << 34) == 0 &&
+                spike.Is({{-2416187808, 0}, {8589934912, 44177114896}, {19596057632, 0}}),
+            "a sharp corner with a strength above 32 bits follows the 2.4.11 bisector");
+    Shape wider({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}, {3});
+    Require(Overflows([&] { sceFreeTypeOtOutlineEmbolden_nid_no_patch(&wider.outline, 64); }) &&
+                wider.Is({{0, 0}, {0, 1LL << 29}, {1LL << 29, 1LL << 29}, {1LL << 29, 0}}),
+            "an FT_MulDiv product above INT64_MAX throws before any point is written");
 }
 
 }
