@@ -67,6 +67,7 @@ struct EcPrivateKey {
     const NamedCurve curve;
     mbedtls_mpi value;
     Bignum* guestValue = nullptr;
+    bool guestValueValid = false;
     std::mutex mutex;
 };
 

@@ -504,26 +504,32 @@ void ClearCachedPrivateKey(Bignum* value) {
 void RefreshCachedPrivateKey(EcPrivateKey& privateKey, const char* function) {
     static_assert(std::endian::native == std::endian::little);
     static_assert(sizeof(mbedtls_mpi_uint) == sizeof(std::uint64_t));
+    privateKey.guestValueValid = false;
     const mbedtls_mpi& source = privateKey.value;
     const mbedtls_mpi_uint* limbs = source.MBEDTLS_PRIVATE(p);
     std::size_t top = source.MBEDTLS_PRIVATE(n);
     while (top > 0 && (limbs == nullptr || limbs[top - 1] == 0)) top--;
     Bignum* target = privateKey.guestValue;
-    if (target->d && target->dmax > 0) mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
-    target->top = 0;
-    target->neg = 0;
     if (top > 0 && (!target->d || static_cast<std::size_t>(target->dmax) < top)) {
         auto* grown = static_cast<std::uint64_t*>(calloc_nid_postfix(top, sizeof(std::uint64_t)));
         if (grown == nullptr) throw std::runtime_error(std::string(function) + ": cannot store the private key");
-        if (target->d) free_nid_postfix(target->d);
+        if (target->d) {
+            if (target->dmax > 0) mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
+            free_nid_postfix(target->d);
+        }
         target->d = grown;
         target->dmax = static_cast<int>(top);
+    } else if (target->d && target->dmax > 0) {
+        mbedtls_platform_zeroize(target->d, static_cast<std::size_t>(target->dmax) * sizeof(*target->d));
     }
+    target->top = 0;
+    target->neg = 0;
     if (top > 0) {
         for (std::size_t i = 0; i < top; i++) target->d[i] = static_cast<std::uint64_t>(limbs[i]);
         target->top = static_cast<int>(top);
         target->neg = source.MBEDTLS_PRIVATE(s) < 0 ? 1 : 0;
     }
+    privateKey.guestValueValid = true;
 }
 }
 
@@ -1669,6 +1675,8 @@ const Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
             ClearCachedPrivateKey(guestValue);
             throw;
         }
+    } else if (!privateKey.guestValueValid) {
+        RefreshCachedPrivateKey(privateKey, __func__);
     }
     return privateKey.guestValue;
 }
