@@ -52,6 +52,7 @@ enum class PublishScope : std::uint8_t { None, Whole, PartialUnits };
 enum class PublishReason : std::uint8_t { Hook, Region, Indirect, CopySource, CopyDestination, Fill, FillClear, Label, Keys, Scanout, Validate, Upload, TailMip, Evict, Retire, Teardown, Address, Other, Count };
 // The reason for a FlushPending reason string ("memory access" -> Hook, ...).
 PublishReason PublishReasonFor(const char* flushReason);
+const char* PublishReasonName(PublishReason reason);
 void SetPublishSelectedHook(void (*hook)(std::uint64_t begin, std::uint64_t end));
 
 struct PublishOnCpuScope {
