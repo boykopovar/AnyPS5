@@ -30,6 +30,9 @@ constexpr std::int32_t CapitalizationNone = 256;
 constexpr std::int32_t IllegalArgument = 1;
 constexpr std::int32_t BufferOverflow = 15;
 constexpr std::int32_t DayUnit = 4;
+constexpr std::int32_t MissingResource = 2;
+constexpr std::int32_t CapitalizationBeginningOfSentence = 258;
+constexpr std::int32_t PatternDecimalStyle = 0;
 
 struct TableNode;
 struct ArrayNode;
@@ -495,6 +498,80 @@ void TestEnglishAndFrenchFormatting() {
     ureldatefmt_close_nid_postfix(replacement);
 }
 
+template<typename TAction>
+void RequireFault(TAction action, const char* message) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted, message);
+}
+
+void TestAdoptedNumberFormat() {
+    std::int32_t status = 0;
+    auto* number = unum_open_nid_postfix(PatternDecimalStyle, u"0.00", -1, "en", nullptr, &status);
+    Require(number != nullptr && status <= 0, "unum_open builds a format with two fraction digits");
+
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 0, 0, &status) == nullptr && status == IllegalArgument,
+            "a context that is not a capitalization fails before ICU adopts the format");
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 3, CapitalizationNone, &status) == nullptr &&
+                status == IllegalArgument,
+            "a width out of range fails before ICU adopts the format");
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationBeginningOfSentence, &status) == nullptr &&
+                status == MissingResource,
+            "a sentence break iterator without data fails before ICU adopts the format");
+
+    char16_t buf[64]{};
+    status = 0;
+    std::int32_t len = unum_formatDouble_nid_postfix(number, 2.5, buf, 64, nullptr, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"2.50"), "the format ICU did not adopt still belongs to the guest");
+
+    status = -128;
+    auto* relative = ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationNone, &status);
+    Require(relative != nullptr && status == -128, "ureldatefmt_open adopts the format and keeps the warning");
+
+    status = 0;
+    len = ureldatefmt_formatNumeric_nid_postfix(relative, 2.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"in 2.00 days"), "formatNumeric uses the adopted format");
+
+    status = 0;
+    len = ureldatefmt_formatNumeric_nid_postfix(relative, -1.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"1.00 days ago"), "the adopted format's fraction digits choose the plural");
+
+    status = 0;
+    len = ureldatefmt_format_nid_postfix(relative, -1.0, DayUnit, buf, 64, &status);
+    Require(status <= 0 && TextEquals(buf, len, u"yesterday"), "format still uses the relative day names");
+
+    status = 0;
+    Require(unum_clone_nid_postfix(number, &status) == nullptr && status == IllegalArgument,
+            "an adopted format is no longer a guest number format");
+    status = 0;
+    RequireFault([&] { ureldatefmt_open_nid_postfix("en", number, 0, CapitalizationNone, &status); },
+                 "adopting the same format twice faults");
+    Require(status == 0, "the second adoption leaves the status untouched");
+
+    status = 0;
+    auto* closed = unum_open_nid_postfix(PatternDecimalStyle, u"0", -1, "en", nullptr, &status);
+    Require(closed != nullptr && status <= 0, "unum_open builds a second format");
+    unum_close_nid_postfix(closed);
+    status = 0;
+    RequireFault([&] { ureldatefmt_open_nid_postfix("en", closed, 0, CapitalizationNone, &status); },
+                 "a closed format faults");
+    alignas(8) std::array<std::uint8_t, 64> foreign{};
+    RequireFault([&] {
+        ureldatefmt_open_nid_postfix("en", reinterpret_cast<UNumberFormat*>(foreign.data()), 0, CapitalizationNone,
+                                     &status);
+    }, "memory that unum_open did not return faults");
+    Require(status == 0, "the faulting opens leave the status untouched");
+
+    ureldatefmt_close_nid_postfix(relative);
+}
+
 void TestReadOnlyResult() {
     constexpr std::size_t PageBytes = 0x10000;
 #ifdef _WIN32
@@ -554,6 +631,7 @@ void TestReadOnlyResult() {
 int main() {
     InstallTestLocaleData();
     TestEnglishAndFrenchFormatting();
+    TestAdoptedNumberFormat();
     TestReadOnlyResult();
     std::printf("ICU RelativeDateTimeFormatter behavior tests passed\n");
     return 0;

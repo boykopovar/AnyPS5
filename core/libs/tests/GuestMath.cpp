@@ -3454,6 +3454,27 @@ static void CheckAcoshfMsunBoundaries() {
 
 }
 
+static void CheckCoshfTinyFlags() {
+    for (const std::uint32_t magnitude : {0x00000001u, 0x007fffffu, 0x00800000u, 0x0f000000u, 0x32ffffffu, 0x33000000u, 0x34000000u, 0x35400000u, 0x39000000u, 0x397fffffu}) {
+        for (const std::uint32_t sign : {0u, 0x80000000u}) {
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(magnitude | sign))) == 0x3f800000u);
+            Require(((_mm_getcsr() | X87StatusWord()) & 0x3d) == 0x20);
+            Require(*__error_nid_postfix() == 0);
+        }
+    }
+    for (const float zero : {0.0f, -0.0f}) {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+        Require(coshf_nid_postfix(zero) == 1.0f);
+        Require(((_mm_getcsr() | X87StatusWord()) & 0x3f) == 0);
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
 static void CheckCoshfMsunBoundaries() {
     static constexpr struct {
         std::uint32_t input;
@@ -4157,12 +4178,15 @@ static bool RaisesOnly(long double (APS5_VABI* function)(long double), long doub
 
 static void CheckTinySinhl() {
     const RestoreFloatingPointState saved;
-    constexpr std::uint64_t one = 0x8000000000000000ull;
-    for (const std::uint16_t exponent : {0x3fb0, 0xbfb0, 0x3fde, 0xbfde}) {
-        Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
-        Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
-        Require(ExtendedBits(sinhl_nid_postfix(MakeExtended(one, exponent)), one, exponent));
-        Require(std::fetestexcept(FE_ALL_EXCEPT) == FE_DIVBYZERO);
+    constexpr long double cutoff = 0x1p-33L;
+    for (const long double magnitude : {0x1p-79L, MakeExtended(0xffffffffffffffffull, 0x3fdd), cutoff, 0x1.8p-33L}) {
+        const int flags = FE_DIVBYZERO | (magnitude < cutoff ? 0 : FE_INEXACT);
+        for (const long double input : {magnitude, -magnitude}) {
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            Require(std::feraiseexcept(FE_DIVBYZERO) == 0);
+            Require(sinhl_nid_postfix(input) == input);
+            Require(std::fetestexcept(FE_ALL_EXCEPT) == flags);
+        }
     }
 }
 
@@ -4183,16 +4207,26 @@ static void CheckLongDoubleExponentialHyperbolic() {
     Require(RaisesOnly(expl_nid_postfix, 20000.0L, FE_OVERFLOW, one, 0x7fff, ERANGE));
     Require(RaisesOnly(expl_nid_postfix, -20000.0L, FE_UNDERFLOW, 0, 0, ERANGE));
     Require(ExtendedBits(sinhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(sinhl_nid_postfix(-0.0L), 0, 0x8000));
-    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
     Require(std::isnan(sinhl_nid_postfix(nan)));
     CheckTinySinhl();
-    Require(RaisesOnly(sinhl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(sinhl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0xffff));
-    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
     Require(std::isnan(coshl_nid_postfix(nan)));
     Require(ExtendedBits(coshl_nid_postfix(0.0L), one, 0x3fff) && ExtendedBits(coshl_nid_postfix(-0.0L), one, 0x3fff));
-    Require(RaisesOnly(coshl_nid_postfix, 12000.0L, FE_OVERFLOW, one, 0x7fff));
-    Require(RaisesOnly(coshl_nid_postfix, -12000.0L, FE_OVERFLOW, one, 0x7fff));
+    *__error_nid_postfix() = 12345;
+    Require(ExtendedBits(sinhl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(sinhl_nid_postfix(-infinity), one, 0xffff));
+    Require(ExtendedBits(coshl_nid_postfix(infinity), one, 0x7fff) && ExtendedBits(coshl_nid_postfix(-infinity), one, 0x7fff));
+    Require(*__error_nid_postfix() == 12345);
+    const long double lastFinite = MakeExtended(0xb174ddc031aec0e9ull, 0x400c);
+    for (const long double input : {lastFinite, -lastFinite}) {
+        Require(std::isfinite(sinhl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+        Require(std::isfinite(coshl_nid_postfix(input)) && *__error_nid_postfix() == 12345);
+    }
+    const long double firstOverflow = MakeExtended(0xb174ddc031aec0eaull, 0x400c);
+    for (const long double input : {firstOverflow, 12000.0L}) {
+        Require(RaisesOnly(sinhl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(sinhl_nid_postfix, -input, FE_OVERFLOW, one, 0xffff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+        Require(RaisesOnly(coshl_nid_postfix, -input, FE_OVERFLOW, one, 0x7fff, ERANGE));
+    }
     Require(ExtendedBits(tanhl_nid_postfix(infinity), one, 0x3fff) && ExtendedBits(tanhl_nid_postfix(-infinity), one, 0xbfff));
     Require(std::isnan(tanhl_nid_postfix(nan)));
     Require(ExtendedBits(tanhl_nid_postfix(0.0L), 0, 0) && ExtendedBits(tanhl_nid_postfix(-0.0L), 0, 0x8000));
@@ -4575,6 +4609,28 @@ static void CheckLongDoubleFunctions() {
     Require(std::isnan(y0f_nid_postfix(-1.0f)));
 }
 
+static void CheckLgammaNanFlags() {
+    static constexpr std::uint64_t Quiet = 0x0008000000000000ull;
+    for (const std::uint64_t bits : {0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff8000000000123ull, 0xfff8000000000123ull, 0x7ff0000000000123ull, 0xfff0000000000123ull}) {
+        const volatile double input = std::bit_cast<double>(bits);
+        for (int entry = 0; entry < 3; ++entry) {
+            int sign = 7;
+            signgam_nid_postfix = 7;
+            asm volatile("fnclex");
+            _mm_setcsr(_mm_getcsr() & ~0x3fu);
+            *__error_nid_postfix() = 0;
+            const double result = entry == 0 ? lgamma_nid_postfix(input) : entry == 1 ? gamma_nid_postfix(input) : lgamma_r_nid_postfix(input, &sign);
+            const unsigned flags = (_mm_getcsr() | X87StatusWord()) & 0x3f;
+            Require(std::bit_cast<std::uint64_t>(result) == (bits | Quiet));
+            Require(flags == ((bits & Quiet) != 0 ? 0u : 0x01u));
+            Require(*__error_nid_postfix() == 0);
+            Require((entry == 2 ? sign : signgam_nid_postfix) == 1);
+        }
+    }
+    asm volatile("fnclex");
+    _mm_setcsr(_mm_getcsr() & ~0x3fu);
+}
+
 static void CheckTrueGammaRounding() {
     struct Case {
         std::uint64_t argument;
@@ -4607,6 +4663,33 @@ static void CheckTrueGammaRounding() {
             _mm_setcsr(saved);
             Require(std::bit_cast<std::uint64_t>(result) == sample.results[mode]);
             Require((status & 0x3fu) == sample.flags[mode]);
+            Require(errno == 37);
+        }
+    }
+    constexpr struct {
+        float argument;
+        std::uint32_t results[4];
+        unsigned flags;
+    } floatCases[] = {
+        {3.0f, {0x40000000u, 0x40000000u, 0x40000001u, 0x40000000u}, 0x20},
+        {6.0f, {0x42f00000u, 0x42efffffu, 0x42f00001u, 0x42f00000u}, 0x20},
+        {85.0f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.625f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.62999f, {0x7f800000u, 0x7f7fffffu, 0x7f800000u, 0x7f7fffffu}, 0x28},
+        {171.63f, {0x7f800000u, 0x7f800000u, 0x7f800000u, 0x7f800000u}, 0x04},
+        {-170.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-188.5f, {0x80000000u, 0x80000001u, 0x80000000u, 0x80000000u}, 0x30},
+        {-189.5f, {0x00000000u, 0x00000000u, 0x00000001u, 0x00000000u}, 0x30},
+    };
+    for (const auto& sample : floatCases) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            errno = 37;
+            _mm_setcsr(0x1f80u | (mode << 13));
+            const float result = tgammaf_nid_postfix(sample.argument);
+            const unsigned status = _mm_getcsr();
+            _mm_setcsr(saved);
+            Require(std::bit_cast<std::uint32_t>(result) == sample.results[mode]);
+            Require((status & 0x3fu) == sample.flags);
             Require(errno == 37);
         }
     }
@@ -5642,6 +5725,7 @@ int main() {
     Require(lgamma_nid_postfix(1.) == 0. && lgamma_nid_postfix(2.) == 0. && std::isinf(lgamma_nid_postfix(0.)));
     Require(std::abs(lgamma_nid_postfix(0.5) - 0.5723649429247001) < 1e-15 && std::abs(lgamma_nid_postfix(10.) - 12.801827480081469) < 1e-13);
     Require(std::abs(lgamma_nid_postfix(-0.5) - 1.2655121234846454) < 1e-15);
+    CheckLgammaNanFlags();
     CheckTrueGammaRounding();
     Require(tgamma_nid_postfix(1.) == 1. && tgamma_nid_postfix(2.) == 1. && tgamma_nid_postfix(3.) == 2.);
     Require(std::abs(tgamma_nid_postfix(0.5) - 1.7724538509055160) < 1e-15);
@@ -6182,6 +6266,7 @@ int main() {
     CheckAcoshfDomainEnvironment();
     CheckAcoshfMsunBoundaries();
     CheckCoshfMsunBoundaries();
+    CheckCoshfTinyFlags();
     CheckExp2fConsoleBits();
     CheckAsinhfMsunBoundaries();
     CheckScaledCosineBits();
