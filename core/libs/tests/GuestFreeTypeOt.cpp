@@ -1044,15 +1044,9 @@ int main(int argc, char** argv) {
     decltype(&FT_Get_PFR_Advance_nid_postfix) pfrAdvance = nullptr;
     decltype(&FT_Get_PFR_Kerning_nid_postfix) pfrKerning = nullptr;
     decltype(&FT_Get_PFR_Metrics_nid_postfix) pfrMetrics = nullptr;
-#ifdef _WIN32
     Resolve(pfrAdvance, library, patched, "NVuvsPgTXto", "FT_Get_PFR_AdvanceForward_nid_no_patch");
     Resolve(pfrKerning, library, patched, "qBohKqdkAqE", "FT_Get_PFR_KerningForward_nid_no_patch");
     Resolve(pfrMetrics, library, patched, "OqaxEkRhr+8", "FT_Get_PFR_MetricsForward_nid_no_patch");
-#else
-    Resolve(pfrAdvance, library, patched, "NVuvsPgTXto", "FT_Get_PFR_Advance_nid_postfix");
-    Resolve(pfrKerning, library, patched, "qBohKqdkAqE", "FT_Get_PFR_Kerning_nid_postfix");
-    Resolve(pfrMetrics, library, patched, "OqaxEkRhr+8", "FT_Get_PFR_Metrics_nid_postfix");
-#endif
     PfrQueries(pfrAdvance, pfrKerning, pfrMetrics);
     Resolve(ot.decompose, library, patched, "++lgV9pRsO4", "FT_Outline_Decompose_nid_postfix");
     decltype(&FT_Face_GetCharVariantIsDefault_nid_postfix) charVariantIsDefault = nullptr;
