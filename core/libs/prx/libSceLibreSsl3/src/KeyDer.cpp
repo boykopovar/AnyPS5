@@ -350,6 +350,8 @@
 #include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
+#include "prx/libSceLibreSsl3/include/Pkcs7.hpp"
+#include "prx/libSceLibreSsl3/include/X509.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
@@ -357,6 +359,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -1742,6 +1745,22 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_bio_nid_postfix(
     if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
     const unsigned char* input = bytes.data();
     return d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(output, &input, static_cast<std::int64_t>(bytes.size()));
+}
+
+LibreSsl3Certificate* APS5_VABI d2i_X509_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3Certificate** output) {
+    std::vector<unsigned char> bytes;
+    if (!ReadSingleDerObjectFromBio(bio, bytes)) return nullptr;
+    std::span<const unsigned char> input(bytes);
+    LibreSsl3Certificate* certificate = DecodeCertificate_nid_no_patch(input);
+    if (!certificate) return nullptr;
+    if (output) {
+        if (auto* const previous = *output) {
+            std::atomic_ref<std::int32_t> references(reinterpret_cast<LibreSsl3X509*>(previous)->references);
+            if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) FreeCertificate_nid_no_patch(previous);
+        }
+        *output = certificate;
+    }
+    return certificate;
 }
 
 LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, LibreSsl3EvpPkey** output) {

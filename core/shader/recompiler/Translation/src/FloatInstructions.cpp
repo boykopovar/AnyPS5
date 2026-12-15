@@ -51,6 +51,14 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
         if (high ? operand.negateHi : operand.negate) bits = IrU32(ir.BitwiseXor(bits.Value(), ir.Constant(0x8000u)));
         return flushF16Input(bits);
     };
+    if (quietSnan) {
+        const auto lane = [&](bool high) {
+            const IrU32 value = minMaxF16Pair(opcode == IrOpcode::FPMax32, laneBits(sourceAt(inst, 0u), high), laneBits(sourceAt(inst, 1u), high));
+            return inst.destination.clamp ? clampF16Bits(inst.destination, value) : value;
+        };
+        writeRawU32(inst.destination, packU16Lanes(lane(false), lane(true)));
+        return true;
+    }
     std::array<std::array<IrU32, 2>, 3> sourceBits{};
     std::array<std::array<bool, 2>, 3> sourceBitsReady{};
     const auto sourceLaneBits = [&](std::uint32_t index, bool high) {
@@ -62,7 +70,6 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
         }
         return sourceBits[index][lane];
     };
-    const auto minMaxLane = [&](bool high) { return minMaxF16Bits(opcode == IrOpcode::FPMax32, sourceLaneBits(0u, high), sourceLaneBits(1u, high)); };
     const bool native = nativeFloat16 && !directedAdd && !directedMul && !directedFma && !flushResults && inst.destination.omod == 0u && (opcode == IrOpcode::FPAdd32 || opcode == IrOpcode::FPMul32 || (nativeFloat16Fma && opcode == IrOpcode::FPFma32));
     const bool hostNans = native && hostFloat16Nans(inst, accumulator ? 3u : inst.sourceCount, accumulator);
     const auto nativeSecond = [&](bool high) {
@@ -80,14 +87,11 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
         }
         return IrU32(ir.Emit(opcode == IrOpcode::FPAdd32 ? IrOpcode::FPAdd16x2 : IrOpcode::FPMul16x2, IrType::U32, {&lhs.Value(), &rhs.Value()}));
     };
-    IrU32 result = quietSnan ? packU16Lanes(minMaxLane(false), minMaxLane(true)) : native ? nativeResult() : packHalf2x16(translateLane(false), translateLane(true), true);
-    if (nanFast && !quietSnan) noteNan(anyHalfNan(result).Value(), result.Value(), NanCheckLowHalf | NanCheckHighHalf);
-    if (native || !inst.destination.clamp || !dx10Clamp() || quietSnan) {
+    IrU32 result = native ? nativeResult() : packHalf2x16(translateLane(false), translateLane(true), true);
+    if (nanFast) noteNan(anyHalfNan(result).Value(), result.Value(), NanCheckLowHalf | NanCheckHighHalf);
+    if (native || !inst.destination.clamp || !dx10Clamp()) {
         const auto isNan = [&](const IrU32& bits) {
             return IrU1(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)));
-        };
-        const auto isSnan = [&](const IrU32& bits) {
-            return IrU1(ir.LogicalAnd(isNan(bits).Value(), ir.IEqual(ir.BitwiseAnd(bits.Value(), ir.Constant(0x0200u)), ir.Constant(0u))));
         };
         const auto quiet = [&](const IrU32& bits) { return ieeeMode ? IrU32(ir.BitwiseOr(bits.Value(), ir.Constant(0x0200u))) : bits; };
         const auto magnitude = [&](const IrU32& bits) { return IrU32(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu))); };
@@ -113,16 +117,7 @@ bool TranslationContext::packedFloat16(const RdnaInstruction& inst, IrOpcode opc
                 lane = IrU32(ir.Select(overflow.Value(), ir.BitwiseOr(ir.BitwiseAnd(lane.Value(), ir.Constant(0x8000u)), ir.Constant(0x7bffu)), lane.Value()));
             }
             if (hostNans) return lane;
-            if (nanFast && !quietSnan) return lane;
-            if (quietSnan) {
-                lane = IrU32(ir.Select(isNan(bits[0]).Value(), bits[1].Value(), lane.Value()));
-                lane = IrU32(ir.Select(isNan(bits[1]).Value(), bits[0].Value(), lane.Value()));
-                if (!ieeeMode) return lane;
-                for (std::uint32_t index = count; index-- > 0u;) {
-                    lane = IrU32(ir.Select(isSnan(bits[index]).Value(), quiet(bits[index]).Value(), lane.Value()));
-                }
-                return lane;
-            }
+            if (nanFast) return lane;
             lane = IrU32(ir.Select(isNan(lane).Value(), ir.Constant(0xfe00u), lane.Value()));
             for (std::uint32_t index = count; index-- > 0u;) {
                 IrU1 selected = isNan(bits[index]);
@@ -898,19 +893,39 @@ IrU32 TranslationContext::orderF16Bits(const IrU32& bits) {
     return IrU32(ir.Select(nonnegative, bits.Value(), reflected));
 }
 
-IrU32 TranslationContext::minMaxF16Bits(bool maxValue, IrU32 lhs, IrU32 rhs) {
-    const IrU1 ordered(ir.Emit(maxValue ? IrOpcode::SGreaterThanEqual32 : IrOpcode::SLessThan32, IrType::U1, {&orderF16Bits(lhs).Value(), &orderF16Bits(rhs).Value()}));
-    return IrU32(ir.Select(ordered.Value(), lhs.Value(), rhs.Value()));
+IrU32 TranslationContext::minKeyF16Bits(const IrU32& bits) {
+    IrValue& shifted = ir.ISub(bits.Value(), ir.Constant(0x8000u));
+    IrValue& negNonNan = ir.Emit(IrOpcode::ULessThanEqual32, IrType::U1, {&shifted, &ir.Constant(0x7c00u)});
+    return IrU32(ir.Select(negNonNan, ir.BitwiseNot(shifted), bits.Value()));
+}
+
+IrU32 TranslationContext::maxKeyF16Bits(const IrU32& bits) {
+    IrValue& magnitude = ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu));
+    IrValue& posNonNan = ir.Emit(IrOpcode::ULessThanEqual32, IrType::U1, {&bits.Value(), &ir.Constant(0x7c00u)});
+    return IrU32(ir.Select(posNonNan, bits.Value(), ir.BitwiseNot(magnitude)));
+}
+
+IrU32 TranslationContext::minMaxF16Pair(bool maxValue, const IrU32& lhs, const IrU32& rhs) {
+    const IrU32 lhsKey = maxValue ? maxKeyF16Bits(lhs) : minKeyF16Bits(lhs);
+    const IrU32 rhsKey = maxValue ? maxKeyF16Bits(rhs) : minKeyF16Bits(rhs);
+    const IrOpcode nanCompare = maxValue ? IrOpcode::SLessThan32 : IrOpcode::SGreaterThan32;
+    IrValue& nanLimit = ir.Constant(maxValue ? 0xffff83ffu : 0x7c00u);
+    const IrU1 rhsNan(ir.Emit(nanCompare, IrType::U1, {&rhsKey.Value(), &nanLimit}));
+    const IrU1 ordered(ir.Emit(maxValue ? IrOpcode::SGreaterThanEqual32 : IrOpcode::SLessThan32, IrType::U1, {&lhsKey.Value(), &rhsKey.Value()}));
+    IrU32 result(ir.Select(ir.LogicalOr(ordered.Value(), rhsNan.Value()), lhs.Value(), rhs.Value()));
+    if (ieeeMode) {
+        const IrU1 lhsNan(ir.Emit(nanCompare, IrType::U1, {&lhsKey.Value(), &nanLimit}));
+        const auto isSnan = [&](const IrU1& nan, const IrU32& bits) {
+            return IrU1(ir.LogicalAnd(nan.Value(), ir.IEqual(ir.BitwiseAnd(bits.Value(), ir.Constant(0x0200u)), ir.Constant(0u))));
+        };
+        result = IrU32(ir.Select(isSnan(rhsNan, rhs).Value(), quietNan16(rhs).Value(), result.Value()));
+        result = IrU32(ir.Select(isSnan(lhsNan, lhs).Value(), quietNan16(lhs).Value(), result.Value()));
+    }
+    return result;
 }
 
 bool TranslationContext::minMaxF16(const RdnaInstruction& inst, IrOpcode opcode) {
     const bool ternary = opcode == IrOpcode::FPMinTri32 || opcode == IrOpcode::FPMaxTri32 || opcode == IrOpcode::FPMedTri32;
-    const auto isNan = [&](const IrU32& bits) {
-        return IrU1(ir.UGreaterThan(ir.BitwiseAnd(bits.Value(), ir.Constant(0x7fffu)), ir.Constant(0x7c00u)));
-    };
-    const auto isSnan = [&](const IrU32& bits) {
-        return IrU1(ir.LogicalAnd(isNan(bits).Value(), ir.IEqual(ir.BitwiseAnd(bits.Value(), ir.Constant(0x0200u)), ir.Constant(0u))));
-    };
     std::array<IrU32, 3> args{};
     for (std::uint32_t index = 0u; index < (ternary ? 3u : 2u); ++index) {
         args[index] = readF16Bits(sourceAt(inst, index));
@@ -919,31 +934,50 @@ bool TranslationContext::minMaxF16(const RdnaInstruction& inst, IrOpcode opcode)
             args[index] = IrU32(ir.Select(tiny.Value(), ir.BitwiseAnd(args[index].Value(), ir.Constant(0x8000u)), args[index].Value()));
         }
     }
-    const auto pair = [&](IrOpcode pairOpcode, const IrU32& lhs, const IrU32& rhs) {
-        IrU32 bits(ir.Select(isNan(lhs).Value(), rhs.Value(), minMaxF16Bits(pairOpcode == IrOpcode::FPMax32, lhs, rhs).Value()));
-        bits = IrU32(ir.Select(isNan(rhs).Value(), lhs.Value(), bits.Value()));
-        if (ieeeMode) {
-            bits = IrU32(ir.Select(isSnan(rhs).Value(), quietNan16(rhs).Value(), bits.Value()));
-            bits = IrU32(ir.Select(isSnan(lhs).Value(), quietNan16(lhs).Value(), bits.Value()));
-        }
-        return bits;
-    };
     IrU32 result;
-    if (opcode == IrOpcode::FPMin32 || opcode == IrOpcode::FPMax32) {
-        result = pair(opcode, args[0], args[1]);
-    } else if (opcode == IrOpcode::FPMinTri32 || opcode == IrOpcode::FPMaxTri32) {
-        const auto pairOpcode = opcode == IrOpcode::FPMinTri32 ? IrOpcode::FPMin32 : IrOpcode::FPMax32;
-        result = pair(pairOpcode, pair(pairOpcode, args[0], args[1]), args[2]);
+    if (!ternary) {
+        result = minMaxF16Pair(opcode == IrOpcode::FPMax32, args[0], args[1]);
     } else {
-        const IrU1 anyNan(ir.LogicalOr(ir.LogicalOr(isNan(args[0]).Value(), isNan(args[1]).Value()), isNan(args[2]).Value()));
-        const IrU32 minimum = pair(IrOpcode::FPMin32, pair(IrOpcode::FPMin32, args[0], args[1]), args[2]);
-        const auto keyOp = [&](IrOpcode keyOpcode, const IrU32& lhs, const IrU32& rhs) { return IrU32(ir.Emit(keyOpcode, IrType::U32, {&lhs.Value(), &rhs.Value()})); };
-        const IrU32 key0 = orderF16Bits(args[0]);
-        const IrU32 key1 = orderF16Bits(args[1]);
-        const IrU32 upper = keyOp(IrOpcode::SMin32, keyOp(IrOpcode::SMax32, key0, key1), orderF16Bits(args[2]));
-        const IrU32 medianKey = keyOp(IrOpcode::SMax32, keyOp(IrOpcode::SMin32, key0, key1), upper);
-        const IrU32 median = orderF16Bits(medianKey);
-        result = IrU32(ir.Select(anyNan.Value(), minimum.Value(), median.Value()));
+        const bool maxTri = opcode == IrOpcode::FPMaxTri32;
+        const auto keyOp = [&](IrOpcode keyOpcode, const IrU32& lhs, const IrU32& rhs) {
+            return IrU32(ir.Emit(keyOpcode, IrType::U32, {&lhs.Value(), &rhs.Value()}));
+        };
+        std::array<IrU32, 3> keys{};
+        for (std::uint32_t index = 0u; index < 3u; ++index) {
+            keys[index] = maxTri ? maxKeyF16Bits(args[index]) : minKeyF16Bits(args[index]);
+        }
+        const IrOpcode nanCompare = maxTri ? IrOpcode::SLessThan32 : IrOpcode::SGreaterThan32;
+        IrValue& nanLimit = ir.Constant(maxTri ? 0xffff83ffu : 0x7c00u);
+        IrU32 chosenKey;
+        if (opcode == IrOpcode::FPMedTri32) {
+            const IrU32 lo01 = keyOp(IrOpcode::SMin32, keys[0], keys[1]);
+            const IrU32 hi01 = keyOp(IrOpcode::SMax32, keys[0], keys[1]);
+            const IrU32 minKey = keyOp(IrOpcode::SMin32, lo01, keys[2]);
+            const IrU32 maxKey = keyOp(IrOpcode::SMax32, hi01, keys[2]);
+            IrValue& sum = ir.IAdd(ir.IAdd(keys[0].Value(), keys[1].Value()), keys[2].Value());
+            IrValue& extremes = ir.IAdd(minKey.Value(), maxKey.Value());
+            IrValue& medKey = ir.ISub(sum, extremes);
+            const IrU1 anyNan(ir.Emit(IrOpcode::SGreaterThan32, IrType::U1, {&maxKey.Value(), &nanLimit}));
+            chosenKey = IrU32(ir.Select(anyNan.Value(), minKey.Value(), medKey));
+        } else {
+            const IrOpcode pickOp = maxTri ? IrOpcode::SMax32 : IrOpcode::SMin32;
+            chosenKey = keyOp(pickOp, keyOp(pickOp, keys[0], keys[1]), keys[2]);
+        }
+        const IrU1 allNan(ir.Emit(nanCompare, IrType::U1, {&chosenKey.Value(), &nanLimit}));
+        result = IrU32(ir.Select(allNan.Value(), args[0].Value(), orderF16Bits(chosenKey).Value()));
+        if (ieeeMode) {
+            std::array<IrU1, 3> nans{};
+            std::array<IrU1, 3> snans{};
+            for (std::uint32_t index = 0u; index < 3u; ++index) {
+                nans[index] = IrU1(ir.Emit(nanCompare, IrType::U1, {&keys[index].Value(), &nanLimit}));
+                snans[index] = IrU1(ir.LogicalAnd(nans[index].Value(), ir.IEqual(ir.BitwiseAnd(args[index].Value(), ir.Constant(0x0200u)), ir.Constant(0u))));
+            }
+            const IrU1 abSnan(ir.LogicalOr(snans[0].Value(), snans[1].Value()));
+            IrValue& abQuiet = ir.Select(snans[0].Value(), quietNan16(args[0]).Value(), quietNan16(args[1]).Value());
+            IrValue& abResolved = ir.Select(nans[2].Value(), abQuiet, args[2].Value());
+            result = IrU32(ir.Select(abSnan.Value(), abResolved, result.Value()));
+            result = IrU32(ir.Select(snans[2].Value(), quietNan16(args[2]).Value(), result.Value()));
+        }
     }
     write16Bits(inst.destination, clampF16Bits(inst.destination, result));
     return true;

@@ -1,6 +1,7 @@
 import argparse
 import bisect
 import collections
+import functools
 import json
 import os
 import re
@@ -500,8 +501,9 @@ def sample_counts(symbolizer, samples, frame_key=None):
     inclusive = collections.Counter()
     total = 0
     if samples.stacks:
+        cached_frame_key = functools.lru_cache(maxsize=8192)(frame_key)
         for frames, count in samples.stacks.items():
-            names = [frame_key(frame) for frame in frames.split(";")]
+            names = [cached_frame_key(frame) for frame in frames.split(";")]
             total += count
             self_counts[names[-1]] += count
             for name in set(names):

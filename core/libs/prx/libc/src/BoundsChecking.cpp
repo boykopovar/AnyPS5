@@ -326,6 +326,7 @@ char* APS5_VABI gets_s_nid_postfix(char* buffer, std::size_t size) {
         violation("gets_s: bad argument", guestEinval);
         return nullptr;
     }
+    if (__stdinp_nid_postfix) static_cast<void>(GetNativeStream(__stdinp_nid_postfix));
     const char terminator = '\0';
     const auto unwritable = [&](int pending) {
         violation("gets_s: bad argument", guestEinval);

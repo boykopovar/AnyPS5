@@ -195,6 +195,7 @@ static void CheckRefused(int family) {
     ignored("an unconnected socket ignores the port-unreachable reply");
     Require(connect_nid_postfix(client, closed.data(), addressSize) == 0, "connect to the closed port");
     const auto refused = [&](const char* name, auto&& receive) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
         Require(send_nid_postfix(client, "x", 1, 0) == 1, "send to the closed port");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         std::int64_t result;
