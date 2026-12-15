@@ -6310,6 +6310,13 @@ bool SharesTrapBlocks(const StorageTexture* other) {
 }
 #endif
 
+// A texture trap over exactly a label demand page would share that page's trap, and a read of it
+// would resolve as a label read, which does not publish the texture: such a texture is stored instead.
+bool TrapTextureReads(std::uint64_t address, std::size_t bytes) {
+    if (LabelDemand::Owns(static_cast<std::uintptr_t>(address), static_cast<std::uintptr_t>(address + bytes))) return false;
+    return GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(address), bytes);
+}
+
 void ResolveLabelTrap(std::uintptr_t begin, std::uintptr_t end) {
     if (LabelDemand::Owns(begin, end)) {
         LabelDemand::Resolve(begin, end);
@@ -6613,7 +6620,7 @@ bool StorageTexture::FlushPending(std::uint64_t address, std::size_t bytes, cons
         auto& pending = Pending();
         std::lock_guard lock(pending.mutex);
         for (const auto* texture : failed) {
-            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) continue;
+            if (!texture->dirty || texture->readTrapped.load(std::memory_order_acquire) || !TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) continue;
             texture->readTrapped.store(true, std::memory_order_release);
             texture->readTrapGeneration = GuestWriteWatch::GuestWriteWatchReadTrapGeneration_nid_postfix();
         }
@@ -7165,7 +7172,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
     const auto address = static_cast<std::uintptr_t>(texture->descriptor.baseAddress);
     const auto bytes = static_cast<std::size_t>(texture->guestBytes);
     if (!texture->readTrapped.load(std::memory_order_acquire) && DirectMemoryAliased_nid_postfix(address, bytes)) return false;
-    if (!GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address, bytes)) return false;
+    if (!TrapTextureReads(address, bytes)) return false;
     texture->readTrapped.store(true, std::memory_order_release);
     return true;
 }
@@ -7264,7 +7271,7 @@ void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice devic
                 const bool trapped = texture->readTrapped.load(std::memory_order_acquire);
                 const bool blocks = blocksImport(texture);
                 if (trapped && !blocks && pending.labelSettled && texture->readTrapGeneration == generation) continue;
-                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes))) {
+                if (!blocks && !sharesPage(texture) && (trapped || (storesOverImport(texture) && !DirectMemoryAliased_nid_postfix(static_cast<std::uintptr_t>(texture->descriptor.baseAddress), static_cast<std::size_t>(texture->guestBytes)))) && TrapTextureReads(texture->descriptor.baseAddress, static_cast<std::size_t>(texture->guestBytes))) {
                     texture->readTrapped.store(true, std::memory_order_release);
                     texture->readTrapGeneration = generation;
                     continue;
