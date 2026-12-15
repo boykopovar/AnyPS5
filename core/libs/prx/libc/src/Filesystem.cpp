@@ -53,19 +53,23 @@ extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
         if (AppArchiveOnly_nid_no_patch(resolved)) {
             AppArchiveNode node{};
             if (!AppArchiveLookup_nid_no_patch(resolved, &node)) throw std::logic_error("access: " + resolved.string() + " left app0.zar while checking it");
+            if (!node.Directory && !resolved.has_filename()) { errno = 20; return -1; }
             if (mode == 0 || mode == 4 || (node.Directory && (mode & 2) == 0)) return 0;
             if ((mode & 2) == 0) { errno = 13; return -1; }
             errno = 30;
             return -1;
         }
+        const auto lookupFailure = [&](int error) {
+            errno = error == 2 && AppArchiveHasFilePrefix_nid_no_patch(resolved.parent_path()) ? 20 : error;
+            return -1;
+        };
 #ifdef _WIN32
         const auto target = FollowedPath(resolved);
         const DWORD attributes = target.empty() ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(target.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const DWORD failure = GetLastError();
-            errno = failure == ERROR_CANT_RESOLVE_FILENAME ? 62 : FilesystemError(std::error_code(static_cast<int>(failure), std::system_category()));
-            if (errno == 2) errno = NotFoundError_nid_no_patch(resolved);
-            return -1;
+            const int error = failure == ERROR_CANT_RESOLVE_FILENAME ? 62 : FilesystemError(std::error_code(static_cast<int>(failure), std::system_category()));
+            return lookupFailure(error == 2 ? NotFoundError_nid_no_patch(resolved) : error);
         }
         if (mode == 0) return 0;
         if ((mode & 2) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) && (attributes & FILE_ATTRIBUTE_READONLY)) {
@@ -105,8 +109,7 @@ extern "C" int APS5_VABI access_nid_postfix(const char* path, int mode) {
         return 0;
 #else
         if (::access(resolved.c_str(), mode) == 0) return 0;
-        errno = FilesystemError(std::error_code(errno, std::generic_category()));
-        return -1;
+        return lookupFailure(FilesystemError(std::error_code(errno, std::generic_category())));
 #endif
     } catch (const std::bad_alloc&) { errno = 12; return -1; }
       catch (const std::filesystem::filesystem_error& error) {
