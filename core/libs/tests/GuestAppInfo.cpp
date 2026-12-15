@@ -17,6 +17,16 @@
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
 struct AppInfo {
     std::uint32_t appId;
     std::uint64_t unknown1;
@@ -76,7 +86,7 @@ int main(int argc, char** argv) {
     const auto root = EnterTemporaryRoot("guest_app_info_");
     std::filesystem::create_directories(root / "app0" / "sce_sys");
     WriteParamSfo(root / "app0" / "sce_sys" / "param.sfo");
-    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"PPSA97358\"\n}\n";
+    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"PPSA97358\",\n  \"attribute3\": 138806336\n}\n";
     AppInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     const int self = getpid_nid_postfix();
@@ -84,6 +94,9 @@ int main(int argc, char** argv) {
     Require(info.appId == 1);
     Require(std::strcmp(info.titleId, "PPSA97358") == 0);
     Require(info.unknown1 == 0);
+    std::uint32_t attribute3 = 0;
+    std::memcpy(&attribute3, reinterpret_cast<const std::uint8_t*>(&info) + 0x4c, sizeof(attribute3));
+    Require(attribute3 == 0x08460440u);
     Require(static_cast<std::uint8_t>(info.unknown2[0x3a]) == 0x5a);
     std::uint8_t wide[0x100];
     std::memset(wide, 0xff, sizeof(wide));
@@ -94,6 +107,8 @@ int main(int argc, char** argv) {
     const std::uint32_t appId = 1;
     std::memcpy(expected, &appId, sizeof(appId));
     std::memcpy(expected + 0x10, "PPSA97358", 10);
+    const std::uint32_t expectedAttribute3 = 0x08460440u;
+    std::memcpy(expected + 0x4c, &expectedAttribute3, sizeof(expectedAttribute3));
     std::memset(expected + 0x50, 0xff, 4);
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
     std::memset(wide, 0xff, sizeof(wide));
@@ -155,7 +170,7 @@ int main(int argc, char** argv) {
     }
 
     Require(sceKernelCreateUuidV4(nullptr) == SCE_KERNEL_ERROR_EINVAL);
-    Require(sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([] { sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)); }));
     std::uint8_t third[16]{};
     std::uint8_t fourth[16]{};
     Require(sceKernelCreateUuidV4(third) == 0 && sceKernelCreateUuidV4(fourth) == 0);

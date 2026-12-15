@@ -1,19 +1,28 @@
 #include "prx/libSceFreeTypeOt/include/Stream.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using FreeType::GuestFrameField;
 using FreeType::GuestMemoryRec;
 using FreeType::GuestStreamRec;
 
+constexpr int InvalidArgument = 0x06;
+constexpr int OutOfMemory = 0x40;
 constexpr int InvalidStreamOperation = 0x55;
+constexpr std::uint8_t FrameStart = 4;
+constexpr std::uint8_t FrameBytes = 24;
+constexpr std::uint8_t FrameSkip = 25;
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -27,6 +36,7 @@ struct Recorder {
     int frees = 0;
     std::int64_t lastSize = 0;
     void* lastBlock = nullptr;
+    bool failAlloc = false;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -37,6 +47,7 @@ void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
     auto* recorder = Owner(memory);
     ++recorder->allocs;
     recorder->lastSize = size;
+    if (recorder->failAlloc) return nullptr;
     recorder->lastBlock = std::malloc(static_cast<std::size_t>(size));
     return recorder->lastBlock;
 }
@@ -413,6 +424,244 @@ void FrameTests() {
     }
 }
 
+template <class Fn>
+bool ThrowsInvalidArgument(Fn&& fn) {
+    try {
+        fn();
+        return false;
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+}
+
+void ReadFieldsTests() {
+    struct ParsedRecord {
+        std::uint8_t u8;
+        std::int16_t s8To16;
+        std::uint16_t u16Be;
+        std::int32_t s16BeTo32;
+        std::uint16_t u16Le;
+        std::int64_t s16LeTo64;
+        std::uint32_t u24Be;
+        std::int32_t s24Be;
+        std::uint32_t u24Le;
+        std::int64_t s24LeTo64;
+        std::uint32_t u32Be;
+        std::int32_t s32Be;
+        std::uint64_t u32LeTo64;
+        std::int64_t s32LeTo64;
+        std::array<std::uint8_t, 70> bytes;
+        std::uint8_t zeroBytesSentinel;
+    };
+
+    std::vector<std::uint8_t> data = {
+        0x5A,
+        0xFE,
+        0x80,
+        0x80, 0x01,
+        0x80, 0x01,
+        0x02, 0x80,
+        0x01, 0x80,
+        0x80, 0x00, 0x01,
+        0xFF, 0xFF, 0xFE,
+        0x01, 0x00, 0x80,
+        0xFE, 0xFF, 0xFF,
+        0x80, 0x00, 0x00, 0x03,
+        0xFF, 0xFF, 0xFF, 0xFD,
+        0x03, 0x00, 0x00, 0x80,
+        0xFD, 0xFF, 0xFF, 0xFF,
+        0xAA, 0xBB, 0xCC,
+    };
+    std::array<std::uint8_t, 70> expectedBytes{};
+    for (std::size_t index = 0; index < expectedBytes.size(); ++index) {
+        expectedBytes[index] = static_cast<std::uint8_t>(0x10 + index);
+        data.push_back(expectedBytes[index]);
+    }
+
+    constexpr std::uint16_t frameBytesCount = 111;
+    const GuestFrameField fullFields[] = {
+        {FrameStart, 0, frameBytesCount},
+        {8, 1, static_cast<std::uint16_t>(offsetof(ParsedRecord, u8))},
+        {9, 2, static_cast<std::uint16_t>(offsetof(ParsedRecord, s8To16))},
+        {12, 2, static_cast<std::uint16_t>(offsetof(ParsedRecord, u16Be))},
+        {13, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, s16BeTo32))},
+        {14, 2, static_cast<std::uint16_t>(offsetof(ParsedRecord, u16Le))},
+        {15, 8, static_cast<std::uint16_t>(offsetof(ParsedRecord, s16LeTo64))},
+        {20, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, u24Be))},
+        {21, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, s24Be))},
+        {22, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, u24Le))},
+        {23, 8, static_cast<std::uint16_t>(offsetof(ParsedRecord, s24LeTo64))},
+        {16, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, u32Be))},
+        {17, 4, static_cast<std::uint16_t>(offsetof(ParsedRecord, s32Be))},
+        {18, 8, static_cast<std::uint16_t>(offsetof(ParsedRecord, u32LeTo64))},
+        {19, 8, static_cast<std::uint16_t>(offsetof(ParsedRecord, s32LeTo64))},
+        {FrameSkip, 3, 0},
+        {FrameBytes, 70, static_cast<std::uint16_t>(offsetof(ParsedRecord, bytes))},
+        {FrameBytes, 0, static_cast<std::uint16_t>(offsetof(ParsedRecord, zeroBytesSentinel))},
+        {0, 0, 0},
+    };
+
+    const auto checkParsed = [&](const ParsedRecord& parsed) {
+        Require(parsed.u8 == 0xFE, "ReadFields decodes unsigned 8-bit field");
+        Require(parsed.s8To16 == -128, "ReadFields sign-extends signed 8-bit field into 16-bit target");
+        Require(parsed.u16Be == 0x8001, "ReadFields decodes unsigned big-endian 16-bit field");
+        Require(parsed.s16BeTo32 == -32767, "ReadFields sign-extends big-endian 16-bit field into 32-bit target");
+        Require(parsed.u16Le == 0x8002, "ReadFields decodes unsigned little-endian 16-bit field");
+        Require(parsed.s16LeTo64 == -32767, "ReadFields sign-extends little-endian 16-bit field into 64-bit target");
+        Require(parsed.u24Be == 0x800001u, "ReadFields decodes unsigned big-endian 24-bit field");
+        Require(parsed.s24Be == -2, "ReadFields sign-extends big-endian 24-bit field");
+        Require(parsed.u24Le == 0x800001u, "ReadFields decodes unsigned little-endian 24-bit field");
+        Require(parsed.s24LeTo64 == -2, "ReadFields sign-extends little-endian 24-bit field into 64-bit target");
+        Require(parsed.u32Be == 0x80000003u, "ReadFields decodes unsigned big-endian 32-bit field");
+        Require(parsed.s32Be == -3, "ReadFields sign-extends big-endian 32-bit field");
+        Require(parsed.u32LeTo64 == 0x80000003ull, "ReadFields decodes unsigned little-endian 32-bit field into 64-bit target");
+        Require(parsed.s32LeTo64 == -3, "ReadFields sign-extends little-endian 32-bit field into 64-bit target");
+        Require(parsed.bytes == expectedBytes, "ReadFields copies byte arrays across multiple 64-byte chunks");
+        Require(parsed.zeroBytesSentinel == 0x55, "ReadFields leaves zero-length byte targets untouched");
+    };
+
+    {
+        MemoryFixture memory(data);
+        Require(FT_Stream_Seek_nid_postfix(&memory.stream, 1) == 0, "seek memory stream before ReadFields");
+        ParsedRecord parsed{};
+        parsed.zeroBytesSentinel = 0x55;
+        Require(FT_Stream_ReadFields_nid_postfix(&memory.stream, fullFields, &parsed) == 0, "ReadFields parses a framed memory stream");
+        Require(FT_Stream_Pos_nid_postfix(&memory.stream) == static_cast<std::int64_t>(data.size()),
+                "ReadFields advances memory stream position by the frame size");
+        Require(memory.stream.cursor == nullptr && memory.stream.limit == nullptr && memory.stream.base == memory.data.data(),
+                "ReadFields exits its memory frame on completion");
+        checkParsed(parsed);
+
+        Require(FT_Stream_ReadFields_nid_postfix(nullptr, fullFields, &parsed) == InvalidArgument, "ReadFields rejects null stream");
+        Require(FT_Stream_ReadFields_nid_postfix(&memory.stream, nullptr, &parsed) == InvalidArgument, "ReadFields rejects null fields");
+        Require(FT_Stream_ReadFields_nid_postfix(nullptr, nullptr, nullptr) == InvalidArgument, "ReadFields rejects null stream and fields");
+    }
+
+    {
+        CallbackFixture callback(data);
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 1) == 0, "seek callback stream before ReadFields");
+        ParsedRecord parsed{};
+        parsed.zeroBytesSentinel = 0x55;
+        Require(FT_Stream_ReadFields_nid_postfix(&callback.stream, fullFields, &parsed) == 0, "ReadFields parses a framed callback stream");
+        Require(FT_Stream_Pos_nid_postfix(&callback.stream) == static_cast<std::int64_t>(data.size()),
+                "ReadFields advances callback stream position by the frame size");
+        Require(callback.recorder.allocs == 1 && callback.recorder.frees == 1 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields frees and clears its callback frame on completion");
+        checkParsed(parsed);
+    }
+
+    const auto checkActiveFrame = [](GuestStreamRec* stream, const char* kind) {
+        struct ShortPair {
+            std::uint16_t first;
+        } out{};
+        const GuestFrameField fields[] = {
+            {12, 2, 0},
+            {0, 0, 0},
+        };
+        Require(FT_Stream_Seek_nid_postfix(stream, 3) == 0, kind);
+        Require(FT_Stream_EnterFrame_nid_postfix(stream, 4) == 0, kind);
+        std::uint8_t* const initialCursor = stream->cursor;
+        std::uint8_t* const initialLimit = stream->limit;
+        Require(FT_Stream_ReadFields_nid_postfix(stream, fields, &out) == 0, kind);
+        Require(out.first == 0x8001, kind);
+        Require(stream->cursor == initialCursor + 2 && stream->limit == initialLimit,
+                "ReadFields advances an externally entered frame cursor without exiting the frame");
+        Require(FT_Stream_GetUShort_nid_postfix(stream) == 0x8001, kind);
+        FT_Stream_ExitFrame_nid_postfix(stream);
+    };
+
+    {
+        MemoryFixture memory(data);
+        checkActiveFrame(&memory.stream, "ReadFields parses inside an existing memory frame");
+        CallbackFixture callback(data);
+        checkActiveFrame(&callback.stream, "ReadFields parses inside an existing callback frame");
+        Require(callback.recorder.allocs == 1 && callback.recorder.frees == 1,
+                "external callback frame frees cleanly after ReadFields");
+    }
+
+    {
+        const GuestFrameField tooLongFrame[] = {{FrameStart, 0, 5}, {0, 0, 0}};
+        MemoryFixture memory({0x01, 0x02, 0x03});
+        std::uint32_t out = 0;
+        Require(FT_Stream_ReadFields_nid_postfix(&memory.stream, tooLongFrame, &out) == InvalidStreamOperation &&
+                    memory.stream.cursor == nullptr && memory.stream.limit == nullptr,
+                "ReadFields returns InvalidStreamOperation when FrameStart exceeds memory stream");
+
+        CallbackFixture callback({0x01, 0x02, 0x03});
+        Require(FT_Stream_ReadFields_nid_postfix(&callback.stream, tooLongFrame, &out) == InvalidStreamOperation &&
+                    callback.recorder.allocs == 0 && callback.recorder.frees == 0 && callback.stream.cursor == nullptr &&
+                    callback.stream.limit == nullptr,
+                "ReadFields returns InvalidStreamOperation when FrameStart exceeds callback stream");
+
+        CallbackFixture shortCallback({0x01, 0x02, 0x03, 0x04, 0x05});
+        shortCallback.source.shortReads = true;
+        Require(FT_Stream_ReadFields_nid_postfix(&shortCallback.stream, tooLongFrame, &out) == InvalidStreamOperation &&
+                    shortCallback.recorder.allocs == 1 && shortCallback.recorder.frees == 1 &&
+                    shortCallback.stream.base == nullptr && shortCallback.stream.cursor == nullptr &&
+                    shortCallback.stream.limit == nullptr,
+                "ReadFields cleans up on short callback read in FrameStart");
+
+        CallbackFixture oomCallback({0x01, 0x02, 0x03, 0x04, 0x05});
+        oomCallback.recorder.failAlloc = true;
+        Require(FT_Stream_ReadFields_nid_postfix(&oomCallback.stream, tooLongFrame, &out) == OutOfMemory &&
+                    oomCallback.stream.base == nullptr && oomCallback.stream.cursor == nullptr &&
+                    oomCallback.stream.limit == nullptr,
+                "ReadFields returns OutOfMemory when FrameStart allocation fails");
+    }
+
+    {
+        const GuestFrameField bytesOverrun[] = {{FrameStart, 0, 2}, {FrameBytes, 3, 0}, {0, 0, 0}};
+        const GuestFrameField skipOverrun[] = {{FrameStart, 0, 2}, {FrameSkip, 3, 0}, {0, 0, 0}};
+        const GuestFrameField nullSkipAndZeroBytes[] = {{FrameStart, 0, 2}, {FrameSkip, 2, 0}, {FrameBytes, 0, 0}, {0, 0, 0}};
+        const GuestFrameField nullBytes[] = {{FrameStart, 0, 2}, {FrameBytes, 1, 0}, {0, 0, 0}};
+        const GuestFrameField nullNumeric[] = {{FrameStart, 0, 2}, {12, 2, 0}, {0, 0, 0}};
+        const GuestFrameField numericOverrun[] = {{FrameStart, 0, 2}, {16, 4, 0}, {0, 0, 0}};
+        const GuestFrameField noFrameNumeric[] = {{8, 1, 0}, {0, 0, 0}};
+        std::array<std::uint8_t, 4> out{};
+
+        CallbackFixture callback({0x01, 0x02, 0x03, 0x04});
+        Require(FT_Stream_ReadFields_nid_postfix(&callback.stream, bytesOverrun, out.data()) == InvalidStreamOperation &&
+                    callback.recorder.allocs == 1 && callback.recorder.frees == 1 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields fails and exits frame when FrameBytes exceeds frame limit");
+
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 0) == 0, "rewind for FrameSkip overrun");
+        Require(FT_Stream_ReadFields_nid_postfix(&callback.stream, skipOverrun, out.data()) == InvalidStreamOperation &&
+                    callback.recorder.allocs == 2 && callback.recorder.frees == 2 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields fails and exits frame when FrameSkip exceeds frame limit");
+
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 0) == 0, "rewind for null structure skip");
+        Require(FT_Stream_ReadFields_nid_postfix(&callback.stream, nullSkipAndZeroBytes, nullptr) == 0 &&
+                    callback.recorder.allocs == 3 && callback.recorder.frees == 3 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields allows FrameSkip and zero-length FrameBytes with a null structure");
+
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 0) == 0, "rewind for null structure bytes");
+        Require(ThrowsInvalidArgument([&] { FT_Stream_ReadFields_nid_postfix(&callback.stream, nullBytes, nullptr); }) &&
+                    callback.recorder.allocs == 4 && callback.recorder.frees == 4 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields rejects non-empty FrameBytes with a null structure and exits frame");
+
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 0) == 0, "rewind for null structure numeric");
+        Require(ThrowsInvalidArgument([&] { FT_Stream_ReadFields_nid_postfix(&callback.stream, nullNumeric, nullptr); }) &&
+                    callback.recorder.allocs == 5 && callback.recorder.frees == 5 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields rejects numeric fields with a null structure and exits frame");
+
+        Require(FT_Stream_Seek_nid_postfix(&callback.stream, 0) == 0, "rewind for numeric overrun");
+        Require(ThrowsInvalidArgument([&] { FT_Stream_ReadFields_nid_postfix(&callback.stream, numericOverrun, out.data()); }) &&
+                    callback.recorder.allocs == 6 && callback.recorder.frees == 6 && callback.stream.base == nullptr &&
+                    callback.stream.cursor == nullptr && callback.stream.limit == nullptr,
+                "ReadFields rejects numeric fields exceeding the frame and exits frame");
+
+        MemoryFixture noFrame({0x01, 0x02});
+        Require(ThrowsInvalidArgument([&] { FT_Stream_ReadFields_nid_postfix(&noFrame.stream, noFrameNumeric, out.data()); }),
+                "ReadFields rejects numeric fields without an active frame");
+    }
+}
+
 }
 
 int main() {
@@ -422,6 +671,7 @@ int main() {
     ReadLongTests();
     SkipTests();
     FrameTests();
+    ReadFieldsTests();
     std::puts("Guest FreeType Ot stream tests passed");
     return 0;
 }

@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,7 +14,20 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+
+static std::size_t HostPageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    return size > 0 ? static_cast<std::size_t>(size) : 4096;
+#endif
+}
+
 
 using NKWebKit::WebCoreAbi::OptionalFourCC;
 using NKWebKit::WtfAbi::String;
@@ -38,10 +52,13 @@ static void Check(const String& string, bool engaged, std::uint32_t value) {
     Require(storage.before == 0x12345678 && storage.after == 0x87654321);
     const auto* bytes = reinterpret_cast<const unsigned char*>(&storage.result);
     Require(bytes[0] == static_cast<unsigned char>(engaged));
+    for (std::size_t index = 1; index < 4; ++index) Require(bytes[index] == 0xa5);
     if (engaged) {
         std::uint32_t actual;
         std::memcpy(&actual, bytes + 4, sizeof(actual));
         Require(actual == value);
+    } else {
+        for (std::size_t index = 4; index < sizeof(storage.result); ++index) Require(bytes[index] == 0xa5);
     }
 }
 
@@ -68,17 +85,29 @@ static bool Rejected(const String* string) {
     return rejected && errno == 71;
 }
 
+static bool RejectedResult(OptionalFourCC* result, const String& string) {
+    errno = 71;
+    bool rejected = false;
+    try {
+        _ZN7WebCore6FourCC10fromStringERKN3WTF6StringE(result, &string);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    return rejected && errno == 71;
+}
+
 static unsigned char* MapGuardedPage() {
+    const std::size_t pageSize = HostPageSize();
 #ifdef _WIN32
-    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(pages != nullptr);
     DWORD previous = 0;
-    Require(VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0);
 #else
-    void* mapped = mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    void* mapped = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
     Require(mapped != MAP_FAILED);
     auto* pages = static_cast<unsigned char*>(mapped);
-    Require(mprotect(pages + 4096, 4096, PROT_NONE) == 0);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
 #endif
     return pages;
 }
@@ -87,7 +116,7 @@ static void UnmapGuardedPage(unsigned char* pages) {
 #ifdef _WIN32
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
 #else
-    Require(munmap(pages, 8192) == 0);
+    Require(munmap(pages, HostPageSize() * 2) == 0);
 #endif
 }
 
@@ -105,16 +134,18 @@ static void TestGuestPointers() {
     Require(Rejected(&string));
 
     unsigned char* pages = MapGuardedPage();
-    std::memcpy(pages + 4096 - 4, "mp4a", 4);
-    impl.data = pages + 4096 - 4;
+    const std::size_t pageSize = HostPageSize();
+    std::memcpy(pages + pageSize - 4, "mp4a", 4);
+    impl.data = pages + pageSize - 4;
     impl.hashAndFlags = 4;
     Check(string, true, 0x6d703461);
     impl.hashAndFlags = 0;
     Require(Rejected(&string));
     const char16_t wide[] = u"mp4a";
-    std::memcpy(pages + 4096 - 8, wide, 8);
-    impl.data = pages + 4096 - 8;
+    std::memcpy(pages + pageSize - 8, wide, 8);
+    impl.data = pages + pageSize - 8;
     Check(string, true, 0x6d703461);
+    Require(RejectedResult(reinterpret_cast<OptionalFourCC*>(pages + pageSize), string));
     UnmapGuardedPage(pages);
     string.impl = nullptr;
     std::puts("FourCC::fromString: unreadable strings throw and keep errno, reads stay within the four characters");

@@ -37,6 +37,16 @@ def main_image(words=(0x800,), mixed=False):
     return image
 
 
+def imported_relocation_image(target, kind):
+    image = main_image((0x800,), mixed=True)
+    strings = b"\0lib.so\0symbol\0"
+    image[0x600:0x600 + len(strings)] = strings
+    replace_tag(image, 10, len(strings), False)
+    struct.pack_into("<IBBHQQ", image, 0x638, 8, 0x12, 0, 0, 0, 0)
+    struct.pack_into("<QQq", image, 0x740, target, (1 << 32) | kind, 0)
+    return image
+
+
 def guest_image(words=(0x2320, 5), mixed=False):
     code = bytearray(b"\x90" * 0x4b)
     code[:6] = b"\xff\x25" + struct.pack("<i", 0x2320 - 0x1006)
@@ -110,8 +120,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="anyps5-relr-") as directory:
         work = Path(directory)
 
-        def convert(label, image, error=None, expected=None):
-            for system, options, magic in SYSTEMS:
+        def convert(label, image, error=None, expected=None, execute=True, systems=SYSTEMS):
+            for system, options, magic in systems:
                 if guest and system == "linux-pie":
                     continue
                 case = work / label / system
@@ -141,12 +151,12 @@ def main():
                     artifact = case / "app0/sce_module/provider.prx.guest.prx" if guest else output
                     assert all(header[2] % 0x1000 == header[3] % 0x1000 for header in elf_loads(artifact.read_bytes()))
                     observed = linux_relocations(artifact)
-                    wanted = {(target + 0x400000, kind, addend + 0x400000) for target, kind, addend in expected} if system == "linux" and not guest else expected
+                    wanted = {(target + 0x400000, kind, addend + (0x400000 if (kind & 0xffffffff) == 8 else 0)) for target, kind, addend in expected} if system == "linux" and not guest else expected
                     assert set(observed) == wanted and len(observed) == len(wanted), (label, observed, wanted)
-                if system == "windows" and os.name == "nt":
+                if execute and system == "windows" and os.name == "nt":
                     executed = subprocess.run([str(output)], capture_output=True, text=True, timeout=10)
                     assert executed.returncode == (11 if guest else 42), (label, system, executed.returncode, executed.stderr)
-                if system.startswith("linux") and sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64"):
+                if execute and system.startswith("linux") and sys.platform == "linux" and platform.machine() in ("x86_64", "AMD64"):
                     output.chmod(0o755)
                     executed = run_without_core_dump([str(output)], capture_output=True, text=True, timeout=10)
                     assert executed.returncode == -signal.SIGTRAP, (label, system, executed.returncode, executed.stderr)
@@ -196,6 +206,13 @@ def main():
             empty = main_image(())
             empty[0x200:0x206] = b"\xb8\x2a\x00\x00\x00\xc3"
             convert("empty", empty, expected=set())
+            for kind, label in ((2, "pc32"), (10, "32")):
+                for target, position in ((0x7fc, "before"), (0x808, "after")):
+                    expected = {(0x800, 8, 0x210), (target, (1 << 32) | kind, 0)}
+                    systems = tuple(system for system in SYSTEMS if system[0].startswith("linux"))
+                    convert(f"relr-{label}-adjacent-{position}", imported_relocation_image(target, kind), expected=expected, execute=False, systems=systems)
+                overlapping = imported_relocation_image(0x7fe, kind)
+                convert(f"relr-{label}-overlap", overlapping, "RELR target overlaps RELA relocation")
         else:
             def split_guest_image(words, boundary=0x2324):
                 image = bytearray(guest_image(words))

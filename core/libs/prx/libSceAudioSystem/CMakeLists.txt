@@ -12,4 +12,13 @@ if(BUILD_TESTING)
         set_tests_properties(guest_audiosystem_value_slots PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioSystem>")
     endif()
+    add_test_executable(guest_audio_system_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioSystemBounds.cpp)
+    target_include_directories(guest_audio_system_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_audio_system_bounds_tests PRIVATE libSceAudioSystem libc)
+    configure_windows_unwind(guest_audio_system_bounds_tests)
+    add_test(NAME guest_audio_system_bounds COMMAND guest_audio_system_bounds_tests)
+    if(WIN32)
+        set_tests_properties(guest_audio_system_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioSystem>")
+    endif()
 endif()

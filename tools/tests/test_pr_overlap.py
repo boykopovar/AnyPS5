@@ -14,8 +14,48 @@ from urllib.parse import parse_qs, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pr_overlap
 
+PR_OVERLAP_TEST_SHARDS = 4
+
+
+def iter_test_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_test_cases(test)
+        else:
+            yield test
+
+
+def discovered_test_cases():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    return sorted(iter_test_cases(suite), key=lambda test: test.id())
+
+
+def pr_overlap_test_shard(shard, shard_count=PR_OVERLAP_TEST_SHARDS):
+    if shard_count <= 0 or shard < 0 or shard >= shard_count:
+        raise ValueError("shard index must be within the shard count")
+    tests = discovered_test_cases()
+    return unittest.TestSuite(test for index, test in enumerate(tests) if index % shard_count == shard)
+
+
+class TestShardTests(unittest.TestCase):
+    def test_shards_discover_each_case_once(self):
+        discovered = [test.id() for test in discovered_test_cases()]
+        sharded = [test.id() for shard in range(PR_OVERLAP_TEST_SHARDS)
+                   for test in iter_test_cases(pr_overlap_test_shard(shard))]
+        self.assertEqual(sorted(sharded), sorted(discovered))
+        self.assertEqual(len(sharded), len(set(sharded)))
+        self.assertTrue(all(len(list(iter_test_cases(pr_overlap_test_shard(shard)))) > 0
+                            for shard in range(PR_OVERLAP_TEST_SHARDS)))
+
 
 class OpenPullRequestsTests(unittest.TestCase):
+    def assertRequests(self, requested, *phases):
+        self.assertEqual(len(requested), sum(map(len, phases)), requested)
+        offset = 0
+        for phase in phases:
+            self.assertCountEqual(requested[offset:offset + len(phase)], phase, requested)
+            offset += len(phase)
+
     def test_collects_pull_requests_beyond_the_previous_limit(self):
         pull_requests = [
             {"number": number, "user": {"login": f"author{number}"},
@@ -102,7 +142,7 @@ class OpenPullRequestsTests(unittest.TestCase):
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
         self.assertEqual(set(found), set(range(2, 251)))
-        self.assertEqual(requested, [1, 3, 2, 1, 1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1], [3], [1, 2], [1, 2, 3])
 
     def test_pull_request_reopened_during_the_scan_does_not_hide_another(self):
         requested = []
@@ -121,7 +161,7 @@ class OpenPullRequestsTests(unittest.TestCase):
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
-        self.assertEqual(requested, [1, 3, 2, 1, 2, 3, 1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1, 2, 3], [1], [3], [1, 2], [1, 2, 3])
         self.assertEqual(set(found), set(range(1, 252)))
 
     def test_pull_request_opened_during_verification_is_not_a_missing_one(self):
@@ -141,7 +181,7 @@ class OpenPullRequestsTests(unittest.TestCase):
         with patch.object(pr_overlap, "REPO", "owner/project", create=True), \
                 patch.object(pr_overlap, "page", side_effect=page):
             found = pr_overlap.open_prs("main")
-        self.assertEqual(requested, [1, 3, 2, 1, 2, 3])
+        self.assertRequests(requested, [1], [3], [1, 2], [1, 2, 3])
         self.assertEqual(set(found), set(range(1, 251)))
 
     def test_single_page_preserves_author_head_and_dependencies(self):
@@ -835,6 +875,32 @@ class SubdirectoryTests(unittest.TestCase):
 
 
 class MarkdownCellTests(unittest.TestCase):
+    def test_overlaps_are_checked_for_two_missing_authors(self):
+        prs = {
+            1: {"author": None, "depends": set(), "added": set(), "exports": {"libSceExample"},
+                "fixes": {88}, "tree": True},
+            2: {"author": None, "depends": set(), "added": set(), "exports": {"libSceExample"},
+                "fixes": {88}, "tree": True},
+        }
+        with patch.object(pr_overlap, "conflicts", return_value={}):
+            found = pr_overlap.overlaps(prs, 1, 2)
+        self.assertEqual(found["exports"], {"libSceExample"})
+        self.assertEqual(found["issues"], {88})
+
+    def test_unknown_authors_are_not_treated_as_the_same_person(self):
+        self.assertTrue(pr_overlap.different_authors(None, None))
+        self.assertTrue(pr_overlap.different_authors(None, "author"))
+        self.assertTrue(pr_overlap.different_authors(pr_overlap.LOCAL_AUTHOR, None))
+        self.assertFalse(pr_overlap.different_authors("author", "author"))
+        self.assertTrue(pr_overlap.different_authors("author", "other"))
+
+    def test_lookup_report_uses_a_readable_fallback_for_missing_authors(self):
+        report = pr_overlap.lookup_report(
+            {"sceExample": {5}}, {"sceExample": {5}}, {}, {5: {"author": None, "title": "fix: example"}},
+            "https://example.invalid/blob/base",
+        )
+        self.assertIn("by unknown author: fix: example", report)
+
     def test_regular_filename_is_unchanged(self):
         self.assertEqual(
             pr_overlap.cell({"normal.cpp"}),
@@ -1012,7 +1078,7 @@ class CommentStateTests(unittest.TestCase):
         found = {7: {"conflicts": {"core/a.cpp": [lines]}, "added": set()}}
         return pr_overlap.report(found, f"https://github.com/owner/project/blob/{commit}")
 
-    def run_step(self, report, comment):
+    def run_step(self, report, comment, hour="08"):
         (self.root / "overlap" / "42.md").write_bytes(report.encode("utf-8"))
         (self.root / "comment").write_bytes((json.dumps([5, comment]) + "\n" if comment else "").encode("utf-8"))
         calls = self.root / "calls"
@@ -1020,6 +1086,7 @@ class CommentStateTests(unittest.TestCase):
         script = "\n".join([
             "set -eo pipefail",
             "python3() { :; }",
+            f"date() {{ echo {hour}; }}",
             'gh() { printf \'%s\\n\' "$*" >> "$RUNNER_TEMP/calls"; case "$*" in "api repos/"*) cat "$RUNNER_TEMP/comment";; esac; }',
             self.step,
         ])
@@ -1033,6 +1100,14 @@ class CommentStateTests(unittest.TestCase):
         first = self.report("a" * 40, (3, 4))
         self.assertEqual(self.run_step(first, None), [["api", "repos/owner/project/issues/42/comments", "--paginate"], ["pr", "comment", "42"]])
         self.assertEqual(self.run_step(self.report("b" * 40, (3, 4)), first), [])
+
+    def test_unchanged_report_is_rechecked_in_the_hour_of_its_number(self):
+        first = self.report("a" * 40, (3, 4))
+        lookup = ["api", "repos/owner/project/issues/42/comments", "--paginate"]
+        self.run_step(first, None)
+        self.assertEqual(self.run_step(first, first, hour="18"), [lookup])
+        self.assertEqual(self.run_step(first, None, hour="18"), [lookup, ["pr", "comment", "42"]])
+        self.assertEqual(self.run_step(first, None, hour="19"), [])
 
     def test_lost_state_reads_the_comment_without_rewriting_it(self):
         (self.root / "overlap-state.json").write_text("{}", encoding="utf-8")
@@ -1299,4 +1374,16 @@ class MergeBaseTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--shard":
+        if len(sys.argv) != 3 or "/" not in sys.argv[2]:
+            print("usage: test_pr_overlap.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            shard_index, shard_count = (int(part) for part in sys.argv[2].split("/", 1))
+            suite = pr_overlap_test_shard(shard_index, shard_count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

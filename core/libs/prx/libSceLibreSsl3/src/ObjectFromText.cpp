@@ -4,9 +4,12 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string_view>
 #include <vector>
 
 namespace LibreSsl3 {
@@ -17,6 +20,13 @@ constexpr int ObjectLibrary = 8;
 constexpr int AnyFunction = 0xfff;
 constexpr int MallocFailure = 65;
 constexpr int InvalidObjectEncoding = 216;
+constexpr int FirstNumberTooLarge = 122;
+constexpr int InvalidDigit = 130;
+constexpr int InvalidSeparator = 131;
+constexpr int MissingSecondNumber = 138;
+constexpr int SecondNumberTooLarge = 147;
+constexpr int ArcTooLong = 155;
+constexpr int InvalidNumber = 187;
 constexpr int UnknownObject = 101;
 constexpr int ObjectDynamic = 0x01;
 constexpr int ObjectDynamicData = 0x08;
@@ -109,23 +119,59 @@ bool EncodeText(const char* text, std::vector<unsigned char>& content) {
 }
 
 Asn1Object_nid_no_patch* NamedObject(int nid) {
-    return reinterpret_cast<Asn1Object_nid_no_patch*>(const_cast<LibreSslAsn1Object*>(&ObjectAt(nid)));
-}
-
-int LongNameNid(const char* text) {
-    for (int nid = 1; nid < ObjectCount; ++nid) {
-        const LibreSslAsn1Object& entry = ObjectAt(nid);
-        if (entry.longName != nullptr && std::strcmp(entry.longName, text) == 0) return nid;
-    }
-    return 0;
+    return reinterpret_cast<Asn1Object_nid_no_patch*>(const_cast<LibreSslAsn1Object*>(ObjectByNid(nid)));
 }
 
 } // namespace
 
+bool EncodeRegisteredObjectText(std::string_view text, std::vector<unsigned char>& content) {
+    if (text.empty()) return false;
+    const auto fail = [](int reason) {
+        PutError(Asn1Library, reason);
+        return false;
+    };
+    char separator = 0;
+    std::uint64_t first = 0;
+    std::size_t count = 0;
+    for (;;) {
+        const auto boundary = text.find_first_of(". ");
+        const auto digits = text.substr(0, boundary);
+        if (digits.empty() || digits.starts_with("00")) return fail(InvalidNumber);
+        std::uint64_t arc = 0;
+        const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), arc);
+        if (result.ec == std::errc::result_out_of_range) return fail(ArcTooLong);
+        if (result.ptr != digits.data() + digits.size()) return fail(count == 0 ? InvalidSeparator : InvalidDigit);
+
+        if (count == 0) {
+            first = arc;
+        } else {
+            if (count == 1) {
+                if (first > 2) return fail(FirstNumberTooLarge);
+                if ((first < 2 && arc >= 40) || arc > std::numeric_limits<std::uint64_t>::max() - first * 40)
+                    return fail(SecondNumberTooLarge);
+                arc += first * 40;
+            }
+            unsigned shift = 0;
+            for (auto higher = arc >> 7; higher != 0; higher >>= 7) shift += 7;
+            for (; shift != 0; shift -= 7)
+                content.push_back(static_cast<unsigned char>(((arc >> shift) & 0x7f) | 0x80));
+            content.push_back(static_cast<unsigned char>(arc & 0x7f));
+        }
+
+        ++count;
+        if (boundary == std::string_view::npos) break;
+        if (separator != 0 && separator != text[boundary]) return fail(InvalidSeparator);
+        separator = text[boundary];
+        text.remove_prefix(boundary + 1);
+    }
+    if (count < 2) return fail(MissingSecondNumber);
+    return true;
+}
+
 Asn1Object_nid_no_patch* ObjectFromText(const char* text, int noName) {
     if (text == nullptr) return nullptr;
     if (noName == 0) {
-        if (const int nid = OBJ_sn2nid_nid_postfix(text)) return NamedObject(nid);
+        if (const int nid = OBJ_sn2nid_nid_disambig1_nid_postfix(text)) return NamedObject(nid);
         if (const int nid = LongNameNid(text)) return NamedObject(nid);
     }
     std::vector<unsigned char> content;

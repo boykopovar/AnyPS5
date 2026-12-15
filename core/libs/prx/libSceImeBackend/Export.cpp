@@ -80,6 +80,14 @@ bool CopyInitialString(const char16_t* source, std::u16string& out, bool& tooLon
     return true;
 }
 
+bool ProbeWritable(void* address, std::size_t bytes) {
+    try {
+        return GuestWritable_nid_no_patch(address, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
 bool CopyText(const std::u16string& source, char16_t* output, std::size_t capacity) {
     if (output == nullptr) return false;
     const std::size_t count = std::min(source.size(), capacity);
@@ -87,7 +95,7 @@ bool CopyText(const std::u16string& source, char16_t* output, std::size_t capaci
     const std::size_t totalBytes = totalWords * sizeof(char16_t);
     const int savedErrno = errno;
     const GuestArena::HostWrite write(output, totalBytes);
-    if (!write.Open() || !GuestWritable_nid_no_patch(output, totalBytes)) {
+    if (!write.Open() || !ProbeWritable(output, totalBytes)) {
         errno = savedErrno;
         return false;
     }
@@ -126,8 +134,9 @@ void APS5_VABI sceImeBackendParamInit(void* param) {
     unsigned char local[0x28] = {};
     std::memset(local, 0xff, 4);
     const int savedErrno = errno;
-    GuestCopyOut_nid_no_patch(param, local, sizeof(local));
+    const bool copied = GuestCopyOut_nid_no_patch(param, local, sizeof(local));
     errno = savedErrno;
+    if (!copied) GuestFault_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceImeBackendOpen(const SceImeBackendParam* param, void* reserved) {
@@ -319,8 +328,8 @@ int APS5_VABI sceImeBackendGetCandidateList(std::uint16_t* selected, char16_t* o
     const GuestArena::HostWrite writeSel(selected, sizeof(*selected));
     const GuestArena::HostWrite writeOut(output, sizeof(char16_t));
     if (!writeSel.Open() || !writeOut.Open() ||
-        !GuestWritable_nid_no_patch(selected, sizeof(*selected)) ||
-        !GuestWritable_nid_no_patch(output, sizeof(char16_t))) {
+        !ProbeWritable(selected, sizeof(*selected)) ||
+        !ProbeWritable(output, sizeof(char16_t))) {
         errno = savedErrno;
         return kNullArgument;
     }
@@ -349,7 +358,7 @@ int APS5_VABI sceImeBackendGetCandidateSelect(std::uint16_t* selected) {
     if (state->status >= 2) return kNotAvailable;
     const int savedErrno = errno;
     const GuestArena::HostWrite write(selected, sizeof(*selected));
-    if (!write.Open() || !GuestWritable_nid_no_patch(selected, sizeof(*selected))) {
+    if (!write.Open() || !ProbeWritable(selected, sizeof(*selected))) {
         errno = savedErrno;
         return kNullArgument;
     }
@@ -367,7 +376,7 @@ int APS5_VABI sceImeBackendGetConvertMode(int* mode) {
     if (mode == nullptr) return kNullArgument;
     const int savedErrno = errno;
     const GuestArena::HostWrite write(mode, sizeof(*mode));
-    if (!write.Open() || !GuestWritable_nid_no_patch(mode, sizeof(*mode))) {
+    if (!write.Open() || !ProbeWritable(mode, sizeof(*mode))) {
         errno = savedErrno;
         return kNullArgument;
     }

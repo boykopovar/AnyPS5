@@ -1,6 +1,8 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/FieldPositionIteratorInternal.hpp"
+#include "prx/libSceIcu/NumberFormat.hpp"
 #include "prx/libSceIcu/NumberFormatBackend.hpp"
+#include "prx/libSceIcu/NumberFormatInternal.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/Status.hpp"
 #include "prx/libc/include/General.hpp"
@@ -9,11 +11,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -29,10 +33,11 @@ constexpr std::int32_t StackBufferCapacity = 256;
 
 struct FormatSlot {
     void* handle;
+    bool owned = true;
     std::mutex mutex;
     explicit FormatSlot(void* fmt) : handle(fmt) {}
     ~FormatSlot() {
-        if (handle) Icu::NumberFormatBackend::Close(handle);
+        if (handle && owned) Icu::NumberFormatBackend::Close(handle);
     }
 };
 
@@ -200,6 +205,18 @@ std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std
 
 }
 
+namespace Icu {
+
+NumberFormatLock AcquireNumberFormat(const void* fmt) {
+    auto slot = AcquireFormat(fmt);
+    if (!slot) return {};
+    std::unique_lock lock(slot->mutex);
+    const void* handle = slot->handle;
+    return {std::move(slot), std::move(lock), handle};
+}
+
+}
+
 extern "C" {
 
 UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_t* pattern, std::int32_t patternLength,
@@ -213,16 +230,10 @@ UNumberFormat* APS5_VABI unum_open_nid_postfix(std::int32_t style, const char16_
     std::u16string hostPattern;
     const char16_t* patternPtr = nullptr;
     std::int32_t hostPatternLen = 0;
-    if (StyleUsesPattern(style)) {
-        if (patternLength < -1 || (!pattern && patternLength > 0)) {
-            WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
-            return nullptr;
-        }
-        if (pattern) {
-            hostPattern = ReadGuestU16String(pattern, patternLength, __func__);
-            patternPtr = hostPattern.c_str();
-            hostPatternLen = static_cast<std::int32_t>(hostPattern.size());
-        }
+    if (StyleUsesPattern(style) && pattern) {
+        hostPattern = ReadGuestU16String(pattern, patternLength, __func__);
+        patternPtr = hostPattern.c_str();
+        hostPatternLen = static_cast<std::int32_t>(hostPattern.size());
     }
 
     const std::string hostLocale = locale ? ReadGuestCString(locale, -1, __func__) : Icu::DefaultLocaleName();
@@ -384,7 +395,7 @@ std::int32_t APS5_VABI unum_formatDecimal_nid_postfix(const UNumberFormat* fmt, 
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return -1;
     const auto slot = AcquireFormat(fmt);
-    if (!slot || !number || length < -1 || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
+    if (!slot || !number || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return -1;
     }
@@ -444,7 +455,7 @@ std::int32_t APS5_VABI unum_getSymbol_nid_postfix(const UNumberFormat* format, s
 std::int32_t APS5_VABI unum_getTextAttribute_nid_postfix(const UNumberFormat* fmt, std::int32_t tag, char16_t* result,
                                                          std::int32_t resultLength, std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
-    if (incoming > 0) return 0;
+    if (incoming > 0) return -1;
     const auto slot = AcquireFormat(fmt);
     if (!slot || (result == nullptr ? resultLength != 0 : resultLength < 0)) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
@@ -476,7 +487,7 @@ void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return;
     const auto slot = AcquireFormat(fmt);
-    if (!slot || newValueLength < -1 || (!newValue && newValueLength > 0)) {
+    if (!slot) {
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return;
     }
@@ -496,6 +507,21 @@ void APS5_VABI unum_setTextAttribute_nid_postfix(UNumberFormat* fmt, std::int32_
         Icu::NumberFormatBackend::SetTextAttribute(slot->handle, tag, valuePtr, hostValueLen, &outgoing);
     }
     WriteStatus(status, incoming, outgoing, __func__);
+}
+
+}
+
+namespace Icu {
+
+bool AdoptNumberFormat(const void* fmt, const std::function<bool(void*)>& adopt) {
+    const auto slot = AcquireFormat(fmt);
+    if (!slot) return false;
+    std::lock_guard slotLock(slot->mutex);
+    if (!slot->owned) return false;
+    if (!adopt(slot->handle)) return true;
+    slot->owned = false;
+    UnregisterFormat(fmt);
+    return true;
 }
 
 }

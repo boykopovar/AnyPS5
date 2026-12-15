@@ -2,6 +2,7 @@ import contextlib
 import copy
 import ctypes
 import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,13 @@ class TitlesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PPSA00001: timeline command file .*runtime reads at most 65536"):
             title_run.load_titles(self.write(catalog))
 
+    def test_hostapp_from_app0_requires_a_boolean(self):
+        for enabled in (True, False):
+            catalog = {"PPSA00001": {"hostapp_from_app0": enabled}}
+            self.assertEqual(title_run.load_titles(self.write(catalog)), catalog)
+        with self.assertRaisesRegex(ValueError, "hostapp_from_app0 must be bool"):
+            title_run.load_titles(self.write({"PPSA00001": {"hostapp_from_app0": "false"}}))
+
     def test_files_are_checked(self):
         files = {"app0/id1/autoexec.cfg": {"text": "r_rtshadows 0\n"}, "data/x/y.mp4": {"content": "media/y.mp4"}}
         self.assertEqual(title_run.load_titles(self.write({"PPSA00001": {"files": files}}))["PPSA00001"]["files"], files)
@@ -135,7 +143,7 @@ class TitlesTests(unittest.TestCase):
                 title_run.load_titles(path)
 
     def test_files_refuse_colons_in_every_path_component(self):
-        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0")]
+        cases = [{f"{root}/asset.bin:note": {"text": ""}} for root in ("app0", "data", "download0", "_sd")]
         cases += [
             {"app0/nested/asset.bin:note:$DATA": {"text": ""}},
             {"app0/nested/C:asset.bin": {"text": ""}},
@@ -207,14 +215,18 @@ class NativeProvenanceTests(unittest.TestCase):
     def test_capture_identity_is_kept_when_only_periodic_frames_are_counted(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.jsonl"
-            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "presents": 60, "window": {"ms": 1000}}
+            periodic = {"commit": "a" * 12, "dirty": False, "interval_start_s": 0, "interval_end_s": 1, "presents": 60, "window": {"ms": 1000}}
             capture = {"commit": "b" * 12, "dirty": False, "presents": 1000, "window": {"ms": 1000}}
-            path.write_text("\n".join(map(json.dumps, [periodic, capture])), encoding="utf-8")
-            parsed = title_run.read_summary(path)
-            self.assertEqual(parsed["fps"], 60.0)
-            run = {"native": {"summary": parsed.get("native", [])}}
-            result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
-            self.assertEqual(result["status"], "conflicting")
+            incomplete = periodic.copy()
+            del incomplete["interval_end_s"]
+            for row, expected in ((periodic, 60.0), (incomplete, 1000.0)):
+                with self.subTest(row=row):
+                    path.write_text("\n".join(map(json.dumps, [row, capture])), encoding="utf-8")
+                    parsed = title_run.read_summary(path)
+                    self.assertEqual(parsed["fps"], expected)
+                    run = {"native": {"summary": parsed.get("native", [])}}
+                    result = title_run.title_run_provenance.qualification(run, {"commit": "a" * 40, "dirty": False})
+                    self.assertEqual(result["status"], "conflicting")
 
     def test_integer_dirty_cannot_merge_with_false_during_summary_deduplication(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -256,9 +268,41 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(title_run.first_error("[notification] Welcome\n[notification] PICO-8: could not get access to /data.\nMake sure elfldr is running\n"), "[notification] PICO-8: could not get access to /data.")
         self.assertEqual(title_run.first_error("[notification] Welcome\nunhandled exception 'St13runtime_error'\n"), "unhandled exception 'St13runtime_error'")
 
+    def test_run_logs_keep_stream_boundaries_for_diagnostics(self):
+        stdout = self.root / "stdout.log"
+        stderr = self.root / "stderr.log"
+        stdout.write_bytes(b"progress update")
+        stderr.write_bytes(b"[notification] stderr notification\n")
+        stdout_bytes, stderr_bytes = stdout.read_bytes(), stderr.read_bytes()
+
+        text = title_run.read_run_logs(self.root)
+
+        self.assertEqual(text, "progress update\n[notification] stderr notification\n")
+        self.assertEqual(title_run.first_error(text), "[notification] stderr notification")
+        self.assertEqual(stdout.read_bytes(), stdout_bytes)
+        self.assertEqual(stderr.read_bytes(), stderr_bytes)
+
+        stdout.write_bytes(b"FA")
+        stderr.write_bytes(b"TAL: abort()\n")
+        self.assertEqual(title_run.first_error(title_run.read_run_logs(self.root)), "")
+
+        stdout.write_bytes(b"FAIL: real stdout error")
+        stderr.write_bytes(b"[notification] later stderr notification\n")
+        self.assertEqual(title_run.first_error(title_run.read_run_logs(self.root)), "FAIL: real stdout error")
+
     def test_warning_counts(self):
         text = "[gpu] storage image 0x1 destroyed with GPU results pending\n" * 2
         self.assertEqual(title_run.warning_counts(text)["destroyed with GPU results pending"], 2)
+
+    def test_first_error_reports_a_libcxxabi_termination(self):
+        text = ("[debug:0] [HUI] program blur built in 5 ms\n"
+                "libc++abi: terminating due to uncaught exception of type AgcDriver::VulkanUnavailable: Vulkan loader: Failed loading libvulkan.1.dylib\n")
+        self.assertEqual(title_run.first_error(text), "libc++abi: terminating due to uncaught exception of type AgcDriver::VulkanUnavailable: Vulkan loader: Failed loading libvulkan.1.dylib")
+        self.assertEqual(title_run.first_error("libc++abi: terminating\n"), "libc++abi: terminating")
+        self.assertEqual(title_run.first_error("libc++abi: warning\nall fine\n"), "")
+        self.assertEqual(title_run.first_error("libc++abi: terminating-handler\nFATAL: abort()\n"), "FATAL: abort()")
+        self.assertEqual(title_run.first_error("libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost\n"),
+                         "libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost")
 
     def test_first_error_reports_a_module_that_did_not_load(self):
         text = "[time] scheduler tick raised to 0.5 ms\nFailed to load module: libs/libSceSystemService.prx\nGetLastError: 127 - The specified procedure could not be found.\n"
@@ -344,6 +388,35 @@ class AnalysisTests(unittest.TestCase):
             with self.subTest(capture_position=rows.index(capture)):
                 path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
                 self.assertEqual(title_run.read_summary(path), dict(identity, presents=400, fps=20.0))
+
+    def test_malformed_periodic_rows_do_not_hide_valid_capture_measurements(self):
+        path = self.root / "aps5-summary.jsonl"
+        identity = {"gpu": "GPU", "driver": "Driver", "os": "OS"}
+        capture = dict(identity, presents=300, window={"ms": 10000}, trace="capture.json.gz")
+        malformed = [
+            {"interval_start_s": None},
+            {"interval_start_s": 10, "interval_end_s": 0, "presents": 100, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "presents": 100, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "interval_end_s": 10, "window": {"ms": 10000}},
+            {"interval_start_s": 0, "interval_end_s": 10, "presents": 100, "window": {}},
+            {"interval_start_s": True, "interval_end_s": 10, "presents": 100, "window": {"ms": 10000}},
+        ]
+        for marker in malformed:
+            with self.subTest(marker=marker):
+                for rows in ([capture, marker], [marker, capture]):
+                    path.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+                    self.assertEqual(title_run.read_summary(path),
+                                     dict(identity, presents=300, fps=30.0))
+
+    def test_fractional_periodic_endpoints_are_valid(self):
+        path = self.root / "aps5-summary.jsonl"
+        identity = {"gpu": "GPU", "driver": "Driver", "os": "OS"}
+        intervals = [dict(identity, interval_start_s=0.25, interval_end_s=10.25,
+                          presents=300, window={"ms": 10000}),
+                     dict(identity, interval_start_s=10.25, interval_end_s=20.5,
+                          presents=500, window={"ms": 10250})]
+        path.write_text("\n".join(map(json.dumps, intervals)), encoding="utf-8")
+        self.assertEqual(title_run.read_summary(path), dict(identity, presents=800, fps=39.5))
 
     def test_unicode_separators_inside_title_names_keep_periodic_measurements(self):
         path = self.root / "aps5-summary.jsonl"
@@ -1343,6 +1416,9 @@ class PreparationTests(unittest.TestCase):
             ('{"titleId":"PPSA00001","localizedParameters":[]}', "localizedParameters must be an object"),
             ('{"titleId":"PPSA00001","localizedParameters":{"defaultLanguage":[]}}', "defaultLanguage must be a string"),
             ('{"titleId":"PPSA00001","localizedParameters":{"en-US":null}}', "localized entry must be an object"),
+            ('{"titleId":"PPSA00001","defaultLanguage":null,"localizedParameters":{}}', "defaultLanguage must be a string"),
+            ('{"titleId":"PPSA00001","defaultLanguage":"fr-FR","localizedParameters":{"fr-FR":null,"en-US":{}}}',
+             "localized entry must be an object"),
             ('{"titleId":"PPSA00001","contentVersion":4}', "contentVersion must be a string"),
         )
         for text, message in cases:
@@ -1377,6 +1453,24 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(sorted(found), ["PPSA00001", "PPSA00002"])
         self.assertEqual(found["PPSA00001"]["version"], "01.000.110")
         self.assertEqual(found["PPSA00001"]["name"], "Light")
+
+    def test_discover_uses_runtime_language_fallbacks(self):
+        param = package(self.root / "pkg", "PPSA00001") / "sce_sys/param.json"
+        english = {"titleName": "English"}
+        french = {"titleName": "French"}
+        japanese = {"titleName": "Japanese"}
+        cases = (
+            ({"defaultLanguage": "fr-FR"}, {"en-US": english, "fr-FR": french}, "French"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "ja-JP", "fr-FR": french, "ja-JP": japanese}, "Japanese"),
+            ({"defaultLanguage": "fr-FR"}, {"defaultLanguage": "es-ES", "fr-FR": french, "en-US": english}, "English"),
+            ({}, {"fr-FR": french}, "French"),
+            ({}, {"defaultLanguage": "es-ES", "ja-JP": japanese, "fr-FR": french}, "Japanese"),
+        )
+        for root, localized, expected in cases:
+            with self.subTest(root=root, localized=localized):
+                data = {"titleId": "PPSA00001", **root, "localizedParameters": localized}
+                param.write_text(json.dumps(data), encoding="utf-8")
+                self.assertEqual(title_run.discover([self.root])["PPSA00001"]["name"], expected)
 
     def test_overlapping_game_directories_find_each_package_once(self):
         games = self.root / "games"
@@ -1649,12 +1743,14 @@ class PreparationTests(unittest.TestCase):
         build = self.root / "build"
         (build / "core/libs/libs").mkdir(parents=True)
         (build / "core/libs/libs/libkernel.prx").write_bytes(b"host runtime")
+        (build / "core/libs/libs/libkernel_sys.prx").write_bytes(b"split kernel")
         (build / "core/libs/libs/libmimalloc.so").write_bytes(b"allocator runtime")
         work = self.root / "work"
         work.mkdir()
         entry = {"relink": ["--module-dir", "Media/Plugins"]}
 
         def convert(command, **kwargs):
+            self.assertEqual((work / "libs/libkernel_sys.prx").read_bytes(), b"split kernel")
             Path(command[-1]).write_bytes(b"converted executable")
             return subprocess.CompletedProcess(command, 0)
 
@@ -1743,6 +1839,28 @@ class PreparationTests(unittest.TestCase):
             (source / name).write_bytes(elf)
         return source
 
+    def test_prepare_leaves_hostapp_absent_by_default(self):
+        _, _, _, work = self.prepare_with_relinker_report("")
+        self.assertFalse((work / "hostapp").exists())
+
+    def test_hostapp_shares_only_the_staged_assets_when_requested(self):
+        source = self.other_modules_package()
+        try:
+            _, _, _, work = self.prepare_with_relinker_report("", {"hostapp_from_app0": True}, source)
+        except OSError as error:
+            if getattr(error, "winerror", None) == 1314:
+                self.skipTest("directory symlinks require Windows Developer Mode or permission")
+            raise
+        self.assertTrue((work / "hostapp").samefile(work / "app0"))
+        self.assertFalse((work / "hostapp/sce_module").exists())
+        title_run.stage_files({"app0/modules/readme.txt": {"text": "override"}}, work, None)
+        asset = work / "hostapp/modules/readme.txt"
+        self.assertEqual(asset.read_bytes(), b"override")
+        asset.write_bytes(b"changed")
+        self.assertEqual((work / "app0/modules/readme.txt").read_bytes(), b"changed")
+        title_run.reset_work(work)
+        self.assertEqual((source / "modules/readme.txt").read_bytes(), b"text")
+
     def test_prepare_converts_a_needed_module_the_relinker_reports(self):
         report = "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n"
         executable, commands, staged, work = self.prepare_with_relinker_report(report, {"relink": ["--registry"]})
@@ -1767,6 +1885,30 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(commands[1][1:-2], ["--module-dir", "modules"])
         self.assertEqual(staged, ["eboot.elf", "modules/libPlugin.prx", "sce_module/libc.prx"])
         self.assertEqual((work / "libs/libShipped.prx").read_bytes(), b"shipped library")
+
+    def test_prepare_discovers_before_omitting_unavailable_dependencies(self):
+        def report(command, work, number):
+            if (work / "libs").exists():
+                return 0, "", b"final"
+            return 0, "Needed module not converted: libPlugin.prx at modules/libPlugin.prx; add --module-dir modules\n", b"scan"
+
+        entry = {"relink": ["--omit-unavailable-dependencies"]}
+        executable, commands, staged, work = self.prepare_with_relinker_report(report, entry)
+        self.assertEqual(executable.read_bytes(), b"final")
+        self.assertEqual(commands[-1][1:-2], ["--module-dir", "modules", "--omit-unavailable-dependencies"])
+        self.assertIn("modules/libPlugin.prx", staged)
+        self.assertEqual(len(commands), 3)
+
+    def test_prepare_only_autoruns_with_staged_libraries(self):
+        flags = ["--exclude-sce-module", "--autorun", "--omit-unavailable-dependencies"]
+        entry = {"relink": [*flags, "--autorun"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual([command[1:-2] for command in commands], [flags, [*flags, "--autorun"]])
+
+    def test_prepare_does_not_defer_for_an_option_value(self):
+        entry = {"relink": ["--exclude-sce-module", "--omit-unavailable-dependencies"]}
+        _, commands, _, _ = self.prepare_with_relinker_report("", entry)
+        self.assertEqual(len(commands), 1)
 
     def test_prepare_relinks_once_when_no_other_module_is_needed(self):
         report = "Needed module not converted: libGone.prx at gone/libGone.prx; add --module-dir gone\n"
@@ -1917,6 +2059,21 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual((source / "id1/pak0.pak").read_bytes(), b"bundled data")
         self.assertFalse((work / "data/media/clip.mp4").exists())
 
+    def test_save_files_are_staged_beside_the_executable(self):
+        work = self.root / "work"
+        work.mkdir()
+        content = self.root / "content"
+        (content / "save/SaveData1").mkdir(parents=True)
+        (content / "save/SaveData1/slot_0.sav").write_bytes(b"\x00save\xff")
+        (content / "save/SaveData1.param").write_bytes(b"param")
+        files = {"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}}
+        title_run.check_files(files)
+
+        self.assertEqual(title_run.stage_files(files, work, content), [])
+
+        self.assertEqual((work / "_sd/SaveData1/slot_0.sav").read_bytes(), b"\x00save\xff")
+        self.assertEqual((work / "_sd/SaveData1.param").read_bytes(), b"param")
+
     def test_files_override_read_only_bundled_assets(self):
         source = package(self.root / "pkg", "PPSA00001")
         content = self.root / "content"
@@ -1982,7 +2139,7 @@ class PreparationTests(unittest.TestCase):
         for title_id in (first, second):
             package(games / title_id, title_id)
 
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
 
@@ -2010,7 +2167,7 @@ class PreparationTests(unittest.TestCase):
         previous.write_text(json.dumps(summary({"PPSA00001": {"name": "Game", "version": "01.000.000", "runs": [run("rendering", fps=30.0), run("rendering", "warm", fps=30.0)]}})),
                             encoding="utf-8")
 
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             work.mkdir(parents=True, exist_ok=True)
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
@@ -2062,7 +2219,7 @@ class PreparationTests(unittest.TestCase):
         return result, printed, json.loads(report.read_text(encoding="utf-8")), report.with_suffix(".md").read_text(encoding="utf-8")
 
     def test_cancelling_a_run_records_the_completed_runs_and_the_cancelled_one(self):
-        def prepare(title_id, found, entry, platform, build, work):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
             work.mkdir(parents=True, exist_ok=True)
             (work / "relink.log").write_text("", encoding="utf-8")
             return work / title_id
@@ -2084,7 +2241,7 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
 
     def test_cancelling_the_preparation_records_no_run(self):
-        def prepare(*args):
+        def prepare(*args, **kwargs):
             raise KeyboardInterrupt
 
         result, printed, summary, markdown = self.cancelled_main(prepare, None)
@@ -2093,6 +2250,119 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(summary["titles"], {})
         self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
         self.assertIn("PPSA00001 preparation: cancelled\n", printed)
+
+    def test_cancelling_first_run_keeps_red_zone_on_cancellation_record(self):
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 1 of 42 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        def run_title(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        result, _, summary, _ = self.cancelled_main(prepare, run_title)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 42, "unframed": 1, "images_without_bounds": 0, "skipped": []},
+        )
+
+    def test_preparation_failure_after_relink_preserves_red_zone_and_error(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("error: unrelated earlier line\nRed-zone framing: 0 of 120 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=RuntimeError("staging failed")), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, 0)
+        summary_path = next(out.glob("*/summary.json"))
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        title = summary["titles"]["PPSA00001"]
+        self.assertEqual(title["red_zone"], {"leaves": 120, "unframed": 0, "images_without_bounds": 0, "skipped": []})
+        self.assertEqual(title["runs"][0]["outcome"], "relink-failed")
+        self.assertIn("staging failed", title["runs"][0]["first_error"])
+
+    def test_cancelling_staging_after_relink_preserves_red_zone_and_log(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("Red-zone framing: 2 of 80 red-zone leaves left unframed\n", encoding="utf-8")
+            return work / title_id
+
+        with patch.object(title_run, "prepare", side_effect=prepare), \
+                patch.object(title_run, "stage_files", side_effect=KeyboardInterrupt), \
+                patch.object(title_run, "git", return_value="abc1234"):
+            with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", "PPSA00001"])
+        self.assertEqual(rc, title_run.CANCELLED_EXIT)
+        run_dir = next(out.glob("abc1234-*"))
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            summary["cancelled"]["red_zone"],
+            {"leaves": 80, "unframed": 2, "images_without_bounds": 0, "skipped": []},
+        )
+        copied = run_dir / "PPSA00001" / "relink.log"
+        self.assertIn("Red-zone framing: 2 of 80 red-zone leaves left unframed", copied.read_text(encoding="utf-8"))
+
+    def test_cli_forwards_frame_red_zone_and_guards_non_windows(self):
+        games = self.root / "games"
+        package = games / "title"
+        (package / "sce_sys").mkdir(parents=True)
+        (package / "eboot.bin").write_bytes(b"")
+        (package / "sce_sys/param.json").write_text(json.dumps({"titleId": "PPSA00001", "localizedParameters": {"en-US": {"titleName": "Game"}}, "contentVersion": "1.0"}), encoding="utf-8")
+        out = self.root / "out"
+        build = self.root / "build"
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:PATH={title_run.ROOT}\n", encoding="utf-8")
+        seen = []
+
+        def prepare(title_id, found, entry, platform, build, work, frame_red_zone=False):
+            seen.append(frame_red_zone)
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("", encoding="utf-8")
+            return work / title_id
+
+        fake_run = {"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0,
+                    "first_error": "", "warnings": {}, "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}
+        for extra, expected in (([], False), (["--frame-red-zone"], True)):
+            seen.clear()
+            with patch.object(title_run, "prepare", side_effect=prepare), \
+                    patch.object(title_run, "run_title", return_value=dict(fake_run)), \
+                    patch.object(title_run, "host_platform", return_value="windows"), \
+                    patch.object(title_run, "git", return_value="abc1234"):
+                with io.StringIO() as buf, contextlib.redirect_stdout(buf):
+                    rc = title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--runs", "1", *extra, "PPSA00001"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen, [expected])
+        with patch.object(title_run, "host_platform", return_value="linux"), \
+                io.StringIO() as err, contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                title_run.main(["--games", str(games), "--out", str(out), "--build", str(build), "--frame-red-zone", "PPSA00001"])
+            self.assertNotEqual(caught.exception.code, 0)
+            self.assertIn("only supported on Windows", err.getvalue())
 
     def test_a_cancelled_run_kills_its_session(self):
         work = self.root / "work"
@@ -2449,6 +2719,47 @@ class PadTests(unittest.TestCase):
                                     ready_after=0.5, extra_env={"APS5_PAD_RECORD": "previous.txt"})
         self.assertEqual(env["APS5_PAD_RECORD"], "previous.txt")
         self.assertGreaterEqual(result["pad_queued_s"], 0.5)
+
+    def test_pad_recording_cannot_be_replaced_by_timeline(self):
+        pad = {"after_s": 0, "events": [{"at_ms": 10, "hold_ms": 25, "buttons": ["cross"]}]}
+        command = self.work / "pad-input.txt"
+        original = b"APS5_PAD_RECORDING 1\n0 0 128 128 128 128 0 0\n"
+        for name in (command.name, str(command), "record-link.txt"):
+            with self.subTest(name=name):
+                if name == "record-link.txt":
+                    try:
+                        (self.work / name).symlink_to(command)
+                    except OSError as error:
+                        self.skipTest(f"symlinks unavailable: {error}")
+                command.write_bytes(original)
+                with patch.object(title_run, "running", side_effect=AssertionError("unexpected launch")), \
+                        self.assertRaisesRegex(SystemExit, "APS5_PAD_RECORD.*pad-input.txt"):
+                    self.run_with(pad, extra_env={"APS5_PAD_RECORD": name})
+                self.assertEqual(command.read_bytes(), original)
+
+        alternate = self.work / "PAD-INPUT.TXT"
+        aliases = alternate.exists()
+        for existing in (False, True):
+            with self.subTest(existing=existing, aliases=aliases):
+                command.unlink(missing_ok=True)
+                if existing:
+                    alternate.write_bytes(b"previous")
+                if aliases:
+                    with self.assertRaisesRegex(SystemExit, "APS5_PAD_RECORD.*pad-input.txt"):
+                        self.run_with(pad, extra_env={"APS5_PAD_RECORD": alternate.name})
+                    self.assertEqual(alternate.exists(), existing)
+                    if existing:
+                        self.assertEqual(alternate.read_bytes(), b"previous")
+                else:
+                    result, _ = self.run_with(pad, extra_env={"APS5_PAD_RECORD": alternate.name})
+                    self.assertIsNotNone(result["pad_queued_s"])
+                    self.assertEqual(alternate.read_text(encoding="utf-8"), original.decode())
+
+        result, env = self.run_with(pad, extra_env={"APS5_PAD_RECORD": "separate.txt"})
+        self.assertIsNotNone(result["pad_queued_s"])
+        self.assertEqual(env["APS5_PAD_RECORD"], "separate.txt")
+        self.assertEqual((self.work / "separate.txt").read_text(encoding="utf-8"), original.decode())
+        self.assertTrue(command.read_bytes().startswith(b"APS5_PAD_TIMELINE "))
 
     def test_empty_recording_override_gets_a_fresh_default(self):
         result, env = self.run_with({"after_s": 0, "events": [{"at_ms": 0, "hold_ms": 200, "buttons": ["cross"]}]},
@@ -2865,6 +3176,48 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(title["unsupportedInstructions"])
         self.assertEqual(title["missingFunctionsCount"], {"before": 1, "now": 0})
 
+    def test_native_report_incompleteness_is_preserved_per_side_without_changing_metrics(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                         "report": {"incomplete": False}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                       "report": {"incomplete": True}}])
+        document = json.loads(feature("compare_json")(now, before))
+        title = document["titles"]["PPSA00001"]
+        self.assertEqual(title["reportIncomplete"], {"before": False, "now": True})
+        self.assertEqual(title["fps"], {"before": 20.0, "now": 20.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Native report incomplete | no | yes |", lines)
+        self.assertIn("Game PPSA00001 (PPSA00001), native report incomplete on candidate; compared metrics may be partial.", lines)
+
+    def test_missing_and_nonboolean_native_incompleteness_remain_unknown(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0, "report": {}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 20.0,
+                                       "report": {"incomplete": "false"}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["reportIncomplete"], {"before": None, "now": None})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Native report incomplete | not recorded | not recorded |", lines)
+        self.assertFalse(any("native report incomplete on" in line for line in lines))
+
+    def test_longest_frame_is_compared_in_json_and_markdown(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                         "report": {"frameMs": {"p50": 8.0}, "longestFrameMs": 61.0}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                       "report": {"frameMs": {"p50": 8.0}, "longestFrameMs": 320.0}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["longestFrameMs"], {"before": 61.0, "now": 320.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Longest frame (ms) | 61.0 | 320.0 |", lines)
+
+    def test_missing_longest_frame_stays_unavailable(self):
+        before = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0, "report": {"frameMs": {"p50": 8.0}}}])
+        now = self.summary(PPSA00001=[{"outcome": "rendering", "fps": 60.0,
+                                       "report": {"longestFrameMs": 320.0}}])
+        title = json.loads(feature("compare_json")(now, before))["titles"]["PPSA00001"]
+        self.assertEqual(title["longestFrameMs"], {"before": None, "now": 320.0})
+        lines = feature("render_compare")(feature("compare_runs")(now, before))
+        self.assertIn("| Game PPSA00001 | PPSA00001 | Longest frame (ms) | not recorded | 320.0 |", lines)
+
     def test_summaries_from_before_the_report_are_not_recorded_everywhere(self):
         old = {"outcome": "rendering", "fps": 20.0}
         document = json.loads(feature("compare_json")(self.summary(PPSA00001=[old]), self.summary(PPSA00001=[old])))
@@ -2995,6 +3348,13 @@ class DiagnosticComparisonTests(unittest.TestCase):
         text = self.render(before, now)
         self.assertIn("unsupported instructions occurrences:", text)
         self.assertIn("V_EXAMPLE (VOP3, opcode value 4): 7 -> 1000", text)
+
+    def test_instruction_comparison_keeps_modifiers_visible(self):
+        before = self.run_summary(instructions=[dict(self.instruction(2), modifiers=["clamp"])])
+        now = self.run_summary(instructions=[dict(self.instruction(2), modifiers=[])])
+        text = self.render(before, now)
+        self.assertIn('only before: V_EXAMPLE (VOP3, opcode value 4, modifiers ["clamp"]): 2', text)
+        self.assertIn("only now: V_EXAMPLE (VOP3, opcode value 4, modifiers []): 2", text)
 
     def test_partial_function_lists_show_retained_and_omitted_counts(self):
         before = self.run_summary([self.missing("old", 1)], functions_omitted=3)
@@ -3219,6 +3579,23 @@ class ReportFileTests(unittest.TestCase):
                               json.dumps({"format": "anyps5-report", "run": {"averageFps": 60}}))
             self.assertEqual(title_run.read_report(path)["averageFps"], 60)
 
+    def test_read_report_preserves_only_a_boolean_incomplete_flag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for value, expected in ((True, True), (False, False), (None, None), ("false", None), (1, None)):
+                with self.subTest(value=value):
+                    path = self.write(directory, "report.json",
+                                      json.dumps({"format": "anyps5-report", "run": {"incomplete": value}}))
+                    self.assertIs(title_run.read_report(path)["incomplete"], expected)
+
+    def test_read_report_preserves_the_longest_frame_measurement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write(directory, "report.json", json.dumps({
+                "format": "anyps5-report", "run": {"longestFrameMs": 61.0}}))
+            self.assertEqual(title_run.read_report(path)["longestFrameMs"], 61.0)
+            path = self.write(directory, "report.json", json.dumps({
+                "format": "anyps5-report", "run": {"longestFrameMs": None}}))
+            self.assertIsNone(title_run.read_report(path)["longestFrameMs"])
+
     def test_read_report_returns_none_for_other_or_unreadable_files(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertIsNone(title_run.read_report(Path(directory) / "missing.json"))
@@ -3264,6 +3641,7 @@ class PadTextTests(unittest.TestCase):
 class CheckFilesTests(unittest.TestCase):
     def test_valid_text_and_content_entries_pass(self):
         title_run.check_files({"app0/a.txt": {"text": "hello"}, "data/b.bin": {"content": "sub/b.bin"}})
+        title_run.check_files({"_sd/SaveData1/slot_0.sav": {"content": "save/SaveData1/slot_0.sav"}, "_sd/SaveData1.param": {"content": "save/SaveData1.param"}})
         title_run.check_files({})
 
     def test_destination_must_be_a_relative_path_under_a_file_root(self):
@@ -3335,6 +3713,10 @@ class DiffEntriesTests(unittest.TestCase):
 
     def test_non_integer_counts_add_nothing(self):
         diff = title_run.diff_entries([{"a": 1, "n": "x"}], [{"a": 1, "n": 2.5}], ["a"], "n")
+        self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
+
+    def test_boolean_counts_add_nothing(self):
+        diff = title_run.diff_entries([{"a": 1, "n": True}], [{"a": 1, "n": False}], ["a"], "n")
         self.assertEqual(diff["both"], [{"a": 1, "before": 0, "now": 0}])
 
     def test_empty_inputs_give_empty_lists(self):
@@ -3496,5 +3878,190 @@ class RetryCancellationAndRunTimerTests(unittest.TestCase):
             self.assertEqual(result["seconds"], 0.2)
 
 
+class RedZoneReportingTests(unittest.TestCase):
+    def test_relink_args_appends_frame_red_zone_only_on_windows_without_duplicates(self):
+        self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=True), ["--windows", "--frame-red-zone"])
+        self.assertEqual(title_run.relink_args({"relink": ["--frame-red-zone"]}, "windows", frame_red_zone=True),
+                         ["--windows", "--frame-red-zone"])
+        self.assertEqual(title_run.relink_args({"relink": ["--to-intel", "--"]}, "windows", frame_red_zone=True),
+                         ["--windows", "--to-intel", "--frame-red-zone", "--"])
+        self.assertEqual(title_run.relink_args({}, "linux", frame_red_zone=True), [])
+        self.assertEqual(title_run.relink_args({}, "windows", frame_red_zone=False), ["--windows"])
+
+    def test_parse_red_zone_reads_final_pass_skips_and_missing_bounds(self):
+        self.assertIsNone(title_run.parse_red_zone("no red zone output\n"))
+        log = (
+            "Red-zone framing: skipped 9: old reason in eboot.bin\n"
+            "Red-zone framing: 9 of 10 red-zone leaves left unframed\n"
+            "Relinking with --module-dir extra\n"
+            "Red-zone framing: extra.prx has no function bounds in .eh_frame and is not framed\n"
+            "Red-zone framing: skipped 2: store with no room for a guard in libfmod.prx\n"
+            "Red-zone framing: 2 of 760 red-zone leaves left unframed, 1 images without function bounds\n"
+        )
+        self.assertEqual(
+            title_run.parse_red_zone(log),
+            {
+                "leaves": 760,
+                "unframed": 2,
+                "images_without_bounds": 1,
+                "skipped": [{"count": 2, "reason": "store with no room for a guard", "image": "libfmod.prx"}],
+            },
+        )
+        self.assertEqual(
+            title_run.parse_red_zone("Red-zone framing: 0 of 612 red-zone leaves left unframed\n"),
+            {"leaves": 612, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+        )
+        multi = (
+            "Red-zone framing: skipped 1: push or pop in a leaf without pushes in eboot.elf\n"
+            "Red-zone framing: 2 of 100 red-zone leaves left unframed\n"
+            "Executable: picker/picker.bin\n"
+            "Red-zone framing: 0 of 10 red-zone leaves left unframed\n"
+        )
+        self.assertEqual(
+            title_run.parse_red_zone(multi),
+            {
+                "leaves": 100,
+                "unframed": 2,
+                "images_without_bounds": 0,
+                "skipped": [{"count": 1, "reason": "push or pop in a leaf without pushes", "image": "eboot.elf"}],
+                "extra_executables": {
+                    "picker/picker.bin": {"leaves": 10, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                },
+            },
+        )
+
+    def test_render_markdown_and_compare_include_red_zone_coverage(self):
+        def make_summary(rz_a, rz_b):
+            return {
+                "build": {"commit": "abc1234", "dirty": False, "note": ""},
+                "machine": {"os": "Windows", "gpu": "RTX", "driver": "1.0", "cpu": "i7"},
+                "runs": 1,
+                "seconds": 30,
+                "titles": {
+                    "PPSA00001": {
+                        "name": "Clean",
+                        "version": "1.0",
+                        "red_zone": rz_a,
+                        "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                    },
+                    "PPSA00002": {
+                        "name": "Gap",
+                        "version": "1.0",
+                        "red_zone": rz_b,
+                        "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                    },
+                },
+            }
+
+        before = make_summary(
+            {"leaves": 100, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+            {"leaves": 760, "unframed": 6, "images_without_bounds": 1, "skipped": [{"count": 6, "reason": "store with no room for a guard", "image": "eboot.bin"}]},
+        )
+        now = make_summary(
+            {"leaves": 100, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+            {"leaves": 760, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+        )
+        md_before = title_run.render_markdown(before)
+        self.assertIn("Red-zone framing: 1/2 titles without coverage gaps (860 leaves).", md_before)
+        self.assertIn("- Gap (PPSA00002): 6/760 unframed, 1 images without bounds (store with no room for a guard)", md_before)
+        md_compare = title_run.render_markdown(now, before)
+        self.assertIn("Red-zone framing: 2/2 titles without coverage gaps (860 leaves).", md_compare)
+        self.assertIn("| Gap | PPSA00002 | Red-zone unframed (main conversion) | 6 | 0 |", md_compare)
+        compared = json.loads(title_run.compare_json(now, before))["titles"]
+        self.assertEqual(compared["PPSA00002"]["redZoneUnframed"], {"before": 6, "now": 0})
+
+    def test_extra_executable_gap_and_incomplete_conversion_rollup(self):
+        summary = {
+            "build": {"commit": "abc1234", "dirty": False, "note": ""},
+            "machine": {"os": "Windows", "gpu": "RTX", "driver": "1.0", "cpu": "i7"},
+            "runs": 1,
+            "seconds": 30,
+            "titles": {
+                "PPSA00001": {
+                    "name": "ExtraGap",
+                    "version": "1.0",
+                    "red_zone": {
+                        "leaves": 100,
+                        "unframed": 0,
+                        "images_without_bounds": 0,
+                        "skipped": [],
+                        "extra_executables": {
+                            "picker/picker.bin": {
+                                "leaves": 10,
+                                "unframed": 3,
+                                "images_without_bounds": 0,
+                                "skipped": [{"count": 3, "reason": "store with no room for a guard", "image": "picker.bin"}],
+                            },
+                        },
+                    },
+                    "runs": [{"outcome": "rendering", "cache": "cold", "fps": 60.0, "first_error": "", "report": None}],
+                },
+                "PPSA00002": {
+                    "name": "BrokenExtra",
+                    "version": "1.0",
+                    "red_zone": {"leaves": 50, "unframed": 0, "images_without_bounds": 0, "skipped": []},
+                    "runs": [{"outcome": "relink-failed", "cache": "cold", "fps": 0.0, "first_error": "boom", "report": None}],
+                },
+            },
+        }
+        md = title_run.render_markdown(summary)
+        self.assertIn("Red-zone framing: 0/1 titles without coverage gaps (100 leaves, 1 incomplete).", md)
+        self.assertIn("- ExtraGap (PPSA00001): 0/100 unframed, picker/picker.bin: 3/10 unframed (store with no room for a guard)", md)
+        self.assertIn("- BrokenExtra (PPSA00002): incomplete conversion", md)
+        self.assertEqual(title_run.red_zone_unframed(summary["titles"]["PPSA00001"]), 0)
+        compared = json.loads(title_run.compare_json(summary, summary))["titles"]
+        self.assertEqual(compared["PPSA00001"]["redZoneUnframed"], {"before": 0, "now": 0})
+        self.assertIn("| ExtraGap | PPSA00001 | Red-zone unframed (main conversion) | 0 | 0 |", title_run.render_markdown(summary, summary))
+
+
+TITLE_RUN_TEST_SHARDS = 4
+
+
+def iter_title_run_cases(suite):
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            yield from iter_title_run_cases(test)
+        else:
+            yield test
+
+
+def title_run_test_shard(shard, shard_count=TITLE_RUN_TEST_SHARDS):
+    if not 0 <= shard < shard_count:
+        raise ValueError("shard index must be within the shard count")
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    cases = sorted(iter_title_run_cases(suite), key=lambda test: test.id())
+    return unittest.TestSuite(cases[shard::shard_count])
+
+
+class TitleRunShardTests(unittest.TestCase):
+    def test_title_run_shards_cover_every_case_once(self):
+        suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+        expected = [case.id() for case in iter_title_run_cases(suite)]
+        found = []
+        for shard in range(TITLE_RUN_TEST_SHARDS):
+            cases = list(title_run_test_shard(shard))
+            self.assertTrue(cases)
+            found.extend(case.id() for case in cases)
+        self.assertCountEqual(found, expected)
+        self.assertEqual(len(found), len(set(found)))
+
+    def test_invalid_shard_selection(self):
+        for index, count in ((-1, 4), (4, 4), (0, 0), (0, -1)):
+            with self.subTest(index=index, count=count), self.assertRaises(ValueError):
+                title_run_test_shard(index, count)
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--shard"]:
+        if len(sys.argv) != 3:
+            print("usage: test_title_run.py --shard INDEX/COUNT", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            index, count = map(int, sys.argv[2].split("/"))
+            suite = title_run_test_shard(index, count)
+        except ValueError as error:
+            print(f"invalid shard: {error}", file=sys.stderr)
+            raise SystemExit(2)
+        result = unittest.TextTestRunner().run(suite)
+        raise SystemExit(0 if result.wasSuccessful() else 1)
     unittest.main()

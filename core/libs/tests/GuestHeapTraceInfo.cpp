@@ -1,3 +1,4 @@
+#include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/HeapDiagnostics.hpp"
 #include <cstdint>
 #include <cstdio>
@@ -25,7 +26,29 @@ void RequireInvalidArgument(TAction action, const char* message) {
 
 }
 
+void CheckExportWrapper() {
+    RequireInvalidArgument([] { LibcHeapGetTraceInfo_nid_postfix(nullptr); },
+                           "null heap trace info export was not rejected");
+    const std::uint64_t infoSize = sizeof(LibcHeapInfo);
+    for (const std::uint64_t badSize : {std::uint64_t{0}, infoSize - 1, infoSize + 8}) {
+        LibcHeapInfo bad{badSize, 7, 9, nullptr, nullptr};
+        RequireInvalidArgument([&] { LibcHeapGetTraceInfo_nid_postfix(&bad); },
+                               "unsupported LibcHeapInfo size reached the export");
+        Require(bad.size == badSize && bad.unknown2 == 9, "rejected export call modified metadata fields");
+    }
+    LibcHeapInfo info{infoSize, 0, 1, nullptr, nullptr};
+    LibcHeapGetTraceInfo_nid_postfix(&info);
+    Require(info.unknown2 == 0, "heap trace info export did not clear unknown2");
+    Require(info.mspace_atomic_id_mask != nullptr, "heap trace info export returned no mspace mask");
+    Require(info.mstate_table != nullptr, "heap trace info export returned no mstate table");
+    LibcHeapInfo again{infoSize, 0, 5, nullptr, nullptr};
+    LibcHeapGetTraceInfo_nid_postfix(&again);
+    Require(again.mspace_atomic_id_mask == info.mspace_atomic_id_mask, "export returned a different mspace mask");
+    Require(again.mstate_table == info.mstate_table, "export returned a different mstate table");
+}
+
 int main() {
+    CheckExportWrapper();
     RequireInvalidArgument([] { LibcHeapTraceInfo_nid_no_patch(nullptr); }, "null heap trace info was not rejected");
 
     std::uint64_t dummyMask = 123;

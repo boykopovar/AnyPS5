@@ -75,6 +75,13 @@ public:
             if (!input.ImportSlots.insert(reference.RelocationAddress).second)
                 throw RelinkerException("Strict filter: duplicate imported slot", reference.RelocationAddress);
         }
+        input.TlsModeled = true;
+        for (const auto& segment : headers) {
+            if (segment.Type != Elfpatcher::PT_TLS) continue;
+            if (segment.MemorySize > std::numeric_limits<VirtualAddress>::max() - segment.MappedAddress)
+                throw RelinkerException("Strict filter: PT_TLS segment address overflow", segment.MappedAddress);
+            input.TlsImages.push_back({segment.MappedAddress, segment.MappedAddress + segment.MemorySize});
+        }
 
         const auto relaAddress = value(7, 0x6100002F);
         const auto relaSize = value(8, 0x61000031);
@@ -328,7 +335,8 @@ public:
         std::vector<NidReference> result;
         result.reserve(nidRefs.size());
         for (const auto& reference : nidRefs) {
-            if (analysis.ImportSlots.contains(reference.RelocationAddress)) result.push_back(reference);
+            const bool onlyIndirect = reference.RelocationTypeValue == Elfpatcher::R_X86_64_64 && !analysis.DirectImportSlots.contains(reference.RelocationAddress);
+            if (onlyIndirect || analysis.ImportSlots.contains(reference.RelocationAddress)) result.push_back(reference);
         }
         { std::ostringstream message; message << "Strict reachability: " << analysis.InstructionCount << " instructions; conservative indirect transfers=" << analysis.IndirectTransfers << "\n"; progress.Message(message.str()); }
         { std::ostringstream message; message << "Function graph: " << analysis.LiveRegions << "/" << analysis.TotalRegions << " live regions; address-taken roots=" << analysis.AddressTakenRoots << "; unwind functions=" << input.Functions.size() << "\n"; progress.Message(message.str()); }

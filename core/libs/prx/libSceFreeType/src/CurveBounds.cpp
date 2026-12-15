@@ -36,6 +36,7 @@
 
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
+#include "prx/libSceFreeType/include/SmallBuffer.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/libkernel.hpp"
 
@@ -235,15 +236,17 @@ extern "C" int APS5_VABI FT_Outline_Get_BBox_nid_postfix(GuestOutline* outline, 
     }
     if (!header.points || !header.tags)
         throw std::invalid_argument("FT_Outline_Get_BBox: null point or tag array in a nonempty outline");
-    std::vector<GuestVector> points(header.n_points);
-    std::vector<unsigned char> tags(header.n_points);
-    if (!GuestCopyIn_nid_no_patch(points.data(), header.points, points.size() * sizeof(GuestVector)) ||
-        !GuestCopyIn_nid_no_patch(tags.data(), header.tags, tags.size())) {
+    FreeType::SmallBuffer<GuestVector, 128> points;
+    points.ResizeUninitialized(header.n_points);
+    FreeType::SmallBuffer<unsigned char, 128> tags;
+    tags.ResizeUninitialized(header.n_points);
+    if (!GuestCopyIn_nid_no_patch(points.Data(), header.points, points.Size() * sizeof(GuestVector)) ||
+        !GuestCopyIn_nid_no_patch(tags.Data(), header.tags, tags.Size())) {
         return FT_Err_Invalid_Argument;
     }
     GuestBBox control{Unset, Unset, -Unset, -Unset};
     GuestBBox on = control;
-    for (std::size_t index = 0; index < points.size(); ++index) {
+    for (std::size_t index = 0; index < points.Size(); ++index) {
         Include(points[index], control);
         if ((tags[index] & 3) == FT_CURVE_TAG_ON) Include(points[index], on);
     }

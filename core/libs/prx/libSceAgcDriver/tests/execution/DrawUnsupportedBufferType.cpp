@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ResultWarnings.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
@@ -109,6 +110,19 @@ void SkipsRefusedDraw(std::uint32_t alphaToMask) {
         Require(label == 7u, "the packet after a skipped refused draw was not executed");
     }
     for (const auto byte : Pixels) Require(byte == std::byte{0}, "a skipped refused draw wrote its color target");
+    const auto warned = AgcDriver::ResultWarningCount(AgcDriver::ResultWarning::DrawSkipped);
+    Require(warned == 2u, "two skipped draws were counted " + std::to_string(warned) + " times as warnings");
+}
+
+void SkipsNamedShader() {
+    char address[32];
+    std::snprintf(address, sizeof(address), "%llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(PixelCode.data())));
+#ifdef _WIN32
+    Require(_putenv_s("APS5_SKIP_SHADER", address) == 0, "cannot set APS5_SKIP_SHADER");
+#else
+    Require(setenv("APS5_SKIP_SHADER", address, 1) == 0, "cannot set APS5_SKIP_SHADER");
+#endif
+    SkipsRefusedDraw(0xaa00u);
 }
 
 void RejectsState() {
@@ -129,12 +143,13 @@ void RejectsState() {
 int main(int argc, char** argv) {
     try {
         const std::string_view mode = argc == 2 ? argv[1] : "";
-        Require(argc == 1 || (argc == 2 && (mode == "--skip-refused" || mode == "--rejected-state" || mode == "--skip-rejected-state")), "invalid test arguments");
+        Require(argc == 1 || (argc == 2 && (mode == "--skip-refused" || mode == "--skip-shader" || mode == "--rejected-state" || mode == "--skip-rejected-state")), "invalid test arguments");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
         }
         if (mode == "--skip-refused") SkipsRefusedDraw(0xaa00u);
+        else if (mode == "--skip-shader") SkipsNamedShader();
         else if (mode == "--skip-rejected-state") SkipsRefusedDraw(0x8701u);
         else if (mode == "--rejected-state") RejectsState();
         else NamesShaderAndDescriptor();

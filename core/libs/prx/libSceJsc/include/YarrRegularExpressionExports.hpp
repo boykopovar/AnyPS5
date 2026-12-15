@@ -53,4 +53,5 @@ bool APS5_VABI _ZNK3JSC4Yarr17RegularExpression7isValidEv(const Jsc::YarrAbi::Re
 void APS5_VABI JscRegularExpressionConstruct_nid_no_patch(Jsc::YarrAbi::RegularExpression* self, const Jsc::YarrAbi::StringReference* pattern, int caseSensitivity, int multilineMode, int unicodeMode);
 int APS5_VABI JscRegularExpressionMatch_nid_no_patch(const Jsc::YarrAbi::RegularExpression* self, const Jsc::YarrAbi::StringReference* string, int startFrom, int* matchLength);
 void APS5_VABI JscRegularExpressionRelease_nid_no_patch(Jsc::YarrAbi::RegularExpressionPrivate* d);
+bool APS5_VABI JscRegularExpressionValidate_nid_no_patch(Jsc::YarrAbi::RegularExpressionPrivate* d);
 }

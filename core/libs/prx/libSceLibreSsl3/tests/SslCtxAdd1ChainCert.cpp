@@ -28,12 +28,12 @@ void* APS5_VABI UnexpectedRealign_nid_no_patch(void*, std::size_t, std::size_t) 
 int APS5_VABI UnexpectedPosixAlign_nid_no_patch(void**, std::size_t, std::size_t) { throw std::runtime_error("unexpected posix_memalign"); }
 }
 int main() {
-    std::array<void*, 7> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
+    std::array<void*, 10> api{reinterpret_cast<void*>(Allocate_nid_no_patch), reinterpret_cast<void*>(Free_nid_no_patch),
         reinterpret_cast<void*>(Callocate_nid_no_patch), reinterpret_cast<void*>(Reallocate_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedAlign_nid_no_patch), reinterpret_cast<void*>(UnexpectedRealign_nid_no_patch),
         reinterpret_cast<void*>(UnexpectedPosixAlign_nid_no_patch)};
     ApplicationHeapRegister_nid_no_patch(api.data());
-    LibreSsl3SslCtx context{};
+    LibreSslCtx context{};
     LibreSsl3X509 first{};
     LibreSsl3X509 second{};
     first.references = 1;
@@ -49,7 +49,7 @@ int main() {
     Require(SSL_CTX_add1_chain_cert_nid_postfix(nullptr, &first) == 0);
     Require(SSL_CTX_add1_chain_cert_nid_postfix(&context, nullptr) == 0);
 
-    LibreSsl3SslCtx fullContext{};
+    LibreSslCtx fullContext{};
     std::array<LibreSsl3X509, 3> entries{};
     for (auto& entry : entries) {
         entry.references = 1;

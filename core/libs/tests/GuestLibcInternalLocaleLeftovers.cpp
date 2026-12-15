@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #ifndef _WIN32
@@ -104,6 +105,13 @@ void TestWideNumPut() {
         GuestLocale::Facet facet{};
         constructor(&facet, 0x100000002ull);
         Require(facet.vtable == expected.vtable && facet.references == 2 && facet.reserved == 1, "num_put<wchar_t>(size_t)");
+        bool threw = false;
+        try {
+            constructor(reinterpret_cast<GuestLocale::Facet*>(0x10), 0);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "num_put<wchar_t>(size_t) rejects an unreadable facet object");
     }
 }
 

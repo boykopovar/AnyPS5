@@ -544,6 +544,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -595,6 +596,7 @@ constexpr int ReasonInvalidX931Digest = 142;
 constexpr int ReasonInputNotInitialized = 111;
 constexpr int ReasonNoDefaultDigest = 158;
 constexpr int ReasonInvalidDigestType = 138;
+constexpr int ReasonEcBufferTooSmall = 100;
 constexpr int EcdsaWithSha1Type = 416;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType);
@@ -1439,6 +1441,31 @@ int APS5_VABI EcContextCopy(LibreSsl3PkeyContext* destination, LibreSsl3PkeyCont
     return 1;
 }
 
+int APS5_VABI EcSign(LibreSsl3PkeyContext* context, unsigned char* signature, std::size_t* signatureLength,
+    const unsigned char* content, std::size_t contentLength) {
+    const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
+    const int type = ecContext && ecContext->digest ? ecContext->digest->type : Sha1Type;
+    const auto* key = static_cast<const LibreSsl3EvpPkey*>(context->key);
+    auto* ecKey = key ? static_cast<EcKey*>(key->key) : nullptr;
+    if (!ecKey) NotImplemented_nid_no_patch("EVP_PKEY_CTX sign without a native EC key");
+    const auto maximum = static_cast<std::size_t>(ECDSA_size_nid_postfix(ecKey));
+    if (!signature) {
+        *signatureLength = maximum;
+        return 1;
+    }
+    if (*signatureLength < maximum) {
+        LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, ReasonEcBufferTooSmall);
+        return 0;
+    }
+    if (contentLength > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        Reject("EVP_PKEY_sign EC input length exceeds int range");
+    unsigned int length = 0;
+    const int result = ECDSA_sign_nid_postfix(type, content, static_cast<int>(contentLength), signature, &length, ecKey);
+    if (result <= 0) return result;
+    *signatureLength = length;
+    return 1;
+}
+
 int APS5_VABI EcVerify(LibreSsl3PkeyContext* context, const unsigned char* signature, std::size_t signatureLength,
     const unsigned char* content, std::size_t contentLength) {
     const auto* ecContext = static_cast<const EcKeyContext*>(context->data);
@@ -1556,12 +1583,11 @@ int APS5_VABI EcDerive(LibreSsl3PkeyContext* context, unsigned char* output, std
     const int degree = EC_GROUP_get_degree_nid_postfix(guestEcKey.group);
     if (degree <= 0) return 0;
     const auto fieldSize = static_cast<std::size_t>((degree + 7) / 8);
-    std::array<unsigned char, 66> secret {};
+    std::vector<unsigned char> secret(fieldSize);
     struct SecretWipe {
-        std::array<unsigned char, 66>& data;
+        std::vector<unsigned char>& data;
         ~SecretWipe() noexcept { std::fill(data.begin(), data.end(), 0); }
     } secretWipe {secret};
-    if (fieldSize > secret.size()) return 0;
     const int result = ECDH_compute_key_nid_postfix(secret.data(), fieldSize, guestPeerEcKey.publicKey, ecKey, nullptr);
     if (result <= 0) return 0;
     const auto copied = std::min(incomingLength, static_cast<std::size_t>(result));
@@ -1581,7 +1607,7 @@ const LibreSsl3PkeyMethod EcMethod {
     nullptr,
     nullptr,
     nullptr,
-    nullptr,
+    &EcSign,
     nullptr,
     &EcVerify,
     nullptr,
@@ -1837,9 +1863,15 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     if (verify) {
         if (method->digestVerification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
-        if (createdGuard.created && !method->verification)
-            NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
-        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
+        if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) {
+            if (createdGuard.created) {
+                void* const rawKeyContext = keyContext;
+                ctxWrite.WriteAtOrReject(offsetof(LibreSsl3::DigestContext, keyContext), &rawKeyContext,
+                    sizeof(rawKeyContext), std::string(function) + " with an unwritable digest context");
+                createdGuard.created = nullptr;
+            }
+            return 0;
+        }
     } else if (method->signatureContextInitialize) {
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
         SetOperation(keyContext, LibreSsl3PkeyOperationSignContext, function);
@@ -2173,6 +2205,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
     if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
+    if (keyType == LibreSsl3PkeyTls1Prf) return Tls1PrfPkeyMethod_nid_no_patch();
     if (keyType == LibreSsl3PkeyHmac) return &HmacMethod;
     return nullptr;
 }
@@ -2194,12 +2227,10 @@ constexpr std::int32_t PkeyCmac = 894;
 constexpr std::int32_t PkeyDh = 28;
 constexpr std::int32_t PkeyDsa = 116;
 constexpr std::int32_t PkeyEd25519 = 952;
-constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyTls1Prf,
-             PkeyX25519}) {
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyX25519}) {
         if (keyType == supported) return true;
     }
     return false;
@@ -2305,7 +2336,8 @@ int APS5_VABI EVP_PKEY_derive_set_peer_nid_postfix(LibreSsl3PkeyContext* context
             if (guestOwnEc.group && guestPeerEc.group) {
                 const auto guestOwnCurve = CopyIn(&guestOwnEc.group->curve, __func__);
                 const auto guestPeerCurve = CopyIn(&guestPeerEc.group->curve, __func__);
-                if (guestOwnCurve.nid != guestPeerCurve.nid) {
+                const bool named = guestOwnCurve.nid != 0 && guestPeerCurve.nid != 0;
+                if (named ? guestOwnCurve.nid != guestPeerCurve.nid : EC_GROUP_cmp_nid_postfix(guestOwnEc.group, guestPeerEc.group, nullptr) != 0) {
                     QueueEvpError(ReasonDifferentParameters);
                     return -1;
                 }

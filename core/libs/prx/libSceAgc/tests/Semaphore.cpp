@@ -16,6 +16,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -53,6 +54,16 @@ struct AlignedRelease {
 };
 
 std::unique_ptr<std::uint8_t, AlignedRelease> storage;
+int hostWriteCalls = 0;
+
+void CountHostWrite(std::uintptr_t, std::size_t) {
+    ++hostWriteCalls;
+}
+
+void ClobberErrnoHostWrite(std::uintptr_t, std::size_t) {
+    ++hostWriteCalls;
+    errno = 99;
+}
 
 void check(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -67,6 +78,21 @@ void expectFailure(TAction action) {
         return;
     }
     throw std::runtime_error("expected an exception");
+}
+
+template <typename TAction>
+void expectFault(const char* function, TAction action) {
+    constexpr const char* suffix = " called with an input the console module faults on";
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        const char* message = error.what();
+        const std::size_t functionLength = std::strlen(function);
+        check(std::strncmp(message, function, functionLength) == 0
+            && std::strncmp(message + functionLength, suffix, std::strlen(suffix)) == 0, "exception was not a console fault");
+        return;
+    }
+    throw std::runtime_error("expected a console-fault exception");
 }
 
 std::uint8_t* memory() {
@@ -95,7 +121,8 @@ void testUnregistered() {
 
 void testRegistrationRejections() {
     const auto before = snapshot();
-    expectFailure([] { sceAgcSetAmmSemaphoreMemory(nullptr, memoryBytes); });
+    expectFault("sceAgcSetAmmSemaphoreMemory", [] { sceAgcSetAmmSemaphoreMemory(nullptr, memoryBytes); });
+    expectFault("sceAgcSetSemaphoreMemory", [] { sceAgcSetSemaphoreMemory(nullptr, memoryBytes); });
     check(sceAgcSetAmmSemaphoreMemory(memory() + 1, memoryBytes) == InvalidAlignment, "unaligned memory was not rejected");
     check(sceAgcSetAmmSemaphoreMemory(memory() + labelBytes, blockBytes) == InvalidAlignment, "memory aligned only to a label was not rejected");
     check(sceAgcSetAmmSemaphoreMemory(memory(), blockBytes - 1u) == InvalidAlignment, "an unaligned size was not rejected");
@@ -105,10 +132,30 @@ void testRegistrationRejections() {
     check(sceAgcSetSemaphoreMemory(memory() + 1, 0x40000000u + blockBytes) == OutOfRange, "the size limit was not checked before the memory alignment");
     check(sceAgcSetSemaphoreMemory(memory(), blockBytes - 1u) == InvalidAlignment, "the size alignment was not checked first");
     check(sceAgcSetAmmSemaphoreMemory(nullptr, 0) == 0, "an empty registration was rejected");
-    expectFailure([] {
+    expectFault("sceAgcSetAmmSemaphoreMemory", [] {
         const auto top = std::numeric_limits<std::uintptr_t>::max() & ~static_cast<std::uintptr_t>(blockBytes - 1u);
         sceAgcSetAmmSemaphoreMemory(reinterpret_cast<void*>(top), memoryBytes);
     });
+    if (GuestArena::GuestArenaAvailable_nid_postfix()) {
+        constexpr std::size_t kArenaBytes = 0x10000;
+        void* const readOnly = GuestArena::GuestArenaAllocate_nid_postfix(kArenaBytes, kArenaBytes);
+        check(readOnly != nullptr, "allocating read-only registration memory failed");
+        GuestArena::GuestArenaCommit_nid_postfix(readOnly, kArenaBytes, 0x04, kArenaBytes);
+        std::memset(readOnly, 0x5a, kArenaBytes);
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x02);
+        hostWriteCalls = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountHostWrite);
+        errno = 71;
+        expectFailure([&] { sceAgcSetAmmSemaphoreMemory(readOnly, blockBytes); });
+        expectFailure([&] { sceAgcSetSemaphoreMemory(readOnly, blockBytes); });
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        check(hostWriteCalls == 0, "a refused registration invoked host-write preparation");
+        check(static_cast<const std::uint8_t*>(readOnly)[0] == 0x5a, "an unwritable registration changed memory");
+        check(errno == 71, "an unwritable registration mutated errno");
+        GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(readOnly), kArenaBytes, 0x04);
+        GuestArena::GuestArenaReset_nid_postfix(readOnly, kArenaBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(readOnly, kArenaBytes);
+    }
     checkUnchanged(before, "a rejected registration changed memory");
     testUnregistered();
 }
@@ -116,7 +163,13 @@ void testRegistrationRejections() {
 void testRegistration() {
     std::fill(memory(), memory() + memoryBytes, std::uint8_t{0x77});
     const auto before = snapshot();
+    hostWriteCalls = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWrite);
+    errno = 71;
     check(sceAgcSetAmmSemaphoreMemory(memory(), memoryBytes) == 0, "registering the AMM semaphore memory failed");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    check(hostWriteCalls == 1, "registration did not prepare its host write");
+    check(errno == 71, "registration mutated errno");
     check(std::all_of(memory(), memory() + memoryBytes, [](std::uint8_t byte) { return byte == 0; }), "registration did not clear the whole semaphore memory");
     check(std::equal(before.begin(), before.begin() + blockBytes, storage.get()), "registration wrote before the semaphore memory");
     check(std::equal(before.begin() + blockBytes + memoryBytes, before.end(), memory() + memoryBytes), "registration wrote past the semaphore memory");

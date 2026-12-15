@@ -91,12 +91,17 @@ class FeatureTests(unittest.TestCase):
         self.assertEqual(group["name"], "W")
         self.assertEqual(group["done_names"], {"added": [], "removed": ["Gone", "Ready"]})
 
-    def test_shared_source_cycle_is_rejected(self):
-        candidate = [{"name": "A", "shared_sources": "B"}, {"name": "B", "shared_sources": "A"}]
-
-        result = self.compare_library_groups([], candidate)
-        self.assertEqual((result.returncode, result.stdout), (2, ""))
-        self.assertIn("shared-source cycle", result.stderr)
+    def test_shared_source_cycles_are_rejected_in_either_snapshot(self):
+        cycles = ([{"name": "A", "shared_sources": "A"}],
+                  [{"name": "A", "shared_sources": "B"}, {"name": "B", "shared_sources": "A"}])
+        for side in ("baseline", "candidate"):
+            for cycle in cycles:
+                with self.subTest(side=side, cycle=cycle):
+                    result = self.compare_library_groups(cycle if side == "baseline" else [],
+                                                         cycle if side == "candidate" else [])
+                    self.assertEqual((result.returncode, result.stdout), (2, ""))
+                    self.assertIn("base.json" if side == "baseline" else "head.json", result.stderr)
+                    self.assertIn("shared-source cycle", result.stderr)
 
     def test_percentage_point_change_is_rounded_like_the_snapshot_percentages(self):
         base, head = self.root / "base.json", self.root / "head.json"

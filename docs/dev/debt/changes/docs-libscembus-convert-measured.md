@@ -1,0 +1,5 @@
+# libSceMbus
+
+## change [sceMbusConvertToLocalDeviceId, sceMbusConvertToMbusDeviceId and sceMbusConvertToLocalDeviceId2]
+
+- [sceMbusConvertToLocalDeviceId, sceMbusConvertToMbusDeviceId and sceMbusConvertToLocalDeviceId2](../../../core/libs/prx/libSceMbus/PendingExports.cpp): The third throws on a class mismatch requiring the Mbus service. The first returns `0x809B0080` for an unwritable class output. Both are unmeasured, as are title processes and a failed zero write for unsupported classes. All three report a guest fault on failed ID writes, including that zero write. Firmware 13.42 disassembly and CPU emulation show a 48-bit local ID below a 16-bit class. The first keeps the low 32 bits, the second converts 0x10/0x20 or returns `0x809B0008`, the third keeps the low 48 bits on a match. One [11.60 payload run](https://github.com/boykopovar/AnyPS5/pull/32858#issuecomment-8088139426) agreed for 0x10/0x20/0x30 (first), accepted 0x10/0x20 and rejected 0x30/0/0x1001 (second), matching 0x10/0x20 (third). Only class 0x10 was tested for null outputs (success) and unmapped ID outputs at 0x10 (signal 11).

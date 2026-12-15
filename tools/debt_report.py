@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_entries, debt_labels
-from debt_fold import FoldError, debt_file, fold, parse
+from check_conventions import DEBT, DEBT_CHANGES, DEBT_DIR, DEBT_LABELS, DEBT_TARGET, debt_labels
+from debt_fold import FoldError, debt_file, fold, parse, units
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp"}
@@ -20,6 +20,7 @@ LINK = re.compile(r"\[([^\]]+)\]\((?:\.\./)+core/[^)#\s]+")
 TICKED = re.compile(r"`([a-z_][A-Za-z0-9_]*)`")
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SEPARATOR = re.compile(r",\s*|\s+and\s+|\s+or\s+")
+TABLE_DELIMITER = re.compile(r"\|(?:[ \t]*:?-+:?[ \t]*\|)+")
 HELPER_SUFFIX = re.compile(r"_nid_(?:postfix|no_patch(?:_cut)?)$")
 _HELPER_SUFFIXES = ("_nid_postfix", "_nid_no_patch_cut", "_nid_no_patch")
 _HELPER_SUFFIX_BYTES = (b"_nid_postfix", b"_nid_no_patch_cut", b"_nid_no_patch")
@@ -102,7 +103,8 @@ def entries(root, libraries=None):
     try:
         folded, _ = fold(root, write=False)
     except FoldError as error:
-        raise ValueError(str(error)) from error
+        message = re.sub(r"(?m)^(docs/dev/[^\s:]+\.md):", lambda match: f"{root / match.group(1)}:", str(error))
+        raise ValueError(message) from error
     except UnicodeError as error:
         path = _undecodable(root)
         if path is None:
@@ -116,15 +118,20 @@ def entries(root, libraries=None):
         except UnicodeError as error:
             raise ValueError(f"{path}: {error}") from error
         rel = path.relative_to(root).as_posix()
-        headings = [(number, line[4:].strip()) for number, line in enumerate(text.split("\n"), 1) if line.startswith("### ")]
-        heading_index = 0
-        heading_count = len(headings)
+        items = units(text)
         section = None
-        for number, entry in debt_entries(text).items():
-            while heading_index < heading_count and headings[heading_index][0] < number:
-                section = headings[heading_index][1]
-                heading_index += 1
-            found.append(Entry(rel, number, section, entry))
+        export_table = False
+        for number, line in enumerate(text.split("\n"), 1):
+            if line.startswith("### "):
+                section = line[4:].strip()
+            if line.startswith("| Name | NID |"):
+                export_table = True
+            elif not line.startswith("| "):
+                export_table = False
+            elif export_table and TABLE_DELIMITER.fullmatch(line):
+                continue
+            if number in items and (export_table or line.startswith("- ")):
+                found.append(Entry(rel, number, section, items[number]))
     return found
 
 
@@ -138,6 +145,9 @@ def subjects(text):
 
 
 def entry_names(text):
+    if text.startswith("| "):
+        name = text.split("|", 2)[1].strip().strip("`")
+        return [name] if name != "Unknown" and WORD.fullmatch(name) else []
     found = subjects(text)
     if "`" in text:
         found += TICKED.findall(text)

@@ -341,7 +341,8 @@ void same(const Machine& actual, const Machine& expected, const std::string& wha
         require(actual.Ymm[reg] == expected.Ymm[reg], what + ": ymm" + std::to_string(reg) + " is wrong");
     for (std::uint8_t reg = 0; reg < 16; ++reg)
         require(actual.Gpr[reg] == expected.Gpr[reg], what + ": general-purpose register " + std::to_string(reg) + " is wrong");
-    require((actual.Flags & VectorExecution::kStatusFlags) == (expected.Flags & VectorExecution::kStatusFlags), what + ": RFLAGS changed");
+    if (!LoweringExecution::HostTranslatedByRosetta())
+        require((actual.Flags & VectorExecution::kStatusFlags) == (expected.Flags & VectorExecution::kStatusFlags), what + ": RFLAGS changed");
     require(actual.Mxcsr == expected.Mxcsr, what + ": MXCSR is " + std::to_string(actual.Mxcsr) + ", wanted " + std::to_string(expected.Mxcsr));
     for (const auto slot : actual.RedZone) require(slot == LoweringExecution::kSentinel, what + ": the red zone was overwritten");
     require(actual.Memory == expected.Memory, what + ": the memory operand changed");
@@ -585,6 +586,8 @@ void alternatingSigns() {
 }
 
 void execution() {
+    if (LoweringExecution::HostTranslatedByRosetta())
+        std::cout << "skipped: single-precision FMA RFLAGS preservation check, the host is translated by Rosetta 2\n";
     alternatingSigns();
     allForms();
     registers();

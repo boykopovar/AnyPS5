@@ -51,7 +51,7 @@ std::uint32_t DescriptorElementPointer(SpirvEmitterState& state, std::uint32_t r
     }
     const auto pointer = state.module.AllocateId();
     const bool heap = kind == DescriptorBindingKind::Samplers || ImageBindingResourceClass(kind) != ImageResourceClass::None;
-    const auto index = heap && !state.registrationModules ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(kind), arrayIndex), arrayIndex) : ConstantU32(state, arrayIndex);
+    const auto index = heap && !state.runtimeImageHeaps ? state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::DescriptorIndex(static_cast<std::uint32_t>(kind), arrayIndex), arrayIndex) : ConstantU32(state, arrayIndex);
     state.module.AddFunction(spv::OpAccessChain, resultPtrType, pointer, variableId, index);
     return pointer;
 }
@@ -70,6 +70,7 @@ std::uint32_t RuntimeMipCount(SpirvEmitterState& state, std::uint32_t resource) 
 }
 
 std::uint32_t CubeFaceLimit(SpirvEmitterState& state, std::uint32_t resource) {
+    if (state.program.Info().images.at(resource).table != NoTable) return ConstantU32(state, 0u);
     if (!state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::CubeFaceLimitBase + resource, 0u);
     const auto descriptorDword = offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t);
     const auto typeWord = RuntimeImageDword(state, resource, descriptorDword + 3u);

@@ -382,6 +382,9 @@ void TestNullArguments() {
     LibreSslCtx context{};
     Require(context.certStore == nullptr);
     Require(SSL_CTX_set_default_verify_paths_nid_postfix(&context) == 0);
+    Require(Throws([] {
+        SSL_CTX_set_default_verify_paths_nid_postfix(reinterpret_cast<LibreSslCtx*>(std::uintptr_t{1}));
+    }));
 }
 
 LibreSslCtx* NewContext(LibreSslX509Store*& store) {

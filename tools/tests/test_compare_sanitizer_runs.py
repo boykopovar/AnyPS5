@@ -60,6 +60,23 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result["recovered"][0]["report"], "old report")
         self.assertEqual((result["format"], result["baseline"], result["current"]), (1, "ASan", "UBSan"))
 
+    def test_closed_reader_preserves_comparison_status(self):
+        import os
+
+        baseline = self.write(report(entry("draw")), "baseline.json")
+        for outcome, expected in (("passed", 0), ("failed", 1)):
+            current = self.write(report(entry("draw", outcome)))
+            for flags in ([], ["--json"]):
+                with self.subTest(outcome=outcome, flags=flags):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, "wb") as pipe:
+                        run = subprocess.run([sys.executable, comparison.__file__, baseline, current, *flags],
+                                             stdout=pipe, stderr=subprocess.PIPE, timeout=10)
+                    self.assertEqual(run.returncode, expected, run.stderr)
+                    self.assertEqual(run.stderr, b"")
+
+
     def test_exit_one_for_a_new_unexpected_failure(self):
         result = self.cli(self.write(report(entry("x")), "before.json"),
                           self.write(report(entry("x", "failed", report="SUMMARY: AddressSanitizer: overflow"))), "--json")
@@ -232,6 +249,20 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(data["new_unexpected"][1]["known_reason"], "tracked issue")
         self.assertEqual([item["name"] for item in data["recovered"]], ["fixed"])
         self.assertIn("heap-buffer-overflow", data["recovered"][0]["report"])
+
+        baseline, current = paths
+        for before, status in ((baseline, 1), (current, 0)):
+            with self.subTest(before=before):
+                result = self.cli(before, current)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn("| tracked | failed | failed | Not run |", result.stdout)
+        known_run = self.cli(baseline, baseline)
+        self.assertEqual(known_run.returncode, 0, known_run.stderr)
+        self.assertIn("| tracked | failed | failed | tracked issue |", known_run.stdout)
+
+        data["new_unexpected"][1]["report"] = "SUMMARY: AddressSanitizer: overflow"
+        self.assertIn("| tracked | failed | failed | Not run: SUMMARY: AddressSanitizer: overflow |",
+                      comparison.markdown(data))
 
 
 if __name__ == "__main__":

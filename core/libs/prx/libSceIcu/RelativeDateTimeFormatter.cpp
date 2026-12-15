@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
+#include "prx/libSceIcu/NumberFormat.hpp"
 #include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
 #include "prx/libSceIcu/Status.hpp"
@@ -93,11 +94,11 @@ bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char
     const auto base = reinterpret_cast<std::uintptr_t>(locale);
     std::size_t offset = 0;
     while (offset < MaxLocaleBytes) {
-        if (offset > ~std::uintptr_t{0} - base) NotImplemented_nid_no_patch(caller);
+        if (offset > ~std::uintptr_t{0} - base) GuestFault_nid_no_patch(caller);
         const std::uintptr_t address = base + offset;
         const std::size_t toPageEnd = PageBytes - (address % PageBytes);
         const std::size_t count = std::min(toPageEnd, MaxLocaleBytes - offset);
-        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) NotImplemented_nid_no_patch(caller);
+        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) GuestFault_nid_no_patch(caller);
         if (std::memchr(out + offset, 0, count) != nullptr) return true;
         offset += count;
     }
@@ -237,7 +238,6 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
                                                                    std::int32_t* status) {
     const auto incoming = ReadStatus(status, __func__);
     if (incoming > 0) return nullptr;
-    if (formatter != nullptr) NotImplemented_nid_no_patch(__func__);
 
     char hostLocale[MaxLocaleBytes]{};
     if (!ReadGuestLocale(locale, hostLocale, __func__)) {
@@ -245,7 +245,18 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
         return nullptr;
     }
     std::int32_t outgoing = incoming;
-    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, nullptr, width, context, &outgoing);
+    void* rawOpened = nullptr;
+    const auto openWith = [&](void* numberFormat) {
+        const bool adopts = numberFormat != nullptr &&
+            Icu::RelativeDateTimeFormatterBackend::AdoptsNumberFormat(hostLocale, width, context);
+        rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, numberFormat, width, context, &outgoing);
+        return adopts;
+    };
+    if (formatter == nullptr) {
+        openWith(nullptr);
+    } else if (!Icu::AdoptNumberFormat(formatter, openWith)) {
+        GuestFault_nid_no_patch(__func__);
+    }
     auto slot = rawOpened ? std::make_shared<FormatterSlot>(rawOpened) : nullptr;
     return PublishFormatter(slot, status, incoming, outgoing, __func__);
 }
