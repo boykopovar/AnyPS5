@@ -662,6 +662,8 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
         return;
     }
     const auto now = std::chrono::steady_clock::now();
+    const auto pending = Graphics::Recorder::PendingLabelSince();
+    const auto age = pending.has_value() ? now - *pending : std::chrono::steady_clock::duration::zero();
     const bool due = pendingLabelDue(now, labelIdleDeadline()) && (pendingLabelDue(now, labelFlushBusyDeadline()) || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
     if (!due && !capped) return;
