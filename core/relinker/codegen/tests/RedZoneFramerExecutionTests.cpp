@@ -659,6 +659,13 @@ std::vector<Leaf> switchLeaves() {
             0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
             0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
         }, 7), kB + (kC & 0xffffffffu)},
+        {"switch taking its other case, selected by an even rbx", withScratch({
+            0x48, 0x89, 0x74, 0x24, 0xe0, 0x48, 0xbf, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x89, 0xd8, 0x83, 0xe0, 0x01, 0x83, 0xf8, 0x01, 0x77, 0x16,
+            0x48, 0x8d, 0x0d, 0x1a, 0x00, 0x00, 0x00, 0x48, 0x63, 0x04, 0x81, 0x48, 0x01, 0xc8, 0xff, 0xe0,
+            0x89, 0x37, 0xeb, 0x02, 0x89, 0x17,
+            0x48, 0x8b, 0x44, 0x24, 0xe0, 0x8b, 0x0f, 0x48, 0x01, 0xc8, 0xc3,
+        }, 7), kB + (kB & 0xffffffffu)},
     };
 }
 
@@ -760,7 +767,7 @@ int main() {
         const auto shrinkWrapped = runGuardedLeaves(shrinkWrappedLeaves());
         require(shrinkWrapped.GuardStubs == 1, "the shrink-wrapped leaf was guarded with " + std::to_string(shrinkWrapped.GuardStubs) + " stubs, not 1");
         const auto switches = runGuardedLeaves(switchLeaves(), {0xef, 0xff, 0xff, 0xff, 0xf3, 0xff, 0xff, 0xff});
-        require(switches.ResolvedJumpTables == 1 && switches.IslandStubs == 2, "the switch was guarded after reading " + std::to_string(switches.ResolvedJumpTables) + " jump tables with " + std::to_string(switches.IslandStubs) + " stores reached through padding, not 1 and 2");
+        require(switches.ResolvedJumpTables == 2 && switches.IslandStubs == 4, "the switches were guarded after reading " + std::to_string(switches.ResolvedJumpTables) + " jump tables with " + std::to_string(switches.IslandStubs) + " stores reached through padding, not 2 and 4");
         std::cout << "red-zone framer execution tests passed\n";
         return 0;
     } catch (const SteppingDegraded& error) {

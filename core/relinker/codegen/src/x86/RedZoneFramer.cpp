@@ -1884,7 +1884,7 @@ bool StubKeepsRedZone(const TrampolineSite& site) {
         }
         if (const auto target = internalRipTarget(site, insn); target && *target > site.Body.size()) return false;
         const auto use = memoryUse(code, insn);
-        return !use.RegisterRsp && (!use.RspBased || (!use.Address && depth < 0 && use.RspDisp >= 0 && use.RspDisp + kWidestOperandBytes <= -depth));
+        return !use.RegisterRsp && (!use.RspBased || (!use.Address && !use.Indexed && depth < 0 && use.RspDisp >= 0 && use.RspDisp + kWidestOperandBytes <= -depth));
     });
     return decoded && depth == 0;
 }
