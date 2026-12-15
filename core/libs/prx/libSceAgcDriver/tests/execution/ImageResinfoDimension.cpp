@@ -169,6 +169,13 @@ int main() {
             CheckMsaaArray(*device, 1u, 3u, log2Fragments);
             CheckMsaaArray(*device, 0u, 3u, log2Fragments);
         }
+        auto nullArray = Descriptor(Type2DMsaaArray, 4u, 2u);
+        nullArray[0] = 0u;
+        nullArray[1] &= ~0xffu;
+        for (const auto& descriptor : {std::array<std::uint32_t, 8>{}, nullArray}) {
+            const auto actual = Query(*device, Query2DMsaaArray, descriptor);
+            Require(actual == std::array<std::uint32_t, 4>{}, "image_get_resinfo: null MSAA array returned " + Text(actual) + Words(descriptor));
+        }
         Texels[0] = 1u;
         CheckMsaaArray(*device, 0u, 3u, 2u);
         CheckMsaaArray(*device, 1u, 2u, 2u, Format32UInt, 13u, 7u);
