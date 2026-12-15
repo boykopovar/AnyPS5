@@ -796,7 +796,7 @@ SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor) {
     SurfaceGeometry geometry;
     if (descriptor.samples != 1u && descriptor.tileMode != TextureTileMode::kLinear) {
         Require(descriptor.samples == 2u || descriptor.samples == 4u || descriptor.samples == 8u, "multisampled surface fragment count is not implemented");
-        Require((descriptor.dimension == TextureDimension::k2DMsaa && descriptor.baseArray == 0u && descriptor.depthOrLastArray == 0u) || descriptor.dimension == TextureDimension::k2DMsaaArray, "multisampled surface dimension or array range is not implemented");
+        Require(descriptor.dimension == TextureDimension::k2DMsaa && descriptor.baseArray == 0u && descriptor.depthOrLastArray == 0u, "multisampled surface dimension or array range is not implemented");
         Require(descriptor.mipCount == 1u && descriptor.allocatedMipCount == 1u && descriptor.baseLevel == 0u && descriptor.lastLevel == 0u, "multisampled surface mip levels are not implemented");
         Require(descriptor.width != 0u && descriptor.width <= 16384u && descriptor.height != 0u && descriptor.height <= 16384u, "invalid multisampled surface extent");
         Require(!IsBlockCompressed(descriptor.format), "multisampled block-compressed surface is not implemented");
@@ -824,7 +824,7 @@ SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor) {
         geometry.layerBytes = thick.slabBytes;
         return geometry;
     }
-    if ((descriptor.dimension == TextureDimension::k2DMsaa || descriptor.dimension == TextureDimension::k2DMsaaArray) && descriptor.tileMode != TextureTileMode::kLinear) {
+    if (descriptor.dimension == TextureDimension::k2DMsaa && descriptor.tileMode != TextureTileMode::kLinear) {
         Require(descriptor.samples > 1u && std::has_single_bit(descriptor.samples), "multisampled texture has an invalid sample count");
         const auto bytesPerElement = BytesPerElement(descriptor.format);
         Require(std::has_single_bit(bytesPerElement), "multisampled texture format has an unsupported element size");
@@ -838,15 +838,13 @@ SurfaceGeometry DescribeSurface(const GuestTextureResource& descriptor) {
         const auto align = [](std::uint32_t extent, std::uint32_t blockDimension) {
             return (static_cast<std::uint64_t>(extent) + blockDimension - 1u) / blockDimension * blockDimension;
         };
-        const auto sliceBytes = align(descriptor.width, blockWidth) * align(descriptor.height, blockHeight) * bytesPerElement * descriptor.samples;
-        const auto layers = descriptor.dimension == TextureDimension::k2DMsaaArray ? descriptor.depthOrLastArray - descriptor.baseArray + 1u : 1u;
-        geometry.guestBytes = sliceBytes * layers;
-        geometry.layerBytes = sliceBytes;
-        geometry.layers = layers;
-        geometry.imageLayers = layers;
+        geometry.guestBytes = align(descriptor.width, blockWidth) * align(descriptor.height, blockHeight) * bytesPerElement * descriptor.samples;
+        geometry.layerBytes = geometry.guestBytes;
+        geometry.layers = 1;
+        geometry.imageLayers = 1;
         geometry.imageDepth = 1;
         geometry.sliceLinearBytes = static_cast<std::uint64_t>(descriptor.width) * descriptor.height * descriptor.samples * bytesPerElement;
-        geometry.mips.push_back({0u, sliceBytes, 0u, geometry.sliceLinearBytes, descriptor.width, descriptor.height, static_cast<std::uint32_t>(align(descriptor.width, blockWidth) / blockWidth), descriptor.width * descriptor.samples * bytesPerElement, false, 0u, 0u});
+        geometry.mips.push_back({0u, geometry.guestBytes, 0u, geometry.sliceLinearBytes, descriptor.width, descriptor.height, static_cast<std::uint32_t>(align(descriptor.width, blockWidth) / blockWidth), descriptor.width * descriptor.samples * bytesPerElement, false, 0u, 0u});
         return geometry;
     }
     geometry.mips = ComputeMipLayout(descriptor.tileMode, descriptor.format, descriptor.width, descriptor.height, descriptor.mipCount, descriptor.linearPitch);

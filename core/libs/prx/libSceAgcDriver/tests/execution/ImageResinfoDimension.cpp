@@ -12,7 +12,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace {
@@ -22,6 +21,7 @@ using ShaderRecompiler::ShaderStage;
 
 constexpr std::uint32_t Threads = 32;
 constexpr std::uint32_t Size = 8;
+constexpr std::uint32_t Format32UInt = 20;
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type3D = 10;
@@ -53,29 +53,15 @@ std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t by
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu), bytes, 0x31016facu};
 }
 
-std::array<std::uint32_t, 8> Descriptor(std::uint32_t type, std::uint32_t depth, std::uint32_t lastLevel = 0u) {
+std::array<std::uint32_t, 8> Descriptor(std::uint32_t type, std::uint32_t depth, std::uint32_t lastLevel = 0u, std::uint32_t format = Format32Float, std::uint32_t width = Size, std::uint32_t height = Size) {
     const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
     return {
         static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Size - 1u) & 3u) << 30u),
-        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
-        0xfacu | (lastLevel << 16u) | ((type == Type2DMsaa ? 9u : 0u) << 20u) | (type << 28u),
+        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (format << 20u) | (((width - 1u) & 3u) << 30u),
+        ((width - 1u) >> 2u) | ((height - 1u) << 14u),
+        0xfacu | (lastLevel << 16u) | ((type == Type2DMsaa || type == Type2DMsaaArray ? 9u : 0u) << 20u) | (type << 28u),
         depth - 1u,
         lastLevel << 4u,
-        0u,
-        0u,
-    };
-}
-
-std::array<std::uint32_t, 8> MsaaArrayDescriptor(std::uint32_t lastSlice, std::uint32_t baseArray, std::uint32_t log2Fragments) {
-    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Texels.data()));
-    return {
-        static_cast<std::uint32_t>(address >> 8u),
-        static_cast<std::uint32_t>((address >> 40u) & 0xffu) | (Format32Float << 20u) | (((Size - 1u) & 3u) << 30u),
-        ((Size - 1u) >> 2u) | ((Size - 1u) << 14u),
-        0xfacu | (log2Fragments << 16u) | (9u << 20u) | (Type2DMsaaArray << 28u),
-        lastSlice | (baseArray << 16u),
-        log2Fragments << 4u,
         0u,
         0u,
     };
@@ -146,15 +132,12 @@ void CheckMsaa(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> n
     }
 }
 
-void CheckMsaaArray(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> native, const std::array<std::uint32_t, 8>& texture, const std::string& what, std::uint32_t slices) {
-    try {
-        const auto actual = Query(device, native, texture);
-        const std::array<std::uint32_t, 4> expected{Size, Size, slices, 1u};
-        Require(actual == expected, std::string("image_get_resinfo: the ") + what + " query returned " + Text(actual) + ", RDNA 2 returns " + Text(expected) + Words(texture));
-    } catch (const std::runtime_error& error) {
-        if (std::string_view(error.what()) != "AGC graphics: the device cannot render color with the target's sample count") throw;
-        std::printf("%s resinfo skipped, the device lacks %s-sample color attachments\n", what.c_str(), what.substr(0u, what.find('-')).c_str());
-    }
+void CheckMsaaArray(AgcDriver::VulkanDevice& device, std::uint32_t base, std::uint32_t last, std::uint32_t log2Fragments, std::uint32_t format = Format32Float, std::uint32_t width = Size, std::uint32_t height = Size) {
+    auto texture = Descriptor(Type2DMsaaArray, last + 1u, log2Fragments, format, width, height);
+    texture[4] |= base << 16u;
+    const auto actual = Query(device, Query2DMsaaArray, texture);
+    const std::array<std::uint32_t, 4> expected{width, height, last - base + 1u, 1u};
+    Require(actual == expected, "image_get_resinfo: MSAA array returned " + Text(actual) + ", expected " + Text(expected) + Words(texture));
 }
 
 }
@@ -177,47 +160,18 @@ int main() {
             CheckMsaa(*device, Query2D, msaa, fragments + " under DIM 2D");
             AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
         }
-        const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> widenFromNarrow{{{0u, 0u}, {0u, 3u}}};
-        for (const auto& [baseArray, lastSlice] : widenFromNarrow) {
-            const auto slices = lastSlice - baseArray + 1u;
-            const auto msaaArray = MsaaArrayDescriptor(lastSlice, baseArray, 2u);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, "4-fragment 2D MSAA array slices " + std::to_string(baseArray) + ".." + std::to_string(lastSlice), slices);
-        }
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
-        const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> offsetThenWiden{{{1u, 3u}, {0u, 3u}}};
-        for (const auto& [baseArray, lastSlice] : offsetThenWiden) {
-            const auto slices = lastSlice - baseArray + 1u;
-            const auto msaaArray = MsaaArrayDescriptor(lastSlice, baseArray, 2u);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, "4-fragment 2D MSAA array slices " + std::to_string(baseArray) + ".." + std::to_string(lastSlice), slices);
-        }
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
-        const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> highThenLow{{{3u, 3u}, {0u, 0u}}};
-        for (const auto& [baseArray, lastSlice] : highThenLow) {
-            const auto slices = lastSlice - baseArray + 1u;
-            const auto msaaArray = MsaaArrayDescriptor(lastSlice, baseArray, 2u);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, "4-fragment 2D MSAA array slices " + std::to_string(baseArray) + ".." + std::to_string(lastSlice), slices);
-        }
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
-        const std::array<std::pair<std::uint32_t, std::uint32_t>, 3> narrowWidenNarrow{{{0u, 3u}, {1u, 3u}, {0u, 3u}}};
-        for (const auto& [baseArray, lastSlice] : narrowWidenNarrow) {
-            const auto slices = lastSlice - baseArray + 1u;
-            const auto msaaArray = MsaaArrayDescriptor(lastSlice, baseArray, 2u);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, "4-fragment 2D MSAA array slices " + std::to_string(baseArray) + ".." + std::to_string(lastSlice), slices);
-        }
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
-        const std::array<std::pair<std::uint32_t, std::uint32_t>, 2> containedWindow{{{0u, 3u}, {1u, 2u}}};
-        for (const auto& [baseArray, lastSlice] : containedWindow) {
-            const auto slices = lastSlice - baseArray + 1u;
-            const auto msaaArray = MsaaArrayDescriptor(lastSlice, baseArray, 2u);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, "4-fragment 2D MSAA array slices " + std::to_string(baseArray) + ".." + std::to_string(lastSlice), slices);
-        }
-        AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
         for (std::uint32_t log2Fragments = 1; log2Fragments <= 3; ++log2Fragments) {
-            const auto fragments = std::to_string(1u << log2Fragments) + "-fragment 2D MSAA array";
-            const auto msaaArray = MsaaArrayDescriptor(3u, 0u, log2Fragments);
-            CheckMsaaArray(*device, Query2DMsaaArray, msaaArray, fragments, 4u);
-            AgcDriver::Graphics::RetireResidentImagesOver_nid_no_patch(reinterpret_cast<std::uintptr_t>(Texels.data()), Texels.size());
+            CheckMsaaArray(*device, 0u, 0u, log2Fragments);
+            CheckMsaaArray(*device, 0u, 3u, log2Fragments);
+            CheckMsaaArray(*device, 1u, 2u, log2Fragments, Format32UInt);
+            CheckMsaaArray(*device, 3u, 3u, log2Fragments);
+            CheckMsaaArray(*device, 0u, 0u, log2Fragments);
+            CheckMsaaArray(*device, 1u, 3u, log2Fragments);
+            CheckMsaaArray(*device, 0u, 3u, log2Fragments);
         }
+        Texels[0] = 1u;
+        CheckMsaaArray(*device, 0u, 3u, 2u);
+        CheckMsaaArray(*device, 1u, 2u, 2u, Format32UInt, 13u, 7u);
         std::puts("image resinfo dimension tests passed");
         return 0;
     } catch (const std::exception& error) {

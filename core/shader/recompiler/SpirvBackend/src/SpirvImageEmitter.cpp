@@ -558,6 +558,27 @@ std::uint32_t DecodeSrgbTexel(SpirvEmitterState& state, std::uint32_t color) {
 
 std::uint32_t QueryDimensions(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
+    if (ResourceMaterializer::DescriptorOnlyMsaaArray(access.image)) {
+        const auto resource = access.mem.resource;
+        const auto u32 = TypeU32(state);
+        const auto word = [&](std::uint32_t index, std::uint32_t slot) {
+            if (state.registrationModules) return RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + index);
+            return state.module.SpecializationConstant(u32, PipelineSpecialization::MsaaArrayQueryBase + 3u * resource + slot, 0u);
+        };
+        const auto extract = [&](std::uint32_t value, std::uint32_t offset, std::uint32_t bits) {
+            return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, bits));
+        };
+        const auto one = ConstantU32(state, 1u);
+        const auto extent = word(2u, 1u);
+        const auto slices = word(4u, 2u);
+        const auto high = Binary(state, spv::OpShiftLeftLogical, u32, extract(extent, 0u, 12u), ConstantU32(state, 2u));
+        const auto width = Binary(state, spv::OpBitwiseOr, u32, high, extract(word(1u, 0u), 30u, 2u));
+        const auto height = extract(extent, 14u, 14u);
+        const auto layers = Binary(state, spv::OpISub, u32, extract(slices, 0u, 13u), extract(slices, 16u, 13u));
+        const auto size = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), size, Binary(state, spv::OpIAdd, u32, width, one), Binary(state, spv::OpIAdd, u32, height, one), Binary(state, spv::OpIAdd, u32, layers, one), one);
+        return size;
+    }
     const auto dimension = access.image.dimension;
     const auto& info = RdnaImageDimensionInfoFor(dimension);
     const auto image = LoadSampledImageDescriptor(state, access.mem.resource);
