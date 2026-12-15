@@ -16,6 +16,10 @@ extern "C" [[noreturn]] void NotImplemented_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define NotImplemented_nid_no_patch(name) NotImplementedAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch();
+class GuestFaultError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
@@ -58,6 +62,7 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 extern "C" void GuestFaultCopyReinstall_nid_no_patch();
 extern "C" bool GuestCopyInUnsynced_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path);
+extern "C" std::filesystem::path ResolvePreferredModulePath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module = false);
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path);
 extern "C" std::filesystem::path RelinkedModulePath_nid_no_patch(const std::filesystem::path& path);
@@ -85,6 +90,10 @@ extern "C" void KeepStandardHandle_nid_no_patch(int descriptor, void* handle);
 struct KernelTimespec;
 using ClockGetresFn_nid_no_patch = int (APS5_VABI*)(std::int32_t, KernelTimespec*);
 extern "C" void RegisterClockGetres_nid_no_patch(ClockGetresFn_nid_no_patch fn);
+
+struct GuestUuid;
+using UuidgenFn_nid_no_patch = int (APS5_VABI*)(GuestUuid*, int);
+extern "C" void RegisterUuidgen_nid_no_patch(UuidgenFn_nid_no_patch fn);
 
 using PthreadCreateFn_nid_no_patch = int (APS5_VABI*)(void**, const void*, void* (APS5_VABI*)(void*), void*, const char*);
 using PthreadJoinFn_nid_no_patch = int (APS5_VABI*)(void*, void**);

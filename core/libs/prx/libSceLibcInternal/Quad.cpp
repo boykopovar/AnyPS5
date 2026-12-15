@@ -1,6 +1,5 @@
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/MathInternals.hpp"
-#include "prx/libc/include/General.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -179,16 +178,17 @@ unsigned int ReduceRadians(T* px) {
 template <typename T>
 unsigned int Quad(T* px, int retcode, const char* function) {
     if (px == nullptr) throw std::invalid_argument(std::string(function) + ": null argument pointer");
-    if (!std::isfinite(*px)) NotImplemented_nid_no_patch((std::string(function) + ": a NaN or infinite argument").c_str());
+    if (!std::isfinite(*px)) {
+        *px -= *px;
+        return (retcode & 1) != 0 ? static_cast<unsigned int>(std::numeric_limits<int>::min()) : 0u;
+    }
     return (retcode & 1) != 0 ? ReduceQuadrantUnits(px) : ReduceRadians(px);
 }
 
 template <typename T>
 unsigned int Quadph(T* px, T phase, const char* function) {
     using C = QuadConstants<T>;
-    if (px == nullptr) throw std::invalid_argument(std::string(function) + ": null argument pointer");
-    if (!std::isfinite(*px) || !std::isfinite(phase)) NotImplemented_nid_no_patch((std::string(function) + ": a NaN or infinite argument or phase").c_str());
-    unsigned int quadrant = ReduceRadians(px);
+    unsigned int quadrant = Quad(px, 0, function);
     T whole = DropFraction(phase, 1);
     phase -= whole;
     const T limit = static_cast<T>(std::numeric_limits<std::int64_t>::max() / 2);

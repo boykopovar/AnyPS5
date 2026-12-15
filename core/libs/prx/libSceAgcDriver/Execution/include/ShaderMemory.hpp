@@ -78,7 +78,7 @@ public:
     // included, the initial regions excluded: one stage's own reads on the draw path's shared
     // ShaderMemory (Regions() stays the union). The spans point into the pages, as Regions()'s do.
     [[nodiscard]] std::vector<ShaderRecompiler::MemoryRegion> TakeRecentRegions();
-    [[nodiscard]] bool ReadWords(std::uint64_t address, std::span<std::uint32_t> values) { return readWords(this, address, values.data(), values.size()); }
+    [[nodiscard]] bool ReadWords(std::uint64_t address, std::span<std::uint32_t> values);
     // The driver's source handle memo outcomes, for the [capture] line (APS5_PROFILE_DRAW).
     static void CountHandleMemo(bool hit);
     struct SupplyCounts {
@@ -87,6 +87,7 @@ public:
     static SupplyCounts Supplies();
     [[nodiscard]] std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> SuppliedBlocks() const;
     [[nodiscard]] std::size_t Bytes() const;
+    [[nodiscard]] bool ServedKnownValues() const { return servedKnown; }
     struct VouchCounts {
         std::uint64_t calls, blocks, refused, words;
     };
@@ -179,6 +180,7 @@ private:
     PendingWriteObserver observe = nullptr;
     HookWaitCounter hookWaits = nullptr;
     PendingWriteQuery pendingSpan = nullptr;
+    bool queuedWritesRecorded = false;
     bool spanQuery = false;
     const bool traceTableRepeats;
     std::size_t descriptorSpanBytes = 0;
@@ -186,6 +188,7 @@ private:
     std::uint32_t forceSync = 0;
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
+    bool servedKnown = false;
 };
 
 // The positions, among a dispatch-cache variant's stored words, of the pure flat-SRT leaves a
