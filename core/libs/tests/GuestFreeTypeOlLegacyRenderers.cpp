@@ -579,7 +579,8 @@ static void TestOutlineApiPitch() {
         {"raster5", 16, 16, 16, FT_PIXEL_MODE_GRAY, 0},
         {"raster5", 16, 16, 40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
         {"raster5", 16, 16, -40000, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
-        {"raster5", 16, 16, 32768, FT_PIXEL_MODE_GRAY, 0},
+        {"raster5", 16, 16, 32768, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
+        {"raster5", 16, 16, 32767, FT_PIXEL_MODE_GRAY, 0},
         {"raster5", 16, 16, -32767, FT_PIXEL_MODE_GRAY, 0},
         {"raster5", 16, 16, -32768, FT_PIXEL_MODE_GRAY, FT_Err_Raster_Overflow},
         {"raster5", 16, 16, 4, FT_PIXEL_MODE_GRAY, FT_Err_Invalid_Argument},
@@ -644,6 +645,75 @@ static void TestOutlineApiPitch() {
             std::fprintf(stderr, "pitch case %s %dx%d pitch=%d got=%d want=%d\n", entry.module, entry.width, entry.height, entry.pitch, error, entry.expected);
         REQUIRE(error == entry.expected);
     }
+    std::vector<unsigned char> wideRows[2];
+    const int pitches[2] = {16, 32767};
+    for (int index = 0; index < 2; ++index) {
+        void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+        REQUIRE(module != nullptr);
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+        OutlineData outline{};
+        outline.points[0] = {0, 0};
+        outline.points[1] = {16 * 64, 0};
+        outline.points[2] = {8 * 64 + 32, 16 * 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int point = 0; point < 3; ++point) outline.tags[point] = FT_CURVE_TAG_ON;
+        FT_Outline native{};
+        native.n_points = outline.pointCount;
+        native.n_contours = outline.contourCount;
+        native.points = outline.points;
+        native.tags = outline.tags;
+        native.contours = outline.contours;
+        std::vector<unsigned char> pixels(static_cast<std::size_t>(pitches[index]) * 16, 0);
+        FT_Bitmap bitmap{};
+        bitmap.rows = 16;
+        bitmap.width = 16;
+        bitmap.pitch = pitches[index];
+        bitmap.buffer = pixels.data();
+        bitmap.num_grays = 256;
+        bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+        REQUIRE(FT_Outline_Get_Bitmap(libraries.guest.host, &native, &bitmap) == 0);
+        for (int row = 0; row < 16; ++row)
+            wideRows[index].insert(wideRows[index].end(), pixels.begin() + row * pitches[index], pixels.begin() + row * pitches[index] + 16);
+    }
+    REQUIRE(wideRows[0] == wideRows[1]);
+}
+
+static void TestRaster5DirectFlag() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    void* module = FT_Get_Module_nid_postfix(&libraries.guest, "raster5");
+    REQUIRE(module != nullptr);
+    REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 0, nullptr) == 0);
+    OutlineData outline{};
+    outline.points[0] = {0, 0};
+    outline.points[1] = {16 * 64, 0};
+    outline.points[2] = {0, 2 * 64};
+    outline.pointCount = 3;
+    outline.contours[0] = 2;
+    outline.contourCount = 1;
+    for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+    FT_Outline native{};
+    native.n_points = outline.pointCount;
+    native.n_contours = outline.contourCount;
+    native.points = outline.points;
+    native.tags = outline.tags;
+    native.contours = outline.contours;
+    std::vector<unsigned char> pixels(16 * 20000, 0);
+    FT_Bitmap bitmap{};
+    bitmap.rows = 20000;
+    bitmap.width = 16;
+    bitmap.pitch = 16;
+    bitmap.buffer = pixels.data();
+    bitmap.num_grays = 256;
+    bitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+    FT_Raster_Params params{};
+    params.target = &bitmap;
+    params.source = &native;
+    params.flags = FT_RASTER_FLAG_DIRECT | FT_RASTER_FLAG_AA;
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    REQUIRE(renderer->raster_render(renderer->raster, &params) == FT_Err_Cannot_Render_Glyph);
 }
 
 static void TestRendererSetMode() {
@@ -676,7 +746,8 @@ static void TestGuestSetModePalette() {
     for (const char* name : {"smooth-lcd", "smooth-lcdv", "raster5"}) {
         void* module = FT_Get_Module_nid_postfix(&libraries.guest, name);
         REQUIRE(module != nullptr);
-        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 1, &parameter) == FT_Err_Invalid_Argument);
+        const FT_Error expected = std::strcmp(name, "raster5") == 0 ? FT_Err_Invalid_Argument : 0;
+        REQUIRE(FT_Set_Renderer_nid_postfix(&libraries.guest, module, 1, &parameter) == expected);
     }
     unsigned char palette[5] = {10, 20, 30, 40, 50};
     parameter.data = palette;
@@ -1266,6 +1337,7 @@ int main() {
     TestSpanArithmetic();
     TestOutlineApiLimits();
     TestOutlineApiPitch();
+    TestRaster5DirectFlag();
     TestRendererSetMode();
     TestGuestSetModePalette();
     TestCoordinateLimits();

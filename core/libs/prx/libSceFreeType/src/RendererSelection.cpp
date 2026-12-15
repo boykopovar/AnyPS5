@@ -49,6 +49,7 @@ int APS5_VABI FreeTypeSetRenderer_nid_no_patch(GuestLibrary* library, void* rend
     auto hostRenderer = static_cast<FT_Renderer>(renderer);
     const int validation = FT_Set_Renderer(hostLibrary, hostRenderer, 0, nullptr);
     if (validation != 0) return validation;
+    const bool paletteConsumer = FT_Get_Module(hostLibrary, "raster5") == reinterpret_cast<FT_Module>(hostRenderer);
     std::vector<FT_Parameter> native;
     std::deque<std::array<unsigned char, 5>> palettes;
     if (parameters && count != 0) {
@@ -62,7 +63,7 @@ int APS5_VABI FreeTypeSetRenderer_nid_no_patch(GuestLibrary* library, void* rend
             void* data = parameter.data;
             const std::uint64_t paletteTag = (static_cast<std::uint64_t>('p') << 24) | (static_cast<std::uint64_t>('a') << 16) |
                                              (static_cast<std::uint64_t>('l') << 8) | static_cast<std::uint64_t>('5');
-            if (parameter.tag == paletteTag && data != nullptr) {
+            if (paletteConsumer && parameter.tag == paletteTag && data != nullptr) {
                 palettes.emplace_back();
                 if (!CopyInPreservingErrno(palettes.back().data(), data, palettes.back().size())) return FT_Err_Invalid_Argument;
                 data = palettes.back().data();

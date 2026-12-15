@@ -506,6 +506,9 @@ static FT_Error
   LegacyRaster5GuardedRender( FT_Raster                 raster,
                               const FT_Raster_Params*   params )
   {
+    if ( params && ( params->flags & FT_RASTER_FLAG_DIRECT ) )
+      return legacy_ft_standard_raster.raster_render( raster, params );
+
     if ( params && params->target )
     {
       const FT_Bitmap* target = params->target;
@@ -518,19 +521,20 @@ static FT_Error
       if ( width > 0xFFFF || rows > 0xFFFF )
         return FT_Err_Invalid_Argument;
 
-      const std::uint64_t limit = ( params->flags & FT_RASTER_FLAG_AA ) ? 16384 : 32768;
+      const bool antiAliased = ( params->flags & FT_RASTER_FLAG_AA ) != 0;
+      const std::uint64_t limit = antiAliased ? 16384 : 32768;
 
       if ( width >= limit || rows >= limit )
         return FT_Err_Raster_Overflow;
 
       const std::int64_t pitch = target->pitch;
-      const std::uint64_t row_bytes = ( params->flags & FT_RASTER_FLAG_AA )
-          ? width : ( width + 7 ) / 8;
+      const std::uint64_t row_bytes = antiAliased ? width : ( width + 7 ) / 8;
+      const std::int64_t max_pitch = antiAliased ? 32767 : 32768;
 
       if ( pitch == 0 )
         return FT_Err_Invalid_Argument;
 
-      if ( pitch < -32767 || pitch > 32768 )
+      if ( pitch < -32767 || pitch > max_pitch )
         return FT_Err_Raster_Overflow;
 
       const std::uint64_t magnitude = pitch < 0
