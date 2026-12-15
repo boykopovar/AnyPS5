@@ -8913,6 +8913,7 @@ struct PassShadow {
     std::optional<Context> context;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> reach;
     std::uint64_t reachSerial = 0;
+    bool reachUnknown = false;
     bool counted = false;
     bool trapped = false;
     bool published = false;
@@ -9005,7 +9006,7 @@ void clearPassShadows(VkDevice device) {
 }
 
 bool reachOverlaps(const PassShadow& shadow, std::uint64_t address, std::uint64_t end) {
-    return std::any_of(shadow.reach.begin(), shadow.reach.end(), [&](const auto& range) { return range.first < end && address < range.second; });
+    return shadow.reachUnknown || std::any_of(shadow.reach.begin(), shadow.reach.end(), [&](const auto& range) { return range.first < end && address < range.second; });
 }
 
 bool joinExempt(const PassShadow& shadow) {
@@ -9014,11 +9015,13 @@ bool joinExempt(const PassShadow& shadow) {
 }
 
 void assignReach(PassShadow& shadow, const GuestTopology& topology) {
+    shadow.reachSerial = topology.serial;
+    shadow.reachUnknown = topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused;
+    if (shadow.reachUnknown && !shadow.reach.empty()) return;
     shadow.reach.assign(1, {shadow.begin, shadow.end});
     for (const auto& view : topology.views) {
         if (view != std::pair{shadow.begin, shadow.end}) shadow.reach.push_back(view);
     }
-    shadow.reachSerial = topology.serial;
 }
 
 void refreshResidentReach() {
@@ -9144,7 +9147,7 @@ std::vector<ShadowBdaOverlay> residentBdaOverlays(const Context& context, std::u
         if (!GuestMemory::UnchangedSince(shadow->begin, bytes, shadow->generation)) continue;
         {
             std::lock_guard lock(Passes().mutex);
-            if (!shadow->counted || !shadow->published || shadow->reach.size() != 1 || shadow->reach.front() != std::pair{shadow->begin, shadow->end}) continue;
+            if (!shadow->counted || !shadow->published || shadow->reachUnknown || shadow->reach.size() != 1 || shadow->reach.front() != std::pair{shadow->begin, shadow->end}) continue;
         }
         recorder->Keep(shadow->buffer);
         noteReadOverViews(*recorder, guestTopology(shadow->begin, shadow->end), shadow->begin, shadow->end);
@@ -9166,16 +9169,8 @@ bool landResidentOver(std::uint64_t address, std::uint64_t end, ResidentLand cau
     std::vector<std::pair<std::uint64_t, std::uint64_t>> landedRanges;
     for (const auto& shadow : owed) {
         if (ownedElsewhere(*shadow, device, recorder)) continue;
+        if (recorder == nullptr) continue;
         if (wait) landedRanges.emplace_back(shadow->begin, shadow->end);
-        if (recorder == nullptr) {
-            std::lock_guard lock(Passes().mutex);
-            if (!shadow->counted) continue;
-            uncountResident(*shadow);
-            releaseResidentTrap(*shadow);
-            shadow->owed.clear();
-            residentLost.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
         if (landResident(shadow, *recorder, cause)) landed = true;
     }
     if (wait && recorder != nullptr && !landedRanges.empty()) {
@@ -9540,17 +9535,8 @@ void SettleResidentShadowsAtLabel(bool (*trap)(std::uint64_t address, std::size_
                 }
             }
         }
-        if (keep) continue;
-        if (recorder != nullptr) {
-            static_cast<void>(landResident(shadow, *recorder, ResidentLand::Label));
-            continue;
-        }
-        std::lock_guard lock(Passes().mutex);
-        if (!shadow->counted) continue;
-        uncountResident(*shadow);
-        releaseResidentTrap(*shadow);
-        shadow->owed.clear();
-        residentLost.fetch_add(1, std::memory_order_relaxed);
+        if (keep || recorder == nullptr) continue;
+        static_cast<void>(landResident(shadow, *recorder, ResidentLand::Label));
     }
 }
 
