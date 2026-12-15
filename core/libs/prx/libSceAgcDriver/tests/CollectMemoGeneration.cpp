@@ -728,6 +728,34 @@ void CheckPrefetchAnswersNextPeriod() {
     SetCollectPrefetch(false);
 }
 
+void CheckPrefetchYieldsUnderContention() {
+    const auto first = Base + 112 * Block;
+    const auto second = Base + 114 * Block;
+    const auto busy = Base + 116 * Block;
+    for (int round = 0; round < 8; ++round) {
+        BumpCollectEpoch();
+        Require(CollectWrites(first, Block) != 0, "the first contention training collect failed");
+        BumpCollectEpoch();
+        Require(CollectWrites(second, Block) != 0, "the second contention training collect failed");
+    }
+    SetCollectPrefetch(true);
+    const auto before = CollectPrefetchWalks();
+    {
+        PausedWalk walker(1, [&] { CollectWritesUncached(busy, Block); });
+        BumpCollectEpoch();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(CollectPrefetchWalks() == before, "prefetch walked while tracker lock was held");
+        walker.Release();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(CollectPrefetchWalks() == before, "prefetch blocked on the contended tracker lock and walked after release");
+    SetCollectPrefetch(true);
+    const auto uncontended = CollectPrefetchWalks();
+    BumpCollectEpoch();
+    Require(WaitForPrefetch(uncontended), "prefetch did not resume when uncontended");
+    SetCollectPrefetch(false);
+}
+
 std::atomic<bool> ExitWalkHeld{false};
 std::atomic<bool> ExitWalkReleased{false};
 std::atomic<std::uint64_t> WalksBeforeExit{0};
@@ -824,6 +852,7 @@ int main(int argc, char** argv) {
         CheckSharedWalks();
         CheckStoreAfterSubmit();
         CheckPrefetchAnswersNextPeriod();
+        CheckPrefetchYieldsUnderContention();
     } catch (const std::exception& error) {
         std::cerr << "collect memo generation test failed: " << error.what() << "\n";
         return 1;
