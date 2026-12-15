@@ -775,6 +775,47 @@ static void TestGuestSetModePalette() {
     REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
 }
 
+static void TestRaster5SmallWidths() {
+    Libraries libraries;
+    sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
+    FT_Renderer renderer = Renderer(libraries.guest.host, "raster5");
+    const struct {
+        int width;
+        unsigned char bytes[32];
+    } cases[] = {
+        {1, {0x3f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00,
+             0x7f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00}},
+        {2, {0x3f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00,
+             0xff, 0x00, 0x00, 0x00, 0xff, 0x7f, 0x00, 0x00, 0xff, 0x7f, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00}},
+        {3, {0x3f, 0x00, 0x00, 0x00, 0x7f, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x3f, 0x00, 0x00,
+             0xff, 0xbf, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0xff, 0xff, 0x7f, 0x00, 0xff, 0xff, 0xbf, 0x00}},
+        {4, {0x3f, 0x00, 0x00, 0x00, 0xbf, 0x00, 0x00, 0x00, 0xff, 0x3f, 0x00, 0x00, 0xff, 0xbf, 0x00, 0x00,
+             0xff, 0xff, 0x3f, 0x00, 0xff, 0xff, 0xbf, 0x00, 0xff, 0xff, 0xff, 0x3f, 0xff, 0xff, 0xff, 0xbf}},
+    };
+    for (const auto& entry : cases) {
+        OutlineData outline{};
+        outline.points[0] = {0, 0};
+        outline.points[1] = {static_cast<FT_Pos>(entry.width) * 64, 0};
+        outline.points[2] = {0, 8 * 64};
+        outline.pointCount = 3;
+        outline.contours[0] = 2;
+        outline.contourCount = 1;
+        for (int index = 0; index < 3; ++index) outline.tags[index] = FT_CURVE_TAG_ON;
+        FT_GlyphSlot_InternalRec internal{};
+        FT_GlyphSlotRec slot = MakeSlot(libraries.guest.host, outline, internal);
+        REQUIRE(renderer->clazz->render_glyph(renderer, &slot, FT_RENDER_MODE_NORMAL, nullptr) == 0);
+        REQUIRE(slot.bitmap.width == static_cast<unsigned>(entry.width));
+        REQUIRE(slot.bitmap.rows == 8);
+        REQUIRE(slot.bitmap.pitch == 4);
+        REQUIRE(slot.bitmap.pixel_mode == FT_PIXEL_MODE_GRAY);
+        REQUIRE(slot.bitmap_left == 0);
+        REQUIRE(slot.bitmap_top == 8);
+        REQUIRE(slot.bitmap.buffer != nullptr);
+        CheckBitmap(slot.bitmap.buffer, entry.bytes, 32);
+        REQUIRE(FT_Bitmap_Done(libraries.guest.host, &slot.bitmap) == 0);
+    }
+}
+
 static void TestRaster5DirectOffset() {
     Libraries libraries;
     sceFreeTypeOlFtaAddModuleRaster5_nid_no_patch(&libraries.guest);
@@ -1394,6 +1435,7 @@ int main() {
     TestOutlineApiLimits();
     TestOutlineApiPitch();
     TestRaster5DirectFlag();
+    TestRaster5SmallWidths();
     TestRaster5DirectOffset();
     TestRendererSetMode();
     TestGuestSetModePalette();
