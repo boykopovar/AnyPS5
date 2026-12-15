@@ -291,7 +291,7 @@ static FT_GlyphSlotRec MakeSlot(FT_Library library, LargeOutline& data, FT_Glyph
     slot.outline.points = data.points.data();
     slot.outline.tags = data.tags.data();
     slot.outline.contours = data.contours.data();
-    slot.outline.flags = 0;
+    slot.outline.flags = static_cast<short>(data.flags);
     return slot;
 }
 
