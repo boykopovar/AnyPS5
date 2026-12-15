@@ -19,6 +19,7 @@ struct SourceHandle;
 class PreparedShaderInvocation;
 struct SrtWriteStamp;
 struct SrtGuestWords;
+struct SrtImageViewIdentity;
 }
 
 namespace AgcDriver {
@@ -32,6 +33,7 @@ namespace AgcDriver {
 // raw, without the hook. Debug aid: APS5_NO_WORDWISE_CAPTURE=1 fetches every page whole.
 class ShaderMemory {
 public:
+    static bool NormalizeImageView(void*, std::uint32_t maxArrayLayers, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity& identity);
     // The driver's answer for a range: nothing recorded writes it; recorded work writes it and the
     // read must go through the flush hook; recorded work writes it but leaves it unchanged, so the
     // bytes are read raw; VerifyRaw reads raw and through the hook, counting a difference;
@@ -86,6 +88,7 @@ public:
     static SupplyCounts Supplies();
     [[nodiscard]] std::vector<std::shared_ptr<const ShaderRecompiler::SrtGuestWords>> SuppliedBlocks() const;
     [[nodiscard]] std::size_t Bytes() const;
+    [[nodiscard]] bool ServedKnownValues() const { return servedKnown; }
     struct VouchCounts {
         std::uint64_t calls, blocks, refused, words;
     };
@@ -186,6 +189,7 @@ private:
     std::uint32_t forceSync = 0;
     std::uint64_t branchReadsRefused = 0;
     bool waitBranches = false;
+    bool servedKnown = false;
 };
 
 // The positions, among a dispatch-cache variant's stored words, of the pure flat-SRT leaves a

@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 
 static constexpr int SCE_OK = 0;
@@ -22,6 +24,16 @@ static constexpr int CANCEL_ASYNCHRONOUS = 2;
 static void* const CANCELED = reinterpret_cast<void*>(std::uintptr_t{1});
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 struct Shared {
     PthreadMutex mutex = nullptr;
@@ -212,12 +224,16 @@ int main() {
     Require(scePthreadSetcanceltype(1, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(pthread_setcanceltype_nid_postfix(1, nullptr) == GUEST_EINVAL);
     errno = 0;
-    Require(scePthreadSetcancelstate(CANCEL_DISABLE, reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    Require(Faults([] { scePthreadSetcancelstate(CANCEL_DISABLE, reinterpret_cast<int*>(0x10)); }));
     Require(errno == 0);
+    int storedState = -1;
+    Require(scePthreadSetcancelstate(CANCEL_ENABLE, &storedState) == SCE_OK && storedState == CANCEL_DISABLE);
     Require(scePthreadSetcanceltype(CANCEL_ASYNCHRONOUS, reinterpret_cast<int*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     Require(errno == 0);
-    Require(pthread_setcancelstate_nid_postfix(CANCEL_DISABLE, reinterpret_cast<int*>(0x10)) == 14);
+    Require(Faults([] { pthread_setcancelstate_nid_postfix(CANCEL_DISABLE, reinterpret_cast<int*>(0x10)); }));
     Require(errno == 0);
+    storedState = -1;
+    Require(scePthreadSetcancelstate(CANCEL_ENABLE, &storedState) == SCE_OK && storedState == CANCEL_DISABLE);
     Require(pthread_setcanceltype_nid_postfix(CANCEL_ASYNCHRONOUS, reinterpret_cast<int*>(0x10)) == 14);
     Require(errno == 0);
     int cancelState = -1;

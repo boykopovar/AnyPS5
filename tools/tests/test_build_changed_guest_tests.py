@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_changed_guest_tests
+import select_tests
 
 
 def run_result(stdout=""):
@@ -141,6 +142,34 @@ class GuestTestTargets(unittest.TestCase):
         build = self.fixture([guest, unrelated, fixture])
         self.assertEqual(self.selections(build, [fixture_source]), ["guest_jxr_tests"])
 
+    def test_a_product_source_included_by_a_guest_test_selects_it(self):
+        root = Path(self.temporary.name)
+        sources = {
+            "core/libs/tests/NetEpollLifetime.cpp": (
+                "#ifdef _WIN32\n#define WIN32_LEAN_AND_MEAN\n#include <winsock2.h>\n"
+                "static int InterceptPoll(WSAPOLLFD* descriptors, ULONG count, INT timeout);\n#define WSAPoll InterceptPoll\n"
+                "#else\n#include <poll.h>\nstatic int InterceptPoll(pollfd* descriptors, nfds_t count, int timeout);\n"
+                "#define poll InterceptPoll\n#endif\n#include \"../prx/libSceNet/Export.cpp\"\n"),
+            "core/libs/tests/NetBlockingSend.cpp": (
+                "#ifdef _WIN32\n#define WIN32_LEAN_AND_MEAN\n#include <winsock2.h>\n"
+                "static int InterceptSend(SOCKET socket, const char* buffer, int length, int flags);\n"
+                "static int InterceptSendto(SOCKET socket, const char* buffer, int length, int flags, "
+                "const sockaddr* address, int addressLength);\n"
+                "#define send(...) InterceptSend(__VA_ARGS__)\n#define sendto(...) InterceptSendto(__VA_ARGS__)\n"
+                "#endif\n#include \"../prx/libSceNet/Export.cpp\"\n"),
+            "core/libs/tests/GuestPad.cpp": "// #include \"../prx/libSceNet/Export.cpp\"\n",
+            "core/libs/prx/libSceNet/Export.cpp": "",
+        }
+        for path, text in sources.items():
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(text, encoding="utf-8")
+        epoll = self.target("net_epoll_lifetime_tests", source="core/libs/tests/NetEpollLifetime.cpp", fragment="libc.prx")
+        send = self.target("net_blocking_send_tests", source="core/libs/tests/NetBlockingSend.cpp", fragment="libc.prx")
+        pad = self.target("guest_pad_tests", source="core/libs/tests/GuestPad.cpp", fragment="libc.prx")
+        build = self.fixture([epoll, send, pad])
+        self.assertEqual(self.selections(build, ["core/libs/prx/libSceNet/Export.cpp"]),
+                         ["net_epoll_lifetime_tests", "net_blocking_send_tests"])
+
     def test_a_test_linked_to_a_static_product_library_without_guest_libc_is_selected(self):
         test_source = "core/libs/prx/libSceAjm.native/tests/Atrac9Gradient.c"
         guest = self.target("atrac9_gradient_tests", source=test_source, fragment="lib/libatrac9.a")
@@ -231,6 +260,71 @@ class GuestTestTargets(unittest.TestCase):
         self.assertEqual(self.selections(self.fixture([guest]), ["core/relinker/codegen/src/Amd64OnlyConverter.cpp"]), [])
 
 
+class ChangedCTestVerdicts(unittest.TestCase):
+    fragment = "core/libs/prx/libSceAgcDriver/tests/cmake/readback_tests.cmake"
+    base = "a" * 40
+    before = (
+        "if(BUILD_TESTING)\n"
+        '    add_test(NAME label_off COMMAND target)\n'
+        '    set_tests_properties(label_off PROPERTIES ENVIRONMENT "MODE=off" '
+        'PASS_REGULAR_EXPRESSION "first message" TIMEOUT 60)\n'
+        '    set_tests_properties(label_on PROPERTIES PASS_REGULAR_EXPRESSION "third message")\n'
+        "endif()\n"
+    )
+    after = before.replace('"first message"', '"first message;second (message)"')
+
+    def verdicts(self, after, base_content=None, paths=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragment = root / self.fragment
+            fragment.parent.mkdir(parents=True)
+            fragment.write_text(after, encoding="utf-8")
+            with mock.patch.object(build_changed_guest_tests.subprocess, "run",
+                                   return_value=run_result(self.before if base_content is None else base_content)):
+                return select_tests.changed_verdict_tests(root, paths or [self.fragment], self.base)
+
+    def test_selects_only_named_verdict_changes(self):
+        self.assertEqual(self.verdicts(self.after), {"label_off"})
+
+    def test_unknown_syntax_and_nonverdict_edits_keep_broad_selection(self):
+        for after in (
+            self.after.replace("TIMEOUT 60", "TIMEOUT 90"),
+            self.after.replace("COMMAND target", "COMMAND other"),
+            self.after.replace('"first message;second (message)"', '"${selected_matcher}"'),
+            self.after.replace('set_tests_properties(label_off ', 'set_tests_properties(label_off;label_on '),
+            self.after.replace('set_tests_properties(label_off ', '# set_tests_properties(label_off '),
+            'set(OTHER [=[\n' + self.after + ']=])\n',
+        ):
+            with self.subTest(after=after):
+                self.assertFalse(self.verdicts(after))
+        self.assertFalse(self.verdicts(self.after, paths=[self.fragment, "core/libs/lib.cpp"]))
+
+    def test_command_looking_text_in_bracket_string_is_not_a_verdict(self):
+        def wrap(content):
+            return 'set(OTHER [=[\n' + content + ']=])\n'
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_nested_argument_looking_like_a_property_command_is_not_a_verdict(self):
+        def wrap(content):
+            return "custom_call(\n" + content + ")\n"
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_named_verdict_includes_fixture_consumers_and_missing_name_falls_back(self):
+        tests = [
+            {"name": "unrelated"},
+            {"name": "label_off", "properties": [{"name": "FIXTURES_SETUP", "value": ["readback"]}]},
+            {"name": "consumer", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["readback"]}]},
+        ]
+        with mock.patch.object(select_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(select_tests.verdict_test_names(Path("build"), {"label_off"}),
+                             {"label_off", "consumer"})
+            self.assertFalse(select_tests.verdict_test_names(Path("build"), {"label_off", "missing"}))
+            for prop in ("DEPENDS", "FIXTURES_CLEANUP"):
+                with self.subTest(property=prop):
+                    tests[0]["properties"] = [{"name": prop, "value": ["readback"]}]
+                    self.assertFalse(select_tests.verdict_test_names(Path("build"), {"unrelated"}))
+
+
 class PhaseReport(unittest.TestCase):
     def report(self, label, seconds, detail=""):
         with mock.patch.object(build_changed_guest_tests.time, "perf_counter", return_value=10.0 + seconds):
@@ -271,12 +365,16 @@ helper.ctest_tests = lambda *args: [
     for i in range(1, 6)
 ]
 helper.registered_test_commands = lambda *args: {}
-helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
+if sys.argv[3] == "second":
+    helper.build_targets(Path("build"), [["a", "b"], ["second"]], "selected test targets")
+else:
+    helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
 """
         tools = Path(build_changed_guest_tests.__file__).parent
         phases = (
             ("libs", "build libs (requested_targets=1)"),
             ("fixture", "build selected test targets (requested_targets=1, batches=1)"),
+            ("second", "selected test targets batch 2/2 (requested_targets=1)"),
             ("extra", "build additional test owners (requested_targets=1, batches=1)"),
             ("ctest", "ctest (scheduled_tests=5, selected_indices=3)"),
         )
@@ -296,6 +394,9 @@ helper.run(Path("build"), ["fixture"], {"fixture": "fixture", "extra": "extra"})
                         stdout, stderr = child.communicate(timeout=10)
                     self.assertTrue(ready.exists(), stderr)
                 self.assertEqual(stdout.splitlines()[-1:], [f"[ci-timing] starting {expected}"])
+                if target == "second":
+                    self.assertRegex(stdout.splitlines()[-2],
+                                     r"^\[ci-timing\] selected test targets batch 1/2: \d+\.\d s \(requested_targets=2\)$")
 
 
 class CompilerCacheReport(unittest.TestCase):
@@ -390,6 +491,49 @@ class Main(unittest.TestCase):
         changed = Path(self.temporary.name) / "changed.txt"
         changed.write_text("\n".join(changed_lines), encoding="utf-8")
         return build_changed_guest_tests.main([str(build), str(changed)])
+
+    def test_both_windows_steps_use_the_verdict_selection(self):
+        build = self.fixture([
+            self.target("guest_np_common_tests", fragment="libc.prx"),
+            self.target("guest_pad_tests", fragment="libc.prx"),
+        ])
+        root = Path(self.temporary.name)
+        fragment = root / ChangedCTestVerdicts.fragment
+        fragment.parent.mkdir(parents=True)
+        before = ('set_tests_properties(guest_np_common_build PROPERTIES '
+                  'PASS_REGULAR_EXPRESSION "first")\n')
+        fragment.write_text(before.replace('"first"', '"second"'), encoding="utf-8")
+        changed = root / "changed.txt"
+        changed.write_text(ChangedCTestVerdicts.fragment + "\n", encoding="utf-8")
+        commands = []
+        selections = []
+
+        def execute(command, **_):
+            commands.append(command)
+            if command[0] == "git":
+                return run_result(before)
+            if runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            if "--show-only=json-v1" in command:
+                listing = json.loads(self.listing())
+                if "-I" in command:
+                    listing["tests"] = listing["tests"][:1]
+                return run_result(json.dumps(listing))
+            return run_result()
+
+        with (
+            mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute),
+            mock.patch.dict(build_changed_guest_tests.os.environ, {"ANYPS5_CTEST_BASE_SHA": ChangedCTestVerdicts.base}),
+        ):
+            host_code = build_changed_guest_tests.host_only.main([str(build), str(changed)])
+            self.assertFalse(any(cmd[0] == "cmake" for cmd in commands))
+            code = build_changed_guest_tests.main([str(build), str(changed)])
+
+        self.assertEqual(host_code, 0)
+        self.assertEqual(code, 0)
+        self.assertEqual(selections, ["0,0,0,1\n"])
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in commands if cmd[0] == "cmake"]
+        self.assertEqual(builds, [["libs"], ["guest_np_common_tests"]])
 
     def test_mixed_argument_bearing_and_argumentless_tests_all_run(self):
         build = self.fixture([
@@ -852,7 +996,7 @@ int main(int argc, char **argv) {
                 self.assertEqual(result, int(failing))
                 self.assertTrue(all((build / f"ran-host-{index}").exists() for index in range(2)))
                 self.assertFalse((build / "unrelated").exists())
-        self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
+        self.assertEqual(builds, [["host_tests"], ["host_tests"]])
 
     def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
         source = "core/libs/tests/SharedFixture.cpp"
@@ -887,7 +1031,7 @@ int main(int argc, char **argv) {
         with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), contextlib.redirect_stdout(output):
             self.assertEqual(self.main(build, [source]), 0)
         self.assertEqual(selections, ["0,0,0,1,2\n"])
-        self.assertEqual(builds, [["libs"], ["companion", "fixture", "runner"]])
+        self.assertEqual(builds, [["companion", "fixture", "runner"]])
         self.assertIn("additional_owner_targets=3", output.getvalue())
         self.assertIn("selected_indices=2", output.getvalue())
 
@@ -899,6 +1043,50 @@ int main(int argc, char **argv) {
         self.assertEqual(code, 0)
         self.assertIn(["cmake", "--build", str(build), "--parallel", "3", "--target", "libs"], calls)
         self.assertFalse([cmd for cmd in calls if cmd[0] == "ctest"])
+
+    def test_a_test_only_change_skips_the_full_library_build(self):
+        build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
+        calls = []
+        def execute(cmd, **_):
+            calls.append(cmd)
+            return run_result(self.listing() if "--show-only=json-v1" in cmd else "")
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute):
+            code = self.main(build, ["core/libs/tests/Guest.cpp"])
+        self.assertEqual(code, 0)
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in calls if cmd[0] == "cmake" and "--target" in cmd]
+        flattened = [name for batch in builds for name in batch]
+        self.assertNotIn("libs", flattened)
+        self.assertIn("guest_pad_tests", flattened)
+        self.assertTrue([cmd for cmd in calls if cmd[0] == "ctest" and "--show-only=json-v1" not in cmd])
+
+    def test_a_product_source_change_builds_only_its_owning_library(self):
+        product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
+        build = self.fixture([product, guest])
+        calls = []
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=lambda cmd, **_: calls.append(cmd) or run_result()):
+            code = self.main(build, ["core/libs/prx/libScePad/Export.cpp"])
+        self.assertEqual(code, 0)
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in calls if cmd[0] == "cmake" and "--target" in cmd]
+        self.assertEqual(builds, [["libScePad"]])
+        self.assertFalse([cmd for cmd in calls if cmd[0] == "ctest"])
+
+    def test_library_build_plan_scopes_to_changed_product_libraries(self):
+        product = self.target("libScePad", "SHARED_LIBRARY", "core/libs/prx/libScePad/Export.cpp")
+        build = self.fixture([product])
+        source_root, targets = build_changed_guest_tests.host_only.read_reply(build.resolve())
+
+        def plan(changed):
+            return build_changed_guest_tests.library_build_plan(source_root, targets, changed)
+
+        self.assertEqual(plan(None), (True, set()))
+        self.assertEqual(plan(["core/libs/tests/Guest.cpp"]), (False, set()))
+        self.assertEqual(plan(["core/libs/prx/libScePad/Export.cpp"]), (False, {"libScePad"}))
+        self.assertEqual(plan(["core/libs/prx/libScePad/include/Pad.hpp"]), (True, set()))
+        self.assertEqual(plan(["CMakeLists.txt"]), (True, set()))
+        self.assertEqual(plan(["3rdparty/ZArchive"]), (True, set()))
+        self.assertEqual(plan(["core/libs/prx/Other/Source.cpp"]), (True, set()))
+        self.assertEqual(plan(["core/libs/prx/libScePad/tests/Test.cpp"]), (False, set()))
 
     def test_selected_target_with_a_renamed_executable_runs_its_ctest(self):
         guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
@@ -932,7 +1120,7 @@ int main(int argc, char **argv) {
             code = self.main(build, ["core/libs/tests/Guest.cpp"])
         self.assertEqual(code, 1)
         reported = output.getvalue()
-        self.assertIn("[ci-timing] build libs:", reported)
+        self.assertIn("[ci-timing] build libraries:", reported)
         self.assertIn("[ci-timing] build selected test targets: ", reported)
         self.assertIn("[ci-timing] ctest discovery: ", reported)
         self.assertIn("[ci-timing] ctest: ", reported)

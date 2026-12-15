@@ -271,7 +271,6 @@ CairoFontFace* APS5_VABI cairo_ft_font_face_create_for_ft_face(FreeType::GuestFa
 
 CairoFontFace* APS5_VABI cairo_font_face_reference(CairoFontFace* fontFace) {
     if (fontFace && State(fontFace)->backend) {
-        if (State(fontFace)->finalizing) NotImplemented_nid_no_patch(__func__);
         aps5_cairo_font_face_reference(State(fontFace)->backend);
         return fontFace;
     }

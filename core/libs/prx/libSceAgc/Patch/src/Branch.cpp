@@ -21,6 +21,17 @@ struct ErrnoGuard {
     }
 };
 
+void WritePatchWords(std::uint32_t* destination, const std::uint32_t* words, std::size_t bytes, const char* function) {
+    const auto first = reinterpret_cast<std::uintptr_t>(destination);
+    if (first <= std::numeric_limits<std::uintptr_t>::max() - bytes && (first >> 12u) == ((first + bytes - 1u) >> 12u)) {
+        Agc::Command::Require(GuestCopyOut_nid_no_patch(destination, words, bytes), function, "packet is not writable");
+        return;
+    }
+    const GuestArena::HostWrite write(destination, bytes);
+    Agc::Command::Require(write.Open() && GuestWritable_nid_no_patch(destination, bytes), function, "packet is not writable");
+    Agc::Command::Require(GuestCopyOut_nid_no_patch(destination, words, bytes), function, "packet is not writable");
+}
+
 void PatchBranchTarget(std::uint32_t* cmd, std::uint32_t field, std::optional<std::uint8_t> cachePolicy, const volatile std::uint32_t* target, std::uint32_t sizeInDwords, const char* function) {
     ErrnoGuard errnoGuard;
     if (cachePolicy.has_value()) {
@@ -43,9 +54,7 @@ void PatchBranchTarget(std::uint32_t* cmd, std::uint32_t field, std::optional<st
     if (cachePolicy.has_value()) {
         words[2] = (words[2] & ~(3u << 28u)) | (static_cast<std::uint32_t>(*cachePolicy) << 28u);
     }
-    const GuestArena::HostWrite write(cmd + field, sizeof(words));
-    Agc::Command::Require(write.Open() && GuestWritable_nid_no_patch(cmd + field, sizeof(words)), function, "packet is not writable");
-    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + field, words.data(), sizeof(words)), function, "packet is not writable");
+    WritePatchWords(cmd + field, words.data(), sizeof(words), function);
 }
 
 }
@@ -61,9 +70,7 @@ int APS5_VABI sceAgcBranchPatchSetCompareAddress(std::uint32_t* cmd, const volat
     const auto address = reinterpret_cast<std::uintptr_t>(compareAddress);
     Agc::Command::CheckAddress(address, 8, __func__);
     const std::array<std::uint32_t, 2> words{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
-    const GuestArena::HostWrite write(cmd + 2, sizeof(words));
-    Agc::Command::Require(write.Open() && GuestWritable_nid_no_patch(cmd + 2, sizeof(words)), __func__, "packet is not writable");
-    Agc::Command::Require(GuestCopyOut_nid_no_patch(cmd + 2, words.data(), sizeof(words)), __func__, "packet is not writable");
+    WritePatchWords(cmd + 2, words.data(), sizeof(words), __func__);
     return 0;
 }
 

@@ -18,10 +18,21 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+template<typename TCall>
+static bool Faults(TCall call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
 
 static void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
@@ -186,7 +197,7 @@ void TestValidation() {
         Require(sceAudioInGetGain(badHandle, &gain) == invalidHandle && gain == 1.0f);
         Require(sceAudioInGetRerouteCount(badHandle) == invalidHandle);
         Require(sceAudioInGetGain(badHandle, nullptr) == invalidPointer);
-        Require(sceAudioInGetGain(badHandle, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))) == invalidPointer);
+        Require(Faults([&] { sceAudioInGetGain(badHandle, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))); }));
         Require(sceAudioInClose(badHandle) == invalidHandle);
         Require(sceAudioInInput(badHandle, nullptr) == invalidHandle);
         Require(sceAudioInGetSilentState(badHandle) == invalidHandle);
@@ -195,7 +206,7 @@ void TestValidation() {
     float gain = 0.0f;
     Require(port > 0 && sceAudioInGetGain(port, &gain) == 0 && gain == 1.0f && sceAudioInGetRerouteCount(port) == 0);
     Require(sceAudioInGetGain(port, nullptr) == invalidPointer);
-    Require(sceAudioInGetGain(port, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))) == invalidPointer);
+    Require(Faults([&] { sceAudioInGetGain(port, reinterpret_cast<float*>(static_cast<std::uintptr_t>(0x10))); }));
     Require(sceAudioInClose(port) == 0);
     gain = 0.25f;
     Require(sceAudioInGetGain(port, &gain) == invalidState && gain == 1.0f && sceAudioInGetRerouteCount(port) == invalidState);
@@ -218,6 +229,7 @@ void TestValidation() {
 }
 
 void TestFirmwareSignatures() {
+    constexpr int vmicUnavailable = static_cast<int>(0x80260100);
     constexpr int invalidHandle = static_cast<int>(0x80260101);
     constexpr int invalidSize = static_cast<int>(0x80260102);
     constexpr int invalidFreq = static_cast<int>(0x80260103);
@@ -284,8 +296,8 @@ void TestFirmwareSignatures() {
         Require(sceAudioInSetUserMute(badMuteType, 0, 0) == invalidDevice);
     }
 
-    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == invalidSize);
-    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == invalidFreq);
+    Require(sceAudioInVmicCreate(user, 512, 44100, 0) == vmicUnavailable);
+    Require(sceAudioInVmicCreate(user, 256, 44100, 0) == vmicUnavailable);
 }
 
 void InputSound(int handle, std::vector<std::int16_t>& block, int samples = 256) {

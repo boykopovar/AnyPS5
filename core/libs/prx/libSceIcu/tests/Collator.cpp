@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <initializer_list>
 #include <source_location>
@@ -322,6 +323,19 @@ constexpr std::int32_t IllegalArgument = 1;
 constexpr std::array<std::int32_t, 7> Failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
 constexpr std::array<std::int32_t, 4> Passing{0, -128, -124, -1};
 
+template<class TCall>
+void RequireGuestFault(TCall call, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    const auto notImplemented = NotImplementedCalls_nid_no_patch();
+    bool faulted = false;
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        faulted = std::strstr(error.what(), " called with an input the console module faults on") != nullptr;
+    }
+    Require(faulted && errno == 71 && NotImplementedCalls_nid_no_patch() == notImplemented, location);
+}
+
 } // namespace
 
 void Run() {
@@ -362,23 +376,24 @@ void Run() {
         status = incoming;
         RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, set, set, 1, &status); });
         RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, nullptr, nullptr, 0, &status); });
-        RequireThrows([&] { ucol_getKeywordValues_nid_postfix("collation", &status); });
-        RequireThrows([&] { ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, &status); });
-        RequireThrows([&] { ucol_getKeywordValuesForLocale_nid_postfix(nullptr, nullptr, 0, &status); });
         RequireThrows([&] { ucol_strcollIter_nid_postfix(coll, iterator, iterator, &status); });
         Require(status == incoming);
     }
     RequireThrows([&] { ucol_getContractionsAndExpansions_nid_postfix(coll, set, set, 1, nullptr); });
-    RequireThrows([] { ucol_getKeywordValues_nid_postfix("collation", nullptr); });
-    RequireThrows([] { ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, nullptr); });
+    RequireGuestFault([] { ucol_getKeywordValues_nid_postfix("collation", nullptr); });
+    RequireGuestFault([] { ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, nullptr); });
     Require(ucol_strcollIter_nid_postfix(coll, iterator, iterator, nullptr) == 0);
     Require(ucol_strcollIter_nid_postfix(nullptr, nullptr, nullptr, nullptr) == 0);
     RequireThrows([&] { ucol_getRules_nid_postfix(coll, &length); });
     RequireThrows([&] { ucol_getRules_nid_postfix(nullptr, &length); });
     RequireThrows([&] { ucol_getRules_nid_postfix(coll, nullptr); });
     Require(length == 77);
+    auto* badStatus = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RequireGuestFault([&] { ucol_getKeywordValues_nid_postfix("collation", badStatus); });
+    RequireGuestFault([&] { ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 1, badStatus); });
     std::int32_t status = 0;
-    RequireThrows([&] { ucol_getKeywordValues_nid_postfix(reinterpret_cast<const char*>(0x10), &status); });
+    RequireGuestFault([&] { ucol_getKeywordValues_nid_postfix(reinterpret_cast<const char*>(0x10), &status); });
+    RequireGuestFault([&] { ucol_getKeywordValuesForLocale_nid_postfix("collation", reinterpret_cast<const char*>(0x10), 1, &status); });
     Require(status == 0);
     Require(Unchanged(storage));
 }

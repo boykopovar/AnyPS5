@@ -1,5 +1,7 @@
 #include "AvcMetadata.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -56,6 +58,23 @@ struct Slice {
 
     bool operator==(const Slice&) const = default;
 };
+
+std::size_t RbspPrefix(std::span<const std::uint8_t> nal, std::span<std::uint8_t> out) {
+    std::size_t count = 0;
+    unsigned zeros = 0;
+    for (std::size_t index = 0; index < nal.size() && count < out.size(); ++index) {
+        const auto value = nal[index];
+        if (zeros == 2 && value == 3) {
+            if (index + 1 < nal.size() && nal[index + 1] > 3) throw std::runtime_error("invalid H.264 emulation prevention");
+            zeros = 0;
+            continue;
+        }
+        if (zeros == 2 && value < 3) throw std::runtime_error("missing H.264 emulation prevention");
+        out[count++] = value;
+        zeros = value == 0 ? std::min(zeros + 1, 2u) : 0;
+    }
+    return count;
+}
 
 std::vector<std::uint8_t> Rbsp(std::span<const std::uint8_t> nal) {
     std::vector<std::uint8_t> bytes;
@@ -274,16 +293,22 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
     metadata.unsupported = state.unsupported;
     PictureInfo flags{};
     std::vector<std::size_t> starts;
-    for (std::size_t position = 0; position + 2 < annexB.size(); ++position) {
-        if (annexB[position] == 0 && annexB[position + 1] == 0 && annexB[position + 2] == 1) {
-            starts.push_back(position + 3);
-            position += 2;
+    for (std::size_t position = 2; position < annexB.size();) {
+        const auto* hit = static_cast<const std::uint8_t*>(std::memchr(annexB.data() + position, 1, annexB.size() - position));
+        if (!hit) break;
+        const auto one = static_cast<std::size_t>(hit - annexB.data());
+        if (annexB[one - 2] == 0 && annexB[one - 1] == 0) {
+            starts.push_back(one + 1);
+            position = one + 3;
+        } else {
+            position = one + 1;
         }
     }
     std::optional<Slice> first;
     std::optional<Sps> selected;
     std::vector<std::uint8_t> timing;
     bool sliced = false;
+    std::array<std::uint8_t, SliceHeaderBytes> sliceBuffer{};
     for (std::size_t index = 0; index < starts.size(); ++index) {
         const auto start = starts[index];
         auto end = index + 1 == starts.size() ? annexB.size() : starts[index + 1] - 3;
@@ -295,18 +320,26 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
             const bool slice = type == 1 || type == 5;
             sliced = sliced || slice;
             const auto payload = annexB.subspan(start + 1, end - start - 1);
-            const auto bytes = Rbsp(slice ? payload.first(std::min(payload.size(), SliceHeaderBytes)) : payload);
-            Bits bits(bytes);
+            std::vector<std::uint8_t> heapBytes;
+            std::span<const std::uint8_t> rbspSpan;
+            if (slice) {
+                const auto prefixLen = RbspPrefix(payload.first(std::min(payload.size(), SliceHeaderBytes)), sliceBuffer);
+                rbspSpan = std::span<const std::uint8_t>(sliceBuffer.data(), prefixLen);
+            } else {
+                heapBytes = Rbsp(payload);
+                rbspSpan = heapBytes;
+            }
+            Bits bits(rbspSpan);
             if (type == 7) {
                 flags.sequenceParameterSetPresentFlag = 1;
                 auto [id, sps] = ParseSps(bits);
-                sps.bytes = bytes;
+                sps.bytes = std::move(heapBytes);
                 state.sps[id] = std::move(sps);
             } else if (type == 8) {
                 flags.pictureParameterSetPresentFlag = 1;
                 const auto id = bits.Unsigned(255);
                 state.pps[id] = bits.Unsigned(31);
-            } else if (type == 6) Sei(bytes, flags, timing);
+            } else if (type == 6) Sei(rbspSpan, flags, timing);
             else if (type == 9) {
                 if (flags.auDelimiterPresentFlag) throw std::runtime_error("multiple H.264 access unit delimiters");
                 flags.auDelimiterPresentFlag = 1;

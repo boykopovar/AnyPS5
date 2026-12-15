@@ -110,14 +110,14 @@ struct SavedErrno {
     ~SavedErrno() { errno = value; }
 };
 
+bool IsWritable(void* destination, std::size_t bytes) {
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+}
+
 void RequireWritable(void* destination, std::size_t bytes, const char* function) {
-    bool writable = false;
-    {
-        SavedErrno savedErrno;
-        const GuestArena::HostWrite write(destination, bytes);
-        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
-    }
-    if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable guest pointer");
+    if (!IsWritable(destination, bytes)) throw std::invalid_argument(std::string(function) + ": unwritable guest pointer");
 }
 
 template <typename T>
@@ -317,16 +317,19 @@ extern "C" {
 
 int APS5_VABI ASN1_get_object_nid_postfix(const unsigned char** input, std::int64_t* length,
                                         int* tag, int* tagClass, std::int64_t maximum) {
-    if (!input || !length || !tag || !tagClass)
-        throw std::invalid_argument("ASN1_get_object: invalid buffer or output");
+    if (!tagClass) throw std::invalid_argument("ASN1_get_object: invalid buffer or output");
+    RequireWritable(tagClass, sizeof(*tagClass), "ASN1_get_object");
+    if (!tag || !IsWritable(tag, sizeof(*tag))) {
+        GuestStore(tagClass, 0, "ASN1_get_object");
+        GuestFault_nid_no_patch(__func__);
+    }
+    if (!input || !length) throw std::invalid_argument("ASN1_get_object: invalid buffer or output");
     const unsigned char* const start = GuestLoad(input, "ASN1_get_object");
     if (!start && maximum != 0) throw std::invalid_argument("ASN1_get_object: invalid buffer or output");
     const std::size_t bound = maximum < 0 ? std::numeric_limits<std::uintptr_t>::max() - reinterpret_cast<std::uintptr_t>(start)
                                           : static_cast<std::size_t>(maximum);
     GuestInput remaining(start, bound, "ASN1_get_object");
     RequireWritable(input, sizeof(*input), "ASN1_get_object");
-    RequireWritable(tagClass, sizeof(*tagClass), "ASN1_get_object");
-    RequireWritable(tag, sizeof(*tag), "ASN1_get_object");
     RequireWritable(length, sizeof(*length), "ASN1_get_object");
     std::uint8_t parsedClass;
     std::uint32_t parsedTag;

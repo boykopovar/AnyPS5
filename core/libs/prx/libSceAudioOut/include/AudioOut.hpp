@@ -1,8 +1,13 @@
 #pragma once
 
+#include <cstddef>
 #include "SceTypes.hpp"
 
 extern "C" {
+
+int AudioOutOpen_nid_no_patch(int type, std::uint32_t len, std::uint32_t freq, std::uint32_t param, std::uint64_t* generation);
+int AudioOutClose_nid_no_patch(int handle, std::uint64_t generation);
+int AudioOutOutput_nid_no_patch(int handle, std::uint64_t generation, const void* ptr, std::size_t bytes);
 
 int APS5_VABI sceAudioOutInit();
 int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len, std::uint32_t freq, std::uint32_t param);

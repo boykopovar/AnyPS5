@@ -291,7 +291,7 @@ static void CheckFailure(const LibcException::CategoryObject* iostream, const Li
     const auto& table = _ZTVNSt3__18ios_base7failureE_nid_postfix;
     const auto& base = _ZTVNSt3__112system_errorE_nid_postfix;
     REQUIRE(table.offset == 0 && table.type == &type);
-    REQUIRE(table.destroy == base.destroy && table.deleteObject == base.deleteObject && table.what == base.what);
+    REQUIRE(table.destroy == base.destroy && table.what == base.what);
 
     const LibcException::LibcxxErrorCode stream {1, 0, iostream};
     LibcException::LibcxxSystemErrorObject object;

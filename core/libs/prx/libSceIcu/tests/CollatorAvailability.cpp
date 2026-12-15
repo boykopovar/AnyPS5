@@ -1,5 +1,8 @@
+#include "prx/libSceIcu/RecoveredSignatures.hpp"
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include "unicode/utypes.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -45,6 +49,97 @@ std::size_t PutKey(std::vector<std::uint8_t>& bytes, std::size_t root, std::size
     std::memcpy(bytes.data() + cursor, key.data(), key.size());
     cursor += key.size() + 1;
     return offset;
+}
+
+constexpr std::uint32_t EmptyTable = TableType << TypeShift;
+
+class Bundle {
+public:
+    std::uint16_t Key(std::string_view key) {
+        const auto offset = bytes.size();
+        bytes.insert(bytes.end(), key.begin(), key.end());
+        bytes.push_back(0);
+        return static_cast<std::uint16_t>(offset);
+    }
+
+    std::uint32_t String(std::u16string_view text) {
+        const auto offset = Align();
+        Append(static_cast<std::uint32_t>(text.size()));
+        for (const auto unit : text) Append(static_cast<std::uint16_t>(unit));
+        Append(std::uint16_t{0});
+        return static_cast<std::uint32_t>(offset / 4);
+    }
+
+    std::uint32_t Table(const std::vector<std::pair<std::uint16_t, std::uint32_t>>& items) {
+        const auto offset = Align();
+        Append(static_cast<std::uint16_t>(items.size()));
+        for (const auto& item : items) Append(item.first);
+        Align();
+        for (const auto& item : items) Append(item.second);
+        return (TableType << TypeShift) | static_cast<std::uint32_t>(offset / 4);
+    }
+
+    std::vector<std::uint8_t> Finish(std::uint32_t root) {
+        Align();
+        std::memcpy(bytes.data(), &root, sizeof(root));
+        return bytes;
+    }
+
+private:
+    std::size_t Align() {
+        bytes.resize((bytes.size() + 3) / 4 * 4);
+        return bytes.size();
+    }
+
+    template<class T>
+    void Append(T value) {
+        const auto offset = bytes.size();
+        bytes.resize(offset + sizeof(value));
+        std::memcpy(bytes.data() + offset, &value, sizeof(value));
+    }
+
+    std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(4);
+};
+
+std::vector<std::uint8_t> CollationTree(const std::vector<std::pair<std::string_view, std::vector<std::uint8_t>>>& items) {
+    std::vector<std::uint8_t> bytes(HeaderSize + 4 + 8 * items.size());
+    PutHeader(bytes, 0, "CmnD");
+    Put32(bytes, HeaderSize, static_cast<std::uint32_t>(items.size()));
+    for (std::size_t index = 0; index != items.size(); ++index) {
+        Put32(bytes, HeaderSize + 4 + 8 * index, static_cast<std::uint32_t>(bytes.size() - HeaderSize));
+        const std::string name = U_ICUDATA_NAME "/coll/" + std::string(items[index].first);
+        bytes.insert(bytes.end(), name.begin(), name.end());
+        bytes.push_back(0);
+    }
+    for (std::size_t index = 0; index != items.size(); ++index) {
+        const auto item = (bytes.size() + 15) / 16 * 16;
+        Put32(bytes, HeaderSize + 8 + 8 * index, static_cast<std::uint32_t>(item - HeaderSize));
+        bytes.resize(item + HeaderSize);
+        PutHeader(bytes, item, "ResB");
+        bytes.insert(bytes.end(), items[index].second.begin(), items[index].second.end());
+    }
+    return bytes;
+}
+
+std::string Values(UEnumeration* enumeration, const std::string& caller) {
+    Require(enumeration != nullptr, caller + " returned no enumeration");
+    std::int32_t status = U_ZERO_ERROR;
+    const auto count = uenum_count_nid_postfix(enumeration, &status);
+    std::string values;
+    std::int32_t found = 0;
+    for (std::int32_t length = -1; const char* value = uenum_next_nid_postfix(enumeration, &length, &status); ++found) {
+        Require(length == static_cast<std::int32_t>(std::strlen(value)), caller + " reported a wrong length for " + value);
+        values += (found ? "," : "") + std::string(value);
+    }
+    uenum_close_nid_postfix(enumeration);
+    Require(status == U_ZERO_ERROR, caller + " enumerated with status " + std::to_string(status));
+    Require(count == found, caller + " counted " + std::to_string(count) + " values and returned " + std::to_string(found));
+    return values;
+}
+
+void RequireMissing(UEnumeration* enumeration, std::int32_t status, const std::string& caller) {
+    Require(enumeration == nullptr, caller + " returned values without collation data");
+    Require(status == U_MISSING_RESOURCE_ERROR, caller + " set status " + std::to_string(status) + " without collation data");
 }
 
 std::vector<std::uint8_t> CollationIndex(const std::vector<std::string_view>& locales) {
@@ -86,6 +181,14 @@ void CheckWithoutData() {
     for (const auto index : {std::numeric_limits<std::int32_t>::min(), -1, 0, 1, std::numeric_limits<std::int32_t>::max()})
         Require(ucol_getAvailable_nid_postfix(index) == nullptr, "ucol_getAvailable returned a locale without collation data");
     Require(ucol_countAvailable_nid_postfix() == 0, "ucol_countAvailable changed between calls");
+    std::int32_t status = U_ZERO_ERROR;
+    UEnumeration* values = ucol_getKeywordValues_nid_postfix("collation", &status);
+    RequireMissing(values, status, "ucol_getKeywordValues");
+    for (const char* locale : {static_cast<const char*>(nullptr), "de"}) {
+        status = U_ZERO_ERROR;
+        values = ucol_getKeywordValuesForLocale_nid_postfix("collation", locale, 0, &status);
+        RequireMissing(values, status, "ucol_getKeywordValuesForLocale");
+    }
 }
 
 void CheckWithData() {
@@ -112,15 +215,48 @@ void CheckWithData() {
         thrown = true;
     }
     Require(thrown, "ucol_getAvailable accepted a negative index");
+    const auto values = Values(ucol_getKeywordValues_nid_postfix("collation", &status), "ucol_getKeywordValues");
+    Require(status == U_ZERO_ERROR && values.empty(), "ucol_getKeywordValues returned " + values + " without locale bundles");
+}
+
+void CheckKeywordValues() {
+    Bundle german;
+    const auto collationsKey = german.Key("collations");
+    const auto defaultKey = german.Key("default");
+    const auto phonebookKey = german.Key("phonebook");
+    const auto privateKey = german.Key("private-kana");
+    const auto standardKey = german.Key("standard");
+    const auto standardName = german.String(u"standard");
+    const auto collations = german.Table({{defaultKey, standardName}, {phonebookKey, EmptyTable}, {privateKey, EmptyTable}, {standardKey, EmptyTable}});
+    Bundle index;
+    const auto installedKey = index.Key("InstalledLocales");
+    const auto localeKey = index.Key("de");
+    const auto installed = index.Table({{localeKey, 0}});
+    const auto image = CollationTree({{"de.res", german.Finish(german.Table({{collationsKey, collations}}))},
+                                      {"res_index.res", index.Finish(index.Table({{installedKey, installed}}))},
+                                      {"root.res", Bundle().Finish(EmptyTable)}});
+    alignas(16) static std::uint8_t storage[4096];
+    Require(image.size() <= sizeof(storage), "the test data does not fit its buffer");
+    std::memcpy(storage, image.data(), image.size());
+    std::int32_t status = U_ZERO_ERROR;
+    udata_setCommonData_nid_postfix(storage, &status);
+    Require(status == U_ZERO_ERROR, "udata_setCommonData refused the test data with status " + std::to_string(status));
+    const auto all = Values(ucol_getKeywordValues_nid_postfix("collation", &status), "ucol_getKeywordValues");
+    Require(status == U_ZERO_ERROR && all == "phonebook,standard", "ucol_getKeywordValues returned " + all + " with status " + std::to_string(status));
+    const auto local = Values(ucol_getKeywordValuesForLocale_nid_postfix("collation", "de", 0, &status), "ucol_getKeywordValuesForLocale");
+    Require(status == U_ZERO_ERROR && local == "standard,phonebook", "ucol_getKeywordValuesForLocale returned " + local + " with status " + std::to_string(status));
 }
 
 }
 
 int main(int argumentCount, char** arguments) {
-    Require(argumentCount == 2, "expected one argument: empty or data");
+    Require(argumentCount == 2, "expected one argument: empty, data or keywords");
     const std::string_view mode = arguments[1];
+    const std::array<void*, 10> heap{};
+    ApplicationHeapRegister_nid_no_patch(heap.data());
     if (mode == "empty") CheckWithoutData();
     else if (mode == "data") CheckWithData();
+    else if (mode == "keywords") CheckKeywordValues();
     else Require(false, "unknown mode " + std::string(mode));
     return 0;
 }

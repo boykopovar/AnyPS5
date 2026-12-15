@@ -10,6 +10,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
@@ -180,7 +181,7 @@ void* SignalDisconnectOf(void* destination) {
         throw std::invalid_argument("sigslot connection has no has_slots");
     const auto disconnect = Read<void*>(At<void*>(destination, offsetof(WebRtcSigslotHasSlots, signalDisconnect)),
                                         "sigslot connection has no readable has_slots");
-    if (!disconnect)
+    if (!disconnect || !GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(disconnect)))
         throw std::invalid_argument("sigslot has_slots has no signal_disconnect");
     return disconnect;
 }

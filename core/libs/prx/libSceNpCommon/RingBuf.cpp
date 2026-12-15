@@ -77,8 +77,16 @@ std::uint8_t* End(const NpRingBuf& ringBuf) {
     return ringBuf.buf + ringBuf.bufSize;
 }
 
+void RequireInBuffer(const NpRingBuf& ringBuf, const std::uint8_t* pointer) {
+    const auto base = reinterpret_cast<std::uintptr_t>(ringBuf.buf);
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    Require(address >= base && address - base <= ringBuf.bufSize, "sce::np::RingBuf: a pointer is outside the buffer");
+}
+
 std::uint8_t* WriteBlock(NpRingBuf& ringBuf, std::size_t& blockSize) {
     if (ringBuf.size == ringBuf.bufSize) return nullptr;
+    RequireInBuffer(ringBuf, ringBuf.readPointer);
+    RequireInBuffer(ringBuf, ringBuf.writePointer);
     if (ringBuf.readPointer == ringBuf.writePointer) {
         ringBuf.readPointer = ringBuf.buf;
         ringBuf.writePointer = ringBuf.buf;
@@ -167,6 +175,7 @@ int APS5_VABI _ZN3sce2np7RingBuf4InitEPvm(NpRingBuf* self, void* buf, std::size_
     Require(ring.buf == nullptr, "sce::np::RingBuf::Init: the ring buffer already has a buffer");
     Require(buf != nullptr, "sce::np::RingBuf::Init: null buffer");
     Require(bufSize != 0, "sce::np::RingBuf::Init: empty buffer");
+    Require(reinterpret_cast<std::uintptr_t>(buf) <= UINTPTR_MAX - bufSize, "sce::np::RingBuf::Init: the buffer wraps the address space");
     Attach(ring, static_cast<std::uint8_t*>(buf), bufSize);
     Store(self, ring, Function);
     return 0;

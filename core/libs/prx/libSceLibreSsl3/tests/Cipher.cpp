@@ -102,6 +102,81 @@ void TestSslCipherId() {
     Require(SSL_CIPHER_get_id_nid_postfix(&cipher) == 0x0300c02fULL);
 }
 
+void TestSslCipherVersion() {
+    errno = 71;
+    Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0);
+    Require(errno == 71);
+    LibreSsl3Cipher cipher;
+    std::memset(&cipher, 0xA5, sizeof(cipher));
+    cipher.strengthBits = 256;
+    cipher.algorithmBits = 128;
+    const struct {
+        std::uint64_t id;
+        const char* version;
+    } cases[] = {
+        {0x03000035ULL, "TLSv1/SSLv3"},
+        {0x0300c02fULL, "TLSv1/SSLv3"},
+        {0x02ffffffULL, "TLSv1/SSLv3"},
+        {0x02008000ULL, "TLSv1/SSLv3"},
+        {0x00000000ULL, "TLSv1/SSLv3"},
+        {0x01000000ULL, "TLSv1/SSLv3"},
+        {0x103000035ULL, "TLSv1/SSLv3"},
+        {0xffffffffffffffffULL, "TLSv1/SSLv3"},
+    };
+    for (const auto& testCase : cases) {
+        cipher.id = testCase.id;
+        LibreSsl3Cipher before;
+        std::memcpy(&before, &cipher, sizeof(cipher));
+        errno = 71;
+        Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(&cipher), testCase.version) == 0);
+        Require(errno == 71);
+        Require(std::memcmp(&before, &cipher, sizeof(cipher)) == 0);
+    }
+    std::memset(&cipher, 0x5A, sizeof(cipher));
+    cipher.id = 0x0300c02fULL;
+    Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(&cipher), "TLSv1/SSLv3") == 0);
+}
+
+void TestSslCipherBits() {
+    Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(nullptr, nullptr) == 0);
+    LibreSsl3Cipher cipher;
+    std::memset(&cipher, 0xA5, sizeof(cipher));
+    cipher.strengthFlags = 0x1122334455667788ULL;
+    cipher.extraFlags = 0x99AABBCCDDEEFF00ULL;
+    cipher.algorithmBits = 128;
+    for (const std::int32_t strength : {0, 1, 40, 128, 256, -1, std::numeric_limits<std::int32_t>::max(),
+                                        std::numeric_limits<std::int32_t>::min()}) {
+        cipher.strengthBits = strength;
+        LibreSsl3Cipher before;
+        std::memcpy(&before, &cipher, sizeof(cipher));
+        std::int32_t algorithmBits = 0x7F7F7F7F;
+        errno = 71;
+        Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, &algorithmBits) == strength);
+        Require(errno == 71);
+        Require(algorithmBits == 128);
+        Require(std::memcmp(&before, &cipher, sizeof(cipher)) == 0);
+        algorithmBits = 0x7F7F7F7F;
+        Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, nullptr) == strength);
+        Require(algorithmBits == 0x7F7F7F7F);
+    }
+    for (const std::int32_t bits : {0, 1, 80, 128, 256, -1, std::numeric_limits<std::int32_t>::max(),
+                                    std::numeric_limits<std::int32_t>::min()}) {
+        cipher.algorithmBits = bits;
+        std::int32_t algorithmBits = 0;
+        Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, &algorithmBits) == cipher.strengthBits);
+        Require(algorithmBits == bits);
+    }
+    cipher.strengthBits = 256;
+    cipher.algorithmBits = 128;
+    std::int32_t algorithmBits = 0;
+    Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, &algorithmBits) == 256 && algorithmBits == 128);
+    cipher.strengthBits = 256;
+    cipher.algorithmBits = 128;
+    Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, &cipher.strengthBits) == 128);
+    Require(cipher.strengthBits == 128);
+    Require(cipher.algorithmBits == 128);
+}
+
 void TestSslCipherName() {
     Require(std::strcmp(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0);
     LibreSsl3Cipher cipher;
@@ -144,9 +219,20 @@ void TestGuestPointers() {
     RequireRejected([&] { EVP_CIPHER_iv_length_nid_postfix(badEvpCipher); });
     RequireRejected([&] { EVP_CIPHER_block_size_nid_disambig1_nid_postfix(badEvpCipher); });
     RequireRejected([&] { SSL_CIPHER_get_id_nid_postfix(badSslCipher); });
+    errno = 71;
+    Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(badSslCipher), "TLSv1/SSLv3") == 0 && errno == 71);
     RequireRejected([&] { SSL_CIPHER_get_name_nid_disambig1_nid_postfix(badSslCipher); });
+    RequireRejected([&] { SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(badSslCipher, nullptr); });
+    LibreSsl3Cipher cipher {};
+    cipher.strengthBits = 256;
+    cipher.algorithmBits = 128;
+    auto* badOutput = reinterpret_cast<std::int32_t*>(std::uintptr_t{0x10});
+    RequireRejected([&] { SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(&cipher, badOutput); });
     errno = 71;
     Require(SSL_CIPHER_get_id_nid_postfix(nullptr) == 0 && errno == 71);
+    Require(std::strcmp(SSL_CIPHER_get_version_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0 && errno == 71);
+    Require(SSL_CIPHER_get_bits_nid_disambig1_nid_postfix(nullptr, badOutput) == 0 && errno == 71);
+    RequireRejected([&] { SSL_CIPHER_get_name_nid_disambig1_nid_postfix(badSslCipher); });
     Require(std::strcmp(SSL_CIPHER_get_name_nid_disambig1_nid_postfix(nullptr), "(NONE)") == 0 && errno == 71);
 }
 
@@ -157,6 +243,8 @@ int main() {
     TestIvLength();
     TestBlockSize();
     TestSslCipherId();
+    TestSslCipherVersion();
+    TestSslCipherBits();
     TestSslCipherName();
     TestGuestPointers();
     std::puts("LibreSSL3 EVP_CIPHER tests passed");

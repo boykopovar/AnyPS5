@@ -52,6 +52,10 @@ constexpr std::uint32_t Unorm8x4Info = 0x8028u;
 constexpr std::uint32_t EqaaAttrib = 0xa000u;
 constexpr std::uint32_t MsaaAttrib = 0x12000u;
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
+constexpr std::uint32_t TwoSliceArrayAttrib3 = TiledAttrib3 | 1u;
+constexpr std::uint32_t TwoSliceVolumeAttrib3 = (TiledAttrib3 & ~0x03000000u) | 0x02000000u | 1u;
+constexpr std::uint32_t SecondSliceView = 1u | (1u << 13u);
+constexpr std::uint8_t Untouched = 0x5a;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint64_t EqaaBytes = 0x80000;
 constexpr std::uint64_t MsaaBytes = 0x100000;
@@ -139,17 +143,17 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block* fmask, std::uint32_t info, std::uint32_t attrib) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block* fmask, std::uint32_t info, std::uint32_t attrib, std::uint32_t view = 0u, std::uint32_t attrib3 = TiledAttrib3) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
-    cx[0x31b] = 0;
+    cx[0x31b] = view;
     cx[0x31c] = info;
     cx[0x31d] = attrib;
     cx[0x31f] = 0;
     cx[0x321] = fmask == nullptr ? 0u : static_cast<std::uint32_t>(fmask->Address() >> 8u);
     cx[0x3a0] = fmask == nullptr ? 0u : static_cast<std::uint32_t>(fmask->Address() >> 40u);
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
-    cx[0x3b8] = TiledAttrib3;
+    cx[0x3b8] = attrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_R8G8B8A8_UNORM && color.elementBytes == 4 && color.tileMode == ColorTileMode::RenderTarget, "the 8_8_8_8 unorm target did not decode as an RGBA8 render target");
@@ -218,17 +222,42 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     device.Draw(state, draw, shaders);
 }
 
-std::vector<std::uint8_t> Resolve(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const Block& destination) {
+std::vector<std::uint8_t> Resolve(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, const Block& destination, std::uint32_t view = 0u, std::uint32_t attrib3 = TiledAttrib3) {
     AgcDriver::Graphics::ColorMetadataPass pass{};
     pass.mode = AgcDriver::Graphics::ColorMetadataPass::Mode::Resolve;
     pass.source = source;
-    pass.targets = {DecodeTarget(destination, nullptr, Unorm8x4Info, 0u)};
+    pass.targets = {DecodeTarget(destination, nullptr, Unorm8x4Info, 0u, view, attrib3)};
     device.ColorMetadataPass(pass);
     AgcDriver::Graphics::StorageTexture::FlushPending(destination.Address(), destination.bytes, nullptr, "test read-back");
     device.WaitIdle();
     std::vector<std::uint8_t> stored(destination.bytes);
     AgcDriver::GuestMemory::Read(destination.Address(), std::as_writable_bytes(std::span(stored)), 1);
     return stored;
+}
+
+std::string Differences(const std::string& name, std::span<const std::uint8_t> actual, std::span<const std::uint8_t> expected) {
+    Require(actual.size() == expected.size(), "a resolved slice and its expected bytes differ in size");
+    std::size_t count = 0;
+    std::size_t first = 0;
+    for (std::size_t at = 0; at < actual.size(); ++at) {
+        if (actual[at] != expected[at] && count++ == 0) first = at;
+    }
+    if (count == 0) return {};
+    return name + ": " + std::to_string(count) + " of " + std::to_string(actual.size()) + " bytes differ, the first at " + std::to_string(first) + " is " + std::to_string(actual[first]) + " instead of " + std::to_string(expected[first]) + "\n";
+}
+
+std::string SecondSliceDifferences(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& source, std::span<const std::uint8_t> firstSliceTexels, std::uint32_t attrib3, const std::string& name) {
+    const auto sliceBytes = firstSliceTexels.size();
+    Block destination(sliceBytes * 2u);
+    std::memset(destination.data, Untouched, destination.bytes);
+    const auto sliceXor = AgcDriver::Graphics::ColorSliceXor(DecodeTarget(destination, nullptr, Unorm8x4Info, 0u, SecondSliceView, attrib3), 1u);
+    Require(sliceXor != 0 && sliceXor < BlockBytes, "slice 1 of the resolve destination has the XOR " + std::to_string(sliceXor) + " instead of a nonzero one inside a 64 KiB block");
+    std::vector<std::uint8_t> expected(sliceBytes);
+    for (std::size_t at = 0; at < sliceBytes; ++at) expected[at ^ sliceXor] = firstSliceTexels[at];
+    const auto stored = Resolve(device, source, destination, SecondSliceView, attrib3);
+    const auto slices = std::span<const std::uint8_t>(stored);
+    const std::vector<std::uint8_t> untouched(sliceBytes, Untouched);
+    return Differences(name + " slice 0 after a CB resolve into slice 1", slices.first(sliceBytes), untouched) + Differences(name + " slice 1 after a CB resolve into it", slices.subspan(sliceBytes), expected);
 }
 
 std::string GuardRefusal(std::uint64_t address, std::size_t bytes) {
@@ -280,6 +309,10 @@ int main() {
         Require(quarter > 0, "no edge pixel of the EQAA resolve holds a quarter or three-quarter coverage value, so its 4 coverage samples were not kept");
         const auto covered = std::count(eqaaTexels.begin(), eqaaTexels.end(), std::uint8_t{255});
         Require(covered > 0 && covered < static_cast<std::ptrdiff_t>(eqaaTexels.size()), "the EQAA resolve holds no fully covered or no uncovered texels");
+
+        auto sliceDifferences = SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceVolumeAttrib3, "3D target");
+        sliceDifferences += SecondSliceDifferences(*device, msaa, msaaTexels, TwoSliceArrayAttrib3, "2D array target");
+        Require(sliceDifferences.empty(), sliceDifferences);
 
         Block movedFmask(BlockBytes);
         const auto moved = DecodeTarget(eqaaColor, &movedFmask, CompressedUnorm8x4Info, EqaaAttrib);

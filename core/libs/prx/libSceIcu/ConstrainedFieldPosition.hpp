@@ -13,3 +13,9 @@ std::int32_t APS5_VABI ucfpos_getCategory_nid_postfix(const UConstrainedFieldPos
 std::int32_t APS5_VABI ucfpos_getField_nid_postfix(const UConstrainedFieldPosition*, std::int32_t*);
 void APS5_VABI ucfpos_getIndexes_nid_postfix(const UConstrainedFieldPosition*, std::int32_t*, std::int32_t*, std::int32_t*);
 }
+
+namespace Icu {
+
+std::int8_t NextFieldPosition(const void* value, UConstrainedFieldPosition* handle, std::int32_t* status, const char* caller);
+
+}

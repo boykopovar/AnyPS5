@@ -484,12 +484,21 @@ LibreSsl::Bio& SharedBio(LibreSslSsl& ssl, const char* function) {
     auto* write = static_cast<LibreSsl::Bio*>(ssl.wbio);
     if (!read || !write) Unmodelled(function, "the connection has no BIO");
     if (read != write) Unmodelled(function, "separate read and write BIOs");
+    if (read->callback) Unmodelled(function, "a BIO callback is set");
+    if (read->next && !(read->method && (read->method->type & BioTypeDescriptor))) Unmodelled(function, "a filter BIO is in front of the socket");
     return *read;
 }
 
 void SetRetry(LibreSsl::Bio& bio, int direction) {
     bio.flags &= ~(BioFlagRead | BioFlagWrite | BioFlagIoSpecial | BioFlagShouldRetry);
     if (direction) bio.flags |= direction | BioFlagShouldRetry;
+}
+
+void RecordRandoms(LibreSslSsl& ssl, const Tls& tls) {
+    const LibreSslTls::HelloRandoms& randoms = tls.Randoms();
+    auto* state = static_cast<unsigned char*>(ssl.s3);
+    std::memcpy(state + Ssl3ServerRandom, randoms.server.data(), randoms.server.size());
+    std::memcpy(state + Ssl3ClientRandom, randoms.client.data(), randoms.client.size());
 }
 
 void Account(LibreSsl::Bio& bio, Session& session) {
@@ -665,6 +674,7 @@ int Handshake(LibreSslSsl& ssl, bool server, const char* function) {
     LibreSsl::Bio& bio = SharedBio(ssl, function);
     FollowDescriptor(bio, *session->tls);
     const EngineResult result = session->tls->Handshake();
+    RecordRandoms(ssl, *session->tls);
     Account(bio, *session);
     if (Wait(internal, bio, result, *session->tls)) return -1;
     switch (result) {

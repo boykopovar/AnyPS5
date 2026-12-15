@@ -1,4 +1,5 @@
 #include "prx/libSceNpTrophy2/include/TitleTrophies.hpp"
+#include "prx/libSceNpTrophy2/include/NpTrophy2Constants.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -132,6 +133,48 @@ void CopyText(char* destination, std::size_t size, std::string_view text) {
     destination[length] = '\0';
 }
 
+int CopyIcon(int context, IconKind kind, std::int32_t id, void* buffer, std::size_t* size, const char* caller) {
+    const auto owner = FindContext(context);
+    const auto* package = owner ? Package(owner->serviceLabel) : nullptr;
+    const std::string* icon = nullptr;
+    if (package != nullptr) {
+        const std::map<std::int32_t, std::string>* icons = nullptr;
+        if (kind == IconKind::Game && package->gameIcon) icon = &*package->gameIcon;
+        if (kind == IconKind::Group) icons = &package->groupIcons;
+        if (kind == IconKind::Trophy) icons = &package->trophyIcons;
+        if (kind == IconKind::Reward) icons = &package->rewardIcons;
+        if (icons != nullptr) {
+            if (const auto found = icons->find(id); found != icons->end()) icon = &found->second;
+        }
+    }
+    const auto writeSize = [size, caller](std::size_t value) {
+        if (!GuestCopyOut_nid_no_patch(size, &value, sizeof(value))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    };
+    if (icon == nullptr) {
+        if (size != nullptr) writeSize(NP_TROPHY2_ICON_SIZE_NONE);
+        return SCE_NP_TROPHY2_ERROR_ICON_FILE_NOT_FOUND;
+    }
+    if (size == nullptr) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (kind == IconKind::Trophy || kind == IconKind::Reward) {
+        const auto trophy = package->trophies.find(id);
+        if (trophy != package->trophies.end() && trophy->second.hidden && !UnlockedBy(owner->userId, owner->serviceLabel)(id)) {
+            throw std::runtime_error(std::string(caller) + ": trophy " + std::to_string(id) + " is hidden and locked, and whether the console gives out its icon is not known");
+        }
+    }
+    if (buffer == nullptr) {
+        writeSize(icon->size());
+        return SCE_NP_TROPHY2_OK;
+    }
+    std::size_t capacity = 0;
+    if (!GuestCopyIn_nid_no_patch(&capacity, size, sizeof(capacity))) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    if (capacity < icon->size()) {
+        throw std::runtime_error(std::string(caller) + ": the buffer holds " + std::to_string(capacity) + " bytes and the icon " + std::to_string(icon->size()) + ", and the console's answer to that is not known");
+    }
+    if (!GuestCopyOut_nid_no_patch(buffer, icon->data(), icon->size())) throw std::invalid_argument(std::string(caller) + ": invalid argument");
+    writeSize(icon->size());
+    return SCE_NP_TROPHY2_OK;
+}
+
 UnlockedQuery UnlockedBy(std::int32_t userId, std::uint32_t serviceLabel) {
     return [userId, serviceLabel](std::int32_t trophyId) { return TitleStore().UnlockTick(userId, serviceLabel, trophyId).has_value(); };
 }
@@ -163,8 +206,9 @@ StatChanges ApplyStatRules(const StatRules& rules, const NpTrophy2Event& event, 
         const auto where = event.name + " $." + rule.input + " for stat " + std::to_string(rule.statId);
         if (definition.enumScalar || definition.enumSet || definition.statusSet) {
             if (property == event.properties.end()) continue;
-            const auto scalarText = property->raw.empty() ? property->text : property->raw;
-            const auto values = property->items.empty() ? std::vector<std::string>{scalarText} : property->items;
+            const auto& scalarText = property->raw.empty() ? property->text : property->raw;
+            const auto values = property->scalar ? std::vector<std::string>{scalarText} : property->items;
+            if (values.empty() && (definition.enumScalar || definition.aggregation != StatAggregation::Latest)) continue;
             std::uint64_t mask = 0;
             std::uint64_t first = 0;
             bool firstSet = false;

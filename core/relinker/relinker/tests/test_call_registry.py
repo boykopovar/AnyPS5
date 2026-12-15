@@ -78,6 +78,8 @@ def main():
                                  "relocationOffset": "0x700", "targetSection": ".got", "targetOffset": "0x300",
                                  "callSites": ["0x200"] if expected_site else [],
                                  "callSitesResolved": expected_site, "weak": False}]
+                    if not options:
+                        expected[0]["linuxLookup"] = "symbol"
                     if entries != expected:
                         raise AssertionError((name, options, entries))
         for index, name in enumerate(names):
@@ -96,6 +98,8 @@ def main():
                 expected = [{"nid": name, "library": "", "relocationType": "R_X86_64_GLOB_DAT",
                              "relocationOffset": "0x700", "targetSection": ".got", "targetOffset": "0x300",
                              "callSites": ["0x200"], "callSitesResolved": True, "weak": False}]
+                if not options:
+                    expected[0]["linuxLookup"] = name
                 if entries != expected:
                     raise AssertionError((name, options, entries))
                 needed = json.loads(output.with_suffix(".needed.json").read_text(encoding="utf-8"))

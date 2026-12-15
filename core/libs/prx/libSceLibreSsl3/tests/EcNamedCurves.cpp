@@ -10,7 +10,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <exception>
 #include <initializer_list>
 #include <source_location>
 #include <string_view>
@@ -140,13 +139,8 @@ void CurvesWithoutGroup() {
     Require(position != spki.end());
     position[4] = 0x06;
     const unsigned char* cursor = spki.data();
-    bool unsettled = false;
-    try {
-        d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<long>(spki.size()));
-    } catch (const std::exception& error) {
-        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
-    }
-    Require(unsettled);
+    Require(d2i_PUBKEY_nid_postfix(nullptr, &cursor, static_cast<long>(spki.size())) == nullptr);
+    Require(ERR_peek_last_error_nid_postfix() == X509Code(125));
     ERR_clear_error_nid_postfix();
     position[4] = 0x01;
     cursor = spki.data();

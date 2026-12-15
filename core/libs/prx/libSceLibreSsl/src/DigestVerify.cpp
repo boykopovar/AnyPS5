@@ -140,10 +140,6 @@ RsaPkeyContext& RequireRsaContextData(PkeyContext& context, const char* function
     return *static_cast<RsaPkeyContext*>(context.data);
 }
 
-const RsaPkeyContext& RequireRsaContextData(const PkeyContext& context, const char* function) {
-    return RequireRsaContextData(const_cast<PkeyContext&>(context), function);
-}
-
 bool IsBuiltInDigest(const EvpMd* digest) {
     return digest == &Sha1 || digest == EVP_md5_nid_postfix() || digest == EVP_sha256_nid_postfix() ||
         digest == EVP_sha384_nid_postfix() || digest == EVP_sha512_nid_postfix();
