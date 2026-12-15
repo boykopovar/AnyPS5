@@ -1502,6 +1502,7 @@ struct VulkanDevice::State {
             // slabs (kept by the publishing batch) are freed by the recorder's teardown.
             if (recorder) {
                 try {
+                    static_cast<void>(Graphics::LandResidentShadows(0, std::numeric_limits<std::size_t>::max(), Graphics::ResidentLand::Access, true, device));
                     Graphics::PublishAllShadows(context, Graphics::PublishReason::Teardown);
                     recorder->Sync();
                 } catch (const std::exception& error) {

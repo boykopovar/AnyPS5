@@ -953,6 +953,29 @@ std::string OtherDeviceLeavesShadowOwed(const Scene& scene) {
     return failure;
 }
 
+#ifdef _WIN32
+std::string ShutdownCopiesBack(const Scene& scene) {
+    RuntimeSwitches::Assign(RuntimeSwitch::ResidentStaging, true);
+    RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, false);
+    scene.Reset();
+    const Delta delta;
+    std::vector<std::uint32_t> draw;
+    AppendDraw(draw, scene.targetA.Address(), scene.nodes.Address(), StorePixelCode.data());
+    Submit(draw);
+    scene.Settle(delta);
+    const auto idle = delta.Now();
+    AgcDriverShutdown_nid_postfix();
+    const auto counts = delta.Now();
+    auto failure = NodeMismatches(scene.nodes, true, false);
+    if (!failure.empty()) failure = "a read after the driver shut down: " + failure;
+    if (failure.empty() && scene.CountsChecked()) {
+        if (idle.owed != 1) failure = "the storing draw did not leave its shadow owed before the shutdown: " + Describe(idle);
+        else if (counts.owed != 0 || counts.lost != 0) failure = "the shutdown dropped the owed shadow instead of copying it back: " + Describe(counts);
+    }
+    return failure;
+}
+#endif
+
 void RunAll(const Scene& scene, std::vector<std::string>& failures) {
     const bool configured = RuntimeSwitches::Set(RuntimeSwitch::ResidentStaging);
     const bool configuredPass = RuntimeSwitches::Set(RuntimeSwitch::PassStaging);
@@ -1055,6 +1078,14 @@ int main() {
         RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, shared ? &*shared : nullptr}, failures);
 #endif
         RunAll(Scene{control, targetA, targetB, nodes, otherNodes, fills, false, deferrable, traps, shared ? &*shared : nullptr}, failures);
+#ifdef _WIN32
+        {
+            Reported.clear();
+            const auto failure = ShutdownCopiesBack(Scene{control, targetA, targetB, nodes, otherNodes, fills, true, deferrable, traps, nullptr});
+            std::printf("resident staging, a driver shutdown with a shadow owed (%s): %s\n", Reported.c_str(), failure.empty() ? "passed" : failure.c_str());
+            if (!failure.empty()) failures.push_back("a driver shutdown with a shadow owed: " + failure);
+        }
+#endif
         if (!failures.empty()) {
             std::string message = "resident staging: a staged buffer that GPU work stored to did not hold the stored bytes, or its shadow was copied in or back at the wrong time:";
             for (const auto& failure : failures) message += "\n  " + failure;
