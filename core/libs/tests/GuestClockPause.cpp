@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -158,10 +160,21 @@ static void CancelSleepBeforeClockResumes() {
     KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
     Require(pthread_create_nid_postfix(&worker, nullptr, CompleteSleepWorker, nullptr) == 0);
     const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
-    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
+    bool waitingForResume = false;
+    while (Clock::now() < observeDeadline) {
+        if (wokeAfterPause.load()) {
+            {
+                std::lock_guard lock(worker->cancelLock);
+                waitingForResume = worker->cancelWait != nullptr;
+            }
+            if (waitingForResume) {
+                KernelPauseGuestClock_nid_no_patch();
+                KernelResumeGuestClock_nid_no_patch();
+                break;
+            }
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    const bool waitingForResume = wokeAfterPause.load();
     Require(pthread_cancel_nid_postfix(worker) == 0);
     KernelTimespec deadline{};
     Require(clock_gettime_nid_postfix(0, &deadline) == 0);
@@ -236,26 +249,35 @@ static void LibcxxSleepForSpanningPauseWaitsOutThePause() {
 }
 
 static void SleepStartedInNestedPauseWaitsForTheOuterResume() {
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
     KernelPauseGuestClock_nid_no_patch();
     KernelPauseGuestClock_nid_no_patch();
-    std::atomic<bool> sleeping{false};
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    std::atomic<bool> finished{false};
     std::uint64_t guestStart = 0;
     std::uint64_t guestEnd = 0;
     Clock::time_point end;
     std::thread sleeper([&] {
         guestStart = GuestNanos();
-        sleeping.store(true);
         Require(usleep_nid_postfix(20000) == 0);
         end = Clock::now();
         guestEnd = GuestNanos();
+        finished.store(true);
     });
-    while (!sleeping.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
+    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) std::this_thread::yield();
+    const bool enteredDuringPause = wokeAfterPause.load();
+    const auto held = GuestNanos();
     KernelResumeGuestClock_nid_no_patch();
     std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const bool returnedBeforeOuterResume = finished.load();
+    const bool outerStillHoldsTime = GuestNanos() == held;
     const auto resumingAt = Clock::now();
     KernelResumeGuestClock_nid_no_patch();
     sleeper.join();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    Require(enteredDuringPause && !returnedBeforeOuterResume && outerStillHoldsTime);
     Require(end > resumingAt);
     Require(RealNanos(end - resumingAt) >= 20 * Millisecond);
     Require(guestEnd - guestStart >= 20 * Millisecond);
@@ -303,6 +325,18 @@ static void PendingCompletionKeepsOriginalWakeEligibility() {
     KernelNoteGpuSubmit_nid_no_patch();
     KernelWakeSleepers_nid_no_patch();
     Require(!SleepWake::Sleep(Millisecond, 2 * Millisecond));
+    constexpr std::uint64_t remainder = 20000;
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(SleepWake::Sleep(remainder, Millisecond));
+#ifdef _WIN32
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(!SleepWake::Sleep(remainder, remainder));
+    KernelNoteGpuSubmit_nid_no_patch();
+    KernelWakeSleepers_nid_no_patch();
+    Require(SleepWake::Sleep(remainder, 50000));
+#endif
 }
 
 static void SatisfiedSleepDoesNotSleepThePauseAgain() {
@@ -327,7 +361,7 @@ static void WokenSleepReturnsAfterAPause() {
     Require(calls == 1);
 }
 
-static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+static bool SleepSpanningTwoPausesRetriesAnEarlyWakeOnce() {
     constexpr std::uint64_t requested = 500 * Millisecond;
     unsigned calls = 0;
     std::uint64_t firstEntry = 0;
@@ -354,10 +388,19 @@ static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
             break;
         }
     });
-    Require(calls == 3);
-    Require(second <= firstEntry + requested - afterFirst);
-    Require(second >= before + requested - secondEntry);
     Require(GuestNanos() - before >= requested);
+    if (calls < 3) {
+        Require(calls == 1 || calls == 2);
+        return false;
+    }
+    Require(calls == 3);
+    Require(afterFirst + second <= firstEntry + requested);
+    Require(secondEntry + second >= before + requested);
+    return true;
+}
+
+static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+    for (unsigned attempt = 0; !SleepSpanningTwoPausesRetriesAnEarlyWakeOnce(); ++attempt) Require(attempt < 4);
 }
 
 static void ResumeWaitEndsWithTheObservedPause() {

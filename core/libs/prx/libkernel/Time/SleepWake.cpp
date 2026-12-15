@@ -51,7 +51,7 @@ bool Sleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
         const std::uint64_t observed = run || submitted ? state.seenCompletions : completions.load(std::memory_order_seq_cst);
         if (state.earlyWakes < EARLY_WAKES_PER_RUN) {
             state.sleeping = true;
-            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed);
+            early = TimedWait::SleepNanosUnlessChanged(nanos, completions, observed, requestedNanos);
             state.sleeping = false;
             if (early) ++state.earlyWakes;
             woken = true;
